@@ -167,3 +167,124 @@ fn a_refused_feed_leaves_the_inbound_queue_untouched() {
     assert!(socket.sent.is_empty());
     assert_eq!(socket.inbound.len(), 1);
 }
+
+// The scripted actor consumes commands only when the single-threaded runtime
+// yields. Inspect the real relay queue before that happens.
+mod carrier_handoff {
+    use super::super::super::handoff_local_data;
+    use super::{FlowControlledSocket, TaskClosureCause, binary, send_with_reads};
+    use crate::{
+        actor::{CarrierKey, RelayHandle, SessionKey},
+        http::unless_ended,
+    };
+    use futures_util::FutureExt;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+    use uuid::Uuid;
+
+    fn carrier() -> Arc<CarrierKey> {
+        Arc::new(CarrierKey {
+            session: SessionKey {
+                tenant_id: Uuid::nil(),
+                device_id: Uuid::nil(),
+                session_id: "session".to_owned(),
+                epoch: 1,
+            },
+            generation: 1,
+            connection_id: "connection".to_owned(),
+        })
+    }
+
+    fn socket() -> FlowControlledSocket {
+        FlowControlledSocket {
+            inbound: [Ok(binary()), Ok(binary())].into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_queued_frame_owns_the_socket_key_until_consumed() {
+        let (handle, _ops) = RelayHandle::refusing_http_writes_for_test("full");
+        let key = carrier();
+        let mut socket = socket();
+        let result = send_with_reads(&mut socket, binary(), |bytes| {
+            handoff_local_data(&handle, &key, bytes)
+        })
+        .now_or_never();
+        assert_eq!(result, Some(Ok(())));
+        assert_eq!(Arc::strong_count(&key), 2);
+        assert_eq!(socket.sent, [binary()]);
+        assert_eq!(socket.inbound.len(), 1);
+        let held = Arc::downgrade(&key);
+        drop(key);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while held.strong_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the actor did not release the carrier");
+    }
+
+    #[tokio::test]
+    async fn cancellation_releases_one_blocked_frame_without_reading_the_next() {
+        let (handle, _ops) = RelayHandle::refusing_http_writes_for_test("full");
+        // Fill the mailbox without yielding to the actor or retaining the
+        // socket key. Stop at the first request that has to wait.
+        let prior = carrier();
+        assert!(
+            (0..32).any(|_| {
+                match handle
+                    .inbound_data(Arc::clone(&prior), b"prior")
+                    .now_or_never()
+                {
+                    Some(result) => {
+                        result.unwrap();
+                        false
+                    }
+                    None => true,
+                }
+            }),
+            "expected a bounded test mailbox"
+        );
+        let key = carrier();
+        let mut socket = socket();
+        let ended = CancellationToken::new();
+        let mut abandoned = false;
+        {
+            let send = send_with_reads(&mut socket, binary(), |bytes| {
+                handoff_local_data(&handle, &key, bytes)
+            });
+            let write = unless_ended(&ended, &mut abandoned, send);
+            tokio::pin!(write);
+            assert!(futures_util::poll!(&mut write).is_pending());
+            assert_eq!(Arc::strong_count(&key), 2);
+            ended.cancel();
+            assert_eq!(
+                write.now_or_never(),
+                Some(Err(TaskClosureCause::ServerClose))
+            );
+        }
+        assert!(abandoned);
+        assert_eq!(Arc::strong_count(&key), 1);
+        assert_eq!(socket.flushed, 1);
+        assert_eq!(socket.sent, [binary()]);
+        assert_eq!(socket.inbound, [Ok(binary())]);
+    }
+
+    #[tokio::test]
+    async fn a_completed_write_takes_no_reference_or_inbound_frame() {
+        let (handle, _ops) = RelayHandle::refusing_http_writes_for_test("full");
+        let key = carrier();
+        let mut socket = socket();
+        socket.allow_flush = true;
+        send_with_reads(&mut socket, binary(), |bytes| {
+            handoff_local_data(&handle, &key, bytes)
+        })
+        .await
+        .unwrap();
+        assert_eq!(Arc::strong_count(&key), 1);
+        assert_eq!(socket.inbound.len(), 2);
+        assert_eq!(socket.sent, [binary()]);
+    }
+}

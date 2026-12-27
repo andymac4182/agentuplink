@@ -34,3 +34,8 @@ Re-run the M7 GOAWAY and request-cancellation tests whenever this changes.
 A header block is written from borrowed fields (`Header::iter`, `encode_fields`)
 into a buffer with room for a usual message. Upstream copies the name and the
 value of every field into buffers of their own first.
+
+Request and response reads skip zero-length DATA under the existing
+frame decoder work limit. These frames carry no bytes and leave the body
+open for later payload or trailers. Other frame readers still see DATA
+and apply their own ordering rules. Run the `empty_data` regressions.

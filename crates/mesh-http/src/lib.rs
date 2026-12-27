@@ -11,7 +11,7 @@ pub use headers::strip_connection_headers;
 use bytes::{Buf, Bytes};
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 /// A logical body. Owned buffers may carry a reservation via `Bytes::from_owner`.
@@ -53,11 +53,40 @@ pub enum LimitExceeded {
 /// In-flight bytes on one stream and its shared connection.
 #[derive(Debug)]
 pub struct BodyBudget {
+    direction_closed: AtomicBool,
     stream: AtomicUsize,
     connection: Arc<AtomicUsize>,
     max_stream: usize,
     max_connection: usize,
     max_chunk: usize,
+}
+
+/// One of the two directions sharing a body budget. Retained charges can
+/// outlive both directions without keeping a transport stream open.
+#[must_use]
+pub struct BodyDirection(Arc<BodyBudget>);
+
+impl BodyDirection {
+    /// Create exactly two non-cloneable directions over one new budget.
+    pub fn pair(
+        connection: Arc<AtomicUsize>,
+        max_stream: usize,
+        max_connection: usize,
+        max_chunk: usize,
+    ) -> (Self, Self) {
+        let budget = BodyBudget::new(connection, max_stream, max_connection, max_chunk);
+        (Self(budget.clone()), Self(budget))
+    }
+
+    pub fn budget(&self) -> &Arc<BodyBudget> {
+        &self.0
+    }
+
+    /// Consume this direction. Exactly the second finish returns true.
+    #[must_use]
+    pub fn finish(self) -> bool {
+        self.0.direction_closed.swap(true, Ordering::AcqRel)
+    }
 }
 
 impl BodyBudget {
@@ -69,6 +98,7 @@ impl BodyBudget {
         max_chunk: usize,
     ) -> Arc<Self> {
         Arc::new(Self {
+            direction_closed: AtomicBool::new(false),
             stream: AtomicUsize::new(0),
             connection,
             max_stream,

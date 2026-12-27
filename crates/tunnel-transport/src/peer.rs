@@ -23,6 +23,7 @@ use std::{
 use bytes::Bytes;
 use http::{Request, Response};
 use mesh_http::{Body, BodyBudget, Chunk, LimitExceeded, ReceivedChunk};
+use mesh_transport::flow::StreamLease;
 use mesh_transport::requests::{RequestCounters, RequestGuard, RequestOutcome};
 use thiserror::Error;
 use tokio::{
@@ -248,6 +249,7 @@ impl PeerTransportLimits {
             || self.max_connection_body_bytes == 0
             || self.max_connections == 0
             || self.max_streams_per_connection == 0
+            || (self.spread && self.max_streams_per_connection == 1)
             || self.max_destinations == 0
             || self.max_header_bytes == 0
             || self.stream_window_bytes == 0
@@ -357,6 +359,9 @@ impl PeerTransportLimits {
     /// two for as long as it is open.  One connection has too few for the
     /// devices of a large relay.  Every connection keeps the bounds it was
     /// agreed with, so `links` bounds what all of them can hold.
+    ///
+    /// Spreading requires at least two streams per connection. One
+    /// stays available for a probe even when requests fill the others.
     #[must_use]
     pub fn spreading_over(mut self, links: usize) -> Self {
         self.max_connections = links;
@@ -973,6 +978,16 @@ impl PeerLink {
         }
     }
 
+    /// The transport itself has ended. A caller also observes local cancellation.
+    async fn closed(&self) {
+        match self {
+            Self::Quic(connection) => {
+                connection.closed().await;
+            }
+            Self::Tcp(link) => link.closed().await,
+        }
+    }
+
     /// The QUIC connection itself, for tests that speak QUIC directly.
     #[cfg(test)]
     fn quic(&self) -> &quinn::Connection {
@@ -991,10 +1006,6 @@ impl PeerLink {
     }
 }
 
-struct StreamLease {
-    _permit: OwnedSemaphorePermit,
-}
-
 impl From<LimitExceeded> for PeerTransportError {
     fn from(error: LimitExceeded) -> Self {
         match error {
@@ -1004,11 +1015,13 @@ impl From<LimitExceeded> for PeerTransportError {
     }
 }
 
-fn body_budget(
+fn stream_budgets(
     limits: &PeerTransportLimits,
     connection_bytes: Arc<AtomicUsize>,
-) -> Arc<BodyBudget> {
-    BodyBudget::new(
+    permit: OwnedSemaphorePermit,
+) -> (StreamLease, StreamLease) {
+    StreamLease::pair(
+        permit,
         connection_bytes,
         limits.max_stream_body_bytes,
         limits.max_connection_body_bytes,
@@ -1032,31 +1045,22 @@ async fn with_checkout_deadline<F, T>(
 where
     F: Future<Output = T>,
 {
-    tokio::select! {
-        _ = cancel.cancelled() => Err(PeerTransportError::Cancelled),
-        result = timeout_at(deadline, future) => {
-            result.map_err(|_| PeerTransportError::Timeout)
+    // A timer may become ready alongside the sender, or only on the
+    // next timer tick. Check the absolute cutoff before every poll that
+    // could dispatch a request. A completed send must keep its result.
+    let mut future = std::pin::pin!(future);
+    let guarded = std::future::poll_fn(|cx| {
+        if Instant::now() >= deadline {
+            std::task::Poll::Ready(Err(PeerTransportError::Timeout))
+        } else {
+            future.as_mut().poll(cx).map(Ok)
         }
-    }
-}
-
-/// Wait for one request-stream permit without confusing a bounded capacity
-/// wait with a later HTTP/3 setup timeout.
-///
-/// A closed semaphore and an exhausted checkout deadline both mean that this
-/// connection cannot admit another request stream.  Cancellation remains a
-/// distinct result so shutdown and pin revocation still interrupt waiters.
-async fn acquire_stream_permit_until(
-    cancel: &CancellationToken,
-    deadline: Instant,
-    permits: Arc<Semaphore>,
-) -> Result<OwnedSemaphorePermit, PeerTransportError> {
+    });
     tokio::select! {
+        biased;
         _ = cancel.cancelled() => Err(PeerTransportError::Cancelled),
-        result = timeout_at(deadline, permits.acquire_owned()) => match result {
-            Ok(Ok(permit)) => Ok(permit),
-            Ok(Err(_)) | Err(_) => Err(PeerTransportError::Capacity),
-        },
+        result = guarded => result,
+        _ = sleep_until(deadline) => Err(PeerTransportError::Timeout),
     }
 }
 
@@ -1090,7 +1094,7 @@ struct ConnectionIdleEviction {
     stream_permits: Arc<Semaphore>,
     max_streams: usize,
     idle_timeout: Duration,
-    phase: watch::Sender<ClientConnectionPhase>,
+    phase: Arc<ClientConnectionEvents>,
 }
 
 /// One observation of an unused connection: its use counter and when it was
@@ -1283,21 +1287,18 @@ impl PeerServerStream {
     fn new(
         send: ServerTx,
         recv: ServerRx,
-        budget: Arc<BodyBudget>,
-        lease: Arc<StreamLease>,
+        budgets: (StreamLease, StreamLease),
         idle_timeout: Duration,
     ) -> Self {
         Self {
             send: PeerServerSend {
                 inner: send,
-                budget: budget.clone(),
-                _lease: lease.clone(),
+                budget: budgets.0,
                 idle_timeout,
             },
             recv: PeerServerRecv {
                 inner: recv,
-                budget,
-                _lease: lease,
+                budget: budgets.1,
                 idle_timeout,
             },
         }
@@ -1368,8 +1369,7 @@ impl PeerServerStream {
 /// Server-side response sender returned by [`PeerServerStream::split`].
 pub struct PeerServerSend {
     inner: ServerTx,
-    budget: Arc<BodyBudget>,
-    _lease: Arc<StreamLease>,
+    budget: StreamLease,
     idle_timeout: Duration,
 }
 
@@ -1455,8 +1455,7 @@ impl PeerServerSend {
 /// Server-side request body receiver returned by [`PeerServerStream::split`].
 pub struct PeerServerRecv {
     inner: ServerRx,
-    budget: Arc<BodyBudget>,
-    _lease: Arc<StreamLease>,
+    budget: StreamLease,
     idle_timeout: Duration,
 }
 
@@ -1639,23 +1638,20 @@ impl PeerClientStream {
     fn new(
         send: ClientTx,
         recv: ClientRx,
-        budget: Arc<BodyBudget>,
-        lease: Arc<StreamLease>,
+        budgets: (StreamLease, StreamLease),
         connection: Arc<ClientConnection>,
         idle_timeout: Duration,
     ) -> Self {
         Self {
             send: PeerClientSend {
                 inner: send,
-                budget: budget.clone(),
-                _lease: lease.clone(),
+                budget: budgets.0,
                 _connection: connection.clone(),
                 idle_timeout,
             },
             recv: PeerClientRecv {
                 inner: recv,
-                budget,
-                _lease: lease,
+                budget: budgets.1,
                 _connection: connection,
                 idle_timeout,
             },
@@ -1723,8 +1719,7 @@ impl PeerClientStream {
 /// Client-side request sender returned by [`PeerClientStream::split`].
 pub struct PeerClientSend {
     inner: ClientTx,
-    budget: Arc<BodyBudget>,
-    _lease: Arc<StreamLease>,
+    budget: StreamLease,
     _connection: Arc<ClientConnection>,
     idle_timeout: Duration,
 }
@@ -1805,8 +1800,7 @@ impl PeerClientSend {
 /// Client-side response receiver returned by [`PeerClientStream::split`].
 pub struct PeerClientRecv {
     inner: ClientRx,
-    budget: Arc<BodyBudget>,
-    _lease: Arc<StreamLease>,
+    budget: StreamLease,
     _connection: Arc<ClientConnection>,
     idle_timeout: Duration,
 }
@@ -1990,7 +1984,7 @@ struct ClientConnection {
     /// Where this connection is in its life; see [`ClientConnectionPhase`].
     /// A peer-observed GOAWAY is kept apart from `cancel` so existing
     /// streams stay alive until their leases are returned.
-    phase: watch::Sender<ClientConnectionPhase>,
+    phase: Arc<ClientConnectionEvents>,
     /// Whether the peer acknowledges nothing at the moment
     /// ([`crate::peer_silence`]).
     last_look: LastLook,
@@ -2088,8 +2082,8 @@ enum LocalCloseCause {
 enum ClientConnectionPhase {
     /// Usable for new request streams.
     Live,
-    /// The peer sent (or implied) an HTTP/3 GOAWAY: no new stream is opened,
-    /// and the driver acknowledges it once every stream lease is returned.
+    /// The peer sent (or implied) GOAWAY. Open no more streams. On HTTP/3
+    /// the driver acknowledges it once every stream lease is returned.
     RemoteGoAway,
     /// This side closed the connection.  `remote_goaway` records whether a
     /// peer GOAWAY had also been observed, so a later open is still refused
@@ -2114,72 +2108,6 @@ enum ClientConnectionEvent {
 }
 
 impl ClientConnectionPhase {
-    /// The next phase, or `None` when `event` changes nothing.
-    ///
-    /// The phases only advance.  A repeated event is absorbed; a shutdown
-    /// never demotes an identity retirement, so the typed cause is kept; and
-    /// a retirement arriving after a shutdown takes the cause over, as the
-    /// retirement is what the connection's streams then report.
-    fn on_event(self, event: ClientConnectionEvent) -> Option<Self> {
-        use ClientConnectionEvent as Event;
-        let next = match (self, event) {
-            (Self::Live, Event::RemoteGoAway) => Self::RemoteGoAway,
-            (Self::RemoteGoAway, Event::RemoteGoAway) => return None,
-            (
-                Self::Closed {
-                    cause,
-                    remote_goaway: false,
-                },
-                Event::RemoteGoAway,
-            ) => Self::Closed {
-                cause,
-                remote_goaway: true,
-            },
-            (
-                Self::Closed {
-                    remote_goaway: true,
-                    ..
-                },
-                Event::RemoteGoAway,
-            ) => return None,
-            (Self::Live, Event::Shutdown) => Self::Closed {
-                cause: LocalCloseCause::Shutdown,
-                remote_goaway: false,
-            },
-            (Self::RemoteGoAway, Event::Shutdown) => Self::Closed {
-                cause: LocalCloseCause::Shutdown,
-                remote_goaway: true,
-            },
-            (Self::Closed { .. }, Event::Shutdown) => return None,
-            (Self::Live, Event::IdentityRetired) => Self::Closed {
-                cause: LocalCloseCause::IdentityRetired,
-                remote_goaway: false,
-            },
-            (Self::RemoteGoAway, Event::IdentityRetired) => Self::Closed {
-                cause: LocalCloseCause::IdentityRetired,
-                remote_goaway: true,
-            },
-            (
-                Self::Closed {
-                    cause: LocalCloseCause::Shutdown,
-                    remote_goaway,
-                },
-                Event::IdentityRetired,
-            ) => Self::Closed {
-                cause: LocalCloseCause::IdentityRetired,
-                remote_goaway,
-            },
-            (
-                Self::Closed {
-                    cause: LocalCloseCause::IdentityRetired,
-                    ..
-                },
-                Event::IdentityRetired,
-            ) => return None,
-        };
-        Some(next)
-    }
-
     /// Whether a peer GOAWAY has been observed on this connection.
     fn remote_goaway(self) -> bool {
         matches!(
@@ -2204,26 +2132,126 @@ impl ClientConnectionPhase {
     }
 }
 
-/// Apply `event` to a connection's published phase.  This is the only place
-/// the phase changes; it returns whether it did.
+/// Events only accumulate. Retirement includes local shutdown, so a
+/// later ordinary shutdown cannot erase it. Remote GOAWAY is independent.
+#[derive(Default)]
+struct ClientConnectionEvents {
+    flags: AtomicU8,
+    goaway: tokio::sync::Notify,
+    waiting_h2: AtomicUsize,
+}
+
+impl ClientConnectionEvents {
+    const GOAWAY: u8 = 1;
+    const SHUTDOWN: u8 = 2;
+    const RETIRED: u8 = 4;
+
+    fn current(&self) -> ClientConnectionPhase {
+        let flags = self.flags.load(Ordering::Acquire);
+        let remote_goaway = flags & Self::GOAWAY != 0;
+        if flags & Self::SHUTDOWN != 0 {
+            let cause = if flags & Self::RETIRED != 0 {
+                LocalCloseCause::IdentityRetired
+            } else {
+                LocalCloseCause::Shutdown
+            };
+            ClientConnectionPhase::Closed {
+                cause,
+                remote_goaway,
+            }
+        } else if remote_goaway {
+            ClientConnectionPhase::RemoteGoAway
+        } else {
+            ClientConnectionPhase::Live
+        }
+    }
+
+    fn register_h2_wait(&self) -> WaitingH2<'_> {
+        self.waiting_h2.fetch_add(1, Ordering::Relaxed);
+        WaitingH2(&self.waiting_h2)
+    }
+}
+
+/// The H2 driver only needs to inspect its sender while checkouts wait.
+struct WaitingH2<'a>(&'a AtomicUsize);
+
+impl Drop for WaitingH2<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn publish_client_connection_event(
-    phase: &watch::Sender<ClientConnectionPhase>,
+    phase: &ClientConnectionEvents,
     event: ClientConnectionEvent,
 ) -> bool {
-    phase.send_if_modified(|phase| match phase.on_event(event) {
-        Some(next) => {
-            *phase = next;
-            true
-        }
-        None => false,
-    })
+    use ClientConnectionEvents as Events;
+    let mask = match event {
+        ClientConnectionEvent::RemoteGoAway => Events::GOAWAY,
+        ClientConnectionEvent::Shutdown => Events::SHUTDOWN,
+        ClientConnectionEvent::IdentityRetired => Events::SHUTDOWN | Events::RETIRED,
+    };
+    let old = phase.flags.fetch_or(mask, Ordering::AcqRel);
+    if old & mask == mask {
+        return false;
+    }
+    if event == ClientConnectionEvent::RemoteGoAway {
+        phase.goaway.notify_waiters();
+    }
+    true
+}
+
+/// A stop can arrive between polling the stop future and the checkout
+/// in one poll. Local close publishes the phase before cancelling the
+/// token. A token can also be cancelled independently of the phase.
+fn after_stream_wait(
+    phase: ClientConnectionPhase,
+    cancel: &CancellationToken,
+    transport_closed: impl FnOnce() -> bool,
+    result: Result<OwnedSemaphorePermit, PeerTransportError>,
+) -> Result<OwnedSemaphorePermit, PeerTransportError> {
+    if matches!(phase, ClientConnectionPhase::Closed { .. }) || cancel.is_cancelled() {
+        Err(PeerTransportError::Cancelled)
+    } else if phase.remote_goaway() && matches!(result, Ok(_) | Err(PeerTransportError::Capacity)) {
+        Err(PeerTransportError::GoAway)
+    } else if result.is_ok() && transport_closed() {
+        // TCP driver exit and QUIC connection loss are independent of
+        // local cancellation. Dropping the grant returns just this place.
+        Err(PeerTransportError::Quic(
+            "peer connection is closed".to_owned(),
+        ))
+    } else {
+        result
+    }
+}
+
+/// Inspect a dedicated HTTP/2 sender that never dispatches requests. It
+/// has no pending stream, so poll_ready reports the connection state but
+/// does not register a waker for subsequent GOAWAY frames.
+fn h2_open_error(sender: &mut h2::client::SendRequest<Bytes>) -> Option<h2::Error> {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match sender.poll_ready(&mut context) {
+        std::task::Poll::Ready(Err(error)) => Some(error),
+        _ => None,
+    }
+}
+
+fn observe_h2_goaway(sender: &mut h2::client::SendRequest<Bytes>, phase: &ClientConnectionEvents) {
+    if let Some(error) = h2_open_error(sender)
+        && error.is_go_away()
+        && matches!(wire::classify_h2_error(&error), PeerTransportError::GoAway)
+    {
+        publish_client_connection_event(phase, ClientConnectionEvent::RemoteGoAway);
+    }
 }
 
 /// Resolve once a peer GOAWAY has been observed on the connection.
-async fn remote_goaway_observed(phase: &mut watch::Receiver<ClientConnectionPhase>) {
-    if phase.wait_for(|phase| phase.remote_goaway()).await.is_err() {
-        // Every publisher is gone, so no GOAWAY can be published any more.
-        std::future::pending::<()>().await;
+async fn remote_goaway_observed(phase: &ClientConnectionEvents) {
+    // An announcement after this creation wakes the Notified even if
+    // it has not yet been polled. Earlier announcements set the bit.
+    let announced = phase.goaway.notified();
+    if !phase.current().remote_goaway() {
+        announced.await;
     }
 }
 
@@ -2329,7 +2357,7 @@ pub const LOCAL_IDENTITY_RETIRED_REASON: &[u8] = b"local identity retired";
 
 impl ClientConnection {
     fn phase(&self) -> ClientConnectionPhase {
-        *self.phase.borrow()
+        self.phase.current()
     }
 
     /// Apply `event` to this connection.  Closing it, for either cause, also
@@ -2419,9 +2447,7 @@ impl ClientConnection {
         match &self.sender {
             RequestSender::Http3 { .. } => false,
             RequestSender::Http2 { sender, .. } => {
-                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-                let ready = sender.clone().poll_ready(&mut context);
-                self.phase().remote_goaway() || matches!(ready, std::task::Poll::Ready(Err(_)))
+                self.phase().remote_goaway() || h2_open_error(&mut sender.clone()).is_some()
             }
         }
     }
@@ -2434,6 +2460,71 @@ impl ClientConnection {
         self.connection
             .close(LOCAL_IDENTITY_RETIRED_CODE, LOCAL_IDENTITY_RETIRED_REASON);
         let _ = self.shutdown_until(deadline).await;
+    }
+
+    // The driver can end while an admitted stream still owns its permit.
+    // Observe that end directly. Closing the semaphore also wakes drains.
+    async fn acquire_stream_permit_until(
+        &self,
+        deadline: Instant,
+    ) -> Result<OwnedSemaphorePermit, PeerTransportError> {
+        if self.cancel.is_cancelled() {
+            return Err(PeerTransportError::Cancelled);
+        }
+        let mut queued = false;
+        let result = mesh_transport::flow::acquire_stream_before(
+            &self.stream_permits,
+            deadline,
+            || {
+                queued = true;
+                async {
+                    let _waiting = match &self.sender {
+                        RequestSender::Http2 { sender, .. } => {
+                            // Register before checking h2. A GOAWAY is either
+                            // already recorded or the driver sees this waiter
+                            // after processing the frame under that same lock.
+                            let waiting = self.phase.register_h2_wait();
+                            observe_h2_goaway(&mut sender.clone(), &self.phase);
+                            Some(waiting)
+                        }
+                        RequestSender::Http3 { .. } => None,
+                    };
+                    tokio::select! {
+                        biased;
+                        () = self.cancel.cancelled() => PeerTransportError::Cancelled,
+                        () = remote_goaway_observed(&self.phase) => PeerTransportError::GoAway,
+                        _ = self.connection.closed() => {
+                            // Local shutdown can race the first branch.
+                            if self.cancel.is_cancelled() {
+                                PeerTransportError::Cancelled
+                            } else if self.phase().remote_goaway() {
+                                PeerTransportError::GoAway
+                            } else {
+                                PeerTransportError::Quic("peer connection is closed".to_owned())
+                            }
+                        }
+                    }
+                }
+            },
+            || PeerTransportError::Capacity,
+        )
+        .await;
+        if queued {
+            return after_stream_wait(
+                self.phase(),
+                &self.cancel,
+                || self.connection.is_closed(),
+                result,
+            );
+        }
+        let permit = result?;
+        // The initial token check already ran in this poll. Recheck only
+        // the phase for a shutdown or GOAWAY racing the immediate grant.
+        match self.phase() {
+            ClientConnectionPhase::Live => Ok(permit),
+            ClientConnectionPhase::RemoteGoAway => Err(PeerTransportError::GoAway),
+            ClientConnectionPhase::Closed { .. } => Err(PeerTransportError::Cancelled),
+        }
     }
 
     async fn open(
@@ -2487,9 +2578,7 @@ impl ClientConnection {
         if let Some(progress) = progress {
             progress.set_stage(PeerTransportOpenStage::StreamPermitCheckout);
         }
-        let permit =
-            acquire_stream_permit_until(&self.cancel, permit_deadline, self.stream_permits.clone())
-                .await?;
+        let permit = self.acquire_stream_permit_until(permit_deadline).await?;
         // `SenderLock` is never recorded: dispatch is no longer serialised
         // per connection, so no open waits for a sender.
         if let Some(progress) = progress {
@@ -2509,15 +2598,14 @@ impl ClientConnection {
                     }
                 })?;
 
-        let budget = body_budget(&self.limits, self.connection_bytes.clone());
+        let budgets = stream_budgets(&self.limits, self.connection_bytes.clone(), permit);
         if let Some(progress) = progress {
             progress.set_stage(PeerTransportOpenStage::Complete);
         }
         Ok(PeerClientStream::new(
             send,
             recv,
-            budget,
-            Arc::new(StreamLease { _permit: permit }),
+            budgets,
             self.clone(),
             self.limits.idle_timeout,
         ))
@@ -3139,6 +3227,13 @@ impl std::task::Wake for DialChanged {
 }
 
 impl DialSlot {
+    fn waiting(&self) -> usize {
+        match self {
+            Self::Dialing { waiters, .. } => waiters.len() + 1,
+            Self::Idle => 0,
+        }
+    }
+
     fn refresh_full_dial(&mut self, room: usize) {
         let Self::Dialing {
             waiters, changed, ..
@@ -3236,6 +3331,61 @@ enum Served {
     TurnAbandoned,
 }
 
+/// One owned slot per destination. Only secondary links can be retired
+/// by another peer's checkout. Keep them separate so a busy peer does
+/// not force every checkout to scan every primary.
+#[derive(Default)]
+struct DialDirectory {
+    primary: HashMap<PeerDestination, DialSlot>,
+    secondary: HashMap<PeerDestination, DialSlot>,
+    /// If both classes keep completing, alternate which is observed first.
+    secondary_first: bool,
+}
+
+impl DialDirectory {
+    fn table_mut(&mut self, link: usize) -> &mut HashMap<PeerDestination, DialSlot> {
+        if link == 0 {
+            &mut self.primary
+        } else {
+            &mut self.secondary
+        }
+    }
+
+    fn get(&self, key: &PeerDestination) -> Option<&DialSlot> {
+        if key.link == 0 {
+            self.primary.get(key)
+        } else {
+            self.secondary.get(key)
+        }
+    }
+
+    fn get_mut(&mut self, key: &PeerDestination) -> Option<&mut DialSlot> {
+        self.table_mut(key.link).get_mut(key)
+    }
+
+    fn insert(&mut self, key: PeerDestination, slot: DialSlot) -> Option<DialSlot> {
+        self.table_mut(key.link).insert(key, slot)
+    }
+
+    fn remove(&mut self, key: &PeerDestination) -> Option<DialSlot> {
+        self.table_mut(key.link).remove(key)
+    }
+
+    fn len(&self) -> usize {
+        self.primary.len() + self.secondary.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.primary.is_empty() && self.secondary.is_empty()
+    }
+
+    #[cfg(test)]
+    fn values(&self) -> impl Iterator<Item = &DialSlot> {
+        self.primary.values().chain(self.secondary.values())
+    }
+}
+
 /// Everything a client's pool task owns.
 struct PeerPool {
     limits: PeerTransportLimits,
@@ -3244,7 +3394,7 @@ struct PeerPool {
     /// One usable connection per destination.
     connections: HashMap<PeerDestination, Arc<ClientConnection>>,
     /// One slot per admitted destination; see [`DialSlot`].
-    dials: HashMap<PeerDestination, DialSlot>,
+    dials: DialDirectory,
     /// Only Dialing slots have an outcome to poll. The actor owns every
     /// transition, including a cancelled turn immediately granted again.
     active_dials: usize,
@@ -3282,7 +3432,7 @@ impl PeerPool {
             limits,
             cancel,
             connections: HashMap::new(),
-            dials: HashMap::new(),
+            dials: DialDirectory::default(),
             active_dials: 0,
             draining: Vec::new(),
             draining_view,
@@ -3364,24 +3514,19 @@ impl PeerPool {
     /// Admit one checkout: answer it now when its destination has no dial in
     /// flight, queue it behind the turn that is, or refuse a destination
     /// beyond the pool bound.
-    fn checkout(&mut self, destination: PeerDestination, spread: bool, waiter: CheckoutWaiter) {
+    fn checkout(&mut self, mut destination: PeerDestination, spread: bool, waiter: CheckoutWaiter) {
         if self.limits.spread
             && let Some(identity) = &waiter.local_identity
         {
             self.drain_superseded_links(identity.generation());
         }
-        let destination = if spread {
-            self.prepare_links(&destination);
-            match self.link_with_room(&destination) {
-                Some(link) => destination.on_link(link),
-                None => {
-                    let _ = waiter.reply.send(Err(PeerTransportError::Capacity));
-                    return;
-                }
-            }
-        } else {
-            destination
-        };
+        if spread {
+            let Some(link) = self.choose_link(&mut destination) else {
+                let _ = waiter.reply.send(Err(PeerTransportError::Capacity));
+                return;
+            };
+            destination = destination.on_link(link);
+        }
         let existing = match self.dials.get_mut(&destination) {
             Some(DialSlot::Dialing {
                 waiters, changed, ..
@@ -3466,20 +3611,55 @@ impl PeerPool {
             - (self.limits.max_streams_per_connection / 16).max(1)
     }
 
+    fn choose_link(&mut self, destination: &mut PeerDestination) -> Option<usize> {
+        if self.dials.secondary.is_empty() && destination.link == 0 {
+            // Without secondary links, nothing else can need retirement
+            // or match this destination. The probe always uses link zero,
+            // even when it is silent. A new primary still pays admission.
+            let room = self.link_capacity();
+            let Some(slot) = self.dials.get_mut(destination) else {
+                return Some(0);
+            };
+            slot.refresh_full_dial(room);
+            let waiting = slot.waiting();
+            if waiting + self.carried(destination) < room {
+                return Some(0);
+            }
+            return self.can_add_secondary().then_some(1);
+        }
+        // The incoming key is owned by checkout. Borrow its name for
+        // the primary lookup, then restore the requested link before
+        // checking silence. A previous secondary may be requested again.
+        let requested = std::mem::take(&mut destination.link);
+        let waiting = self.prepare_links(destination);
+        destination.link = requested;
+        let allow_silent = self.link_is_silent(destination);
+        destination.link = 0;
+        let selected = self.select_prepared(destination, waiting, allow_silent);
+        destination.link = requested;
+        selected
+    }
+
     /// Retire ended secondary links and verify any apparently full dials
     /// for this peer before charging another link to the pool.
-    fn prepare_links(&mut self, requested: &PeerDestination) {
+    /// Return the primary's queued demand after refreshing it. Only this
+    /// actor changes the queue. The stream and handle counts stay live.
+    fn prepare_links(&mut self, requested: &PeerDestination) -> Option<usize> {
         let room = self.link_capacity();
+        debug_assert_eq!(requested.link, 0);
+        let waiting = self.dials.primary.get_mut(requested).map(|slot| {
+            slot.refresh_full_dial(room);
+            slot.waiting()
+        });
         let connections = &mut self.connections;
-        self.dials.retain(|destination, slot| {
+        self.dials.secondary.retain(|destination, slot| {
             if matches!(slot, DialSlot::Dialing { .. })
                 && destination.address == requested.address
                 && destination.server_name == requested.server_name
             {
                 slot.refresh_full_dial(room);
             }
-            let ended = destination.link > 0
-                && matches!(slot, DialSlot::Idle)
+            let ended = matches!(slot, DialSlot::Idle)
                 && connections
                     .get(destination)
                     .is_none_or(|it| it.connection.is_closed());
@@ -3488,52 +3668,110 @@ impl PeerPool {
             }
             !ended
         });
+        waiting
+    }
+
+    fn link_is_silent(&self, destination: &PeerDestination) -> bool {
+        self.connections
+            .get(destination)
+            .is_some_and(|it| it.is_silent())
+    }
+
+    #[cfg(test)]
+    fn link_with_room(&self, destination: &PeerDestination) -> Option<usize> {
+        let primary = self.dials.primary.get(destination).map(DialSlot::waiting);
+        self.select_prepared(destination, primary, self.link_is_silent(destination))
     }
 
     /// The first link to a destination that has room for one more request, or
     /// the number of a new one.  `None` when there can be none.
-    fn link_with_room(&self, destination: &PeerDestination) -> Option<usize> {
+    fn select_prepared(
+        &self,
+        destination: &PeerDestination,
+        primary: Option<usize>,
+        allow_silent: bool,
+    ) -> Option<usize> {
+        const INLINE_LINKS: usize = 2048;
         // On every link some streams stay free: on the first for the probe,
         // and on the others for what `Self::used` can't see yet.
         let room = self.link_capacity();
-        let same = |other: &PeerDestination| {
-            #[cfg(test)]
-            steps::count(1, 0);
-            other.address == destination.address && other.server_name == destination.server_name
+        // A usable primary always wins. Read live credits now, after
+        // the requested link's silence check, without looking up its
+        // dial slot again or scanning for a better secondary.
+        if let Some(waiting) = primary
+            && waiting + self.carried(destination) < room
+            && (allow_silent || !self.link_is_silent(destination))
+        {
+            return Some(0);
+        }
+        let links = || {
+            self.dials.secondary.iter().filter(|(other, _)| {
+                #[cfg(test)]
+                steps::count(1, 0);
+                other.address == destination.address && other.server_name == destination.server_name
+            })
         };
-        let links = || self.dials.keys().filter(|it| same(it));
-        // While the first one is silent, the peer is, and the request hears
-        // so at once. Once that has been replaced, so are the others.
-        let silent = |it: &PeerDestination| {
-            let connection = self.connections.get(it);
-            connection.is_some_and(|connection| connection.is_silent())
-        };
-        let all = silent(destination);
-        // Only what would be the answer is looked at closely.
-        let with_room = links().fold(None, |first, it| {
-            let sooner = first.is_none_or(|first| it.link < first);
-            if sooner && self.used(it) < room && (all || !silent(it)) {
-                Some(it.link)
-            } else {
-                first
+        // The first 2,048 links fit in 256 bytes. Only a full bitmap
+        // can require another scan to find a free link.
+        let mut occupied = [0_u64; INLINE_LINKS / 64];
+        occupied[0] = 1;
+        let mut count = 0;
+        let mut first = None;
+        for (link, slot) in links() {
+            if first.is_some_and(|earlier| earlier < link.link) {
+                continue;
             }
-        });
-        if with_room.is_some() {
-            return with_room;
+            #[cfg(test)]
+            steps::count(0, 1);
+            let waiting = slot.waiting();
+            if waiting < room
+                && waiting + self.carried(link) < room
+                && (allow_silent || !self.link_is_silent(link))
+            {
+                if link.link == 1 {
+                    return Some(1);
+                }
+                first = Some(link.link);
+                continue;
+            }
+            count += 1;
+            if let Some(word) = occupied.get_mut(link.link / 64) {
+                *word |= 1_u64 << (link.link % 64);
+            }
         }
-        // The last eighth is for first links and for replaced ones.
-        let most = self.limits.max_connections - self.limits.kept_back();
-        let further = self.dials.len() < most && self.permits_taken() < self.limits.max_connections;
-        if !further {
-            return links().all(|it| it.link > 0).then_some(0);
+        if first.is_some() {
+            return first;
         }
-        let mut taken = vec![false; links().count() + 1];
-        for link in links() {
+        if primary.is_none() {
+            return Some(0);
+        }
+        if !self.can_add_secondary() {
+            return None;
+        }
+        for (index, word) in occupied.into_iter().enumerate() {
+            if word != u64::MAX {
+                return Some(index * 64 + word.trailing_ones() as usize);
+            }
+        }
+        if count < INLINE_LINKS {
+            return Some(INLINE_LINKS);
+        }
+        // The first gap cannot exceed the number of links. Sparse
+        // high link numbers never determine the size of this table.
+        let mut taken = vec![false; count + 2];
+        taken[0] = true;
+        for (link, _) in links() {
             if let Some(taken) = taken.get_mut(link.link) {
                 *taken = true;
             }
         }
         taken.iter().position(|taken| !taken)
+    }
+
+    fn can_add_secondary(&self) -> bool {
+        // The last eighth is for first links and for replaced ones.
+        let most = self.limits.max_connections - self.limits.kept_back();
+        self.dials.len() < most && self.permits_taken() < self.limits.max_connections
     }
 
     /// The connections there are, are being dialed, or are draining.
@@ -3551,16 +3789,16 @@ impl PeerPool {
     fn used(&self, link: &PeerDestination) -> usize {
         #[cfg(test)]
         steps::count(0, 1);
-        let waiting = match self.dials.get(link) {
-            Some(DialSlot::Dialing { waiters, .. }) => waiters.len() + 1,
-            Some(DialSlot::Idle) | None => 0,
-        };
-        let carried = self.connections.get(link).map_or(0, |connection| {
+        let waiting = self.dials.get(link).map_or(0, DialSlot::waiting);
+        waiting + self.carried(link)
+    }
+
+    fn carried(&self, link: &PeerDestination) -> usize {
+        self.connections.get(link).map_or(0, |connection| {
             let free = connection.stream_permits.available_permits();
             let handed_out = connection.handles.load(Ordering::Acquire);
             self.limits.max_streams_per_connection - free + handed_out
-        });
-        waiting + carried
+        })
     }
 
     /// A dial turn ended: pool what it dialed, then answer the waiters.
@@ -3890,10 +4128,18 @@ impl PeerPool {
             if self.active_dials == 0 {
                 return std::task::Poll::Pending;
             }
-            for (destination, slot) in &mut self.dials {
+            let primaries = self.dials.primary.iter_mut();
+            let secondaries = self.dials.secondary.iter_mut();
+            let (first, second) = if self.dials.secondary_first {
+                (secondaries, primaries)
+            } else {
+                (primaries, secondaries)
+            };
+            for (destination, slot) in first.chain(second) {
                 if let DialSlot::Dialing { outcome, .. } = slot
                     && let std::task::Poll::Ready(result) = Pin::new(outcome).poll(context)
                 {
+                    self.dials.secondary_first = destination.link == 0;
                     return std::task::Poll::Ready((destination.clone(), result.ok()));
                 }
             }
@@ -4127,7 +4373,7 @@ impl PeerClient {
         if !self.limits.spread {
             return false;
         }
-        let destination = destination.clone();
+        let destination = destination.clone().on_link(0);
         self.ask_pool(|reply| PoolCommand::Get { destination, reply })
             .await
             .flatten()
@@ -4397,12 +4643,12 @@ impl PeerClient {
         carrier: usize,
     ) -> Result<choice::Reached, PeerTransportError> {
         let cancel = self.cancel.child_token();
-        let phase = watch::Sender::new(ClientConnectionPhase::Live);
+        let phase = Arc::new(ClientConnectionEvents::default());
         let stream_permits = Arc::new(Semaphore::new(self.limits.max_streams_per_connection));
         let last_look = LastLook::default();
         let dialed = match &self.dialers[carrier] {
             choice::Dialer::Tcp(dialer) => {
-                self.dial_tcp(dialer, destination, deadline, &cancel, &last_look)
+                self.dial_tcp(dialer, destination, deadline, &cancel, &last_look, &phase)
                     .await?
             }
             choice::Dialer::Quic => {
@@ -4429,6 +4675,7 @@ impl PeerClient {
         deadline: Instant,
         connection_cancel: &CancellationToken,
         last_look: &LastLook,
+        phase: &Arc<ClientConnectionEvents>,
     ) -> Result<Dialed, PeerTransportError> {
         let (io, identity) = with_checkout_deadline(
             &self.cancel,
@@ -4447,7 +4694,21 @@ impl PeerClient {
         )
         .await??;
         let cancel = connection_cancel.clone();
+        let phase = phase.clone();
+        let mut probe = sender.clone();
+        let mut driver = driver;
         let driver_task = tokio::spawn(async move {
+            // The H2 connection can accept GOAWAY and remain pending until
+            // admitted streams finish. Only inspect it when a request is
+            // queued, after a real driver poll. Terminal results have their
+            // own wakeup via TcpLink::closed.
+            let driver = std::future::poll_fn(move |cx| {
+                let result = driver.as_mut().poll(cx);
+                if result.is_pending() && phase.waiting_h2.load(Ordering::Relaxed) != 0 {
+                    observe_h2_goaway(&mut probe, &phase);
+                }
+                result
+            });
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => Ok(()),
@@ -4476,7 +4737,7 @@ impl PeerClient {
         destination: &PeerDestination,
         deadline: Instant,
         connection_cancel: &CancellationToken,
-        phase: &watch::Sender<ClientConnectionPhase>,
+        phase: &Arc<ClientConnectionEvents>,
         stream_permits: &Arc<Semaphore>,
     ) -> Result<Dialed, PeerTransportError> {
         let connecting = self
@@ -4529,7 +4790,6 @@ impl PeerClient {
         }
         let driver_cancel = connection_cancel.clone();
         let driver_phase = phase.clone();
-        let mut driver_phase_updates = phase.subscribe();
         let driver_wait_permits = stream_permits.clone();
         let driver_max_streams = self.limits.max_streams_per_connection;
         let driver_drain_timeout = self.limits.drain_timeout;
@@ -4543,7 +4803,7 @@ impl PeerClient {
                         let _ = driver.shutdown(0).await;
                         break Ok(());
                     }
-                    _ = remote_goaway_observed(&mut driver_phase_updates) => {
+                    _ = remote_goaway_observed(&driver_phase) => {
                     let permit_count = match u32::try_from(driver_max_streams) {
                         Ok(count) => count,
                         Err(_) => {
@@ -6495,13 +6755,12 @@ where
             stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
             return Ok(());
         }
-        let budget = body_budget(&limits, connection_bytes);
+        let budgets = stream_budgets(&limits, connection_bytes, permit);
         let (send, recv) = stream.split();
         let stream = PeerServerStream::new(
             ServerTx::H3(H3Tx::new(send)),
             ServerRx::H3(recv),
-            budget,
-            Arc::new(StreamLease { _permit: permit }),
+            budgets,
             limits.idle_timeout,
         );
         let handler_future = handler.handle(identity, request, stream);
@@ -6627,6 +6886,24 @@ mod tests {
             client.connect(destination).await,
             Err(PeerTransportError::PinsUnavailable)
         ));
+    }
+
+    #[test]
+    fn spreading_needs_room_for_both_requests_and_the_probe() {
+        let one = PeerTransportLimits {
+            max_streams_per_connection: 1,
+            ..PeerTransportLimits::default()
+        };
+        assert!(one.validate().is_ok());
+        for links in [1, 8] {
+            let mut spread = one.clone().spreading_over(links);
+            assert!(matches!(
+                spread.validate(),
+                Err(PeerTransportError::InvalidLimits)
+            ));
+            spread.max_streams_per_connection = 2;
+            assert!(spread.validate().is_ok());
+        }
     }
 
     #[test]
@@ -6847,6 +7124,175 @@ mod tests {
                 .count(),
             expected
         );
+    }
+
+    #[tokio::test]
+    async fn dial_pool_reuses_cancelled_holes_beyond_an_inline_bitmap() {
+        const GAPS: &[usize] = &[
+            0, 1, 31, 63, 64, 65, 127, 447, 448, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049,
+        ];
+        let mut pool = dial_pool(4096);
+        pool.limits.max_connections = 4096;
+        pool.limits.max_streams_per_connection = 2;
+        let base = PeerDestination::new("127.0.0.1:32".parse().unwrap(), "peer.test");
+        let mut requested = base.clone().on_link(usize::MAX);
+        let original = requested.clone();
+        let name = requested.server_name.as_ptr();
+        let mut owners = Vec::new();
+        for index in 0..=2050 {
+            if GAPS.contains(&index) {
+                assert_eq!(pool.choose_link(&mut requested), Some(index));
+            }
+            let key = base.clone().on_link(index);
+            owners.push(granted_turn(&mut checkout(&mut pool, &key)));
+            assert!(owners[index].is_some());
+        }
+        // Very high link numbers must not choose the size of a temporary table.
+        let _sparse = granted_turn(&mut checkout(&mut pool, &requested)).unwrap();
+        // Other peers may be using exactly the link numbers we retire.
+        let same_address = PeerDestination::new(base.address, "other.test").on_link(2048);
+        let same_name =
+            PeerDestination::new("127.0.0.1:33".parse().unwrap(), "peer.test").on_link(2049);
+        let _other_name = granted_turn(&mut checkout(&mut pool, &same_address)).unwrap();
+        let _other_address = granted_turn(&mut checkout(&mut pool, &same_name)).unwrap();
+        for &gap in GAPS {
+            drop(owners[gap].take().unwrap());
+            observe_ended_turn(&mut pool).await;
+            assert_eq!(pool.choose_link(&mut requested), Some(gap));
+            assert_eq!(requested, original);
+            assert_eq!(requested.server_name.as_ptr(), name);
+            pool.limits.max_connections = pool.dials.len();
+            assert_eq!(pool.choose_link(&mut requested), (gap == 0).then_some(0));
+            pool.limits.max_connections = 4096;
+            let key = base.clone().on_link(gap);
+            owners[gap] = Some(granted_turn(&mut checkout(&mut pool, &key)).unwrap());
+            assert_active_dials(&pool, owners.len() + 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn dial_pool_ready_primary_and_secondary_regrants_take_turns() {
+        const DEPTH: usize = 12;
+        let mut pool = dial_pool(2);
+        let dst = PeerDestination::new("127.0.0.1:25".parse().unwrap(), "peer.test");
+        let mut owners = Vec::new();
+        let mut lines = [
+            std::collections::VecDeque::new(),
+            std::collections::VecDeque::new(),
+        ];
+        for (index, line) in lines.iter_mut().enumerate() {
+            let to = dst.clone().on_link(index);
+            owners.push(granted_turn(&mut checkout(&mut pool, &to)).unwrap());
+            for _ in 0..DEPTH {
+                line.push_back(checkout(&mut pool, &to));
+            }
+        }
+        // Every regrant is abandoned immediately, so both classes always
+        // have a ready completion until the final pair is processed.
+        drop(owners);
+        let mut last = None;
+        for _ in 0..2 * (DEPTH + 1) {
+            let (to, outcome) = timeout(Duration::from_secs(5), pool.turn_ended())
+                .await
+                .unwrap();
+            assert!(outcome.is_none());
+            let link = to.link;
+            assert_ne!(last, Some(link), "another ready link class was skipped");
+            last = Some(link);
+            pool.finish_turn(to, outcome);
+            if let Some(mut follower) = lines[link].pop_front() {
+                drop(granted_turn(&mut follower).expect("wrong waiter advanced"));
+            }
+        }
+        assert!(lines.iter().all(|line| line.is_empty()));
+        assert!(pool.dials.is_empty());
+        assert_active_dials(&pool, 0);
+    }
+
+    #[tokio::test]
+    async fn dial_pool_nonzero_uses_the_refreshed_primary_count() {
+        let mut pool = dial_pool(8);
+        pool.limits.max_connections = 8;
+        pool.limits.max_streams_per_connection = 8;
+        let key = PeerDestination::new("127.0.0.1:31".parse().unwrap(), "peer.test");
+        let mut secondary = key.clone().on_link(1);
+        let owner = granted_turn(&mut checkout(&mut pool, &key)).unwrap();
+        let mut line = (0..6)
+            .map(|_| checkout(&mut pool, &key))
+            .collect::<Vec<_>>();
+        assert_eq!(pool.choose_link(&mut secondary), Some(1));
+        drop(line.remove(2));
+        assert_eq!(pool.choose_link(&mut secondary), Some(0));
+        assert_eq!(secondary.link, 1);
+        drop(line);
+        drop(owner);
+        observe_ended_turn(&mut pool).await;
+        assert!(pool.dials.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dial_pool_nonzero_lookup_preserves_input_and_skips_other_primaries() {
+        let mut pool = dial_pool(256);
+        for port in 1..=128 {
+            let key = PeerDestination::new(
+                std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                "peer.test",
+            );
+            pool.dials.insert(key, DialSlot::Idle);
+        }
+        for port in [1, 127, 129] {
+            let mut requested = PeerDestination::new(
+                std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                "peer.test",
+            )
+            .on_link(13);
+            let original = requested.clone();
+            let name = requested.server_name.as_ptr();
+            steps::take();
+            assert_eq!(pool.choose_link(&mut requested), Some(0));
+            let (comparisons, _) = steps::take();
+            assert_eq!(comparisons, 0);
+            assert_eq!(requested, original);
+            assert_eq!(requested.server_name.as_ptr(), name);
+        }
+    }
+
+    #[tokio::test]
+    async fn dial_pool_scans_secondary_links_without_losing_pending_turns() {
+        let mut pool = dial_pool(16);
+        pool.limits.max_streams_per_connection = 8;
+        pool.limits.max_connections = 16;
+        let mut primary = PeerDestination::new("127.0.0.1:14".parse().unwrap(), "peer.test");
+        let mut extra = primary.clone().on_link(1);
+        let mut unrelated = PeerDestination::new("127.0.0.1:15".parse().unwrap(), "other.test");
+        let stale = unrelated.clone().on_link(2);
+        let active = unrelated.clone().on_link(3);
+        pool.dials.insert(primary.clone(), DialSlot::Idle);
+        pool.dials.insert(extra.clone(), DialSlot::Idle);
+        pool.dials.insert(stale.clone(), DialSlot::Idle);
+        let owner = granted_turn(&mut checkout(&mut pool, &active)).unwrap();
+        let mut follower = checkout(&mut pool, &active);
+        assert_eq!(pool.dials.len(), 4);
+        assert_eq!(pool.choose_link(&mut primary), Some(0));
+        assert!(pool.dials.get(&extra).is_none());
+        assert!(pool.dials.get(&stale).is_none());
+        assert_eq!(pool.dials.len(), 2);
+        assert_eq!(pool.used(&active), 2);
+        // A nonzero requested link must still see the actual primary,
+        // and a missing primary must leave its surviving sibling usable.
+        assert_eq!(pool.choose_link(&mut extra), Some(0));
+        assert_eq!(pool.choose_link(&mut unrelated), Some(3));
+        drop(owner);
+        observe_ended_turn(&mut pool).await;
+        assert_eq!(pool.dials.secondary.len(), 1);
+        assert_eq!(pool.used(&active), 1);
+        let turn = granted_turn(&mut follower).expect("secondary waiter");
+        drop(turn);
+        observe_ended_turn(&mut pool).await;
+        assert!(pool.dials.secondary.is_empty());
+        assert_eq!(pool.dials.len(), 1);
+        assert_eq!(pool.choose_link(&mut unrelated), Some(0));
+        assert_active_dials(&pool, 0);
     }
 
     #[tokio::test]
@@ -7354,7 +7800,7 @@ mod tests {
             stream_permits: Arc::new(Semaphore::new(4)),
             max_streams: 4,
             idle_timeout,
-            phase: watch::Sender::new(ClientConnectionPhase::Live),
+            phase: Arc::new(ClientConnectionEvents::default()),
         }
     }
 
@@ -7729,6 +8175,229 @@ mod tests {
         assert_eq!(planned.draining_deadline(), Some(deadline));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn checkout_race_deadline_returns_a_queued_grant_to_the_next_waiter() {
+        let places = Arc::new(Semaphore::new(1));
+        let held = places.clone().try_acquire_owned().unwrap();
+        let end = Instant::now() + Duration::from_secs(1);
+        let checkout = |deadline| {
+            mesh_transport::flow::acquire_stream_before(
+                &places,
+                deadline,
+                std::future::pending,
+                || PeerTransportError::Capacity,
+            )
+        };
+        let mut first = std::pin::pin!(checkout(end));
+        let mut next = std::pin::pin!(checkout(end + Duration::from_secs(1)));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut next).is_pending());
+        // The semaphore assigns the place before the first task runs again.
+        // The deadline is absolute, even if a timer and a grant are both ready.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        drop(held);
+        assert!(matches!(first.await, Err(PeerTransportError::Capacity)));
+        let next = next.await.unwrap();
+        assert_eq!(places.available_permits(), 0);
+        drop(next);
+        assert_eq!(places.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checkout_race_expired_dispatch_does_not_poll_the_sender_again() {
+        let cancel = CancellationToken::new();
+        let end = Instant::now() + Duration::from_secs(1);
+        let polls = std::cell::Cell::new(0);
+        let dispatch = std::future::poll_fn(|_| {
+            polls.set(polls.get() + 1);
+            if polls.get() == 1 {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        });
+        let mut task = std::pin::pin!(with_checkout_deadline(&cancel, end, dispatch));
+        assert!(futures_util::poll!(&mut task).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(task.await, Err(PeerTransportError::Timeout)));
+        assert_eq!(polls.get(), 1);
+        let expired = with_checkout_deadline(&cancel, end, async {
+            panic!("dispatched after expiration");
+        });
+        assert!(matches!(expired.await, Err(PeerTransportError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn checkout_race_terminal_close_between_stop_and_grant_returns_one_place() {
+        let places = Arc::new(Semaphore::new(2));
+        let live = places.clone().try_acquire_owned().unwrap();
+        let returning = places.clone().try_acquire_owned().unwrap();
+        let local = CancellationToken::new();
+        let ended = CancellationToken::new();
+        let grant = mesh_transport::flow::acquire_stream_before(
+            &places,
+            Instant::now() + Duration::from_secs(5),
+            || async {
+                // The TCP driver signals its own end independently of local
+                // cancellation. Inject that end just after the pending poll.
+                let mut stopped = std::pin::pin!(ended.cancelled());
+                assert!(futures_util::poll!(&mut stopped).is_pending());
+                ended.cancel();
+                drop(returning);
+                std::future::pending::<PeerTransportError>().await
+            },
+            || PeerTransportError::Capacity,
+        )
+        .await;
+        assert!(grant.is_ok());
+        assert_eq!(places.available_permits(), 0);
+        assert!(ended.is_cancelled() && !local.is_cancelled());
+        assert!(matches!(
+            after_stream_wait(
+                ClientConnectionPhase::Live,
+                &local,
+                || ended.is_cancelled(),
+                grant
+            ),
+            Err(PeerTransportError::Quic(_))
+        ));
+        assert_eq!(places.available_permits(), 1);
+        drop(live);
+        assert_eq!(places.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_goaway_between_stop_and_grant_returns_only_the_queued_permit() {
+        let permits = Arc::new(Semaphore::new(2));
+        let held = permits.clone().try_acquire_owned().unwrap();
+        let returning = permits.clone().try_acquire_owned().unwrap();
+        let local = CancellationToken::new();
+        let published = Arc::new(ClientConnectionEvents::default());
+        let grant = mesh_transport::flow::acquire_stream_before(
+            &permits,
+            Instant::now() + Duration::from_secs(5),
+            || async {
+                // A different thread can deliver this announcement after
+                // the stop check but before the next acquisition poll.
+                drop(returning);
+                publish_client_connection_event(&published, ClientConnectionEvent::RemoteGoAway);
+                std::future::pending::<PeerTransportError>().await
+            },
+            || PeerTransportError::Capacity,
+        )
+        .await;
+        assert!(grant.is_ok());
+        assert_eq!(permits.available_permits(), 0);
+        let phase = published.current();
+        assert!(matches!(
+            after_stream_wait(phase, &local, || true, grant),
+            Err(PeerTransportError::GoAway)
+        ));
+        assert_eq!(permits.available_permits(), 1);
+        assert!(matches!(
+            after_stream_wait(phase, &local, || true, Err(PeerTransportError::Capacity)),
+            Err(PeerTransportError::GoAway)
+        ));
+        local.cancel();
+        assert!(matches!(
+            after_stream_wait(phase, &local, || true, Err(PeerTransportError::Capacity)),
+            Err(PeerTransportError::Cancelled)
+        ));
+        drop(held);
+        assert_eq!(permits.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn queued_cancellation_racing_a_grant_wins_with_or_without_goaway() {
+        for concurrent_goaway in [false, true] {
+            let permits = Arc::new(Semaphore::new(2));
+            let held = permits.clone().try_acquire_owned().unwrap();
+            let returning = permits.clone().try_acquire_owned().unwrap();
+            let local = CancellationToken::new();
+            let published = ClientConnectionEvents::default();
+            let grant = mesh_transport::flow::acquire_stream_before(
+                &permits,
+                Instant::now() + Duration::from_secs(5),
+                || async {
+                    // Both stop branches went pending. Inject a cancellation
+                    // and a returned permit before polling the checkout.
+                    let mut stop = std::pin::pin!(local.cancelled());
+                    let mut remote = std::pin::pin!(remote_goaway_observed(&published));
+                    assert!(futures_util::poll!(&mut stop).is_pending());
+                    assert!(futures_util::poll!(&mut remote).is_pending());
+                    local.cancel();
+                    if concurrent_goaway {
+                        publish_client_connection_event(
+                            &published,
+                            ClientConnectionEvent::RemoteGoAway,
+                        );
+                    }
+                    drop(returning);
+                    std::future::pending::<PeerTransportError>().await
+                },
+                || PeerTransportError::Capacity,
+            )
+            .await;
+            assert!(grant.is_ok());
+            assert_eq!(permits.available_permits(), 0);
+            let phase = published.current();
+            assert_eq!(phase.remote_goaway(), concurrent_goaway);
+            assert!(matches!(
+                after_stream_wait(phase, &local, || true, grant),
+                Err(PeerTransportError::Cancelled)
+            ));
+            assert_eq!(permits.available_permits(), 1);
+            assert!(matches!(
+                after_stream_wait(phase, &local, || true, Err(PeerTransportError::Capacity)),
+                Err(PeerTransportError::Cancelled)
+            ));
+            drop(held);
+            assert_eq!(permits.available_permits(), 2);
+        }
+    }
+
+    #[test]
+    fn published_close_beats_a_queued_deadline_before_token_cancellation() {
+        let local = CancellationToken::new();
+        for cause in [LocalCloseCause::Shutdown, LocalCloseCause::IdentityRetired] {
+            for remote_goaway in [false, true] {
+                let phase = ClientConnectionPhase::Closed {
+                    cause,
+                    remote_goaway,
+                };
+                assert!(matches!(
+                    after_stream_wait(phase, &local, || true, Err(PeerTransportError::Capacity)),
+                    Err(PeerTransportError::Cancelled)
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn goaway_registration_survives_cancellation_and_late_waiters() {
+        let state = ClientConnectionEvents::default();
+        let wait = || async {
+            let _waiting = state.register_h2_wait();
+            remote_goaway_observed(&state).await;
+        };
+        let mut active = std::pin::pin!(wait());
+        assert!(futures_util::poll!(&mut active).is_pending());
+        {
+            let mut cancelled = std::pin::pin!(wait());
+            assert!(futures_util::poll!(&mut cancelled).is_pending());
+            assert_eq!(state.waiting_h2.load(Ordering::Relaxed), 2);
+        }
+        assert_eq!(state.waiting_h2.load(Ordering::Relaxed), 1);
+        assert!(publish_client_connection_event(
+            &state,
+            ClientConnectionEvent::RemoteGoAway
+        ));
+        assert!(futures_util::poll!(&mut active).is_ready());
+        let mut late = std::pin::pin!(wait());
+        assert!(futures_util::poll!(&mut late).is_ready());
+        assert_eq!(state.waiting_h2.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn client_connection_phase_transition_table() {
         use ClientConnectionEvent::{IdentityRetired, RemoteGoAway, Shutdown};
@@ -7768,7 +8437,27 @@ mod tests {
             (closed(retired, false), Shutdown, None),
             (closed(retired, true), IdentityRetired, None),
         ] {
-            assert_eq!(phase.on_event(event), next, "{phase:?} + {event:?}");
+            let state = ClientConnectionEvents::default();
+            if phase.remote_goaway() {
+                assert!(publish_client_connection_event(&state, RemoteGoAway));
+            }
+            if let Closed { cause, .. } = phase {
+                let close = match cause {
+                    LocalCloseCause::Shutdown => Shutdown,
+                    LocalCloseCause::IdentityRetired => IdentityRetired,
+                };
+                assert!(publish_client_connection_event(&state, close));
+            }
+            assert_eq!(state.current(), phase);
+            assert_eq!(
+                publish_client_connection_event(&state, event),
+                next.is_some()
+            );
+            assert_eq!(
+                state.current(),
+                next.unwrap_or(phase),
+                "{phase:?} + {event:?}"
+            );
         }
         assert!(!Live.remote_goaway() && !Live.identity_retired());
         assert!(goaway.remote_goaway() && !goaway.identity_retired());
@@ -7777,11 +8466,11 @@ mod tests {
         assert!(closed(retired, false).identity_retired());
         assert!(!closed(retired, false).remote_goaway());
 
-        let published = watch::Sender::new(Live);
+        let published = ClientConnectionEvents::default();
         assert!(publish_client_connection_event(&published, RemoteGoAway));
         assert!(!publish_client_connection_event(&published, RemoteGoAway));
         assert!(publish_client_connection_event(&published, IdentityRetired));
-        assert_eq!(*published.borrow(), closed(retired, true));
+        assert_eq!(published.current(), closed(retired, true));
     }
 
     fn drained(events: &[DrainEvent]) -> PeerConnectionDrain {

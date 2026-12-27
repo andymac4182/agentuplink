@@ -685,6 +685,120 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn cancellations_self_wake_without_starving_a_reply_or_reassigning_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Wake, Waker};
+        use tokio::time::{Duration, advance};
+
+        let (lane, mut peer, owner) = stepped_lane(
+            Config {
+                batch_commands: 1,
+                max_batches: 4,
+                queue: 512,
+                ..Config::default()
+            },
+            64,
+        );
+        let mut owner = pin!(owner);
+        let start = Instant::now();
+        let mut head = pin!(lane.query_args_before(&[b"PING"], start + Duration::from_millis(100)));
+        poll_pending(head.as_mut()).await;
+        poll_pending(owner.as_mut()).await;
+        after_prefixed_step(peer.read_exact(&mut [0; 14]))
+            .await
+            .unwrap();
+
+        let mut cancelled = Vec::new();
+        for _ in 0..512 {
+            let mut call =
+                Box::pin(lane.query_args_before(&[b"PING"], start + Duration::from_millis(10)));
+            poll_pending(call.as_mut()).await;
+            cancelled.push(call);
+        }
+        // Make sure the driver has indexed the parked prefix before the callers
+        // disappear. Their drops must therefore enqueue cancellation hints.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+            poll_pending(owner.as_mut()).await;
+        }
+        assert!(lane.0.capacity.occupied().0 > 1);
+        drop(cancelled);
+
+        // The cancellation wave and its ten-millisecond deadlines become ready
+        // together. The head has a later deadline but an already available reply;
+        // servicing either timer must not strand that physical reply.
+        advance(Duration::from_millis(12)).await;
+        peer.write_all(b":1\r\n").await.unwrap();
+
+        struct Scheduled(AtomicBool);
+        impl Wake for Scheduled {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let scheduled = Arc::new(Scheduled(AtomicBool::new(false)));
+        let waker = Waker::from(scheduled.clone());
+        let step = |mut o: std::pin::Pin<&mut dyn Future<Output = ()>>| {
+            assert!(
+                o.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+        };
+        let clock = Instant::now();
+        step(owner.as_mut());
+        // One bounded pass must service the physical reply even under a
+        // simultaneous expiry storm. It need not retire the entire waiting
+        // queue, so demand a real follow-up wake for each remaining turn.
+        let value = tokio::select! {
+            biased;
+            value = head.as_mut() => value,
+            _ = ready(()) => panic!("head starved by cancellation scan"),
+        };
+        assert_eq!(value, Ok(Value::Integer(1)));
+        for _ in 0..4 {
+            let (n, bytes) = lane.0.capacity.occupied();
+            assert_eq!(bytes, 14 * n);
+            if n == 0 {
+                break;
+            }
+            assert!(
+                scheduled.0.swap(false, Ordering::AcqRel),
+                "credit still held without scheduling a follow-up poll"
+            );
+            tokio::task::yield_now().await;
+            step(owner.as_mut());
+        }
+        assert_eq!(lane.0.capacity.occupied(), (0, 0));
+        assert_eq!(Instant::now(), clock);
+        assert!(!lane.is_closed());
+        // The second PING was committed before its caller canceled. Its
+        // reply cannot be delivered to a later caller on this lane.
+        let mut ping = [0; 14];
+        after_prefixed_step(peer.read_exact(&mut ping))
+            .await
+            .unwrap();
+        assert_eq!(&ping, b"*1\r\n$4\r\nPING\r\n");
+        let mut newcomer =
+            pin!(lane.query_args_before(&[b"PING"], start + Duration::from_millis(90)));
+        poll_pending(newcomer.as_mut()).await;
+        step(owner.as_mut());
+        after_prefixed_step(peer.read_exact(&mut ping))
+            .await
+            .unwrap();
+        assert_eq!(&ping, b"*1\r\n$4\r\nPING\r\n");
+        peer.write_all(b":2\r\n:3\r\n").await.unwrap();
+        step(owner.as_mut());
+        assert_eq!(
+            after_prefixed_step(newcomer.as_mut()).await,
+            Ok(Value::Integer(3))
+        );
+        assert_eq!(lane.0.capacity.occupied(), (0, 0));
+        assert_eq!(lane.0.capacity.available(), lane.0.capacity.callers());
+        assert!(!lane.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn prefixed_credit_includes_the_decimal_carry_before_checkout() {
         let args: [&[u8]; 2] = [b"DEL", b"12345678"];
         let expected = b"*2\r\n$3\r\nDEL\r\n$10\r\n\0\xff12345678\r\n";

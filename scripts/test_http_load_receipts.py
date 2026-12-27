@@ -343,13 +343,10 @@ class LocalProfileStops(unittest.TestCase):
             cleanup=lambda: None, probe=lambda name: f"local-demo-{name}",
             snapshots=lambda: {"a": ("a", 1, 0, 0), "b": ("b", 1, 0, 0)},
         )
-        self.args = SimpleNamespace(
-            body_zstd=None,
-            tcp_slow_start=None,
-            target="local", http_open_profile=None, warmup=2, delay_ms=0, caller_rtt_ms=0, origin_close=False, path_timing=False,
-            selector="group", require_rotation=False, connection="reuse", observer=None, generator_workers=1,
-            exit_start_gap_seconds=None, fleet=None,
-        )
+        # Use the same transport defaults as a real local run.
+        self.args = load.parse_command([
+            "local", "--profiles", "small", "--selector", "group", "--steps", "1", "--requests", "1",
+        ])
         self.report = {"selector": "group", "steps": []}
         self.stage_one = {"phase": 0, "profile": "small", "concurrency": 1,
                           "warmup": 2, "requests": 1, "seconds": 0, "rate": 0}
