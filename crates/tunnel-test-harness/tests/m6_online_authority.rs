@@ -50,6 +50,8 @@ mod authority_fault_proxy;
 mod canary_diagnostics;
 #[path = "common/m7_deployment.rs"]
 mod common;
+#[path = "m6_online_authority/mixed.rs"]
+mod mixed;
 #[path = "common/authority_publication_observer.rs"]
 mod publication_observer;
 #[path = "m6_online_authority/recovery.rs"]

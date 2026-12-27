@@ -827,6 +827,17 @@ Initial control arrival selects the ingress as owner when no lease exists and it
 
 Data tickets are opaque random values with at least 256 bits of entropy. Their digests address bounded, short-lived registry records under the authenticated device scope; those records hold owner binding and one-use state. Include node ID and boot ID internally without exposing private addresses. Every ingress resolves this locator against verified membership, forwards to that exact owner, and lets the owner consume the ticket. A stale or reused ticket fails before stream-buffer allocation. Rotation candidates follow the same route and remain under the same owner.
 
+**Opt-in relay-local tickets (M6-C980).** Building tunnel-relay with
+`--features relay-local-tickets` keeps initial, rotation and recovery tickets
+only in the issuing actor. The default cluster build still issues and spends
+them in Redis. The feature changes neither the ingress route nor the owner
+fence. A restart loses the session and its tickets together. Before attachment,
+the owner reserves the ticket against concurrent use and reads the credential
+and owner lease together on a Redis maintenance lane. Only an unanswered read
+can be retried within the ticket lifetime. Installation rechecks the session,
+fence, identity, owner token, lease and expiry. The operator's Redis transport
+selection is independent of ticket storage.
+
 A consumer request arriving anywhere authenticates, authorizes its target, and resolves the device owner. The owner repeats the admission check and creates the logical stream. Device control and data may be physically held by different ingress processes, but their state belongs to this one owner actor. Consumer and device ingress failure is therefore also a possible stream interruption; clustering does not make the edge sockets durable.
 
 | Event | Required behavior |

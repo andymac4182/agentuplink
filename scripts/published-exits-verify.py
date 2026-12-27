@@ -25,6 +25,7 @@ import argparse
 import collections
 import importlib.util
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -38,6 +39,8 @@ TRANSPORTS = {"ws": "websocket", "h2": "masque-h2", "h3": "masque"}
 # What an exit says when it was caught in the moment that this is about: the
 # relay closed its control socket, sent another word, or said nothing in time.
 CAUGHT = ("data attachment failed", "expected DATA_READY", "handshake deadline exceeded")
+# What an exit says once it has joined, and once a session has ended.
+JOINED, LEFT = '"state":"ready"', '"state":"disconnected"'
 # Redis is a slow way off, so that a join takes about a second and a silence
 # finds exits in each of its steps. The relay waits 2 s for an answer.
 REDIS_MS, SILENT, BETWEEN = 100, 2.2, 1.0
@@ -53,6 +56,8 @@ def fleet_module():
 def arguments(fleet):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("exits", nargs="+", metavar="VERSION=PROGRAM")
+    parser.add_argument("--relay-local-tickets", action="store_true",
+                        help="also count exits observed waiting on two sockets (Linux)")
     parser.add_argument("--each", type=int, default=20, help="exits of each version and transport")
     parser.add_argument("--moments", default="silence,stop,kill,revoke")
     parser.add_argument("--within", type=float, default=60, help="seconds for all to be back after a moment")
@@ -78,6 +83,7 @@ class Exits:
     """The exits of all versions, each a program of its own."""
 
     def __init__(self, fleet, chosen):
+        self.count_waiting = chosen.relay_local_tickets
         self.fleet = fleet
         self.places = []
         self.versions = len(chosen.exits)
@@ -125,6 +131,31 @@ upstream = "http://127.0.0.1:{place['origin_port']}"
             child.wait()
         self.running = []
 
+    def waiting(self):
+        """The exits that have opened their data socket and hear nothing on it.
+
+        A relay that asks Redis again keeps them there, and they say nothing of
+        it. Seen from outside: two sockets, and no word of having joined."""
+        if not self.count_waiting:
+            return set()
+        sockets = set()
+        for table in map(Path, ("/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6")):
+            if table.exists():
+                lines = table.read_text().splitlines()[1:]
+                sockets.update(f"socket:[{line.split()[9]}]" for line in lines)
+        found = set()
+        for *_, child, log in self.running:
+            text = log.read_text(errors="replace")
+            if text.rfind(JOINED) > text.rfind(LEFT):
+                continue
+            try:
+                held = [os.readlink(each) for each in Path(f"/proc/{child.pid}/fd").iterdir()]
+            except OSError:
+                continue
+            if len(sockets.intersection(held)) >= 2:
+                found.add(child.pid)
+        return found
+
     def answer(self):
         """How many exits answer when each is called once."""
         held = str(len(self.places) // len(TRANSPORTS))
@@ -135,16 +166,18 @@ upstream = "http://127.0.0.1:{place['origin_port']}"
 
 def moment(name, fleet, exits, within):
     """Start all exits while Redis falls silent again and again, and do `name` in the second silence."""
-    revoked = []
+    revoked, waited = [], set()
     starts = threading.Thread(target=exits.start, args=(name, 3 * (SILENT + BETWEEN)))
     starts.start()
     for turn in range(4):
         time.sleep(BETWEEN)
         fleet.redis.send_signal(signal.SIGSTOP)
         time.sleep(SILENT / 2)
+        waited |= exits.waiting()
         if turn == 1 and name in ("stop", "kill"):
             fleet.relay.send_signal(signal.SIGKILL if name == "kill" else signal.SIGTERM)
         time.sleep(SILENT / 2)
+        waited |= exits.waiting()
         fleet.redis.send_signal(signal.SIGCONT)
         if turn == 1 and name in ("stop", "kill"):
             fleet.relay.wait()
@@ -178,11 +211,13 @@ return 'done'
     for version, kind, index, device, child, log in exits.running:
         text = log.read_text(errors="replace")
         said[version]["caught"] += any(words in text for words in CAUGHT)
+        if exits.count_waiting:
+            said[version]["waited"] += child.pid in waited
         said[version]["tried again"] += text.count('"reconnecting"')
         if device not in revoked and child.poll() is not None:
             ended.append({"exit": f"{version} {kind} {index}", "last": text.strip().splitlines()[-1][-300:]})
     # A run in which nobody was caught proves nothing.
-    good = answered == wanted and not ended and all(each["caught"] for each in said.values())
+    good = answered == wanted and not ended and all(each["caught"] or each["waited"] for each in said.values())
     fleet.report("moment", what=name, good=good, exits=len(exits.places), revoked=len(revoked), answered=answered,
                  seconds=round(took, 1), versions=said, ended=len(ended), first_ended=ended[:3])
     exits.stop()

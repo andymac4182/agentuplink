@@ -6606,6 +6606,7 @@ impl RelayHandle {
             switch.watch(max_percent, options.shutdown.clone());
         }
         let actor = RelayActor {
+            local_tickets: cfg!(feature = "relay-local-tickets"),
             #[cfg(test)]
             dispatch_race_delay: None,
             options,
@@ -8000,7 +8001,11 @@ mod actor_lifecycle_state_tests {
     }
 }
 
+const TICKET_CHECK_PAUSE: Duration = Duration::from_millis(100);
+
 struct RelayActor {
+    // Fixed for the actor's lifetime. Cluster owner fencing is independent.
+    local_tickets: bool,
     options: RelayOptions,
     catalog: SharedCatalog,
     command_tx: mpsc::Sender<Command>,
@@ -9000,7 +9005,7 @@ impl RelayActor {
         let command_tx = self.command_tx.clone();
         let options = self.options.clone();
         let data_connection_id = wire::random_token();
-        let cluster_profile = options.cluster.is_some();
+        let issue_in_catalog = options.cluster.is_some() && !self.local_tickets;
         let cancel = self.options.shutdown.clone();
         let node_fence = Arc::clone(&self.node_fence);
         // Parked before the task exists, so a task aborted mid-claim with the
@@ -9077,7 +9082,7 @@ impl RelayActor {
                         ));
                     }
                 };
-                let ticket = if cluster_profile {
+                let ticket = if issue_in_catalog {
                     let expires_at = at
                         + ChronoDuration::from_std(wire::TICKET_TTL)
                             .map_err(|_| RelayError::Config("ticket TTL is invalid".into()))?;
@@ -9190,7 +9195,7 @@ impl RelayActor {
         let device_id = device.device_id;
         let tenant_id = device.tenant_id;
         let data_connection_id = wire::random_token();
-        let cluster_profile = options.cluster.is_some();
+        let issue_in_catalog = options.cluster.is_some() && !self.local_tickets;
         let cancel = self.options.shutdown.clone();
         let node_fence = Arc::clone(&self.node_fence);
         // Parked before the task exists, so a task aborted mid-claim with the
@@ -9254,7 +9259,7 @@ impl RelayActor {
                         ));
                     }
                 };
-                let ticket = if cluster_profile {
+                let ticket = if issue_in_catalog {
                     let expires_at = at
                         + ChronoDuration::from_std(wire::TICKET_TTL)
                             .map_err(|_| RelayError::Config("ticket TTL is invalid".into()))?;
@@ -9423,7 +9428,8 @@ impl RelayActor {
         };
         let welcome_message_id = wire::random_token();
         let cluster_profile = self.options.cluster.is_some();
-        if cluster_profile && catalog_ticket.is_none() {
+        let catalog_required = cluster_profile && !self.local_tickets;
+        if catalog_required && catalog_ticket.is_none() {
             let token = claim.token;
             if let Some(cleanup) = owner_cleanup.as_mut() {
                 cleanup.disarm();
@@ -9434,7 +9440,7 @@ impl RelayActor {
             )));
             return;
         }
-        if !cluster_profile && catalog_ticket.is_some() {
+        if !catalog_required && catalog_ticket.is_some() {
             let token = claim.token;
             if let Some(cleanup) = owner_cleanup.as_mut() {
                 cleanup.disarm();
@@ -9552,7 +9558,7 @@ impl RelayActor {
                     .unwrap_or_default(),
                 binding_digest: ticket_binding_digest,
                 locator_digest: ticket_locator_digest,
-                authority: if cluster_profile {
+                authority: if catalog_required {
                     TicketAuthority::Catalog
                 } else {
                     TicketAuthority::Relay
@@ -9932,7 +9938,7 @@ impl RelayActor {
         }) {
             return false;
         }
-        !ticket.is_catalog_backed()
+        (!self.local_tickets && !ticket.is_catalog_backed())
             || session.is_some_and(|session| session.owner_fencing.is_settled())
     }
 
@@ -9981,6 +9987,10 @@ impl RelayActor {
             return None;
         }
         let ticket = ticket.clone();
+        if self.local_tickets && !ticket.is_catalog_backed() {
+            self.check_ticket(ticket, path, response);
+            return None;
+        }
         let catalog = self.catalog.clone();
         let command_tx = self.command_tx.clone();
         let cancel = self.options.shutdown.clone();
@@ -10086,6 +10096,10 @@ impl RelayActor {
             return None;
         }
         let ticket = ticket.clone();
+        if self.local_tickets && !ticket.is_catalog_backed() {
+            self.check_ticket(ticket, DataPath::Forwarded, response);
+            return None;
+        }
         let catalog = self.catalog.clone();
         let command_tx = self.command_tx.clone();
         let cancel = self.options.shutdown.clone();
@@ -10131,6 +10145,75 @@ impl RelayActor {
             .await;
         });
         None
+    }
+
+    /// Ask Redis, in one read of one moment, whether the ticket's credential
+    /// and its session's owner lease still stand. That read is all of the
+    /// authority's part: the ticket itself is spent here, where it was made.
+    ///
+    /// Nothing was changed if no answer comes, so the read goes again, for as
+    /// long as the ticket lasts and the exit waits.
+    fn check_ticket(
+        &mut self,
+        ticket: Ticket,
+        path: DataPath,
+        response: oneshot::Sender<Result<DataRegistration, RelayError>>,
+    ) {
+        let catalog = self.catalog.clone();
+        let command_tx = self.command_tx.clone();
+        let cancel = self.options.shutdown.clone();
+        self.spawn_background(async move {
+            let device = tunnel_catalog::DeviceQuery {
+                tenant_id: ticket.tenant_id,
+                device_id: ticket.device_id,
+                spki_fingerprint: ticket.spki.clone(),
+            };
+            let mut pause = TICKET_CHECK_PAUSE;
+            // Bound both the backoff and each in-flight read, including the
+            // first one. A late Redis answer cannot extend a ticket's life.
+            let deadline = tokio::time::Instant::from_std(ticket.expires_at);
+            let check = async {
+                loop {
+                    match catalog.device_standing(&device, Utc::now()).await {
+                        Err(error)
+                            if error.is_no_answer()
+                                && Instant::now() + pause < ticket.expires_at
+                                && !response.is_closed()
+                                && !cancel.is_cancelled() =>
+                        {
+                            tokio::time::sleep(pause).await;
+                            if response.is_closed()
+                                || cancel.is_cancelled()
+                                || Instant::now() >= ticket.expires_at
+                            {
+                                break Err(error.to_string());
+                            }
+                            pause *= 2;
+                        }
+                        result => {
+                            break result
+                                .map(|standing| (standing.identity, standing.owner, None))
+                                .map_err(|error| error.to_string());
+                        }
+                    }
+                }
+            };
+            let result = tokio::time::timeout_at(deadline, check)
+                .await
+                .unwrap_or_else(|_| Err("ticket expired".into()));
+            send_background_command(
+                &cancel,
+                &command_tx,
+                Command::AttachResolved {
+                    spki: ticket.spki.clone(),
+                    ticket: Box::new(ticket),
+                    path,
+                    response,
+                    result: Box::new(result),
+                },
+            )
+            .await;
+        });
     }
 
     /// End a session whose first data socket was refused. The exit has done
@@ -10310,7 +10393,9 @@ impl RelayActor {
         {
             return Err(RelayError::Unauthorized);
         }
-        if ticket.is_catalog_backed() && !session.owner_fencing.is_acknowledged() {
+        if (ticket.is_catalog_backed() && !session.owner_fencing.is_acknowledged())
+            || (self.local_tickets && !session.owner_fencing.is_settled())
+        {
             return Err(RelayError::Unauthorized);
         }
         if !ticket.is_candidate() && session.data_tx().is_some() {
@@ -13971,9 +14056,10 @@ impl RelayActor {
         }) {
             return RotationStart::Failed(AUTHORITY_UNAVAILABLE);
         }
-        let started = if self
-            .session_for(key)
-            .is_some_and(|session| session.owner_fencing.is_cluster())
+        let started = if !self.local_tickets
+            && self
+                .session_for(key)
+                .is_some_and(|session| session.owner_fencing.is_cluster())
         {
             self.start_catalog_rotation(key, reply_to, reason, request)
         } else {
@@ -17977,7 +18063,7 @@ impl RelayActor {
         if remaining_ms == 0 {
             return;
         }
-        if session.owner_fencing.is_cluster() {
+        if !self.local_tickets && session.owner_fencing.is_cluster() {
             let purpose = DataAttachmentPurpose::Recovery {
                 episode_id: episode_id.clone(),
                 attempt_no,
@@ -27877,6 +27963,7 @@ mod stream_identity_tests {
         let (owner_backlog, owner_backlog_drain) =
             super::OwnerBacklog::new(super::CLEANUP_QUEUE_CAPACITY);
         let actor = RelayActor {
+            local_tickets: false,
             #[cfg(test)]
             dispatch_race_delay: None,
             options,

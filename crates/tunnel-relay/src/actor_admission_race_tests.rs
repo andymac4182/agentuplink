@@ -3,12 +3,17 @@
 //! EC-041 (a device data attachment presenting a one-use ticket races a
 //! control-plane generation change).
 //!
-//! Every scenario drives the real actor entry points with an explicit
+//! The race scenarios drive the real actor entry points with an explicit
 //! interleaving: no wall-clock sleeps, no timers and no background actor loop.
 //! Background attachment results are pulled from the actor mailbox and applied
 //! at the exact point the race requires, so each sub-invariant is proven
 //! against exact identities and counters rather than against timing.
 
+use super::{
+    TICKET_CHECK_PAUSE,
+    owner_write_tests::{LostReplyCatalog, OwnerReadMode},
+};
+use std::sync::atomic::Ordering;
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 use chrono::{DateTime, Duration, Utc};
@@ -1080,6 +1085,10 @@ impl CandidateFixture {
     /// An owner session with a prepared rotation attempt whose catalog-backed
     /// candidate ticket was issued through the production callback.
     async fn new(label: &str) -> Self {
+        Self::with_local_tickets(label, false).await
+    }
+
+    async fn with_local_tickets(label: &str, local: bool) -> Self {
         let (fixture, device_id, tenant_id, _tenant_b, spki, other_spki) = shared_device_fixture();
         let catalog = Arc::new(MemoryCatalog::new());
         catalog
@@ -1126,26 +1135,32 @@ impl CandidateFixture {
         let attempt = session_attempt(&key, &runtime::owner_id(&owner), label, 1);
         let now_ms = monotonic_millis();
         let mut rotation = test_rotation_runtime(now_ms, attempt.clone(), now_ms + 60_000);
-        rotation
-            .state
-            .prepare(attempt.clone(), now_ms)
-            .expect("prepare candidate attempt");
-        rotation.attempt_deadline_ms = rotation.state.status().deadline_ms;
-        rotation.old_connection_id = attempt.old_connection_id.clone();
+        actor.local_tickets = local;
         let binding_digest = runtime::attachment_binding_digest(
             &owner,
             attempt.new_generation,
             &attempt.new_connection_id,
             CANDIDATE_PURPOSE,
         );
-        rotation.pending_ticket = Some(Box::new(PendingCatalogTicket {
-            attempt: attempt.clone(),
-            purpose: DataAttachmentPurpose::RotationCandidate,
-            catalog_purpose: CANDIDATE_PURPOSE.to_owned(),
-            binding_digest: binding_digest.clone(),
-            reply_to: String::new(),
-            request: None,
-        }));
+        if local {
+            rotation.attempt = None;
+        } else {
+            rotation
+                .state
+                .prepare(attempt.clone(), now_ms)
+                .expect("prepare candidate attempt");
+            rotation.attempt_deadline_ms = rotation.state.status().deadline_ms;
+            rotation.old_connection_id = attempt.old_connection_id.clone();
+
+            rotation.pending_ticket = Some(Box::new(PendingCatalogTicket {
+                attempt: attempt.clone(),
+                purpose: DataAttachmentPurpose::RotationCandidate,
+                catalog_purpose: CANDIDATE_PURPOSE.to_owned(),
+                binding_digest: binding_digest.clone(),
+                reply_to: String::new(),
+                request: None,
+            }));
+        }
         let (data_tx, data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
         {
             let session = actor.sessions.get_mut(&key.scope()).expect("session");
@@ -1165,27 +1180,41 @@ impl CandidateFixture {
             });
             session.rotation = Some(rotation);
         }
-        let issued = catalog
-            .issue_attachment_ticket(&AttachmentTicketIssueRequest {
-                tenant_id,
-                device_id,
-                spki_fingerprint: spki.clone(),
-                owner: owner.clone(),
-                generation: attempt.new_generation,
-                connection_id: attempt.new_connection_id.clone(),
-                purpose: CANDIDATE_PURPOSE.to_owned(),
-                binding_digest,
-                expires_at: Utc::now() + Duration::seconds(10),
-            })
-            .await
-            .expect("issue candidate ticket");
-        actor
-            .finish_catalog_ticket(&key, &attempt, Ok(issued.clone()))
-            .await;
-        assert!(
-            actor.sessions.contains_key(&key.scope()),
-            "catalog ticket completion keeps the session live"
-        );
+        let (attempt, ticket) = if local {
+            let started = actor.start_rotation(&key, None, "policy_timer", None);
+            assert!(matches!(started, super::RotationStart::Started(_)));
+            let attempt = actor.sessions[&key.scope()]
+                .rotation
+                .as_ref()
+                .and_then(|rotation| rotation.attempt.clone())
+                .expect("the attempt");
+            let ticket = actor.tickets.keys().next().cloned().expect("its ticket");
+
+            (attempt, ticket)
+        } else {
+            let issued = catalog
+                .issue_attachment_ticket(&AttachmentTicketIssueRequest {
+                    tenant_id,
+                    device_id,
+                    spki_fingerprint: spki.clone(),
+                    owner: owner.clone(),
+                    generation: attempt.new_generation,
+                    connection_id: attempt.new_connection_id.clone(),
+                    purpose: CANDIDATE_PURPOSE.to_owned(),
+                    binding_digest,
+                    expires_at: Utc::now() + Duration::seconds(10),
+                })
+                .await
+                .expect("issue candidate ticket");
+            actor
+                .finish_catalog_ticket(&key, &attempt, Ok(issued.clone()))
+                .await;
+            assert!(
+                actor.sessions.contains_key(&key.scope()),
+                "catalog ticket completion keeps the session live"
+            );
+            (attempt, issued.ticket)
+        };
         let prepare_message_id = actor
             .sessions
             .get(&key.scope())
@@ -1204,7 +1233,7 @@ impl CandidateFixture {
             other_spki,
             owner,
             attempt,
-            ticket: issued.ticket,
+            ticket,
             prepare_message_id,
             tenant_id,
             device_id,
@@ -1220,7 +1249,8 @@ impl CandidateFixture {
         ));
         {
             let ticket = fixture.ticket_entry();
-            assert!(ticket.is_catalog_backed() && ticket.is_candidate() && !ticket.is_consuming());
+            assert_ne!(ticket.is_catalog_backed(), local);
+            assert!(ticket.is_candidate() && !ticket.is_consuming());
             assert_eq!(ticket.generation, fixture.attempt.new_generation);
             assert_eq!(ticket.connection_id, fixture.attempt.new_connection_id);
         }
@@ -1323,6 +1353,17 @@ impl CandidateFixture {
             ),
             "the one-use catalog record must not accept a second transition"
         );
+    }
+
+    /// A ticket that was used, or whose attempt or session ended, is gone.
+    fn assert_worthless(&mut self, ticket: &str) {
+        assert!(!self.actor.tickets.contains_key(ticket));
+        let mut again = self.present(self.device.clone(), &self.spki.clone(), ticket);
+        assert!(matches!(
+            again.try_recv(),
+            Ok(Err(RelayError::Unauthorized))
+        ));
+        self.assert_no_pending_mailbox_work();
     }
 
     /// Counters that a losing or stale presentation must never move.
@@ -2282,4 +2323,141 @@ async fn an_exit_that_waits_for_its_first_data_socket_hears_only_the_close() {
         actor.close_session(&key, reason).await;
         assert_eq!(last_words(&mut control), ["close"], "{reason}");
     }
+}
+
+/// A fixture whose owner reads can be steered.
+async fn steered(label: &str, mode: OwnerReadMode) -> (CandidateFixture, Arc<LostReplyCatalog>) {
+    let mut fixture = CandidateFixture::with_local_tickets(label, true).await;
+    let catalog = Arc::new(LostReplyCatalog::over((*fixture.catalog).clone()));
+    catalog.set_owner_read(mode);
+    fixture.actor.catalog = catalog.clone();
+    (fixture, catalog)
+}
+
+/// M6-C980: the read of the credential and the lease changes nothing, so a
+/// Redis that is silent for a moment costs the exit a wait and not its session.
+#[tokio::test]
+async fn a_ticket_check_without_an_answer_is_asked_again_and_the_ticket_works_once() {
+    let (mut fixture, catalog) = steered("silent-check", OwnerReadMode::TimeOut).await;
+    let (device, spki, ticket) = (
+        fixture.device.clone(),
+        fixture.spki.clone(),
+        fixture.ticket.clone(),
+    );
+    let waiting = fixture.present(device.clone(), &spki, &ticket);
+    let asked_again = async {
+        while catalog.current_owner_calls.load(Ordering::Acquire) < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), asked_again)
+        .await
+        .expect("it is asked again");
+    // It is being spent, so nobody else can present it meanwhile.
+    assert!(fixture.ticket_entry().is_consuming());
+    let second = fixture.present(device, &spki, &ticket);
+    assert!(matches!(
+        second.await.unwrap(),
+        Err(RelayError::Unauthorized)
+    ));
+
+    catalog.set_owner_read(OwnerReadMode::Authoritative);
+    fixture.apply_next_attach_result().await;
+    let carrier = waiting.await.unwrap().expect("it attaches").carrier;
+    assert_eq!(carrier.connection_id, fixture.attempt.new_connection_id);
+    fixture.assert_worthless(&ticket);
+}
+
+#[tokio::test]
+async fn a_ticket_check_without_an_answer_ends_with_its_ticket() {
+    let (mut fixture, _catalog) = steered("silent-to-the-end", OwnerReadMode::TimeOut).await;
+    let ticket = fixture.ticket.clone();
+    let left = std::time::Duration::from_millis(250);
+    let started = Instant::now();
+    fixture.actor.tickets.get_mut(&ticket).unwrap().expires_at = started + left;
+    let refused = fixture.present(fixture.device.clone(), &fixture.spki.clone(), &ticket);
+    fixture.apply_next_attach_result().await;
+    // One more try at 100 ms; the next would come too late.
+    assert!(started.elapsed() >= TICKET_CHECK_PAUSE);
+    assert!(matches!(
+        refused.await.unwrap(),
+        Err(RelayError::Unauthorized)
+    ));
+    fixture.assert_worthless(&ticket);
+}
+
+/// Nobody waits any more, so nothing is asked any more.
+#[tokio::test]
+async fn a_ticket_check_ends_when_the_exit_has_gone() {
+    let (mut fixture, catalog) = steered("gone", OwnerReadMode::TimeOut).await;
+    let ticket = fixture.ticket.clone();
+    drop(fixture.present(fixture.device.clone(), &fixture.spki.clone(), &ticket));
+    fixture.apply_next_attach_result().await;
+    assert_eq!(catalog.current_owner_calls.load(Ordering::Acquire), 1);
+    assert!(fixture.rotation().candidate.is_none());
+}
+
+#[tokio::test]
+async fn a_ticket_is_worthless_without_the_credential_or_the_lease() {
+    for (label, mode) in [
+        ("garbled", OwnerReadMode::Garbled),
+        ("no owner", OwnerReadMode::Absent),
+        ("revoked", OwnerReadMode::Authoritative),
+    ] {
+        let (mut fixture, catalog) = steered(label, mode).await;
+        if mode == OwnerReadMode::Authoritative {
+            fixture
+                .catalog
+                .revoke_device(fixture.tenant_id, fixture.device_id, Utc::now())
+                .await
+                .expect("revoke");
+        }
+        let ticket = fixture.ticket.clone();
+        let refused = fixture.present(fixture.device.clone(), &fixture.spki.clone(), &ticket);
+        fixture.apply_next_attach_result().await;
+        assert!(
+            matches!(refused.await.unwrap(), Err(RelayError::Unauthorized)),
+            "{label}"
+        );
+        // An answer is not asked for twice.
+        let asked = catalog.current_owner_calls.load(Ordering::Acquire);
+        assert_eq!(asked, 1, "{label}");
+        assert!(fixture.rotation().candidate.is_none(), "{label}");
+        assert!(drain_control(&mut fixture.control.rx).is_empty(), "{label}");
+    }
+}
+
+/// The same device at the same time in another relay, or in this one after a
+/// restart: the ticket is known nowhere but where it was made.
+#[tokio::test]
+async fn a_ticket_works_only_in_the_relay_that_made_it() {
+    let made = CandidateFixture::with_local_tickets("made-here", true).await;
+    let mut elsewhere = CandidateFixture::with_local_tickets("elsewhere", true).await;
+    assert_eq!(made.device.device_id, elsewhere.device.device_id);
+    assert_eq!(made.spki, elsewhere.spki);
+    elsewhere.assert_worthless(&made.ticket);
+    assert!(!elsewhere.ticket_entry().is_consuming());
+}
+
+#[tokio::test]
+async fn a_slow_retry_cannot_outlive_the_ticket() {
+    let (mut fixture, catalog) = steered("late-answer", OwnerReadMode::StallRetry).await;
+    let ticket = fixture.ticket.clone();
+    let deadline = Instant::now() + std::time::Duration::from_millis(400);
+    fixture.actor.tickets.get_mut(&ticket).unwrap().expires_at = deadline;
+    let refused = fixture.present(fixture.device.clone(), &fixture.spki.clone(), &ticket);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        fixture.apply_next_attach_result(),
+    )
+    .await
+    .expect("expiry interrupts the five-second second read");
+    assert!(Instant::now() >= deadline);
+    assert_eq!(catalog.current_owner_calls.load(Ordering::Acquire), 2);
+    assert!(matches!(
+        refused.await.unwrap(),
+        Err(RelayError::Unauthorized)
+    ));
+    assert!(fixture.rotation().candidate.is_none());
+    fixture.assert_worthless(&ticket);
 }

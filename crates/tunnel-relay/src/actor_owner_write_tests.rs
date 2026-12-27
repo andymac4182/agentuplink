@@ -40,7 +40,7 @@ use super::{
 const OWNER_LEASE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OwnerReadMode {
+pub(super) enum OwnerReadMode {
     /// Answer from the real memory catalog.
     Authoritative,
     /// The read itself fails (authority unreachable).
@@ -51,6 +51,7 @@ enum OwnerReadMode {
     Absent,
     /// The read gets no answer in time.
     TimeOut,
+    StallRetry,
 }
 
 impl OwnerReadMode {
@@ -61,6 +62,7 @@ impl OwnerReadMode {
             Self::Garbled,
             Self::Absent,
             Self::TimeOut,
+            Self::StallRetry,
         ]
         .into_iter()
         .find(|mode| *mode as u8 == value)
@@ -71,14 +73,14 @@ impl OwnerReadMode {
 /// A memory catalog whose owner renewal can lose its reply after committing
 /// and whose owner read can be steered, with every owner-affecting call
 /// counted so replay is observable.
-struct LostReplyCatalog {
+pub(super) struct LostReplyCatalog {
     inner: MemoryCatalog,
     lose_renew_reply: AtomicBool,
     /// The next claims commit and report an unknown outcome.
     lose_claim_replies: AtomicUsize,
     claim_calls: AtomicUsize,
     renew_calls: AtomicUsize,
-    current_owner_calls: AtomicUsize,
+    pub(super) current_owner_calls: AtomicUsize,
     /// An [`OwnerReadMode`] discriminant.
     owner_read: AtomicU8,
     /// The authority is away for owner releases: each one fails.
@@ -102,8 +104,12 @@ struct LostReplyCatalog {
 
 impl LostReplyCatalog {
     fn new() -> Self {
+        Self::over(MemoryCatalog::new())
+    }
+
+    pub(super) fn over(inner: MemoryCatalog) -> Self {
         Self {
-            inner: MemoryCatalog::new(),
+            inner,
             lose_renew_reply: AtomicBool::new(false),
             lose_claim_replies: AtomicUsize::new(0),
             claim_calls: AtomicUsize::new(0),
@@ -123,7 +129,7 @@ impl LostReplyCatalog {
         }
     }
 
-    fn set_owner_read(&self, mode: OwnerReadMode) {
+    pub(super) fn set_owner_read(&self, mode: OwnerReadMode) {
         self.owner_read.store(mode as u8, Ordering::Release);
     }
 }
@@ -337,7 +343,7 @@ impl Catalog for LostReplyCatalog {
         device_id: Uuid,
         at: DateTime<Utc>,
     ) -> Result<Option<OwnerClaim>, CatalogError> {
-        self.current_owner_calls.fetch_add(1, Ordering::AcqRel);
+        let prior = self.current_owner_calls.fetch_add(1, Ordering::AcqRel);
         let mode = OwnerReadMode::from_discriminant(self.owner_read.load(Ordering::Acquire));
         match mode {
             OwnerReadMode::Authoritative => {
@@ -348,7 +354,11 @@ impl Catalog for LostReplyCatalog {
             )),
             OwnerReadMode::Garbled => Err(CatalogError::Serialization("not an owner".into())),
             OwnerReadMode::Absent => Ok(None),
-            OwnerReadMode::TimeOut => Err(CatalogError::Database(
+            OwnerReadMode::StallRetry if prior > 0 => {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                self.inner.current_owner(tenant_id, device_id, at).await
+            }
+            OwnerReadMode::TimeOut | OwnerReadMode::StallRetry => Err(CatalogError::Database(
                 std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
             )),
         }
