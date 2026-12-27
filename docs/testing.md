@@ -1019,6 +1019,33 @@ Property tests generate event sequences with reordered, repeated, and dropped ev
 
 Use reproducible seeds and preserve minimized failing event traces. Add a regression case for each discovered failure rather than relying on a longer random run alone.
 
+### Shared Redis driver schedules
+
+The [driver tests](../crates/redis-transport/src/shared/schedules.rs) poll the
+real queue, driver and duplex socket with Tokio time paused. The
+[shared connection suite](../crates/redis-transport/tests/shared.rs) also
+exercises the public client with the ordinary library build. Run from the
+root with Rust 1.100.1 and a fresh, dedicated `CARGO_TARGET_DIR`.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
+export CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1
+cargo --locked fmt -p redis-transport -- --check
+cargo clippy --locked -j 1 -p redis-transport --all-targets -- -D warnings
+cargo test --locked -j 1 -p redis-transport --lib shared::schedules
+cargo test --locked -j 1 -p redis-transport
+```
+
+- **AU-REDIS-DRIVER-01** keeps one request unanswered. A second runtime
+  submits and cancels C after the driver stops receiving mail and before
+  it clears B's notification. On `9fc1ca3f` with the test added, the next
+  collection left a caller asleep. The regression checks the wake, exact
+  reuse of two commands and 28 bytes, refusal of an extra admission and
+  the wire order. A cancelled drain must still close the connection.
+
+These component checks leave the relay setting off by default. Formal
+correspondence, wider network acceptance and hosted CI remain separate.
+
 ## Frame parsing and transport conformance
 
 Give the frame codec independent tests before introducing real sockets. Test round trips, negotiated versions, unknown frame kinds, malformed lengths, truncated payloads, invalid encoding, duplicate identifiers, sequence violations, binary payloads, and configured maximum sizes. Parsing must reject oversized input before allocating according to an attacker-supplied length.

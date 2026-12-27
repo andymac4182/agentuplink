@@ -529,6 +529,8 @@ struct Driver<S> {
     /// How the connection ended.
     ended: Option<Result<(), Kind>>,
     drained: VecDeque<Box<Parcel>>,
+    #[cfg(test)]
+    before_sweep: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// What a connection reads into at first, and a busy one.
@@ -580,6 +582,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             ending: false,
             ended: None,
             drained: VecDeque::new(),
+            #[cfg(test)]
+            before_sweep: None,
         }
     }
 
@@ -621,6 +625,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     /// Take what callers have put into the mailbox.
     fn collect(&mut self, context: &mut Context<'_>) {
         let mut left = false;
+        let mut freed = 0;
         while !self.ending {
             match self
                 .mailbox
@@ -635,6 +640,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                     left = true;
                     continue;
                 };
+                // Its cancellation may have shared an earlier notification
+                // after that poll stopped receiving but before left.hear().
+                // Drain markers still close the connection if their caller left.
+                if parcel.commands > 0 && parcel.abandoned() {
+                    freed += Taken::share(parcel.commands, parcel.bytes.len());
+                    continue;
+                }
                 if self.earliest.is_none_or(|due| parcel.deadline < due) {
                     self.earliest = Some(parcel.deadline);
                 }
@@ -648,8 +660,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             }
         }
         if left {
+            #[cfg(test)]
+            if let Some(hook) = self.before_sweep.take() {
+                hook();
+            }
             self.room.left.hear();
-            let mut freed = 0;
             self.waiting.retain(|parcel| {
                 let stays = !parcel.abandoned();
                 if !stays {
@@ -657,9 +672,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 }
                 stays
             });
-            if freed > 0 {
-                self.room.leave(freed);
-            }
+        }
+        if freed > 0 {
+            self.room.leave(freed);
         }
     }
 
@@ -1056,6 +1071,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Future for Driver<S> {
 fn poll_last<T>(mailbox: &mut UnboundedReceiver<T>, context: &mut Context<'_>) -> Poll<Option<T>> {
     mailbox.poll_recv(context)
 }
+
+#[cfg(test)]
+mod schedules;
 
 #[cfg(test)]
 mod tests {
