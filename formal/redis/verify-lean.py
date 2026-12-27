@@ -15,7 +15,8 @@ THEOREMS = {
     "Reuse": "withdrawHint staleHarmless drainBlocksReuse noReadmission",
     "Wire": (
         "expiryPreservesDebt appendAssoc appendEmpty enqueue oneStep fifo closed "
-        "unasked drainHead lateCannotReachNext"
+        "unasked drainHead lateCannotReachNext expireLess expireAll addOwner balance "
+        "deliveryBound atMostOnce noLateDelivery"
     ),
     "Script": "doneSilent sourceOnce exactFallback neverRetryUnknown",
 }
