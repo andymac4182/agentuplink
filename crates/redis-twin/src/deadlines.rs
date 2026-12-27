@@ -145,9 +145,13 @@ impl<T> Deadlines<T> {
             self.slots[after].before = before;
         } else {
             self.tail = before;
-        }
-        if self.head == NONE {
-            self.latest = None;
+            if before == NONE {
+                self.latest = None;
+            } else if self.slots[before].heap_pos == NONE {
+                // A surviving FIFO deadline covers every entry before it.
+                // An early heap entry cannot provide that upper bound.
+                self.latest = Some(self.slots[before].at);
+            }
         }
         if pos != NONE {
             self.early.swap_remove(pos);
@@ -213,6 +217,50 @@ mod tests {
                 assert_eq!(timers.remove(id), n);
             }
         }
+    }
+
+    #[test]
+    fn cancelling_the_latest_deadline_restores_ordered_insertion() {
+        let start = Instant::now();
+        let mut timers = Deadlines::new();
+        let first = timers.push(start, 0);
+        let cancelled = timers.push(start + Duration::from_secs(60), 99);
+        timers.disarm(cancelled);
+        // A dispatched caller has gone away, but its wire reply is still due.
+        assert_eq!(*timers.get(cancelled), 99);
+        for n in 1..=64 {
+            timers.push(start + Duration::from_millis(n), n);
+        }
+        assert_eq!(timers.early.capacity(), 0);
+        assert_eq!(timers.remove(first), 0);
+        assert_eq!(timers.remove(cancelled), 99);
+        for n in 1..=64 {
+            let id = timers.front().unwrap();
+            assert_eq!(timers.next(), Some(start + Duration::from_millis(n)));
+            assert_eq!(timers.remove(id), n);
+        }
+        assert_eq!(timers.next(), None);
+        let reused = timers.push(start, 100);
+        assert_eq!(timers.remove(reused), 100);
+        assert_eq!(timers.early.capacity(), 0);
+    }
+
+    #[test]
+    fn an_early_predecessor_must_not_hide_another_early_deadline() {
+        let start = Instant::now();
+        let mut timers = Deadlines::new();
+        let first = timers.push(start + Duration::from_millis(100), 1);
+        let early = timers.push(start + Duration::from_millis(5), 2);
+        let tail = timers.push(start + Duration::from_secs(20), 3);
+        assert_eq!(timers.remove(tail), 3);
+        let at = start + Duration::from_millis(7);
+        let next = timers.push(at, 4);
+        assert_eq!(timers.remove(early), 2);
+        assert_eq!(timers.due(at), Some(next));
+        assert_eq!(timers.remove(next), 4);
+        assert_eq!(timers.due(at), None);
+        assert_eq!(timers.remove(first), 1);
+        assert_eq!(timers.next(), None);
     }
 
     #[test]

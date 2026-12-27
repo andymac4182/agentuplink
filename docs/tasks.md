@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T14:14:23+10:00
+Last updated: 2026-12-27T14:46:07+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5765,3 +5765,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T14:11:02+10:00 | PERF-04 | body framing | Codex reproduced premature EOF after an empty HTTP/3 DATA frame with delayed bytes, a long burst and a real loopback upload. Request and response reads now skip empty DATA inside the existing 64-step decoder budget. Header and control frame readers retain their original sequence checks. All 269 isolated h3 tests passed including the new bidirectional exchange, plus warm and distant peer probes with simulated RTTs from 0 to 200 ms. |
 | 2026-12-27T14:14:23+10:00 | PERF-04 | link selection | Codex split primary and secondary dial slots, alternated completion polling, reused owned destination names and found the lowest free link with a 2,048-bit stack bitmap. A full 2,048-link selector took 24.08 vs 36.75 µs against the 512-bit candidate, with no heap allocations. One ready secondary took 67.9 vs 63.7 ns. Wider sparse pools keep the bounded fallback. Includes cancellation, name and address isolation, and retirement cases. |
 | 2026-12-27T14:14:23+10:00 | PERF-04 | readiness | A secondary handle now probes link zero for first-link readiness. Spreading rejects a one-stream budget because it reserves probe room. Ordinary one-stream connections remain valid. Focused peer tests, including retained chunks, carriers, liveness, stalls and the benchmark, passed 192 cases with 5 manual cases skipped. The two delayed echo probes passed separately. |
+| 2026-12-27T14:46:07+10:00 | PERF-05 | cancelled tail | Redis Twin was keeping the cutoff of a disarmed far-future tail, pushing later ordered deadlines into the early heap. Restore the timestamp of a surviving normal tail only. A heap predecessor may be earlier than another deadline. The regression failed before the change with 64 heap slots instead of zero. Release tests passed for 132 unit, one integration, two docs and two disposable Redis cases. The heap and CPU budget suites passed 10 and 8 tests, including their negative controls. A separate deadline index fixture with 512 ordered followers reduced first-use requested bytes from 8,160 to zero and instructions per follower from 569 to 158. Reverse order and active long deadlines still used the heap. These are local index measurements. The full workspace check is pending. |
