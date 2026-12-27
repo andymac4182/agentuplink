@@ -1094,6 +1094,38 @@ not close AU-FORMAL-01. The existing [word tests](../crates/redis-transport/loom
 assume both callers are visible to the sweep and check hand-off without
 a competing withdrawal. Wider network acceptance and hosted CI remain separate.
 
+### Shared Redis drain schedules
+
+Use the [client checks above](#shared-redis-driver-schedules) and this
+filter for the paused-clock [driver schedules](../crates/redis-transport/src/shared/schedules.rs)
+and [public client cases](../crates/redis-transport/tests/shared.rs).
+
+```sh
+cargo test --locked -j 1 -p redis-transport --lib --test shared --no-fail-fast -- drain
+```
+
+**AU-REDIS-DRIVER-04** orders commands by publication in the driver's
+FIFO mailbox. The first polled drain closes admission. A command that
+already reserved space can still race the first drain notice. A command
+ahead of that notice remains eligible under its own deadline and the
+drain deadline. A command behind it fails at the queue with `Sent::No`.
+No drain writes a Redis command.
+
+At `d9e25628` with the regressions added, one surviving caller and 1,024
+cancelled callers left 1,025 messages behind an unanswered `INCR`. A
+second drain after collection and a drain interrupted by driver loss
+both returned success. A late publication sent 35 bytes instead of the
+14-byte `PING` alone.
+
+The driver now retains one deadline, at most one pending drain notice
+and one final result. Waits live in the callers' futures. Cancellation
+keeps the earliest deadline in force, even if the driver already collected
+the notice. The tests check one queued notice, 49 ms still pending and
+expiry at 50 ms, a wake for a shorter 20 ms deadline after collection,
+and a shared error after driver loss. After an in-flight write and the
+first drain both lose their callers, eight other drains and `ended()`
+must wait for the reply. A later drain observes the recorded result.
+
 ## Frame parsing and transport conformance
 
 Give the frame codec independent tests before introducing real sockets. Test round trips, negotiated versions, unknown frame kinds, malformed lengths, truncated payloads, invalid encoding, duplicate identifiers, sequence violations, binary payloads, and configured maximum sizes. Parsing must reject oversized input before allocating according to an attacker-supplied length.

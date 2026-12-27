@@ -333,3 +333,132 @@ async fn driver_loss_after_dispatch_before_write_is_ambiguous_only_for_the_claim
     );
     assert_eq!(ready_now(peer.read(&mut [0])).unwrap(), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn drain_cancelled_wave_is_bounded_and_keeps_the_earliest_cutoff() {
+    let (shared, mut driver, mut peer) = fixture(SharedConfig {
+        queue_commands: 1,
+        ..SharedConfig::default()
+    });
+    let now = Instant::now();
+    let far = now + Duration::from_secs(60);
+    let mut write = pin!(shared.run(Request::new("INCR").arg("k"), far));
+    assert!(poll_once(write.as_mut()).is_pending());
+    assert!(poll_once(Pin::new(&mut driver)).is_pending());
+    expect_wire(&mut peer, &[INCR]);
+
+    // Each suspended caller goes away before the next one arrives. Only
+    // the driver can finish the drain, and it hasn't run since the write.
+    let mut survivor = pin!(shared.drain(far));
+    assert!(poll_once(survivor.as_mut()).is_pending());
+    for ms in (50..562).rev().chain(51..563) {
+        let mut drain = pin!(shared.drain(now + Duration::from_millis(ms)));
+        assert!(poll_once(drain.as_mut()).is_pending());
+    }
+    let retained = driver.mailbox.len();
+    assert_eq!(retained, 1, "only the cutoff belongs in the mailbox");
+    assert!(poll_once(Pin::new(&mut driver)).is_pending());
+    assert!(driver.mailbox.is_empty());
+    tokio::time::advance(Duration::from_millis(49)).await;
+    assert!(poll_once(Pin::new(&mut driver)).is_pending());
+    assert!(poll_once(survivor.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    ready_now(&mut driver);
+    assert_eq!(
+        ready_now(survivor),
+        Err(Error::unsent(Kind::TimedOut, Stage::Reply))
+    );
+    assert_eq!(
+        ready_now(write).unwrap_err(),
+        Error::unanswered(Kind::TimedOut)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_joiner_can_shorten_an_active_drain_even_if_it_leaves() {
+    let (shared, mut driver, mut peer) = fixture(SharedConfig::default());
+    let now = Instant::now();
+    let far = now + Duration::from_secs(60);
+    let mut write = pin!(shared.run(Request::new("INCR").arg("k"), far));
+    assert!(poll_once(write.as_mut()).is_pending());
+    let mut first = pin!(shared.drain(far));
+    assert!(poll_once(first.as_mut()).is_pending());
+    let wake = Arc::new(Woken(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&wake));
+    assert!(
+        Pin::new(&mut driver)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    expect_wire(&mut peer, &[INCR]);
+    {
+        let mut early = pin!(shared.drain(now + Duration::from_millis(20)));
+        assert!(
+            poll_once(early.as_mut()).is_pending(),
+            "unanswered write reported drained"
+        );
+    }
+    assert!(
+        wake.0.load(Ordering::Acquire),
+        "the driver must rearm its timer"
+    );
+    let mut last = pin!(shared.drain(far));
+    assert!(poll_once(last.as_mut()).is_pending());
+    assert!(poll_once(Pin::new(&mut driver)).is_pending());
+    tokio::time::advance(Duration::from_millis(20)).await;
+    ready_now(&mut driver);
+    let timeout = Err(Error::unsent(Kind::TimedOut, Stage::Reply));
+    assert_eq!(ready_now(first), timeout);
+    assert_eq!(ready_now(last), timeout);
+    assert_eq!(ready_now(shared.drain(far)), timeout);
+    assert_eq!(
+        ready_now(write).unwrap_err(),
+        Error::unanswered(Kind::TimedOut)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_driver_drop_cannot_confirm_a_pending_write() {
+    let (shared, mut driver, mut peer) = fixture(SharedConfig::default());
+    let far = Instant::now() + Duration::from_secs(60);
+    let mut write = pin!(shared.run(Request::new("INCR").arg("k"), far));
+    assert!(poll_once(write.as_mut()).is_pending());
+    assert!(poll_once(Pin::new(&mut driver)).is_pending());
+    expect_wire(&mut peer, &[INCR]);
+    let mut drain = pin!(shared.drain(far));
+    assert!(poll_once(drain.as_mut()).is_pending());
+    drop(driver);
+    assert_eq!(
+        ready_now(write).unwrap_err(),
+        Error::unanswered(Kind::Closed)
+    );
+    let closed = Err(Error::unsent(Kind::Closed, Stage::Reply));
+    assert_eq!(ready_now(drain), closed);
+    assert_eq!(ready_now(shared.drain(far)), closed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_orders_commands_by_publication_not_reservation() {
+    let (shared, mut driver, mut peer) = fixture(SharedConfig::default());
+    let far = Instant::now() + Duration::from_secs(60);
+    let mut accepted = pin!(shared.run(Request::new("PING"), far));
+    assert!(poll_once(accepted.as_mut()).is_pending());
+    // Stop a second run between Room::enter and mailbox.send.
+    let mut caller = Request::new("INCR").arg("k").close().unwrap();
+    let parcel = caller.hand_over(far).unwrap();
+    ready_now(shared.room.enter(parcel.commands, parcel.bytes.len(), far)).unwrap();
+    let mut drain = pin!(shared.drain(far));
+    assert!(poll_once(drain.as_mut()).is_pending());
+    assert!(shared.mailbox.send(Mail::Command(parcel)).is_ok());
+    assert!(poll_once(Pin::new(&mut driver)).is_pending());
+    expect_wire(&mut peer, &[PING]);
+    assert_eq!(
+        ready_now(caller.come_back()).unwrap().outcome,
+        Err(Error::unsent(Kind::Closed, Stage::Queue))
+    );
+    assert!(!caller.had_left());
+    ready_now(peer.write_all(b"+PONG\r\n")).unwrap();
+    ready_now(&mut driver);
+    assert!(ready_now(accepted).is_ok());
+    assert_eq!(ready_now(drain), Ok(()));
+}

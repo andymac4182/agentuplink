@@ -24,7 +24,7 @@ use std::{
     future::Future,
     pin::{Pin, pin},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
     task::{Context, Poll, ready},
@@ -100,8 +100,12 @@ pub struct Script<'a> {
     pub hash: &'a str,
 }
 
-/// A request for the task, or word that the caller of an earlier one left.
-type Mail = Option<Box<Parcel>>;
+/// Commands spend queue credit. At most one of each notice can be pending.
+enum Mail {
+    Command(Box<Parcel>),
+    Sweep,
+    Drain,
+}
 
 /// One verified connection, shared by all clones of this handle.
 ///
@@ -172,8 +176,8 @@ impl Shared {
             caller.keep();
             return Err(error);
         }
-        if let Err(refused) = self.mailbox.send(Some(parcel)) {
-            if let Some(parcel) = refused.0 {
+        if let Err(refused) = self.mailbox.send(Mail::Command(parcel)) {
+            if let Mail::Command(parcel) = refused.0 {
                 // The receiver closed between admission and publication.
                 self.room.leave(Taken::share(commands, parcel.bytes.len()));
                 caller.put_back(parcel);
@@ -238,11 +242,11 @@ impl Shared {
         }
     }
 
-    /// Whether the connection is of no more use: it ended, or Redis has been
-    /// silent on it for nearly too long.  One that is only slow is neither.
+    /// Whether the connection is draining, ended or nearly too long silent.
     #[must_use]
     pub fn is_lost(&self) -> bool {
-        self.mailbox.is_closed()
+        self.room.closed.load(Ordering::Acquire) != 0
+            || self.mailbox.is_closed()
             || self
                 .room
                 .silent_for()
@@ -257,27 +261,28 @@ impl Shared {
 
     /// Wait until the connection has ended, for whatever reason.
     pub async fn ended(&self) {
-        self.mailbox.closed().await;
+        let _ = self.room.result().await;
     }
 
-    /// Take no more commands, from any clone, and end the connection when all
-    /// it has taken are answered.  At the deadline it ends at once.
+    /// Stop admission on all clones and wait for the connection to finish.
+    ///
+    /// The first drain notice in mailbox order is the cutoff. Commands
+    /// published before it can still run. A caller that reserved room but
+    /// publishes after it gets a queue error without sending anything.
+    ///
+    /// All drains share the earliest deadline and the same final result.
+    /// Dropping a polled drain withdraws only that caller's wait. Success
+    /// requires all dispatched requests to have received their replies,
+    /// including those whose callers left.
     pub async fn drain(&self, deadline: Instant) -> Result<(), Error> {
         self.room.close(false);
-        let end = Request::end().and_then(|mut caller| {
-            let parcel = caller.hand_over(deadline)?;
-            Some((caller, parcel))
-        });
-        let Some((mut caller, parcel)) = end else {
-            return Ok(());
-        };
-        if self.mailbox.send(Some(parcel)).is_err() {
-            return Ok(());
+        if self.room.shorten(deadline) {
+            let _ = self.mailbox.send(Mail::Drain);
         }
-        match caller.come_back().await {
-            Some(parcel) => std::mem::replace(&mut parcel.outcome, Ok(())),
-            None => Ok(()),
-        }
+        self.room
+            .result()
+            .await
+            .map_err(|kind| Error::unsent(kind, Stage::Reply))
     }
 }
 
@@ -297,7 +302,7 @@ impl Drop for Waits<'_> {
         // Close the return channel before asking the driver to sweep.
         drop(caller);
         if waited && self.shared.room.left.tell() {
-            let _ = self.shared.mailbox.send(None);
+            let _ = self.shared.mailbox.send(Mail::Sweep);
         }
     }
 }
@@ -324,6 +329,12 @@ struct Room {
     origin: Instant,
     /// Milliseconds after `origin` since when Redis owes an answer, plus one.
     silent: AtomicU64,
+    /// Earliest drain deadline in nanoseconds after `origin`, plus one.
+    /// MAX before the first drain, zero once the driver seals the result.
+    drain: AtomicU64,
+    drain_notice: Left,
+    outcome: OnceLock<Result<(), Kind>>,
+    finished: Notify,
 }
 
 impl Room {
@@ -336,6 +347,42 @@ impl Room {
             left: Left::new(),
             origin: Instant::now(),
             silent: AtomicU64::new(0),
+            drain: AtomicU64::new(u64::MAX),
+            drain_notice: Left::new(),
+            outcome: OnceLock::new(),
+            finished: Notify::new(),
+        }
+    }
+
+    /// Only an earlier deadline needs to wake the driver. A pending notice
+    /// covers all changes through the driver's matching hear().
+    fn shorten(&self, deadline: Instant) -> bool {
+        let after = deadline.saturating_duration_since(self.origin).as_nanos();
+        let due = after.min(u128::from(u64::MAX - 2)) as u64 + 1;
+        self.drain.fetch_min(due, Ordering::AcqRel) > due && self.drain_notice.tell()
+    }
+
+    fn drain_deadline(&self) -> Option<Instant> {
+        match self.drain.load(Ordering::Acquire) {
+            0 | u64::MAX => None,
+            due => Some(self.origin + Duration::from_nanos(due - 1)),
+        }
+    }
+
+    fn finish(&self, result: Result<(), Kind>) {
+        if self.drain.swap(0, Ordering::AcqRel) != 0 {
+            let _ = self.outcome.set(result);
+            self.finished.notify_waiters();
+        }
+    }
+
+    async fn result(&self) -> Result<(), Kind> {
+        loop {
+            let finished = self.finished.notified();
+            if let Some(result) = self.outcome.get() {
+                return result.clone();
+            }
+            finished.await;
         }
     }
 
@@ -528,11 +575,10 @@ struct Driver<S> {
     earliest: Option<Instant>,
     timer: Pin<Box<Sleep>>,
     armed: Option<Instant>,
-    /// Nothing more comes, and who wants to know when all is done.
+    /// No more commands can join the waiting queue.
     ending: bool,
     /// How the connection ended.
     ended: Option<Result<(), Kind>>,
-    drained: VecDeque<Box<Parcel>>,
     #[cfg(test)]
     before_sweep: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
@@ -587,7 +633,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             armed: None,
             ending: false,
             ended: None,
-            drained: VecDeque::new(),
             #[cfg(test)]
             before_sweep: None,
             #[cfg(test)]
@@ -634,37 +679,47 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     fn collect(&mut self, context: &mut Context<'_>) {
         let mut left = false;
         let mut freed = 0;
-        while !self.ending {
+        loop {
             match self
                 .mailbox
                 .poll_recv_many(context, &mut self.arrived, ARRIVED)
             {
-                Poll::Ready(0) => self.ending = true,
+                Poll::Ready(0) => {
+                    self.ending = true;
+                    break;
+                }
                 Poll::Ready(_) => {}
                 Poll::Pending => break,
             }
             for mail in self.arrived.drain(..) {
-                let Some(parcel) = mail else {
-                    left = true;
-                    continue;
+                let parcel = match mail {
+                    Mail::Sweep => {
+                        left = true;
+                        continue;
+                    }
+                    Mail::Drain => {
+                        // Keep receiving so an earlier deadline can wake us.
+                        self.ending = true;
+                        self.room.drain_notice.hear();
+                        continue;
+                    }
+                    Mail::Command(parcel) => parcel,
                 };
+                if self.ending {
+                    freed += Taken::share(parcel.commands, parcel.bytes.len());
+                    parcel.go_back(Err(Error::unsent(Kind::Closed, Stage::Queue)));
+                    continue;
+                }
                 // Its cancellation may have shared an earlier notification
                 // after that poll stopped receiving but before left.hear().
-                // Drain markers still close the connection if their caller left.
-                if parcel.commands > 0 && parcel.abandoned() {
+                if parcel.abandoned() {
                     freed += Taken::share(parcel.commands, parcel.bytes.len());
                     continue;
                 }
                 if self.earliest.is_none_or(|due| parcel.deadline < due) {
                     self.earliest = Some(parcel.deadline);
                 }
-                if parcel.commands > 0 {
-                    self.waiting.push_back(parcel);
-                } else {
-                    self.drained.push_back(parcel);
-                    // Those that were sent before this still count.
-                    self.mailbox.close();
-                }
+                self.waiting.push_back(parcel);
             }
         }
         if left {
@@ -954,10 +1009,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     fn keep_time(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Kind>> {
         loop {
             let silence_ends = self.silent.map(|since| since + self.config.silence);
-            let due = match (self.earliest, silence_ends) {
-                (Some(one), Some(other)) => Some(one.min(other)),
-                (one, other) => one.or(other),
-            };
+            let drain = self.room.drain_deadline();
+            let due = [self.earliest, silence_ends, drain]
+                .into_iter()
+                .flatten()
+                .min();
             if let Some(due) = due
                 && self.armed.is_none_or(|armed| due < armed)
             {
@@ -970,13 +1026,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             ready!(self.timer.as_mut().poll(context));
             self.armed = None;
             let now = Instant::now();
-            if silence_ends.is_some_and(|end| end <= now) {
+            if silence_ends.is_some_and(|end| end <= now) || drain.is_some_and(|end| end <= now) {
                 return Poll::Ready(Err(Kind::TimedOut));
             }
             self.expire(now);
-            if self.drained.iter().any(|end| end.deadline <= now) {
-                return Poll::Ready(Err(Kind::TimedOut));
-            }
             if self.owed.is_empty() && self.waiting.is_empty() {
                 self.rest();
             }
@@ -1011,9 +1064,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         if freed > 0 {
             self.room.leave(freed);
         }
-        for end in &self.drained {
-            later(end.deadline);
-        }
         self.earliest = earliest;
     }
 
@@ -1044,22 +1094,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             }
         }
         for parcel in self.waiting.drain(..) {
+            self.room
+                .leave(Taken::share(parcel.commands, parcel.bytes.len()));
             parcel.go_back(Err(Error::unsent(self.room.queue_failure(), Stage::Queue)));
         }
         while let Some(mail) = ready!(poll_last(&mut self.mailbox, context)) {
-            let Some(parcel) = mail else {
-                continue;
-            };
-            if parcel.commands == 0 {
-                self.drained.push_back(parcel);
-            } else {
+            if let Mail::Command(parcel) = mail {
+                self.room
+                    .leave(Taken::share(parcel.commands, parcel.bytes.len()));
                 parcel.go_back(Err(Error::unsent(self.room.queue_failure(), Stage::Queue)));
             }
         }
-        for end in self.drained.drain(..) {
-            let ended = ended.clone();
-            end.go_back(ended.map_err(|kind| Error::unsent(kind, Stage::Reply)));
-        }
+        self.room.finish(ended.clone());
         Poll::Ready(())
     }
 }
@@ -1070,6 +1116,7 @@ impl<S> Drop for Driver<S> {
         // mailbox alone cannot wake callers that are still waiting for room.
         // close preserves the cause already published by end().
         self.room.close(false);
+        self.room.finish(Err(Kind::Closed));
     }
 }
 
