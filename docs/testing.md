@@ -1104,6 +1104,15 @@ and [public client cases](../crates/redis-transport/tests/shared.rs).
 cargo test --locked -j 1 -p redis-transport --lib --test shared --no-fail-fast -- drain
 ```
 
+On `129be2e4` with Rust 1.100.1 on macOS 27.0 arm64, the filter passed
+11 driver tests and two public client tests. The full client run passed
+85 tests (33 unit, 4 connect, 12 lease, 30 shared and 6 disposable
+loopback Redis 8.10.3 cases). The default run on the same code passed
+79 with the six Redis cases ignored. Workspace and client formatting,
+the default client library check and strict library and all-target client
+Clippy passed. This covers local client behavior. AU-FORMAL-01, wider
+relay acceptance and hosted CI remain separate.
+
 **AU-REDIS-DRIVER-04** orders commands by publication in the driver's
 FIFO mailbox. The first polled drain closes admission. A command that
 already reserved space can still race the first drain notice. A command
