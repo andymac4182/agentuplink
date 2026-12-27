@@ -20,8 +20,9 @@ const ARRIVING: usize = 1024;
 /// is there as soon as its connection, so far fewer do.  Those here and those
 /// below leave places free of the [`crate::direct::ARRIVING`].
 const ARRIVING_DIRECTLY: usize = 48;
-/// Each of those has at least this long to ask, however fast others come.
-const TO_ASK: Duration = Duration::from_millis(3);
+/// Each of those has at least this long to ask, however fast others come.  With
+/// 3 ms an app on a busy computer was now and then too late.
+const TO_ASK: Duration = Duration::from_millis(10);
 /// Those whose pass is being compared.
 const UNPROVEN: usize = 16;
 /// Removed apps and those with a used link.
@@ -118,8 +119,11 @@ impl Room {
             let oldest = those.next().map(|place| place.since);
             oldest.filter(|_| those.count() + 1 >= ARRIVING_DIRECTLY)
         };
-        if let Some(since) = oldest {
-            tokio::time::sleep(TO_ASK.saturating_sub(since.elapsed())).await;
+        let wait = oldest.map(|since| TO_ASK.saturating_sub(since.elapsed()));
+        // Even a sleep of no time lasts until the timer's next tick.  On Windows
+        // that is 15 ms, and it would be that for each one of a crowd.
+        if let Some(wait) = wait.filter(|wait| !wait.is_zero()) {
+            tokio::time::sleep(wait).await;
         }
     }
 
@@ -196,5 +200,27 @@ impl Drop for Guest {
     fn drop(&mut self) {
         self.places
             .send_modify(|places| places.all.retain(|place| place.number != self.number));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A crowd that is slow to ask costs the next one no wait: not even until
+    /// the timer's next tick, which is 15 ms on Windows.
+    #[tokio::test]
+    async fn nobody_waits_for_those_who_had_their_time() {
+        let room = Room::default();
+        let crowd: Vec<_> = (0..ARRIVING_DIRECTLY)
+            .map(|_| room.enter_directly())
+            .collect();
+        tokio::time::sleep(TO_ASK * 2).await;
+        tokio::select! {
+            biased;
+            () = room.time_to_ask() => {}
+            () = std::future::ready(()) => panic!("it waits, and all had their time"),
+        }
+        drop(crowd);
     }
 }
