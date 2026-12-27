@@ -208,6 +208,14 @@ async fn hears(at: &str, asked: &[u8]) -> Vec<u8> {
     heard
 }
 
+/// Reset it when it is dropped.  A port rests for a while after an orderly end,
+/// and these tests come with more connections than macOS has ports, so there
+/// would be none for whatever runs next.
+fn leave_no_port(socket: &TcpStream) {
+    // macOS refuses once the other end is gone.
+    let _ = socket.set_zero_linger();
+}
+
 /// The request that `key` comes with, as somebody on the network reads it.
 /// It goes on to the machine when `at` says where that is.
 async fn read_on_the_way(
@@ -223,6 +231,9 @@ async fn read_on_the_way(
         let mut asked = Vec::new();
         while !asked.ends_with(b"\r\n\r\n") {
             asked.push(app.read_u8().await.unwrap());
+        }
+        if at.is_none() {
+            leave_no_port(&app);
         }
         if let Some(at) = at {
             let mut machine = TcpStream::connect(at).await.unwrap();
@@ -361,6 +372,7 @@ async fn strangers_on_the_network_keep_nobody_out() {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                         continue;
                     };
+                    leave_no_port(&one);
                     let _ = one.write_all(request.as_bytes()).await;
                     held.push(one);
                     if held.len() > 8 {
@@ -545,6 +557,7 @@ async fn a_crowd_with_an_old_link_makes_no_request_good_again() {
     for _ in 0..PASSES_REMEMBERED {
         let request = read_on_the_way(None, machine, &gone, None).await;
         let mut one = TcpStream::connect(&desk.at).await.unwrap();
+        leave_no_port(&one);
         let _ = one.write_all(request.as_bytes()).await;
         // Until it was read.
         let _ = one.read(&mut [0; 16]).await;
