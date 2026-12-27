@@ -31,8 +31,9 @@ const SLOW_BODY: &str = "slow-done";
 
 /// Pre-request bound used by the permit-exhaustion fixture.  It is long enough
 /// that 64 real handshakes complete well inside it, so the "further connection
-/// is refused" observation cannot pass by accident.
-const FILL_PRE_REQUEST: Duration = Duration::from_secs(2);
+/// is refused" observation cannot pass by accident.  Two seconds
+/// were too few on a busy Windows computer.
+const FILL_PRE_REQUEST: Duration = Duration::from_secs(6);
 /// Pre-request bound used by the survival fixture, which needs a bound much
 /// shorter than the in-flight request it must outlive.
 const SURVIVAL_PRE_REQUEST: Duration = Duration::from_millis(300);
