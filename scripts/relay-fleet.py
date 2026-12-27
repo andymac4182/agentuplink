@@ -76,6 +76,7 @@ def arguments():
     parser.add_argument("--relay-cores", type=int, default=0, help="let the relay have this many cores only")
     parser.add_argument("--revoke-with", type=Path, help="another release's tunnel-relay to revoke with")
     parser.add_argument("--settings", default="", help="lines for the top of the relay's configuration")
+    parser.add_argument("--device-host", default="", help="another name of this computer at which exits reach the relay")
     parser.add_argument("--relay", type=Path, default=ROOT / "target/release/tunnel-relay")
     parser.add_argument("--program", type=Path, default=ROOT / "target/release/examples/relay_fleet")
     parser.add_argument("--saves", type=Path, help="scripts/count-saves.c, built: counts Redis's disk saves")
@@ -96,6 +97,21 @@ def usage(pid):
         "files": len(os.listdir(f"/proc/{pid}/fd")),
         "threads": int(status["Threads"]),
     }
+
+
+def waited(pid):
+    """Seconds that a process's threads were ready to run and got no core."""
+    total = 0
+    for thread in Path(f"/proc/{pid}/task").iterdir():
+        with contextlib.suppress(OSError):
+            total += int((thread / "schedstat").read_text().split()[1])
+    return total / 1e9
+
+
+def busy():
+    """Seconds of CPU that the whole computer has used, and those that its host took."""
+    user, nice, system, _, _, irq, softirq, steal = map(int, Path("/proc/stat").read_text().split()[1:9])
+    return (user + nice + system + irq + softirq) / TICK, steal / TICK
 
 
 def listens(port):
@@ -163,7 +179,8 @@ class Fleet:
                 out.write(line + "\n")
 
     def prepare(self):
-        self.run("prepare", "--step", "files", "--settings", self.options.settings + "\n")
+        self.run("prepare", "--step", "files", "--settings", self.options.settings + "\n",
+                 "--device-host", self.options.device_host)
         self.plan = json.loads((self.directory / "plan.json").read_text())
         environment = {**os.environ}
         if self.options.saves:
@@ -177,7 +194,7 @@ class Fleet:
         if self.options.hostile:
             wanted["ws"] += self.options.hostiles
         counts = [word for kind in KINDS for word in (f"--{kind}", str(wanted[kind]))]
-        self.run("prepare", "--step", "catalog", *counts)
+        self.run("prepare", "--step", "catalog", "--device-host", self.options.device_host, *counts)
         self.report("prepared", seconds=round(time.monotonic() - started, 1))
         self.origin = self.spawn("origin", self.program("origin"))
         if self.options.redis_ms:
@@ -310,7 +327,8 @@ class Fleet:
         exits = [usage(child.pid) for child, _, _ in self.exits if child.poll() is None]
         return {
             "at": time.monotonic(),
-            "relay": usage(self.relay.pid),
+            "relay": {**usage(self.relay.pid), "waited": waited(self.relay.pid)},
+            "computer": busy(),
             "redis": usage(self.redis.pid),
             "counters": self.redis_counters(),
             "exits": {name: sum(one[name] for one in exits) for name in ("cpu", "mib", "files")},
@@ -327,6 +345,11 @@ class Fleet:
             "relay_mib": round(after["relay"]["mib"]),
             "relay_peak_mib": round(after["relay"]["peak_mib"]),
             "relay_cores": rate("relay"),
+            # Seconds in each second, all threads together. Much more than the
+            # relay's cores means that the computer is full, not the relay.
+            "relay_waited": round((after["relay"]["waited"] - before["relay"]["waited"]) / seconds, 2),
+            "computer_cores": round((after["computer"][0] - before["computer"][0]) / seconds, 2),
+            "stolen_cores": round((after["computer"][1] - before["computer"][1]) / seconds, 2),
             "relay_files": after["relay"]["files"],
             "redis_cores": rate("redis"),
             "redis_mib": round(after["counters"]["mib"]),

@@ -167,6 +167,10 @@ fn rendered() -> String {
             heads: 2,
             stage_microseconds: [11, 22, 33, 44, 55, 66],
         },
+        call_waits: LineTotals {
+            current: 5,
+            outcomes: [71, 72, 73, 74],
+        },
         exit_waits: ExitWaitTotals {
             current: 4,
             outcomes: [51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61],
@@ -241,6 +245,8 @@ fn rendered() -> String {
                 capacity_refusals: 31,
                 handoffs: 9,
                 recycled: 17,
+                made_room: 13,
+                untaken_answers: 3,
             },
             tunnel_transport::ListenerFairnessSnapshot {
                 listener: "a-fixture-name-canary",
@@ -249,6 +255,8 @@ fn rendered() -> String {
                 capacity_refusals: 5,
                 handoffs: 5,
                 recycled: 5,
+                made_room: 5,
+                untaken_answers: 5,
             },
         ],
         tcp_start: Some(tunnel_tcp_start::Snapshot {
@@ -289,6 +297,8 @@ fn m6c193_listener_pressure_and_turnover_are_scraped() {
         "tunnel_relay_listener_capacity_refusals_total{listener=\"consumer\"} 31",
         "tunnel_relay_listener_fairness_handoffs_total{listener=\"consumer\"} 9",
         "tunnel_relay_listener_fairness_recycled_total{listener=\"consumer\"} 17",
+        "tunnel_relay_listener_made_room_total{listener=\"consumer\"} 13",
+        "tunnel_relay_listener_untaken_answers_total{listener=\"consumer\"} 3",
     ] {
         assert!(text.lines().any(|l| l == line), "missing {line}:\n{text}");
     }
@@ -586,6 +596,10 @@ fn m0_03_a_relay_without_membership_renders_no_membership_series() {
             heads: 2,
             stage_microseconds: [11, 22, 33, 44, 55, 66],
         },
+        call_waits: LineTotals {
+            current: 5,
+            outcomes: [71, 72, 73, 74],
+        },
         exit_waits: ExitWaitTotals {
             current: 4,
             outcomes: [51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61],
@@ -738,6 +752,11 @@ fn exit_waits_and_rotation_series_are_scraped() {
     let text = rendered();
     for line in [
         "tunnel_relay_exit_wait_current 4",
+        "tunnel_relay_call_wait_current 5",
+        "tunnel_relay_call_wait_total{outcome=\"admitted\"} 71",
+        "tunnel_relay_call_wait_total{outcome=\"timed_out\"} 72",
+        "tunnel_relay_call_wait_total{outcome=\"line_full\"} 73",
+        "tunnel_relay_call_wait_total{outcome=\"caller_left\"} 74",
         "tunnel_relay_exit_wait_total{outcome=\"admitted\"} 51",
         "tunnel_relay_exit_wait_total{outcome=\"timed_out\"} 52",
         "tunnel_relay_exit_wait_total{outcome=\"exit_queue_full\"} 53",

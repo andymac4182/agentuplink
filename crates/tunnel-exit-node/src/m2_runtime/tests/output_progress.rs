@@ -3,7 +3,7 @@ use super::*;
 use futures_util::FutureExt as _;
 use tokio::sync::{mpsc, oneshot};
 
-fn confirmed_stream(stream_id: u64) -> M2Stream {
+pub(super) fn confirmed_stream(stream_id: u64) -> M2Stream {
     let mut stream = test_stream();
     stream.sequence = StreamState::new(stream_id, 65_536).expect("test sequence");
     stream.auth.transition(AuthEvent::Confirm).expect("confirm");
@@ -352,6 +352,7 @@ async fn progress_retries_parked_http_data_and_fin_after_same_stream_prefix() {
         .handle_http_request(HttpActorRequest::Write {
             stream_id: 1,
             data: vec![0x02, 0x03],
+            fin: false,
             reply: write,
         })
         .await

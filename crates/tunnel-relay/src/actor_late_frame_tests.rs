@@ -139,6 +139,7 @@ impl LateFixture {
                     late_response_records: 0,
                     send_bytes: 0,
                     receive_bytes: 0,
+                    opened_at: Instant::now(),
                     authorized_until: Some(Instant::now() + StdDuration::from_secs(60)),
                     consumer_expires_at: now + Duration::minutes(10),
                     challenge_id: None,
@@ -693,7 +694,9 @@ async fn cancelled_after_the_fin(fixture: &mut LateFixture) -> Frame {
     fixture
         .inbound(Frame::fin(EPOCH, GENERATION, STREAM_A, 1, 0))
         .await;
-    fixture.stream_mut(STREAM_A).terminal = true;
+    let session = fixture.session_mut();
+    let stream = session.streams.get_mut(&STREAM_A).expect("the stream");
+    stream.end(&mut session.ended);
     assert!(RelayActor::queue_stream_terminal_frame_mode(
         fixture.session_mut(),
         STREAM_A,

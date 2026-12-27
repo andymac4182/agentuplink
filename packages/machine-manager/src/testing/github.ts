@@ -6,7 +6,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { createPublicKey, createVerify, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -66,6 +66,9 @@ export class PretendGitHub {
   }
 
   /** With one commit on `main`, and one more on each branch. */
+  /** What each new repository has in it. */
+  files: Record<string, string> = {};
+
   add(repository: string, ...branches: string[]): void {
     const bare = join(this.directory, `${repository}.git`);
     const work = mkdtempSync(join(this.directory, 'work-'));
@@ -77,6 +80,11 @@ export class PretendGitHub {
     execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare]);
     execFileSync('git', ['-C', bare, 'config', 'http.receivepack', 'true']);
     git('init', '-q', '-b', 'main');
+    for (const [name, content] of Object.entries(this.files)) {
+      mkdirSync(join(work, name, '..'), { recursive: true });
+      writeFileSync(join(work, name), content);
+    }
+    git('add', '--all', '--force');
     git('commit', '-q', '--allow-empty', '-m', 'first');
     git('push', '-q', bare, 'main');
     for (const branch of branches) {

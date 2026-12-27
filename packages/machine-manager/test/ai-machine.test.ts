@@ -21,8 +21,12 @@ import { DAY, MINUTE, REDIS_URL, SETTINGS, World } from './support.ts';
 const keyOf = (rest: string): string => ['sk', 'ant', 'api03', rest].join('-');
 const SECRET = 'the relay and the manager know this one';
 
-/** Two customers, each with a key of their own, and what stands before the manager. */
-async function begin(t: TestContext, lookAgainMs = 100) {
+/**
+ * Two customers, each with a key of their own, and what stands before the manager.
+ * An answer is cut after five looks in vain, so with short looks a busy computer passes for a
+ * long outage.
+ */
+async function begin(t: TestContext, lookAgainMs = 1000) {
   const provider = await PretendAnthropic.start();
   const w = await World.start();
   w.ai = {
@@ -168,7 +172,7 @@ describe('a machine and an AI provider', { skip: REDIS_URL === undefined && 'TES
   });
 
   it('cuts what goes on when the machine stops, its person leaves, or the key is taken away or replaced', async (t) => {
-    const { w, tokens, ask, running, provider, give, ann } = await begin(t);
+    const { w, tokens, ask, running, provider, give, ann } = await begin(t, 100);
     provider.pauseMs = 300;
     const ways: Record<string, (id: string) => Promise<unknown>> = {
       pause: (id) => w.manager.pause(ann, id),
@@ -190,6 +194,23 @@ describe('a machine and an AI provider', { skip: REDIS_URL === undefined && 'TES
       await until(`${name}: the provider hears of it`, () => asked.isLeft);
       assert.ok(performance.now() - began < 1500, name);
     }
+  });
+
+  it('keeps two customers apart whose machines have the same name', async (t) => {
+    const { w, tokens, ask, running, provider, ann } = await begin(t, 300);
+    provider.pauseMs = 200;
+    const id = await running(ann);
+    const { record } = await w.store.machine('acme', id) ?? assert.fail();
+    await w.store.save({ record: { ...record, tenant: 'bravo' }, expected: 0 });
+    const theirs = aiToken(SECRET, { origin: 'https://bravo.s1.example.com', account: 'ann', machine: id, expiresAt: w.now + 60_000 }, record.runningSince ?? 0);
+    const read = async (answer: Response) => (await answer.text().catch(() => 'cut')).includes('message_stop');
+    const both = async () => [read(await ask(tokens.get(id))), read(await ask(theirs, { tenant: 'bravo' }))];
+    assert.deepEqual(await Promise.all(await both()), [true, true]);
+    assert.deepEqual(provider.asked.map((it) => it.headers['x-api-key']), ['key-of-acme', 'key-of-bravo']);
+    const again = await both();
+    await sleep(150);
+    await w.manager.removeAiKey(w.admin('bravo'), 'anthropic');
+    assert.deepEqual(await Promise.all(again), [true, false]);
   });
 
   it('uses a new key from the next question on, and says what is wrong with an old one', async (t) => {
@@ -473,28 +494,42 @@ describe('a machine and an AI provider', { skip: REDIS_URL === undefined && 'TES
     }
   });
 
-  it('goes on through a short outage of the list, and not through a long one, or one that never answers', async (t) => {
+  /** Ways in which the list says nothing. */
+  const silent = {
+    fails: async (): Promise<never> => { throw new Error('no Redis'); },
+    hangs: async (): Promise<never> => new Promise<never>(() => {}),
+  };
+
+  it('goes on when one look at the list fails or never ends', async (t) => {
     const { w, provider, tokens, ask, running, ann } = await begin(t);
     const id = await running(ann);
-    provider.pauseMs = 300;
-    const { machine: real } = w.store;
-    const stream = async (fails: () => Promise<never>, forMs: number): Promise<boolean> => {
+    provider.pauseMs = 200;
+    const real = w.store.machine.bind(w.store);
+    for (const [how, says] of Object.entries(silent)) {
       const answer = await ask(tokens.get(id));
-      const broken = t.mock.method(w.store, 'machine', fails);
-      const mends = setTimeout(() => broken.mock.restore(), forMs);
-      const isWhole = await answer.text().then((it) => it.includes('message_stop'), () => false);
-      clearTimeout(mends);
+      let looks = 0;
+      const broken = t.mock.method(w.store, 'machine', async (...about: Parameters<typeof real>) => {
+        looks += 1;
+        return looks === 1 ? says() : real(...about);
+      });
+      assert.ok((await answer.text()).includes('message_stop'), how);
       broken.mock.restore();
-      return isWhole;
-    };
-    const fails = async (): Promise<never> => { throw new Error('no Redis'); };
-    const hangs = async (): Promise<never> => new Promise<never>(() => {});
-    assert.equal(await stream(fails, 150), true);
-    assert.equal(await stream(hangs, 150), true);
-    assert.equal(await stream(fails, 5000), false);
-    assert.equal(await stream(hangs, 5000), false);
-    await until('it is over at the provider too', () => provider.asked.at(-1)?.isLeft === true);
-    assert.equal(w.store.machine, real);
+      assert.ok(looks > 0, `${how}: nobody looked meanwhile`);
+    }
+  });
+
+  it('does not go on when the list says nothing for long', async (t) => {
+    const { w, provider, tokens, ask, running, ann } = await begin(t, 100);
+    const id = await running(ann);
+    // The provider would go on after 10 seconds.
+    provider.stopsAfter = 'content_block_stop';
+    for (const [how, says] of Object.entries(silent)) {
+      const answer = await ask(tokens.get(id));
+      const broken = t.mock.method(w.store, 'machine', says);
+      await assert.rejects(answer.text(), how);
+      broken.mock.restore();
+      await until('it is over at the provider too', () => provider.asked.at(-1)?.isLeft === true);
+    }
   });
 
   it('asks nothing for a machine that has left before it was let in', async (t) => {

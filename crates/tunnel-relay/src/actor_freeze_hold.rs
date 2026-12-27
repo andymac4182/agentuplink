@@ -72,8 +72,8 @@ use tunnel_protocol::rotation::RotationPhase;
 use uuid::Uuid;
 
 use super::{
-    DeviceScope, DeviceSession, DispatchRequest, EchoOutcome, RelayActor, RelayError, SessionKey,
-    StreamAdmissionReply,
+    DeviceScope, DeviceSession, DispatchRequest, EchoOutcome, IssuedMap, RelayActor, RelayError,
+    SessionKey, StreamAdmissionReply,
 };
 use crate::runtime::RotationFreezeHoldSnapshot;
 
@@ -243,7 +243,7 @@ pub(crate) const ROTATION_FREEZE_ECHO_CODE: &str = "ROTATION_FREEZE";
 /// The relay-wide hold: one FIFO per device and the counters.
 #[derive(Default)]
 pub(super) struct FreezeHold {
-    queues: HashMap<DeviceScope, VecDeque<HeldOpen>>,
+    queues: IssuedMap<DeviceScope, VecDeque<HeldOpen>>,
     // Ordinary and matched local proxy requests keep their relative FIFO order.
     // Account them separately so one busy exit cannot fill the ordinary hold.
     budgets: [HoldBudget; 2],
@@ -251,7 +251,7 @@ pub(super) struct FreezeHold {
     /// One signal for each device whose refused callers wait to try again.
     /// They hold no place here. The signal fires when the device can take an
     /// OPEN, or has no session.
-    ready: HashMap<DeviceScope, CancellationToken>,
+    ready: IssuedMap<DeviceScope, CancellationToken>,
 }
 
 #[derive(Default)]

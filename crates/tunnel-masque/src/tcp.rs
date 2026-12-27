@@ -16,6 +16,7 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 use tokio_rustls::TlsConnector;
+use tunnel_protocol::congestion::TcpCongestion;
 use tunnel_tcp_start::TcpStart;
 
 use crate::{Error, Role, Socket, WindowProfile, WindowSettings, handshake, target::offer_port};
@@ -151,6 +152,8 @@ pub async fn connect_h2(
 #[derive(Clone, Debug)]
 pub struct H2Profile {
     pub windows: WindowProfile,
+    /// Set before `tcp_start` looks, which acts only on a socket with CUBIC.
+    pub congestion: TcpCongestion,
     pub tcp_start: TcpStart,
 }
 
@@ -158,6 +161,7 @@ impl From<WindowProfile> for H2Profile {
     fn from(windows: WindowProfile) -> Self {
         Self {
             windows,
+            congestion: TcpCongestion::default(),
             tcp_start: TcpStart::default(),
         }
     }
@@ -178,6 +182,7 @@ pub async fn connect_h2_with_profile(
 ) -> Result<Socket, Error> {
     let H2Profile {
         windows: profile,
+        congestion,
         tcp_start,
     } = profile.into();
     role.check_limit(max_message)?;
@@ -193,7 +198,15 @@ pub async fn connect_h2_with_profile(
         Ok(Err(_)) | Err(_) => return Err(Error::Unavailable),
     };
     tcp.set_nodelay(true).map_err(|_| Error::Transport)?;
+    // A host that does not offer it keeps its own controller.
+    #[cfg(target_os = "linux")]
+    if let Some(name) = congestion.kernel_name() {
+        let _ = socket2::SockRef::from(&tcp).set_tcp_congestion(name.as_bytes());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = congestion;
     let local_addr = tcp.local_addr().map_err(|_| Error::Transport)?;
+    let peer = tcp.peer_addr().ok();
     let tcp = tcp_start.wrap(tcp);
 
     // Do not inherit a caller's session cache or early-data choice for this
@@ -210,7 +223,7 @@ pub async fn connect_h2_with_profile(
     let tls_stream = match timeout_at(deadline, connector.connect(server_name, tcp)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => return Err(tls_error(error)),
-        Err(_) => return Err(Error::Transport),
+        Err(_) => return Err(Error::BrokenOff),
     };
 
     if tls_stream.get_ref().1.alpn_protocol() != Some(H2_ALPN) {
@@ -312,6 +325,7 @@ pub async fn connect_h2_with_profile(
     }
 
     let mut socket = Socket::h2_client(H2Stream { tx, rx }, role, max_message, local_addr, guard);
+    socket.set_tcp_peer(peer);
     if large {
         socket.set_window_profile(profile);
     }
@@ -517,7 +531,7 @@ fn tls_error(error: std::io::Error) -> Error {
         .get_ref()
         .and_then(|source| source.downcast_ref::<rustls::Error>())
         .cloned()
-        .map_or(Error::Transport, Error::Tls)
+        .map_or(Error::BrokenOff, Error::Tls)
 }
 
 struct DriverGuard {

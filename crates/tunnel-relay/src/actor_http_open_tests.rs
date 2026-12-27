@@ -25,6 +25,16 @@ impl HttpFixture {
         })
     }
 
+    fn renewed_offer(&self, id: &str, stream_id: u64) -> ControlMessage {
+        ControlMessage::HttpOpenOffer(tunnel_protocol::HttpOpenOffer {
+            message_id: id.to_owned(),
+            session_id: self.key.session_id.clone(),
+            epoch: EPOCH,
+            generation: GENERATION,
+            stream_id,
+        })
+    }
+
     async fn reserved_read() -> (Self, Open, Command) {
         let mut fixture = Self::new(1).await;
         let mut offers = Reservations::negotiated(true);
@@ -349,6 +359,130 @@ async fn a_reserved_read_rechecks_the_exact_fence_and_principal() {
     }
 }
 
+/// An exit that has been quiet, with a fresh offer of its own at the owner.
+/// The caller loses the grant after that offer was made and before its use.
+#[tokio::test]
+async fn a_grant_removed_between_a_renewed_offer_and_its_use_runs_nothing() {
+    for change in ["grant", "principal", "credential", "owner", "none"] {
+        let mut fixture = HttpFixture::new(1).await;
+        fixture
+            .actor
+            .session_mut(&fixture.key)
+            .unwrap()
+            .http_openings = Reservations::negotiated(true).with_renewal(true);
+        assert!(
+            fixture
+                .actor
+                .http_maintenance
+                .warm_exits
+                .ask(&fixture.key, std::time::Instant::now())
+        );
+        // The first stream of the fixture is the last one the exit has seen.
+        fixture
+            .actor
+            .inbound_control(fixture.key.clone(), fixture.renewed_offer("quiet", 1))
+            .await;
+        let HttpAdmission::Admitted(registration) = fixture
+            .start_http_request(1, crate::actor::HttpOpening::BodylessRead)
+            .await
+            .unwrap()
+        else {
+            panic!("the stream must be admitted locally");
+        };
+        fixture.registrations.push(*registration);
+        let ControlMessage::Open(open) = fixture.recv_control().await else {
+            panic!("expected OPEN");
+        };
+        assert_eq!(open.metadata[http_open::RESERVATION], "quiet");
+        let mut read = tokio::time::timeout(StdDuration::from_secs(2), fixture.actor.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Command::ChallengeAuthorized { result, .. } = &mut read else {
+            panic!("every use of an offer reads the catalog");
+        };
+        let (grant, owner, identity, _) = result.as_mut().as_mut().unwrap();
+        match change {
+            "grant" => *grant = None,
+            "principal" => grant.as_mut().unwrap().principal_id = Uuid::nil(),
+            "credential" => identity.as_mut().unwrap().credential_active = false,
+            "owner" => owner.as_mut().unwrap().token.boot_id.push('x'),
+            _ => {}
+        }
+        let (tx, mut rx) = oneshot::channel();
+        fixture.actor.write_echo_stream(
+            fixture.key.clone(),
+            open.stream_id,
+            open.operation_id.clone(),
+            request_bytes(),
+            tx,
+        );
+        fixture.actor.handle(read).await;
+        let answer = fixture.recv_control().await;
+        if change == "none" {
+            assert!(matches!(answer, ControlMessage::AuthorizationConfirmed(_)));
+            assert_eq!(fixture.drain_data().len(), 1);
+            continue;
+        }
+        assert!(
+            matches!(answer, ControlMessage::AuthorizationInvalidated(_)),
+            "{change}"
+        );
+        assert!(rx.try_recv().unwrap().is_err(), "{change}");
+        assert!(fixture.stream(open.stream_id).authorized_until.is_none());
+        assert!(fixture.drain_data().is_empty(), "{change}");
+    }
+}
+
+#[tokio::test]
+async fn an_offer_that_was_not_asked_for_is_never_used() {
+    for (selected, asked, stream_id, closes) in [
+        (true, true, 1, false),
+        (true, false, 1, false),
+        (false, true, 1, true),
+        (true, true, 1_000, true),
+    ] {
+        let mut fixture = HttpFixture::new(1).await;
+        fixture
+            .actor
+            .session_mut(&fixture.key)
+            .unwrap()
+            .http_openings = Reservations::negotiated(true).with_renewal(selected);
+        if asked {
+            fixture
+                .actor
+                .http_maintenance
+                .warm_exits
+                .ask(&fixture.key, std::time::Instant::now());
+        }
+        let offer = fixture.renewed_offer("own", stream_id);
+        fixture
+            .actor
+            .inbound_control(fixture.key.clone(), offer)
+            .await;
+        assert_eq!(
+            fixture.actor.session_for(&fixture.key).is_none(),
+            closes,
+            "{selected} {asked} {stream_id}"
+        );
+        if closes {
+            continue;
+        }
+        let HttpAdmission::Admitted(registration) = fixture
+            .start_http_request(1, crate::actor::HttpOpening::BodylessRead)
+            .await
+            .unwrap()
+        else {
+            panic!("expected ordinary HTTP admission");
+        };
+        fixture.registrations.push(*registration);
+        let ControlMessage::Open(open) = fixture.recv_control().await else {
+            panic!("expected OPEN");
+        };
+        assert_eq!(open.metadata.contains_key(http_open::RESERVATION), asked);
+    }
+}
+
 #[tokio::test]
 async fn a_wall_clock_step_back_does_not_refuse_a_reserved_read() {
     let (mut fixture, _open, read) = HttpFixture::reserved_read().await;
@@ -363,7 +497,7 @@ async fn a_wall_clock_step_back_does_not_refuse_a_reserved_read() {
     let before = Utc::now() + chrono::Duration::seconds(1);
     fixture
         .actor
-        .spawn_challenge_read(key, challenge, consumer, service_id, before, spki);
+        .spawn_challenge_read(key, *challenge, consumer, service_id, before, spki);
     let command = tokio::time::timeout(StdDuration::from_secs(2), fixture.actor.rx.recv())
         .await
         .unwrap()
@@ -471,6 +605,41 @@ async fn reserved_rejection_releases_replay_without_reissuing_the_operation() {
 /// The exit resets early DATA on one socket and refuses the OPEN on the
 /// other. The refusal must still name the outcome when the reset wins, even
 /// after the failed write has closed the consumer side.
+/// Only a request that left ahead of its OPENED has a refusal to wait for,
+/// and only until the OPENED, a refusal or the end of the session.
+#[tokio::test]
+async fn wait02_an_early_request_is_undecided_until_its_opened() {
+    let refusal = |fixture: &HttpFixture| fixture.registration(2).base.open_refusal_handle();
+    let (mut fixture, open, read) = HttpFixture::reserved_read().await;
+    let opened = refusal(&fixture);
+    assert!(opened.is_undecided());
+    fixture.actor.handle(read).await;
+    fixture.acknowledge_read(&open).await;
+    assert!(!opened.is_undecided());
+
+    let (mut fixture, open, _read) = HttpFixture::reserved_read().await;
+    let refused = refusal(&fixture);
+    let rejected = ControlMessage::Rejected(stream_limit(&open));
+    let key = fixture.key.clone();
+    fixture.actor.inbound_control(key, rejected).await;
+    assert!(!refused.is_undecided());
+
+    let (fixture, _open, _read) = HttpFixture::reserved_read().await;
+    let lost = refusal(&fixture);
+    drop(fixture);
+    assert!(!lost.is_undecided());
+
+    // Without an offer nothing goes ahead.
+    let mut fixture = HttpFixture::new(1).await;
+    let opening = crate::actor::HttpOpening::BodylessRead;
+    let HttpAdmission::Admitted(registration) =
+        fixture.start_http_request(1, opening).await.unwrap()
+    else {
+        panic!("expected ordinary HTTP admission");
+    };
+    assert!(!registration.base.open_refusal_handle().is_undecided());
+}
+
 #[tokio::test]
 async fn a_reset_that_beats_its_refusal_still_reports_not_dispatched() {
     let (mut fixture, open, read) = HttpFixture::reserved_read().await;
@@ -498,7 +667,7 @@ async fn a_reset_that_beats_its_refusal_still_reports_not_dispatched() {
         &open.operation_id,
         None
     ));
-    let (code, ()) = tokio::join!(refusal.wait(StdDuration::from_secs(5)), async {
+    let (code, ()) = tokio::join!(refusal.wait(), async {
         tokio::task::yield_now().await;
         fixture
             .actor
@@ -511,7 +680,32 @@ async fn a_reset_that_beats_its_refusal_still_reports_not_dispatched() {
     assert_eq!(code, Some("RESOURCE_EXHAUSTED"));
     // Without a refusal the wait is bounded and invents nothing.
     let silent = crate::actor::StreamOpenRefusal::default();
-    assert_eq!(silent.wait(StdDuration::from_millis(1)).await, None);
+    let _undecided = crate::actor::UndecidedOpen::new(&silent);
+    assert_eq!(silent.wait().await, None);
+}
+
+/// Only the exit's own words for a late offer, about a stream that was opened
+/// on one, allow another try.
+#[test]
+fn wait05_only_the_exact_refusal_of_a_late_offer_is_one() {
+    use crate::actor::{OFFER_EXPIRED_CODE, stream_open_refusal_code};
+    let late = tunnel_protocol::open_refusal::AUTHORIZATION_WINDOW_EXPIRED;
+    let code = |code: &str, reason: &str, on_offer| {
+        let rejected = Rejected::new("r", "o", "s", EPOCH, 2, "op", code, reason);
+        stream_open_refusal_code(&rejected, on_offer, false)
+    };
+    assert_eq!(code(late.code(), late.reason(), true), OFFER_EXPIRED_CODE);
+    for (code, expected) in [
+        (code(late.code(), late.reason(), false), "DEVICE_REJECTED"),
+        (code(late.code(), "another reason", true), "DEVICE_REJECTED"),
+        (
+            code("STALE_REQUEST", late.reason(), true),
+            "DEVICE_REJECTED",
+        ),
+        (code("RESOURCE_EXHAUSTED", "", true), "RESOURCE_EXHAUSTED"),
+    ] {
+        assert_eq!(code, expected);
+    }
 }
 
 fn stream_limit(open: &Open) -> Rejected {
@@ -743,6 +937,39 @@ async fn busy_proxy_waits_for_retirement_before_allocating_a_new_stream_id() {
             ControlMessage::Open(_)
         ));
         assert!(fixture.control_rx.is_empty());
+    }
+}
+
+/// The calls of all relays meet at the exit's owner. One caller that holds its
+/// share there waits, and another one is admitted.
+#[tokio::test]
+async fn a_caller_with_its_share_of_an_exit_waits_and_another_does_not() {
+    use crate::actor::HttpOpening;
+    // 57 places more than 19 free ones allow, of 76.
+    for (others, share, admitted) in [(0, None, false), (1, None, true), (0, Some(false), true)] {
+        let mut fixture =
+            HttpFixture::with_extended_window(tunnel_protocol::HttpWindow::MiB1).await;
+        let limits = &mut fixture.actor.options.limits;
+        limits.max_streams_per_device = 76;
+        limits.http_open_profile = crate::HttpOpenProfile::Small256;
+        limits.share_exit_between_callers = share;
+        for index in 0..57 {
+            let registration = fixture.admit_http(index).await;
+            fixture.registrations.push(registration);
+        }
+        let session = fixture.actor.session_mut(&fixture.key).unwrap();
+        session.http_openings = Reservations::negotiated_profile(true, true);
+        for stream in session.streams.values_mut().take(others) {
+            stream.consumer.principal_id = uuid::Uuid::new_v4();
+        }
+        let result = fixture
+            .start_http_request(58, HttpOpening::BodylessRead)
+            .await;
+        match result {
+            Ok(HttpAdmission::Admitted(_)) => assert!(admitted, "{others} {share:?}"),
+            Ok(HttpAdmission::Wait(_)) => assert!(!admitted, "{others} {share:?}"),
+            Err(error) => panic!("{error:?}"),
+        }
     }
 }
 

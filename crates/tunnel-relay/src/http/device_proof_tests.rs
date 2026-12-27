@@ -667,7 +667,7 @@ async fn start_with(key_proof: bool, tls_identity: bool, limits: RelayLimits) ->
     });
     Relay {
         address,
-        mtls_admission: state.admission,
+        mtls_admission: state.admission.clone(),
         handle,
         catalog,
         authority,
@@ -2240,7 +2240,9 @@ async fn a_data_dial_refused_429_leaves_its_ticket_unredeemed() {
 /// A peer runtime that is not ready: it has no approved peer keys, which is
 /// one of the three things `PeerRuntime::is_ready` requires.  Nothing is
 /// ever dialled through it.
-fn unready_peer(catalog: Arc<MemoryCatalog>) -> Arc<crate::peer_runtime::PeerRuntime> {
+pub(in crate::http) fn unready_peer(
+    catalog: Arc<MemoryCatalog>,
+) -> Arc<crate::peer_runtime::PeerRuntime> {
     use crate::peer_runtime::{PeerRuntime, PeerRuntimeError};
     use crate::routing::{OwnerRouter, RelayIdentity};
 

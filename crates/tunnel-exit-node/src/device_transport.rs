@@ -30,6 +30,7 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
 use tokio_util::sync::CancellationToken;
+use tunnel_protocol::congestion::TcpCongestion;
 use tunnel_protocol::device_proof::{
     CONTROL_KEY_PROOF_SUBPROTOCOL, DATA_KEY_PROOF_SUBPROTOCOL,
     DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_CODE,
@@ -76,6 +77,9 @@ pub(crate) struct DeviceTransport {
     proxy: Option<(String, u16)>,
     transport: ConnectionTransport,
     auto_selected: Arc<OnceLock<ConnectionTransport>>,
+    pub(crate) tcp_congestion: TcpCongestion,
+    #[cfg(feature = "masque")]
+    pub(crate) follow_network: bool,
     /// Wraps each TCP socket to the relay, whichever carrier runs on it.
     pub(crate) tcp_start: TcpStart,
     #[cfg(feature = "masque")]
@@ -108,6 +112,9 @@ impl From<Arc<rustls::ClientConfig>> for DeviceTransport {
             #[cfg(feature = "masque")]
             masque_congestion: Default::default(),
             auto_selected: Arc::new(OnceLock::new()),
+            tcp_congestion: TcpCongestion::System,
+            #[cfg(feature = "masque")]
+            follow_network: false,
             tcp_start: TcpStart::default(),
         }
     }
@@ -153,6 +160,9 @@ impl DeviceTransport {
                 #[cfg(feature = "masque")]
                 masque_congestion: config.connection.masque_congestion,
                 auto_selected: Arc::new(OnceLock::new()),
+                tcp_congestion: config.connection.tcp_congestion,
+                #[cfg(feature = "masque")]
+                follow_network: config.connection.follow_network,
                 tcp_start: config.connection.tcp_start(),
             }),
             DeviceAuth::KeyProof => {
@@ -196,6 +206,9 @@ impl DeviceTransport {
                     #[cfg(feature = "masque")]
                     masque_congestion: Default::default(),
                     auto_selected: Arc::new(OnceLock::new()),
+                    tcp_congestion: config.connection.tcp_congestion,
+                    #[cfg(feature = "masque")]
+                    follow_network: config.connection.follow_network,
                     tcp_start: config.connection.tcp_start(),
                 })
             }
@@ -204,6 +217,11 @@ impl DeviceTransport {
 
     pub(crate) fn tls(&self) -> Arc<rustls::ClientConfig> {
         Arc::clone(&self.tls)
+    }
+
+    #[cfg(all(test, feature = "masque"))]
+    pub(crate) fn over(self, transport: ConnectionTransport) -> Self {
+        Self { transport, ..self }
     }
 
     pub(crate) fn transport(&self) -> ConnectionTransport {
@@ -604,4 +622,4 @@ mod close_tests;
 
 #[cfg(all(test, feature = "masque"))]
 #[path = "device_transport_masque_tests.rs"]
-mod masque_tests;
+pub(crate) mod masque_tests;

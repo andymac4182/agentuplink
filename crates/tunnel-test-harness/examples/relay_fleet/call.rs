@@ -83,6 +83,18 @@ async fn dial(
     Ok(TokioIo::new(connector.connect(name, socket).await?))
 }
 
+/// An answer other than 200, with the start of its text.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// One caller's kept connections.
 struct Caller {
     index: usize,
@@ -92,7 +104,13 @@ struct Caller {
 
 impl Caller {
     async fn ask(&mut self, load: &Load, target: &Target) -> Result<(), Failure> {
-        let request = Request::post(format!("/{}", load.down));
+        // A call with nothing to send is a read, as most are. Those alone can
+        // use an exit's offers in the standard profile.
+        let request = if load.up.is_empty() {
+            Request::get(format!("/{}", load.down))
+        } else {
+            Request::post(format!("/{}", load.down))
+        };
         let body = Full::new(load.up.clone());
         let response = match target {
             Target::Own(device, service) => {
@@ -136,7 +154,7 @@ impl Caller {
         let body = response.into_body().collect().await?.to_bytes();
         if status != StatusCode::OK {
             let text: String = String::from_utf8_lossy(&body).chars().take(120).collect();
-            return Err(format!("{} {text}", status.as_u16()).into());
+            return Err(Refused(format!("{} {text}", status.as_u16())).into());
         }
         let received = body.first_chunk().map(|it| u64::from_be_bytes(*it));
         if received != Some(load.up.len() as u64) || body.len() != load.down {
@@ -178,6 +196,9 @@ async fn caller(load: Arc<Load>, mut caller: Caller) -> Results {
         tokio::time::sleep_until(due).await;
         let target = &load.targets[usize::try_from(index).unwrap_or(0) % load.targets.len()];
         let asked = tokio::time::timeout(TIMEOUT, caller.ask(&load, target)).await;
+        // An answer was read to its end, so its connection is good. Dialling
+        // again after each refusal would load a full relay with handshakes.
+        let refused = matches!(&asked, Ok(Err(error)) if error.is::<Refused>());
         let failure = match asked {
             Ok(Ok(())) => {
                 let took = due.elapsed().as_micros();
@@ -199,7 +220,9 @@ async fn caller(load: Arc<Load>, mut caller: Caller) -> Results {
             .failures
             .entry(format!("{kind}: {failure}"))
             .or_default() += 1;
-        (caller.public, caller.own) = (None, None);
+        if !refused {
+            (caller.public, caller.own) = (None, None);
+        }
     }
 }
 

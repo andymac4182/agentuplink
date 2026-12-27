@@ -31,15 +31,18 @@ use tunnel_connector::TICKET_HEADER;
 use zeroize::Zeroizing;
 
 use crate::{
-    ALPN, Answer, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, Invite, MAX_FRAME, PATH,
-    Refusal,
+    ALPN, Answer, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, Invite, LARGE_FRAME, MAX_FRAME,
+    PATH, Refusal,
     link::{self, Io},
     packed::{self, Pack, Unpack},
-    pass::{PASS, pass},
+    pass::{PASS, PassKey},
     provider, to_sign, write_frame,
 };
 
 pub type Body = BoxBody<Bytes, io::Error>;
+
+/// A TLS record and its head fit twice.
+const COPY: usize = 34 * 1024;
 
 /// An app's own key.
 pub struct AppKey(EcdsaKeyPair);
@@ -84,6 +87,10 @@ impl AppKey {
     #[must_use]
     pub fn id(&self) -> Fingerprint {
         Fingerprint::of(self.0.public_key().as_ref())
+    }
+
+    pub(crate) fn pass_key(&self) -> PassKey {
+        PassKey::of(self.0.public_key().as_ref())
     }
 
     pub(crate) fn hello(
@@ -269,9 +276,9 @@ pub async fn connect_websocket<S: Io + 'static>(
         let ticket = ticket.parse().map_err(io::Error::other)?;
         request.headers_mut().insert(TICKET_HEADER, ticket);
     }
-    let known_by = invite.map_or_else(
-        || key.id(),
-        |(invite, _)| Fingerprint::of(invite.secret().as_bytes()),
+    let pass = invite.map_or_else(
+        || key.pass_key(),
+        |(invite, _)| PassKey::of(invite.secret().as_bytes()),
     );
     let (near, mut far) = tokio::io::duplex(1 << 16);
     let carried = async {
@@ -280,7 +287,7 @@ pub async fn connect_websocket<S: Io + 'static>(
         far.read_buf(&mut first).await?;
         for (name, value) in [
             (FIRST, URL_SAFE_NO_PAD.encode(&first)),
-            (PASS, pass(known_by, &first)),
+            (PASS, pass.pass(&first)),
         ] {
             let value = value.parse().map_err(io::Error::other)?;
             request.headers_mut().insert(name, value);
@@ -298,7 +305,11 @@ pub async fn connect_websocket<S: Io + 'static>(
             socket.write_all(&first).await?;
             socket.flush().await?;
         }
-        tokio::spawn(async move { tokio::io::copy_bidirectional(&mut far, &mut socket).await });
+        // A whole record at a time, and more when there is more.
+        let copying = async move {
+            tokio::io::copy_bidirectional_with_sizes(&mut far, &mut socket, COPY, COPY).await
+        };
+        tokio::spawn(copying);
         Ok(())
     };
     let connecting = connect(near, machine, key, invite, None);
@@ -358,6 +369,7 @@ pub(crate) async fn connect_with<S: Io + 'static>(
         .timer(TokioTimer::new())
         .initial_stream_window_size(8 << 20)
         .initial_connection_window_size(16 << 20)
+        .max_frame_size(LARGE_FRAME)
         .handshake(TokioIo::new(Welcomed::new(tls, answered.clone())))
         .await
         .map_err(io::Error::other)?;

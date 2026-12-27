@@ -11,7 +11,10 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{OidcVerifier, validate_redis_namespace};
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
-use tunnel_protocol::{HttpWindow, congestion::MasqueCongestion};
+use tunnel_protocol::{
+    HttpWindow,
+    congestion::{MasqueCongestion, TcpCongestion},
+};
 use tunnel_tcp_start::{Mode, TcpStart};
 use tunnel_transport::PeerCarrier;
 
@@ -26,6 +29,9 @@ use crate::redis_connection::RedisTlsMaterialPaths;
 /// half of a relay's concurrent ingress.  A deployment with many tenants per
 /// relay can lower it deliberately.
 pub const DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER: usize = 64;
+/// A second of calls at a thousand a second, which is how long Redis can stand
+/// still before a call is refused.
+pub const DEFAULT_MAX_WAITING_CALLS: usize = 1_024;
 /// Hard ceiling for the per-owner consumer admission bound.  It matches the
 /// relay-global ceiling so the configuration cannot advertise a per-owner
 /// allowance the process bound could never grant.
@@ -43,6 +49,8 @@ pub const DEFAULT_EXIT_WAIT: Duration = Duration::from_secs(1);
 /// As [`DEFAULT_EXIT_WAIT`] for the `small-256` profile.
 pub const HTTP_OPEN_SMALL_256_EXIT_WAIT: Duration = Duration::from_secs(2);
 pub const MAX_EXIT_WAIT: Duration = Duration::from_secs(5);
+/// The longest a relay may choose from what it read of an exit group.
+pub const MAX_EXIT_GROUP_LIST: Duration = Duration::from_secs(1);
 /// One part in this many of the relay-wide permits is kept for calls that did
 /// not wait, unless configured.
 const NEW_CALL_RESERVE_PART: usize = 8;
@@ -70,6 +78,19 @@ pub const HTTP_OPEN_SMALL_256_PENDING_OPERATIONS: usize = 512;
 /// One owner may consume one exit's full stream allowance; the process bound
 /// above still leaves the other busy exit room.
 pub const HTTP_OPEN_SMALL_256_PENDING_PER_OWNER: usize = 256;
+
+/// How a relay picks an exit of a group.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExitGroups {
+    /// Every member in turn, wherever it is connected.
+    #[default]
+    Even,
+    /// The least busy member of this relay. A member of another relay takes
+    /// the call only when it is clearly less busy, and one that fails or
+    /// stays silent comes last.
+    LocalFirst,
+}
 
 /// The explicit relay configuration profile for one-RTT owner-local HTTP
 /// openings. Kept as a small enum so unknown spellings fail at the TOML
@@ -107,6 +128,9 @@ pub struct RelayLimits {
     /// never be consumed by one tenant/device.  Deployments serving many
     /// concurrent tenants should lower it.
     pub max_pending_operations_per_owner: usize,
+    /// Calls that may wait up to 2 seconds for one of the relay's own
+    /// `max_pending_operations` places, `0..=8192`. Zero refuses at once.
+    pub max_waiting_calls: usize,
     /// Proxy calls that may wait for one full exit, `0..=4096`. A tenant gets
     /// twice this and the relay four times this. `None` follows the profile:
     /// 32, or 1,024 for `small-256`. Zero refuses at once.
@@ -119,6 +143,19 @@ pub struct RelayLimits {
     /// other tenants. Below `max_pending_operations`. `None` keeps one eighth
     /// of it. Zero turns this off.
     pub new_call_reserve: Option<usize>,
+    /// Keep places on an exit free for callers that have few calls open there,
+    /// see [`caller_may_take`]. `None` follows the profile: on for `small-256`,
+    /// off for 64 places, which stay as they were.
+    pub share_exit_between_callers: Option<bool>,
+    /// Which exit of a group a call goes to.
+    pub exit_groups: ExitGroups,
+    /// How long a relay may choose from what it last read of a group, at most
+    /// one second. The chosen exit is always checked afresh. Zero reads the
+    /// whole group for each call.
+    pub exit_group_list: Duration,
+    /// Let a group's call go to another exit, once, when the way to its exit's
+    /// relay failed before anything of the request was sent.
+    pub exit_group_move: bool,
     pub max_devices: usize,
     pub max_devices_per_user: usize,
     pub max_queue_messages: usize,
@@ -130,6 +167,10 @@ pub struct RelayLimits {
     pub http_window_large_pool: bool,
     /// Negotiate short-lived opening offers for eligible local proxy requests.
     pub http_open_reservations: bool,
+    /// Ask an exit in use to send a new offer each second, so that a call
+    /// after a short pause needs no challenge of its own either. At most
+    /// 1,024 exits at a time. Off by default.
+    pub http_open_renew: bool,
     /// Select the same profile explicitly in SDK and TOML deployments.
     pub http_open_profile: HttpOpenProfile,
     /// Compress HTTP bodies between this relay and an exit that offers it,
@@ -153,6 +194,25 @@ pub struct RelayLimits {
     pub operation_timeout: Duration,
 }
 
+/// How many places of an exit one caller may hold for each that is free.
+const HELD_FOR_EACH_FREE_PLACE: usize = 3;
+
+/// Whether a caller with `held` calls open on an exit may open another while
+/// `free` of its places are free.
+///
+/// Alone a caller gets three quarters of the places: 192 of 256. The more
+/// callers are busy, the less each may hold. Only callers with a few calls each
+/// can take the last places. It ends no call.
+pub(crate) const fn caller_may_take(held: usize, free: usize) -> bool {
+    held < free.saturating_mul(HELD_FOR_EACH_FREE_PLACE)
+}
+
+/// The same for the calls that wait for a full exit. A caller with few calls
+/// open seldom waits, so one alone gets 15 of 16 places: 960 of 1,024.
+pub(crate) const fn caller_may_wait(waiting: usize, free: usize) -> bool {
+    waiting < free.saturating_mul(15)
+}
+
 impl Default for RelayLimits {
     fn default() -> Self {
         Self {
@@ -161,9 +221,14 @@ impl Default for RelayLimits {
             max_streams_per_device: 64,
             max_pending_operations: 128,
             max_pending_operations_per_owner: DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER,
+            max_waiting_calls: DEFAULT_MAX_WAITING_CALLS,
             max_waiting_per_exit: None,
             max_exit_wait: None,
             new_call_reserve: None,
+            share_exit_between_callers: None,
+            exit_groups: ExitGroups::Even,
+            exit_group_list: Duration::ZERO,
+            exit_group_move: false,
             max_devices: 1_024,
             max_devices_per_user: 16,
             max_queue_messages: 128,
@@ -171,6 +236,7 @@ impl Default for RelayLimits {
             http_window_kib: HttpWindow::default(),
             http_window_large_pool: false,
             http_open_reservations: false,
+            http_open_renew: false,
             http_open_profile: HttpOpenProfile::Standard,
             http_body_zstd: true,
             http_body_zstd_min_rtt: DEFAULT_HTTP_BODY_ZSTD_MIN_RTT,
@@ -213,6 +279,13 @@ impl RelayLimits {
         self.max_pending_operations.saturating_sub(reserve)
     }
 
+    /// Whether one caller must leave places on an exit to others.
+    #[must_use]
+    pub fn shares_exits(&self) -> bool {
+        self.share_exit_between_callers
+            .unwrap_or(self.http_open_profile == HttpOpenProfile::Small256)
+    }
+
     /// The most records one stream may have in flight. More relay-wide
     /// permits must not let one stream or session hold more memory.
     pub(crate) fn records_per_stream(&self, large_session: bool) -> usize {
@@ -229,6 +302,11 @@ impl RelayLimits {
         }
         if self.max_control_bytes == 0 || self.max_control_bytes > 32 * 1024 {
             return Err(ConfigError::Invalid("max_control_bytes must be 1..=32768"));
+        }
+        if self.http_open_renew && !self.http_open_reservations {
+            return Err(ConfigError::Invalid(
+                "http_open_renew = true requires http_open_reservations = true",
+            ));
         }
         match self.http_open_profile {
             HttpOpenProfile::Standard => {
@@ -285,6 +363,11 @@ impl RelayLimits {
                 }
             }
         }
+        if self.max_waiting_calls > MAX_PENDING_OPERATIONS_CEILING {
+            return Err(ConfigError::Invalid(
+                "max_waiting_calls must be 0..=8192; 0 refuses at once",
+            ));
+        }
         if self
             .max_waiting_per_exit
             .is_some_and(|places| places > MAX_WAITING_PER_EXIT_CEILING)
@@ -296,6 +379,11 @@ impl RelayLimits {
         if self.max_exit_wait.is_some_and(|wait| wait > MAX_EXIT_WAIT) {
             return Err(ConfigError::Invalid(
                 "exit_wait_ms must be 0..=5000; 0 refuses at once",
+            ));
+        }
+        if self.exit_group_list > MAX_EXIT_GROUP_LIST {
+            return Err(ConfigError::Invalid(
+                "exit_group_list_ms must be 0..=1000; 0 reads the group for each call",
             ));
         }
         if self
@@ -381,6 +469,8 @@ pub struct RelayOptions {
     pub public_edge: Option<PublicEdge>,
     pub challenge_interval: Duration,
     pub owner_lease: Duration,
+    /// See [`ServeConfig::device_follow_network`].
+    pub device_follow_network: bool,
     pub rotation: RotationConfig,
     pub shutdown: CancellationToken,
     /// Where the task that owns every session runs, and all that it starts.
@@ -412,6 +502,7 @@ impl RelayOptions {
             public_edge: None,
             challenge_interval: Duration::from_secs(2),
             owner_lease: Duration::from_secs(30),
+            device_follow_network: false,
             rotation: RotationConfig::default(),
             shutdown: CancellationToken::new(),
             session_runtime: None,
@@ -613,11 +704,11 @@ pub struct ClusterConfig {
     pub max_clock_skew_seconds: u64,
 
     /// How many peers may stop answering before this relay stops serving
-    /// (task row M7-C225).  0, the default, stops all public work while one
-    /// running peer cannot be reached.  Above 0, only requests for that
-    /// peer's devices are refused, as long as this relay reaches at least as
-    /// many peers as it misses.
-    #[serde(default)]
+    /// (task row M7-C225).  By default any number may, as long as this relay
+    /// reaches at least as many peers as it misses or there is only one other:
+    /// then only requests for the missing peers' devices are refused.  0 stops
+    /// all public work while one running peer cannot be reached.
+    #[serde(default = "default_tolerated_unreachable_peers")]
     pub tolerated_unreachable_peers: usize,
 
     /// Up to how many connections this relay opens to its peers, and how many
@@ -1060,6 +1151,17 @@ pub struct ServeConfig {
     /// (default) or the opt-in `"bbr"`.
     #[serde(default)]
     pub device_masque_congestion: MasqueCongestion,
+    /// How the relay's operating system paces WebSocket and HTTP/2 replies to
+    /// exits on the relay's own device listener: `"system"` (default),
+    /// `"cubic"` or the opt-in `"bbr"`. Linux only.
+    #[serde(default)]
+    pub device_tcp_congestion: TcpCongestion,
+    /// Keep up with a device that changes network. An HTTP/3 connection may
+    /// move to the device's new address. A device that has to connect again is
+    /// let in as soon as its old session fails to answer for three seconds,
+    /// instead of after 30 seconds of silence. Off by default.
+    #[serde(default)]
+    pub device_follow_network: bool,
     /// How accepted TCP device sockets start: `"system"` (default) or the
     /// opt-in `"until-loss"`, which keeps a socket of a long link on Reno
     /// until its first confirmed loss. Linux only
@@ -1145,6 +1247,11 @@ pub struct ServeConfig {
     /// M1/M2 configuration files stay valid.
     #[serde(default = "default_max_pending_operations_per_owner")]
     pub max_pending_operations_per_owner: usize,
+    /// Calls that may wait up to 2 seconds for one of the relay's own
+    /// `max_pending_operations` places, `0..=8192`. Absent, 1,024. Zero
+    /// refuses them at once.
+    #[serde(default = "default_max_waiting_calls")]
+    pub max_waiting_calls: usize,
     /// HTTP proxy calls that may wait for one full exit, `0..=4096`. A tenant
     /// gets twice this and the relay four times this. Absent, 32, or 1,024
     /// for `small-256`. Zero turns the wait off.
@@ -1159,6 +1266,28 @@ pub struct ServeConfig {
     /// turns this off.
     #[serde(default)]
     pub new_call_reserve: Option<usize>,
+    /// Keep places on an exit free for callers with few calls open there. One
+    /// caller alone then gets three quarters of them. Absent, on for
+    /// `small-256` and off otherwise. Turn it off where one account makes the
+    /// calls of many people.
+    #[serde(default)]
+    pub share_exit_between_callers: Option<bool>,
+    /// Which exit of a group a call goes to: `"even"`, all in turn wherever
+    /// they are, or `"local-first"`, one of this relay unless it is
+    /// overloaded beside another. Default `"even"`.
+    #[serde(default)]
+    pub exit_groups: ExitGroups,
+    /// How long in milliseconds, `0..=1000`, the relay may choose from what
+    /// it last read of a group. The chosen exit is always checked afresh; an
+    /// exit that joins gets its first call that much later. Default 0: read
+    /// the whole group for each call.
+    #[serde(default)]
+    pub exit_group_list_ms: u64,
+    /// Whether a group's call may go to another exit, once, when the way to
+    /// its exit's relay failed before anything of the request was sent.
+    /// Default false.
+    #[serde(default)]
+    pub exit_group_move: bool,
     /// Bounded control/data queue slots per device session.
     #[serde(default = "default_max_queue_messages")]
     pub max_queue_messages: usize,
@@ -1177,6 +1306,9 @@ pub struct ServeConfig {
     /// Opt in on new sessions only. Old exits retain their ordinary challenge.
     #[serde(default)]
     pub http_open_reservations: bool,
+    /// Keep an offer fresh for the exits in use. Requires the line above.
+    #[serde(default)]
+    pub http_open_renew: bool,
     /// `standard` preserves the existing 64-stream session shape. `small-256`
     /// is an explicit owner-local profile and requires the matching 256/512
     /// stream and admission limits below.
@@ -1678,6 +1810,7 @@ impl ServeConfig {
         }
         self.apply_limits(&mut options.limits);
         options.rotation = self.rotation.clone();
+        options.device_follow_network = self.device_follow_network;
     }
 
     pub(crate) fn apply_limits(&self, limits: &mut RelayLimits) {
@@ -1710,6 +1843,11 @@ impl ServeConfig {
             defaults.max_pending_operations_per_owner,
             self.max_pending_operations_per_owner,
         );
+        limits.max_waiting_calls = bounded(
+            limits.max_waiting_calls,
+            defaults.max_waiting_calls,
+            self.max_waiting_calls,
+        );
         // An embedder's own stricter value stays, as for the caps above.
         limits.max_waiting_per_exit =
             stricter(limits.max_waiting_per_exit, self.max_waiting_per_exit);
@@ -1719,6 +1857,12 @@ impl ServeConfig {
         );
         // Here the larger value is the stricter one.
         limits.new_call_reserve = limits.new_call_reserve.max(self.new_call_reserve);
+        limits.share_exit_between_callers = self
+            .share_exit_between_callers
+            .or(limits.share_exit_between_callers);
+        limits.exit_groups = self.exit_groups;
+        limits.exit_group_list = Duration::from_millis(self.exit_group_list_ms);
+        limits.exit_group_move = self.exit_group_move;
         limits.max_queue_messages = bounded(
             limits.max_queue_messages,
             defaults.max_queue_messages,
@@ -1729,6 +1873,7 @@ impl ServeConfig {
         limits.http_window_large_pool = self.http_window_large_pool;
         limits.http_wide_credit_mib = self.http_wide_credit_mib;
         limits.http_open_reservations = self.http_open_reservations;
+        limits.http_open_renew = self.http_open_renew;
         limits.http_open_profile = self.http_open_profile;
         limits.http_body_zstd = self.http_body_zstd;
         limits.http_body_zstd_min_rtt = Duration::from_millis(self.http_body_zstd_min_rtt_ms);
@@ -1853,6 +1998,11 @@ impl ServeConfig {
             ));
         }
         let own_listeners = self.has_own_listeners();
+        if !own_listeners && self.device_tcp_congestion != TcpCongestion::System {
+            return Err(ConfigError::Invalid(
+                "device_tcp_congestion requires the relay's own device listener",
+            ));
+        }
         if own_listeners && (self.oidc_issuer.trim().is_empty() || self.oidc_audience.is_empty())
             || self.redis_namespace.trim().is_empty()
             || self.deployment_incarnation.trim().is_empty()
@@ -2074,12 +2224,22 @@ impl ServeConfig {
     pub fn listener_descriptor_demand(&self) -> u64 {
         let own = if self.has_own_listeners() {
             let limit = self.listener_max_connections as u64;
-            2 * (limit + self.listener_refusal_margin as u64) + u64::from(self.device_masque)
+            2 * (limit + self.listener_refusal_margin as u64)
+                + 2 * self.waiting_descriptor_demand()
+                + u64::from(self.device_masque)
         } else {
             0
         };
         own.saturating_add(self.public_descriptor_demand())
             .saturating_add(self.upgraded_device_descriptor_demand())
+    }
+
+    /// Connections that wait for a place on one full listener.
+    fn waiting_descriptor_demand(&self) -> u64 {
+        if self.listener_refusal_margin == 0 {
+            return 0;
+        }
+        tunnel_transport::MAX_WAITING as u64
     }
 
     /// What the listeners of `[public]` can hold besides devices.
@@ -2104,6 +2264,10 @@ impl ServeConfig {
                     "2 x (listener_max_connections {} + listener_refusal_margin {})",
                     self.listener_max_connections, self.listener_refusal_margin,
                 ));
+                let waiting = self.waiting_descriptor_demand();
+                if waiting > 0 {
+                    parts.push(format!("2 x {waiting} connections that wait for a place"));
+                }
                 if self.device_masque {
                     parts.push("1 MASQUE QUIC socket".to_owned());
                 }
@@ -2199,16 +2363,20 @@ impl ServeConfig {
         Ok(crate::ListenerSocketOptions {
             device_masque: self.device_masque,
             device_masque_congestion: self.device_masque_congestion,
+            device_follow_network: self.device_follow_network,
             device_masque_restart: self.device_masque_restart(),
             // M6-C193: only consumer HTTP connections turn over; device
             // control and data sockets never do.
             consumer: tunnel_transport::AcceptedSocketOptions {
                 capacity,
                 turnover: Some(self.listener_turnover()),
+                strangers_make_room: true,
                 ..tunnel_transport::AcceptedSocketOptions::default()
             },
             device: tunnel_transport::AcceptedSocketOptions {
                 capacity,
+                congestion: self.device_tcp_congestion.kernel_name(),
+                strangers_make_room: true,
                 tcp_start: TcpStart::new(self.device_tcp_slow_start),
                 ..tunnel_transport::AcceptedSocketOptions::default()
             },
@@ -2260,6 +2428,7 @@ impl ServeConfig {
         }
         self.apply_limits(&mut options.limits);
         options.rotation = self.rotation.clone();
+        options.device_follow_network = self.device_follow_network;
         let listener_options = self
             .listener_options()
             .map_err(|error| crate::RelayError::Config(error.to_string()))?;
@@ -2351,6 +2520,7 @@ impl ServeConfig {
         }
         self.apply_limits(&mut options.limits);
         options.rotation = self.rotation.clone();
+        options.device_follow_network = self.device_follow_network;
         options.cluster = self.cluster.clone();
         crate::Relay::start_with_peer_and_listener_options(
             options,
@@ -2413,6 +2583,7 @@ impl ServeConfig {
         }
         self.apply_limits(&mut options.limits);
         options.rotation = self.rotation.clone();
+        options.device_follow_network = self.device_follow_network;
         options.cluster = self.cluster.clone();
         crate::Relay::start_embedded(
             options,
@@ -2474,6 +2645,10 @@ fn default_max_streams_per_device() -> usize {
 
 fn default_max_pending_operations() -> usize {
     RelayLimits::default().max_pending_operations
+}
+
+fn default_max_waiting_calls() -> usize {
+    DEFAULT_MAX_WAITING_CALLS
 }
 
 fn default_max_pending_operations_per_owner() -> usize {
@@ -2564,6 +2739,10 @@ fn default_peer_drain_timeout_seconds() -> u64 {
 
 fn default_checkpoint_timeout_seconds() -> u64 {
     MAX_CLUSTER_CHECKPOINT_TIMEOUT_SECONDS
+}
+
+fn default_tolerated_unreachable_peers() -> usize {
+    tunnel_cluster::membership::MAX_AUTHORIZED_NODES - 1
 }
 
 fn default_cluster_clock_skew_seconds() -> u64 {
@@ -3331,15 +3510,15 @@ consumer_tls_private_key = "consumer-key.pem"
     fn descriptor_limit_warning_follows_listener_capacity() {
         let config = ServeConfig::parse(valid_toml()).expect("valid");
         assert_eq!(config.upgraded_device_descriptor_demand(), 2_056);
-        assert_eq!(config.listener_descriptor_demand(), 2_216);
+        assert_eq!(config.listener_descriptor_demand(), 2_728);
         assert!(config.descriptor_limit_warning(None).is_none());
-        assert!(config.descriptor_limit_warning(Some(2_216)).is_none());
+        assert!(config.descriptor_limit_warning(Some(2_728)).is_none());
         assert!(config.descriptor_limit_warning(Some(1_048_576)).is_none());
         let warning = config
-            .descriptor_limit_warning(Some(2_215))
+            .descriptor_limit_warning(Some(2_727))
             .expect("a limit below demand warns");
         assert!(
-            warning.contains("2215") && warning.contains("2216"),
+            warning.contains("2727") && warning.contains("2728"),
             "{warning}"
         );
         let large = ServeConfig::parse(&format!(
@@ -3347,23 +3526,23 @@ consumer_tls_private_key = "consumer-key.pem"
             valid_toml()
         ))
         .expect("large");
-        assert_eq!(large.listener_descriptor_demand(), 10_280);
+        assert_eq!(large.listener_descriptor_demand(), 10_792);
         assert!(large.descriptor_limit_warning(Some(256)).is_some());
 
         let fleet = ServeConfig::parse(&format!("max_devices = 25000\n{}", valid_toml()))
             .expect("fleet-sized device limit");
         // Two sockets for each, and as many more as may rotate at once.
         assert_eq!(fleet.upgraded_device_descriptor_demand(), 50_196);
-        assert_eq!(fleet.listener_descriptor_demand(), 50_356);
+        assert_eq!(fleet.listener_descriptor_demand(), 50_868);
 
         let mut masque = config;
         masque.device_masque = true;
-        assert_eq!(masque.listener_descriptor_demand(), 2_217);
+        assert_eq!(masque.listener_descriptor_demand(), 2_729);
         let warning = masque
-            .descriptor_limit_warning(Some(2_216))
+            .descriptor_limit_warning(Some(2_728))
             .expect("UDP descriptors counted");
-        assert!(warning.contains("2216") && warning.contains("2217") && warning.contains("MASQUE"));
-        assert!(masque.descriptor_limit_warning(Some(2_217)).is_none());
+        assert!(warning.contains("2728") && warning.contains("2729") && warning.contains("MASQUE"));
+        assert!(masque.descriptor_limit_warning(Some(2_729)).is_none());
         assert!(masque.descriptor_limit_warning(None).is_none());
         masque.listener_max_connections = 1;
         masque.listener_refusal_margin = 0;
@@ -3390,8 +3569,8 @@ consumer_tls_private_key = "consumer-key.pem"
         for (config, listeners) in [
             (with(&alone, ""), 4_096),
             (with(&alone, TO_CONNECT), 2 * 4_096),
-            (with(valid_toml(), ""), 160 + 4_096),
-            (with(valid_toml(), TO_CONNECT), 160 + 2 * 4_096),
+            (with(valid_toml(), ""), 160 + 2 * 256 + 4_096),
+            (with(valid_toml(), TO_CONNECT), 160 + 2 * 256 + 2 * 4_096),
         ] {
             let demand = listeners + devices;
             assert_eq!(config.listener_descriptor_demand(), demand);
@@ -4039,6 +4218,43 @@ profiles = ["http-proxy-v1"]
     }
 
     #[test]
+    fn exit_groups_take_turns_unless_the_owner_of_the_relay_says_otherwise() {
+        let read = |line: &str| ServeConfig::parse(&format!("{line}\n{}", valid_toml()));
+        for (line, expected) in [
+            ("", ExitGroups::Even),
+            ("exit_groups = \"even\"", ExitGroups::Even),
+            ("exit_groups = \"local-first\"", ExitGroups::LocalFirst),
+        ] {
+            let mut limits = RelayLimits::default();
+            read(line).unwrap().apply_limits(&mut limits);
+            assert_eq!(limits.exit_groups, expected, "{line}");
+        }
+        assert!(read("exit_groups = \"nearest\"").is_err());
+        for (line, expected) in [("", false), ("exit_group_move = true", true)] {
+            let mut limits = RelayLimits::default();
+            read(line).unwrap().apply_limits(&mut limits);
+            assert_eq!(limits.exit_group_move, expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_group_is_read_for_each_call_unless_a_list_is_kept_for_up_to_a_second() {
+        let read = |line: &str| ServeConfig::parse(&format!("{line}\n{}", valid_toml()));
+        for (line, expected) in [
+            ("", 0),
+            ("exit_group_list_ms = 0", 0),
+            ("exit_group_list_ms = 1000", 1_000),
+        ] {
+            let mut limits = RelayLimits::default();
+            read(line).unwrap().apply_limits(&mut limits);
+            limits.validate().expect("in range");
+            assert_eq!(limits.exit_group_list, Duration::from_millis(expected));
+        }
+        let error = read("exit_group_list_ms = 1001").expect_err("too long");
+        assert!(error.to_string().contains("exit_group_list_ms"), "{error}");
+    }
+
+    #[test]
     fn serve_config_defaults_and_validates_the_per_owner_admission_bound() {
         let config = ServeConfig::parse(valid_toml()).expect("valid serve configuration");
         assert_eq!(
@@ -4541,16 +4757,19 @@ profiles = ["http-proxy-v1"]
         );
     }
 
-    /// M7-C223 and M7-C225: both are as before unless they are set, and
-    /// neither takes a number that no cluster can use.
+    /// M7-C223, M7-C225 and M7-C243: lost peers are tolerated unless that is
+    /// turned off, links stay as they were unless they are set, and neither
+    /// takes a number that no cluster can use.
     #[test]
-    fn a_cluster_tolerates_and_widens_nothing_unless_told_to() {
+    fn a_cluster_tolerates_lost_peers_and_widens_nothing_unless_told_to() {
         let with = |line: &str| {
             let toml = valid_cluster_toml().replace("[cluster]\n", &format!("[cluster]\n{line}\n"));
             ServeConfig::parse(&toml).map(|config| config.cluster.expect("cluster"))
         };
         let unset = with("").expect("neither");
-        assert_eq!(unset.tolerated_unreachable_peers, 0);
+        assert_eq!(unset.tolerated_unreachable_peers, 31);
+        let off = with("tolerated_unreachable_peers = 0").expect("off");
+        assert_eq!(off.tolerated_unreachable_peers, 0);
         assert_eq!(unset.peer_links, None);
         for links in [16, 96, 512] {
             let set = with(&format!("peer_links = {links}")).expect("in bounds");

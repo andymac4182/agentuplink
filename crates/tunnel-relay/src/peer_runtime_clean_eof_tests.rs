@@ -275,7 +275,7 @@ async fn run_cases(
                         let receiver = PeerExchangeRecv {
                             recv,
                             decoder: PeerRecordDecoder::new(budget.clone()),
-                            pending: VecDeque::new(),
+                            unread: None,
                             response: ResponsePhase::Body,
                             budget,
                             admission_cancellation: context
@@ -445,7 +445,7 @@ fn inbound_receiver(
         binding,
         recv,
         decoder: PeerRecordDecoder::new(budget),
-        pending: VecDeque::new(),
+        unread: None,
         admission_cancellation: context.as_ref().map(PeerAdmissionCancellation::token),
         admission_context: context,
         _connection_budget: connection_budget,
