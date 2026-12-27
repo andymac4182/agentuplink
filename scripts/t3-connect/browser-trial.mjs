@@ -23,7 +23,8 @@ if (![binaries, web, image, redis].every(Boolean)) throw new Error("set RELAY, W
 // Docker on a Mac runs in a machine of its own, which reaches this computer under this name.
 const isMac = process.platform === "darwin";
 const here = isMac ? "host.docker.internal" : "127.0.0.1";
-const directory = fs.mkdtempSync(path.join(os.tmpdir(), "browser-trial-"));
+// The Mac's own temporary folder is behind a link (/var), and the relay takes no path with a link in it.
+const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "browser-trial-"));
 const secret = crypto.randomUUID();
 let manager;
 const calls = serve({ secret, manager: new Proxy({}, { get: (_, name) => (...options) => manager[name](...options) }) });
@@ -38,7 +39,9 @@ await stack.start();
 const signed = await stack.signIn("t3-web", stack.authenticator);
 const admin = await App.signIn(stack, signed.session);
 
-const driver = new DockerDriver(isMac ? {} : { network: "host" });
+// Docker Desktop's socket is in the home folder; /var/run/docker.sock is there only if the person turned that on.
+const macSocket = path.join(os.homedir(), ".docker/run/docker.sock");
+const driver = new DockerDriver(isMac ? (fs.existsSync(macSocket) ? { socketPath: macSocket } : {}) : { network: "host" });
 const namespace = `browser-trial-${crypto.randomUUID()}`;
 const { T3CODE_RELAY_CONNECTOR_PATH: _, NODE_EXTRA_CA_CERTS: __, NODE_OPTIONS: ___, ...env } = stack.environment();
 env.RELAY_CONNECTOR_PROXY = env.RELAY_CONNECTOR_PROXY.replace("127.0.0.1", here);
