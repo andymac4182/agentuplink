@@ -803,6 +803,7 @@ mod tests {
         for lane in [Lane::Requests, Lane::Sockets] {
             let stop = CancellationToken::new();
             let opened = Opened::new(1, connection.clone(), lane, stop.clone());
+            let started = Instant::now();
             let later = async {
                 time::sleep(OPEN_TIMEOUT / 2).await;
                 opened.ready.clone().await
@@ -811,6 +812,7 @@ mod tests {
             let (first, second) = time::timeout(OPEN_TIMEOUT + Duration::from_secs(1), wait)
                 .await
                 .expect("the second waiter restarted the deadline");
+            assert!(started.elapsed() >= OPEN_TIMEOUT, "the lane gave up early");
             assert_eq!(first.unwrap_err().failure, Failure::Unreachable);
             assert_eq!(second.unwrap_err().failure, Failure::Unreachable);
             assert!(!connection.http.is_closed());

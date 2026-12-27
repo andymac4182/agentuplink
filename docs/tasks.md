@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T21:05:48+10:00
+Last updated: 2026-12-27T21:10:48+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -1866,7 +1866,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 
 | ID | Task | Status | Owner | Acceptance or evidence | Completed at |
 |---|---|---|---|---|---|
-| AU-PHONE-16 | [ ] Verify Rust phone gateway readiness, removal, relinking and concurrent open and close on loopback. | in progress | codex-swallow | Reopened after the review of `881dc62f`. Bound both readiness waits and release stale connections. Check saved key plus fresh invitation, declined replacements, shared opens, close while opening and staggered shutdown. Rerun the two Rust packages and strict Clippy. [Evidence](#completion-history). | — |
+| AU-PHONE-16 | [ ] Verify Rust phone gateway readiness, removal, relinking and concurrent open and close on loopback. | implemented awaiting verification | codex-swallow | The [gateway](../crates/tunnel-sealed-app/src/gateway.rs) shares a bounded readiness wait. The [machine owner](../crates/tunnel-sealed-app/src/machines.rs) shares one pending link and only replaces a working gateway after acceptance. Focused tests passed. Rerun both Rust packages, strict Clippy, formatting and diff checks. [Evidence](#completion-history). | — |
 | AU-HEALTH-01 | [ ] Check exit registration and candidate cancellation, WebSocket and capsule shutdown, tenant drains, peer forwarding, adapter cancellation, response framing and upload reservations. | implemented awaiting verification | codex-martin | Local component results below. Workspace checks and full networking acceptance remain open. | — |
 
 On macOS arm64 at `f85eba7e`, Rust 1.100.1 and Node 26.15.1, 14 focused Rust tests and 21 AI SDK tests passed.
@@ -5832,3 +5832,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T20:50:17+10:00 | AU-PHONE-16 | new scope | Bound readiness and stop outstanding work on shutdown. Check a saved key with a fresh link, simultaneous opens of one link, close while opening and a declined replacement alongside a healthy gateway. Rust library and synthetic loopback tests only. No FFI or native app checks in this rerun. |
 | 2026-12-27T21:05:48+10:00 | AU-PHONE-16 | opening regressions | With the readiness change on `52852ddd` and the original `cb2a9cc6` machine owner, staged tree `3666c784`, the four new [loopback cases](../crates/tunnel-sealed-app/tests/phone.rs) passed only staggered closure. The saved key plus a fresh invitation returned `NotApproved`, simultaneous opens returned different addresses, and `Close` left its opener waiting beyond two seconds. The request lane served another GET after the WebSocket ended and redialed after its own cut. |
 | 2026-12-27T21:05:48+10:00 | AU-PHONE-16 | readiness checks | At staged tree `e88706ea` on `52852ddd`, `cargo test --locked -p tunnel-sealed -p tunnel-sealed-app --lib -- an_idle_app_hears the_welcome_and_delayed an_idle_refusal an_unanswered_lane` passed 3 sealed tests and 1 gateway test. Each lane shares one 15 s readiness window. Shutdown cancels its wait, failure prevents reuse and the connection number guards eviction after redial. HTTP requests can still start before the welcome. A test-only gate holds SETTINGS until the welcome reaches both idle callers. Refusal stays distinct from EOF. |
+| 2026-12-27T21:10:48+10:00 | AU-PHONE-16 | opening and closure checks | With the [Rust machine owner](../crates/tunnel-sealed-app/src/machines.rs) changes on `86757941` (staged tree `37e73224`), `cargo test --locked -p tunnel-sealed-app --lib --test phone` filtered to the shared deadline test and seven [loopback cases](../crates/tunnel-sealed-app/tests/phone.rs) passed 8/8. Two calls for one invitation receive the same usable address. Close ends both pending calls, late answers cannot restore the candidate and the invitation can retry. Staggered cuts preserve HTTP until its own cut. Actual removal still ends both lanes within eight seconds before an explicit redial returns `NotApproved`. Fresh links work with or without the saved key. Declining a different link leaves the healthy address usable. |

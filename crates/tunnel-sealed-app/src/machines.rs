@@ -4,16 +4,22 @@
 //! goes in and out is what its desktop app has for the same
 //! (`apps/desktop/src/sealed/SealedMachines.ts` there).
 
-use std::{collections::HashMap, io, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    io,
+    path::PathBuf,
+    sync::Arc,
+};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tunnel_sealed::{Fingerprint, Invite, app::AppKey};
 use zeroize::Zeroizing;
 
 use crate::{
     dial,
+    door::Address,
     gateway::{Failed, Gateway, Options},
     tickets::Tickets,
 };
@@ -118,15 +124,50 @@ impl From<Failed> for Answer {
 }
 
 enum Ask {
-    Call(Call, oneshot::Sender<Answer>),
-    /// A link let the app in, so this is the machine's gateway now.
-    Keep(String, Opened),
+    Call(Call, oneshot::Sender<Reply>),
+    /// Only the owner may replace a working gateway or answer a pending link.
+    Finished(String, broadcast::Sender<Answer>, Result<Address, Failed>),
+}
+
+enum Reply {
+    Now(Answer),
+    Opening(broadcast::Receiver<Answer>),
 }
 
 #[derive(Clone)]
 struct Opened {
     app_key: Arc<Zeroizing<String>>,
+    invite: Option<String>,
     gateway: Gateway,
+}
+
+impl Opened {
+    fn matches(&self, key: &str, invite: Option<&str>) -> bool {
+        self.app_key.as_str() == key && (invite.is_none() || self.invite.as_deref() == invite)
+    }
+
+    fn answer(&self, address: &Address) -> Answer {
+        Answer::Open {
+            http_base_url: address.base_url("http"),
+            ws_base_url: address.base_url("ws"),
+            app_key: self.app_key.to_string(),
+        }
+    }
+}
+
+struct Opening {
+    candidate: Opened,
+    /// Each caller holds its own receiver for the single answer.
+    answer: broadcast::Sender<Answer>,
+}
+
+impl Opening {
+    fn cancel(self) {
+        self.candidate.gateway.close();
+        let _ = self
+            .answer
+            .send(Failed::new(Failure::Unreachable, "put away").into());
+    }
 }
 
 /// Each clone is the same app.  All of it ends with the last one.
@@ -144,6 +185,7 @@ impl App {
             tls: dial::tls(config.roots.as_deref())?,
             tickets: Tickets::kept_in(config.tickets.clone()),
             machines: HashMap::new(),
+            opening: HashMap::new(),
             keys_of_links: HashMap::new(),
             asks: asks.downgrade(),
             stop: CancellationToken::new(),
@@ -158,8 +200,12 @@ impl App {
         // Not sent is not answered either.
         let _ = self.0.send(Ask::Call(call, tell)).await;
         async move {
-            told.await
-                .unwrap_or_else(|_| Failed::new(Failure::Unreachable, "the app ends").into())
+            let answer = match told.await {
+                Ok(Reply::Now(answer)) => Some(answer),
+                Ok(Reply::Opening(mut opening)) => opening.recv().await.ok(),
+                Err(_) => None,
+            };
+            answer.unwrap_or_else(|| Failed::new(Failure::Unreachable, "the app ends").into())
         }
     }
 
@@ -172,6 +218,7 @@ struct Owner {
     tls: Arc<rustls::ClientConfig>,
     tickets: Tickets,
     machines: HashMap<String, Opened>,
+    opening: HashMap<String, Opening>,
     /// A machine may let this app in and the answer get lost.  The same link
     /// then works again, but only for the same key.
     keys_of_links: HashMap<String, Arc<Zeroizing<String>>>,
@@ -185,23 +232,23 @@ impl Owner {
         while let Some(ask) = asked.recv().await {
             match ask {
                 Ask::Call(call, tell) => self.call(call, tell).await,
-                Ask::Keep(id, opened) => self.keep(id, opened),
+                Ask::Finished(id, answer, result) => self.finish(id, &answer, result),
             }
         }
         self.stop.cancel();
     }
 
-    async fn call(&mut self, call: Call, tell: oneshot::Sender<Answer>) {
+    async fn call(&mut self, call: Call, tell: oneshot::Sender<Reply>) {
         let answer = match call {
-            Call::Open(open) => match self.open(open, tell).await {
-                None => return,
-                Some((tell, failed)) => {
-                    let _ = tell.send(failed.into());
-                    return;
-                }
-            },
+            Call::Open(open) => {
+                self.open(open, tell).await;
+                return;
+            }
             Call::Close { machine } => {
                 let id = machine.id();
+                if let Some(opening) = self.opening.remove(&id) {
+                    opening.cancel();
+                }
                 if let Some(opened) = self.machines.remove(&id) {
                     opened.gateway.close();
                 }
@@ -227,7 +274,7 @@ impl Owner {
                 Answer::Done
             }
         };
-        let _ = tell.send(answer);
+        let _ = tell.send(Reply::Now(answer));
     }
 
     fn keep(&mut self, id: String, opened: Opened) {
@@ -237,64 +284,106 @@ impl Owner {
         }
     }
 
-    /// Answers by itself later, unless it gives `tell` back.
-    async fn open(
+    fn finish(
         &mut self,
-        open: Open,
-        tell: oneshot::Sender<Answer>,
-    ) -> Option<(oneshot::Sender<Answer>, Failed)> {
+        id: String,
+        answer: &broadcast::Sender<Answer>,
+        result: Result<Address, Failed>,
+    ) {
+        // Close or a different link may have taken its turn while this opened.
+        let Entry::Occupied(entry) = self.opening.entry(id) else {
+            return;
+        };
+        if !entry.get().answer.same_channel(answer) {
+            return;
+        }
+        let (id, opening) = entry.remove_entry();
+        let candidate = opening.candidate;
+        let reply = match result {
+            Ok(address) => {
+                let reply = candidate.answer(&address);
+                self.keep(id, candidate);
+                reply
+            }
+            Err(failed) => {
+                candidate.gateway.close();
+                failed.into()
+            }
+        };
+        let _ = answer.send(reply);
+    }
+
+    async fn open(&mut self, open: Open, tell: oneshot::Sender<Reply>) {
         let id = open.machine.id();
         let (app_key, options) = match self.options(&open) {
             Ok(options) => options,
-            Err(failed) => return Some((tell, failed)),
+            Err(failed) => {
+                let _ = tell.send(Reply::Now(failed.into()));
+                return;
+            }
         };
+        let matches = |it: &Opened| it.matches(&app_key, open.invite_secret.as_deref());
         if let Some(secret) = &open.invite_secret {
             self.keys_of_links.insert(secret.clone(), app_key.clone());
+            if let Some(opening) = self.opening.get(&id)
+                && matches(&opening.candidate)
+            {
+                let _ = tell.send(Reply::Opening(opening.answer.subscribe()));
+                return;
+            }
         }
-        let current = self.machines.get(&id).cloned();
-        let current = current.filter(|it| **it.app_key == **app_key);
-        let is_new = current.is_none();
-        let opened = match current {
-            Some(opened) => opened,
-            None => match Gateway::start(options, &self.stop).await {
-                Ok(gateway) => Opened { app_key, gateway },
+        let current = self.machines.get(&id).filter(|it| matches(it)).cloned();
+        let opened = if let Some(opened) = current {
+            opened
+        } else {
+            let gateway = match Gateway::start(options, &self.stop).await {
+                Ok(gateway) => gateway,
                 Err(error) => {
-                    return Some((tell, Failed::new(Failure::Unreachable, error)));
-                }
-            },
-        };
-        // A link that turns out to be used must not cut off the connection
-        // that works.  With a saved key the address is kept from the start.
-        let by_link = open.invite_secret.is_some();
-        if is_new && !by_link {
-            self.keep(id.clone(), opened.clone());
-        }
-        let asks = self.asks.clone();
-        tokio::spawn(async move {
-            let answer = match opened.gateway.open().await {
-                Ok(address) => {
-                    if is_new
-                        && by_link
-                        && let Some(asks) = asks.upgrade()
-                    {
-                        let _ = asks.send(Ask::Keep(id, opened.clone())).await;
-                    }
-                    Answer::Open {
-                        http_base_url: address.base_url("http"),
-                        ws_base_url: address.base_url("ws"),
-                        app_key: opened.app_key.to_string(),
-                    }
-                }
-                Err(failed) => {
-                    if is_new && by_link {
-                        opened.gateway.close();
-                    }
-                    failed.into()
+                    let failed = Failed::new(Failure::Unreachable, error);
+                    let _ = tell.send(Reply::Now(failed.into()));
+                    return;
                 }
             };
-            let _ = tell.send(answer);
+            let opened = Opened {
+                app_key,
+                invite: open.invite_secret,
+                gateway,
+            };
+            if opened.invite.is_some() {
+                self.try_link(id, opened, tell);
+                return;
+            }
+            self.keep(id, opened.clone());
+            opened
+        };
+        tokio::spawn(async move {
+            let answer = match opened.gateway.open().await {
+                Ok(address) => opened.answer(&address),
+                Err(failed) => failed.into(),
+            };
+            let _ = tell.send(Reply::Now(answer));
         });
-        None
+    }
+
+    /// Only a link that lets this app in can displace its working gateway.
+    fn try_link(&mut self, id: String, candidate: Opened, tell: oneshot::Sender<Reply>) {
+        let (answer, waiting) = broadcast::channel(1);
+        let gateway = candidate.gateway.clone();
+        let opening = Opening {
+            candidate,
+            answer: answer.clone(),
+        };
+        if let Some(previous) = self.opening.insert(id.clone(), opening) {
+            previous.cancel();
+        }
+        let _ = tell.send(Reply::Opening(waiting));
+        let asks = self.asks.clone();
+        tokio::spawn(async move {
+            let result = gateway.open().await;
+            if let Some(asks) = asks.upgrade() {
+                let _ = asks.send(Ask::Finished(id, answer, result)).await;
+            }
+        });
     }
 
     fn options(&self, open: &Open) -> Result<(Arc<Zeroizing<String>>, Options), Failed> {

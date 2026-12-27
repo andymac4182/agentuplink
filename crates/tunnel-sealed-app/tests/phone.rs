@@ -90,7 +90,7 @@ struct Home {
 }
 
 impl Home {
-    async fn new(hostname: &str) -> Self {
+    async fn new(hostname: &str, approved: impl Fn() + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let waiting = Arc::new(Notify::new());
@@ -108,7 +108,7 @@ impl Home {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::in_state(directory.path());
         let origin = LoopbackOrigin::new("127.0.0.1", port).unwrap();
-        let machine = MachinesEnd::open(store.clone(), origin, |_| {}).unwrap();
+        let machine = MachinesEnd::open(store.clone(), origin, move |_| approved()).unwrap();
         machine.at(hostname).await.unwrap();
         let machine = Arc::new(machine);
         Self {
@@ -139,6 +139,8 @@ struct Mood {
     came: AtomicUsize,
     /// Answers that no place is left, unless a ticket comes along.
     full: AtomicBool,
+    /// The first request connection and the first WebSocket connection.
+    ends: [CancellationToken; 2],
 }
 
 struct Relay {
@@ -171,9 +173,17 @@ async fn carry(
 
 impl Relay {
     async fn new() -> (Self, Home) {
+        Self::on_approval(|_| {}).await
+    }
+
+    async fn on_approval(
+        approved: impl Fn(&watch::Sender<bool>) + Send + Sync + 'static,
+    ) -> (Self, Home) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let hostname = format!("localhost:{}", listener.local_addr().unwrap().port());
-        let home = Home::new(&hostname).await;
+        let flows = watch::Sender::new(true);
+        let gate = flows.clone();
+        let home = Home::new(&hostname, move || approved(&gate)).await;
         let key = rcgen::KeyPair::generate().unwrap();
         let certificate = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
         let certificate = certificate.self_signed(&key).unwrap();
@@ -193,7 +203,7 @@ impl Relay {
             mood: Arc::default(),
             machine: watch::Sender::new(home.machine.clone()),
             cut: watch::Sender::new(CancellationToken::new()),
-            flows: watch::Sender::new(true),
+            flows,
         };
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
         let (hostname, mood) = (relay.hostname.clone(), relay.mood.clone());
@@ -215,7 +225,8 @@ impl Relay {
                         };
                         head.push(byte);
                     }
-                    mood.came.fetch_add(1, Ordering::SeqCst);
+                    let number = mood.came.fetch_add(1, Ordering::SeqCst);
+                    let end = mood.ends.get(number).cloned().unwrap_or_default();
                     let text = String::from_utf8_lossy(&head).to_lowercase();
                     if mood.full.load(Ordering::SeqCst) && !text.contains("x-sealed-ticket:") {
                         let busy = b"HTTP/1.1 503 x\r\nagent-uplink-error: busy\r\ncontent-length: 0\r\n\r\n";
@@ -229,6 +240,7 @@ impl Relay {
                     let (from_machine, to_machine) = tokio::io::split(far);
                     tokio::select! {
                         () = cut.cancelled() => {}
+                        () = end.cancelled() => {}
                         _ = machine.serve_websocket(near, &hostname) => {}
                         _ = carry(from_app, to_machine, flows.clone()) => {}
                         _ = carry(from_machine, to_app, flows) => {}
@@ -299,14 +311,17 @@ fn failure(answer: Answer) -> Failure {
     }
 }
 
-async fn by_link(app: &App, machine: &Machine, secret: &str) -> Answer {
-    app.call(Call::Open(Open {
+fn invitation(machine: &Machine, secret: &str, app_key: Option<String>) -> Call {
+    Call::Open(Open {
         machine: machine.clone(),
-        app_key: None,
+        app_key,
         invite_secret: Some(secret.to_owned()),
         device_name: "A phone".into(),
-    }))
-    .await
+    })
+}
+
+async fn by_link(app: &App, machine: &Machine, secret: &str) -> Answer {
+    app.call(invitation(machine, secret, None)).await
 }
 
 async fn by_key(app: &App, machine: &Machine, key: &str) -> Answer {
@@ -501,7 +516,7 @@ async fn another_key_in_the_machines_place_stops_the_app() {
     let app = relay.app();
     let open = opened(by_link(&app, &machine, &home.link()).await);
     // The relay leads to a machine of its own, which would let anyone in.
-    let impostor = Home::new(&relay.hostname).await;
+    let impostor = Home::new(&relay.hostname, || {}).await;
     open.disconnect_during_request(&home, async {
         relay.machine.send_replace(impostor.machine.clone());
         relay.cut();
@@ -542,14 +557,8 @@ async fn a_removed_app_is_told_and_a_new_link_lets_it_in() {
             socket.next().await
         })
         .await;
-    // The bridge can end the TCP stream without sending a WebSocket close frame.
-    match ended {
-        None | Some(Ok(Message::Close(_))) => {}
-        Some(Err(WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => {}
-        Some(Err(WsError::Io(error))) if error.kind() == io::ErrorKind::ConnectionReset => {}
-        Some(Err(error)) => panic!("unexpected WebSocket error after removal: {error}"),
-        Some(Ok(_)) => panic!("expected the removed app's WebSocket to close"),
-    }
+    assert_closed(ended);
+    assert!(matches!(app.call(Call::Redial).await, Answer::Done));
     let before = relay.came();
     assert_eq!(
         failure(by_key(&app, &machine, &open.key).await),
@@ -559,6 +568,142 @@ async fn a_removed_app_is_told_and_a_new_link_lets_it_in() {
     let again = opened(by_link(&app, &machine, &home.link()).await);
     assert!(again.key != open.key, "a new link must issue a new app key");
     again.works().await;
+}
+
+fn assert_closed(ended: Option<Result<Message, WsError>>) {
+    // The bridge can end the TCP stream without sending a WebSocket close frame.
+    match ended {
+        None | Some(Ok(Message::Close(_))) => {}
+        Some(Err(WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => {}
+        Some(Err(WsError::Io(error))) if error.kind() == io::ErrorKind::ConnectionReset => {}
+        Some(Err(error)) => panic!("unexpected WebSocket error: {error}"),
+        Some(Ok(_)) => panic!("expected the WebSocket to close"),
+    }
+}
+
+#[tokio::test]
+async fn the_request_connection_outlives_the_socket_connection_until_its_own_cut() {
+    let (relay, home) = Relay::new().await;
+    let machine = home.at(&relay.hostname);
+    let app = relay.app();
+    let open = opened(by_link(&app, &machine, &home.link()).await);
+    let mut socket = open.socket(&format!("{}ws", open.inside)).await.unwrap();
+    socket.next().await.unwrap().unwrap();
+    open.disconnect_during_request(&home, async {
+        relay.mood.ends[1].cancel();
+        assert_closed(socket.next().await);
+        open.works().await;
+        assert_eq!(
+            relay.came(),
+            2,
+            "the original request connection still works"
+        );
+        relay.mood.ends[0].cancel();
+    })
+    .await;
+    open.works().await;
+    assert_eq!(relay.came(), 3, "the next request needs a fresh connection");
+}
+
+#[tokio::test]
+async fn a_new_invitation_works_with_the_removed_apps_saved_key() {
+    let (relay, home) = Relay::new().await;
+    let machine = home.at(&relay.hostname);
+    let app = relay.app();
+    let first = opened(by_link(&app, &machine, &home.link()).await);
+    let id = home.store.approved().unwrap()[0].id.unwrap();
+    assert!(home.store.remove(id).unwrap());
+    assert!(matches!(app.call(Call::Redial).await, Answer::Done));
+    assert_eq!(
+        failure(by_key(&app, &machine, &first.key).await),
+        Failure::NotApproved
+    );
+
+    let link = home.link();
+    let call = invitation(&machine, &link, Some(first.key.clone()));
+    let again = opened(app.call(call).await);
+    assert!(again.key == first.key, "the supplied key must be kept");
+    again.works().await;
+    assert_eq!(home.store.approved().unwrap()[0].id, Some(id));
+    let same = opened(by_key(&app, &machine, &first.key).await);
+    assert!(same.inside == again.inside);
+}
+
+/// Stop just before the welcome can reach the app. The machine has already
+/// accepted this key, so the same link and key must still work on retry.
+async fn before_welcome() -> (Relay, Home, App, Call, impl Future<Output = Answer>) {
+    let waiting = Arc::new(Notify::new());
+    let approved = waiting.clone();
+    let (relay, home) = Relay::on_approval(move |flows| {
+        flows.send_replace(false);
+        approved.notify_one();
+    })
+    .await;
+    let app = relay.app();
+    let call = invitation(&home.at(&relay.hostname), &home.link(), None);
+    let first = app.ask(call.clone()).await;
+    tokio::time::timeout(Duration::from_secs(5), waiting.notified())
+        .await
+        .expect("the machine never received the invitation");
+    (relay, home, app, call, first)
+}
+
+#[tokio::test]
+async fn two_opens_of_the_same_invitation_share_one_gateway() {
+    let (relay, home, app, call, first) = before_welcome().await;
+    let second = app.ask(call).await;
+    // Let both calls have their turn while neither can have an answer.
+    assert!(matches!(app.call(Call::Back).await, Answer::Done));
+    relay.flows.send_replace(true);
+    let (first, second) = tokio::join!(first, second);
+    let (first, second) = (opened(first), opened(second));
+    assert!(first.key == second.key);
+    assert!(first.inside == second.inside && first.authority == second.authority);
+    first.works().await;
+    let mut socket = second
+        .socket(&format!("{}ws", second.inside))
+        .await
+        .unwrap();
+    socket.next().await.unwrap().unwrap();
+    assert_eq!(relay.came(), 2);
+    assert_eq!(home.store.approved().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_unanswered_welcome_expires_and_the_same_invitation_can_retry() {
+    let (relay, home, app, call, first) = before_welcome().await;
+    // The peer has already accepted the link. Advance only the silent wait.
+    tokio::time::pause();
+    let answer = tokio::time::timeout(Duration::from_secs(16), first)
+        .await
+        .expect("the gateway never gave up on the welcome");
+    tokio::time::resume();
+    assert_eq!(failure(answer), Failure::Unreachable);
+    let before = relay.came();
+    relay.flows.send_replace(true);
+    opened(app.call(call).await).works().await;
+    assert!(relay.came() > before);
+    assert_eq!(home.store.approved().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn closing_during_open_cancels_it_before_the_welcome() {
+    let (relay, home, app, call, first) = before_welcome().await;
+    let second = app.ask(call.clone()).await;
+    let machine = home.at(&relay.hostname);
+    assert!(matches!(
+        app.call(Call::Close { machine }).await,
+        Answer::Done
+    ));
+    let waiting = async { tokio::join!(first, second) };
+    let (first, second) = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("Close left an opener waiting for a welcome");
+    assert_eq!(failure(first), Failure::Unreachable);
+    assert_eq!(failure(second), Failure::Unreachable);
+    relay.flows.send_replace(true);
+    opened(app.call(call).await).works().await;
+    assert_eq!(home.store.approved().unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -587,6 +732,8 @@ async fn it_comes_back_after_a_cut_and_a_bad_link_ends_nothing() {
         failure(by_link(&app, &machine, "short").await),
         Failure::LinkInvalid
     );
+    let still_open = opened(by_key(&app, &machine, &open.key).await);
+    assert!(still_open.authority == open.authority && still_open.inside == open.inside);
     open.works().await;
     let put_away = Call::Close {
         machine: machine.clone(),
