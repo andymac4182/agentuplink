@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    fs,
     path::PathBuf,
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
@@ -15,18 +16,24 @@ use super::{
     group::{Group, Shared, metrics, private_directory, value},
     hold::{Holder, Plan},
     load::{self, Caller, Sample},
+    machines,
     script::{self, Witness},
+    streams::{self, Front, Users},
 };
 
 pub type Outcome<T = ()> = Result<T, String>;
 
 const USAGE: &str = "relay_groups [--groups 1] [--relays 3] [--exits 100 (in each group)] \
 [--rps 0 (in all)] [--seconds 60 (at least 2)] [--transport websocket|masque|masque-h2] \
-[--placement any|same|fixed|direct (with processes)] [--stop none|term|kill|redis|pause:MILLISECONDS|script (steps on stdin)] [--connect-rate 100] \
+[--placement any|same|fixed|direct (with processes)] [--stop none|term|kill|roll|redis|pause:MILLISECONDS|script (steps on stdin)] [--connect-rate 100] \
 [--processes 0 (that hold the exits; 0 is this one)] [--shares 1,1,1 (of the exits, for each relay)] \
 [--patience 15 (seconds until a caller leaves)] [--samples FILE] [--witness FILE] [--held 0 (exits that connect only by a step)] [--redis-ports 0,0,0 (a way to Redis for each relay)] \
 [--peer-network loopback|linked (over scripts/relay-link.c)] [--relay-settings TOML] [--cluster-settings TOML] [--ready-seconds 90] \
-[--binaries target/release] [--directory NEW_DIRECTORY]";
+[--binaries target/release] [--directory NEW_DIRECTORY] \
+[--t3 0 (machines in each group, held by a process)] [--users 0 (of uploads, downloads and calls each, and four times \
+as many WebSockets, to exits and to machines)] [--first-binaries DIRECTORY (what runs before `--stop roll`)] \
+[--holder PROGRAM (this one of another version, for the processes)] [--between 10 (seconds after each relay)] \
+[--websockets no|yes (through exits, which older versions refuse)]";
 
 pub struct Options {
     pub groups: usize,
@@ -53,6 +60,12 @@ pub struct Options {
     pub linked: bool,
     pub ready_seconds: u64,
     pub binaries: PathBuf,
+    pub first_binaries: PathBuf,
+    pub holder: Option<PathBuf>,
+    pub machines: usize,
+    pub users: usize,
+    pub between: u64,
+    pub websockets: bool,
     pub directory: Option<PathBuf>,
 }
 
@@ -74,6 +87,7 @@ impl Options {
         let redis_ports = redis_ports
             .split(',')
             .map(|it| it.parse().map_err(|_| USAGE));
+        let binaries = take("--binaries", "target/release");
         let options = Self {
             groups: number(take("--groups", "1"))?,
             relays,
@@ -101,13 +115,31 @@ impl Options {
             redis_ports: redis_ports.collect::<Result<_, _>>()?,
             linked: take("--peer-network", "loopback") == "linked",
             ready_seconds: number(take("--ready-seconds", "90"))? as u64,
-            binaries: take("--binaries", "target/release").into(),
+            first_binaries: take("--first-binaries", &binaries).into(),
+            binaries: binaries.into(),
+            holder: Some(take("--holder", ""))
+                .filter(|it| !it.is_empty())
+                .map(PathBuf::from),
+            machines: number(take("--t3", "0"))?,
+            users: number(take("--users", "0"))?,
+            websockets: match take("--websockets", "no").as_str() {
+                "yes" => true,
+                "no" => false,
+                _ => return Err(USAGE.to_owned()),
+            },
+            between: number(take("--between", "10"))? as u64,
             directory: Some(take("--directory", ""))
                 .filter(|it| !it.is_empty())
                 .map(PathBuf::from),
         };
+        if options.stop == "roll"
+            && (options.exits == 0 || (options.rps == 0 && options.users == 0))
+        {
+            return Err("--stop roll requires exits and positive --rps or --users".to_owned());
+        }
         if given.is_empty()
             && options.groups > 0
+            && options.held <= options.exits
             && options.relays > 0
             && options.shares.len() == options.relays
             && options.redis_ports.len() == options.relays
@@ -324,6 +356,122 @@ fn way_back(exits: &[Arc<Exit>], stopped: u64) -> serde_json::Value {
     })
 }
 
+/// Of those that lost a session: how often, and for how long in all and at
+/// most.
+fn away(exits: &[Arc<Exit>]) -> serde_json::Value {
+    let lost = || exits.iter().filter(|it| it.losses.load(Relaxed) > 0);
+    let spread = |of: &dyn Fn(&Exit) -> u64| {
+        let mut all: Vec<_> = lost().map(|it| of(it) * 1_000).collect();
+        all.sort_unstable();
+        [50, 95, 100].map(|percent| part(&all, percent))
+    };
+    json!({"of": exits.len(), "lost_a_session": lost().count(),
+        "losses": lost().map(|it| it.losses.load(Relaxed)).sum::<u64>(),
+        "longest_ms_p50_p95_max": spread(&|it| it.longest_away.load(Relaxed)),
+        "in_all_ms_p50_p95_max": spread(&|it| it.away.load(Relaxed))})
+}
+
+/// Whatever stands in for a load balancer in front of a group.
+struct Balancers<'a> {
+    exits: Arc<Targets>,
+    public: Option<Arc<Targets>>,
+    holders: Vec<&'a mut Holder>,
+}
+
+impl Balancers<'_> {
+    async fn set(&mut self, relay: usize, up: bool) -> Outcome {
+        self.exits.set(relay, up);
+        if let Some(public) = &self.public {
+            public.set(relay, up);
+        }
+        for holder in &mut self.holders {
+            holder.set(relay, up).await?;
+        }
+        Ok(())
+    }
+}
+
+/// When a relay left the load balancer, ended, and was ready as another one.
+struct Mark {
+    relay: usize,
+    out: u64,
+    signaled: u64,
+    ended: u64,
+    ready: u64,
+    retries: usize,
+}
+
+/// As a deploy does it: out of the load balancer, asked to stop, started from
+/// the other program, and back in once it says that it is ready.
+async fn update(
+    group: &mut Group,
+    relay: usize,
+    options: &Options,
+    front: &mut Balancers<'_>,
+    start: Instant,
+) -> Outcome<Mark> {
+    let now = || u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
+    let out = now();
+    front.set(relay, false).await?;
+    sleep(Duration::from_secs(1)).await;
+    group.signal_relay(relay, "TERM")?;
+    let signaled = now();
+    let limit = now() + 90_000;
+    while group.is_running(relay) {
+        if now() > limit {
+            return Err(format!(
+                "relay {relay} did not end:\n{}",
+                group.log_of(relay)
+            ));
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    let status = group.relay_exit(relay)?;
+    if !status.success() {
+        return Err(format!(
+            "relay {relay} failed orderly shutdown ({status}):\n{}",
+            group.log_of(relay)
+        ));
+    }
+    let mut retries = 0;
+    let ended = now();
+    group.relays[relay].binaries.clone_from(&options.binaries);
+    group.start_relay(relay)?;
+    let limit = now() + options.ready_seconds * 1_000;
+    loop {
+        let answer = metrics(&group.relays[relay]).await;
+        if answer.is_some_and(|it| value(&it, "tunnel_relay_ready") >= 1.0) {
+            break;
+        }
+        if now() > limit {
+            return Err(format!(
+                "relay {relay} is not ready:\n{}",
+                group.log_of(relay)
+            ));
+        }
+        if !group.is_running(relay) {
+            let status = group.relay_exit(relay)?;
+            retries += 1;
+            say(
+                "restart_retry",
+                json!({"relay": relay, "retry": retries, "exit": status.to_string()}),
+            );
+            group.start_relay(relay)?;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    let ready = now();
+    front.set(relay, true).await?;
+    Ok(Mark {
+        relay,
+        out,
+        signaled,
+        ended,
+        ready,
+        retries,
+    })
+}
+
 /// Answered, failed and the median, every five seconds after the stop.
 fn course(samples: &[Sample], from: u64, to: u64) -> Vec<serde_json::Value> {
     (from..to)
@@ -353,6 +501,9 @@ pub async fn run() -> Outcome {
         .clone()
         .unwrap_or_else(|| temporary.path().join("fleet"));
     let shared = shared(directory)?;
+    if options.machines > 0 {
+        machines::write_certificate(&shared)?;
+    }
     let start = Instant::now();
     let now = || u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
 
@@ -424,7 +575,12 @@ pub async fn run() -> Outcome {
 
     let served = Arc::default();
     let witness = Witness::to(&options.witness)?;
-    let origin = load::origin(served, witness.clone(), 0).await?;
+    let (seen, mut all_seen) = mpsc::unbounded_channel();
+    let origin = if options.users > 0 {
+        streams::origin(seen).await?
+    } else {
+        load::origin(served, witness.clone(), 0).await?
+    };
     let mut all_targets = Vec::new();
     let mut all_exits = Vec::new();
     for group in &groups {
@@ -473,11 +629,56 @@ pub async fn run() -> Outcome {
                     devices: part.iter().map(|exit| exit.device).collect(),
                     per_second: options.connect_rate as f64
                         / (options.processes * options.groups) as f64,
+                    websockets: options.websockets,
+                    machines: Vec::new(),
+                    public_ca: PathBuf::new(),
                 };
-                of_group.push(Holder::start(&plan, part.to_vec(), start).await?);
+                let holder = options.holder.as_deref();
+                of_group.push(Holder::start(holder, &plan, part.to_vec(), start).await?);
             }
             holders.push(of_group);
         }
+    }
+    let mut all_public = Vec::new();
+    let mut all_machines = Vec::new();
+    let mut machine_names = Vec::new();
+    let mut machine_holders = Vec::new();
+    for (index, group) in groups.iter().enumerate() {
+        if options.machines == 0 {
+            break;
+        }
+        let registered = machines::register(&shared, group, options.machines, origin).await?;
+        let public = group.relays.iter().map(|relay| relay.public).collect();
+        let public = Targets::new(public, options.shares.clone(), witness.clone());
+        exits::balancer_at(public.clone(), None, group.public_port).await?;
+        let (names, tokens): (Vec<_>, Vec<_>) = registered.into_iter().unzip();
+        let mirrors: Vec<_> = names
+            .iter()
+            .map(|_| Arc::new(Exit::new(uuid::Uuid::nil(), Default::default(), None)))
+            .collect();
+        let directory = shared.path(&format!("g{index}/machines"));
+        private_directory(&directory)?;
+        let plan = Plan {
+            relays: Vec::new(),
+            shares: Vec::new(),
+            transport: options.transport.clone(),
+            placement: Placement::Any,
+            slots: 0,
+            origin,
+            service: group.service,
+            ca: PathBuf::new(),
+            directory,
+            devices: Vec::new(),
+            per_second: 100.0,
+            websockets: false,
+            machines: tokens,
+            public_ca: shared.path("public-ca.pem"),
+        };
+        let holder = options.holder.as_deref();
+        machine_holders.push(Holder::start(holder, &plan, mirrors.clone(), start).await?);
+        all_public.push(public);
+        all_machines.push(mirrors);
+        machine_names.push(names);
     }
     for n in options.held..options.exits {
         if options.processes > 0 {
@@ -495,7 +696,11 @@ pub async fn run() -> Outcome {
         0
     };
     let until = now() + starting + options.ready_seconds * 1_000;
-    while up(&all_exits).iter().sum::<usize>() < total - options.held && now() < until {
+    let machines_wanted = options.machines * options.groups;
+    while (up(&all_exits).iter().sum::<usize>() < total - options.held
+        || up(&all_machines).iter().sum::<usize>() < machines_wanted)
+        && now() < until
+    {
         sleep(Duration::from_millis(250)).await;
     }
     let errors: u64 = all_exits
@@ -514,7 +719,7 @@ pub async fn run() -> Outcome {
     };
     say(
         "exits",
-        json!({"up": up(&all_exits), "of_each": options.exits,
+        json!({"up": up(&all_exits), "of_each": options.exits, "machines_up": up(&all_machines),
             "ramp_seconds": (now() - ramp) as f64 / 1_000.0, "failed_attempts": errors,
             "each_exit_sent_and_received_bytes_to_connect": carried().map(|it| it.0 / total as u64),
             "memory_mib_redis_authority_relays": groups.iter().map(Group::memory).collect::<Vec<_>>(),
@@ -553,6 +758,55 @@ pub async fn run() -> Outcome {
             waiting: waiting.clone(),
         };
         running.push(tokio::spawn(caller.run(stop.clone())));
+    }
+    // Keep the rolling group's completions separate until coverage is checked.
+    let (first, mut first_done) = mpsc::unbounded_channel();
+    let (others, mut other_done) = mpsc::unbounded_channel();
+    if options.users > 0 {
+        let public = fs::read(shared.path("public-ca.pem")).unwrap_or_default();
+        for (index, group) in groups.iter().enumerate() {
+            let done = if index == 0 {
+                first.clone()
+            } else {
+                others.clone()
+            };
+            let users = Arc::new(Users { start, done });
+            let mut fronts = vec![Front::Exits {
+                relays: group.relays.iter().map(|relay| relay.consumer).collect(),
+                targets: all_targets[index].clone(),
+                exits: all_exits[index].clone(),
+                service: group.service.to_string(),
+                token: group.token.clone(),
+                tls: tls.clone(),
+            }];
+            if options.machines > 0 {
+                let tls = tunnel_transport::load_server_auth_client_config_from_pem_with_alpn(
+                    &public,
+                    &[b"http/1.1"],
+                );
+                fronts.push(Front::Machines {
+                    port: group.public_port,
+                    names: machine_names[index].clone(),
+                    tls: tls.map_err(|error| error.to_string())?,
+                });
+            }
+            for front in fronts {
+                for which in 0..options.users {
+                    for kind in ["upload", "download", "call"] {
+                        let users = users.clone();
+                        let user = users.repeat(front.clone(), which, kind, stop.clone());
+                        running.push(tokio::spawn(user));
+                    }
+                }
+                if matches!(front, Front::Exits { .. }) && !options.websockets {
+                    continue;
+                }
+                for which in 0..options.users * 4 {
+                    let user = users.clone().socket(front.clone(), which, stop.clone());
+                    running.push(tokio::spawn(user));
+                }
+            }
+        }
     }
     sleep(Duration::from_secs(3)).await;
     let steady = now();
@@ -599,6 +853,7 @@ pub async fn run() -> Outcome {
         Some(ms) => Some(ms.parse::<u64>().map_err(|error| error.to_string())?),
         None => None,
     };
+    let mut marks = Vec::new();
     if options.stop == "script" {
         let watched = script::watch_owners(&groups[0], &all_exits[0], &witness);
         script::play(
@@ -611,6 +866,17 @@ pub async fn run() -> Outcome {
         )
         .await?;
         watched.abort();
+    } else if options.stop == "roll" {
+        let mut front = Balancers {
+            exits: all_targets[0].clone(),
+            public: all_public.first().cloned(),
+            holders: holders.iter_mut().take(1).flatten().collect(),
+        };
+        for relay in 0..options.relays {
+            let group = &mut groups[0];
+            marks.push(update(group, relay, &options, &mut front, start).await?);
+            sleep(Duration::from_secs(options.between)).await;
+        }
     } else if options.stop != "none" {
         match options.stop.as_str() {
             "redis" => groups[0].kill_redis(),
@@ -625,7 +891,7 @@ pub async fn run() -> Outcome {
                     // As a deploy does: out of the load balancer first.
                     all_targets[0].set(0, false);
                     for holder in holders.iter_mut().take(1).flatten() {
-                        holder.take_out(0).await?;
+                        holder.set(0, false).await?;
                     }
                     sleep(Duration::from_secs(1)).await;
                 }
@@ -649,7 +915,7 @@ pub async fn run() -> Outcome {
         while now() < end {
             if unnoticed.as_mut().is_some_and(|it| it.try_recv().is_ok()) {
                 for holder in holders.iter_mut().take(1).flatten() {
-                    holder.take_out(0).await?;
+                    holder.set(0, false).await?;
                 }
                 unnoticed = None;
             }
@@ -690,7 +956,7 @@ pub async fn run() -> Outcome {
     let last = spread(&groups[0]).await;
     stop.cancel();
     drop(sender);
-    let _ = tokio::time::timeout(
+    let drained = tokio::time::timeout(
         Duration::from_secs(20),
         futures_util::future::join_all(running),
     )
@@ -723,6 +989,79 @@ pub async fn run() -> Outcome {
         let lines: Vec<_> = samples.iter().map(line).collect();
         std::fs::write(&options.samples, lines.join("\n")).map_err(|error| error.to_string())?;
     }
+    let mut done = Vec::new();
+    while let Ok(one) = first_done.try_recv() {
+        done.push(one);
+    }
+    let first_count = done.len();
+    while let Ok(one) = other_done.try_recv() {
+        done.push(one);
+    }
+    let mut failures = Vec::new();
+    if options.stop == "roll" {
+        if !drained.is_ok_and(|jobs| jobs.iter().all(Result::is_ok)) {
+            failures.push("traffic tasks timed out or failed".to_owned());
+        }
+        // Include late outcomes of calls offered during the run.
+        let failed = samples
+            .iter()
+            .filter(|it| it.offered_at < ended && it.at >= steady && it.status != 200)
+            .count();
+        if failed > 0 {
+            failures.push(format!("{failed} forward calls failed"));
+        }
+        let users = streams::summary(&done, steady, u64::MAX);
+        if users
+            .as_object()
+            .is_some_and(|kinds| kinds.values().any(|kind| kind["well"] != kind["all"]))
+        {
+            say("user_outcomes_including_drain", users);
+            failures.push("user traffic failed".to_owned());
+        }
+        let ends = marks.iter().skip(1).map(|it| it.out).chain([ended]);
+        for (mark, end) in marks.iter().zip(ends) {
+            // Traffic between updates cannot establish coverage during a restart.
+            let calls = samples
+                .iter()
+                .filter(|it| it.group == 0 && (mark.signaled..mark.ready).contains(&it.offered_at))
+                .count();
+            let users = streams::summary(&done[..first_count], mark.signaled, mark.ready);
+            let user_calls = users["exit call"]["well"].as_u64().unwrap_or(0);
+            if (options.rps > 0 && calls == 0) || (options.users > 0 && user_calls == 0) {
+                failures.push(format!(
+                    "missing forward traffic during relay {}",
+                    mark.relay
+                ));
+            }
+            say(
+                "updated",
+                json!({"relay": mark.relay, "ms_to_end": mark.ended - mark.out,
+                    "ms_to_ready": mark.ready - mark.ended,
+                    "restart_retries": mark.retries,
+                    "term_at_ms": mark.signaled,
+                    "ms_from_term_to_ready": mark.ready - mark.signaled,
+                    "first_group_calls_offered_until_ready": calls,
+                    "user_exit_calls_answered_until_ready": user_calls,
+                    "calls": summary(&samples, mark.out, end, None),
+                    "users": streams::summary(&done, mark.out, end)}),
+            );
+        }
+    }
+    if options.users > 0 {
+        let service = streams::twice(&mut all_seen);
+        if options.stop == "roll" && service["seen_twice"] != json!({}) {
+            failures.push("service received duplicate requests".to_owned());
+        }
+        say(
+            "users",
+            json!({"before": streams::summary(&done, steady, stopped),
+                "after": streams::summary(&done, stopped, ended),
+                "service": service,
+                "exits_away": away(&all_exits[0]),
+                "machines_away": away(all_machines.first().map_or(&[], Vec::as_slice)),
+                "machines_up_at_the_end": up(&all_machines)}),
+        );
+    }
     let result = json!({
         "before": summary(&samples, steady, stopped, None),
         "after": summary(&samples, stopped, ended, None),
@@ -738,9 +1077,15 @@ pub async fn run() -> Outcome {
         "all_back_after_ms": back,
         "back_ms_p50_p95_max": [part(&arrivals, 50), part(&arrivals, 95), part(&arrivals, 100)],
         "way_back": way_back(&all_exits[0], stopped),
-        "survivors_not_ready_ms": unready_ms,
+        "survivors_not_ready_ms": (options.stop != "roll").then_some(unready_ms),
         "spread": last,
     });
     say("result", result);
+    if !failures.is_empty() {
+        return Err(format!(
+            "rolling verification failed: {}",
+            failures.join(", ")
+        ));
+    }
     Ok(())
 }

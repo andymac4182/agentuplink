@@ -26725,6 +26725,30 @@ impl Relay {
                     None => server,
                 };
                 let peer_diagnostics = server.diagnostics();
+                // E1-33: a departure marker this node's previous boot left is
+                // deleted before the peer listener accepts, so no peer can
+                // read it beside a process that answers.  Bounded; a relay
+                // that cannot delete it does not start.  Nothing after this
+                // can refuse the start: until it serves, the node is as gone
+                // as its last process said, and without the marker every peer
+                // would wait for confirmations and be unready until it has
+                // them (task row M7-C262).
+                if crate::relay_beacon::ROLLING_UPDATE
+                    && let Some(liveness) = peer_runtime.relay_liveness()
+                {
+                    match liveness.clear_departure_before_serving().await {
+                        Ok(true) => {
+                            tracing::info!(
+                                "the departure of this node's last process is withdrawn"
+                            );
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            cancel.cancel();
+                            return Err(RelayError::Transport(error.to_string()));
+                        }
+                    }
+                }
                 // The endpoint has already been constructed and validated by the
                 // caller.  Publish Bound from the library lifecycle itself so
                 // readiness cannot depend on an executable-specific setter.

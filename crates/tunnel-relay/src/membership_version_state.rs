@@ -20,7 +20,9 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use tunnel_cluster::membership::{MAX_AUTHORIZED_NODES, MembershipVersionState};
+use tunnel_cluster::membership::{
+    MAX_AUTHORIZED_NODES, MembershipRecordDigests, MembershipVersionState,
+};
 
 /// Schema version for the local membership-fence envelope.
 pub const MEMBERSHIP_VERSION_STATE_SCHEMA_VERSION: u16 = 1;
@@ -181,8 +183,32 @@ impl Error for MembershipVersionStateStoreError {}
 #[derive(Clone, Debug)]
 pub struct MembershipVersionStateStore {
     file: MembershipFenceFile,
-    _lock: Arc<File>,
+    owner: Arc<StoreOwner>,
     writer: mpsc::SyncSender<SaveRequest>,
+}
+
+#[derive(Debug)]
+struct StoreOwner {
+    _lock: File,
+    digests: Option<DigestWriter>,
+}
+
+#[derive(Debug)]
+struct DigestWriter {
+    sender: mpsc::SyncSender<MembershipRecordDigests>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Drop for StoreOwner {
+    fn drop(&mut self) {
+        // Close the only sender and drain pending writes while we still hold
+        // the lock. A fresh bootstrap may remove the sidecar as soon as we
+        // return, and no old writer may recreate it afterwards.
+        if let Some(writer) = self.digests.take() {
+            drop(writer.sender);
+            let _ = writer.thread.join();
+        }
+    }
 }
 
 /// Saves queued for the writer thread.  The queue is bounded: a caller
@@ -230,6 +256,33 @@ fn run_writer(file: MembershipFenceFile, requests: mpsc::Receiver<SaveRequest>) 
     }
 }
 
+/// The thread that writes the digests (task row M7-C261).  Only the last
+/// store drop waits for it. Fence saves never queue behind digest writes.
+fn run_digest_writer(file: MembershipFenceFile, requests: mpsc::Receiver<MembershipRecordDigests>) {
+    let mut saved = None;
+    let mut warned = false;
+    for digests in requests {
+        // Every pass sends them, and few passes find a new record.
+        if saved.as_ref() == Some(&digests) {
+            continue;
+        }
+        match file.save_digests(&digests) {
+            Ok(()) => (saved, warned) = (Some(digests), false),
+            // The next pass sends them again.
+            Err(error) => {
+                if !warned {
+                    tracing::warn!(
+                        %error,
+                        "the digests of the accepted membership records were not saved; \
+                         a relay that starts again waits for the next publication"
+                    );
+                }
+                warned = true;
+            }
+        }
+    }
+}
+
 impl MembershipVersionStateStore {
     /// Open an existing state file in persisted mode.
     ///
@@ -256,6 +309,13 @@ impl MembershipVersionStateStore {
         let store = Self::new(path, identity)?;
         let envelope = PersistedMembershipVersionState::empty(&store.file.identity);
         let bytes = encode_envelope(&envelope)?;
+        // Even a default build can be followed by a rolling restart at
+        // the same version. Retire the previous digests before publishing
+        // fresh fences, but never on an attempted bootstrap over a file.
+        if matches!(fs::symlink_metadata(&store.file.path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            store.file.remove_digests()?;
+        }
         store.file.create_initial(&bytes)?;
         Ok(store)
     }
@@ -313,6 +373,24 @@ impl MembershipVersionStateStore {
         response.result
     }
 
+    /// Store which records the saved versions stand for, in a file beside the
+    /// fences, whose format an older relay goes on reading.  It neither waits
+    /// nor fails: the file is only a help to the next start.  Call it after
+    /// the save of those versions.  While a write is under way it keeps one
+    /// more, and drops others: the next pass sends what is current then.
+    pub fn save_record_digests(&self, digests: MembershipRecordDigests) {
+        if let Some(writer) = &self.owner.digests {
+            let _ = writer.sender.try_send(digests);
+        }
+    }
+
+    /// The digests of the last save.  A file that is missing, damaged or not
+    /// this relay's counts as none.
+    #[must_use]
+    pub fn load_record_digests(&self) -> MembershipRecordDigests {
+        self.file.load_digests().unwrap_or_default()
+    }
+
     fn new(
         path: impl Into<PathBuf>,
         identity: MembershipVersionStateIdentity,
@@ -322,7 +400,7 @@ impl MembershipVersionStateStore {
         validate_identifier(&identity.deployment_id)?;
         validate_identifier(&identity.deployment_incarnation)?;
         validate_identifier(&identity.node_id)?;
-        let lock = Arc::new(open_lock_file(&lock_path(&path)?)?);
+        let lock = open_lock_file(&lock_path(&path)?)?;
         let file = MembershipFenceFile { path, identity };
         let (writer, requests) = mpsc::sync_channel(WRITER_QUEUE);
         let writer_file = file.clone();
@@ -330,9 +408,23 @@ impl MembershipVersionStateStore {
             .name("membership-fence-writer".to_owned())
             .spawn(move || run_writer(writer_file, requests))
             .map_err(|_| MembershipVersionStateStoreError::Io)?;
+        let digests = if crate::relay_beacon::ROLLING_UPDATE {
+            let (sender, requests) = mpsc::sync_channel(1);
+            let digest_file = file.clone();
+            let thread = std::thread::Builder::new()
+                .name("membership-digest-writer".to_owned())
+                .spawn(move || run_digest_writer(digest_file, requests))
+                .map_err(|_| MembershipVersionStateStoreError::Io)?;
+            Some(DigestWriter { sender, thread })
+        } else {
+            None
+        };
         Ok(Self {
             file,
-            _lock: lock,
+            owner: Arc::new(StoreOwner {
+                _lock: lock,
+                digests,
+            }),
             writer,
         })
     }
@@ -369,6 +461,73 @@ impl MembershipFenceFile {
         };
         let bytes = encode_envelope(&envelope)?;
         self.replace_atomically(&bytes, timing)
+    }
+
+    fn beside(&self) -> Result<Self, MembershipVersionStateStoreError> {
+        let name = self.path.file_name().and_then(|name| name.to_str());
+        let name = name.ok_or(MembershipVersionStateStoreError::InvalidPath)?;
+        let path = self.path.with_file_name(format!("{name}.records"));
+        validate_path(&path)?;
+        Ok(Self {
+            path,
+            identity: self.identity.clone(),
+        })
+    }
+
+    fn remove_digests(&self) -> Result<(), MembershipVersionStateStoreError> {
+        let beside = self.beside()?;
+        // Leave no additional lock file on a normal default bootstrap.
+        match fs::symlink_metadata(&beside.path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(MembershipVersionStateStoreError::Io),
+            Ok(_) => {}
+        }
+        // The sibling can itself be another store's primary. Take its
+        // ordinary writer lock and require our exact digest envelope.
+        let _lock = open_lock_file(&lock_path(&beside.path)?)?;
+        self.load_digests()?;
+        let parent = parent_directory(&beside.path);
+        let metadata = ensure_parent_directory(parent)?;
+        fs::remove_file(&beside.path).map_err(|_| MembershipVersionStateStoreError::Io)?;
+        sync_parent_directory(parent, &metadata)
+    }
+
+    fn save_digests(
+        &self,
+        digests: &MembershipRecordDigests,
+    ) -> Result<(), MembershipVersionStateStoreError> {
+        let identity = self.identity.clone();
+        let envelope = PersistedRecordDigests {
+            schema_version: MEMBERSHIP_VERSION_STATE_SCHEMA_VERSION,
+            deployment_id: identity.deployment_id,
+            deployment_incarnation: identity.deployment_incarnation,
+            node_id: identity.node_id,
+            digests: digests.clone(),
+        };
+        let bytes = serde_json::to_vec(&envelope)
+            .map_err(|_| MembershipVersionStateStoreError::Serialization)?;
+        let beside = self.beside()?;
+        let _lock = open_lock_file(&lock_path(&beside.path)?)?;
+        match self.load_digests() {
+            Ok(_) => beside.replace_atomically(&bytes, &mut SaveTiming::default()),
+            Err(MembershipVersionStateStoreError::Missing) => beside.create_initial(&bytes),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn load_digests(&self) -> Result<MembershipRecordDigests, MembershipVersionStateStoreError> {
+        let bytes = read_bounded_file(&self.beside()?.path)?;
+        let envelope: PersistedRecordDigests = serde_json::from_slice(&bytes)
+            .map_err(|_| MembershipVersionStateStoreError::Corrupt)?;
+        if envelope.schema_version != MEMBERSHIP_VERSION_STATE_SCHEMA_VERSION
+            || envelope.deployment_id != self.identity.deployment_id
+            || envelope.deployment_incarnation != self.identity.deployment_incarnation
+            || envelope.node_id != self.identity.node_id
+            || envelope.digests.records.len() > MAX_AUTHORIZED_NODES
+        {
+            return Err(MembershipVersionStateStoreError::IdentityMismatch);
+        }
+        Ok(envelope.digests)
     }
 
     fn validate_envelope(
@@ -499,6 +658,17 @@ struct PersistedMembershipVersionState {
     deployment_incarnation: String,
     node_id: String,
     state: MembershipVersionState,
+}
+
+/// The file beside it, for the same relay of the same deployment.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedRecordDigests {
+    schema_version: u16,
+    deployment_id: String,
+    deployment_incarnation: String,
+    node_id: String,
+    digests: MembershipRecordDigests,
 }
 
 impl PersistedMembershipVersionState {
@@ -914,6 +1084,182 @@ mod tests {
                 .map(|(node_id, version)| ((*node_id).to_owned(), *version))
                 .collect(),
         }
+    }
+
+    fn digests(version: u64) -> MembershipRecordDigests {
+        let digest = tunnel_cluster::membership::MembershipRecordDigest {
+            version,
+            sha256: [7; 32],
+        };
+        MembershipRecordDigests {
+            records: [("relay-b".to_owned(), digest)].into(),
+        }
+    }
+
+    #[test]
+    fn rebootstrap_without_digest_writes_retires_the_previous_record_at_the_same_version() {
+        let directory = TestDirectory::new();
+        let path = directory.state_path();
+        let previous = MembershipVersionStateStore::bootstrap(&path, identity()).expect("original");
+        let fences = state(1, &[("relay-b", 2)]);
+        previous.save(&fences).expect("record A");
+        // Seed the rolling writer's exact file even in a default build.
+        previous.file.save_digests(&digests(2)).expect("digest A");
+        assert_eq!(previous.file.load_digests().expect("read A"), digests(2));
+        drop(previous);
+        fs::remove_file(&path).expect("retire original fences");
+
+        let fresh = MembershipVersionStateStore::bootstrap(&path, identity()).expect("fresh");
+        fresh.save(&fences).expect("record B at the same version");
+        drop(fresh);
+        let restarted = MembershipVersionStateStore::open(&path, identity()).expect("restart");
+        assert_eq!(restarted.load().expect("fences"), fences);
+        assert_eq!(
+            restarted.file.load_digests(),
+            Err(MembershipVersionStateStoreError::Missing)
+        );
+    }
+
+    #[test]
+    fn digest_operations_preserve_another_fence_even_after_its_owner_drops() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("state");
+        let sibling = directory.0.join("state.records");
+        let other = MembershipVersionStateStore::bootstrap(&sibling, identity()).expect("other");
+        other
+            .save(&state(1, &[("relay-b", 2)]))
+            .expect("save other");
+        let original = fs::read(&sibling).expect("other bytes");
+        let file = MembershipFenceFile {
+            path: path.clone(),
+            identity: identity(),
+        };
+        let check = |error| {
+            assert_eq!(
+                MembershipVersionStateStore::bootstrap(&path, identity()).expect_err("collision"),
+                error
+            );
+            assert!(!path.exists());
+            assert_eq!(file.save_digests(&digests(3)), Err(error));
+            assert_eq!(fs::read(&sibling).expect("preserved"), original);
+        };
+        check(MembershipVersionStateStoreError::Busy);
+        drop(other);
+        check(MembershipVersionStateStoreError::Corrupt);
+    }
+
+    #[test]
+    fn digest_operations_preserve_foreign_and_damaged_sidecars() {
+        let directory = TestDirectory::new();
+        let file = MembershipFenceFile {
+            path: directory.state_path(),
+            identity: identity(),
+        };
+        let mut foreign = file.clone();
+        foreign.identity.node_id = "relay-z".to_owned();
+        foreign.save_digests(&digests(2)).expect("foreign");
+        let path = file.beside().expect("sibling").path;
+        for bytes in [
+            fs::read(&path).expect("foreign bytes"),
+            b"unrelated".to_vec(),
+        ] {
+            fs::write(&path, &bytes).expect("fixture");
+            assert!(file.remove_digests().is_err());
+            assert!(file.save_digests(&digests(3)).is_err());
+            assert_eq!(fs::read(&path).expect("preserved"), bytes);
+        }
+    }
+
+    #[cfg(feature = "rolling-update")]
+    #[test]
+    fn last_drop_drains_digests_before_immediate_reopen_and_bootstrap() {
+        let directory = TestDirectory::new();
+        let path = directory.state_path();
+        let store = MembershipVersionStateStore::bootstrap(&path, identity()).expect("bootstrap");
+        let last = store.clone();
+        drop(store);
+        last.save(&state(1, &[("relay-b", 3)])).expect("fences");
+        last.save_record_digests(digests(3));
+        drop(last);
+
+        // No polling or retry: disposal must finish the write and release the lock.
+        let reopened = MembershipVersionStateStore::open(&path, identity()).expect("reopen");
+        assert_eq!(reopened.load_record_digests(), digests(3));
+        reopened
+            .save(&state(2, &[("relay-b", 4)]))
+            .expect("advance");
+        reopened.save_record_digests(digests(4));
+        drop(reopened);
+        fs::remove_file(&path).expect("retire fences");
+        let fresh = MembershipVersionStateStore::bootstrap(&path, identity()).expect("fresh");
+        assert!(!directory.0.join("membership-state.json.records").exists());
+        assert_eq!(
+            fresh.load_record_digests(),
+            MembershipRecordDigests::default()
+        );
+    }
+
+    /// Task row M7-C261.
+    #[test]
+    #[cfg(feature = "rolling-update")]
+    fn digests_are_kept_beside_fences_that_stay_as_they_were() {
+        let directory = TestDirectory::new();
+        let path = directory.state_path();
+        let store = MembershipVersionStateStore::bootstrap(&path, identity()).expect("bootstrap");
+        assert_eq!(
+            store.load_record_digests(),
+            MembershipRecordDigests::default()
+        );
+        store.save(&state(1, &[("relay-b", 3)])).expect("fences");
+        let fences = fs::read(&path).expect("the file of the fences");
+        store.save_record_digests(digests(3));
+        let saved = || store.load_record_digests() == digests(3);
+        for _ in 0..500 {
+            if saved() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(saved());
+        assert_eq!(fs::read(&path).expect("the same file"), fences);
+
+        let beside = directory.0.join("membership-state.json.records");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&beside).expect("a file").permissions().mode();
+            assert_eq!(mode & 0o777, MEMBERSHIP_VERSION_STATE_FILE_MODE);
+        }
+        // Another relay's, a damaged and a missing file say nothing, and none
+        // of them stops a start.
+        let whole = fs::read_to_string(&beside).expect("digests");
+        for text in [whole.replace("relay-a", "relay-z"), whole[..20].to_owned()] {
+            fs::write(&beside, text).expect("write");
+            assert_eq!(
+                store.load_record_digests(),
+                MembershipRecordDigests::default()
+            );
+        }
+        // They end with the fences that they are of.
+        fs::write(&beside, &whole).expect("write");
+        assert_eq!(store.load_record_digests(), digests(3));
+        drop(store);
+        assert_eq!(
+            MembershipVersionStateStore::bootstrap(&path, identity()).err(),
+            Some(MembershipVersionStateStoreError::AlreadyExists)
+        );
+        assert!(beside.exists());
+        fs::rename(&path, directory.0.join("earlier fences")).expect("rename");
+        let next = MembershipVersionStateStore::bootstrap(&path, identity()).expect("bootstrap");
+        assert!(!beside.exists());
+        drop(next);
+        fs::rename(directory.0.join("earlier fences"), &path).expect("rename");
+        let store = MembershipVersionStateStore::open(&path, identity()).expect("open");
+        assert_eq!(
+            store.load_record_digests(),
+            MembershipRecordDigests::default()
+        );
+        assert_eq!(store.load().expect("fences"), state(1, &[("relay-b", 3)]));
     }
 
     #[test]

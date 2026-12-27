@@ -61,7 +61,7 @@ use uuid::Uuid;
 use self::peer_readiness::{
     AbsenceChange, DepartureLook, MAX_CONCURRENT_PEER_PROBES, PEER_PROBE_TIMEOUT,
     PeerListenerState, PeerProbeState, PeerReadiness, PeerReadinessError, PeerReadinessRevision,
-    PeerRouteTarget, ProbeFailure, RouteRefusal,
+    PeerRouteTarget, ProbeFailure, RETURNED_PEER_PROBE_TIMEOUT, RouteRefusal,
 };
 use crate::actor::HttpOpening;
 use crate::http::exit_load::Told;
@@ -1797,10 +1797,11 @@ impl PeerRuntime {
             .map_err(peer_readiness_error)?;
 
         let tolerant = readiness.tolerates_unreachable();
+        let heard = &readiness;
         let mut probes = stream::iter(targets.into_iter().map(|target| async move {
             let expires_at = TokioInstant::now() + PEER_PROBE_TIMEOUT;
             let mut opening = false;
-            let result = self
+            let mut result = self
                 .probe_route_until(&target, expires_at, &mut opening)
                 .await;
             // Only a probe that got no answer from the peer asks the shared
@@ -1816,18 +1817,38 @@ impl PeerRuntime {
             // open, where unreachable peers are tolerated: the wait was for
             // this relay's own room, and a missing beacon must not make a
             // peer that is there an absent one.
-            let full = opening
-                && tolerant
-                && matches!(
-                    &result,
-                    Err(PeerRuntimeError::Transport(PeerTransportError::Timeout))
-                );
+            let waited_for_room = |opening: bool, result: &Result<String, PeerRuntimeError>| {
+                opening
+                    && tolerant
+                    && matches!(
+                        result,
+                        Err(PeerRuntimeError::Transport(PeerTransportError::Timeout))
+                    )
+            };
+            let mut full = waited_for_room(opening, &result);
             let presence = match (&result, &self.liveness) {
                 (Err(error), Some(liveness)) if !full && probe_failure_may_be_absence(error) => {
                     Some(liveness.observe_peer_presence(target.node_id()).await)
                 }
                 _ => None,
             };
+            // The beacon of another process than the one that answered this
+            // relay last: the peer was started again, perhaps while it was
+            // being asked, so no answer to that says nothing about it.  Ask
+            // it once, and record what comes of that instead (M7-C262).
+            if crate::relay_beacon::ROLLING_UPDATE
+                && presence
+                    .as_ref()
+                    .and_then(|presence| presence.beacon_boot.as_deref())
+                    .is_some_and(|boot_id| heard.is_successor_boot(&target, boot_id))
+            {
+                let expires_at = TokioInstant::now() + RETURNED_PEER_PROBE_TIMEOUT;
+                opening = false;
+                result = self
+                    .probe_route_until(&target, expires_at, &mut opening)
+                    .await;
+                full = waited_for_room(opening, &result);
+            }
             (target, result, full, presence)
         }))
         .buffer_unordered(MAX_CONCURRENT_PEER_PROBES);
