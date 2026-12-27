@@ -76,6 +76,22 @@ three times each. 1,000 exits first, then 20,000: idle, joins, 1,000 calls a
 second spread and on a few exits, and
 `--faults redis-restart,redis-cut,redis-pause:2,redis-pause:4,redis-full:3`.
 
+For each comparison arm set `redis_transport` explicitly, including
+`--settings 'redis_transport = "off"'` for the baseline. With an explicit
+setting, [relay-fleet.py](../scripts/relay-fleet.py) reads the appended log
+from the start of each relay process. Startup and every change must confirm
+the expected mode with `fallbacks=0`. After the calls end, the script sends
+one more `SIGHUP` without editing the file and waits up to 10 seconds for
+a fresh confirmation. A repaired lane still counts as a fallback. Only the
+21 requested changes appear in `signals` and `changed`.
+
+Each measured relay must pass before restart or stop. The script also checks
+for fallback warnings through process exit. Discard the run if the script
+exits unsuccessfully, even if it printed earlier measurements. An older
+relay without the counter cannot verify a configured run. Omitting the
+setting leaves the default signal behavior alone. See the
+[focused regressions](testing.md#redis-transport-checks-for-fleet-measurements).
+
 Then the case with the most to gain: Redis 2 ms away, and a crowd that joins
 at once after the relay was killed. There "on" should have everybody back
 sooner. And a switch on and back off with 20,000 exits connected and calls

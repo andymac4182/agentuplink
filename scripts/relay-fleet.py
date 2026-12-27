@@ -3,7 +3,7 @@
 
 Runs the real `tunnel-relay serve` against a disposable Redis with TLS, and
 exits over WebSocket, MASQUE over HTTP/2, MASQUE over HTTP/3 and T3 Connect.
-Build first:
+Use Python 3.11 or later. Build first:
 
   cargo build --release --locked -p tunnel-relay
   cargo build --release --locked -p tunnel-test-harness --features fleet --example relay_fleet
@@ -27,6 +27,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import shutil
 import signal
@@ -36,10 +37,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 KINDS = ("ws", "h2", "h3", "t3")
 TICK = os.sysconf("SC_CLK_TCK")
+TRANSPORT_TIMEOUT = 10
 # glibc's own threshold grows, and then the large and mostly unused receive
 # buffer of each HTTP/3 exit would be filled with zeros. One exit alone would
 # not notice, and the relay has one such buffer for all.
@@ -146,16 +149,75 @@ async def far_away(port, target, seconds):
         await server.serve_forever()
 
 
-def check_transport_changes(log, requested):
-    if "lane changes so far back to redis-rs" in log:
-        raise SystemExit("Redis transport fell back during measurement")
-    if "is not in use on every lane" in log or "Redis transport unchanged" in log:
-        raise SystemExit("Redis transport change failed during measurement")
-    prefix = "Redis transport in use: "
-    confirmed = [line.partition(prefix)[2].strip() for line in log.splitlines() if prefix in line]
-    if confirmed != requested:
-        raise SystemExit(f"Redis transport switches incomplete or out of order: {confirmed!r} vs {requested!r}")
-    return len(confirmed)
+class TransportLog:
+    """Consume only this relay's records, from before spawn through process exit."""
+
+    def __init__(self, path, mode):
+        self.path = path
+        self.offset = path.stat().st_size if path.exists() else 0
+        self.mode = mode
+        self.verified = False
+
+    @staticmethod
+    def confirmation(line):
+        if b"lane changes so far back to redis-rs" in line:
+            raise SystemExit("Redis transport fell back during measurement")
+        if b"is not in use on every lane" in line or b"Redis transport unchanged" in line:
+            raise SystemExit("Redis transport change failed during measurement")
+        if b"Redis transport in use" not in line:
+            return None
+        match = re.fullmatch(
+            rb"tunnel-relay: Redis transport in use: (off|maintenance|authorization) fallbacks=([0-9]+)\n",
+            line)
+        if not match:
+            raise SystemExit("Malformed Redis transport acknowledgement or missing fallback counter")
+        if match[2] != b"0":
+            raise SystemExit("Redis transport fell back during measurement")
+        return match[1].decode()
+
+    def expect(self, requested, relay=None):
+        """Wait for complete lines in order. Never count a partial or previous acknowledgement."""
+        deadline = time.monotonic() + TRANSPORT_TIMEOUT
+        confirmed = 0
+        with self.path.open("rb") as log:
+            log.seek(self.offset)
+            while time.monotonic() < deadline:
+                if relay is not None and relay.poll() is not None:
+                    raise SystemExit("Relay exited before Redis transport verification")
+                end = os.fstat(log.fileno()).st_size
+                if end < self.offset:
+                    raise SystemExit("Redis transport log was truncated")
+                while self.offset < end and time.monotonic() < deadline:
+                    line = log.readline(min(end - self.offset, 1 << 20))
+                    if not line.endswith(b"\n"):
+                        if self.offset + len(line) < end:
+                            raise SystemExit("Incomplete or oversized relay log line")
+                        log.seek(self.offset)
+                        break
+                    self.offset += len(line)
+                    mode = self.confirmation(line)
+                    if mode is not None:
+                        if confirmed >= len(requested) or requested[confirmed] != mode:
+                            raise SystemExit("Unexpected or out-of-order Redis transport acknowledgement")
+                        confirmed += 1
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if confirmed == len(requested) and self.offset == end:
+                    return confirmed
+                if relay is None:
+                    raise SystemExit("Incomplete Redis transport log at relay exit")
+                time.sleep(min(0.05, remaining))
+        raise SystemExit(f"Redis transport acknowledgement timeout ({confirmed}/{len(requested)})")
+
+    def verify(self, relay):
+        # Drain earlier records before sending the signal. A successful reload
+        # can repair a lane, but it cannot erase its cumulative fallback count.
+        self.expect([], relay)
+        if not self.verified:
+            relay.send_signal(signal.SIGHUP)
+            self.expect([self.mode], relay)
+            self.verified = True
 
 
 class Fleet:
@@ -167,6 +229,7 @@ class Fleet:
         self.children = []
         self.exits = []
         self.relay = None
+        self.transport = None
 
     def spawn(self, name, command, **more):
         log = open(self.logs / f"{name}.log", "ab")
@@ -281,12 +344,16 @@ class Fleet:
 
     def start_relay(self):
         environment = {**os.environ, "RUST_LOG": os.environ.get("RELAY_LOG", "warn")}
+        mode = tomllib.loads((self.directory / "relay.toml").read_text()).get("redis_transport")
+        self.transport = TransportLog(self.logs / "relay.log", mode) if mode is not None else None
         started = time.monotonic()
         cores = sorted(os.sched_getaffinity(0))[:self.options.relay_cores or None]
         self.relay = self.spawn("relay", [self.options.relay, "serve", "--config", self.directory / "relay.toml"],
                                 env=environment, preexec_fn=lambda: os.sched_setaffinity(0, cores))
         port = json.loads((self.directory / "fleet.json").read_text())["public_port"]
         self.until(lambda: listens(port), 60, "relay")
+        if self.transport:
+            self.transport.expect([mode], self.relay)
         return time.monotonic() - started
 
     def counts(self):
@@ -336,6 +403,10 @@ class Fleet:
         return self.counts().get("ready", 0) >= target
 
     def snapshot(self):
+        # Every measurement takes a snapshot. Work after a verified switch
+        # needs a fresh check before this relay is stopped or restarted.
+        if self.transport:
+            self.transport.verified = False
         exits = [usage(child.pid) for child, _, _ in self.exits if child.poll() is None]
         return {
             "at": time.monotonic(),
@@ -516,26 +587,27 @@ class Fleet:
         if which not in ("maintenance", "authorization"):
             raise SystemExit("expected redis-transport:maintenance or redis-transport:authorization")
         settings = [line.strip() for line in original.splitlines() if line.startswith("redis_transport")]
-        if settings != ['redis_transport = "off"']:
+        if settings != ['redis_transport = "off"'] or not self.transport or self.transport.mode != "off":
             raise SystemExit("redis-transport needs --settings 'redis_transport = \"off\"'")
+        self.transport.expect([], self.relay)
         before, counted = self.snapshot(), self.counts()
         words = [word for kind in KINDS for word in (f"--{kind}", counted.get(kind, 0))]
         calls = subprocess.Popen([str(it) for it in self.program(
             "call", *words, "--rate", 500, "--up", 256, "--down", 256, "--seconds", self.options.call_seconds,
             "--callers", self.options.callers)], stdout=subprocess.PIPE, text=True)
-        log = self.logs / "relay.log"
-        since = log.stat().st_size
         requested = [which, "off"] * 10 + [which]
         for each in requested:
             time.sleep(self.options.call_seconds / 25)
             path.write_text(f'redis_transport = "{each}"\n' + "".join(lines))
             self.relay.send_signal(signal.SIGHUP)
         result = json.loads(calls.communicate()[0])
-        changed = check_transport_changes(log.read_bytes()[since:].decode(errors="replace"), requested)
-        after = self.counts()
+        after, snapshot = self.counts(), self.snapshot()
+        changed = self.transport.expect(requested, self.relay)
+        self.transport.mode = which
+        self.transport.verify(self.relay)
         self.report("transport", which=which, signals=len(requested), changed=changed, **result,
                     lost=after["losses"] - counted["losses"], ready=after["ready"],
-                    **self.compare(before, self.snapshot()))
+                    **self.compare(before, snapshot))
 
     def devices(self, count, which=""):
         """Connected devices that were not revoked yet: any, or the last to be renewed."""
@@ -627,6 +699,8 @@ return 'done'
 
     def restart(self, held):
         """End the relay, start it at once and wait for every exit."""
+        if self.transport:
+            self.transport.verify(self.relay)
         target = sum(held.values())
         connects = self.counts()["connects"]
         started = time.monotonic()
@@ -634,6 +708,8 @@ return 'done'
         self.relay.wait()
         self.children.remove(self.relay)
         ended = time.monotonic() - started
+        if self.transport:
+            self.transport.expect([])
         self.start_relay()
         serving = time.monotonic() - started
         before, back = self.snapshot(), {}
@@ -649,12 +725,18 @@ return 'done'
         self.report("restarted", how=self.options.restart, ended=round(ended, 1), serving=round(serving, 1),
                     back_seconds=back, exits=self.counts(), **self.compare(before, self.snapshot()))
 
-    def stop(self):
-        for child in reversed(self.children):
-            if child.poll() is None:
-                child.kill()
-        for child in self.children:
-            child.wait()
+    def stop(self, *, verify=True):
+        try:
+            if verify and self.transport:
+                self.transport.verify(self.relay)
+        finally:
+            for child in reversed(self.children):
+                if child.poll() is None:
+                    child.kill()
+            for child in self.children:
+                child.wait()
+        if verify and self.transport:
+            self.transport.expect([])
 
 
 def main():
@@ -688,8 +770,10 @@ def main():
             fleet.restart(held)
             fleet.idle()
     finally:
-        fleet.stop()
-        shutil.rmtree(directory)
+        try:
+            fleet.stop(verify=sys.exc_info()[0] is None)
+        finally:
+            shutil.rmtree(directory)
 
 
 if __name__ == "__main__":

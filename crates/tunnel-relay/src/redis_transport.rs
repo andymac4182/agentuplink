@@ -12,7 +12,15 @@ use crate::ServeConfig;
 /// so this never ends a relay.
 pub async fn use_configured(catalog: &RedisCatalog, which: RedisTransport) -> String {
     match catalog.use_transport(which).await {
-        Ok(()) => format!("tunnel-relay: Redis transport in use: {}", name(which)),
+        Ok(()) => {
+            // Sample after every lane has answered. The separate fallback
+            // notification can still be pending, even after a successful repair.
+            let fallbacks = *catalog.lanes_gone_back().borrow();
+            format!(
+                "tunnel-relay: Redis transport in use: {} fallbacks={fallbacks}",
+                name(which)
+            )
+        }
         Err(error) => format!(
             "tunnel-relay: Redis transport {} is not in use on every lane it is for: {error}; those stay as they were. Send SIGHUP to try again",
             name(which)

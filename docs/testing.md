@@ -174,6 +174,29 @@ Connect machines join in another way and are not part of it.
 On December 27, 2026 it found that a planned stop ended 21 of 120 joining exits
 of `4642aa7a` and `634a94ff` for good, on main `e68a99de` (task row M6-C939).
 
+## Redis transport checks for fleet measurements
+
+Run the [fleet regressions](../scripts/test_relay_fleet_transport.py) with
+Python 3.11 or later. The [relay tests](../crates/tunnel-relay/tests/public/restart.rs)
+start a dedicated loopback `redis-server` per test on Unix.
+
+```sh
+python3 -B scripts/test_relay_fleet_transport.py
+cargo test --locked -p tunnel-relay --bin tunnel-relay
+cargo test --locked -p tunnel-relay --test public redis_transport_switch -- --ignored --test-threads=1
+```
+
+The fleet tests use a controlled clock and appended logs. They cover startup,
+21 ordered changes, a separate verification after calls finish, delayed warnings
+through shutdown, missing or malformed counters, and reuse of a log on restart.
+The relay tests check the startup watcher, the real TLS relay process across
+a Redis restart and return to the default, and a partial activation failure.
+A loopback proxy holds a new authorization connection while an existing
+maintenance lane gets an unreadable reply. The successful change and two
+unchanged reloads must each report the fallback. These are focused checks for
+[REDIS-01-FLEET](tasks.md). The [full comparison](redis-transport-switch.md#the-judge)
+requires separate measurements.
+
 ## Mixed relay ticket checks
 
 Use a disposable loopback Redis primary in `TEST_REDIS_URL`. Set
