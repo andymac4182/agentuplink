@@ -3,6 +3,7 @@
 
 use std::{
     io,
+    net::IpAddr,
     pin::Pin,
     sync::{Arc, OnceLock},
     task::{Context, Poll, ready},
@@ -97,6 +98,7 @@ impl AppKey {
         &self,
         exported: &[u8; 32],
         invite: Option<(&Invite, &str)>,
+        here: Option<&[IpAddr]>,
     ) -> io::Result<Hello> {
         let signature = self
             .0
@@ -108,6 +110,7 @@ impl AppKey {
             invite: invite.map(|(invite, _)| invite.secret()),
             name: invite.map(|(_, name)| name.to_owned()),
             zstd: true,
+            here: here.map(|here| here.iter().map(ToString::to_string).collect()),
         })
     }
 }
@@ -198,6 +201,16 @@ impl Connection {
         }
     }
 
+    /// Whether [`Connection::direct`] is only for now: the machine opened that
+    /// for this app and closes it again.
+    #[must_use]
+    pub fn direct_is_passing(&self) -> bool {
+        matches!(
+            self.answered.get(),
+            Some(Answer::Welcome { passing: true, .. })
+        )
+    }
+
     /// Send a request once there is room for it.  Its body is packed if the
     /// machine has said that it can unpack it and that is worth it, and the
     /// answer is as the service gave it.
@@ -255,7 +268,7 @@ pub async fn connect<S: Io + 'static>(
     server_name: Option<&str>,
 ) -> io::Result<Connection> {
     connect_with(io, machine, server_name, |exported| {
-        key.hello(exported, invite)
+        key.hello(exported, invite, None)
     })
     .await
 }
@@ -278,6 +291,35 @@ pub async fn connect_websocket<S: Io + 'static>(
     key: &AppKey,
     invite: Option<(&Invite, &str)>,
     ticket: Option<&str>,
+) -> io::Result<Connection> {
+    open_websocket(io, hostname, machine, key, invite, ticket, None).await
+}
+
+/// The same, by the relay, for an app that the machine knows and that would
+/// like to come to the machine itself.  Its computer has the addresses `here`,
+/// which only the machine hears.  [`Connection::direct`] says where it can
+/// come, once there was an answer.
+///
+/// # Errors
+/// As [`connect_websocket`].
+pub async fn connect_and_ask<S: Io + 'static>(
+    io: S,
+    hostname: &str,
+    machine: Fingerprint,
+    key: &AppKey,
+    here: &[IpAddr],
+) -> io::Result<Connection> {
+    open_websocket(io, hostname, machine, key, None, None, Some(here)).await
+}
+
+async fn open_websocket<S: Io + 'static>(
+    io: S,
+    hostname: &str,
+    machine: Fingerprint,
+    key: &AppKey,
+    invite: Option<(&Invite, &str)>,
+    ticket: Option<&str>,
+    here: Option<&[IpAddr]>,
 ) -> io::Result<Connection> {
     let mut request = format!("wss://{hostname}{PATH}")
         .into_client_request()
@@ -322,7 +364,9 @@ pub async fn connect_websocket<S: Io + 'static>(
         tokio::spawn(copying);
         Ok(())
     };
-    let connecting = connect(near, machine, key, invite, None);
+    let connecting = connect_with(near, machine, None, |exported| {
+        key.hello(exported, invite, here)
+    });
     let (connection, ()) = tokio::try_join!(connecting, carried)?;
     Ok(connection)
 }

@@ -506,7 +506,7 @@ async fn a_proof_for_one_connection_is_worth_nothing_on_another() {
         link::stream(socket),
         home.machine.fingerprint(),
         None,
-        |_| key.hello(&[7; 32], None),
+        |_| key.hello(&[7; 32], None, None),
     );
     let mut http = foreign.await.unwrap();
     assert!(ask(&mut http, "").await.is_err());

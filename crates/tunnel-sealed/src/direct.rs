@@ -183,6 +183,10 @@ impl Bounds {
         Some([of_one, of_all])
     }
 
+    pub(crate) fn count_inside(&self) -> usize {
+        INSIDE.saturating_sub(self.inside.available_permits())
+    }
+
     /// Whether nobody came with this before.  `first` is how the TLS of `id`
     /// begins, who is one of `known`.
     pub(crate) fn first_time(&self, id: Fingerprint, first: &[u8], known: &[Known]) -> bool {

@@ -47,7 +47,10 @@ pub(crate) fn parse(args: &[OsString]) -> Result<Action, CliError> {
     }
     let listen = listen.to_str().ok_or_else(usage)?;
     Ok(Action {
-        direct: Direct::parse(listen, from, at).ok_or_else(usage)?,
+        // With no relay there is no other way for an app to ask by.
+        direct: Direct::parse(listen, from, at)
+            .filter(|direct| direct.listen.is_some())
+            .ok_or_else(usage)?,
         origin: to.and_then(join_command::origin).ok_or_else(usage)?,
         name: join_command::plain_name(name.ok_or_else(usage)?)?,
     })
@@ -105,6 +108,7 @@ mod tests {
             "0.0.0.0:7443 --to 3000 --name desk --from all",
             "0.0.0.0:7443 --to 3000 --to 3001 --name desk",
             "7443 --to 3000 --name desk",
+            "ask --to 3000 --name desk",
         ] {
             assert!(parse(&words(wrong)).is_err(), "{wrong}");
         }

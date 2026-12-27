@@ -203,7 +203,7 @@ pub(crate) fn parse(command: &str, args: &[OsString]) -> Result<Action, CliError
     })
 }
 
-pub(crate) const DIRECT: &str = "--direct is off, or an address and a port of this machine such as 0.0.0.0:7443; --direct-from is near or anywhere, and --direct-at takes hosts with ports, with commas between";
+pub(crate) const DIRECT: &str = "--direct is off, ask, or an address and a port of this machine such as 0.0.0.0:7443; without ask, --direct-from is near or anywhere, and --direct-at takes hosts with ports, with commas between";
 
 /// Where a person's things are on this machine.
 pub(crate) fn home() -> Result<PathBuf, CliError> {

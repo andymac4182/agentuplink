@@ -1,6 +1,6 @@
 //! The machine's end.
 
-use std::{io, sync::Arc, time::Duration};
+use std::{io, net::IpAddr, sync::Arc, time::Duration};
 
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -11,7 +11,7 @@ use rcgen::PublicKeyData;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::watch,
+    sync::{mpsc, oneshot, watch},
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
@@ -63,6 +63,21 @@ fn read_first(header: &HeaderValue) -> Option<Vec<u8>> {
     (first.first() == Some(&0x16)).then_some(first)
 }
 
+/// An app that is in by the relay would like to come to the machine itself.
+#[derive(Debug)]
+pub struct Asked {
+    /// The addresses that its computer has.
+    pub here: Vec<IpAddr>,
+    /// Where it can come, as an address with a port each.
+    pub answer: oneshot::Sender<Vec<String>>,
+}
+
+/// Those that wait at once, and the addresses that are read of one app.
+const ASKED: usize = 16;
+const MOST_HERE: usize = 32;
+/// For a port to open.
+const OPENS: Duration = Duration::from_millis(500);
+
 /// What a connection that came directly holds until its app is in.
 type Turn = (Place, Option<Handshake>);
 
@@ -91,6 +106,8 @@ pub struct Machine {
     origin: LoopbackOrigin,
     pub(crate) room: Room,
     direct: watch::Sender<Vec<String>>,
+    /// Who opens a port when an app asks for it.
+    opener: watch::Sender<Option<mpsc::Sender<Asked>>>,
     expected: Expected,
     bounds: Bounds,
     shares: Shares,
@@ -147,6 +164,7 @@ impl Machine {
             origin,
             room: Room::default(),
             direct: watch::Sender::default(),
+            opener: watch::Sender::default(),
             expected: Expected::new(),
             bounds: Bounds::new(),
             shares: Shares::new(FEW_FILES),
@@ -254,6 +272,40 @@ impl Machine {
             }
             Ok(Err(error)) => Ended::Failed(io::Error::other(error)),
             Err(_) => Ended::Failed(io::ErrorKind::TimedOut.into()),
+        }
+    }
+
+    /// From now on, what apps ask that are in by the relay and would like to
+    /// come to this machine itself.  Nobody else hears of the answers.
+    pub fn asked(&self) -> mpsc::Receiver<Asked> {
+        let (opener, asked) = mpsc::channel(ASKED);
+        self.opener.send_replace(Some(opener));
+        asked
+    }
+
+    /// How many connections of apps came to this machine itself and are open.
+    #[must_use]
+    pub fn inside_directly(&self) -> usize {
+        self.bounds.count_inside()
+    }
+
+    /// Where an app at `here` can come now, and whether only now.
+    async fn direct_for(&self, here: Option<Vec<String>>) -> (Vec<String>, bool) {
+        let kept = self.direct.borrow().clone();
+        let opener = self.opener.borrow().clone();
+        let (true, Some(here), Some(opener)) = (kept.is_empty(), here, opener) else {
+            return (kept, false);
+        };
+        let here = here.iter().take(MOST_HERE);
+        let here = here.filter_map(|ip| ip.parse().ok()).collect();
+        let (answer, answered) = oneshot::channel();
+        // The app waits for its welcome meanwhile, and does well without.
+        if opener.try_send(Asked { here, answer }).is_err() {
+            return (kept, false);
+        }
+        match timeout(OPENS, answered).await {
+            Ok(Ok(at)) => (at, true),
+            _ => (kept, false),
         }
     }
 
@@ -383,7 +435,7 @@ impl Machine {
         };
         let let_in = tokio::select! {
             () = guest.has_to_leave() => return Ended::Crowded,
-            let_in = self.let_in(io, step) => let_in,
+            let_in = self.let_in(io, step, direct.is_none()) => let_in,
         };
         let (tls, app, unpacks) = match let_in {
             Ok(found) => found,
@@ -457,6 +509,7 @@ impl Machine {
         &self,
         io: S,
         step: Duration,
+        by_relay: bool,
     ) -> Result<(TlsStream<S>, Fingerprint, bool), Ended> {
         let in_time = |_| Ended::Failed(io::ErrorKind::TimedOut.into());
         let mut tls = timeout(step, self.tls.accept(io))
@@ -472,14 +525,19 @@ impl Machine {
             .1
             .export_keying_material([0; 32], EXPORTER, None)
             .map_err(|error| Ended::Failed(io::Error::other(error)))?;
-        let unpacks = hello.zstd;
+        let (unpacks, here) = (hello.zstd, hello.here.clone().filter(|_| by_relay));
         let app = self.check(&exported, hello).await;
         let answer = match app {
-            Ok(app) => Answer::Welcome {
-                zstd: true,
-                tickets: self.tickets(app).await,
-                direct: self.direct.borrow().clone(),
-            },
+            Ok(app) => {
+                let (tickets, (direct, passing)) =
+                    tokio::join!(self.tickets(app), self.direct_for(here));
+                Answer::Welcome {
+                    zstd: true,
+                    tickets,
+                    passing: passing && !direct.is_empty(),
+                    direct,
+                }
+            }
             Err(why) => Answer::Refused { why },
         };
         timeout(step, write_frame(&mut tls, &answer))

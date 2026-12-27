@@ -174,6 +174,20 @@ tunnel-exit-node apps invite --name desk
 `RELAY_CONNECTOR_DIRECT`, `RELAY_CONNECTOR_DIRECT_FROM` and `RELAY_CONNECTOR_DIRECT_AT`
 ([connector protocol](public-services.md#connector-protocol)).
 
+**`--direct ask` keeps the port closed until an app asks for it.** That is the choice for a laptop, and for a program
+that turns this on for people who don't know about it. The app comes in by the relay first. In its first message, which
+the relay can't read, it names the addresses its own computer has. If the machine is on what may be the same network,
+it opens a port there that the system picks, and names it in its answer. That costs no extra round trip.
+
+- It listens only at the machine's private, link-local and Tailscale addresses, and never at one that the internet knows.
+- It closes after 30 seconds if no app comes, 5 minutes after the last one left, when the address goes away, and after a
+  sleep.
+- The app uses such an address for now and doesn't keep it. So it asks nobody on a foreign network for it.
+- "May be the same network" is a guess: the first half of an IPv4 address, or the `/64` of a private IPv6 one. A phone on
+  mobile data opens nothing. A wrong guess costs half a minute of an open port, or leaves the app on the relay's way.
+- A port that can't be opened isn't named, and everything goes on by the relay. Without the relay there is no direct way
+  either, so a machine that has to work without it needs a fixed port.
+
 **It is the same connection, over plain TCP:** the same request, the same TLS inside, the same key and the same list
 of apps. Nothing new decides who gets in. Only the first request can be read on the network, and it says nothing
 about the machine, the app or the link: how TLS begins, and a pass that looks new each time.
@@ -253,7 +267,8 @@ some of its places. They hear nothing back, so this port doesn't tell them what 
 from another café. They can't read a connection, open one without an approved key or an unused link, or push out an app that is
 in. With enough traffic they can still slow new connections down. Then the app goes by the relay.
 
-**So for a laptop that travels,** listen at its Tailscale address in place of `0.0.0.0`, or leave this off. `0.0.0.0`
+**So for a laptop that travels,** take `--direct ask`, listen at its Tailscale address in place of `0.0.0.0`, or leave
+this off. `0.0.0.0`
 takes connections on every network it ever joins. Tailscale's is hidden from most strangers, but some systems also
 answer there for whoever is on the same Wi-Fi and knows the address. A home address such as `192.168.1.5` is no
 protection: another network can hand out the same one.

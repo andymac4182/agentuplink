@@ -44,9 +44,11 @@ async fn text_takes_less_both_ways_and_noise_no_more() {
 #[tokio::test]
 async fn an_older_end_gets_what_it_knows() {
     let older = r#"{"key":"a","signature":"b"}"#;
-    assert!(!serde_json::from_str::<Hello>(older).unwrap().zstd);
+    let older: Hello = serde_json::from_str(older).unwrap();
+    assert!(!older.zstd && older.here.is_none());
     let older = serde_json::from_str(r#"{"answer":"welcome"}"#).unwrap();
     let expected = Answer::Welcome {
+        passing: false,
         zstd: false,
         tickets: Vec::new(),
         direct: Vec::new(),
@@ -61,7 +63,7 @@ async fn an_older_end_gets_what_it_knows() {
     let (socket, _) = tokio_tungstenite::client_async(request, app).await.unwrap();
     let machine = home.machine.fingerprint();
     let mut http = app::connect_with(link::stream(socket), machine, None, |exported| {
-        let hello = key.hello(exported, None)?;
+        let hello = key.hello(exported, None, None)?;
         Ok(Hello {
             zstd: false,
             ..hello
