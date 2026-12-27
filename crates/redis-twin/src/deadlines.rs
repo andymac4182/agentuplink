@@ -25,7 +25,7 @@ pub(crate) struct Deadlines<T> {
     head: usize,
     tail: usize,
     latest: Option<Instant>,
-    early: Vec<usize>,
+    early: Vec<u32>,
 }
 
 impl<T> Deadlines<T> {
@@ -79,7 +79,13 @@ impl<T> Deadlines<T> {
         }
         self.tail = id;
         if early {
-            self.early.push(id);
+            let index = u32::try_from(id).expect("bounded deadline slot");
+            // Allocate only on disorder. Eight IDs take the same 32 bytes
+            // as the first four native-width IDs on a 64-bit host.
+            if self.early.capacity() == 0 {
+                self.early.reserve_exact(8);
+            }
+            self.early.push(index);
             self.fix(self.early.len() - 1);
         } else {
             self.latest = Some(at);
@@ -106,9 +112,9 @@ impl<T> Deadlines<T> {
     fn first(&self) -> Option<usize> {
         let head = self.front()?;
         if let Some(&id) = self.early.first()
-            && self.slots[id].at < self.slots[head].at
+            && self.slots[id as usize].at < self.slots[head].at
         {
-            return Some(id);
+            return Some(id as usize);
         }
         Some(head)
     }
@@ -164,35 +170,36 @@ impl<T> Deadlines<T> {
     // Restore a min-heap after insertion or indexed removal. Only one path
     // changes. The reverse index makes arbitrary completion O(log n).
     fn fix(&mut self, mut pos: usize) {
-        let id = self.early[pos];
-        let at = self.slots[id].at;
+        let heap = self.early.as_mut_slice();
+        let id = heap[pos];
+        let at = self.slots[id as usize].at;
         while pos != 0 {
             let parent = (pos - 1) / 2;
-            let above = self.early[parent];
-            if self.slots[above].at <= at {
+            let above = heap[parent];
+            if self.slots[above as usize].at <= at {
                 break;
             }
-            self.early[pos] = above;
-            self.slots[above].heap_pos = pos;
+            heap[pos] = above;
+            self.slots[above as usize].heap_pos = pos;
             pos = parent;
         }
-        while 2 * pos + 1 < self.early.len() {
+        while 2 * pos + 1 < heap.len() {
             let mut child = 2 * pos + 1;
-            if child + 1 < self.early.len()
-                && self.slots[self.early[child + 1]].at < self.slots[self.early[child]].at
+            if child + 1 < heap.len()
+                && self.slots[heap[child + 1] as usize].at < self.slots[heap[child] as usize].at
             {
                 child += 1;
             }
-            let below = self.early[child];
-            if self.slots[below].at >= at {
+            let below = heap[child];
+            if self.slots[below as usize].at >= at {
                 break;
             }
-            self.early[pos] = below;
-            self.slots[below].heap_pos = pos;
+            heap[pos] = below;
+            self.slots[below as usize].heap_pos = pos;
             pos = child;
         }
-        self.early[pos] = id;
-        self.slots[id].heap_pos = pos;
+        heap[pos] = id;
+        self.slots[id as usize].heap_pos = pos;
     }
 }
 
@@ -210,6 +217,7 @@ mod tests {
                 timers.push(start + Duration::from_millis(n), n);
             }
             assert_eq!(timers.slots.len(), 64);
+            assert_eq!(timers.early.len(), 0);
             assert_eq!(timers.early.capacity(), 0);
             for n in 0..64 {
                 let id = timers.front().unwrap();
@@ -231,6 +239,7 @@ mod tests {
         for n in 1..=64 {
             timers.push(start + Duration::from_millis(n), n);
         }
+        assert_eq!(timers.early.len(), 0);
         assert_eq!(timers.early.capacity(), 0);
         assert_eq!(timers.remove(first), 0);
         assert_eq!(timers.remove(cancelled), 99);
@@ -242,6 +251,7 @@ mod tests {
         assert_eq!(timers.next(), None);
         let reused = timers.push(start, 100);
         assert_eq!(timers.remove(reused), 100);
+        assert_eq!(timers.early.len(), 0);
         assert_eq!(timers.early.capacity(), 0);
     }
 
@@ -261,6 +271,66 @@ mod tests {
         assert_eq!(timers.due(at), None);
         assert_eq!(timers.remove(first), 1);
         assert_eq!(timers.next(), None);
+    }
+
+    #[test]
+    fn early_deadlines_cross_eight_and_keep_their_positions() {
+        let start = Instant::now();
+        let mut timers = Deadlines::new();
+        let head = timers.push(start + Duration::from_secs(1), 0);
+        assert_eq!(timers.early.len(), 0);
+        assert_eq!(timers.early.capacity(), 0);
+        let mut ids = [0; 10];
+        for n in (2..=9).rev() {
+            let at = start + Duration::from_millis(n as u64);
+            ids[n] = timers.push(at, n);
+            assert_eq!(timers.front(), Some(head));
+            assert_eq!(timers.next(), Some(at));
+            assert_eq!(timers.early.capacity(), 8);
+        }
+        assert_eq!(timers.early.len(), 8);
+        timers.disarm(ids[4]);
+        assert_eq!(*timers.get(ids[4]), 4);
+        assert_eq!(timers.early.len(), 7);
+        assert_eq!(timers.remove(ids[4]), 4);
+        let reused = timers.push(start + Duration::from_millis(4), 4);
+        assert_eq!(reused, ids[4]);
+        assert_eq!(timers.early.capacity(), 8);
+        ids[1] = timers.push(start + Duration::from_millis(1), 1);
+        assert_eq!(timers.early.len(), 9);
+        assert!(timers.early.capacity() >= 9);
+        let allocated = timers.early.capacity();
+        for (n, id) in ids.into_iter().enumerate().skip(1) {
+            let at = start + Duration::from_millis(n as u64);
+            assert_eq!(timers.front(), Some(head));
+            assert_eq!(timers.due(at), Some(id));
+            assert_eq!(timers.remove(id), n);
+        }
+        assert_eq!(timers.remove(head), 0);
+        assert_eq!(timers.next(), None);
+        assert_eq!(timers.early.len(), 0);
+        assert_eq!(timers.early.capacity(), allocated);
+    }
+
+    #[test]
+    fn heap_preserves_slot_ids_above_u16_and_after_reuse() {
+        let start = Instant::now();
+        let mut timers = Deadlines::new();
+        let later = start + Duration::from_secs(1);
+        let high = usize::from(u16::MAX) + 1;
+        for n in 0..high {
+            assert_eq!(timers.push(later, n), n);
+        }
+        assert_eq!(timers.early.capacity(), 0);
+        let id = timers.push(start, high);
+        assert_eq!(id, high);
+        assert_eq!(timers.due(start), Some(high));
+        assert_eq!(timers.remove(id), high);
+        assert_eq!(timers.push(start, high + 1), id);
+        assert_eq!(timers.due(start), Some(high));
+        assert_eq!(timers.remove(id), high + 1);
+        assert_eq!(timers.front(), Some(0));
+        assert_eq!(timers.due(start), None);
     }
 
     #[test]
