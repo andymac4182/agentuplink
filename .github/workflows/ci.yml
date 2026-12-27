@@ -181,7 +181,8 @@ jobs:
   rust:
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    # On a Mac the tests alone take 18 minutes, and all of it 23 to 26.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
