@@ -125,6 +125,7 @@ where
     let (mut reader, mut writer) = tokio::io::split(connection);
     let answered = AtomicBool::new(false);
     let over = CancellationToken::new();
+    let late = |_| io::Error::from(io::ErrorKind::TimedOut);
     let outbound = async {
         let mut buffer = BytesMut::new();
         loop {
@@ -161,19 +162,29 @@ where
             match std::future::poll_fn(|context| body.as_mut().poll_frame(context)).await {
                 None => {
                     answered.store(true, Ordering::Relaxed);
-                    return writer.shutdown().await;
+                    // A consumer that reads nothing more can hold this up.
+                    let end = tokio::time::timeout(LINGER, writer.shutdown());
+                    return end.await.map_err(late)?;
                 }
                 Some(Err(_)) => return Err(io::ErrorKind::ConnectionReset.into()),
                 Some(Ok(frame)) => {
-                    if let Ok(data) = frame.into_data() {
-                        writer.write_all(&data).await?;
-                        writer.flush().await?;
+                    // Nobody looks at the body meanwhile, so neither its end
+                    // nor its failure would free a consumer that reads nothing.
+                    if let Ok(mut data) = frame.into_data() {
+                        while !data.is_empty() {
+                            let some =
+                                tokio::time::timeout(STALL_BUDGET, writer.write_buf(&mut data));
+                            if some.await.map_err(late)?? == 0 {
+                                return Err(io::ErrorKind::WriteZero.into());
+                            }
+                        }
+                        let flushed = tokio::time::timeout(STALL_BUDGET, writer.flush());
+                        flushed.await.map_err(late)??;
                     }
                 }
             }
         }
     };
-    let late = |_| io::Error::from(io::ErrorKind::TimedOut);
     {
         let (mut outbound, mut inbound) = (std::pin::pin!(outbound), std::pin::pin!(inbound));
         tokio::select! {
@@ -202,9 +213,15 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
     use super::*;
     use crate::ChannelBody;
     use http::HeaderValue;
+    use tokio::io::ReadBuf;
 
     fn headers(fields: &[(&'static str, &'static str)]) -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -306,6 +323,121 @@ mod tests {
             ended.expect_err("failed").kind(),
             io::ErrorKind::ConnectionReset
         );
+    }
+
+    /// A connection whose end never gets out, as with a consumer that reads
+    /// nothing more.
+    struct NoEnd(tokio::io::DuplexStream);
+
+    impl AsyncRead for NoEnd {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(context, buffer)
+        }
+    }
+
+    impl AsyncWrite for NoEnd {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(context, bytes)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(context)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    /// The service has ended its half, and the end does not reach the consumer:
+    /// its place is free again after a while, whatever it still sends.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_that_cannot_be_written_keeps_no_place_for_long() {
+        let (near, mut far) = tokio::io::duplex(64);
+        let (to_tunnel, sent) = ChannelBody::channel(4, None, None);
+        let (arrives, from_tunnel) = ChannelBody::channel(4, None, None);
+        arrives.finish();
+        let place = std::sync::Arc::new(());
+        let held = place.clone();
+        let spliced = splice_consumer(NoEnd(near), to_tunnel, from_tunnel, held);
+        let began = tokio::time::Instant::now();
+        let took = tokio::select! {
+            result = spliced => {
+                assert_eq!(result.expect_err("no end").kind(), io::ErrorKind::TimedOut);
+                began.elapsed()
+            }
+            () = async {
+                let mut sent = std::pin::pin!(sent);
+                loop {
+                    let _ = far.write_all(b"more").await;
+                    let next = std::future::poll_fn(|context| sent.as_mut().poll_frame(context));
+                    let _ = tokio::time::timeout(Duration::from_millis(100), next).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if began.elapsed() > LINGER * 10 {
+                        return;
+                    }
+                }
+            } => panic!("the place is still held"),
+        };
+        assert_eq!(took, LINGER);
+        assert_eq!(std::sync::Arc::strong_count(&place), 1);
+    }
+
+    /// Bytes still wait for a consumer that reads nothing. Whether the service
+    /// has ended its half or the exchange has failed, the place is free again
+    /// once nothing has moved for the time that a stalled end has.
+    #[tokio::test(start_paused = true)]
+    async fn bytes_that_nobody_reads_keep_no_place_for_good() {
+        for ends in [true, false] {
+            let (near, _far) = tokio::io::duplex(64);
+            let (to_tunnel, _sent) = ChannelBody::channel(4, None, None);
+            let (arrives, from_tunnel) = ChannelBody::channel(4, None, None);
+            arrives.send(Bytes::from(vec![7; 4096])).await.unwrap();
+            if ends {
+                arrives.finish();
+            } else {
+                drop(arrives);
+            }
+            let place = std::sync::Arc::new(());
+            let spliced = splice_consumer(near, to_tunnel, from_tunnel, place.clone());
+            let began = tokio::time::Instant::now();
+            let ended = tokio::time::timeout(STALL_BUDGET * 3, spliced).await;
+            let ended = ended.expect("the place is still held").expect_err("no end");
+            assert_eq!(ended.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(began.elapsed(), STALL_BUDGET);
+            assert_eq!(std::sync::Arc::strong_count(&place), 1);
+        }
+    }
+
+    /// A consumer that is only slow gets everything, however long it takes.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_consumer_gets_everything() {
+        let (near, mut far) = tokio::io::duplex(64);
+        let (to_tunnel, _sent) = ChannelBody::channel(4, None, None);
+        let (arrives, from_tunnel) = ChannelBody::channel(4, None, None);
+        arrives.send(Bytes::from(vec![7; 1024])).await.unwrap();
+        arrives.finish();
+        let spliced = tokio::spawn(splice_consumer(near, to_tunnel, from_tunnel, ()));
+        let mut got = 0;
+        let mut some = [0; 64];
+        loop {
+            tokio::time::sleep(STALL_BUDGET - Duration::from_secs(1)).await;
+            match far.read(&mut some).await.unwrap() {
+                0 => break,
+                read => got += read,
+            }
+        }
+        assert_eq!(got, 1024);
+        drop(far);
+        spliced.await.unwrap().unwrap();
     }
 
     #[tokio::test(start_paused = true)]
