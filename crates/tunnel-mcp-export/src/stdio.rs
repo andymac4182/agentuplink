@@ -204,6 +204,16 @@ fn cancellation(request: &Request<ChannelBody>) -> CancellationToken {
         .unwrap_or_default()
 }
 
+// Watch cancellation across the complete pump, including sends of data
+// and terminal errors blocked behind a full response body.
+async fn pump_until_cancelled(cancel: CancellationToken, pump: impl Future<Output = ()>) {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {}
+        () = pump => {}
+    }
+}
+
 impl StdioExport {
     pub(crate) fn new(
         profile: McpProfile,
@@ -452,7 +462,7 @@ impl StdioExport {
                 sse_head(&mut response);
                 self.counters.sse_responses.fetch_add(1, Ordering::Relaxed);
                 let counters = Arc::clone(&self.counters);
-                tokio::spawn(async move {
+                tokio::spawn(pump_until_cancelled(cancel, async move {
                     let mut guard = guard;
                     if sender.send(sse_event(&bytes)).await.is_err() {
                         return;
@@ -461,7 +471,6 @@ impl StdioExport {
                         tokio::select! {
                             biased;
                             () = sender.closed() => return,
-                            () = cancel.cancelled() => return,
                             next = routed.recv() => match next {
                                 Some(Routed::Interim(bytes)) => {
                                     if sender.send(sse_event(&bytes)).await.is_err() {
@@ -488,7 +497,7 @@ impl StdioExport {
                             },
                         }
                     }
-                });
+                }));
                 Ok(with_session(response))
             }
         }
@@ -755,12 +764,11 @@ impl StdioExport {
                 .headers_mut()
                 .insert(headers::MCP_SESSION_ID, value);
         }
-        tokio::spawn(async move {
+        tokio::spawn(pump_until_cancelled(cancel, async move {
             loop {
                 tokio::select! {
                     biased;
                     () = sender.closed() => break,
-                    () = cancel.cancelled() => break,
                     next = stream_rx.recv() => match next {
                         Some(Routed::Interim(bytes) | Routed::Final(bytes)) => {
                             if sender.send(sse_event(&bytes)).await.is_err() {
@@ -777,7 +785,7 @@ impl StdioExport {
             }
             // Dropping `stream_rx` here is what frees the session's one
             // standalone slot: its pump sees the stream closed.
-        });
+        }));
         Ok(response)
     }
 
@@ -1537,6 +1545,36 @@ mod router_tests {
         Bytes, Destination, MAX_BACKLOG_MESSAGES, RegisterError, Routed, Router, RouterEffect,
         RouterEvent, mpsc,
     };
+
+    #[tokio::test]
+    async fn cancellation_releases_request_guard_while_body_is_full() {
+        use crate::body::{ChannelResponseBody, STREAM_QUEUE};
+        let (sender, _body) = ChannelResponseBody::channel(1024, Default::default());
+        for _ in 0..STREAM_QUEUE {
+            sender.send(Bytes::from_static(b"x")).await.unwrap();
+        }
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let guard = super::RequestGuard::new(move |completed| tx.send(completed).unwrap());
+        let cancel = super::CancellationToken::new();
+        let pump = super::pump_until_cancelled(cancel.clone(), async move {
+            let mut guard = guard;
+            sender.send(Bytes::from_static(b"last")).await.unwrap();
+            guard.complete();
+        });
+        tokio::pin!(pump);
+        tokio::select! {
+            biased;
+            () = &mut pump => panic!("send should be blocked"),
+            () = std::future::ready(()) => {}
+        }
+        cancel.cancel();
+        tokio::select! {
+            biased;
+            () = &mut pump => {}
+            () = std::future::ready(()) => panic!("still waiting for queue room"),
+        }
+        assert!(!rx.try_recv().unwrap());
+    }
 
     fn register(router: &mut Router, key: &str, token: Option<&str>) -> RouterEffect {
         router.on_event(RouterEvent::Register {

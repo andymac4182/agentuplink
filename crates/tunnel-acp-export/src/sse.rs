@@ -149,6 +149,12 @@ pub struct StreamSender {
 }
 
 impl StreamSender {
+    pub(crate) async fn reserve_failure(
+        &self,
+    ) -> Option<mpsc::Permit<'_, Result<Bytes, StreamFailure>>> {
+        self.tx.reserve().await.ok()
+    }
+
     /// Send bytes, waiting for queue room.  `Err` once the body was dropped.
     pub async fn send(&self, bytes: Bytes) -> Result<(), StreamFailure> {
         self.tx
@@ -259,7 +265,16 @@ impl ChannelResponseBody {
     /// A body limited to `limit` cumulative bytes, and its sender.
     #[must_use]
     pub fn channel(limit: u64, bytes: Arc<AtomicU64>) -> (StreamSender, Self) {
-        let (tx, rx) = mpsc::channel(STREAM_QUEUE);
+        Self::with_capacity(limit, bytes, STREAM_QUEUE)
+    }
+
+    // The connection pump reserves the extra slot before sending any data.
+    pub(crate) fn pump_channel(limit: u64, bytes: Arc<AtomicU64>) -> (StreamSender, Self) {
+        Self::with_capacity(limit, bytes, STREAM_QUEUE + 1)
+    }
+
+    fn with_capacity(limit: u64, bytes: Arc<AtomicU64>, capacity: usize) -> (StreamSender, Self) {
+        let (tx, rx) = mpsc::channel(capacity);
         (
             StreamSender { tx },
             Self {

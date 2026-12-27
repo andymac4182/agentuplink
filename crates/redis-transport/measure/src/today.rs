@@ -25,6 +25,12 @@ fn redis_timeout() -> redis::RedisError {
 #[allow(dead_code)]
 #[path = "../../../tunnel-catalog/src/redis/batch.rs"]
 mod batch;
+#[cfg(test)]
+#[path = "../../../tunnel-catalog/src/redis/carriers.rs"]
+mod carriers;
+#[allow(dead_code)]
+#[path = "../../../tunnel-catalog/src/redis/transport.rs"]
+mod transport;
 
 #[derive(Clone)]
 pub struct Today(BatchedConnection);

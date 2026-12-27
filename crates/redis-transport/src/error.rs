@@ -1,5 +1,7 @@
 //! What went wrong, how far the command had come, and nothing secret.
 
+use tokio_rustls::rustls;
+
 /// The line of an error that Redis answered with, read where it lies.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ErrorLine<'a> {
@@ -98,8 +100,9 @@ pub enum Stage {
     Tls,
     /// `AUTH`, `SELECT` and what else a connection needs first.
     Setup,
-    /// The caller's own check of a new connection.
-    Verify,
+    /// The caller's own check of a new connection, after so many of its
+    /// commands had their answers.
+    Verify(u8),
     /// On its way, or waiting for its answer.
     Reply,
 }
@@ -117,6 +120,18 @@ pub enum Violation {
     Unasked,
 }
 
+/// Why TLS failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsFailure {
+    /// The server's certificate is not good for this host or not signed by
+    /// anybody known.
+    Certificate,
+    /// The server sent an alert, for example because it wants another
+    /// certificate from here.  With TLS 1.3 that comes after the handshake.
+    Alert,
+    Other,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// This crate or the caller's own check said no.  The text is fixed.
@@ -128,8 +143,8 @@ pub enum Kind {
     /// The connection is closed.
     Closed,
     Io(std::io::ErrorKind),
-    /// The TLS handshake failed.
-    Tls,
+    /// TLS failed, in the handshake or after it.
+    Tls(TlsFailure),
     /// The answer could not be read, so the connection is given up.
     Protocol(Violation),
     Server(ServerError),
@@ -140,6 +155,22 @@ pub struct Error {
     kind: Kind,
     stage: Stage,
     sent: Sent,
+}
+
+/// What an error of the stream says, TLS's own errors by their kind.
+pub(crate) fn broken(error: &std::io::Error) -> Kind {
+    let inner = error.get_ref();
+    if let Some(tls) = inner.and_then(|inner| inner.downcast_ref::<rustls::Error>()) {
+        return Kind::Tls(match tls {
+            rustls::Error::InvalidCertificate(_) => TlsFailure::Certificate,
+            rustls::Error::AlertReceived(_) => TlsFailure::Alert,
+            _ => TlsFailure::Other,
+        });
+    }
+    match error.kind() {
+        std::io::ErrorKind::UnexpectedEof => Kind::Closed,
+        kind => Kind::Io(kind),
+    }
 }
 
 impl Error {
@@ -166,7 +197,7 @@ impl Error {
     /// For a caller's check of a new connection that says no.
     #[must_use]
     pub fn refused(why: &'static str) -> Self {
-        Self::unsent(Kind::Refused(why), Stage::Verify)
+        Self::unsent(Kind::Refused(why), Stage::Verify(0))
     }
 
     #[must_use]
@@ -212,7 +243,7 @@ impl std::fmt::Display for Error {
             Kind::TimedOut => formatter.write_str("timed out")?,
             Kind::Closed => formatter.write_str("connection closed")?,
             Kind::Io(kind) => write!(formatter, "{kind}")?,
-            Kind::Tls => formatter.write_str("TLS handshake failed")?,
+            Kind::Tls(why) => write!(formatter, "TLS failed ({why:?})")?,
             Kind::Protocol(violation) => write!(formatter, "unreadable answer ({violation:?})")?,
             Kind::Server(error) => {
                 write!(

@@ -294,7 +294,9 @@ impl Registry {
             service.config.connect.is_some(),
         );
         let tunnels = Arc::new(tunnels);
+        let work = self.stop.child_token();
         let tenant = Arc::new(Tenant {
+            drains: held::Drains::new(work.clone(), self.tasks.clone()),
             origin: service.config.origin(&settings.label),
             id: entry.id,
             edge: Edge::new(
@@ -315,7 +317,6 @@ impl Registry {
             owners: crate::tenant::Owners::default(),
         });
         let router = routes::router(&tenant)?;
-        let work = self.stop.child_token();
         let old_ended = known
             .filter(|known| {
                 known.entry.id == entry.id

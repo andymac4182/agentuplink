@@ -47,14 +47,27 @@ impl Warm {
         (warm, owner)
     }
 
-    async fn install(&mut self) -> Owner {
+    async fn queue_opened(&mut self) -> WebSocketStream<TcpStream> {
         let (client, server) = socket_pair().await;
+        let (deliver, opened) = oneshot::channel();
         self.actor
-            .handle_carrier_event(CarrierEvent::CandidateOpened {
-                attempt: self.attempt.clone(),
-                socket: Box::new(client),
-                local_addr: None,
-            })
+            .pending_candidate
+            .as_mut()
+            .expect("pending")
+            .opened = opened;
+        assert!(deliver.send(Box::new(client)).is_ok());
+        let event = CarrierEvent::CandidateOpened {
+            attempt: self.attempt.clone(),
+        };
+        assert!(self.actor.events.try_send(ActorEvent::Data(event)).is_ok());
+        server
+    }
+
+    async fn install(&mut self) -> Owner {
+        let server = self.queue_opened().await;
+        let event = self.events.recv().await.expect("opened event");
+        self.actor
+            .handle_event(event)
             .await
             .expect("the socket opened");
         self.actor
@@ -302,6 +315,29 @@ async fn socket_pair() -> (ClientWebSocket, WebSocketStream<TcpStream>) {
     #[cfg(feature = "masque")]
     let client = ClientWebSocket::from(client);
     (client, server)
+}
+
+#[tokio::test]
+async fn candidate_abort_closes_socket_before_queued_opened_event_runs() {
+    let mut warm = Warm::dialling();
+    let mut peer = warm.queue_opened().await;
+    let evidence = warm
+        .actor
+        .close_candidate_resources()
+        .await
+        .expect("closure");
+    assert!(evidence.local_closed);
+    assert_eq!(evidence.connection_id, warm.attempt.new_connection_id);
+    assert_eq!(warm.events.len(), 1);
+    assert!(matches!(
+        timeout(WITHIN, peer.next())
+            .await
+            .expect("peer observes teardown"),
+        None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+    ));
+    let event = warm.events.recv().await.expect("stale notification");
+    warm.actor.handle_event(event).await.expect("ignored");
+    assert!(warm.actor.candidate.is_none());
 }
 
 #[test]

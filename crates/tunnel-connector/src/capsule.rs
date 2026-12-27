@@ -308,6 +308,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CapsuleIo<S> {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        // Even a cancelled shutdown may already have sent part of
+        // FINAL_DATA. Only flush or shutdown may finish that capsule.
+        if this.closing && !bytes.is_empty() {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
         ready!(this.poll_unwritten(cx))?;
         let length = bytes.len().min(MAX_WRITE);
         if length > 0 {
@@ -437,6 +442,20 @@ mod tests {
         assert!(tail.is_unique());
         reader.read_exact(&mut bytes).await.unwrap();
         assert_eq!(&bytes, b"ab");
+    }
+
+    #[tokio::test]
+    async fn interrupted_shutdown_cannot_append_data_after_final_data() {
+        let (writer, mut reader) = tokio::io::duplex(1);
+        let mut stream = CapsuleIo::new(writer);
+        assert!(futures_util::FutureExt::now_or_never(stream.shutdown()).is_none());
+        assert_eq!(reader.read_u8().await.unwrap(), 9);
+        let error = stream.write(b"late").await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        stream.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, [0]);
     }
 
     #[tokio::test]

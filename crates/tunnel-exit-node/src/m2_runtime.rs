@@ -420,11 +420,12 @@ pub(super) async fn connect_m2(
         .send(Readiness::ControlOpen)
         .map_err(|_| ClientError::Cancelled)?;
     let hello = m2_hello(&options.config);
-    hello_sent.store(true, Ordering::Relaxed);
-    tokio::select! {
-        _ = options.cancellation.cancelled() => return Err(ClientError::Cancelled),
-        result = send_control_direct(&mut control, &hello) => result?,
-    }
+    write_hello(
+        send_control_direct(&mut control, &hello),
+        hello_sent,
+        &options.cancellation,
+    )
+    .await?;
     let welcome =
         super::receive_welcome(&mut control, hello.message_id(), &options.cancellation).await?;
     if !welcome
@@ -559,6 +560,24 @@ pub(super) async fn connect_m2(
         status: status_rx,
         lifecycle,
     })
+}
+
+// WELCOME's timer starts only after this flush. Bound the write itself,
+// and retain the possible-registration signal even if the flush times out.
+async fn write_hello(
+    write: impl std::future::Future<Output = Result<(), ClientError>>,
+    hello_sent: &AtomicBool,
+    cancellation: &CancellationToken,
+) -> Result<(), ClientError> {
+    super::while_connecting(
+        async {
+            hello_sent.store(true, Ordering::Relaxed);
+            write.await
+        },
+        tokio::time::Instant::now() + super::HANDSHAKE_TIMEOUT,
+        cancellation,
+    )
+    .await
 }
 
 fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
@@ -1062,8 +1081,6 @@ enum CarrierEvent {
     },
     CandidateOpened {
         attempt: RotationAttemptIdentity,
-        socket: Box<ClientWebSocket>,
-        local_addr: Option<std::net::SocketAddr>,
     },
     CandidateFailed {
         attempt: RotationAttemptIdentity,
@@ -1206,6 +1223,10 @@ struct PendingCandidate {
     /// The one dial task of this attempt.  It is joined when the candidate
     /// is given up, which proves no socket is still owned inside the dial.
     dial: JoinHandle<()>,
+    /// Keep the socket with this attempt even while its notification waits
+    /// behind other actor events. Aborting and joining the dial must leave
+    /// no live socket in the event queue when we attest local closure.
+    opened: oneshot::Receiver<Box<ClientWebSocket>>,
     /// Where the candidate's socket and readiness stand.
     state: CandidateState<Box<ClientWebSocket>>,
 }
@@ -8491,49 +8512,40 @@ impl M2Actor {
                 })
             }
             CarrierEvent::BarrierComplete { key } => self.handle_barrier_complete(&key),
-            CarrierEvent::CandidateOpened {
-                attempt,
-                socket,
-                local_addr,
-            } => {
-                if self
+            CarrierEvent::CandidateOpened { attempt } => {
+                let now = self.now_ms();
+                let Some(pending) = self
                     .pending_candidate
-                    .as_ref()
-                    .is_some_and(|pending| pending.attempt == attempt)
+                    .as_mut()
+                    .filter(|pending| pending.attempt == attempt)
+                else {
+                    // Teardown already dropped the unclaimed socket.
+                    return Ok(());
+                };
+                let expired = now >= pending.deadline_ms;
+                // The dial deposits the socket before publishing this event.
+                let socket = pending.opened.try_recv().map_err(|_| {
+                    ClientError::Protocol("candidate opened without a socket".to_owned())
+                })?;
+                let local_addr = super::socket_local_addr(&socket);
+                match pending
+                    .state
+                    .transition(CandidateEvent::SocketOpened(socket))
                 {
-                    let expired = self
-                        .pending_candidate
-                        .as_ref()
-                        .is_some_and(|pending| self.now_ms() >= pending.deadline_ms);
-                    let mut surplus = None;
-                    if let Some(pending) = self.pending_candidate.as_mut() {
-                        match pending
-                            .state
-                            .transition(CandidateEvent::SocketOpened(socket))
-                        {
-                            Ok(_) => pending.local_addr = local_addr,
-                            // One dial delivers one socket.  A second one for
-                            // the same attempt is never held beside the
-                            // first: it is closed here.
-                            Err(refused) => surplus = refused.socket,
+                    Ok(_) => pending.local_addr = local_addr,
+                    Err(refused) => {
+                        if let Some(socket) = refused.socket {
+                            let _ =
+                                close_unattached_socket(*socket, attempt.new_connection_id).await;
                         }
                     }
-                    if let Some(socket) = surplus {
-                        let _ = close_unattached_socket(*socket, attempt.new_connection_id).await;
-                    }
-                    if expired {
-                        return self.expire_pending_candidate().await;
-                    }
-                    self.maybe_install_candidate()?;
-                    self.publish_status();
-                    Ok(())
-                } else {
-                    // A timed-out attempt can finish its TLS handshake after
-                    // the actor moved on. Drop the socket without allocating
-                    // a new carrier or exposing its identity.
-                    let _ = close_unattached_socket(*socket, attempt.new_connection_id).await;
-                    Ok(())
                 }
+                if expired {
+                    return self.expire_pending_candidate().await;
+                }
+                self.maybe_install_candidate()?;
+                self.publish_status();
+                Ok(())
             }
             CarrierEvent::CandidateFailed {
                 attempt,
@@ -10077,6 +10089,7 @@ impl M2Actor {
         let dial_timeout = Duration::from_millis(dial_deadline_ms.saturating_sub(now).max(1));
         #[cfg(test)]
         tests::c240_actor_loop::dial_budget(dial_timeout);
+        let (deliver, opened) = oneshot::channel();
         let dial = tokio::spawn(async move {
             // M6-06: `candidate-dial` withholds the candidate in a
             // `test-hooks` build, pinning `preparing` until the owner aborts.
@@ -10157,12 +10170,10 @@ impl M2Actor {
             .await;
             let event = match socket {
                 Ok(socket) => {
-                    let local_addr = super::socket_local_addr(&socket);
-                    CarrierEvent::CandidateOpened {
-                        attempt,
-                        socket: Box::new(socket),
-                        local_addr,
+                    if deliver.send(Box::new(socket)).is_err() {
+                        return;
                     }
+                    CarrierEvent::CandidateOpened { attempt }
                 }
                 Err(failure) => CarrierEvent::CandidateFailed {
                     attempt,
@@ -10181,6 +10192,7 @@ impl M2Actor {
             deadline_ms: candidate_deadline_ms,
             local_addr: None,
             dial,
+            opened,
             state: CandidateState::dialing(),
         });
         self.publish_status();
@@ -12571,6 +12583,27 @@ mod tests {
     use tokio_tungstenite::{WebSocketStream, accept_async};
 
     const TEST_OWNER_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[tokio::test(start_paused = true)]
+    async fn hello_write_timeout_preserves_possible_registration() {
+        let cancellation = CancellationToken::new();
+        let sent = AtomicBool::new(false);
+        let start = tokio::time::Instant::now();
+        let result = write_hello(std::future::pending(), &sent, &cancellation).await;
+        assert!(matches!(result, Err(ClientError::HandshakeTimeout)));
+        assert_eq!(start.elapsed(), crate::HANDSHAKE_TIMEOUT);
+        assert!(sent.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hello_write_cancelled_before_poll_does_not_signal_registration() {
+        let cancellation = CancellationToken::new();
+        let sent = AtomicBool::new(false);
+        cancellation.cancel();
+        let result = write_hello(async { Ok(()) }, &sent, &cancellation).await;
+        assert!(matches!(result, Err(ClientError::Cancelled)));
+        assert!(!sent.load(Ordering::Relaxed));
+    }
 
     fn owner_fence_welcome() -> tunnel_protocol::Welcome {
         let mut welcome = tunnel_protocol::Welcome::new(
@@ -25609,6 +25642,7 @@ mod tests {
             deadline_ms: now + 5_000,
             local_addr: None,
             dial: tokio::spawn(async {}),
+            opened: oneshot::channel().1,
             state: CandidateState::dialing(),
         });
         assert_eq!(actor.rotation.phase(), RotationPhase::Preparing);

@@ -152,6 +152,37 @@ describe('uploads', () => {
     assert.equal(error.code, 'EINVAL');
   });
 
+  it('rejects reference limits that bypass the adapter ceiling', async () => {
+    const { remote } = await wire({ 'uploads/.keep': '' });
+    for (const maxReferences of [NaN, Infinity, 1.5, MAX_REFERENCES + 1]) {
+      assert.throws(
+        () => createFilesApi({ remote, uploadDirectory: '/uploads', maxReferences }),
+        (error: FilesystemError) => error.code === 'EINVAL',
+      );
+    }
+  });
+
+  it('reserves the last reference before concurrent uploads can create files', async () => {
+    const { files, wired } = await api({}, {}, undefined, 1);
+    const upload = async () => files.uploadFile({ data: { type: 'text', text: 'x' }, mediaType: 'text/plain' });
+    const [first, second] = await Promise.allSettled([upload(), upload()]);
+    assert.equal(first.status, 'fulfilled');
+    assert.equal(second.status, 'rejected');
+    assert.ok(second.reason instanceof FilesystemError);
+    assert.equal(second.reason.code, 'RESOURCE_EXHAUSTED');
+    assert.equal(second.reason.outcome, 'not_started');
+    assert.equal(wired.connection.received.filter((message) => message.kind === 'Tlcreate').length, 1);
+  });
+
+  it('releases a reserved reference when decoding fails before creation', async () => {
+    const { files } = await api({}, {}, undefined, 1);
+    await raised(async () =>
+      files.uploadFile({ data: { type: 'data', data: 'invalid!' }, mediaType: 'text/plain' }),
+    );
+    const uploaded = await files.uploadFile({ data: { type: 'text', text: 'x' }, mediaType: 'text/plain' });
+    assert.equal(uploaded.byteSize, 1);
+  });
+
   it('rejects at the reference bound before creating a file, and evicts nothing', async () => {
     const { files, wired } = await api({}, {}, undefined, 2);
     await files.uploadFile({ data: { type: 'text', text: 'a' }, mediaType: 'text/plain' });
