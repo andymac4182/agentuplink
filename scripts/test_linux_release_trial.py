@@ -1,0 +1,176 @@
+"""Exercise the offline trial without starting Docker, Cargo or the packaged programs."""
+import io
+import os
+import subprocess
+import tempfile
+import tomllib
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+import linux_release_trial as trial
+
+ARM = "aarch64-unknown-linux-gnu"
+SHA = "a" * 40
+
+
+class TrialTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_preflight_is_the_default_even_when_ready(self):
+        for ready in (False, True):
+            with (patch("sys.argv", ["trial", "--target", ARM]),
+                  patch.object(trial, "preflight", return_value=(["docker"], "linux/arm64")) as check,
+                  patch.object(trial, "reproduce") as run,
+                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+                if not ready:
+                    check.side_effect = ValueError("not cached")
+                self.assertEqual(trial.main(), 0 if ready else 2)
+                run.assert_not_called()
+
+    def test_refuse_remote_docker_before_contacting_it(self):
+        with (patch.dict(os.environ, DOCKER_HOST="tcp://example.invalid:1234"),
+              patch.object(trial, "output") as output, self.assertRaisesRegex(ValueError, "local Docker")):
+            trial.local_docker()
+        output.assert_not_called()
+
+    def test_preflight_only_reads_local_daemon_and_refuses_missing_inputs(self):
+        with (patch.dict(os.environ, DOCKER_HOST="unix:///test.sock"),
+              patch.object(trial, "output", side_effect=["linux/arm64", "linux/amd64"]) as output,
+              redirect_stdout(io.StringIO()), self.assertRaises(ValueError) as refused):
+            trial.preflight(ARM, self.root, self.root, "cached")
+        self.assertIn("missing Linux aarch64 rustc", str(refused.exception))
+        self.assertIn("incomplete offline registry", str(refused.exception))
+        self.assertIn("cached image must be linux/arm64", str(refused.exception))
+        self.assertEqual([call.args[3] for call in output.call_args_list], ["version", "image"])
+        self.assertEqual(output.call_args.args[4], "inspect")
+
+    @unittest.skipUnless(os.name == "posix", "Docker trial runs on Unix")
+    def test_both_native_plans_are_offline_and_isolate_the_verifier(self):
+        workflow = (trial.ROOT / ".github/workflows/napi.yml").read_text()
+        for target in trial.verify.GLIBC_TARGETS:
+            image = trial.addon_image(target, workflow)
+            self.assertIn(f"manylinux_2_28_{target.split('-')[0]}@sha256:", image)
+            for broken in (workflow.replace(image, "unpinned:latest"), workflow + "\n" + workflow):
+                with self.assertRaisesRegex(ValueError, "digest-pinned"):
+                    trial.addon_image(target, broken)
+            platform = "linux/arm64" if target == ARM else "linux/amd64"
+            build, check = trial.commands(["docker"], platform, image, self.root,
+                                          self.root / "toolchain", self.root / "registry", target, SHA)
+            for cmd in (build, check):
+                self.assertEqual(cmd[:5], ["docker", "run", "--rm", "--pull=never", "--network=none"])
+                self.assertEqual(cmd[cmd.index("--platform") + 1], platform)
+                self.assertIn(image, cmd)
+                self.assertEqual(cmd[-2:], [target, SHA])
+            self.assertIn("dst=/src,readonly", " ".join(build))
+            self.assertIn("dst=/rust,readonly", " ".join(build))
+            self.assertIn("dst=/work/cargo/registry/cache,readonly", " ".join(build))
+            self.assertIn("dst=/work/cargo/registry/index,readonly", " ".join(build))
+            self.assertIn("dst=/dist,readonly", " ".join(check))
+            self.assertTrue(all(arg.endswith(",readonly") for arg in check if arg.startswith("type=bind,")))
+            for forbidden in ("dst=/work", "dst=/rust,", "dst=/src,", "/registry/"):
+                self.assertNotIn(forbidden, " ".join(check))
+            cargo = trial.build_command(target)
+            self.assertEqual(cargo[:5], ["cargo", "build", "--release", "--locked", "--offline"])
+            self.assertEqual(cargo[cargo.index("--target") + 1], target)
+            self.assertEqual([cargo[i + 1] for i, x in enumerate(cargo) if x == "-p"],
+                             list(trial.pack.BINARIES))
+            self.assertEqual(cargo[-3:], ["--features", "tunnel-exit-node/masque", "--bins"])
+
+    def test_runtime_requires_exact_architecture_and_glibc(self):
+        with (patch.object(trial.verify, "host_os_arch", return_value=("linux", "aarch64")) as host,
+              patch.object(os, "confstr", create=True, return_value="glibc 2.28") as libc,
+              redirect_stdout(io.StringIO())):
+            trial.require_runtime(ARM)
+            for value in ("glibc 2.27", "glibc 2.28.1", "glibc 2.39", None):
+                libc.return_value = value
+                with self.assertRaisesRegex(ValueError, "glibc 2.28"):
+                    trial.require_runtime(ARM)
+            libc.return_value = "glibc 2.28"
+            host.return_value = ("linux", "x86_64")
+            with self.assertRaisesRegex(ValueError, ARM):
+                trial.require_runtime(ARM)
+
+    def test_build_uses_the_snapshot_identity_and_offline_locked_metadata(self):
+        versions = [f"host: {ARM}\nrelease: {trial.RUST}", f"cargo {trial.RUST}"]
+        with (patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True),
+              patch.object(trial, "require_runtime"), patch.object(trial, "output", side_effect=versions),
+              patch.object(trial.subprocess, "check_output", return_value=b'{"packages": []}') as metadata,
+              patch.object(trial.subprocess, "run") as run, patch.object(trial.pack, "package") as pack,
+              redirect_stdout(io.StringIO())):
+            trial.build(ARM, SHA)
+            self.assertEqual(os.environ["AGENTUPLINK_BUILD_COMMIT"], SHA)
+            self.assertEqual(os.environ["CARGO_NET_OFFLINE"], "true")
+            self.assertEqual(os.environ["CARGO_TARGET_DIR"], "/work/target")
+            self.assertEqual(metadata.call_args.args[0][0:4], ["cargo", "metadata", "--locked", "--offline"])
+            run.assert_called_once_with(trial.build_command(ARM), cwd=trial.ROOT, check=True)
+            self.assertTrue(pack.call_args.kwargs["glibc_trial"])
+            self.assertEqual(pack.call_args.kwargs["binaries"], Path("/work/target") / ARM / "release")
+            for key in ("RUSTFLAGS", "ZSTD_SYS_USE_PKG_CONFIG", "ZSTD_SYS_NO_HIDE_SYMBOLS"):
+                with patch.dict(os.environ, {key: ""}), self.assertRaisesRegex(ValueError, key):
+                    trial.build(ARM, SHA)
+
+    def test_failed_verification_cleans_only_the_private_target_after_the_last_stage(self):
+        def plan(docker, platform, image, root, *args):
+            (root / "work" / "target").mkdir()
+            return [["simulated-build"], ["simulated-verification"]]
+
+        error = subprocess.CalledProcessError(1, "simulated-verification")
+        with (patch.object(trial, "output", side_effect=["", SHA]), patch.object(trial, "snapshot") as snapshot,
+              patch.object(trial, "commands", side_effect=plan),
+              patch.object(trial.subprocess, "run", side_effect=[None, error, None]) as run,
+              redirect_stdout(io.StringIO()), self.assertRaises(subprocess.CalledProcessError)):
+            trial.reproduce(["docker"], "linux/arm64", "cached", self.root, self.root, ARM)
+        temp = snapshot.call_args.args[1].parent
+        target = str(temp / "work" / "target")
+        self.assertEqual([call.args[0] for call in run.call_args_list],
+                         [["simulated-build"], ["simulated-verification"],
+                          ["cargo", "clean", "--locked", "--offline", "--target-dir", target]])
+        self.assertEqual(run.call_args.kwargs["env"]["CARGO_TARGET_DIR"], target)
+        self.assertFalse(temp.exists())
+
+    def test_unpacked_install_probes_use_the_install_and_enforce_identity_and_status(self):
+        src = self.root / "unpacked" / "bin"
+        src.mkdir(parents=True)
+        for name in trial.pack.BINARIES:
+            (src / name).write_text("synthetic")
+        version = tomllib.loads((trial.ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+        for case, commit, sentinel in (("ok", SHA, 2), ("wrong-commit", SHA + "-local", 2), ("bad-sentinel", SHA, 0)):
+            work = self.root / case
+
+            def probe(argv, **options):
+                binary, _ = argv
+                self.assertEqual(Path(binary).parent, work / "install" / "bin")
+                self.assertEqual(options["cwd"], work)
+                self.assertEqual(options["env"]["LD_BIND_NOW"], "1")
+                self.assertNotIn("CARGO_HOME", options["env"])
+                name = Path(binary).name
+                status = sentinel if name == "tunnel-deadman" else 0
+                line = f"{name} {version}" + (f" commit={commit}" if name == "tunnel-relay" else "")
+                return subprocess.CompletedProcess(argv, status, line, "")
+
+            with (self.subTest(case=case), patch.object(trial.subprocess, "run", side_effect=probe) as run,
+                  redirect_stdout(io.StringIO())):
+                if case == "ok":
+                    trial.installed_probes(src.parent, work, SHA)
+                    self.assertEqual(run.call_count, 4)
+                else:
+                    with self.assertRaisesRegex(ValueError, "tunnel-relay" if sentinel == 2 else "tunnel-deadman"):
+                        trial.installed_probes(src.parent, work, SHA)
+
+    def test_runtime_never_installs_after_failed_archive_verification(self):
+        with (patch.object(trial, "require_runtime"), patch.object(Path, "glob", return_value=[Path("a.tar.gz")]),
+              patch.object(trial.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "verify")) as run,
+              patch.object(trial, "installed_probes") as probes, self.assertRaises(subprocess.CalledProcessError)):
+            trial.verify_install(ARM, SHA)
+        probes.assert_not_called()
+        self.assertEqual(run.call_args.args[0][-2:], ["--check-glibc-2-28", "--self-test"])
+        self.assertTrue(run.call_args.kwargs["check"])
+
+
+if __name__ == "__main__":
+    unittest.main()

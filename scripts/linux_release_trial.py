@@ -1,0 +1,243 @@
+"""Preflight a local, offline Linux release trial on glibc 2.28 (E1-81).
+
+Only --run starts containers. Both use the native, already cached addon
+image. The second receives just the verifier, manifest and packed output.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+from pathlib import Path
+
+import package_release as pack
+import verify_release_archive as verify
+
+ROOT = pack.ROOT
+RUST = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+PYTHON = "/opt/python/cp312-cp312/bin/python3"
+RUN = "1"  # local placeholder required by the archive format
+PROFILES = {"CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0", "CARGO_INCREMENTAL": "0"}
+
+
+def addon_image(target, workflow):
+    arch = target.split("-")[0]
+    matches = re.findall(rf"^ +manylinux: (quay\.io/pypa/manylinux_2_28_{arch}@sha256:[0-9a-f]{{64}}) *$",
+                         workflow, re.MULTILINE)
+    if len(matches) != 1:
+        raise ValueError(f"expected one digest-pinned {arch} manylinux_2_28 image in napi.yml")
+    return matches[0]
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True, cwd=ROOT, timeout=15).strip()
+
+
+def local_docker():
+    endpoint = os.environ.get("DOCKER_HOST") or output(
+        "docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+    if not endpoint.startswith("unix:///"):
+        raise ValueError("the trial requires a local Docker Unix socket")
+    return ["docker", "--host", endpoint]
+
+
+def preflight(target, toolchain, registry, image):
+    arch = target.split("-")[0]
+    platform = {"aarch64": "linux/arm64", "x86_64": "linux/amd64"}[arch]
+    errors = []
+    if verify.host_os_arch()[1] != arch:
+        errors.append("a native host of the target architecture is required")
+    print(f"target {target}, Rust {RUST}, local image {image}", flush=True)
+    for program in ("rustc", "cargo"):
+        binary = toolchain / "bin" / program
+        if (not binary.is_file() or not os.access(binary, os.X_OK) or binary.stat().st_size < 64
+                or verify.binary_format(binary) != ("elf", arch)):
+            errors.append(f"missing Linux {arch} {program} under --toolchain")
+    if not any((toolchain / "lib" / "rustlib" / target / "lib").glob("libstd-*.rlib")):
+        errors.append(f"missing {target} standard library under --toolchain")
+
+    packages = tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]
+    crates = [f"{p['name']}-{p['version']}.crate" for p in packages if p.get("source")]
+    caches = [d for d in (registry / "cache").glob("index.crates.io-*")
+              if (registry / "index" / d.name / ".cache").is_dir()]
+    missing = sum(not any((d / name).is_file() for d in caches) for name in crates)
+    print(f"locked crate archives with local sparse index directory: {len(crates) - missing}/{len(crates)}",
+          flush=True)
+    if missing:
+        errors.append("incomplete offline registry cache")
+    try:
+        docker = local_docker()
+        engine = output(*docker, "version", "--format", "{{.Server.Os}}/{{.Server.Arch}}")
+        print(f"local Docker engine {engine}", flush=True)
+        if engine != platform:
+            errors.append(f"need a native {platform} Docker engine")
+        actual = output(*docker, "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image)
+        if actual != platform:
+            errors.append(f"cached image must be {platform}")
+    except (OSError, subprocess.SubprocessError) as error:
+        errors.append(f"local Docker engine or pinned image unavailable ({type(error).__name__})")
+    if errors:
+        raise ValueError("\n".join(errors))
+    return docker, platform
+
+
+def mount(source, dest, *, writable=False):
+    if "," in str(source):
+        raise ValueError("Docker bind paths cannot contain commas in this trial")
+    return ["--mount", f"type=bind,src={source},dst={dest}" + ("" if writable else ",readonly")]
+
+
+def commands(docker, platform, image, root, toolchain, registry, target, sha):
+    source, work = root / "src", root / "work"
+    base = [*docker, "run", "--rm", "--pull=never", "--network=none", "--platform", platform,
+            "--user", f"{os.getuid()}:{os.getgid()}", "--workdir", "/src/scripts", "--env", "HOME=/tmp"]
+    build_mounts = [*mount(source, "/src"), *mount(toolchain, "/rust"),
+                    *mount(work, "/work", writable=True)]
+    for part in ("cache", "index"):
+        build_mounts += mount(registry / part, f"/work/cargo/registry/{part}")
+    check_mounts = [*mount(source / "scripts", "/src/scripts"), *mount(source / "Cargo.toml", "/src/Cargo.toml"),
+                    *mount(work / "dist", "/dist")]
+    # The runtime container needs the pinned version for the same module import.
+    check_mounts += mount(source / "rust-toolchain.toml", "/src/rust-toolchain.toml")
+    return [
+        [*base, *mounts, image, PYTHON, "-B", "-c",
+         f"import sys, linux_release_trial as trial; trial.{stage}(*sys.argv[1:])", target, sha]
+        for stage, mounts in (("build", build_mounts), ("verify_install", check_mounts))
+    ]
+
+
+def snapshot(sha, destination):
+    # Never mount a live checkout, its ignored files or the user's Cargo home.
+    with subprocess.Popen(["git", "archive", sha], cwd=ROOT, stdout=subprocess.PIPE) as git:
+        with tarfile.open(fileobj=git.stdout, mode="r|") as archive:
+            archive.extractall(destination, filter="data")
+        if git.wait():
+            raise ValueError("git archive failed")
+
+
+def reproduce(docker, platform, image, toolchain, registry, target):
+    if output("git", "status", "--porcelain"):
+        raise ValueError("commit the trial inputs before running")
+    sha = output("git", "rev-parse", "--verify", "HEAD")
+    print(f"local trial source {sha}", flush=True)
+    parent = "/private/tmp" if Path("/private/tmp").is_dir() else "/tmp"
+    with tempfile.TemporaryDirectory(dir=parent, prefix="agentuplink-toucan-") as directory:
+        root = Path(directory)
+        work = root / "work"
+        for part in ("cache", "index"):
+            (work / "cargo" / "registry" / part).mkdir(parents=True)
+        snapshot(sha, root / "src")
+        try:
+            for command in commands(docker, platform, image, root, toolchain, registry, target, sha):
+                subprocess.run(command, check=True)
+        finally:
+            target_dir = work / "target"
+            if target_dir.is_dir() and not target_dir.is_symlink():
+                subprocess.run(["cargo", "clean", "--locked", "--offline", "--target-dir", str(target_dir)],
+                               cwd=ROOT, check=True, env={**os.environ, **PROFILES, "CARGO_NET_OFFLINE": "true",
+                                                         "CARGO_TARGET_DIR": str(target_dir)})
+
+
+def require_runtime(target):
+    if verify.host_os_arch() != verify.target_os_arch(target) or os.confstr("CS_GNU_LIBC_VERSION") != "glibc 2.28":
+        raise ValueError(f"expected {target} on glibc 2.28")
+    print(f"running {target} with glibc 2.28", flush=True)
+
+
+def build_command(target):
+    packages = [arg for name in pack.binaries_for(target) for arg in ("-p", name)]
+    return ["cargo", "build", "--release", "--locked", "--offline", "--jobs", "2", "--target", target,
+            *packages, "--features", "tunnel-exit-node/masque", "--bins"]
+
+
+def build(target, sha):
+    """Inside the build container, with a read-only snapshot of exactly sha."""
+    require_runtime(target)
+    for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS",
+                "ZSTD_SYS_USE_PKG_CONFIG", "ZSTD_SYS_NO_HIDE_SYMBOLS"):
+        if key in os.environ:
+            raise ValueError(f"release build refuses {key}")
+    os.environ.update(PROFILES, PATH="/rust/bin:" + os.environ["PATH"], CARGO_HOME="/work/cargo",
+                      CARGO_NET_OFFLINE="true", CARGO_TARGET_DIR="/work/target", AGENTUPLINK_BUILD_COMMIT=sha)
+    rustc = output("rustc", "-vV").splitlines()
+    if (f"host: {target}" not in rustc or f"release: {RUST}" not in rustc or
+            output("cargo", "--version").split()[1] != RUST):
+        raise ValueError("wrong Linux Rust toolchain")
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--offline", "--format-version", "1"], cwd=ROOT))
+    subprocess.run(build_command(target), cwd=ROOT, check=True)
+    archive = pack.package(ROOT, target, sha, RUN, Path("/work/dist"), metadata,
+                           binaries=Path("/work/target") / target / "release", glibc_trial=True)
+    print(archive.with_name(archive.name + ".sha256").read_text().strip(), flush=True)
+
+
+def installed_probes(unpacked, work, sha):
+    """Exercise a bin-only installation away from the archive with eager binding."""
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+    probes = (
+        ("tunnel-exit-node", "--version", 0, f"tunnel-exit-node {version}"),
+        ("tunnel-deadman", "not-a-pid", 2, None),
+        ("tunnel-relay", "--version", 0, f"tunnel-relay {version} commit={sha}"),
+        ("tunnel-authority", "--help", 0, None),
+    )
+    directory = work / "install" / "bin"
+    directory.mkdir(parents=True)
+    for name, *_ in probes:
+        shutil.copy2(unpacked / "bin" / name, directory / name)
+    for name, arg, status, expected in probes:
+        result = subprocess.run([str(directory / name), arg], cwd=work, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=30,
+                                env={**verify.stranger_env(work), "LD_BIND_NOW": "1"})
+        if result.returncode != status or (expected and result.stdout.strip() != expected):
+            raise ValueError(f"installed {name} {arg} failed its runtime or identity check")
+        print(f"installed {name} {arg} exit {status}, LD_BIND_NOW=1")
+
+
+def verify_install(target, sha):
+    """In a fresh container with neither the build tree nor the Rust mount."""
+    require_runtime(target)
+    archive, = Path("/dist").glob("*.tar.gz")
+    subprocess.run([sys.executable, "-B", str(ROOT / "scripts/verify_release_archive.py"),
+                    "--archive", str(archive), "--target", target, "--sha", sha, "--run", RUN,
+                    "--check-glibc-2-28", "--self-test"], check=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        unpacked = work / "unpacked"
+        verify.unpack(archive, unpacked)
+        if pack.GLIBC_TRIAL_NOTE not in (unpacked / "README.txt").read_text():
+            raise ValueError("missing local trial label")
+        installed_probes(unpacked, work, sha)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", choices=verify.GLIBC_TARGETS,
+                        default=verify.host_os_arch()[1] + "-unknown-linux-gnu")
+    parser.add_argument("--toolchain", type=Path, help="installed Linux Rust toolchain root with bin/ and lib/")
+    parser.add_argument("--run", action="store_true", help="after preflight, build and verify offline")
+    args = parser.parse_args()
+    try:
+        if args.target not in verify.GLIBC_TARGETS:
+            raise ValueError("unsupported Linux release architecture")
+        image = addon_image(args.target, (ROOT / ".github/workflows/napi.yml").read_text())
+        rustup = Path(os.environ.get("RUSTUP_HOME", Path.home() / ".rustup"))
+        toolchain = (args.toolchain or rustup / "toolchains" / f"{RUST}-{args.target}").resolve()
+        registry = (Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry").resolve()
+        docker, platform = preflight(args.target, toolchain, registry, image)
+        if args.run:
+            reproduce(docker, platform, image, toolchain, registry, args.target)
+        else:
+            print("local inputs found, no container started; use --run for the live trial")
+        return 0
+    except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as error:
+        print(f"trial stopped: {error}", file=sys.stderr)
+        return 1 if args.run else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

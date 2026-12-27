@@ -3138,12 +3138,79 @@ glibc requirements fail. The usual library allowlist still applies.
 With `--self-test` the trial also has to reject a newer version planted in
 a disposable copy of `tunnel-deadman`.
 
-Run `python3 -B scripts/test_verify_release_archive.py` and
-`python3 -B scripts/test_package_release.py` without a compiler. The
-[ELF fixtures](../scripts/test_verify_release_archive.py) cover both Linux
+### Preflight without a build
+
+From the checkout, using Python 3.12 or newer, run
+
+```sh
+python3 -B scripts/test_package_release.py
+python3 -B scripts/test_verify_release_archive.py
+python3 -B scripts/test_linux_release_trial.py
+python3 -B scripts/linux_release_trial.py
+```
+
+The [ELF fixtures](../scripts/test_verify_release_archive.py) cover both
 architectures, malformed input, the 2.28 boundary, reader failures and the
-default path. These fixtures cannot establish that a real archive starts
-on a glibc 2.28 host. Track each native run separately in [E1-81](tasks.md).
+default path. [Runner tests](../scripts/test_linux_release_trial.py) simulate
+the build, verification failure, cleanup and installed CLI probes.
+The [preflight](../scripts/linux_release_trial.py) only inspects local files,
+the local Docker engine and its image cache. Exit 2 means inputs are missing.
+Exit 0 means the inputs were found. Neither result verifies an archive.
+
+Use an arm64 host for `aarch64-unknown-linux-gnu` and an x86-64 host for
+`x86_64-unknown-linux-gnu`. Each needs the following local inputs.
+
+- A native Linux Docker engine on a local Unix socket and the exact
+  `manylinux_2_28` image printed by preflight. Its digest comes from
+  [the addon matrix](../.github/workflows/napi.yml). The runner never pulls
+  an image or falls back to a tag or another architecture.
+- An installed Linux Rust 1.100.1 distribution for that architecture,
+  including `bin/rustc`, `bin/cargo` and `lib/rustlib/<target>/lib`.
+  The runner looks under `$RUSTUP_HOME/toolchains/1.100.1-<target>`
+  (default rustup home `~/.rustup`). On macOS a macOS compiler with the
+  Linux target added cannot run in the container. Point `--toolchain`
+  at the installed Linux distribution instead.
+- Host Git and pinned Cargo for source capture and cleanup. The build
+  mounts only the registry cache and index under `$CARGO_HOME` (default
+  `~/.cargo`) read-only. Preflight counts crate archives. Locked offline
+  Cargo metadata in the container checks actual resolution and notice inputs.
+
+### Live reproduction after resources free
+
+Use a clean committed checkout. With `LINUX_RUST` set to the local Linux
+toolchain root, run the following on each native host. Omit both
+`--toolchain` arguments when the default directory is populated.
+
+```sh
+python3 -B scripts/linux_release_trial.py --toolchain "$LINUX_RUST" &&
+  python3 -B scripts/linux_release_trial.py --toolchain "$LINUX_RUST" --run
+```
+
+Only `--run` starts containers. The two phases use `--rm --pull=never
+--network=none` and check for glibc **exactly 2.28**. The build reads a
+snapshot from `git archive`, sets `AGENTUPLINK_BUILD_COMMIT` to that SHA
+and checks the Linux compiler and Cargo versions. It runs
+`cargo build --release --locked --offline` with two jobs, the four packages
+from `binaries_for`, the native target, `--features tunnel-exit-node/masque`
+and `--bins`. The normal packager writes the archive and checksum with a
+local trial label in `README.txt`. The run number 1 is a format placeholder.
+
+The second container gets the archive and checksum, scripts and manifests
+read-only. It has no mounted Rust toolchain or target directory. Require
+all archive checks and applicable controls to pass, including the shipped
+config dry runs. A second unpack copies just the four executables to a
+fresh install prefix. With `LD_BIND_NOW=1` the exit must report its version,
+the relay must also report the exact source SHA, the authority must answer
+`--help` and the sentinel must return 2 for a nonnumeric PID. No listener,
+Redis instance, publishing or hosted run is involved.
+
+Record the SHA, target, image digest, archive SHA-256, per-program glibc
+maxima, controls and install outcomes separately for each native run in
+[E1-81](tasks.md). Capture output outside the checkout. The runner uses a
+unique temporary directory under `/private/tmp` on macOS or `/tmp` on Linux.
+It runs `cargo clean --locked --offline --target-dir` on its own target
+after the last stage and removes its scratch files, including the archive.
+No trial changes the supported release baseline.
 
 ## Gates by milestone
 

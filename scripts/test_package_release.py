@@ -88,6 +88,21 @@ class PackagingTests(unittest.TestCase):
         for target in PUBLISHED_TARGETS:
             package(self.root, target, self.sha, "123", self.output, {"packages": []})
 
+    def test_only_local_linux_trials_change_the_archive_baseline_note(self):
+        for target in BUILT_TARGETS:
+            args = self.root, target, self.sha, "123", self.output, {"packages": []}
+            with self.subTest(target=target):
+                if not target.endswith("-unknown-linux-gnu"):
+                    with self.assertRaisesRegex(ValueError, "GNU/Linux"):
+                        package(*args, glibc_trial=True)
+                    continue
+                for trial in (True, False):
+                    archive = package(*args, glibc_trial=True) if trial else package(*args)
+                    with tarfile.open(archive) as tar:
+                        note = tar.extractfile("README.txt").read().decode()
+                    self.assertEqual("Ubuntu 24.04 build host" in note, not trial)
+                    self.assertEqual("Local Linux compatibility trial built against glibc 2.28" in note, trial)
+
     def notice_dependency(self):
         directory = self.root / "dependency"
         directory.mkdir()
