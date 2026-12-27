@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T20:04:13+10:00
+Last updated: 2026-12-27T20:25:24+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5823,3 +5823,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T19:32:38+10:00 | AU-FORMAL-01 | Lean model and tool pins | At `615476c7` plus this change, on macOS 27 arm64, `sh formal/redis/install.sh "$work/tools"` and `python3 -I -B formal/redis/verify-lean.py "$work/tools" --negative` passed. Lean 4.22.0 audited 25 theorems with no axiom dependencies and rejected requeue after an uncertain timeout. Full Kani checks and locked Rust reruns remain open. |
 | 2026-12-27T20:01:46+10:00 | AU-FORMAL-01 | slot reuse and stale hints | On `786f751f` plus these proof changes, `leanReuse-20261227T095530Z-21160` checked all 29 theorems without axiom dependencies and rejected both mutations, including retiring a replacement on a stale hint. Six preliminary Transport harnesses in `transB-20261227T095820Z-24587` reached 17 covers and rejected the byte-limit mutation. Concurrency and scheduling remain outside the model. Kani integration and the focused Rust reruns are still open. |
 | 2026-12-27T20:04:13+10:00 | AU-FORMAL-01 | interleaved reply delivery | At `655e17b9` plus the Wire extension, `wireCount-20261227T100325Z-29873` checked all 17 Wire theorems with no axiom dependencies. For any finite event trace, an owner cannot receive more deliveries than existing live groups plus new submissions. With fresh identities there is no second delivery or delivery after expiry. The complete combined rerun remains open. |
+| 2026-12-27T20:25:24+10:00 | AU-FORMAL-01 | observed admission failures | At `feea3c58` plus this change, `lean37-20261227T102042Z-49538` passed the full Lean 4.22.0 audit of 37 named theorems and rejected requeue after a sent timeout and retirement on a stale hint. Added failure and cancellation before grant. An observed terminal decision cannot be undone by later capacity returns. Transport can temporarily reserve after the wall deadline and checks expiry in `Driver::gather` before dispatch. Kani and Rust evidence are still pending. |

@@ -3,7 +3,7 @@
 namespace Redis.Lifecycle
 
 inductive Phase
-  | fresh | waiting | sent
+  | fresh | refusedAtGate | leftAtGate | waiting | sent
   | rejected | cancelledBefore
   | drainingTimeout | drainingCancel
   | unknown | cancelledAfter | answered
@@ -20,6 +20,9 @@ inductive Effect
 open Phase Event in
 def step : Phase → Event → Phase × Effect
   | fresh, admit               => (waiting, .enqueue)
+  | fresh, timeout
+  | fresh, disconnect          => (refusedAtGate, .finish .unsent)
+  | fresh, cancel              => (leftAtGate, .finish .withdrawn)
   | waiting, handoff           => (sent, .commit)
   | waiting, cancel            => (cancelledBefore, .finish .withdrawn)
   | waiting, timeout
@@ -63,6 +66,8 @@ def record (a : Audit) : Effect → Audit
 
 def expected : Phase → Audit
   | .fresh => ⟨0, 0, 0, none⟩
+  | .refusedAtGate => ⟨0, 0, 1, some .unsent⟩
+  | .leftAtGate => ⟨0, 0, 1, some .withdrawn⟩
   | .waiting => ⟨1, 0, 0, none⟩
   | .sent => ⟨1, 1, 0, none⟩
   | .rejected => ⟨1, 0, 1, some .unsent⟩
@@ -92,7 +97,7 @@ def observed (es : List Event) : Audit := (run .fresh (expected .fresh) es).2
 theorem atMostOnce (es : List Event) :
     (observed es).admissions ≤ 1 ∧
     (observed es).commits ≤ (observed es).admissions ∧
-    (observed es).terminals ≤ (observed es).admissions := by
+    (observed es).terminals ≤ 1 := by
   unfold observed
   rw [accounting]
   cases (run .fresh (expected .fresh) es).1 <;> exact ⟨by decide, by decide, by decide⟩
@@ -117,6 +122,16 @@ theorem terminalStable (p : Phase) (es : List Event) (terminal : (expected p).te
       cases p <;> cases e <;> first | rfl | cases terminal
     rw [run, oneStep, ih _ (same.symm ▸ terminal), same]
 
+-- Once the caller has observed failure or withdrawn before admission,
+-- no later capacity return can revive this submission.
+theorem gateTerminal (es : List Event) :
+    observed (.timeout :: es) = ⟨0, 0, 1, some .unsent⟩ ∧
+    observed (.disconnect :: es) = ⟨0, 0, 1, some .unsent⟩ ∧
+    observed (.cancel :: es) = ⟨0, 0, 1, some .withdrawn⟩ :=
+  ⟨terminalStable .refusedAtGate es rfl, terminalStable .refusedAtGate es rfl,
+    terminalStable .leftAtGate es rfl⟩
+
+example : observed [.timeout, .admit, .handoff, .reply] = ⟨0, 0, 1, some .unsent⟩ := rfl
 example : observed [.admit, .handoff, .timeout, .reply, .admit, .handoff, .reply]
     = ⟨1, 1, 1, some .uncertain⟩ := rfl
 example : observed [.admit, .cancel, .handoff, .reply] = ⟨1, 0, 1, some .withdrawn⟩ := rfl
@@ -128,4 +143,5 @@ example : observed [.admit, .handoff, .reply, .reply] = ⟨1, 1, 1, some .answer
 #print axioms atMostOnce
 #print axioms classification
 #print axioms terminalStable
+#print axioms gateTerminal
 end Redis.Lifecycle

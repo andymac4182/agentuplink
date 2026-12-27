@@ -10,7 +10,7 @@ import tempfile
 
 SOURCES = Path(__file__).resolve().parent / "lean"
 THEOREMS = {
-    "Lifecycle": "deadline oneStep accounting atMostOnce classification terminalStable",
+    "Lifecycle": "deadline oneStep accounting atMostOnce classification terminalStable gateTerminal",
     "Credit": "restore preserve conservation fromEmpty refusedAfterClose",
     "Reuse": "withdrawHint staleHarmless drainBlocksReuse noReadmission",
     "Wire": (
@@ -76,6 +76,9 @@ def main():
         # Treat a stale hint as authority to remove a fresh live owner.
         mutation(lean, "Reuse", "    | .withdrawn => ⟨s.epoch, retire k⟩",
                  "    | .live | .withdrawn => ⟨s.epoch, retire k⟩", "Event.hint :: rest")
+    count = sum(len(names.split()) for names in THEOREMS.values())
+    print(f"Lean verified {count} axiom-free theorems "
+          f"and detected {2 if args.negative else 0} deliberate mutations")
 
 
 if __name__ == "__main__":
