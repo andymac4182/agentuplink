@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T17:34:32+10:00
+Last updated: 2026-12-27T17:48:13+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5785,3 +5785,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T17:25:55+10:00 | PERF-08 | Move a retired unpromoted value to its last cache reader | A completed coalesced hit may move out only with exclusive access to the old generation. The unpromoted single-reader path saved one allocation and 24 bytes on both 64 B and 16 KiB Redis hits. Two-reader lookups added about 63 instructions per pair. The paired Redis fixture preserved counts and expiries, including the coalesced case. All four opt-in live cache cases passed on isolated Redis. |
 | 2026-12-27T17:25:56+10:00 | PERF-05 | Check self-wakes under 512 cancellations | A paused-clock test queues 512 requests, cancels the wave, and releases the ordered head reply alongside the elapsed deadlines. Every retirement turn needs a real wake while credits remain held. The retired reply drains before the next caller receives its own reply. All 135 Twin unit tests and both opt-in live Redis cases passed. |
 | 2026-12-27T17:34:32+10:00 | PERF-08 | Use a fixed full-length cache tail | The 16-byte suffix loop preserves the original byte order and digest for all key lengths. Table-only tests, full cache tests and strict mesh-cache lint passed. Four mirrored release samples per arm at widths four and eight saved about 35 instructions per ordinary hit or miss and 71 per replacement. The short key control changed by at most one instruction. Both arms had zero steady-state allocations. Discarded the extra per-slot hint experiment because it consumed 8 KiB and slowed common hits. |
+| 2026-12-27T17:48:13+10:00 | PERF-08 | Borrow one cooperative cache transport | Added an opt-in single-peer read helper retaining the caller’s absolute deadline. A clean miss, a stalled request and cancellation report no fault. Factory, poll and drop failures are isolated under unwind. Both cache packages passed 64 checks, strict Clippy and API doc checks. Paired local consumer runs cut the isolated remote path from three allocations and 560 bytes to one and 112 bytes. Multiple peers still use the hedged task path. Consumer pin update and workspace verification remain open. |
