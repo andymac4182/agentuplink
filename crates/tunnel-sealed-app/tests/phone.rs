@@ -25,7 +25,8 @@ use tokio::{
     sync::watch,
 };
 use tokio_tungstenite::tungstenite::{
-    Message, client::IntoClientRequest, handshake::derive_accept_key, protocol::Role,
+    Error as WsError, Message, client::IntoClientRequest, error::ProtocolError,
+    handshake::derive_accept_key, protocol::Role,
 };
 use tokio_util::sync::CancellationToken;
 use tunnel_connector::LoopbackOrigin;
@@ -496,19 +497,31 @@ async fn a_removed_app_is_told_and_a_new_link_lets_it_in() {
     let app = relay.app();
     let open = opened(by_link(&app, &machine, &home.link()).await);
     let mut socket = open.socket(&format!("{}ws", open.inside)).await.unwrap();
-    socket.next().await.unwrap().unwrap();
+    let head = socket.next().await.unwrap().unwrap().into_text().unwrap();
+    assert!(head.starts_with("GET /ws\n"));
     let approved = home.store.approved().unwrap();
     assert_eq!(approved.len(), 1);
     let id = approved[0].id.expect("the approved app has an ID");
     assert!(home.store.remove(id).unwrap());
-    let ended = tokio::time::timeout(Duration::from_secs(8), socket.next()).await;
-    assert!(!matches!(ended, Ok(Some(Ok(message))) if !message.is_close()));
+    let ended = tokio::time::timeout(Duration::from_secs(8), socket.next())
+        .await
+        .expect("the removed app's WebSocket stayed open");
+    // The bridge can end the TCP stream without sending a WebSocket close frame.
+    match ended {
+        None | Some(Ok(Message::Close(_))) => {}
+        Some(Err(WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => {}
+        Some(Err(WsError::Io(error))) if error.kind() == io::ErrorKind::ConnectionReset => {}
+        Some(Err(error)) => panic!("unexpected WebSocket error after removal: {error}"),
+        Some(Ok(_)) => panic!("expected the removed app's WebSocket to close"),
+    }
+    let before = relay.came();
     assert_eq!(
         failure(by_key(&app, &machine, &open.key).await),
         Failure::NotApproved
     );
+    assert!(relay.came() > before, "the machine must be asked again");
     let again = opened(by_link(&app, &machine, &home.link()).await);
-    assert_ne!(again.key, open.key);
+    assert!(again.key != open.key, "a new link must issue a new app key");
     again.works().await;
 }
 

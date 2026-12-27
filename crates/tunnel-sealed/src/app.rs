@@ -4,7 +4,7 @@
 use std::{
     io,
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, Weak},
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -15,10 +15,11 @@ use aws_lc_rs::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
+use futures_util::task::AtomicWaker;
 use http::{Request, Response};
 use http_body_util::{BodyExt, combinators::BoxBody};
 use hyper::{body::Body as _, client::conn::http2::SendRequest};
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::{
     DigitallySignedStruct, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -185,6 +186,37 @@ enum Progress {
     LetIn,
     /// It has also said that it takes WebSockets.
     Whole,
+}
+
+/// Hyper reads the welcome and SETTINGS in a separate task. Neither has to
+/// wake its request dispatcher while idle. Check readiness *after* that task
+/// has processed input, and stop observing once both have arrived.
+#[derive(Clone)]
+struct OpeningExecutor(Weak<AtomicWaker>);
+
+impl<F> hyper::rt::Executor<F> for OpeningExecutor
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    fn execute(&self, task: F) {
+        if self.0.strong_count() == 0 {
+            tokio::spawn(task);
+            return;
+        }
+        let observer = self.0.clone();
+        tokio::spawn(async move {
+            let mut task = std::pin::pin!(task);
+            std::future::poll_fn(|cx| {
+                let result = task.as_mut().poll(cx);
+                if let Some(observer) = observer.upgrade() {
+                    observer.wake();
+                }
+                result
+            })
+            .await
+        });
+    }
 }
 
 impl Connection {
@@ -425,7 +457,9 @@ pub(crate) async fn connect_with<S: Io + 'static>(
         .map_err(io::Error::other)?;
     write_frame(&mut tls, &hello(&exported)?).await?;
     let answered = Arc::new(OnceLock::new());
-    let mut http = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+    let observer = Arc::new(AtomicWaker::new());
+    let executor = OpeningExecutor(Arc::downgrade(&observer));
+    let mut http = hyper::client::conn::http2::Builder::new(executor);
     http.timer(TokioTimer::new())
         .initial_stream_window_size(8 << 20)
         .initial_connection_window_size(16 << 20)
@@ -443,12 +477,18 @@ pub(crate) async fn connect_with<S: Io + 'static>(
     let said = answered.clone();
     tokio::spawn(async move {
         let mut connection = std::pin::pin!(connection);
+        let mut opening = Some(observer);
         std::future::poll_fn(|cx| {
+            let Some(observer) = &opening else {
+                return connection.as_mut().poll(cx);
+            };
+            observer.register(cx.waker());
             let ended = connection.as_mut().poll(cx);
             let now = match said.get() {
                 Some(Answer::Welcome { .. })
                     if connection.is_extended_connect_protocol_enabled() =>
                 {
+                    opening = None;
                     Progress::Whole
                 }
                 Some(Answer::Welcome { .. }) => Progress::LetIn,

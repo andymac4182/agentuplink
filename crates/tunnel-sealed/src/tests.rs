@@ -375,6 +375,21 @@ async fn an_approved_app_reaches_the_service_and_who_carries_it_reads_nothing() 
 }
 
 #[tokio::test]
+async fn an_idle_app_hears_the_welcome_and_websocket_settings() {
+    let home = Home::new().await;
+    let (_key, http, _served) = home.entered().await;
+    let wait = Duration::from_secs(3);
+    let welcome = tokio::time::timeout(wait, http.welcomed()).await;
+    assert!(http.is_let_in(), "no welcome was read");
+    welcome.expect("the welcome did not wake the app").unwrap();
+    tokio::time::timeout(wait, http.takes_websockets())
+        .await
+        .expect("the settings did not wake the app")
+        .unwrap();
+    assert_eq!(home.requests(), 0);
+}
+
+#[tokio::test]
 async fn a_websocket_works_inside() {
     let home = Home::new().await;
     let key = home.approved().await;
