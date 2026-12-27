@@ -6162,6 +6162,7 @@ async fn start_relay(
         peer_idle_timeout_seconds: 60,
         tolerated_unreachable_peers: 0,
         leave_seconds: 0,
+        even_out_per_second: 0,
         peer_links: None,
         peer_drain_timeout_seconds: 5,
         checkpoint_timeout_seconds: 2,

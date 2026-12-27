@@ -27,6 +27,7 @@ use crate::{
     PeerListenerConfig, PeerReadiness, PeerRouteTarget, PeerRuntime, RelayBeaconTiming,
     RelayLiveness, RelayOptions, RunningRelay, ServeConfig,
     device_credentials::DeviceCredentials,
+    even_out::{EvenOut, LOOK},
     membership_runtime::PeerInvalidationCallback,
     peer_rekey::{PeerRekey, PeerRekeyConfig},
     redis_connection::{self, RedisConnectionError, RedisConnectionStage, RedisTlsMaterialPaths},
@@ -757,8 +758,14 @@ pub async fn start_cluster(
         Duration::from_secs(cluster.membership_reconcile_seconds),
         shutdown.clone(),
     );
+    let evening_out = even_out(
+        running.handle.clone(),
+        Arc::clone(&peer_runtime),
+        cluster.even_out_per_second,
+        shutdown.clone(),
+    );
     let peer_task = tokio::spawn(async move {
-        tokio::join!(refreshing, retrying);
+        tokio::join!(refreshing, retrying, evening_out);
     });
 
     // A relay whose membership no longer entitles it to serve surrenders the
@@ -946,6 +953,35 @@ fn required_peer_routes(
         .into_iter()
         .filter(|target| target.node_id() != local_node_id)
         .collect()
+}
+
+/// Tell the other relays how many exits this one holds, and let some go while
+/// it holds far more than they do (task row M7-C269).
+async fn even_out(
+    handle: crate::RelayHandle,
+    peer: Arc<PeerRuntime>,
+    per_second: u32,
+    shutdown: CancellationToken,
+) {
+    if per_second == 0 {
+        return;
+    }
+    let mut ticker = tokio::time::interval(LOOK);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut even = EvenOut::new(per_second);
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = ticker.tick() => {}
+        }
+        let peers = peer.peer_loads().unwrap_or_default();
+        let most = even.may_go(std::time::Instant::now(), peer.reports_ready(), &peers);
+        let Some((held, gone)) = handle.let_some_go(most as usize).await else {
+            return;
+        };
+        even.went(held, gone);
+        peer.set_load(even.load(std::time::Instant::now()));
+    }
 }
 
 async fn peer_refresh_loop(

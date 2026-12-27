@@ -34,7 +34,7 @@ use bytes::Bytes;
 use chrono::{DateTime, TimeZone, Utc};
 use futures_util::stream::{self, StreamExt};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     time::{Instant as TokioInstant, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
@@ -67,6 +67,7 @@ use crate::owner_task::OwnerTask;
 use crate::relay_beacon::{PeerBeaconObservation, RelayLiveness};
 use crate::{
     actor::Custody,
+    even_out::{LOAD_HEADER, PeerLoads, RelayLoad},
     http::{PeerAdmissionBarrier, PeerAdmissionScope},
     membership_runtime::PeerAdmissionCancellation,
     routing::{OwnerRoute, OwnerRouter, OwnerRoutingError, OwnerScope},
@@ -883,6 +884,10 @@ pub struct PeerRuntime {
     stopping: CancellationToken,
     /// This relay lets its exits go and stops soon. It still serves.
     leaving: Arc<AtomicBool>,
+    /// What this relay tells the others about itself, and what they said
+    /// (task row M7-C269).
+    load: watch::Sender<Option<RelayLoad>>,
+    peer_loads: watch::Sender<PeerLoads>,
 }
 
 /// The value of [`PeerRuntime::records`].  A record is held from its first
@@ -1448,6 +1453,8 @@ impl PeerRuntime {
             waiting_places: Arc::new(Semaphore::new(MOVE_WAITING_PLACES)),
             stopping: CancellationToken::new(),
             leaving: Arc::default(),
+            load: watch::Sender::default(),
+            peer_loads: watch::Sender::default(),
         }
     }
 
@@ -2123,6 +2130,8 @@ impl PeerRuntime {
         if !response.status().is_success() {
             return Err(PeerRuntimeError::RemoteStatus(response.status()));
         }
+        let load = response.headers().get(LOAD_HEADER);
+        self.note_peer_load(target.node_id(), load.and_then(RelayLoad::from_header));
         match timeout_at(expires_at, stream.recv_chunk())
             .await
             .map_err(|_| PeerRuntimeError::Transport(PeerTransportError::Timeout))??
@@ -2198,7 +2207,11 @@ impl PeerRuntime {
                 return Err(PeerRuntimeError::Closed);
             }
         }
-        send.send_response(Response::new(())).await?;
+        let mut response = Response::new(());
+        if let Some(load) = *self.load.borrow() {
+            response.headers_mut().insert(LOAD_HEADER, load.header());
+        }
+        send.send_response(response).await?;
         send.finish().await.map_err(Into::into)
     }
 
@@ -2342,6 +2355,35 @@ impl PeerRuntime {
     /// lets its exits go before it stops (task row M7-C266).
     pub fn begin_leaving(&self) {
         self.leaving.store(true, Ordering::Release);
+    }
+
+    /// Tell the other relays how many exits this one holds, or nothing.
+    pub(crate) fn set_load(&self, load: Option<RelayLoad>) {
+        self.load.send_replace(load);
+    }
+
+    /// What each other relay that signed membership requires said last, with
+    /// nothing for one that did not answer its last health request.
+    pub(crate) fn peer_loads(&self) -> Option<Vec<Option<(RelayLoad, std::time::Instant)>>> {
+        let readiness = self.readiness.as_ref()?;
+        let targets = self.required_route_targets()?;
+        let loads = self.peer_loads.borrow();
+        let load = |target: &PeerRouteTarget| {
+            let route = readiness.route_readiness(target.node_id())?;
+            let answers = route.state == PeerProbeState::Reachable;
+            loads.get(target.node_id()).copied().filter(|_| answers)
+        };
+        Some(targets.iter().map(load).collect())
+    }
+
+    fn note_peer_load(&self, node_id: &str, load: Option<RelayLoad>) {
+        self.peer_loads.send_if_modified(|loads| match load {
+            Some(load) => {
+                loads.insert(node_id.to_owned(), (load, std::time::Instant::now()));
+                true
+            }
+            None => loads.remove(node_id).is_some(),
+        });
     }
 
     /// Resolves once this relay stops.  A request that only waits must not

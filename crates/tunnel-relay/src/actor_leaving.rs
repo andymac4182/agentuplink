@@ -15,6 +15,7 @@
 //! closes whatever is left, as it always did.
 
 use super::*;
+use crate::even_out::STAYED;
 
 /// How often the actor looks for exits that may go.
 const STEP: Duration = Duration::from_millis(100);
@@ -57,6 +58,14 @@ fn share(all: usize, passed: Duration, whole: Duration) -> usize {
     }
     let share = all as u128 * passed.as_millis() / whole.as_millis().max(1);
     usize::try_from(share).unwrap_or(all)
+}
+
+/// Keep the `most` earliest, in any order.
+fn keep_first<T>(all: &mut Vec<(Instant, T)>, most: usize) {
+    if all.len() > most {
+        all.select_nth_unstable_by_key(most, |(at, _)| *at);
+        all.truncate(most);
+    }
 }
 
 impl Leaving {
@@ -124,8 +133,24 @@ impl RelayActor {
 
     /// Whether `reason` lets what is queued for the exit out before its end.
     pub(super) fn lets_the_queue_out(&self, reason: &str) -> bool {
-        self.stops_as_planned()
-            || (reason == LETS_GO && self.is_leaving() && !self.has_met_a_fault())
+        self.stops_as_planned() || (reason == LETS_GO && !self.has_met_a_fault())
+    }
+
+    /// Let up to `most` exits go on which nothing is open, those first that
+    /// have been here longest, and none that has only just come.
+    pub(super) async fn let_some_go(&mut self, most: usize) -> usize {
+        if most == 0 || self.is_leaving() {
+            return 0;
+        }
+        let mut quiet: Vec<_> = (self.sessions.values())
+            .filter(|session| session.joined.elapsed() >= STAYED && session.has_nothing_open())
+            .map(|session| (session.joined, session.key.clone()))
+            .collect();
+        keep_first(&mut quiet, most);
+        for (_, key) in &quiet {
+            self.close_session(key, LETS_GO).await;
+        }
+        quiet.len()
     }
 
     pub(super) async fn let_exits_go(&mut self, now: tokio::time::Instant) {
@@ -242,6 +267,55 @@ mod tests {
         assert_eq!(leaving.room(began + Duration::from_secs(15), 40).1, 0);
         assert_eq!(leaving.room(began + Duration::from_millis(17_400), 20).1, 0);
         assert_eq!(leaving.room(began + Duration::from_secs(20), 20).1, 20);
+    }
+
+    #[test]
+    fn the_exits_that_came_first_go_first() {
+        let now = Instant::now();
+        let mut all: Vec<_> = [5, 1, 4, 2, 3]
+            .map(|n| (now + Duration::from_secs(n), n))
+            .into();
+        keep_first(&mut all, 5);
+        assert_eq!(all.len(), 5);
+        keep_first(&mut all, 2);
+        all.sort_unstable();
+        assert_eq!(all.into_iter().map(|(_, n)| n).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    /// To even out the relays only an exit goes that has been here a while and
+    /// has nothing open. It is told to come back at once (M7-C269).
+    #[tokio::test]
+    async fn some_go_only_when_quiet_and_not_new() {
+        let key = SessionKey {
+            tenant_id: Uuid::from_u128(1),
+            device_id: Uuid::from_u128(2),
+            session_id: "even".to_owned(),
+            epoch: 1,
+        };
+        let identity = stream_identity_tests::ec061_identity(&key, Utc::now());
+        let (mut actor, mut control) =
+            stream_identity_tests::admitted_control_actor(identity, key.clone());
+        assert_eq!(actor.let_some_go(1).await, 0, "it has just come");
+        let owed = OwedAck {
+            tx: mpsc::channel(1).0,
+            generation: 1,
+            sequence: 1,
+        };
+        let session = actor.session_mut(&key).expect("session");
+        session.joined = Instant::now().checked_sub(STAYED).expect("a minute ago");
+        session.owed_acks.insert(1, owed);
+        assert_eq!(actor.let_some_go(1).await, 0, "something is open");
+        let session = actor.session_mut(&key).expect("session");
+        session.owed_acks.clear();
+        assert_eq!(actor.let_some_go(0).await, 0);
+        assert!(control.rx.try_recv().is_err(), "it was told nothing yet");
+        assert_eq!(actor.let_some_go(1).await, 1);
+        assert!(actor.sessions.is_empty());
+        let Ok(ControlOutbound::Text(mut text)) = control.rx.try_recv() else {
+            panic!("the exit is told");
+        };
+        text.release();
+        assert!(String::from_utf8_lossy(text.as_bytes()).contains(LETS_GO));
     }
 
     /// An exit with nothing open goes at once, and is told why. A busy one

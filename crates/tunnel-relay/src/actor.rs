@@ -5155,6 +5155,8 @@ struct DeviceSession {
     http_freeze_published: bool,
     rotation: Option<RotationRuntime>,
     last_rotation: Instant,
+    /// When the exit joined this relay.
+    joined: Instant,
     /// When the policy timer first held this session's due rotation back
     /// (task row E1-34), for either reason: the relay would have refused the
     /// candidate, or the cap on rotations still preparing was reached.
@@ -5552,6 +5554,12 @@ enum Command {
         window: Duration,
         done: oneshot::Sender<ExitsLetGo>,
     },
+    /// Let up to `most` quiet exits go to other relays, and say how many are
+    /// left and how many went (M7-C269).
+    LetSomeGo {
+        most: usize,
+        response: oneshot::Sender<(usize, usize)>,
+    },
     /// Test hook: run a closure against the live actor between commands.
     #[cfg(test)]
     TestMutate(Box<dyn FnOnce(&mut RelayActor) + Send>),
@@ -5645,7 +5653,7 @@ impl Command {
             // change. The common hook still drains refused cancellations.
             Self::Tick => HttpMaintenanceScope::None,
             Self::Shutdown(_) | Self::SurrenderOwnership { .. } => HttpMaintenanceScope::All,
-            Self::LetExitsGo { .. } => HttpMaintenanceScope::None,
+            Self::LetExitsGo { .. } | Self::LetSomeGo { .. } => HttpMaintenanceScope::None,
         }
     }
 }
@@ -7344,6 +7352,14 @@ impl RelayHandle {
         tokio::time::timeout(window, all_gone).await.ok()?
     }
 
+    /// How many exits are left, and how many of `most` went.
+    pub(crate) async fn let_some_go(&self, most: usize) -> Option<(usize, usize)> {
+        let (response, went) = oneshot::channel();
+        let command = Command::LetSomeGo { most, response };
+        self.tx.send(command).await.ok()?;
+        self.reply(went).await
+    }
+
     pub async fn shutdown(&self) -> Result<(), RelayError> {
         // A supervisor that has already terminated cannot consume a newly
         // queued Shutdown command.  Observe its recorded outcome first so a
@@ -8434,6 +8450,10 @@ impl RelayActor {
                 let _ = response.send(surrendered);
             }
             Command::LetExitsGo { window, done } => self.begin_leaving(window, done),
+            Command::LetSomeGo { most, response } => {
+                let gone = self.let_some_go(most).await;
+                let _ = response.send((self.sessions.len(), gone));
+            }
             Command::Shutdown(response) => {
                 self.stop(StopCause::Requested);
                 let _ = response.send(());
@@ -9454,6 +9474,7 @@ impl RelayActor {
                 http_freeze_published: false,
                 rotation,
                 last_rotation,
+                joined: Instant::now(),
                 rotation_deferred_since: None,
                 rotation_unready_since: None,
                 rotations_completed: 0,
@@ -27096,6 +27117,7 @@ mod stream_identity_tests {
             http_freeze_published: false,
             rotation: None,
             last_rotation: std::time::Instant::now(),
+            joined: std::time::Instant::now(),
             rotation_deferred_since: None,
             rotation_unready_since: None,
             rotations_completed: 0,
@@ -29306,6 +29328,7 @@ mod stream_identity_tests {
                     http_freeze_published: false,
                     rotation: None,
                     last_rotation: std::time::Instant::now(),
+                    joined: std::time::Instant::now(),
                     rotation_deferred_since: None,
                     rotation_unready_since: None,
                     rotations_completed: 0,
@@ -33673,6 +33696,7 @@ mod stream_identity_tests {
             http_freeze_published: false,
             rotation: None,
             last_rotation: std::time::Instant::now(),
+            joined: std::time::Instant::now(),
             rotation_deferred_since: None,
             rotation_unready_since: None,
             rotations_completed: 0,

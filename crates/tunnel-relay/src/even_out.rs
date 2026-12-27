@@ -1,0 +1,392 @@
+//! Letting a relay that holds far more exits than the others give some up
+//! (task row M7-C269).
+//!
+//! A load balancer places an exit when it connects and never again, so the
+//! relay that is updated last ends up empty and another one with up to three
+//! quarters of all exits.  With `cluster.even_out_per_second` the relays tell
+//! each other how many exits they hold, in the answer to the health request
+//! they already send every few seconds, and one that holds more than a quarter
+//! above the average lets quiet exits go, a few each second, until it is within
+//! a tenth of it.  Such an exit comes back at once wherever the balancer puts
+//! it (M7-C268).
+//!
+//! Nothing goes unless every other relay of the signed membership answered just
+//! now, has been ready for [`SETTLED`], and said how many it holds: not while
+//! one is away, is leaving, has just come back, or does not have the setting.
+
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+use axum::http::HeaderValue;
+
+/// The header of the health answer between relays that carries a [`RelayLoad`].
+pub(crate) const LOAD_HEADER: &str = "x-agent-tunnel-relay-load";
+
+/// How often the relay looks, and lets some go.
+pub(crate) const LOOK: Duration = Duration::from_secs(1);
+
+/// How long every relay must have been ready before any lets exits go.
+const SETTLED: Duration = Duration::from_secs(30);
+
+/// How old another relay's answer may be: two rounds of health requests.
+const FRESH: Duration = Duration::from_secs(12);
+
+/// How long an exit has been here at least before it is let go, so none is
+/// sent around again and again.
+pub(crate) const STAYED: Duration = Duration::from_secs(60);
+
+/// How long a relay waits after it found that its exits only come back to it.
+const PAUSE: Duration = Duration::from_secs(3_600);
+
+/// What a relay says about itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RelayLoad {
+    /// How many exits it holds.
+    pub(crate) held: u32,
+    /// For how many seconds it has been ready.
+    pub(crate) ready_for: u32,
+}
+
+impl RelayLoad {
+    pub(crate) fn header(self) -> HeaderValue {
+        let text = format!("{} {}", self.held, self.ready_for);
+        HeaderValue::from_str(&text).unwrap_or(HeaderValue::from_static(""))
+    }
+
+    pub(crate) fn from_header(value: &HeaderValue) -> Option<Self> {
+        let (held, ready_for) = value.to_str().ok()?.split_once(' ')?;
+        let number = |text: &str| {
+            let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+            digits.then(|| text.parse().ok()).flatten()
+        };
+        Some(Self {
+            held: number(held)?,
+            ready_for: number(ready_for)?,
+        })
+    }
+}
+
+/// What the other relays said last, by node, and when.
+pub(crate) type PeerLoads = BTreeMap<String, (RelayLoad, Instant)>;
+
+/// One relay's share in it.
+pub(crate) struct EvenOut {
+    per_second: u32,
+    /// Since when this relay has been ready without a break.
+    ready_since: Option<Instant>,
+    held: u32,
+    /// How many may still go before the others are heard again.
+    budget: u32,
+    /// The youngest answer that the budget was worked out from.
+    seen: Option<Instant>,
+    /// While exits are being let go.
+    round: Option<Round>,
+    paused_until: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Round {
+    held_before: u32,
+    surplus: u32,
+    gone: u32,
+}
+
+impl EvenOut {
+    pub(crate) fn new(per_second: u32) -> Self {
+        Self {
+            per_second,
+            ready_since: None,
+            held: 0,
+            budget: 0,
+            seen: None,
+            round: None,
+            paused_until: None,
+        }
+    }
+
+    /// How many exits may go now. `peers` has an entry for every other relay
+    /// of the membership, empty where that one has not answered just now.
+    pub(crate) fn may_go(
+        &mut self,
+        now: Instant,
+        ready: bool,
+        peers: &[Option<(RelayLoad, Instant)>],
+    ) -> u32 {
+        if ready {
+            self.ready_since.get_or_insert(now);
+        } else {
+            self.ready_since = None;
+        }
+        let since = |at: Instant| now.saturating_duration_since(at);
+        let settled = self.ready_since.is_some_and(|at| since(at) >= SETTLED);
+        let paused = self.paused_until.is_some_and(|until| now < until);
+        let heard = peers
+            .iter()
+            .map(|peer| {
+                peer.filter(|(load, at)| {
+                    since(*at) <= FRESH && u64::from(load.ready_for) >= SETTLED.as_secs()
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .filter(|heard| !heard.is_empty() && settled && !paused);
+        let Some(heard) = heard else {
+            (self.budget, self.seen, self.round) = (0, None, None);
+            return 0;
+        };
+        // Only answers that came after the last look count what went then.
+        let oldest = heard.iter().map(|(_, at)| *at).min();
+        if self.seen.is_none_or(|seen| oldest > Some(seen)) {
+            self.seen = Some(now);
+            self.budget = self.surplus(now, &heard);
+        }
+        self.budget.min(self.per_second)
+    }
+
+    /// How many this relay holds above the average, if that is worth it.
+    fn surplus(&mut self, now: Instant, heard: &[(RelayLoad, Instant)]) -> u32 {
+        let held = u64::from(self.held);
+        let relays = heard.len() as u64 + 1;
+        let all = held + heard.iter().map(|(it, _)| u64::from(it.held)).sum::<u64>();
+        let surplus = u32::try_from(held.saturating_sub(all.div_ceil(relays))).unwrap_or(0);
+        // More than a quarter above it to begin, a tenth to go on.
+        let (over, whole) = if self.round.is_some() {
+            (11, 10)
+        } else {
+            (5, 4)
+        };
+        if surplus == 0 || held * relays * whole <= all * over {
+            if let Some(round) = self.round.take() {
+                tracing::info!(
+                    held = self.held,
+                    gone = round.gone,
+                    phase = "exits_evened_out",
+                    "relay holds about as many exits as the others again"
+                );
+            }
+            return 0;
+        }
+        let round = *self.round.get_or_insert_with(|| {
+            tracing::info!(
+                held = self.held,
+                surplus,
+                phase = "exits_uneven",
+                "relay holds far more exits than the others and lets some go"
+            );
+            Round {
+                held_before: self.held,
+                surplus,
+                gone: 0,
+            }
+        });
+        // A balancer that always sends an exit to the same relay brings them
+        // all back. At random a quarter goes elsewhere for good at least.
+        let fewer = round.held_before.saturating_sub(self.held);
+        if round.gone >= round.surplus.max(20) && fewer < round.gone / 8 {
+            tracing::warn!(
+                gone = round.gone,
+                phase = "exits_come_back",
+                "exits this relay lets go come back to it; it stops for an hour"
+            );
+            self.paused_until = Some(now + PAUSE);
+            self.round = None;
+            return 0;
+        }
+        surplus
+    }
+
+    /// `gone` went, and this relay holds `held` now.
+    pub(crate) fn went(&mut self, held: usize, gone: usize) {
+        let gone = u32::try_from(gone).unwrap_or(u32::MAX);
+        self.held = u32::try_from(held).unwrap_or(u32::MAX);
+        self.budget = self.budget.saturating_sub(gone);
+        if let Some(round) = &mut self.round {
+            round.gone = round.gone.saturating_add(gone);
+        }
+    }
+
+    /// What this relay tells the others, or nothing while it is not ready.
+    pub(crate) fn load(&self, now: Instant) -> Option<RelayLoad> {
+        let ready_for = now.saturating_duration_since(self.ready_since?).as_secs();
+        Some(RelayLoad {
+            held: self.held,
+            ready_for: u32::try_from(ready_for).unwrap_or(u32::MAX),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn load(held: u32) -> RelayLoad {
+        RelayLoad {
+            held,
+            ready_for: 60,
+        }
+    }
+
+    /// Relays behind a balancer, asked by each other every five seconds.
+    struct Relays {
+        now: Instant,
+        held: Vec<u32>,
+        even: Vec<EvenOut>,
+        said: Vec<(RelayLoad, Instant)>,
+        /// The most that went from one relay in a second.
+        most: u32,
+        gone: u32,
+    }
+
+    impl Relays {
+        fn new(per_second: u32, held: &[u32]) -> Self {
+            let now = Instant::now();
+            let even = held.iter().map(|held| {
+                let mut even = EvenOut::new(per_second);
+                even.ready_since = now.checked_sub(SECOND * 60);
+                even.went(*held as usize, 0);
+                even
+            });
+            Self {
+                now,
+                even: even.collect(),
+                held: held.to_vec(),
+                said: held.iter().map(|held| (load(*held), now)).collect(),
+                most: 0,
+                gone: 0,
+            }
+        }
+
+        /// `to` says where the `n`th exit that relay `from` lets go turns up.
+        fn run(&mut self, seconds: u64, to: impl Fn(usize, u32) -> usize) {
+            for second in 0..seconds {
+                self.now += SECOND;
+                if second % 5 == 0 {
+                    for (one, even) in self.even.iter().enumerate() {
+                        self.said[one] = (even.load(self.now).expect("ready"), self.now);
+                    }
+                    self.now += Duration::from_millis(1);
+                }
+                for one in 0..self.even.len() {
+                    let peers: Vec<_> = (0..self.said.len())
+                        .filter(|other| *other != one)
+                        .map(|other| Some(self.said[other]))
+                        .collect();
+                    let gone = self.even[one].may_go(self.now, true, &peers);
+                    self.most = self.most.max(gone);
+                    for _ in 0..gone {
+                        self.held[one] -= 1;
+                        self.held[to(one, self.gone)] += 1;
+                        self.gone += 1;
+                    }
+                    self.even[one].went(self.held[one] as usize, gone as usize);
+                }
+            }
+        }
+    }
+
+    /// After an update two relays hold 20,000 each and the third none, behind
+    /// a balancer that spreads at random. They even out, never faster than
+    /// asked, and then nothing goes any more.
+    #[test]
+    fn three_relays_even_out_after_an_update() {
+        let mut relays = Relays::new(100, &[20_000, 20_000, 0]);
+        relays.run(500, |_, n| n as usize % 3);
+        assert_eq!(relays.most, 100);
+        let average = 40_000 / 3;
+        assert!(
+            relays.held.iter().all(|held| *held <= average * 12 / 10),
+            "{:?}",
+            relays.held
+        );
+        let gone = relays.gone;
+        relays.run(100, |_, n| n as usize % 3);
+        assert_eq!(relays.gone, gone, "they are even and nothing goes");
+    }
+
+    /// Few exits and a high rate: it goes no further than the average, though
+    /// what the others said is seconds old.
+    #[test]
+    fn it_does_not_overshoot() {
+        let mut relays = Relays::new(200, &[30, 5, 5]);
+        relays.run(5, |_, n| 1 + n as usize % 2);
+        assert_eq!(relays.held[0], 14);
+        relays.run(60, |_, n| n as usize % 3);
+        assert_eq!(relays.gone, 16);
+    }
+
+    /// A quarter above the average is no reason to move anything.
+    #[test]
+    fn a_small_difference_moves_nothing() {
+        let mut relays = Relays::new(100, &[1_250, 900, 850]);
+        relays.run(100, |_, n| n as usize % 3);
+        assert_eq!(relays.gone, 0);
+    }
+
+    /// A balancer that keeps each exit on its relay: it stops for an hour.
+    #[test]
+    fn exits_that_come_back_end_it() {
+        let mut relays = Relays::new(100, &[3_000, 0, 0]);
+        relays.run(300, |from, _| from);
+        assert!(relays.gone < 3_000, "{}", relays.gone);
+        let gone = relays.gone;
+        relays.run(3_000, |from, _| from);
+        assert_eq!(relays.gone, gone);
+    }
+
+    /// Nothing goes while another relay is away, has just come back, does not
+    /// say what it holds or said it too long ago, nor before this one settled.
+    #[test]
+    fn nothing_goes_unless_every_relay_is_settled() {
+        let start = Instant::now();
+        let ready = || {
+            let mut even = EvenOut::new(10);
+            even.went(100, 0);
+            assert_eq!(even.may_go(start, true, &[Some((load(0), start))]), 0);
+            even
+        };
+        let now = start + SETTLED;
+        let fresh = Some((load(0), now));
+        assert_eq!(ready().may_go(now, true, &[fresh, fresh]), 10, "control");
+        let young = RelayLoad {
+            held: 0,
+            ready_for: 29,
+        };
+        for other in [
+            None,
+            Some((young, now)),
+            Some((load(0), now - FRESH - SECOND)),
+        ] {
+            assert_eq!(ready().may_go(now, true, &[fresh, other]), 0, "{other:?}");
+        }
+        assert_eq!(ready().may_go(now, true, &[]), 0, "a relay alone");
+        assert_eq!(ready().may_go(now, false, &[fresh, fresh]), 0, "unready");
+        let mut again = ready();
+        again.may_go(now - SECOND, false, &[fresh, fresh]);
+        assert_eq!(again.may_go(now, true, &[fresh, fresh]), 0, "just ready");
+        assert_eq!(again.load(now).expect("ready").ready_for, 0);
+        assert_eq!(EvenOut::new(10).load(now), None);
+    }
+
+    #[test]
+    fn the_header_is_read_strictly() {
+        let read = |text: &'static str| RelayLoad::from_header(&HeaderValue::from_static(text));
+        let one = load(40_000);
+        assert_eq!(RelayLoad::from_header(&one.header()), Some(one));
+        for wrong in [
+            "",
+            "1",
+            "1 ",
+            " 1",
+            "1 2 3",
+            "-1 2",
+            "+1 2",
+            "1 4294967296",
+            "a b",
+        ] {
+            assert_eq!(read(wrong), None, "{wrong:?}");
+        }
+    }
+}
