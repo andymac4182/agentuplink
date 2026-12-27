@@ -1118,13 +1118,15 @@ pub async fn rebind_redis_run(args: &[OsString]) -> Result<String, Box<dyn Error
     )
     .await
     .map_err(ProvisioningError::from)?;
-    let outcome = catalog
-        .rebind_restarted_redis_run()
-        .await
-        .map_err(|error| {
-            let class = tunnel_catalog::CatalogConnectionFailure::classify(&error).as_str();
-            format!("Redis run re-binding refused: {error}; stage=authority_identity class={class}")
-        })?;
+    let outcome = if group {
+        catalog.rebind_restarted_redis_run_for_group().await
+    } else {
+        catalog.rebind_restarted_redis_run().await
+    }
+    .map_err(|error| {
+        let class = tunnel_catalog::CatalogConnectionFailure::classify(&error).as_str();
+        format!("Redis run re-binding refused: {error}; stage=authority_identity class={class}")
+    })?;
     Ok(match outcome {
         tunnel_catalog::RedisRunRebind::AlreadyCurrent { run_id } => {
             format!(
@@ -1145,7 +1147,7 @@ pub async fn rebind_redis_run(args: &[OsString]) -> Result<String, Box<dyn Error
                 config.redis_namespace, config.deployment_incarnation
             ) + &if group {
                 format!(
-                    "\nThe serving relays follow by themselves. The membership authority does not: stop it and run\n  tunnel-authority approve-redis-restart --config AUTHORITY.toml --previous-redis-run-id {previous_run_id} --expected-redis-run-id {run_id} {REDIS_RESTARTED_IN_PLACE_FLAG} {OLD_REDIS_UNREACHABLE_FLAG}\nthen start it again. A relay of a version without this command must be restarted."
+                    "\nThe serving relays wait for a new publication. Stop the membership authority and run\n  tunnel-authority approve-redis-restart --config AUTHORITY.toml --previous-redis-run-id {previous_run_id} --expected-redis-run-id {run_id} {REDIS_RESTARTED_IN_PLACE_FLAG} {OLD_REDIS_UNREACHABLE_FLAG}\nthen start it again. A relay of a version without this command must be restarted."
                 )
             } else {
                 String::new()

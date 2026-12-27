@@ -22,9 +22,10 @@
 //!
 //! A primary whose `run_id` differs from the one the catalog is bound to has
 //! restarted, been restored or been replaced.  The lanes of one catalog share
-//! one [`RunBinding`].  A catalog that did not opt in (every `[cluster]`
-//! catalog, every library caller) refuses any other run, as before task row
-//! M6-C65.  A single relay's catalog (`enable_run_rebinding`) decides with one
+//! one [`RunBinding`]. A catalog that did not opt in refuses any other run.
+//! A group requires a matching operator declaration and a later membership
+//! publication on the new run (M6-C950). It never uses a continuity witness.
+//! A single relay's catalog (`enable_run_rebinding`) decides with one
 //! atomic script on the new connection, before any caller command runs there:
 //!
 //! * it adopts the new run when the namespace's stored run binding already
@@ -165,9 +166,6 @@ const MAX_EARLIER_TOKENS: usize = 64;
 /// Most Redis runs a binding remembers having refused for continuity.
 const MAX_CONTINUITY_REFUSED_RUNS: usize = 8;
 
-/// Most earlier Redis runs a binding remembers having left.
-const MAX_LEFT_RUNS: usize = 8;
-
 /// The Redis persistence a token re-binding requires, read with `CONFIG GET`
 /// on the new run: every acknowledged write is on disk before the reply,
 /// including while the AOF is being rewritten.
@@ -179,28 +177,19 @@ const REQUIRED_PERSISTENCE: [(&str, &str); 3] = [
 
 /// One atomic re-binding decision on a connection to a new Redis run.
 ///
-/// KEYS[1] active incarnation, [2] run binding, [3] continuity token,
-/// [4] catalog generation.
+/// KEYS[1] active incarnation, [2] run binding, [3] continuity token.
 /// ARGV[1] configured incarnation, [2] the new run id, [3] `1` when a
-/// continuity witness may re-bind, [4] the newest generation this process
-/// has read, or nothing where that is not compared, [5..] the witness's
-/// candidate tokens.
+/// continuity witness may re-bind, [4..] the witness's candidate tokens.
 pub(super) const SCRIPT_REBIND_RUN: &str = r#"
 local incarnation = redis.call('GET', KEYS[1])
 local run = redis.call('GET', KEYS[2])
 if not incarnation or not run then return {'unbound'} end
 if incarnation ~= ARGV[1] then return {'incarnation'} end
--- Canonical decimals: the shorter one is lower, and equally long ones compare
--- as text.
-local generation = redis.call('GET', KEYS[4]) or '0'
-if #generation < #ARGV[4] or (#generation == #ARGV[4] and generation < ARGV[4]) then
-  return {'continuity'}
-end
 if run == ARGV[2] then return {'ok'} end
 if ARGV[3] ~= '1' then return {'run'} end
 local token = redis.call('GET', KEYS[3])
 if not token then return {'continuity'} end
-for index = 5, #ARGV do
+for index = 4, #ARGV do
   if token == ARGV[index] then
     redis.call('SET', KEYS[2], ARGV[2])
     return {'rebound'}
@@ -208,6 +197,63 @@ for index = 5, #ARGV do
 end
 return {'continuity'}
 "#;
+
+/// Group restart (M6-C950). Keys are incarnation, run, continuity, generation
+/// and signed directory. Arguments are incarnation, verified run, the run
+/// being left (empty at startup) and this relay's node. An old directory
+/// survives AOF replay. Its records cannot show that the authority has
+/// approved the restart. Wait for a later publication on this run as well
+/// as the operator's exact transition. The normal signed checkpoint and
+/// membership verification are still required for admission.
+pub(super) const SCRIPT_GROUP_RESTART: &str = r#"
+local incarnation = redis.call('GET', KEYS[1])
+local run = redis.call('GET', KEYS[2])
+if not incarnation or not run then return {'unbound'} end
+if incarnation ~= ARGV[1] then return {'incarnation'} end
+local generation = redis.call('GET', KEYS[4]) or '0'
+if run ~= ARGV[2] then return {'run', generation} end
+local proof = redis.call('GET', KEYS[3]) or ''
+local previous, target, floor = proof:match('^group:([a-f0-9]+):([a-f0-9]+):(%d+)$')
+if ARGV[3] == '' and target ~= run then
+  -- Ordinary startup. Discard an obsolete single-relay witness as before.
+  redis.call('DEL', KEYS[3])
+  return {'ok', generation}
+end
+if target ~= run or (ARGV[3] ~= '' and previous ~= ARGV[3]) then
+  return {'run', generation}
+end
+local current = redis.call('HGET', KEYS[5], ARGV[4])
+if not current then return {'run', generation} end
+local ok, value = pcall(cjson.decode, current)
+if not ok or type(value) ~= 'table' or type(value.version) ~= 'string' then
+  return {'run', generation}
+end
+local version = value.version
+if not version:match('^[1-9]%d*$') or #version > 20 or
+   #version < #floor or (#version == #floor and version <= floor) then
+  return {'run', generation}
+end
+return {'ok', generation}
+"#;
+
+pub(super) fn group_decision(reply: &[String]) -> Result<(u64, bool), CatalogError> {
+    match reply {
+        [status, generation] if status == "ok" || status == "run" => {
+            let number = super::parse_u64_decimal(generation)?;
+            if number.to_string() != *generation {
+                return Err(CatalogError::Conflict(CONTINUITY_MISMATCH));
+            }
+            Ok((number, status == "ok"))
+        }
+        [status] if status == "unbound" => Err(CatalogError::Conflict(NAMESPACE_UNBOUND)),
+        [status] if status == "incarnation" => Err(CatalogError::Conflict(
+            "active deployment incarnation or Redis authority run",
+        )),
+        _ => Err(CatalogError::Serialization(
+            "invalid Redis group restart reply".into(),
+        )),
+    }
+}
 
 /// The keys and incarnation a lane needs to decide a re-binding on its own
 /// connection.  Set by a serving relay (`enable_run_rebinding`, and
@@ -219,10 +265,28 @@ pub(super) struct RebindScope {
     pub(super) incarnation_key: String,
     pub(super) run_key: String,
     pub(super) continuity_key: String,
+    pub(super) group: Option<GroupRestart>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct GroupRestart {
     pub(super) generation_key: String,
-    /// Refuse a Redis whose catalog is older than what this process has read
-    /// from the run before (a relay of a group, which keeps no token).
-    pub(super) refuse_older_catalog: bool,
+    pub(super) directory_key: String,
+    pub(super) node_id: String,
+}
+
+impl RebindScope {
+    pub(super) fn keys(&self) -> Vec<String> {
+        let mut keys = vec![
+            self.incarnation_key.clone(),
+            self.run_key.clone(),
+            self.continuity_key.clone(),
+        ];
+        if let Some(group) = &self.group {
+            keys.extend([group.generation_key.clone(), group.directory_key.clone()]);
+        }
+        keys
+    }
 }
 
 /// Continuity tokens this process wrote: the last one Redis acknowledged and
@@ -299,17 +363,21 @@ impl BindingMode {
             (Self::Pinned, BindingEvent::ScopeConfigured(scope)) => {
                 (Self::Rebindable(scope), Ok(()))
             }
-            (Self::Rebindable(scope), BindingEvent::WitnessEnabled(interval)) => (
-                Self::Witnessed {
-                    scope,
-                    witness: ContinuityWitness {
-                        candidates: VecDeque::new(),
-                        interval,
-                        last_ack_ms: None,
+            (Self::Rebindable(scope), BindingEvent::WitnessEnabled(interval))
+                if scope.group.is_none() =>
+            {
+                (
+                    Self::Witnessed {
+                        scope,
+                        witness: ContinuityWitness {
+                            candidates: VecDeque::new(),
+                            interval,
+                            last_ack_ms: None,
+                        },
                     },
-                },
-                Ok(()),
-            ),
+                    Ok(()),
+                )
+            }
             (Self::Witnessed { scope, .. }, BindingEvent::WitnessDisabled) => {
                 (Self::Rebindable(scope), Ok(()))
             }
@@ -371,8 +439,6 @@ struct BindingShared {
     file_failed: AtomicBool,
     /// The bound run was seen not to be durable, and not durable since.
     file_unsound: AtomicBool,
-    /// The newest catalog generation read from any run this was bound to.
-    newest_generation: AtomicU64,
 }
 
 impl BindingShared {
@@ -391,8 +457,12 @@ enum RebindPlan {
         /// The witness's candidate tokens, when its last acknowledged token
         /// is fresh enough to re-bind on.
         candidates: Option<Vec<String>>,
-        /// The generation the new run must have reached, or nothing.
-        lowest_generation: String,
+    },
+    Group {
+        keys: Vec<String>,
+        incarnation: String,
+        previous: String,
+        node_id: String,
     },
 }
 
@@ -408,10 +478,9 @@ struct BindingState {
     /// Runs refused for continuity; they stay refused in this process even if
     /// an operator later re-attests them (M6-C65 review).
     continuity_refused: VecDeque<String>,
-    /// Runs this process was bound to before.  Redis draws a new id at every
-    /// start, so one that answers again is a second server that still runs:
-    /// it is refused, whatever its own binding says.
-    left: VecDeque<String>,
+    /// The highest generation read under this binding. The actor serializes
+    /// observations with adoption, including a lane returning late from I/O.
+    newest_generation: u64,
 }
 
 impl BindingState {
@@ -434,15 +503,16 @@ impl BindingState {
         }
     }
 
-    fn bound_run_is(&self, run_id: &str) -> bool {
+    fn current(&self) -> Option<&str> {
         if self.run.rebinds == 0 {
-            self.shared
-                .initial_run
-                .get()
-                .is_some_and(|run| run == run_id)
+            self.shared.initial_run.get().map(String::as_str)
         } else {
-            self.run.run_id == run_id
+            Some(&self.run.run_id)
         }
+    }
+
+    fn bound_run_is(&self, run_id: &str) -> bool {
+        self.current() == Some(run_id)
     }
 
     fn plan(&self, run_id: &str) -> Result<RebindPlan, CatalogError> {
@@ -452,11 +522,19 @@ impl BindingState {
         let Some(scope) = self.mode.scope() else {
             return Err(CatalogError::Conflict(RUN_ID_CONFLICT));
         };
-        if self.left.iter().any(|run| run == run_id) {
-            return Err(CatalogError::Conflict(RUN_BINDING_CHANGED));
-        }
         if self.continuity_refused.iter().any(|run| run == run_id) {
             return Err(CatalogError::Conflict(CONTINUITY_MISMATCH));
+        }
+        if let Some(group) = &scope.group {
+            return Ok(RebindPlan::Group {
+                keys: scope.keys(),
+                incarnation: scope.incarnation.clone(),
+                previous: self
+                    .current()
+                    .ok_or(CatalogError::Conflict(RUN_ID_CONFLICT))?
+                    .to_owned(),
+                node_id: group.node_id.clone(),
+            });
         }
         let candidates = self.mode.witness().and_then(|witness| {
             token_is_fresh(
@@ -467,36 +545,50 @@ impl BindingState {
             .then(|| witness.candidates.iter().cloned().collect::<Vec<_>>())
         });
         Ok(RebindPlan::Decide {
-            keys: vec![
-                scope.incarnation_key.clone(),
-                scope.run_key.clone(),
-                scope.continuity_key.clone(),
-                scope.generation_key.clone(),
-            ],
+            keys: scope.keys(),
             incarnation: scope.incarnation.clone(),
             candidates,
-            lowest_generation: if scope.refuse_older_catalog {
-                self.shared
-                    .newest_generation
-                    .load(Ordering::Acquire)
-                    .to_string()
-            } else {
-                String::new()
-            },
         })
+    }
+
+    fn saw_generation(&mut self, run: &str, generation: u64) -> Result<(), CatalogError> {
+        if !self.bound_run_is(run) {
+            return Err(CatalogError::Conflict(RUN_BINDING_CHANGED));
+        }
+        self.newest_generation = self.newest_generation.max(generation);
+        Ok(())
+    }
+
+    fn finish_group(
+        &mut self,
+        previous: &str,
+        run: &str,
+        generation: u64,
+        approved: bool,
+    ) -> Result<(), CatalogError> {
+        // Another lane may have moved or refused this binding while the
+        // script ran. A decision is good only for its exact source run.
+        if self.bound_run_is(run) {
+            return Ok(());
+        }
+        if !self.bound_run_is(previous) {
+            return Err(CatalogError::Conflict(RUN_BINDING_CHANGED));
+        }
+        if generation < self.newest_generation || self.continuity_refused.iter().any(|id| id == run)
+        {
+            self.refuse_for_continuity(run);
+            return Err(CatalogError::Conflict(CONTINUITY_MISMATCH));
+        }
+        if !approved {
+            return Err(CatalogError::Conflict(RUN_BINDING_CHANGED));
+        }
+        self.newest_generation = generation;
+        self.adopt(run);
+        Ok(())
     }
 
     fn adopt(&mut self, run_id: &str) {
         if !self.bound_run_is(run_id) {
-            let left = if self.run.rebinds == 0 {
-                self.shared.initial_run.get().cloned()
-            } else {
-                Some(std::mem::take(&mut self.run.run_id))
-            };
-            self.left.extend(left);
-            while self.left.len() > MAX_LEFT_RUNS {
-                self.left.pop_front();
-            }
             run_id.clone_into(&mut self.run.run_id);
             self.run.rebinds += 1;
             self.published.send_replace(self.run.clone());
@@ -589,7 +681,6 @@ impl Default for RunBinding {
             file: OnceLock::new(),
             file_failed: AtomicBool::new(false),
             file_unsound: AtomicBool::new(false),
-            newest_generation: AtomicU64::new(0),
         });
         let (published, bound) = watch::channel(BoundRun::default());
         let (commands, queue) = mpsc::channel(ACTOR_QUEUE_BOUND);
@@ -601,7 +692,7 @@ impl Default for RunBinding {
                 published,
                 witness_disables_seen: 0,
                 continuity_refused: VecDeque::new(),
-                left: VecDeque::new(),
+                newest_generation: 0,
             },
             queue,
         ));
@@ -647,18 +738,35 @@ impl RunBinding {
         }
     }
 
-    /// What a catalog read said the generation is, on any lane.
-    pub(super) fn saw_generation(&self, generation: u64) {
+    pub(super) fn operator_only(&self) -> bool {
         self.shared
-            .newest_generation
-            .fetch_max(generation, Ordering::AcqRel);
+            .scope
+            .get()
+            .is_some_and(|scope| scope.group.is_some())
     }
 
-    /// Whether a connection to `run_id` may still be used: not once the
-    /// binding has moved to another run.
+    pub(super) async fn saw_generation(
+        &self,
+        run: &str,
+        generation: u64,
+    ) -> Result<(), CatalogError> {
+        if !self.operator_only() {
+            return Ok(());
+        }
+        let run = run.to_owned();
+        self.ask(move |state| state.saw_generation(&run, generation))
+            .await
+            .ok_or_else(|| actor_gone("Redis run binding is not running"))?
+    }
+
+    /// Connections are verified against the initial run at startup.
     fn still_binds(&self, run_id: &str) -> bool {
         let run = self.bound.borrow();
-        run.rebinds == 0 || run.run_id == run_id
+        if run.rebinds == 0 {
+            self.shared.initial_run.get().is_some_and(|id| id == run_id)
+        } else {
+            run.run_id == run_id
+        }
     }
 
     /// How many times the binding has moved to a new run in this process.
@@ -862,18 +970,35 @@ impl RunBinding {
         // Decide, in one step on the actor, whether a token re-binding is
         // even possible; the persistence read happens after it.
         let planned = run_id.to_owned();
-        let (keys, incarnation, candidates, lowest_generation) = match self
+        let (keys, incarnation, candidates) = match self
             .ask(move |state| state.plan(&planned))
             .await
             .ok_or_else(|| actor_gone(GONE))??
         {
             RebindPlan::AlreadyBound => return Ok(()),
+            RebindPlan::Group {
+                keys,
+                incarnation,
+                previous,
+                node_id,
+            } => {
+                let next = run_id.to_owned();
+                let args = [incarnation, next.clone(), previous.clone(), node_id];
+                let reply: Vec<String> = eval_command(SCRIPT_GROUP_RESTART, &keys, &args)
+                    .query_async(connection)
+                    .await
+                    .map_err(CatalogError::Database)?;
+                let (generation, approved) = group_decision(&reply)?;
+                return self
+                    .ask(move |state| state.finish_group(&previous, &next, generation, approved))
+                    .await
+                    .ok_or_else(|| actor_gone(GONE))?;
+            }
             RebindPlan::Decide {
                 keys,
                 incarnation,
                 candidates,
-                lowest_generation,
-            } => (keys, incarnation, candidates, lowest_generation),
+            } => (keys, incarnation, candidates),
         };
         let mut persistence_unsound = false;
         let candidates = match candidates {
@@ -887,10 +1012,10 @@ impl RunBinding {
         let mut args = vec![incarnation, run_id.to_owned()];
         match candidates {
             Some(candidates) => {
-                args.extend(["1".to_owned(), lowest_generation]);
+                args.push("1".to_owned());
                 args.extend(candidates);
             }
-            None => args.extend(["0".to_owned(), lowest_generation]),
+            None => args.push("0".to_owned()),
         }
         let reply: Vec<String> = eval_command(SCRIPT_REBIND_RUN, &keys, &args)
             .query_async(connection)
@@ -3433,8 +3558,7 @@ mod tests {
             incarnation_key: "incarnation-key".to_owned(),
             run_key: "run-key".to_owned(),
             continuity_key: "continuity-key".to_owned(),
-            generation_key: "generation-key".to_owned(),
-            refuse_older_catalog: false,
+            group: None,
         }
     }
 
@@ -3531,45 +3655,64 @@ mod tests {
         assert!(binding.witness_enabled().await);
     }
 
-    /// A relay of a group (M6-C950): a run it has left is a second server
-    /// that still runs, and a connection to it is not used again.
+    fn group_scope() -> RebindScope {
+        RebindScope {
+            group: Some(GroupRestart {
+                generation_key: "generation-key".into(),
+                directory_key: "directory-key".into(),
+                node_id: "node".into(),
+            }),
+            ..scope("group")
+        }
+    }
+
     #[tokio::test]
-    async fn a_run_that_was_left_is_never_taken_back() {
+    async fn group_rebinding_never_enables_a_single_relay_witness() {
         let binding = RunBinding::default();
         binding.initialize("run-a");
-        binding
-            .set_scope(RebindScope {
-                refuse_older_catalog: true,
-                ..scope("group")
-            })
-            .unwrap();
-        binding.saw_generation(41);
-        binding.saw_generation(7);
-        let Some(Ok(RebindPlan::Decide {
-            lowest_generation,
-            candidates: None,
-            ..
-        })) = binding.ask(|state| state.plan("run-b")).await
-        else {
-            panic!("the stored binding decides about a new run");
-        };
-        assert_eq!(lowest_generation, "41");
-        assert!(binding.still_binds("run-a") && binding.still_binds("run-b"));
-
-        binding.ask(|state| state.adopt("run-b")).await.unwrap();
-        assert!(binding.still_binds("run-b") && !binding.still_binds("run-a"));
-        for next in ["run-c", "run-d"] {
-            assert!(matches!(
-                binding.ask(|state| state.plan("run-a")).await,
-                Some(Err(CatalogError::Conflict(RUN_BINDING_CHANGED)))
-            ));
-            binding.ask(move |state| state.adopt(next)).await.unwrap();
-        }
+        binding.set_scope(group_scope()).unwrap();
+        binding.enable_witness(Duration::from_secs(1)).await;
+        assert!(!binding.witness_enabled().await);
+        assert!(binding.set_scope(scope("group")).is_err());
         assert!(matches!(
             binding.ask(|state| state.plan("run-b")).await,
-            Some(Err(CatalogError::Conflict(RUN_BINDING_CHANGED)))
+            Some(Ok(RebindPlan::Group { previous, .. })) if previous == "run-a"
         ));
+        assert!(binding.still_binds("run-a") && !binding.still_binds("run-b"));
+    }
+
+    #[tokio::test]
+    async fn a_late_lane_cannot_undo_an_adoption_or_an_observed_revocation() {
+        let binding = RunBinding::default();
+        binding.initialize("run-a");
+        binding.set_scope(group_scope()).unwrap();
+        binding.saw_generation("run-a", 41).await.unwrap();
+        binding.saw_generation("run-a", 7).await.unwrap();
+        binding
+            .ask(|state| {
+                assert!(state.plan("run-b").is_ok());
+                state.saw_generation("run-a", 42).unwrap();
+                assert!(matches!(
+                    state.finish_group("run-a", "run-b", 41, true),
+                    Err(CatalogError::Conflict(CONTINUITY_MISMATCH))
+                ));
+                assert!(state.finish_group("run-a", "run-b", 43, true).is_err());
+                assert!(state.finish_group("run-a", "run-c", 42, false).is_err());
+                state.finish_group("run-a", "run-c", 42, true).unwrap();
+                state.finish_group("run-a", "run-c", 42, true).unwrap();
+                assert!(state.finish_group("run-a", "run-d", 43, true).is_err());
+                assert!(state.saw_generation("run-a", 100).is_err());
+                state.finish_group("run-c", "run-d", 43, true).unwrap();
+                assert!(state.finish_group("run-a", "run-c", 42, true).is_err());
+                // A returning Redis still has the transition into its own
+                // original run. It cannot show a transition from run-d.
+                assert!(state.finish_group("run-d", "run-a", 44, false).is_err());
+            })
+            .await
+            .unwrap();
         assert_eq!(binding.run_id(), "run-d");
+        assert_eq!(binding.rebinds(), 2);
+        assert!(!binding.still_binds("run-a") && binding.still_binds("run-d"));
     }
 
     /// The binding's callers that cannot wait -- configuring the scope and

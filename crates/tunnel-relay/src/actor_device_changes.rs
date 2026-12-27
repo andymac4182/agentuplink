@@ -151,7 +151,10 @@ impl Settled {
 impl RelayActor {
     /// Ask for the number, unless an answer is still due.  Once in a round.
     pub(super) fn ask_for_device_changes(&mut self) {
-        if self.device_watch.asking || self.sessions.is_empty() {
+        // Even an idle group member may be the next owner. Keep its
+        // generation floor current before an operator-approved restart.
+        if self.device_watch.asking || (self.sessions.is_empty() && self.options.cluster.is_none())
+        {
             return;
         }
         self.device_watch.asking = true;

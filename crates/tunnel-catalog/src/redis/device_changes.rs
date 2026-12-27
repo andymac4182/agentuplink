@@ -160,7 +160,10 @@ impl RedisCatalog {
         match reply.as_slice() {
             [status, run, generation, kept, entries @ ..] if status == "ok" => {
                 let generation = parse_u64_decimal(generation)?;
-                self.lane_group.binding().saw_generation(generation);
+                self.lane_group
+                    .binding()
+                    .saw_generation(run, generation)
+                    .await?;
                 let number = generation
                     .checked_sub(parse_u64_decimal(kept)?)
                     .ok_or_else(invalid)?;
@@ -312,6 +315,7 @@ mod tests {
             ("SCRIPT_ACTIVATE_RECOVERY", Nothing),
             ("SCRIPT_OPERATOR_REBIND_RUN", Nothing),
             ("SCRIPT_REBIND_RUN", Nothing),
+            ("SCRIPT_GROUP_RESTART", Nothing),
             ("SCRIPT_ADVANCE_CONTINUITY", Nothing),
             ("SCRIPT_CLEAR_CONTINUITY", Nothing),
             // Owners, tickets, relays and the group index. A renewal writes
@@ -445,8 +449,7 @@ mod tests {
                     }),
                 };
                 assert!(holds, "{name} does not do what WRITERS says: {writes:?}");
-                // SCRIPT_REBIND_RUN compares generations as text, so each
-                // written one comes out of decimal_increment.
+                // Group restart expects canonical u64 generations.
                 for call in &commits {
                     let value = call.split(',').nth(1).map(str::trim);
                     assert_eq!(value, Some("next_generation"), "{name}");

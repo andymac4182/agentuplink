@@ -1195,7 +1195,10 @@ async fn open_authority(config: &ServeConfig) -> Result<Authority, Box<dyn Error
     if config.cluster.is_none() {
         catalog.enable_run_rebinding()?;
     } else {
-        catalog.enable_operator_rebinding()?;
+        catalog
+            .enable_operator_rebinding(&config.node_id)
+            .await
+            .map_err(ContinuityRefused)?;
     }
     // A single relay that opted in also keeps a continuity witness, so a
     // Redis restart that kept this relay's last acknowledged write is
@@ -1227,7 +1230,9 @@ async fn open_authority(config: &ServeConfig) -> Result<Authority, Box<dyn Error
             .forget()
             .map_err(|error| format!("could not remove {}: {error}", unused.path().display()))?;
     }
-    if continuity.is_none() {
+    // Group startup clears obsolete single-relay tokens while checking
+    // for an explicit transition. Keep that record for the other relays.
+    if continuity.is_none() && config.cluster.is_none() {
         let cleared = catalog.clear_restart_continuity().await;
         cleared.map_err(ContinuityRefused)?;
     }

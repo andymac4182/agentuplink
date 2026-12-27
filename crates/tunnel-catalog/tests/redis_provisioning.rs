@@ -1092,3 +1092,101 @@ async fn m6c65_run_binding_classes_operator_rebind_and_continuity_token() {
     println!("m6c65-catalog ok namespace={namespace}");
     delete_namespace(&namespace).await;
 }
+
+/// Exercise only the Redis gate. The process suite checks the actual signed
+/// records and checkpoints, which are still required after this gate opens.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn m6c950_group_requires_an_explicit_transition_and_a_new_publication() {
+    use tunnel_catalog::RedisRunRebind;
+
+    let namespace = fresh_namespace();
+    let catalog = RedisCatalog::connect_for_recovery(&url(), &namespace, INCARNATION)
+        .await
+        .unwrap();
+    assert!(
+        catalog
+            .rebind_restarted_redis_run_for_group()
+            .await
+            .is_err()
+    );
+    assert!(keys(&namespace).await.is_empty());
+    catalog
+        .activate_first_deployment_incarnation()
+        .await
+        .unwrap();
+    let run = catalog.bound_redis_run_id();
+    let previous = "a".repeat(40);
+    let directory = format!("tunnel-catalog:{namespace}:membership:operator:directory");
+    let mut admin = redis::Client::open(url())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let entry = |version: &str| serde_json::json!({"version":version,"bytes":[]}).to_string();
+    let rebind = || catalog.rebind_restarted_redis_run_for_group();
+    for invalid in ["", "not-a-run", &"X".repeat(40)] {
+        set(&namespace, "meta:redis_run_id", invalid).await;
+        assert!(rebind().await.is_err());
+        assert_eq!(
+            get(&namespace, "meta:redis_run_id").await.as_deref(),
+            Some(invalid)
+        );
+        assert!(get(&namespace, "meta:continuity").await.is_none());
+    }
+    set(&namespace, "meta:redis_run_id", &previous).await;
+    let _: usize = admin
+        .hset(&directory, "relay-b", entry("01"))
+        .await
+        .unwrap();
+    assert!(rebind().await.is_err());
+    assert_eq!(
+        get(&namespace, "meta:redis_run_id").await,
+        Some(previous.clone())
+    );
+    assert!(get(&namespace, "meta:continuity").await.is_none());
+
+    // The latest publication may have stopped after just one node. Keep
+    // its higher floor and compare adjacent versions above 2^53 exactly.
+    let _: usize = admin.hset(&directory, "relay-a", entry("9")).await.unwrap();
+    let _: usize = admin
+        .hset(&directory, "relay-b", entry("9007199254740992"))
+        .await
+        .unwrap();
+    assert_eq!(
+        rebind().await.unwrap(),
+        RedisRunRebind::Rebound {
+            previous_run_id: previous.clone(),
+            run_id: run.clone(),
+        }
+    );
+    let proof = format!("group:{previous}:{run}:9007199254740992");
+    let serving =
+        RedisCatalog::connect_with_deployment_incarnation(&url(), &namespace, INCARNATION)
+            .await
+            .unwrap();
+    assert!(serving.enable_operator_rebinding("relay-a").await.is_err());
+    let _: usize = admin
+        .hset(&directory, "relay-a", entry("9007199254740992"))
+        .await
+        .unwrap();
+    assert!(serving.enable_operator_rebinding("relay-a").await.is_err());
+    let _: usize = admin
+        .hset(&directory, "relay-a", entry("9007199254740993"))
+        .await
+        .unwrap();
+    assert_eq!(
+        rebind().await.unwrap(),
+        RedisRunRebind::AlreadyCurrent { run_id: run }
+    );
+    serving.enable_operator_rebinding("relay-a").await.unwrap();
+    assert!(serving.enable_run_rebinding().is_err());
+    assert!(matches!(
+        serving
+            .enable_restart_continuity(std::time::Duration::from_secs(1))
+            .await,
+        Err(CatalogError::InvalidInput(_))
+    ));
+    assert_eq!(get(&namespace, "meta:continuity").await, Some(proof));
+    delete_namespace(&namespace).await;
+}

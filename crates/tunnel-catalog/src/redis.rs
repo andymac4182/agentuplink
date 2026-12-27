@@ -952,7 +952,9 @@ impl RedisCatalog {
     /// configured incarnation changed it is a `Conflict` and the first scope
     /// is kept.
     pub fn enable_run_rebinding(&self) -> Result<(), CatalogError> {
-        self.set_rebind_scope(false)
+        self.lane_group
+            .binding()
+            .set_scope(self.rebind_scope(None)?)
     }
 
     /// A relay of a group (M6-C950): let this catalog's lanes adopt a new
@@ -966,20 +968,41 @@ impl RedisCatalog {
     /// back.  Neither proves that the word was right.
     ///
     /// # Errors
-    /// `Conflict` when a different scope was configured before.
-    pub fn enable_operator_rebinding(&self) -> Result<(), CatalogError> {
-        self.set_rebind_scope(true)
+    /// Refuses a different scope, an unavailable catalog, or a pending
+    /// restart without a new membership publication for this node.
+    pub async fn enable_operator_rebinding(&self, node_id: &str) -> Result<(), CatalogError> {
+        cluster::validate_identifier(node_id, MAX_IDENTIFIER_BYTES)?;
+        let scope = self.rebind_scope(Some(lane::GroupRestart {
+            generation_key: self.catalog_generation_key(),
+            directory_key: self.signed_membership_directory_key(),
+            node_id: node_id.to_owned(),
+        }))?;
+        let binding = self.lane_group.binding();
+        let keys = scope.keys();
+        let run = binding.run_id();
+        let args = [
+            scope.incarnation.clone(),
+            run.clone(),
+            String::new(),
+            node_id.to_owned(),
+        ];
+        binding.set_scope(scope)?;
+        let reply: Vec<String> = self.eval(lane::SCRIPT_GROUP_RESTART, &keys, &args).await?;
+        let (generation, approved) = lane::group_decision(&reply)?;
+        if !approved {
+            return Err(CatalogError::Conflict(RUN_BINDING_CHANGED));
+        }
+        binding.saw_generation(&run, generation).await
     }
 
-    fn set_rebind_scope(&self, refuse_older_catalog: bool) -> Result<(), CatalogError> {
+    fn rebind_scope(&self, group: Option<lane::GroupRestart>) -> Result<RebindScope, CatalogError> {
         let incarnation = self.configured_incarnation()?;
-        self.lane_group.binding().set_scope(RebindScope {
+        Ok(RebindScope {
             incarnation: incarnation.to_owned(),
             incarnation_key: self.active_incarnation_key(),
             run_key: self.redis_run_id_key(),
             continuity_key: self.continuity_key(),
-            generation_key: self.catalog_generation_key(),
-            refuse_older_catalog,
+            group,
         })
     }
 
@@ -1088,13 +1111,33 @@ impl RedisCatalog {
     /// instead with its continuity witness
     /// ([`Self::enable_restart_continuity`]).
     pub async fn rebind_restarted_redis_run(&self) -> Result<RedisRunRebind, CatalogError> {
+        self.operator_rebind(false).await
+    }
+
+    /// After both explicit group declarations, bind the exact transition and
+    /// remember the previous publication floor in the same Redis command.
+    ///
+    /// # Errors
+    /// Refuses missing or inconsistent metadata and other incarnations.
+    pub async fn rebind_restarted_redis_run_for_group(
+        &self,
+    ) -> Result<RedisRunRebind, CatalogError> {
+        self.operator_rebind(true).await
+    }
+
+    async fn operator_rebind(&self, group: bool) -> Result<RedisRunRebind, CatalogError> {
         let incarnation = self.configured_incarnation()?;
+        let mut keys = vec![self.active_incarnation_key(), self.redis_run_id_key()];
+        let mut args = vec![incarnation.to_owned(), bound_run_id().to_owned()];
+        if group {
+            keys.extend([
+                self.continuity_key(),
+                self.signed_membership_directory_key(),
+            ]);
+            args.push(MAX_SIGNED_MEMBERSHIP_RECORDS.to_string());
+        }
         let reply: Vec<String> = self
-            .eval(
-                SCRIPT_OPERATOR_REBIND_RUN,
-                &[self.active_incarnation_key(), self.redis_run_id_key()],
-                &[incarnation.to_owned(), bound_run_id().to_owned()],
-            )
+            .eval_durable_write(SCRIPT_OPERATOR_REBIND_RUN, &keys, &args)
             .await?;
         match reply.as_slice() {
             [status, current] if status == "current" => Ok(RedisRunRebind::AlreadyCurrent {
@@ -1132,9 +1175,9 @@ impl RedisCatalog {
     /// `lane.rs`).
     pub async fn enable_restart_continuity(&self, interval: Duration) -> Result<(), CatalogError> {
         self.configured_incarnation()?;
-        if !self.lane_group.binding().has_scope() {
+        if !self.lane_group.binding().has_scope() || self.lane_group.binding().operator_only() {
             return Err(CatalogError::InvalidInput(
-                "restart continuity requires run re-binding",
+                "restart continuity requires single-relay run re-binding",
             ));
         }
         if !self.bound_persistence_is_sound().await? {
@@ -1201,6 +1244,11 @@ impl RedisCatalog {
     /// (another token: an older or another Redis), `persistence` or `unbound`
     /// (an empty Redis).  Nothing is written then.
     pub async fn adopt_restarted_run(&self, witness: &RestartWitness) -> Result<(), CatalogError> {
+        if self.lane_group.binding().operator_only() {
+            return Err(CatalogError::InvalidInput(
+                "a group cannot use a restart witness",
+            ));
+        }
         let incarnation = self.configured_incarnation()?.to_owned();
         // A file that cannot be read proves as little as one that is not there.
         let tokens = witness.load().ok().flatten();
@@ -1211,16 +1259,15 @@ impl RedisCatalog {
         };
         match &tokens {
             Some(tokens) if sound => {
-                arguments.extend(["1".to_owned(), String::new()]);
+                arguments.push("1".to_owned());
                 arguments.extend(tokens.iter().cloned());
             }
-            _ => arguments.extend(["0".to_owned(), String::new()]),
+            _ => arguments.push("0".to_owned()),
         }
         let keys = [
             self.active_incarnation_key(),
             self.redis_run_id_key(),
             self.continuity_key(),
-            self.catalog_generation_key(),
         ];
         let reply: Vec<String> = self
             .eval(lane::SCRIPT_REBIND_RUN, &keys, &arguments)
@@ -2484,10 +2531,9 @@ impl RedisCatalog {
         format!("{}meta:redis_run_id", self.prefix)
     }
 
-    /// The single relay's continuity token (M6-C65): a random value the
-    /// serving relay rewrites periodically and remembers, so that after a
-    /// Redis restart it can tell whether Redis still holds its last
-    /// acknowledged write.
+    /// A single relay's random continuity token (M6-C65) or a group's
+    /// explicit restart record (M6-C950). The disjoint formats prevent
+    /// either one from satisfying the other policy.
     fn continuity_key(&self) -> String {
         format!("{}meta:continuity", self.prefix)
     }
@@ -4865,12 +4911,34 @@ return {'ok'}
 
 /// Operator re-attestation after a Redis restart (M6-C65).  KEYS[1] active
 /// incarnation, [2] run binding; ARGV[1] configured incarnation, [2] the run
-/// the connection verified.  Writes only the run binding.
+/// the connection verified. For groups KEYS[3] is continuity, KEYS[4] the
+/// signed directory and ARGV[3] the node limit. The old publication floor
+/// and the run binding must change together, even across a lost reply.
 const SCRIPT_OPERATOR_REBIND_RUN: &str = r#"
 local incarnation = redis.call('GET', KEYS[1])
 local run = redis.call('GET', KEYS[2])
 if not incarnation or not run then return {'unbound'} end
 if incarnation ~= ARGV[1] then return {'incarnation'} end
+if ARGV[3] then
+  if #run ~= 40 or not run:match('^[a-f0-9]+$') or
+     #ARGV[2] ~= 40 or not ARGV[2]:match('^[a-f0-9]+$') then return {'invalid'} end
+  if run == ARGV[2] then return {'current', run} end
+  if redis.call('HLEN', KEYS[4]) > tonumber(ARGV[3]) then return {'invalid'} end
+  local floor = '0'
+  local entries = redis.call('HGETALL', KEYS[4])
+  for i = 2, #entries, 2 do
+    local ok, value = pcall(cjson.decode, entries[i])
+    if not ok or type(value) ~= 'table' or type(value.version) ~= 'string' then
+      return {'invalid'}
+    end
+    local version = value.version
+    if not version:match('^[1-9]%d*$') or #version > 20 then return {'invalid'} end
+    if #version > #floor or (#version == #floor and version > floor) then floor = version end
+  end
+  local proof = 'group:' .. run .. ':' .. ARGV[2] .. ':' .. floor
+  redis.call('MSET', KEYS[2], ARGV[2], KEYS[3], proof)
+  return {'rebound', run, ARGV[2]}
+end
 if run == ARGV[2] then return {'current', run} end
 redis.call('SET', KEYS[2], ARGV[2])
 return {'rebound', run, ARGV[2]}
