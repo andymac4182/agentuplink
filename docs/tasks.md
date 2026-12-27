@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T21:01:19+10:00
+Last updated: 2026-12-27T21:22:08+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5840,3 +5840,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T20:48:03+10:00 | REDIS-RS-01 | Search mapping | Added [117 Search decisions](../tests/redis-transport-contract/upstream/cases/search.cases). At 8309278b plus changes all ten transport Search checks and strict Clippy passed. Assertions include 144 FLAT, 252 HNSW and 672 SVS-VAMANA matrix creations with bounded create and drop batches. All 1,496 rows now have decisions. Execution reconciliation and final reruns remain. |
 | 2026-12-27T20:55:37+10:00 | REDIS-RS-01 | mapping audit | At `3f5e1354` with the [audit](../tests/redis-transport-contract/upstream/README.md#verify-the-case-mapping) added, 1,288 bodies and 208 supplemental rows each had decisions for both clients. 383 bodies and 110 supplements had a passing local assertion for one or both clients. The two 78-row probes, 147 transport and 69 Twin adapted checks, 68 transport crate checks and seven audit tests passed. Recheck exclusions and run final locked checks on a committed revision. |
 | 2026-12-27T21:01:19+10:00 | REDIS-RS-01 | extended argument coverage | The direct byte APIs support owned and borrowed containers, the transport has an i64 writer, and Twin exposes exact request sizing. Added these checks and one-byte reply overruns for padded integers. The refreshed mapping covers 387 bodies plus 110 supplements. Both standalone modes passed strict Clippy and all 150 transport and 71 Twin tests. The existing 140 Twin tests (including two live) and seven mesh-redis tests also passed at `2fe6226f`. |
+| 2026-12-27T21:22:08+10:00 | REDIS-RS-01 | client boundary review | Added direct CROSSSLOT and same-tag reads against an isolated single node. Redis transport also exercises publisher counts, payloads, pattern and shard receivers on a separate socket and metadata getters. Twin observes policy changes through XADD and assembles one argument from two slices. Current local runs passed all 155 transport and 74 Twin tests plus strict standalone Clippy. [Source checksums](sources.md#redis-client-test-reference-2026-12-27) passed the evidence guard. Rerun workspace Clippy with one job after suspended workers were stopped. Next include direct seed replay and account for two embedded Criterion correctness checks separately from test bodies. |

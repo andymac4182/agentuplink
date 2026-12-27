@@ -71,3 +71,83 @@ async fn occupied_port() {
         super::Simple(b"PONG".to_vec())
     );
 }
+
+// Control traffic establishes fixture state or observes the effect of a
+// client command. It cannot submit an operation to either client.
+pub(super) struct Control(TcpStream);
+
+impl Redis {
+    pub(super) async fn control(&self) -> Control {
+        Control(self.stream().await)
+    }
+}
+
+impl Control {
+    pub(super) async fn send(&mut self, line: &str) {
+        use tokio::io::AsyncWriteExt;
+        let mut bytes = Vec::new();
+        let words = super::args(line).iter().map(super::bulk).collect();
+        super::wire::encode(&super::Array(words), &mut bytes);
+        tokio::time::timeout_at(super::end(), self.0.write_all(&bytes))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    pub(super) async fn expect(&mut self, value: super::Value) {
+        use tokio::io::AsyncReadExt;
+        let mut expected = Vec::new();
+        super::wire::encode(&value, &mut expected);
+        let mut observed = vec![0; expected.len()];
+        tokio::time::timeout_at(super::end(), self.0.read_exact(&mut observed))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed, expected);
+    }
+
+    pub(super) async fn check(&mut self, line: &str, value: super::Value) {
+        self.send(line).await;
+        self.expect(value).await;
+    }
+
+    #[cfg(feature = "transport")]
+    pub(super) fn into_lane(self) -> Lane {
+        open(self.0)
+    }
+}
+
+impl Redis {
+    /// A single Redis owns every slot. The bus binds only to loopback.
+    /// No second node, slot discovery or client-side retry is involved.
+    pub(super) async fn single_node() -> Self {
+        use super::{Bulk, Error, command, ok};
+        let redis = Self::with(&[
+            "--cluster-enabled",
+            "yes",
+            "--cluster-announce-ip",
+            "127.0.0.1",
+        ])
+        .await;
+        redis
+            .control()
+            .await
+            .check("CLUSTER ADDSLOTSRANGE 0 16383", ok())
+            .await;
+        let lane = redis.lane().await;
+        tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            loop {
+                match command(&lane, "GET readiness").await {
+                    Ok(Bulk(None)) => break,
+                    Err(Error::Server(code)) if code == "CLUSTERDOWN" => {
+                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    }
+                    other => panic!("unexpected slot readiness response: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("single Redis node never served its assigned slots");
+        redis
+    }
+}

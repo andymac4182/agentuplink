@@ -171,3 +171,39 @@ async fn concurrent_pairs() {
     }
     assert_eq!(callers.join_all().await.len(), 100);
 }
+
+// A single primary still enforces the slot boundary. Observe both server
+// errors exactly where they occurred. Neither client splits or resubmits.
+#[tokio::test]
+async fn direct_slots() {
+    let server = Redis::single_node().await;
+    let lane = server.lane().await;
+    let replies = group(
+        &lane,
+        &[
+            "SET {red}one first",
+            "MGET {red}one {blue}two",
+            "SET {red}two second",
+            "DEL {red}one {blue}two",
+            "MGET {red}two {red}one",
+        ],
+    )
+    .await;
+    assert_eq!(
+        replies,
+        [
+            ok(),
+            rejected("CROSSSLOT"),
+            ok(),
+            rejected("CROSSSLOT"),
+            list(&["second", "first"])
+        ]
+    );
+    #[cfg(feature = "transport")]
+    {
+        expect_error(&lane, "MSET {red}one bad {blue}two new", "CROSSSLOT").await;
+        assert_eq!(run(&lane, "GET {blue}two").await, Bulk(None));
+    }
+    assert_eq!(run(&lane, "GET {red}one").await, bulk("first"));
+    assert_eq!(run(&lane, "GET {red}two").await, bulk("second"));
+}

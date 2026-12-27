@@ -38,9 +38,10 @@
 734 | group::reuse | = | Clear between command lists and verify only the second write remains.
 1159 | wire::packed_arguments scan::values | wire::packed_arguments | Exact decimal argument framing including 512. Only transport can also issue cursor commands.
 1182 | - group::reuse | = | No reusable Cmd buffer retaining capacity or no-response state after clear.
-1220 1240 1264 1281 1299 1322 | - wire::packed_arguments binary_round_trip | = | No Write or BufMut streaming argument builder. Check completed empty, multiple and binary argument boundaries separately.
+1220 1264 1281 1322 | - wire::packed_arguments binary_round_trip | types::two_piece_argument | Twin concatenates two slices into one argument in its request buffer, including empty and binary parts. No general Write or BufMut builder. Transport takes a completed field.
+1240 1299 | - wire::packed_arguments | - types::two_piece_argument | Neither builds several streamed fields at once. Twin can assemble one field per command. Check the key and value positions separately.
 1336 | - scan::values | - | No client-managed iterator or prefetch. Transport exposes complete pages and lets the caller request the next.
-1411 | - wire::packed_arguments | = | No public Cmd::arg_idx lookup. The on-wire order is checked separately.
+1411 | - wire::packed_arguments | - types::two_piece_argument | No public Cmd::arg_idx lookup. Check the on-wire order and refusal of invalid prefix indices on Twin.
 1434 1443 1451 | - | = | No reply rewrite hint, CmdRef conversion or hint clearing.
 
 [redis/src/commands/macros.rs]

@@ -404,17 +404,53 @@ async fn removed_user() {
     {
         // A separate fixture connection administers the test server. Twin
         // itself neither accepts ACL commands nor manages user lifetimes.
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut control = server.stream().await;
-        control
-            .write_all(b"*3\r\n$3\r\nACL\r\n$7\r\nDELUSER\r\n$9\r\ntemporary\r\n")
+        server
+            .control()
             .await
-            .unwrap();
-        let mut reply = [0; 4];
-        control.read_exact(&mut reply).await.unwrap();
-        assert_eq!(&reply, b":1\r\n");
+            .check("ACL DELUSER temporary", Int(1))
+            .await;
     }
     super::runtime::ended(&member).await;
     assert_eq!(command(&member, "GET key").await, Err(Error::NotDispatched));
     login_error(&server, "temporary", &synthetic(), 0, "WRONGPASS").await;
+}
+
+// Metadata can already exist on an externally initialized stream. Exercise
+// both getters through the transport, whose public Login has no setters.
+#[cfg(feature = "transport")]
+#[tokio::test]
+async fn present_metadata() {
+    let server = Redis::start().await;
+    let mut control = server.control().await;
+    for command in [
+        "CLIENT SETNAME contract-connection",
+        "CLIENT SETINFO LIB-NAME contract-probe",
+        "CLIENT SETINFO LIB-VER 12.34",
+    ] {
+        control.check(command, ok()).await;
+    }
+    let lane = control.into_lane();
+    assert_eq!(
+        run(&lane, "CLIENT GETNAME").await,
+        bulk("contract-connection")
+    );
+    let info = bytes(run(&lane, "CLIENT INFO").await);
+    for value in [
+        "name=contract-connection",
+        "lib-name=contract-probe",
+        "lib-ver=12.34",
+    ] {
+        assert!(
+            info.split(u8::is_ascii_whitespace)
+                .any(|v| v == value.as_bytes())
+        );
+    }
+    assert_eq!(
+        command(&lane, "CLIENT SETNAME other").await,
+        Err(Error::NotDispatched)
+    );
+    assert_eq!(
+        run(&lane, "CLIENT GETNAME").await,
+        bulk("contract-connection")
+    );
 }

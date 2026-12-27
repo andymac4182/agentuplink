@@ -9,20 +9,7 @@ async fn fixture_command(server: &Redis, line: &str, want: Value) {
 // XADD. This control socket cannot grant Twin any consumer group operations.
 #[cfg(not(feature = "transport"))]
 async fn fixture_command(server: &Redis, line: &str, want: Value) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut input = Vec::new();
-    wire::encode(&Array(args(line).iter().map(bulk).collect()), &mut input);
-    let mut expected = Vec::new();
-    wire::encode(&want, &mut expected);
-    tokio::time::timeout_at(end(), async {
-        let mut control = server.stream().await;
-        control.write_all(&input).await.unwrap();
-        let mut observed = vec![0; expected.len()];
-        control.read_exact(&mut observed).await.unwrap();
-        assert_eq!(observed, expected);
-    })
-    .await
-    .unwrap();
+    server.control().await.check(line, want).await;
 }
 
 async fn policy(append: bool, which: &str) {

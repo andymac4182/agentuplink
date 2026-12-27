@@ -7,6 +7,8 @@ points to [redis-rs/redis-rs](https://github.com/redis-rs/redis-rs).
 We reviewed [beae89b8](https://github.com/redis-rs/redis-rs/commit/beae89b8cf8880bb69520421cdba8a68344efda3),
 the public main tip on 2026-12-27 at 09:11 UTC. This pin identifies the
 test reference only. The relay's dependency and defaults are unchanged.
+The [source record](../../../docs/sources.md#redis-client-test-reference-2026-12-27)
+includes the manifest and both notice checksums.
 
 ## Reproduce the source inventory
 
@@ -88,8 +90,14 @@ RedisBloom, RedisJSON and Search modules on the transport path. The
 containing trusted `redisbloom.so`, `rejson.so` and `redisearch.so` from
 the local installation. Set the example path below to your install.
 Only tests that need a module load it. A missing required module fails
-that run. There are no downloads. For the selected-slot check, a single
-isolated node binds a second loopback port for its bus. It has no peers.
+that run. There are no downloads. For slot checks, a single isolated
+node binds a second loopback port for its bus. It has no peers.
+
+A separate control socket can set up data that a client cannot create,
+or observe the effects of an operation. For example, it can configure
+stream deduplication before Twin issues XADD, or subscribe before the
+transport issues PUBLISH. Only commands exercised through the public
+client count in the mapping. Neither client exposes a subscription API.
 
 ```sh
 M=tests/redis-transport-contract/Cargo.toml
@@ -153,12 +161,12 @@ Checks attached only to exclusions never earn credit.
 
 | Source | Both | Transport only | Twin only | Neither | Total |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Test bodies | 167 | 215 | 5 | 901 | 1,288 |
+| Test bodies | 170 | 231 | 9 | 878 | 1,288 |
 | Rust doc blocks | 45 | 41 | 0 | 81 | 167 |
-| Example programs | 7 | 4 | 0 | 4 | 15 |
+| Example programs | 7 | 5 | 0 | 3 | 15 |
 | AFL targets | 2 | 0 | 0 | 0 | 2 |
 | AFL seeds | 11 | 0 | 0 | 13 | 24 |
-| All sources | 232 | 260 | 5 | 999 | 1,496 |
+| All sources | 235 | 277 | 9 | 975 | 1,496 |
 
 For example, a scripted redirect reply checks preservation of the
 server's code. It gives no credit for cluster discovery, slot routing or

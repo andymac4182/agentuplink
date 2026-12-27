@@ -16,6 +16,18 @@ Node 26.15.0 for current SDK and hybrid TLS checks. The dated source and
 installed-artifact records below remain historical evidence and are not
 installation instructions for the current adapter profile.
 
+## Redis client test reference (2026-12-27)
+
+[Redis's Rust guide](https://redis.io/docs/latest/develop/clients/rust/)
+identifies redis-rs as a third-party client. The
+[contract inventory](../tests/redis-transport-contract/upstream/README.md)
+uses the following source revision as a test reference only. The local
+clients continue to own their implementations and feature sets.
+
+- The [redis crate manifest](https://github.com/redis-rs/redis-rs/blob/beae89b8cf8880bb69520421cdba8a68344efda3/redis/Cargo.toml) names redis-rs/redis-rs and version 2.0.0-rc.7. SHA-256 of that file `8e4b76087dc1c9b02bf2c5bd41c45172df89772321bbd641441fd0cfd1ccc829`.
+- The [root BSD-3-Clause notice](https://github.com/redis-rs/redis-rs/blob/beae89b8cf8880bb69520421cdba8a68344efda3/LICENSE) has SHA-256 `500d6bc35e93b68ea9c8b41c37ba2de9357b19f701e1e0acb66a13e92b88144d`.
+- The [async cluster MIT notice](https://github.com/redis-rs/redis-rs/blob/beae89b8cf8880bb69520421cdba8a68344efda3/redis/src/cluster_handling/async_connection/LICENSE) has SHA-256 `7f4d8ae1bbfc175954345b1596873417dd9d9ecea31862137e5e2af0d0ccde64`.
+
 ## Product inspiration
 
 [Georgios Konstantopoulos's post](https://x.com/gakonst/status/2097279023764140358) was read in an authenticated browser. It describes a cloud agent using outward-connected enrolled computers, local tools/files, and optional isolated environments. Treat it as a demonstration of the product direction, not a tunnel specification. Agent Tunnel's two-channel rotation requirements come from the project owner.

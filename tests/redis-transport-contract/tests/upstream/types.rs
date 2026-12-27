@@ -201,3 +201,53 @@ async fn integer_arguments() {
         assert_eq!(values, [ok(), Array(vec![bulk(n.to_string()), Bulk(None)])]);
     }
 }
+
+// Twin can construct a single field from two byte slices at submission.
+// Compare that public path with complete fields without invoking the adapter.
+#[cfg(not(feature = "transport"))]
+#[tokio::test]
+async fn two_piece_argument() {
+    let server = Redis::start().await;
+    let lane = server.lane().await;
+    for (prefix, suffix) in [
+        (b"".as_slice(), b"".as_slice()),
+        (b"", b"suffix"),
+        (b"prefix", b""),
+        (b"one", b"two"),
+        (b"binary\r\n", b"\0\xff"),
+    ] {
+        let reply = lane
+            .query_prefixed_with(&[b"ECHO", suffix], 1, prefix, |frame| frame.into_owned())
+            .await
+            .unwrap();
+        let whole = [prefix, suffix].concat();
+        assert_eq!(reply, bulk(&whole));
+        assert_eq!(
+            reply,
+            lane.query_args(&[b"ECHO".as_slice(), &whole])
+                .await
+                .unwrap()
+        );
+    }
+
+    let fields: &[&[u8]] = &[b"SET", b"id", b"body"];
+    for index in [0, 3, usize::MAX] {
+        assert_eq!(
+            lane.query_prefixed_with(fields, index, b"pre", |frame| frame.into_owned())
+                .await,
+            Err(Error::NotDispatched)
+        );
+    }
+    assert_eq!(run(&lane, "EXISTS id").await, Int(0));
+    for index in [1, 2] {
+        assert_eq!(
+            lane.query_prefixed_with(fields, index, b"pre", |frame| frame.into_owned())
+                .await,
+            Ok(ok())
+        );
+    }
+    assert_eq!(
+        run(&lane, "MGET preid id").await,
+        list(&["body", "prebody"])
+    );
+}

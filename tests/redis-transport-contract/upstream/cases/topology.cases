@@ -72,7 +72,7 @@
 1761 1826 | - | = | No r2d2 or bb8 pools backed by Sentinel.
 
 [redis/tests/test_cluster.rs]
-53 | strings::ordered_keys | = | Two same-tag writes and ordered MGET. No slot discovery.
+53 | group::direct_slots strings::ordered_keys | = | Same-tag writes and ordered MGET on a single cluster-enabled node. No slot discovery.
 59 76 | - transaction::commit_expiry wire::error_codes_are_answers | = | No migration following MOVED or ASK. Successful EXEC and redirect codes exercised separately.
 93 | - setup::database | = | No Valkey cluster-wide numbered database, only single-endpoint SELECT.
 1549 | crate/certificate_user_and_fallback | - | Same-tag writes and MGET over a mutually authenticated socket. No Twin TLS builder.
@@ -82,7 +82,7 @@
 200 605 628 941 994 | - | = | No replica reads, READONLY negotiation or replica strategy.
 228 280 | scripts::two_keys | = | Multi-key EVAL and prepared script with ordered return values on the same node.
 249 | - wire::refuses_resp3 | = | RESP3 hash map representation unavailable.
-265 | - strings::ordered_keys | = | No multi-shard split or merge. Check MGET order separately.
+265 | - strings::ordered_keys group::direct_slots | = | No multi-shard split or merge. Guard MGET order and explicit cross-slot refusal on the single node.
 297 313 378 | group::ordered_updates | = | One SET, HSET/ZADD then HGET/ZCARD, and ordering across 100 writes and reads.
 350 | - | = | No cluster-pipeline routing blacklist for SCRIPT KILL and related administrative commands.
 403 451 | - wire::truncated_or_clean_end | = | No cross-node pipeline or reading replies across automatic replacement. Terminal stream closure is tested.
@@ -101,16 +101,16 @@
 1718 | setup::database | = | Only the live PING validation step transfers. No r2d2 integration.
 
 [redis/tests/test_cluster_async.rs]
-73 | strings::ordered_keys | = | Same-tag SET and MGET smoke on a dedicated primary.
+73 | group::direct_slots strings::ordered_keys | = | Exact same-tag SET and MGET on one dedicated cluster-enabled primary.
 81 | - setup::database | = | No per-node Valkey database propagation. Single endpoint SELECT checked separately.
 132 | - probe/abandon_middle group::middle_failure | = | No fire-and-forget flag. Abandoned and failed replies must still drain.
 162 616 792 1197 3483 3531 3574 | - | = | No per-node repair, failover, or routing around a lost replica.
 211 227 | scripts::write_and_read | = | EVAL and prepared SET/GET script return the supplied argument.
 243 272 308 2707 | - | = | No directing flushes, INFO or other commands to a chosen node, address or group.
 386 | - wire::refuses_resp3 | = | No RESP3 cluster map response.
-403 | group::ordered_updates | = | Independent writes and subsequent GET results over one connection.
-418 | group::crossslot_error | = | Preserve the rejected command's position and following success.
-455 | - strings::ordered_keys | = | MGET ordering applies, multi-shard MSET dispatch and reassembly do not.
+403 | group::direct_slots group::ordered_updates | = | Independent writes and subsequent GET results over one connection, including same-tag keys.
+418 | group::crossslot_error group::direct_slots | = | Preserve the rejected command's position and following success with both scripted and real CROSSSLOT replies.
+455 | - strings::ordered_keys group::direct_slots | = | No multi-shard MSET or reassembly. Check MGET order and cross-slot refusal separately.
 470 | transaction::commit_expiry | = | Atomic SET and EXPIRE return OK and 1 on one reserved connection.
 487 504 | - transaction::commit_expiry wire::error_codes_are_answers | = | No resubmission when the hash slot moves.
 4918 | crate/certificate_user_and_fallback | - | SET and GET over mutual TLS. No Twin TLS builder.
@@ -132,7 +132,9 @@
 3956 | runtime::cancelled_rejection probe/abandon_middle | = | Dropped recipient cannot cause a retry or steal a later answer.
 4007 | - | = | No lazy cluster connection constructor.
 4017 | - | runtime::empty | Twin refuses zero-field requests. No zero-command transport Request exists.
-4115 4135 4156 4177 4257 4284 | - runtime::unsupported_modes | = | No cluster channel registration, shard subscriber count, push receiver or unsubscription.
+4115 4135 4177 | publisher::channel_and_pattern publisher::shard | - runtime::excluded_verbs | Regular, pattern and shard publication with payloads before unsubscribe and zero counts afterward. A separate RESP2 socket subscribes. No cluster routing, config or push sender. Twin cannot publish.
+4156 | publisher::shard | - runtime::excluded_verbs | PUBSUB SHARDNUMSUB returns the shard channel and count on one node. Twin cannot request counts. Neither client subscribes.
+4257 4284 | - runtime::unsupported_modes | = | No cluster channel registration, push receiver drop or partial unsubscription.
 4400 4480 4557 | - | = | No subscription reconnect, shard/channel replay or retry policy on failed subscribe.
 4642 4648 4654 4660 4671 4678 4685 4776 | - runtime::unsupported_modes | = | No multi-ack subscription or SUNSUBSCRIBE tracking during slot migration.
 4997 | transaction::watched_pair | = | WATCH, two writes and reads, and release of watch after EXEC.

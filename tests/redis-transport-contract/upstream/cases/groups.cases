@@ -40,7 +40,7 @@
 [redis/src/pipeline.rs]
 72 216 233 | group::ordered_updates group::reuse | = | Read back ordered data after one or two writes with every acknowledgement retained.
 111 | transaction::watched_pair | = | Two GET replies in one EXEC.
-151 705 716 | group::middle_failure group::crossslot_error | = | Preserve both successes and failures, including indices one and three and a CROSSSLOT. No ignore flag.
+151 705 716 | group::middle_failure group::crossslot_error group::direct_slots | = | Preserve both successes and failures, including two real CROSSSLOT errors at indices one and three. No ignore flag.
 695 | - group::ordered_updates | = | No filtering of ignored slots. Clients preserve the entire reply sequence.
 744 764 786 806 842 | - group::ordered_updates transaction::watched_pair | = | No ReplyHint, automatic tuple grouping, array length substitution or unknown hint fallback.
 820 831 | - wire::nested_error_and_nulls transaction::errors_inside_exec | = | No deferred error extraction or hint suppression. Check unmodified nested errors separately.

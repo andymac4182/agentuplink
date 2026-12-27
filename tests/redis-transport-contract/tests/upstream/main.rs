@@ -19,6 +19,8 @@ mod group;
 mod hotkeys;
 #[cfg(feature = "transport")]
 mod json;
+#[cfg(feature = "transport")]
+mod publisher;
 mod runtime;
 #[cfg(feature = "transport")]
 mod scan;

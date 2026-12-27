@@ -32,15 +32,20 @@
 
 [redis/tests/test_basic.rs]
 256 | - runtime::unsupported_modes | = | RESP3 tracking invalidations cannot be interleaved with replies. Check rejection and subsequent PING only.
-1958 2020 2043 2109 | - runtime::unsupported_modes | = | No subscribed receive mode, message timeout, subscribed PING or multi-channel delivery.
-2126 2178 2236 2251 2267 2284 2313 | - runtime::unsupported_modes | = | No unsubscribe bookkeeping, concurrent delivery, unread-message draining or scoped subscription.
+1958 2043 | publisher::channel_and_pattern publisher::ordered | - runtime::excluded_verbs | Publish two ordered messages, counts and contents through a separate RESP2 witness. No subscriber PING or message API. Twin cannot publish.
+2020 | - publisher::ordered runtime::unsupported_modes | - runtime::unsupported_modes | No subscriber read timeout or recovery. The transport can only publish.
+2109 | publisher::ordered | - runtime::excluded_verbs | Publish to multiple channels, check payload and channel order with a separate witness. Twin cannot publish.
+2126 2236 2251 2267 | - runtime::unsupported_modes | = | No unsubscribe bookkeeping or conversion of a subscribed connection back to ordinary use.
+2178 | publisher::ordered | - runtime::excluded_verbs | Deliver ten ordered messages and one on a channel added after message five. Only the independent witness subscribes. Twin has no PUBLISH.
+2284 2313 | publisher::ordered publisher::channel_and_pattern | - runtime::excluded_verbs | One subscriber per matched message, including patterns and unread messages. No subscriber cleanup or scoped callback API. Twin cannot publish.
 2699 | runtime::closed probe/idle_eof | = | Confirm loss after stopping the disposable server, then fail repeat operations on the same lane.
 4170 4201 | runtime::split_timeout probe/abandon_middle | = | Three caller timeouts at different byte offsets, then successful reads after the late response. No blocking call on shared lanes.
 4267 | runtime::cut_write probe/request_cut probe/failed_flush probe/silent_after_slow_write | = | Nonempty prefix, silence deadline and retired connection. The next SET cannot become the missing tail. Neither emits disconnect pushes.
 4330 4362 | - runtime::split_timeout runtime::unsupported_modes | = | No RESP3 push after timeout or subscription refusal. Check normal timed-out slot drainage separately.
 4560 4565 4600 4605 4643 4648 4705 4710 4717 | - runtime::unsupported_modes | = | No RESP3 channel or pattern acknowledgement counting, partial unsubscribe or early rejection path.
 4733 | - runtime::byte_status wire::malformed_element_is_terminal | = | The upstream parse failure is invalid UTF-8 in a status, which is bytes here. Real framing errors close the lane.
-5716 5761 5783 | - runtime::unsupported_modes runtime::closed | = | No push manager, disconnect event or raw subscription delivery.
+5716 5761 | - runtime::unsupported_modes runtime::closed | = | No push manager or disconnect event.
+5783 | publisher::channel_and_pattern | - runtime::excluded_verbs | Exact PUBLISH counts before and after channel and pattern removal. No RESP3 push manager. Twin cannot publish.
 5984 | - runtime::empty | runtime::empty | Twin refuses empty command lists and zero fields locally. A transport request always has a name field, even for a server-rejected empty string.
 
 [redis/tests/test_async.rs]
@@ -52,8 +57,11 @@
 442 | - runtime::unsupported_modes | = | No tracking push stream. Test refusal and continued lane use.
 779 | runtime::split_timeout runtime::unanswered | = | A response deadline bounds the wait even when the peer stays open. No BLPOP on the shared lane.
 925 | scan::options | - | A 20-key prefix match completes and returns all keys. No Twin scan.
-968 990 1071 1092 1112 1155 1176 1199 1209 1239 | - runtime::unsupported_modes | = | No split PubSub sink or stream, subscribed PING, drop-triggered unsubscribe or concurrent delivery semantics.
-1303 1354 1418 | - runtime::unsupported_modes | = | No multiplexed PubSub API or RESP3 negotiation.
+968 990 | publisher::ordered | - runtime::excluded_verbs | Seven repeated deliveries and two distinct channels, exact arguments and order. Only the external fixture subscribes. Twin cannot publish.
+1071 1209 1239 | publisher::channel_and_pattern publisher::ordered | - runtime::excluded_verbs | PUBSUB NUMSUB before and after explicit unsubscribe and socket close. No split sink or stream. Twin cannot query subscriptions.
+1092 1112 1155 1176 1199 | - runtime::unsupported_modes publisher::ordered | - runtime::unsupported_modes | No split PubSub sink, stream ownership transfer, subscribed PING or independent drop. Check the publisher burst separately.
+1303 1354 | - runtime::unsupported_modes publisher::ordered | - runtime::unsupported_modes | No multiplexed subscription acknowledgements, pushes or receiver. Guard only publisher activity and unsupported modes.
+1418 | runtime::unsupported_modes | = | Refuse SUBSCRIBE on the multiplexed RESP2 lane before dispatch. Confirm that PING still works.
 1434 1456 | - runtime::closed runtime::unsupported_modes | = | No disconnect push sender or resubscription manager.
 1593 1598 1624 1629 1670 1675 1710 1715 1722 | - runtime::unsupported_modes | = | No dedicated PubSub acknowledgement loop for multi, partial, empty or refused operations.
 1759 1764 1769 1774 1779 1785 1791 1797 1806 | - runtime::unsupported_modes | = | No multiplexed subscription acknowledgements or message demultiplexer.
@@ -76,9 +84,9 @@
 [redis/src/lib.rs]
 254 276 416 432 | - runtime::unsupported_modes | = | No RESP3 push sender, RESP2 subscription or split PubSub API.
 [redis/examples/async-resp2-pub-sub.rs]
-main | - runtime::unsupported_modes | = | No RESP2 subscription connection or message stream.
+main | publisher::ordered | - runtime::excluded_verbs | A published payload reaches the witness. No subscriber stream API. Twin cannot publish.
 [redis/examples/async-resp3-pub-sub.rs]
-main | - runtime::unsupported_modes | = | No RESP3 push sender or subscribed multiplexing.
+main | - runtime::unsupported_modes publisher::ordered | - runtime::unsupported_modes | No RESP3 push sender or subscribed multiplexing. Guard the independent publisher only.
 [redis/examples/async-connection-loss.rs]
 main | runtime::closed | = | Connection failure on a shared handle. Reconnection is the caller's job.
 [redis/examples/latency-aware-routing.rs]

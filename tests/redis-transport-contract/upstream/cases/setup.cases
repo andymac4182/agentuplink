@@ -4,7 +4,9 @@
 117 148 | setup::acl_login setup::auth_answers | = | Named login on an isolated Redis and preserved WRONGPASS. Transport also checks ACL WHOAMI and full server detail. Twin returns codes only.
 685 | setup::server_info | = | INFO role is master, loading is zero and version is present. Twin allows INFO only during initialization.
 5871 5886 | setup::database | = | DB 5 isolated from DB 0 across connections. Out-of-range SELECT reports ERR. Transport also confirms CLIENT INFO.
-5902 5922 6002 | - setup::database | = | No public client-name or library-info setup option. Check refusal on shared lanes and unnamed CLIENT GETNAME on transport.
+5902 | setup::database setup::present_metadata | - setup::database | CLIENT GETNAME returns nil on fresh login and the exact preconfigured name on an inherited stream. Twin cannot read it.
+5922 | - setup::database setup::present_metadata | - setup::database | Neither public Login nor Twin initialization accepts CLIENT SETNAME. Verify refusal and preserved name on the transport.
+6002 | setup::present_metadata | - setup::database | CLIENT INFO contains the exact library name and version on a preconfigured stream. No automatic metadata setting. Twin lacks CLIENT INFO.
 5931 5939 | setup::roles | - | Inspect primary shape and replica address, port and offset before first sync with an owned primary. No ROLE in Twin.
 5957 | setup::stalled_setup crate/a_silent_server_costs_a_step_and_a_slow_one_the_budget | setup::stalled_setup | Hold the SELECT reply past the deadline with no server-wide sleep. Drop the unfinished connection. Twin covers setup after dial.
 6042 | setup::acl_login | = | A denied post-login PING must report NOPERM. No r2d2 wrapper.

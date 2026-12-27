@@ -185,24 +185,9 @@ async fn automatic_stop() {
 
 #[tokio::test]
 async fn selected_slot() {
-    // One isolated loopback node, with an independent bus port. No peers,
-    // topology discovery, redirects or authority state.
-    let redis = Redis::with(&[
-        "--cluster-enabled",
-        "yes",
-        "--cluster-announce-ip",
-        "127.0.0.1",
-    ])
-    .await;
+    let redis = Redis::single_node().await;
     let l = redis.lane().await;
-    assert_eq!(run(&l, "CLUSTER ADDSLOTSRANGE 0 16383").await, ok());
-    tokio::time::timeout(Duration::from_secs(6), async {
-        while !bytes(run(&l, "CLUSTER INFO").await).starts_with(b"cluster_state:ok\r\n") {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-    })
-    .await
-    .unwrap();
+    assert!(bytes(run(&l, "CLUSTER INFO").await).starts_with(b"cluster_state:ok\r\n"));
     let Int(slot) = run(&l, "CLUSTER KEYSLOT hit").await else {
         panic!("missing slot")
     };

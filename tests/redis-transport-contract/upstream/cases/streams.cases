@@ -27,8 +27,8 @@
 2388 2470 | streams::idempotency::deduplicate | = | Manual IDMP and content-based IDMPAUTO, changed content, producer isolation, duplicate IDs and lengths. Only transport checks tracking counters.
 2540 | streams::idempotency::combined | = | No creation on miss, trimmed first and last entries, duplicate without extra trim, manual then automatic ID. Pending and tracking counters only on transport.
 2693 | streams::idempotency::settings | - runtime::excluded_verbs | Missing and wrong type, defaults, independent settings preserving the other value and both orders together.
-2779 | streams::idempotency::reset | - runtime::excluded_verbs | Changing either setting invalidates deduplication state and preserves cumulative added and duplicate counts.
-2885 | streams::idempotency::eviction | - runtime::excluded_verbs | Oldest ID evicted under size pressure. Immediate duplicates and expiry via bounded polling of the server's tracked count.
+2779 | streams::idempotency::reset | streams::idempotency::configured_history runtime::excluded_verbs | Changing either setting invalidates deduplication state. Only transport sets policy and checks cumulative counters. Twin observes duplicate and fresh IDs after a separate fixture changes policy.
+2885 | streams::idempotency::eviction | streams::idempotency::configured_history runtime::excluded_verbs | Eviction of the oldest ID, immediate duplicates and expiry. Transport checks tracking counters. Twin uses XADD and XLEN after fixture-side configuration.
 3081 3103 3122 3159 3199 | streams::nack::modes | - runtime::excluded_verbs | Three negative acknowledgements, empty owner, SILENT decrement, FAIL preservation and FATAL maximum before and after redelivery.
 3235 3384 3439 | streams::nack::priority | - runtime::excluded_verbs | Single priority, two out-of-order negative acknowledgements in FIFO order, then idle and new records with previous-delivery counts.
 3278 3300 3318 3336 3355 | streams::nack::absent_and_repeated | - runtime::excluded_verbs | Zero for unknown ID, only known IDs counted, missing stream or group errors and repeated negative acknowledgement without increment.

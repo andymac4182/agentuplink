@@ -284,3 +284,44 @@ async fn eviction() {
     assert_ne!(added(&l, FIRST).await, fresh);
     counters(&l, "s", 1, 1, 2, 1).await;
 }
+
+// Twin can observe a server policy change through XADD and XLEN. Only the
+// separate fixture socket may issue XCFGSET. It never performs the append.
+#[cfg(not(feature = "transport"))]
+#[tokio::test]
+async fn configured_history() {
+    let server = Redis::start().await;
+    let mut fixture = server.control().await;
+    let lane = server.lane().await;
+    let write = "XADD s IDMP client one * k first";
+    let first = added(&lane, write).await;
+    assert_eq!(added(&lane, write).await, first);
+    fixture.check("XCFGSET s IDMP-DURATION 300", ok()).await;
+    let second = added(&lane, write).await;
+    assert_ne!(first, second);
+    assert_eq!(added(&lane, write).await, second);
+    fixture.check("XCFGSET s IDMP-MAXSIZE 2", ok()).await;
+    let third = added(&lane, write).await;
+    assert_ne!(second, third);
+    added(&lane, "XADD s IDMP client two * k 2").await;
+    let newest = "XADD s IDMP client three * k 3";
+    let retained = added(&lane, newest).await;
+    assert_ne!(added(&lane, write).await, third);
+    assert_eq!(added(&lane, newest).await, retained);
+    assert_eq!(run(&lane, "XLEN s").await, Int(6));
+
+    fixture.check("XCFGSET s IDMP-DURATION 1", ok()).await;
+    let fresh = added(&lane, write).await;
+    assert_eq!(added(&lane, write).await, fresh);
+    assert_eq!(run(&lane, "XLEN s").await, Int(7));
+    tokio::time::timeout(Duration::from_secs(6), async {
+        // Check the first distinct ID after the server expires the entry.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        while added(&lane, write).await == fresh {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(run(&lane, "XLEN s").await, Int(8));
+}
