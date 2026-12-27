@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T17:25:55+10:00
+Last updated: 2026-12-27T17:25:56+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5783,3 +5783,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T16:59:13+10:00 | M7-C239 | test repaired | Run 52069303420 on `1f6a49b4` failed in the Linux Rust job: `a_held_connection_outlives_the_return_to_a_better_transport` reached the relay over HTTP/3 before its UDP path existed. A TCP forwarder with the port number of the server's UDP port gives exactly this failure when forced; on a Linux runner 95 of 2,543,745 ports matched. The forwarder now takes a port that is free for both, and the test names its ports if it fails there again. The transport is unchanged. |
 | 2026-12-27T17:17:54+10:00 | PERF-04 | Prioritize cancellation at a queued peer grant | Repeated stop events accumulate in an atomic phase, with H2 inspection only for queued H2 callers. Two deterministic grant and shutdown races failed before the post-wait check and passed with it. Four H2/H3 cases each exercise 65 waiting and 65 canceled callers. The transport suite passed 265 cases with 6 ignored. In isolated release measurements, checkout futures fell from 736 to 664 bytes. Parked grants saved about 300 instructions each. Immediate checkout used about 20 additional instructions and 23 fewer cycles. No application rate claim. |
 | 2026-12-27T17:25:55+10:00 | PERF-08 | Move a retired unpromoted value to its last cache reader | A completed coalesced hit may move out only with exclusive access to the old generation. The unpromoted single-reader path saved one allocation and 24 bytes on both 64 B and 16 KiB Redis hits. Two-reader lookups added about 63 instructions per pair. The paired Redis fixture preserved counts and expiries, including the coalesced case. All four opt-in live cache cases passed on isolated Redis. |
+| 2026-12-27T17:25:56+10:00 | PERF-05 | Check self-wakes under 512 cancellations | A paused-clock test queues 512 requests, cancels the wave, and releases the ordered head reply alongside the elapsed deadlines. Every retirement turn needs a real wake while credits remain held. The retired reply drains before the next caller receives its own reply. All 135 Twin unit tests and both opt-in live Redis cases passed. |
