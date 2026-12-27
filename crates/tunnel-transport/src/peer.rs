@@ -3245,6 +3245,9 @@ struct PeerPool {
     connections: HashMap<PeerDestination, Arc<ClientConnection>>,
     /// One slot per admitted destination; see [`DialSlot`].
     dials: HashMap<PeerDestination, DialSlot>,
+    /// Only Dialing slots have an outcome to poll. The actor owns every
+    /// transition, including a cancelled turn immediately granted again.
+    active_dials: usize,
     /// Connections established under a superseded local peer identity that
     /// still carry in-flight streams.  Bounded by
     /// [`MAX_ROTATION_DRAINING_CONNECTIONS`]; each is closed when its streams
@@ -3280,6 +3283,7 @@ impl PeerPool {
             cancel,
             connections: HashMap::new(),
             dials: HashMap::new(),
+            active_dials: 0,
             draining: Vec::new(),
             draining_view,
         }
@@ -3569,7 +3573,10 @@ impl PeerPool {
     /// pooled either, nor remembered as a carrier that works.
     fn finish_turn(&mut self, destination: PeerDestination, outcome: Option<DialOutcome>) {
         let waiters = match self.dials.remove(&destination) {
-            Some(DialSlot::Dialing { waiters, .. }) => waiters,
+            Some(DialSlot::Dialing { waiters, .. }) => {
+                self.active_dials -= 1;
+                waiters
+            }
             Some(DialSlot::Idle) | None => std::collections::VecDeque::new(),
         };
         let mut connected = false;
@@ -3609,14 +3616,7 @@ impl PeerPool {
                 Served::Reused => retain = true,
                 Served::TurnAbandoned => retain = false,
                 Served::TurnGranted(outcome) => {
-                    self.dials.insert(
-                        destination,
-                        DialSlot::Dialing {
-                            outcome,
-                            waiters,
-                            changed: None,
-                        },
-                    );
+                    self.start_turn(destination, outcome, waiters);
                     return;
                 }
             }
@@ -3626,6 +3626,24 @@ impl PeerPool {
         } else if !indexed {
             self.dials.insert(destination, DialSlot::Idle);
         }
+    }
+
+    fn start_turn(
+        &mut self,
+        destination: PeerDestination,
+        outcome: oneshot::Receiver<DialOutcome>,
+        waiters: std::collections::VecDeque<CheckoutWaiter>,
+    ) {
+        let previous = self.dials.insert(
+            destination,
+            DialSlot::Dialing {
+                outcome,
+                waiters,
+                changed: None,
+            },
+        );
+        debug_assert!(matches!(previous, None | Some(DialSlot::Idle)));
+        self.active_dials += 1;
     }
 
     /// Decide one checkout against the pooled connection for its destination.
@@ -3867,6 +3885,11 @@ impl PeerPool {
     /// out.
     async fn turn_ended(&mut self) -> (PeerDestination, Option<DialOutcome>) {
         std::future::poll_fn(|context| {
+            // The command arm can start a dial. The actor then creates a
+            // fresh turn_ended future before polling the next command.
+            if self.active_dials == 0 {
+                return std::task::Poll::Pending;
+            }
             for (destination, slot) in &mut self.dials {
                 if let DialSlot::Dialing { outcome, .. } = slot
                     && let std::task::Poll::Ready(result) = Pin::new(outcome).poll(context)
@@ -6566,13 +6589,8 @@ mod tests {
                         reply: oneshot::channel().0,
                     })
                     .collect();
-                let full = DialSlot::Dialing {
-                    outcome,
-                    waiters,
-                    changed: None,
-                };
                 let to = PeerDestination { link, ..to.clone() };
-                pool.dials.insert(to, full);
+                pool.start_turn(to, outcome, waiters);
             }
             steps::take();
             let found = pool.link_with_room(&to);
@@ -6818,6 +6836,96 @@ mod tests {
             .await
             .expect("a dial turn ended");
         pool.finish_turn(destination, outcome);
+    }
+
+    fn assert_active_dials(pool: &PeerPool, expected: usize) {
+        assert_eq!(pool.active_dials, expected);
+        assert_eq!(
+            pool.dials
+                .values()
+                .filter(|s| matches!(s, DialSlot::Dialing { .. }))
+                .count(),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn dial_pool_counts_regrants_beside_other_destinations() {
+        let mut pool = dial_pool(4);
+        let a = PeerDestination::new("127.0.0.1:1".parse().unwrap(), "peer.test");
+        let b = PeerDestination::new("127.0.0.1:2".parse().unwrap(), "peer.test");
+        let idle = PeerDestination::new("127.0.0.1:3".parse().unwrap(), "peer.test");
+        pool.dials.insert(idle, DialSlot::Idle);
+        assert_active_dials(&pool, 0);
+        let turn = granted_turn(&mut checkout(&mut pool, &a)).unwrap();
+        let other = granted_turn(&mut checkout(&mut pool, &b)).unwrap();
+        drop(checkout(&mut pool, &a));
+        let mut replacement = checkout(&mut pool, &a);
+        assert_active_dials(&pool, 2);
+        drop(turn);
+        observe_ended_turn(&mut pool).await;
+        let successor = granted_turn(&mut replacement).unwrap();
+        assert_active_dials(&pool, 2);
+        drop(other);
+        observe_ended_turn(&mut pool).await;
+        assert_active_dials(&pool, 1);
+        drop(successor);
+        observe_ended_turn(&mut pool).await;
+        assert_active_dials(&pool, 0);
+        assert_eq!(pool.dials.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dial_pool_shutdown_keeps_outstanding_turns_observable() {
+        let mut pool = dial_pool(2);
+        let to = PeerDestination::new("127.0.0.1:1".parse().unwrap(), "peer.test");
+        let turn = granted_turn(&mut checkout(&mut pool, &to)).unwrap();
+        drop(checkout(&mut pool, &to));
+        let (reply, mut ack) = oneshot::channel();
+        pool.handle(PoolCommand::BeginShutdown { reply });
+        assert!(ack.try_recv().unwrap().is_empty());
+        assert!(pool.cancel.is_cancelled());
+        let (reply, mut ack) = oneshot::channel();
+        pool.handle(PoolCommand::Clear { reply });
+        ack.try_recv().unwrap();
+        assert_active_dials(&pool, 1);
+        drop(turn);
+        observe_ended_turn(&mut pool).await;
+        assert_active_dials(&pool, 0);
+        assert!(pool.dials.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dial_pool_actor_rearms_when_an_idle_command_grants_a_turn() {
+        timeout(Duration::from_secs(5), async {
+            let (tx, rx) = mpsc::channel(4);
+            let actor = tokio::spawn(run_peer_pool(rx, dial_pool(1)));
+            for port in 1..=16 {
+                let (reply, answer) = oneshot::channel();
+                assert!(
+                    tx.send(PoolCommand::Checkout {
+                        destination: PeerDestination::new(
+                            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                            "peer.test"
+                        ),
+                        spread: false,
+                        pins: SharedPeerPins::empty().snapshot(),
+                        local_identity: None,
+                        reply,
+                    })
+                    .await
+                    .is_ok()
+                );
+                let Ok(Ok(Checkout::Dial { turn, .. })) = answer.await else {
+                    panic!("ended turn must be processed before the next checkout");
+                };
+                drop(turn);
+            }
+            drop(tx);
+            actor.await.unwrap();
+        })
+        .await
+        .expect("actor stranded a turn after an idle poll");
     }
 
     #[tokio::test]
@@ -7168,6 +7276,41 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_full_dial_watches_every_new_arrival_after_compaction() {
+        let to = PeerDestination::new("127.0.0.1:1".parse().unwrap(), "peer.test");
+        for cancelled in 0..3 {
+            let mut pool = dial_pool(1);
+            pool.limits.max_connections = 1;
+            pool.limits.max_streams_per_connection = 8;
+            let mut first = checkout(&mut pool, &to);
+            let owner = granted_turn(&mut first).unwrap();
+            let mut old = (0..6).map(|_| checkout(&mut pool, &to)).collect::<Vec<_>>();
+            pool.prepare_links(&to);
+            assert_eq!(pool.link_with_room(&to), None);
+            // Internal holes survive trimming at the ends. Three arrivals
+            // then force a stable compaction before the next full check.
+            for i in [4, 2, 1] {
+                drop(old.remove(i));
+            }
+            let mut added = (0..3).map(|_| checkout(&mut pool, &to)).collect::<Vec<_>>();
+            pool.prepare_links(&to);
+            assert_eq!(pool.link_with_room(&to), None);
+            // A watcher installed only on the last addition misses this
+            // cancellation for either of the two earlier arrivals.
+            drop(added.remove(cancelled));
+            pool.prepare_links(&to);
+            assert_eq!(pool.link_with_room(&to), Some(0));
+            drop(owner);
+            for mut receiver in old.into_iter().chain(added) {
+                observe_ended_turn(&mut pool).await;
+                drop(granted_turn(&mut receiver).unwrap());
+            }
+            observe_ended_turn(&mut pool).await;
+            assert!(pool.dials.is_empty());
+        }
     }
 
     #[tokio::test]
