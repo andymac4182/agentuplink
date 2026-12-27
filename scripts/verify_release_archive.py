@@ -28,8 +28,9 @@ prints, not left to a reader to infer:
                so every probe below is a native execution
   notices      `notices/dependencies.json` is complete enough to be real and
                every third-party crate either ships licence text or is listed
-  assets       `tunnel-deadman` resolves beside the client and *runs* as the
-               sentinel; every example the shipped documents name is present
+  assets       `tunnel-deadman` resolves beside the client and passes the
+               usage probes (also --pin at EOF in the glibc trial).
+               Every example the shipped documents name is present
                (M6-C102); every relative link in the shipped documents resolves
   cli          help, version, every subcommand's `--help` (D6), `config check`
                on the shipped client example, and (Unix) the relay's help and
@@ -40,7 +41,8 @@ prints, not left to a reader to infer:
                PE import table)
   glibc        (--check-glibc-2-28 only) on Linux, compare the ELF version
                requirements with objdump's undefined dynamic symbols and
-               refuse imports newer than the npm addons' baseline (E1-81)
+               refuse imports newer than the npm addons' baseline. Check
+               the loader, library names and embedded search paths (E1-81)
   signature    (macOS) what README.txt says of the programs' signatures is so.
                With `--macos-team`, every program is signed with that team's
                Developer ID, with the hardened runtime and Apple's timestamp,
@@ -298,19 +300,38 @@ def check_notices(root: Path) -> Result:
     return result
 
 
-def check_assets(root: Path, target: str, work: Path) -> Result:
-    sentinel = root / "bin" / exe(target, "tunnel-deadman")
+def check_sentinel(sentinel: Path, work: Path, *, glibc_trial: bool = False) -> Result:
+    """Probe usage and, in the Linux trial, pin mode without watching a PID."""
     if not sentinel.is_file():
         return fail("assets", "sentinel-missing", "no tunnel-deadman beside the client")
-    for args, label in (([], "no argument"), (["not-a-pid"], "a non-numeric leader")):
+    env = stranger_env(work)
+    probes = [([], "no argument", 2), (["not-a-pid"], "a non-numeric leader", 2)]
+    summary = "sentinel beside the client exits 2 on both usage probes"
+    if glibc_trial:
+        # tunnel-authority also returns 2 on both usage probes. A real pin
+        # exits successfully at EOF without signalling a process group.
+        env["LD_BIND_NOW"] = "1"
+        probes.append((["--pin"], "--pin at EOF", 0))
+        summary += " and 0 on --pin at EOF"
+    for args, label, expected in probes:
         try:
-            completed = subprocess.run([str(sentinel), *args], cwd=work, env=stranger_env(work),
+            completed = subprocess.run([str(sentinel), *args], cwd=work, env=env,
                                        stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False)
         except OSError as error:
             return fail("assets", "sentinel-not-executable", f"tunnel-deadman ({label}) could not run: {error}")
-        if completed.returncode != 2:
-            return fail("assets", "sentinel-not-the-sentinel",
-                        f"tunnel-deadman answered {label} with exit {completed.returncode}, not 2")
+        except subprocess.TimeoutExpired:
+            return fail("assets", "sentinel-timeout", f"tunnel-deadman ({label}) did not exit")
+        if completed.returncode != expected:
+            witness = "sentinel-pin" if args == ["--pin"] else "sentinel-not-the-sentinel"
+            return fail("assets", witness,
+                        f"tunnel-deadman answered {label} with exit {completed.returncode}, not {expected}")
+    return Result("assets", True, summary)
+
+
+def check_assets(root: Path, target: str, work: Path, *, glibc_trial: bool = False) -> Result:
+    sentinel = check_sentinel(root / "bin" / exe(target, "tunnel-deadman"), work, glibc_trial=glibc_trial)
+    if not sentinel.ok:
+        return sentinel
     texts = [path.read_bytes().decode("utf-8") for path in sorted((root / "docs").rglob("*.md"))]
     if not texts:
         return fail("assets", "guide-missing", "no documents in docs/")
@@ -328,7 +349,7 @@ def check_assets(root: Path, target: str, work: Path) -> Result:
     dangling = unresolved_links(root)
     if dangling:
         return fail("assets", "doc-link-unresolved", f"{len(dangling)} shipped links resolve to nothing: {dangling[:3]}")
-    return Result("assets", True, f"sentinel beside the client exits 2 on both usage probes; "
+    return Result("assets", True, f"{sentinel.summary}; "
                                   f"{len(named)} example paths named by {len(texts)} shipped documents, "
                                   f"every one required here present; every relative link resolves")
 
@@ -438,27 +459,56 @@ def elf_sections(data: bytes) -> list[tuple]:
     return [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize) for i in range(shnum)]
 
 
-def elf_needed(path: Path) -> list[str]:
-    data = path.read_bytes()
+def elf_dynamic(data: bytes) -> tuple[list[str], bool]:
+    """Return the required shared objects and whether a search path is embedded."""
     sections = elf_sections(data)
     dynamic = [s for s in sections if s[1] == 6]  # SHT_DYNAMIC
     if not dynamic:
-        return []
+        return [], False
     _, _, _, _, offset, size, link, _, _, entsize = dynamic[0]
     strtab = sections[link]
     names = []
+    search_path = False
     for index in range(size // entsize):
         tag, value = struct.unpack_from("<qQ", data, offset + index * entsize)
         if tag == 0:
             break
+        if tag in (15, 29):  # DT_RPATH, DT_RUNPATH
+            search_path = True
         if tag == 1:  # DT_NEEDED
             start = strtab[4] + value
             names.append(data[start:data.index(b"\0", start)].decode())
-    return names
+    return names, search_path
+
+
+def elf_needed(path: Path) -> list[str]:
+    return elf_dynamic(path.read_bytes())[0]
 
 
 GLIBC_FLOOR = (2, 28)
 GLIBC_TARGETS = tuple(t for t in BUILT_TARGETS if t.endswith("-unknown-linux-gnu"))
+GLIBC_LOADERS = {"aarch64": "/lib/ld-linux-aarch64.so.1", "x86_64": "/lib64/ld-linux-x86-64.so.2"}
+# The same runtime libraries as the addon job, plus the target's own loader.
+GLIBC_LIBRARIES = {"libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1", "libgcc_s.so.1"}
+
+
+def elf_interpreter(data: bytes) -> str:
+    """Read the single ELF64 PT_INTERP path that the kernel will use."""
+    offset, = struct.unpack_from("<Q", data, 0x20)
+    size, count = struct.unpack_from("<HH", data, 0x36)
+    if size != 56 or offset + size * count > len(data):
+        raise ValueError("invalid program headers")
+    paths = []
+    for index in range(count):
+        kind, _, start, _, _, length, _, _ = struct.unpack_from("<IIQQQQQQ", data, offset + size * index)
+        if kind == 3:  # PT_INTERP
+            path = data[start:start + length]
+            if len(path) != length or not path.endswith(b"\0") or b"\0" in path[:-1]:
+                raise ValueError("invalid interpreter path")
+            paths.append(path[:-1].decode("ascii"))
+    if len(paths) != 1:
+        raise ValueError("expected one interpreter")
+    return paths[0]
 
 
 def glibc_version(name: str) -> tuple[int, ...]:
@@ -529,6 +579,8 @@ def check_glibc(root: Path, target: str) -> Result:
     """Local E1-81 trial. The normal release verifier needs no binutils."""
     if target not in GLIBC_TARGETS:
         return fail("glibc", "glibc-target", "the glibc trial requires a GNU/Linux release target")
+    loader = GLIBC_LOADERS[target_os_arch(target)[1]]
+    allowed = GLIBC_LIBRARIES | {PurePosixPath(loader).name}
     notes = []
     for name in binaries_for(target):
         binary = root / "bin" / name
@@ -538,10 +590,6 @@ def check_glibc(root: Path, target: str) -> Result:
             return fail("glibc", "glibc-unreadable", f"invalid ELF version requirements in bin/{name}")
         if not versions:
             return fail("glibc", "no-glibc-versions-read", f"no glibc versions in bin/{name}")
-        newest = max(versions)
-        dotted = ".".join(map(str, newest))
-        if newest > GLIBC_FLOOR:
-            return fail("glibc", "glibc-too-new", f"bin/{name} needs glibc {dotted}, above 2.28")
         try:
             imports = objdump_glibc_versions(binary)
         except (OSError, subprocess.SubprocessError, ValueError):
@@ -549,7 +597,27 @@ def check_glibc(root: Path, target: str) -> Result:
         if imports != versions:
             return fail("glibc", "glibc-disagreement",
                         f"bin/{name} ELF version requirements and objdump -T imports disagree")
-        notes.append(f"bin/{name} newest GLIBC_{dotted}, {len(versions)} distinct versions")
+        newest = max(versions)
+        dotted = ".".join(map(str, newest))
+        if newest > GLIBC_FLOOR:
+            return fail("glibc", "glibc-too-new", f"bin/{name} needs glibc {dotted}, above 2.28")
+        try:
+            data = binary.read_bytes()
+            interpreter = elf_interpreter(data)
+            needed, search_path = elf_dynamic(data)
+        except (OSError, ValueError, IndexError, struct.error, ZeroDivisionError):
+            return fail("glibc", "runtime-unreadable", f"invalid runtime headers in bin/{name}")
+        if interpreter != loader:
+            return fail("glibc", "wrong-loader", f"bin/{name} must use {loader}")
+        if search_path:
+            return fail("glibc", "runtime-search-path", f"bin/{name} embeds RPATH or RUNPATH")
+        if not needed:
+            return fail("glibc", "runtime-libraries", f"no shared libraries found in bin/{name}")
+        unsupported = sorted(set(needed) - allowed)
+        if unsupported:
+            return fail("glibc", "runtime-libraries", f"bin/{name} needs unsupported libraries {unsupported}")
+        notes.append(f"bin/{name} newest GLIBC_{dotted}, {len(versions)} distinct versions, "
+                     f"loader {loader}, needs {', '.join(needed)}")
     return Result("glibc", True, f"{len(notes)} binaries within glibc 2.28 by both readers", notes=notes)
 
 
@@ -690,7 +758,7 @@ def run_checks(root: Path, archive: Path, checksum: Path, target: str, sha: str 
         if glibc_trial and not targets.ok:
             return results
         results.append(check_notices(root))
-        results.append(check_assets(root, target, work))
+        results.append(check_assets(root, target, work, glibc_trial=glibc_trial))
         if targets.ok:
             results.append(check_cli(root, target, work))
         results.append(check_portability(root, target))
@@ -798,6 +866,13 @@ def controls(root: Path, archive: Path, checksum: Path, target: str,
         return check_assets(copy, target, tmp)
     expect("sentinel replaced by a program exiting 0", "sentinel-not-the-sentinel", sentinel_decoy)
 
+    if glibc_trial and "tunnel-authority" in binaries_for(target):
+        def authority_as_sentinel(tmp):
+            copy = _copy(root, tmp)
+            shutil.copy2(copy / "bin" / "tunnel-authority", copy / "bin" / "tunnel-deadman")
+            return check_assets(copy, target, tmp, glibc_trial=True)
+        expect("authority substituted for the sentinel (E1-81)", "sentinel-pin", authority_as_sentinel)
+
     def example_removed(tmp):
         copy = _copy(root, tmp)
         (copy / "examples" / "m1-client.toml").unlink()
@@ -884,7 +959,7 @@ def main() -> int:
                         help="the Apple team that must have signed the programs; empty for an unsigned release")
     parser.add_argument("--self-test", action="store_true", help="also run the planted-defect controls")
     parser.add_argument("--check-glibc-2-28", action="store_true", dest="glibc_trial",
-                        help="local Linux trial only: check version needs and objdump -T imports against 2.28")
+                        help="check glibc 2.28 imports, loader, libraries and sentinel pin mode in a local Linux trial")
     args = parser.parse_args()
     if args.glibc_trial and args.target not in GLIBC_TARGETS:
         parser.error("--check-glibc-2-28 requires a GNU/Linux release target")

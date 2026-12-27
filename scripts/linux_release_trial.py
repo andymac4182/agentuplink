@@ -150,9 +150,11 @@ def require_runtime(target):
 
 
 def build_command(target):
-    packages = [arg for name in pack.binaries_for(target) for arg in ("-p", name)]
+    # Each released executable has a package of the same name. Avoid
+    # picking up unrelated bin targets if a package adds a local helper.
+    selected = [arg for name in pack.binaries_for(target) for arg in ("-p", name, "--bin", name)]
     return ["cargo", "build", "--release", "--locked", "--offline", "--jobs", "2", "--target", target,
-            *packages, "--features", "tunnel-exit-node/masque", "--bins"]
+            *selected, "--features", "tunnel-exit-node/masque"]
 
 
 def build(target, sha):
@@ -176,26 +178,33 @@ def build(target, sha):
     print(archive.with_name(archive.name + ".sha256").read_text().strip(), flush=True)
 
 
-def installed_probes(unpacked, work, sha):
+def installed_probes(unpacked, work, target, sha):
     """Exercise a bin-only installation away from the archive with eager binding."""
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
-    probes = (
-        ("tunnel-exit-node", "--version", 0, f"tunnel-exit-node {version}"),
-        ("tunnel-deadman", "not-a-pid", 2, None),
-        ("tunnel-relay", "--version", 0, f"tunnel-relay {version} commit={sha}"),
-        ("tunnel-authority", "--help", 0, None),
-    )
+    probes = {
+        "tunnel-exit-node": ("--version", f"tunnel-exit-node {version}"),
+        "tunnel-relay": ("--version", f"tunnel-relay {version} commit={sha}"),
+        "tunnel-authority": ("--help", None),
+    }
+    names = pack.binaries_for(target)
     directory = work / "install" / "bin"
     directory.mkdir(parents=True)
-    for name, *_ in probes:
+    for name in names:
         shutil.copy2(unpacked / "bin" / name, directory / name)
-    for name, arg, status, expected in probes:
+    for name in names:
+        if name == "tunnel-deadman":
+            sentinel = verify.check_sentinel(directory / name, work, glibc_trial=True)
+            if not sentinel.ok:
+                raise ValueError(f"installed {sentinel.render()}")
+            print(f"installed {name} {sentinel.summary}, LD_BIND_NOW=1")
+            continue
+        arg, expected = probes[name]
         result = subprocess.run([str(directory / name), arg], cwd=work, stdin=subprocess.DEVNULL,
                                 capture_output=True, text=True, timeout=30,
                                 env={**verify.stranger_env(work), "LD_BIND_NOW": "1"})
-        if result.returncode != status or (expected and result.stdout.strip() != expected):
+        if result.returncode != 0 or (expected and result.stdout.strip() != expected):
             raise ValueError(f"installed {name} {arg} failed its runtime or identity check")
-        print(f"installed {name} {arg} exit {status}, LD_BIND_NOW=1")
+        print(f"installed {name} {arg} exit 0, LD_BIND_NOW=1" + (f", matched {expected}" if expected else ""))
 
 
 def verify_install(target, sha):
@@ -211,7 +220,7 @@ def verify_install(target, sha):
         verify.unpack(archive, unpacked)
         if pack.GLIBC_TRIAL_NOTE not in (unpacked / "README.txt").read_text():
             raise ValueError("missing local trial label")
-        installed_probes(unpacked, work, sha)
+        installed_probes(unpacked, work, target, sha)
 
 
 def main():

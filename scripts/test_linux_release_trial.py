@@ -77,9 +77,34 @@ class TrialTests(unittest.TestCase):
             cargo = trial.build_command(target)
             self.assertEqual(cargo[:5], ["cargo", "build", "--release", "--locked", "--offline"])
             self.assertEqual(cargo[cargo.index("--target") + 1], target)
-            self.assertEqual([cargo[i + 1] for i, x in enumerate(cargo) if x == "-p"],
-                             list(trial.pack.BINARIES))
-            self.assertEqual(cargo[-3:], ["--features", "tunnel-exit-node/masque", "--bins"])
+            for selector in ("-p", "--bin"):
+                self.assertEqual([cargo[i + 1] for i, x in enumerate(cargo) if x == selector],
+                                 list(trial.pack.BINARIES))
+            self.assertFalse({"--bins", "--workspace", "--all-targets"}.intersection(cargo))
+            self.assertEqual(cargo[-2:], ["--features", "tunnel-exit-node/masque"])
+
+    def test_build_and_install_follow_only_the_requested_binary_set(self):
+        # A narrower package selection must not compile, copy or probe a
+        # sibling binary. No extra executables are present in this fixture.
+        names = ("tunnel-exit-node", "tunnel-deadman")
+        src = self.root / "unpacked" / "bin"
+        src.mkdir(parents=True)
+        for name in names:
+            (src / name).write_text("synthetic")
+        with (patch.object(trial.pack, "binaries_for", return_value=names),
+              patch.object(trial.verify, "check_sentinel", return_value=trial.verify.Result("assets", True)) as pin,
+              patch.object(trial.subprocess, "run") as run, redirect_stdout(io.StringIO())):
+            command = trial.build_command(ARM)
+            self.assertEqual(command[command.index("-p"):command.index("--features")],
+                             ["-p", names[0], "--bin", names[0], "-p", names[1], "--bin", names[1]])
+            version = tomllib.loads((trial.ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+            run.return_value = subprocess.CompletedProcess([], 0, f"tunnel-exit-node {version}", "")
+            trial.installed_probes(src.parent, self.root, ARM, SHA)
+            install = self.root / "install" / "bin"
+            self.assertEqual({p.name for p in install.iterdir()}, set(names))
+            pin.assert_called_once_with(install / "tunnel-deadman", self.root, glibc_trial=True)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0], [str(install / "tunnel-exit-node"), "--version"])
 
     def test_runtime_requires_exact_architecture_and_glibc(self):
         with (patch.object(trial.verify, "host_os_arch", return_value=("linux", "aarch64")) as host,
@@ -139,28 +164,37 @@ class TrialTests(unittest.TestCase):
         for name in trial.pack.BINARIES:
             (src / name).write_text("synthetic")
         version = tomllib.loads((trial.ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
-        for case, commit, sentinel in (("ok", SHA, 2), ("wrong-commit", SHA + "-local", 2), ("bad-sentinel", SHA, 0)):
+        for case, commit in (("ok", SHA), ("wrong-commit", SHA + "-local"),
+                             ("bad-usage", SHA), ("authority-as-sentinel", SHA)):
             work = self.root / case
 
             def probe(argv, **options):
-                binary, _ = argv
+                binary, *args = argv
                 self.assertEqual(Path(binary).parent, work / "install" / "bin")
                 self.assertEqual(options["cwd"], work)
                 self.assertEqual(options["env"]["LD_BIND_NOW"], "1")
                 self.assertNotIn("CARGO_HOME", options["env"])
+                self.assertEqual(options["stdin"], subprocess.DEVNULL)
                 name = Path(binary).name
-                status = sentinel if name == "tunnel-deadman" else 0
+                status = 0
+                if name == "tunnel-deadman" and case != "bad-usage":
+                    status = 0 if args == ["--pin"] and case != "authority-as-sentinel" else 2
                 line = f"{name} {version}" + (f" commit={commit}" if name == "tunnel-relay" else "")
                 return subprocess.CompletedProcess(argv, status, line, "")
 
             with (self.subTest(case=case), patch.object(trial.subprocess, "run", side_effect=probe) as run,
                   redirect_stdout(io.StringIO())):
                 if case == "ok":
-                    trial.installed_probes(src.parent, work, SHA)
-                    self.assertEqual(run.call_count, 4)
+                    trial.installed_probes(src.parent, work, ARM, SHA)
+                    self.assertEqual(run.call_count, 6)
+                    self.assertEqual([c.args[0][1:] for c in run.call_args_list
+                                      if Path(c.args[0][0]).name == "tunnel-deadman"],
+                                     [[], ["not-a-pid"], ["--pin"]])
                 else:
-                    with self.assertRaisesRegex(ValueError, "tunnel-relay" if sentinel == 2 else "tunnel-deadman"):
-                        trial.installed_probes(src.parent, work, SHA)
+                    want = {"wrong-commit": "tunnel-relay", "bad-usage": "sentinel-not-the-sentinel",
+                            "authority-as-sentinel": "sentinel-pin"}[case]
+                    with self.assertRaisesRegex(ValueError, want):
+                        trial.installed_probes(src.parent, work, ARM, SHA)
 
     def test_runtime_never_installs_after_failed_archive_verification(self):
         with (patch.object(trial, "require_runtime"), patch.object(Path, "glob", return_value=[Path("a.tar.gz")]),

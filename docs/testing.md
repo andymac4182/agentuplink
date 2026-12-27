@@ -3134,9 +3134,18 @@ Only the local trial passes `--check-glibc-2-28` to
 of the four unpacked programs it reads ELF version needs, checks the newest
 numeric glibc version and compares the complete set with the undefined
 dynamic symbols from GNU `objdump -T`. Empty, unrecognized or conflicting
-glibc requirements fail. The usual library allowlist still applies.
-With `--self-test` the trial also has to reject a newer version planted in
-a disposable copy of `tunnel-deadman`.
+glibc requirements fail. The trial also checks the ELF interpreter
+(`/lib/ld-linux-aarch64.so.1` or `/lib64/ld-linux-x86-64.so.2`), requires
+exact shared library names from the addon allowlist or the target's own
+loader, and rejects embedded `RPATH` and `RUNPATH` entries.
+
+In both the archive and the separate install, `tunnel-deadman` must exit
+2 with no arguments and with a nonnumeric PID, then exit 0 on `--pin` with
+stdin at EOF. The two usage probes alone also accept `tunnel-authority`.
+With `--self-test` the trial must reject a disposable copy with the authority
+in place of the sentinel specifically on the pin probe. A second copy
+with a newer glibc requirement planted in the sentinel must fail the
+version check.
 
 ### Preflight without a build
 
@@ -3146,14 +3155,16 @@ From the checkout, using Python 3.12 or newer, run
 python3 -B scripts/test_package_release.py
 python3 -B scripts/test_verify_release_archive.py
 python3 -B scripts/test_linux_release_trial.py
-python3 -B scripts/linux_release_trial.py
 ```
 
 The [ELF fixtures](../scripts/test_verify_release_archive.py) cover both
-architectures, malformed input, the 2.28 boundary, reader failures and the
-default path. [Runner tests](../scripts/test_linux_release_trial.py) simulate
-the build, verification failure, cleanup and installed CLI probes.
-The [preflight](../scripts/linux_release_trial.py) only inspects local files,
+architectures, malformed input, the 2.28 boundary, reader failures, loaders,
+library names, search paths and the default path. POSIX shell stand-ins
+exercise the sentinel substitution. [Runner tests](../scripts/test_linux_release_trial.py)
+simulate the build, verification failure, cleanup and installed CLI probes.
+These tests need neither Docker nor a compiler.
+
+The separate [preflight](../scripts/linux_release_trial.py) below inspects local files,
 the local Docker engine and its image cache. Exit 2 means inputs are missing.
 Exit 0 means the inputs were found. Neither result verifies an archive.
 
@@ -3190,23 +3201,31 @@ Only `--run` starts containers. The two phases use `--rm --pull=never
 --network=none` and check for glibc **exactly 2.28**. The build reads a
 snapshot from `git archive`, sets `AGENTUPLINK_BUILD_COMMIT` to that SHA
 and checks the Linux compiler and Cargo versions. It runs
-`cargo build --release --locked --offline` with two jobs, the four packages
-from `binaries_for`, the native target, `--features tunnel-exit-node/masque`
-and `--bins`. The normal packager writes the archive and checksum with a
+`cargo build --release --locked --offline` with two jobs, the native target
+and `--features tunnel-exit-node/masque`. Each name from `binaries_for`
+selects its package and executable with `-p NAME --bin NAME`. This excludes
+other binaries in those packages. The packager writes the archive and checksum with a
 local trial label in `README.txt`. The run number 1 is a format placeholder.
 
 The second container gets the archive and checksum, scripts and manifests
 read-only. It has no mounted Rust toolchain or target directory. Require
 all archive checks and applicable controls to pass, including the shipped
-config dry runs. A second unpack copies just the four executables to a
-fresh install prefix. With `LD_BIND_NOW=1` the exit must report its version,
+config dry runs. A second unpack copies just the selected executables to a
+fresh install prefix. With `LD_BIND_NOW=1` the client must report its version,
 the relay must also report the exact source SHA, the authority must answer
-`--help` and the sentinel must return 2 for a nonnumeric PID. No listener,
+`--help` and the sentinel must pass all three probes. No listener,
 Redis instance, publishing or hosted run is involved.
 
 Record the SHA, target, image digest, archive SHA-256, per-program glibc
-maxima, controls and install outcomes separately for each native run in
-[E1-81](tasks.md). Capture output outside the checkout. The runner uses a
+maxima, loaders, libraries, control results, installed CLI outcomes and
+relay commit separately for each native run in [E1-81](tasks.md). Record
+missing prerequisites, compilation failures and reader disagreements
+separately from a demonstrated runtime incompatibility. Both containers
+use the same manylinux image. Before claiming wider compatibility, repeat
+the install and startup probes on a clean glibc 2.28 runtime without the
+manylinux build tools.
+
+Capture output outside the checkout. The runner uses a
 unique temporary directory under `/private/tmp` on macOS or `/tmp` on Linux.
 It runs `cargo clean --locked --offline --target-dir` on its own target
 after the last stage and removes its scratch files, including the archive.

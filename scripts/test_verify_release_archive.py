@@ -5,6 +5,7 @@ release workflow's `verify` job with `--self-test`; these cover the parsers
 and refusals that must behave the same on every host.
 """
 import io
+import os
 import struct
 import subprocess
 import tarfile
@@ -25,8 +26,8 @@ def elf(machine: int) -> bytes:
     return bytes(header)
 
 
-def elf_needing(machine, *groups):
-    """ELF64 with DT_NEEDED and one version need per library."""
+def elf_needing(machine, *groups, interpreter=None, search_tag=None):
+    """ELF64 with a loader, DT_NEEDED and one version need per library."""
     strings = bytearray(b"\0GLIBC_9.99\0")  # unused, must not affect the maximum
     needs, dynamic = bytearray(), bytearray()
     for i, (library, versions) in enumerate(groups):
@@ -38,8 +39,18 @@ def elf_needing(machine, *groups):
             step = 16 if j + 1 < len(versions) else 0
             needs.extend(struct.pack("<IHHII", 0, 0, 2 + j, len(strings), step))
             strings.extend(version.encode() + b"\0")
+    if search_tag is not None:
+        dynamic.extend(struct.pack("<qQ", search_tag, 1))
     dynamic.extend(bytes(16))
     data = bytearray(elf(machine)) + needs + strings + dynamic
+    if interpreter is None:
+        interpreter = {62: "/lib64/ld-linux-x86-64.so.2", 183: "/lib/ld-linux-aarch64.so.1"}[machine]
+    path = interpreter.encode() + b"\0"
+    start = len(data)
+    data.extend(path)
+    struct.pack_into("<Q", data, 0x20, len(data))
+    struct.pack_into("<HH", data, 0x36, 56, 1)
+    data.extend(struct.pack("<IIQQQQQQ", 3, 4, start, 0, 0, len(path), len(path), 1))
     struct.pack_into("<Q", data, 0x28, len(data))
     struct.pack_into("<HH", data, 0x3A, 64, 4)
     for row in ((0,) * 10, (0, 0x6FFFFFFE, 0, 0, 64, len(needs), 2, len(groups), 8, 0),
@@ -145,6 +156,43 @@ class VerifierTests(unittest.TestCase):
         for name in ("KERNEL32.dll", "ntdll.dll", "api-ms-win-crt-runtime-l1-1-0.dll"):
             self.assertFalse(v.WINDOWS_REDISTRIBUTABLE.match(name), name)
 
+    @unittest.skipUnless(os.name == "posix", "the stand-in programs use /bin/sh")
+    def test_trial_distinguishes_a_pin_from_authority_with_the_same_usage_status(self):
+        target = "aarch64-unknown-linux-gnu"
+        root = self.dir / "archive"
+        (root / "bin").mkdir(parents=True)
+        (root / "docs").mkdir()
+        (root / "docs/operator.md").write_text("# Guide\n")
+        sentinel = root / "bin/tunnel-deadman"
+        authority = root / "bin/tunnel-authority"
+        sentinel.write_text('#!/bin/sh\n[ "$1" = "--pin" ] || exit 2\nread -r line && exit 1\nexit 0\n')
+        authority.write_text("#!/bin/sh\nexit 2\n")
+        for executable in (sentinel, authority):
+            executable.chmod(0o755)
+
+        # Both negative usage probes accept this substitute. Only the
+        # trial's positive EOF probe distinguishes the two programs.
+        self.assertTrue(v.check_sentinel(authority, self.dir).ok)
+        self.assertTrue(v.check_assets(root, target, self.dir, glibc_trial=True).ok)
+        args = (root, self.dir / "x.tar.gz", self.dir / "x.sha256", target, {"sentinel-pin"})
+        self.assertEqual(v.controls(*args), [])
+        [(_, witness, passed, detail)] = v.controls(*args, glibc_trial=True)
+        self.assertEqual(witness, "sentinel-pin")
+        self.assertIs(passed, True, detail)
+        self.assertIn("--pin at EOF with exit 2", detail)
+        self.assertTrue(v.check_assets(root, target, self.dir, glibc_trial=True).ok)
+
+    def test_sentinel_timeout_cannot_satisfy_the_substitution_control(self):
+        path = self.write("tunnel-deadman", b"fixture")
+        usage = subprocess.CompletedProcess([], 2)
+        with patch.object(v.subprocess, "run", side_effect=[
+                usage, usage, subprocess.TimeoutExpired("--pin", 10)]) as run:
+            result = v.check_sentinel(path, self.dir, glibc_trial=True)
+        self.assertEqual(result.witness, "sentinel-timeout")
+        self.assertEqual(run.call_args.args[0], [str(path), "--pin"])
+        self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(run.call_args.kwargs["timeout"], 10)
+
     def test_glibc_version_needs_and_imports_for_both_linux_targets(self):
         binaries = self.dir / "bin"
         binaries.mkdir()
@@ -162,11 +210,21 @@ class VerifierTests(unittest.TestCase):
                 self.assertTrue(result.ok, result.render())
                 self.assertEqual(len(result.notes), 4)
                 self.assertTrue(all("GLIBC_2.28, 3 distinct versions" in note for note in result.notes))
+                self.assertTrue(all(v.GLIBC_LOADERS[arch] in note and "libgcc_s.so.1, libm.so.6, libc.so.6" in note
+                                    for note in result.notes))
                 self.assertEqual([call.args[0] for call in reader.call_args_list],
                                  [["objdump", "-T", str(binaries / n)] for n in v.binaries_for(target)])
                 for name, version in zip(v.binaries_for(target),
                                          ("2.29", "2.39", "2.28.1", "3.0"), strict=True):
                     (binaries / name).write_bytes(elf_needing(machine, ("libc.so.6", ["GLIBC_" + version])))
+                    # The first reader alone cannot establish incompatibility.
+                    reader.side_effect = None
+                    self.assertEqual(v.check_glibc(self.dir, target).witness, "glibc-disagreement")
+                    reader.side_effect = [
+                        subprocess.CompletedProcess([], 0, f"000 DF *UND* 000 (GLIBC_{version}) statx\n"
+                                                    if candidate == name else IMPORTS)
+                        for candidate in v.binaries_for(target)
+                    ]
                     verdict = v.check_glibc(self.dir, target)
                     self.assertEqual(verdict.witness, "glibc-too-new")
                     self.assertIn(name, verdict.summary)
@@ -202,6 +260,28 @@ class VerifierTests(unittest.TestCase):
                 reader.side_effect = failure
                 self.assertEqual(v.check_glibc(self.dir, target).witness, "objdump-failed")
 
+    def test_trial_checks_the_target_loader_and_runtime_even_when_symbol_versions_match(self):
+        target = "aarch64-unknown-linux-gnu"
+        (self.dir / "bin").mkdir()
+        binary = self.dir / "bin" / v.binaries_for(target)[0]
+        libc = ("libc.so.6", ["GLIBC_2.28"])
+        missing = elf_needing(183, libc)
+        struct.pack_into("<H", missing, 0x38, 0)
+        cases = [
+            (missing, "runtime-unreadable"),
+            (elf_needing(183, libc, interpreter="/lib64/ld-linux-x86-64.so.2"), "wrong-loader"),
+            (elf_needing(183, libc, interpreter="/opt/build/lib/ld-linux-aarch64.so.1"), "wrong-loader"),
+            (elf_needing(183, libc, search_tag=15), "runtime-search-path"),
+            (elf_needing(183, libc, search_tag=29), "runtime-search-path"),
+            (elf_needing(183, ("libc.so.7", ["GLIBC_2.28"])), "runtime-libraries"),
+            (elf_needing(183, libc, ("ld-linux-x86-64.so.2", ["GLIBC_2.17"])), "runtime-libraries"),
+        ]
+        for data, witness in cases:
+            binary.write_bytes(data)
+            with self.subTest(witness=witness), patch.object(
+                    v, "objdump_glibc_versions", return_value=v.elf_glibc_versions(binary)):
+                self.assertEqual(v.check_glibc(self.dir, target).witness, witness)
+
     def test_glibc_trial_is_opt_in_through_unpacking_and_the_control(self):
         from package_release import ROOT, package
         target = "aarch64-unknown-linux-gnu"
@@ -212,17 +292,19 @@ class VerifierTests(unittest.TestCase):
         archive = package(ROOT, target, "a" * 40, "123", self.dir / "dist", {"packages": []}, binaries)
         argv = ["verify", "--archive", str(archive), "--target", target]
         with (patch.object(v, "host_os_arch", return_value=("linux", "aarch64")),
-              patch.object(v, "check_assets", return_value=v.Result("assets", True)),
+              patch.object(v, "check_assets", return_value=v.Result("assets", True)) as assets,
               patch.object(v, "check_notices", return_value=v.Result("notices", True)),
               patch.object(v, "check_cli", return_value=v.Result("cli", True)),
               patch.object(v, "objdump_glibc_versions", return_value={(2, 28)}) as imports,
               redirect_stdout(io.StringIO()) as output):
             with patch("sys.argv", argv):
                 self.assertEqual(v.main(), 0)
+                self.assertFalse(assets.call_args.kwargs["glibc_trial"])
                 imports.assert_not_called()
                 self.assertNotIn("glibc:", output.getvalue())
             with patch("sys.argv", argv + ["--check-glibc-2-28"]):
                 self.assertEqual(v.main(), 0)
+                self.assertTrue(assets.call_args.kwargs["glibc_trial"])
                 self.assertIn("glibc: 4 binaries", output.getvalue())
                 imports.return_value = {(2, 39)}
                 self.assertEqual(v.main(), 1)
@@ -232,6 +314,7 @@ class VerifierTests(unittest.TestCase):
             v.unpack(archive, root)
             args = (root, archive, archive.with_name(archive.name + ".sha256"), target, {"glibc-too-new"})
             self.assertEqual(v.controls(*args), [])
+            imports.side_effect = lambda path: {(9, 28)} if b"GLIBC_9.28" in path.read_bytes() else {(2, 28)}
             [(_, witness, passed, detail)] = v.controls(*args, glibc_trial=True)
             self.assertEqual(witness, "glibc-too-new")
             self.assertIs(passed, True, detail)
