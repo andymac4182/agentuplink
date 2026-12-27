@@ -5,6 +5,8 @@
 #[path = "../../src/adapter.rs"]
 mod adapter;
 
+#[cfg(feature = "transport")]
+mod acl;
 mod collections;
 #[cfg(feature = "transport")]
 mod fields;
@@ -14,6 +16,7 @@ mod runtime;
 mod scan;
 mod scripts;
 mod server;
+mod setup;
 mod sorted;
 mod strings;
 mod transaction;
@@ -191,4 +194,21 @@ fn bytes(value: Value) -> Vec<u8> {
         panic!("expected a non-null bulk string");
     };
     values
+}
+
+#[cfg(feature = "transport")]
+fn field<'a>(map: &'a Value, key: &str) -> &'a Value {
+    let Array(entries) = map else {
+        panic!("expected field list")
+    };
+    let (pairs, rest) = entries.as_chunks::<2>();
+    assert!(rest.is_empty(), "odd field list");
+    let mut values = pairs
+        .iter()
+        .filter_map(|[name, value]| (*name == bulk(key)).then_some(value));
+    let value = values
+        .next()
+        .unwrap_or_else(|| panic!("missing field {key}"));
+    assert!(values.next().is_none(), "repeated field {key}");
+    value
 }

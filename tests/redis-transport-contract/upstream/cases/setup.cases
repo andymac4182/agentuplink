@@ -1,0 +1,87 @@
+[redis/tests/test_basic.rs]
+76 84 | setup::urls crate/a_url_is_read_whole_or_refused | - | Parse numeric port and database, reject missing scheme and unsupported Unix URLs. Twin takes an open stream.
+91 | - | = | Neither client owns a global certificate bundle to invalidate.
+117 148 | setup::acl_login setup::auth_answers | = | Named login on an isolated Redis and preserved WRONGPASS. Transport also checks ACL WHOAMI and full server detail. Twin returns codes only.
+685 | setup::server_info | = | INFO role is master, loading is zero and version is present. Twin allows INFO only during initialization.
+5871 5886 | setup::database | = | DB 5 isolated from DB 0 across connections. Out-of-range SELECT reports ERR. Transport also confirms CLIENT INFO.
+5902 5922 6002 | - setup::database | = | No public client-name or library-info setup option. Check refusal on shared lanes and unnamed CLIENT GETNAME on transport.
+5931 5939 | setup::roles | - | Inspect primary shape and replica address, port and offset before first sync with an owned primary. No ROLE in Twin.
+5957 | setup::stalled_setup crate/a_silent_server_costs_a_step_and_a_slow_one_the_budget | setup::stalled_setup | Hold the SELECT reply past the deadline with no server-wide sleep. Drop the unfinished connection. Twin covers setup after dial.
+6042 | setup::acl_login | = | A denied post-login PING must report NOPERM. No r2d2 wrapper.
+
+[redis/tests/test_async.rs]
+174 869 | setup::acl_login | = | Named login and rejected password, including the default account form. Only transport exposes WHOAMI.
+2179 | crate/certificate_user_and_fallback | - | Verified client certificate with SET and GET. Twin takes a stream and has no TLS handshake.
+2203 | crate/only_the_right_certificates_get_a_connection setup::database | - | Missing identity fails when required. Plain loopback succeeds without TLS. Twin does no TLS negotiation.
+2274 2291 | setup::database | = | Async initialization selects DB 5 and an invalid DB reports ERR before sharing.
+
+[redis/src/aio/connection.rs]
+237 253 | - setup::urls | - | No pluggable DNS resolver returning an empty address list. Transport rejects an empty host at parse time. Twin does no lookup.
+[redis/src/client.rs]
+47 | setup::database | = | Connect to an owned endpoint, initialize and verify with PING.
+98 | crate/only_the_right_certificates_get_a_connection | - | Caller supplies roots and client identity. No Twin TLS builder.
+740 | - setup::urls | - | Transport's host validator rejects a scoped IPv6 interface suffix. Twin takes an established stream.
+[redis/src/connection.rs]
+2682 | setup::auth_answers | = | WRONGPASS with and without detail and a different ERR. Transport retains exact detail and Twin projects the code.
+2705 | - setup::auth_answers | = | Neither retries without a user after a legacy AUTH arity error. Assert EOF after one attempt.
+2713 2740 2818 | setup::urls crate/a_url_is_read_whole_or_refused crate/only_the_right_certificates_get_a_connection | - | TCP and TLS schemes, IPv6, encoded credentials, malformed DB, host, UTF-8 and unsupported options. No protocol query in this URL dialect. Twin has no parser.
+2857 | - setup::urls | - | Unix socket URLs unsupported. Check explicit refusal on transport.
+2970 2986 | - setup::database | = | No automatic library metadata, skip flag or client version configuration.
+3015 | crate/only_the_right_certificates_get_a_connection | - | Connecting with TLS to an owned plaintext listener fails at the TLS stage. No TLS dialer in Twin.
+[redis/src/tls.rs]
+388 | - | = | No native certificate cache to populate or evict.
+[redis/tests/test_tls_cert_auth.rs]
+98 176 | crate/certificate_user_and_fallback | - | Same certificate common name before and after creating the limited ACL user. Check WHOAMI, SET, GET, denied DEL and retained data. Twin does not configure TLS or request ACL WHOAMI.
+
+[redis/src/auth.rs]
+70 | setup::urls setup::auth_answers crate/a_refusal_on_the_way_says_where_and_nothing_secret | - setup::auth_answers | Transport redacts both principal and password in Debug. No Twin credential object. Neither client logs failed AUTH arguments.
+[redis/src/commands/acl.rs]
+480 522 | - acl::selector acl::info | - | No Rule enum or selector quoting serializer. Test complete single-field selectors on transport only.
+561 | - acl::info | - | No redis-rs AclInfo conversion from a synthetic rule map. Verify real RESP2 ACL metadata on transport.
+609 627 | - acl::info | - | No typed rule Debug or mixed rule-list formatter. Transport checks its request diagnostic omits arguments.
+[redis/tests/test_acl.rs]
+62 69 77 118 | acl::catalogue | - | WHOAMI, nonempty help, category and command membership, default and explicit generated lengths. No Twin ACL commands.
+129 | acl::log | - | Two synthetic rejected logins, newest first, reason, count and reset. No Twin ACL LOG.
+164 194 | acl::selector | - | Allowed and denied DRYRUN, malformed selector as one argument leaves no user, valid Unicode key and exact denial messages. No Twin ACL commands.
+257 335 | acl::info | - | Check flags, command, channel and key patterns, nested selector, password field shape and actual login. No static password material. Twin cannot administer users.
+543 713 799 859 | - setup::acl_login | = | No streaming credential provider or token rotation. Static credentials and failed login tested separately.
+918 985 | - setup::acl_login | = | No shared provider or notification fan-out to connections and clients. Test two direct logins separately.
+1056 | setup::removed_user | = | Removing an owned user closes its socket. Verify terminal state and rejected new login. No automatic reauthentication.
+1139 | - | = | No recovery after an invalid provider update or automatic switch to another user.
+1195 1233 1263 1300 1342 1411 1457 | - | = | No provider-driven authentication, rotation, rejection handling or provider sharing over a cluster.
+[redis/examples/acl.rs]
+22 130 | acl::info | - setup::acl_login | Create, inspect and delete scoped users, command and channel rules. Twin can log in but cannot administer ACLs.
+
+[redis/src/auth_management.rs]
+163 172 | - | = | No token lifetime, refresh threshold or background rotation configuration.
+190 198 206 | - | = | No JWT claim parser or object-ID extraction, including malformed and missing claims.
+[redis/src/entra_id.rs]
+51 88 101 118 140 156 181 777 | - | = | No developer-tools, service principal or managed identity provider or retry policy. No external services used.
+795 840 1228 | - | = | No Entra scope validation or custom token audience.
+832 851 861 880 903 | - | = | No Entra PKCS12 credential container, base64 check, password setter or credential debug formatter.
+1084 1112 1139 | - | = | No background mock token exchange, retry loop or error distribution.
+1164 1195 1249 1305 | - | = | No provider subscribers, token updates, task cleanup or provider lifetime.
+[redis/tests/test_auth.rs]
+91 121 128 140 | - | = | Live Entra service principal and managed identities are outside both clients and the loopback-only fixture.
+199 214 222 235 | - | = | No clustered Entra client or hosted identity access.
+[redis/tests/test_credentials_provider_failures.rs]
+72 94 121 141 | - | = | No credential stream startup, provider error or provider EOF on direct or cluster clients.
+
+[redis-test/src/cluster.rs]
+196 | - | = | The fixture does not provision a Redis cluster or advertise cluster addresses.
+[redis-test/src/sentinel.rs]
+19 626 656 | - | = | No Sentinel process startup, invalid Sentinel configuration or replica discovery in the local fixture.
+[redis-test/src/server.rs]
+189 | setup::database | = | Launch a fresh Redis, use its endpoint and run commands on separate sockets.
+789 | - | = | The upstream server-command argument presence helper is internal to redis-test.
+[redis-test/src/test_context.rs]
+130 | setup::database | = | Build a fresh test context and verify the connection works on two databases.
+[redis-test/src/utils.rs]
+31 46 | - | = | No RedisServerCommand or CommandMultiArgs wrapper around process arguments.
+609 617 625 636 | - | = | No global cluster-bus port ranges or slot allocator. Each fixture reserves one ephemeral loopback port through the OS and checks its own child log.
+[redis-test/src/version.rs]
+358 363 | - setup::server_info | = | No macro for conditional runtime skips by server or module version. A missing command fails the explicit suite.
+421 431 441 451 461 471 481 491 515 | - | = | No AvailableComponents version constraint engine or conjunctive and disjunctive test prerequisites.
+554 564 574 584 594 608 622 | - setup::server_info | = | No compressed integer or suffixed component version parser. Verify the real server version separately.
+[redis-test/tests/test_version.rs]
+5 | setup::server_info | = | Check real INFO for Redis 6.0 or above and absence of a nonexistent component.

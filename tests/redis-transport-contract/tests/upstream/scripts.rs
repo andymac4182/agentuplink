@@ -170,3 +170,38 @@ async fn packed() {
     });
     assert_eq!(got, Ok(list(&["apple"])));
 }
+
+#[tokio::test]
+async fn two_keys() {
+    let server = Redis::start().await;
+    let lane = server.lane().await;
+    let script = Program(
+        "6219efc49b1d086b74666ee427488da27d87c338",
+        "for i=1,2 do redis.call('set',KEYS[i],ARGV[i]) end return redis.call('mget',unpack(KEYS))",
+    );
+    let keys = ["{pair}x", "{pair}y"];
+    assert_eq!(
+        script.invoke(&lane, &keys, &["left", "right"]).await,
+        Ok(list(&["left", "right"]))
+    );
+    assert_eq!(
+        raw(
+            &lane,
+            &[
+                b"EVAL",
+                script.1.as_bytes(),
+                b"2",
+                b"{pair}x",
+                b"{pair}y",
+                b"up",
+                b"down"
+            ]
+        )
+        .await,
+        Ok(list(&["up", "down"]))
+    );
+    assert_eq!(
+        run(&lane, "MGET {pair}y {pair}x").await,
+        list(&["down", "up"])
+    );
+}
