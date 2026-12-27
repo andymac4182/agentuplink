@@ -536,7 +536,6 @@ async fn restart_restores_fences_and_rejects_a_lower_membership_version() {
 /// relay that starts again while its records are still the ones it accepted.
 /// Whatever is wrong with that file, the fences alone decide, as before it.
 #[tokio::test]
-#[cfg(feature = "rolling-update")]
 async fn a_restart_takes_the_record_it_had_accepted_and_no_other() {
     let directory = TestDirectory::new();
     let beside = directory.path.join(format!(
@@ -562,22 +561,10 @@ async fn a_restart_takes_the_record_it_had_accepted_and_no_other() {
             let store = MembershipVersionStateStore::open(directory.state_path(), identity);
             Arc::new(store.expect("reopen durable state"))
         };
-        let sha256: [u8; 32] = Sha256::digest(&records[0].bytes).into();
         source.replace(records).await;
-        let runtime = build_runtime(&source, &authority, &issuer, Arc::clone(&store), BOOT_ID);
-        let started = runtime.bootstrap().await.map(|_| ());
-        // Nothing here can say that the thread behind the store has written, or
-        // had nothing to write, so give it a moment after the file is right.
-        for _ in 0..500 {
-            let digests = store.load_record_digests();
-            let saved = digests.records.get(NODE_ID).map(|digest| digest.sha256);
-            if started.is_err() || saved == Some(sha256) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        started
+        let runtime = build_runtime(&source, &authority, &issuer, store, BOOT_ID);
+        // Dropping the last store drains pending digests before the next open.
+        runtime.bootstrap().await.map(|_| ())
     };
     let conflicts = |started: Result<(), MembershipRuntimeError>, why: &str| {
         assert!(
@@ -611,6 +598,16 @@ async fn a_restart_takes_the_record_it_had_accepted_and_no_other() {
     );
 
     start(vec![older], true).await.expect("a first start");
+    if !cfg!(feature = "rolling-update") {
+        assert!(!beside.exists());
+        start(vec![accepted.clone()], false).await.expect("advance");
+        conflicts(
+            start(vec![accepted], false).await,
+            "default restart needs a newer publication",
+        );
+        assert!(!beside.exists());
+        return;
+    }
     let before = std::fs::read(&beside).expect("the digest of version 1");
     start(vec![accepted.clone()], false)
         .await

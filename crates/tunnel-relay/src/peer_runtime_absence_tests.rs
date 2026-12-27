@@ -258,7 +258,6 @@ async fn e1_14_stopped_peer_is_excused_only_while_its_beacon_is_gone() {
 /// asked once more, and this relay stays ready.  One whose process had
 /// answered before is not: it runs, and does not answer.
 #[tokio::test]
-#[cfg(feature = "rolling-update")]
 async fn m7_c262_a_peer_that_came_back_during_a_pass_is_asked_again() {
     let fixture = AbsenceFixture::ready().await;
     // One pass whose first question gets no answer; a later one would.
@@ -299,6 +298,11 @@ async fn m7_c262_a_peer_that_came_back_during_a_pass_is_asked_again() {
             Duration::from_secs(60),
         )
         .await;
+    if !crate::relay_beacon::ROLLING_UPDATE {
+        silent("a default build only probes once").await;
+        fixture.shutdown().await;
+        return;
+    }
     ask().await.expect("the second question is answered");
     assert_eq!(fixture.state(), PeerProbeState::Reachable);
     assert!(fixture.is_ready());

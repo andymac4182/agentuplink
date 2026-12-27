@@ -2039,7 +2039,6 @@ mod tests {
     /// Task row M7-C261: a restarted relay takes the record that it had
     /// accepted, and no other of the same version.
     #[test]
-    #[cfg(feature = "rolling-update")]
     fn a_restarted_verifier_knows_the_record_it_had_accepted() {
         let (issuer, _) = MembershipIssuer::generate("publisher-a").expect("issuer");
         let now = now();
@@ -2078,6 +2077,20 @@ mod tests {
         before.verify_membership(&accepted, now).expect("a record");
         let (versions, digests) = (before.version_state(), before.record_digests());
 
+        if !cfg!(feature = "rolling-update") {
+            assert!(digests.records.is_empty());
+            let mut saved = digests;
+            saved.records.insert(
+                "node-a".to_owned(),
+                MembershipRecordDigest {
+                    version: 2,
+                    sha256: sha256(&accepted),
+                },
+            );
+            let mut default_build = started(Some((versions, saved)));
+            assert!(conflicts(&mut default_build, &accepted));
+            return;
+        }
         let mut knows = started(Some((versions.clone(), digests.clone())));
         assert!(conflicts(&mut knows, &another));
         let again = knows.verify_membership(&accepted, now).expect("the same");
