@@ -2099,24 +2099,61 @@ impl PeerRuntime {
             .parse::<SocketAddr>()
             .map_err(|error| PeerRuntimeError::InvalidEndpoint(error.to_string()))?;
         let destination = PeerDestination::new(address, target.server_name());
+        // A silent primary does not imply that the chosen call path is lost.
+        // A fresh authenticated health response is still required. If the
+        // secondary itself stalls, leave the rest of this same deadline for
+        // the ordinary primary probe and its existing silence handling.
+        if self.chooses_transport() {
+            let until = expires_at.min(TokioInstant::now() + peer_choice::ANSWER);
+            if let Some(connection) = self.client.selected_call_connection(&destination) {
+                let result = self
+                    .probe_connection(&connection, target, until, opening)
+                    .await;
+                if result.is_err() {
+                    self.client
+                        .reject_selected_call(&destination, connection.incarnation());
+                }
+                if !matches!(result, Err(PeerRuntimeError::Transport(_)))
+                    || TokioInstant::now() >= expires_at
+                {
+                    return result;
+                }
+                *opening = false;
+            }
+        }
         let connection = timeout_at(expires_at, self.client.connect_past_silence(destination))
             .await
             .map_err(|_| PeerRuntimeError::Transport(PeerTransportError::Timeout))??;
-        let identity = connection.peer_identity();
-        let observed_spki = identity.spki_sha256().to_hex();
-        if !identity.role().is_peer()
-            || identity.role_id() != target.node_id()
-            || !target
-                .approved_spki_sha256()
-                .iter()
-                .any(|pin| pin == &observed_spki)
-        {
+        self.probe_connection(&connection, target, expires_at, opening)
+            .await
+    }
+
+    async fn probe_connection(
+        &self,
+        connection: &PeerConnectionHandle,
+        target: &PeerRouteTarget,
+        expires_at: TokioInstant,
+        opening: &mut bool,
+    ) -> Result<String, PeerRuntimeError> {
+        let Some(observed_spki) = Self::probe_identity(connection, target) else {
             let _ = timeout_at(expires_at, connection.shutdown()).await;
             return Err(PeerRuntimeError::PeerIdentityMismatch);
-        }
-        self.ask_health(&connection, target, expires_at, opening, false)
+        };
+        self.ask_health(connection, target, expires_at, opening, false)
             .await?;
         Ok(observed_spki)
+    }
+
+    fn probe_identity(
+        connection: &PeerConnectionHandle,
+        target: &PeerRouteTarget,
+    ) -> Option<String> {
+        let identity = connection.peer_identity();
+        let observed_spki = identity.spki_sha256().to_hex();
+        (identity.role().is_peer()
+            && identity.role_id() == target.node_id()
+            && target.approved_spki_sha256().contains(&observed_spki))
+        .then_some(observed_spki)
     }
 
     /// Ask the relay behind `connection` for its health, and with `path` also
@@ -2233,7 +2270,7 @@ impl PeerRuntime {
             .headers()
             .get(PEER_PATH_HEADER)
             .is_some_and(|value| value == "1")
-            && let Some(path) = self.path_from(identity.role_id())
+            && let Some(path) = self.path_from(identity.role_id()).await
         {
             response
                 .headers_mut()
@@ -2249,8 +2286,8 @@ impl PeerRuntime {
     }
 
     /// What this relay has seen of the connections from another one.
-    fn path_from(&self, node_id: &str) -> Option<PeerPath> {
-        self.accepted.get()?.path_from(node_id)
+    async fn path_from(&self, node_id: &str) -> Option<PeerPath> {
+        self.accepted.get()?.path_from(node_id).await
     }
 
     /// Where to see the connections from other relays.  Told once, when the
@@ -2609,9 +2646,14 @@ impl PeerRuntime {
             diagnostic.set_runtime_stage(PeerOpenDiagnosticStage::PoolConnect);
         }
         let link = destination.clone();
-        let connected = match hints.lasts {
-            Lasts::Perhaps => self.client.connect_for_request(destination).await,
-            Lasts::UntilAnswered => self.client.connect_for_call(destination).await,
+        let selected = match hints.lasts {
+            Lasts::Perhaps => None,
+            Lasts::UntilAnswered => self.client.selected_call_connection(&destination),
+        };
+        let secondary = selected.as_ref().map(PeerConnectionHandle::incarnation);
+        let connected = match selected {
+            Some(connection) => Ok(connection),
+            None => self.client.connect_for_request(destination).await,
         };
         let connection = match connected {
             Ok(connection) => connection,
@@ -2753,7 +2795,7 @@ impl PeerRuntime {
                 );
                 if let Some(readiness) = &self.readiness
                     && !(full && self.tells_full(readiness))
-                    && !self.client.first_link_answers(&link).await
+                    && !another_link_answers(&self.client, &link, secondary).await
                 {
                     self.withdraw_route(readiness, &readiness_target, &error)
                         .await;
@@ -2781,6 +2823,7 @@ impl PeerRuntime {
                 .as_ref()
                 .map(|readiness| (Arc::clone(readiness), readiness_target.clone())),
             link: (self.client.clone(), link),
+            secondary,
             liveness: self.liveness.clone(),
             owner_route: (Arc::clone(&self.router), owner.token.clone()),
         }));
@@ -2991,10 +3034,28 @@ struct RouteUnreachableHook {
     readiness: Option<(Arc<PeerReadiness>, PeerRouteTarget)>,
     /// The peer, and who knows whether its first link answers.
     link: (PeerClient, PeerDestination),
+    /// Only the actual failing secondary, never a subsequent replacement.
+    secondary: Option<u64>,
     liveness: Option<Arc<RelayLiveness>>,
     /// The owner route cache this exchange was resolved through and the
     /// owner it named (task row M7-C110).
     owner_route: (Arc<OwnerRouter<dyn Catalog>>, tunnel_catalog::OwnerToken),
+}
+
+/// A failed secondary is retired from selection. A healthy primary still
+/// carries the route, including for a client without link spreading. This
+/// changes only the next choice and never repeats an admitted request.
+async fn another_link_answers(
+    client: &PeerClient,
+    destination: &PeerDestination,
+    secondary: Option<u64>,
+) -> bool {
+    if let Some(incarnation) = secondary {
+        client.reject_selected_call(destination, incarnation);
+        client.primary_answers(destination).await
+    } else {
+        client.first_link_answers(destination).await
+    }
 }
 
 impl RouteUnreachableHook {
@@ -3006,7 +3067,7 @@ impl RouteUnreachableHook {
                     PeerTransportError::GoAway | PeerTransportError::Silent
                 )
             )
-            && !self.link.0.first_link_answers(&self.link.1).await
+            && !another_link_answers(&self.link.0, &self.link.1, self.secondary).await
         {
             withdraw_failed_route(readiness, self.liveness.as_ref(), target, error).await;
         }

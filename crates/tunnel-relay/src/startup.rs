@@ -568,7 +568,7 @@ pub async fn start_cluster(
         &options.node_id,
     )
     .await?;
-    let measure_paths = cluster.peer_transport.measures_paths();
+    let measure_paths = cluster.measures_paths();
     let accepted = cluster.accepted_peer_transports();
     let client_bind = std::net::SocketAddr::new(cluster.peer_bind.ip(), 0);
     let peer_server_endpoint = if accepted.contains(&PeerCarrier::Http3) {
@@ -593,14 +593,14 @@ pub async fn start_cluster(
     } else {
         None
     };
-    report_peer_transports(&cluster.peer_transport, accepted);
+    report_peer_transports(cluster.outgoing_peer_transports(), accepted);
     let mut peer_client_endpoint = peer_endpoint(None, client_bind)?;
     peer_client_endpoint.set_default_client_config(peer_client_config);
     let mut peer_client =
         PeerClient::new_with_pin_provider(peer_client_endpoint, pins.clone(), peer_limits.clone())?
             .with_local_identity(Arc::clone(&peer_identity))
             .with_carriers(
-                &cluster.peer_transport,
+                cluster.outgoing_peer_transports(),
                 peer_identity.tcp_client_config(&peer_ca)?,
             )?;
     if measure_paths {

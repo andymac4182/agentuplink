@@ -60,17 +60,17 @@ The list is in your order. To let each relay measure its links and choose, use
 
 ### Let the relay choose
 
-`peer_transport = "auto"` is off by default and is still being measured under
-changing links. It means:
+Omitting `peer_transport` keeps HTTP/3 alone. An explicit list keeps its order.
+Only `peer_transport = "auto"` enables the experiment. In auto mode the primary
+tries HTTP/3 first and falls back to HTTP/2 where UDP is unavailable.
+`peer_accept` defaults to both unless you set it.
 
-- HTTP/3 connections stand between the relays as with the default. Where UDP
-  does not get through, everything goes over HTTP/2.
-- While a link is **near and clean**, calls take an HTTP/2 connection beside
-  them, since that is less work for both relays. When the link stops being so,
-  new calls take HTTP/3 again. Open ones end where they began, and none is sent
-  twice. A call never waits for that second connection.
-- What can stay open for long always takes HTTP/3: the data connection of an
-  exit, WebSockets, CONNECT and event streams.
+On Linux, two participating relays can move **new short calls** to a separate
+HTTP/2 connection while the link is near and clean. The candidate must prove
+the intended relay identity and answer a health request before it carries a
+call. An approved key for a different relay fails this check. Exit data,
+WebSockets, CONNECT and server-sent events stay on the primary. Open requests
+finish on their original connections. Switching never replays a request.
 
 | | Calls go to HTTP/2 | Calls go back to HTTP/3 |
 | --- | --- | --- |
@@ -78,16 +78,26 @@ changing links. It means:
 | Packets lost, both ways | under 1 in 50,000, over 300,000 packets and a minute | lost some in three looks, and 1 in 10,000 or more since the first of them |
 | No answer from the other relay | | two looks |
 
-A relay looks at each link once a second, and leaves out one that carries fewer
-than 100 packets. Loss is judged by packets and not by time, because a few
-packets cannot show a rate that low. At 1 in 10,000 a link with 10,000 packets
-a second is left after about 3 seconds, and one with 100 after about 5 minutes.
-After each return the next try waits twice as long, from one minute up to 30.
+Every second the relay schedules up to four concurrent measurements. It
+skips a primary with fewer than 100 new packets unless a secondary is in use.
+Missing samples, regressing counters or a gap over three seconds invalidate
+the evidence for promotion. Only authenticated health requests asking for a
+report can receive counts. Each side measures the packets it sends. An older
+peer, a fixed list or a host without Linux TCP statistics leaves short calls
+on the primary. An explicit `["http3", "http2"]` gives ordinary ordered
+fallback without gathering path counts.
 
-Each relay counts what it sends, and tells the other when that asks. An older
-relay does not, and keeps HTTP/3. So does every relay on macOS and Windows,
-where the counts of a TCP connection cannot be read. `peer_accept` is HTTP/3
-and HTTP/2 unless you set it. A relay that takes no HTTP/2 stays on HTTP/3.
+Readiness checks the selected connection first. If that transport stops
+answering, the primary can still prove reachability within the same deadline.
+The next call can use the primary immediately. Only the measurement loop may
+approve a new secondary. It backs off from a minute to 30 minutes after
+repeated failures. Both pools share the outbound connection limit and extra
+connections leave a reserve for first links and replacements.
+
+Rust users can still set `ClusterConfig::peer_transport` to a nonempty
+`Vec<PeerCarrier>`. Use `ClusterConfig::AUTO_PEER_TRANSPORT` for automatic
+selection and `outgoing_peer_transports()` for the effective order. The
+reserved Rust value is an empty vector. TOML rejects empty lists.
 
 ### See what is in use
 
@@ -101,8 +111,8 @@ log line says each change with the reason and the round trip.
 
 ### How many calls
 
-A pair of relays keeps one connection each way, and it takes 128 calls at a
-time, on every transport. The next call waits for a place. A long-lived socket,
+By default a pair of relays keeps one connection each way, and it takes
+128 calls at a time, on every transport. The next call waits for a place. A long-lived socket,
 such as an open terminal, holds its place as long as it is open.
 
 ## What "plain" leaves open
@@ -310,6 +320,20 @@ seconds. The table's hosts themselves were not tried.
 
 A signed `peer_endpoint` is an IP address and a port. So a relay behind a
 public `https://` host name that the platform serves cannot be a peer yet.
+
+### Check the short-call comparison locally
+
+Run the transport fixture on loopback with a private build target.
+
+```sh
+cargo test --locked -p tunnel-transport --test peer_carriers paired_short_calls -- --ignored --exact --nocapture
+```
+
+The fixture alternates which transport goes first and checks each echoed
+body. It explicitly selects an authenticated secondary to compare call costs.
+Testing natural promotion, measured loss and network changes still requires
+the Linux `scripts/path-bench.py` fixture and its dedicated `scripts/path-link.c`
+simulator. The separate mesh benchmark uses `scripts/mesh-link.c`.
 
 ## How it was measured
 

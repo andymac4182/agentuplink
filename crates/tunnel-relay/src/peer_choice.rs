@@ -19,11 +19,14 @@ use std::{
 };
 
 use axum::http::{HeaderMap, HeaderValue};
-use futures_util::future::join_all;
-use tokio::time::{Instant, timeout, timeout_at};
+use futures_util::{StreamExt as _, stream};
+use tokio::time::{Instant, timeout_at};
 use tunnel_transport::{PeerCarrier, PeerDestination, PeerPath};
 
-use super::{PEER_PATH_HEADER, PeerRuntime, peer_readiness::PeerRouteTarget};
+use super::{
+    PEER_PATH_HEADER, PeerRuntime,
+    peer_readiness::{MAX_CONCURRENT_PEER_PROBES, PeerRouteTarget},
+};
 
 /// How often each link is looked at.
 pub(crate) const LOOK_EVERY: Duration = Duration::from_secs(1);
@@ -129,6 +132,7 @@ pub(crate) struct Judge {
     why: Why,
     /// The last totals of this relay and of the other.
     totals: Option<[PeerPath; 2]>,
+    last_seen: Instant,
     round_trips: VecDeque<Duration>,
     /// The last looks that lost something: how much, and what the link has
     /// carried since, with that look.
@@ -149,6 +153,7 @@ impl Judge {
             near_since: None,
             why: Why::NotKnown,
             totals: None,
+            last_seen: now,
             round_trips: VecDeque::with_capacity(ROUND_TRIPS),
             losses: VecDeque::with_capacity(LOSING_LOOKS),
             blind: 0,
@@ -179,6 +184,19 @@ impl Judge {
             return self.saw_nothing(now);
         };
         self.blind = 0;
+        // Losing a counter means a different set of connections. A long
+        // gap also says nothing about the traffic or distance in between.
+        // Keep the cooldown, but earn a new clean interval on this path.
+        let regressed = self.totals.is_some_and(|before| {
+            totals
+                .iter()
+                .zip(before)
+                .any(|(after, prior)| after.sent < prior.sent || after.lost < prior.lost)
+        });
+        if regressed || now.duration_since(self.last_seen) > LOOK_EVERY * 3 {
+            self.reset_evidence(now);
+        }
+        self.last_seen = now;
         push(
             &mut self.round_trips,
             totals[0].round_trip.min(totals[1].round_trip),
@@ -195,14 +213,14 @@ impl Judge {
             };
             let (here, there) = (more(0)?, more(1)?);
             Some(Traffic {
-                sent: here.sent + there.sent,
-                lost: here.lost + there.lost,
+                sent: here.sent.saturating_add(there.sent),
+                lost: here.lost.saturating_add(there.lost),
             })
         });
         let traffic = traffic.unwrap_or_default();
         let loses = self.loses(traffic);
-        self.clean.sent += traffic.sent;
-        self.clean.lost += traffic.lost;
+        self.clean.sent = self.clean.sent.saturating_add(traffic.sent);
+        self.clean.lost = self.clean.lost.saturating_add(traffic.lost);
         if loses || (self.clean.lost >= 3 && self.clean.loses_one_in(CLEAN)) {
             self.clean = Traffic::default();
             self.clean_since = now;
@@ -239,7 +257,7 @@ impl Judge {
 
     fn loses(&mut self, look: Traffic) -> bool {
         for loss in &mut self.losses {
-            loss.sent += look.sent;
+            loss.sent = loss.sent.saturating_add(look.sent);
         }
         if look.lost == 0 {
             return false;
@@ -247,7 +265,11 @@ impl Judge {
         push(&mut self.losses, look, LOSING_LOOKS);
         let together = Traffic {
             sent: self.losses[0].sent,
-            lost: self.losses.iter().map(|loss| loss.lost).sum(),
+            lost: self
+                .losses
+                .iter()
+                .map(|loss| loss.lost)
+                .fold(0, u64::saturating_add),
         };
         self.losses.len() == LOSING_LOOKS && together.loses_one_in(LOSES)
     }
@@ -257,9 +279,20 @@ impl Judge {
         self.go_back(Why::Refused, now);
     }
 
+    fn reset_evidence(&mut self, now: Instant) {
+        self.totals = None;
+        self.clean = Traffic::default();
+        self.clean_since = now;
+        self.round_trips.clear();
+        self.losses.clear();
+    }
+
     fn saw_nothing(&mut self, now: Instant) -> Verdict {
         self.blind = self.blind.saturating_add(1);
         self.totals = None;
+        if !self.is_near() {
+            self.reset_evidence(now);
+        }
         if self.blind < BLIND {
             return Verdict::Stay;
         }
@@ -267,8 +300,6 @@ impl Judge {
             return self.go_back(Why::NoAnswer, now);
         }
         self.why = Why::NoAnswer;
-        self.clean = Traffic::default();
-        self.clean_since = now;
         Verdict::Stay
     }
 
@@ -281,9 +312,7 @@ impl Judge {
         self.why = why;
         self.not_before = now + self.wait;
         self.wait = (self.wait * 2).min(LONGEST_WAIT);
-        self.losses.clear();
-        self.clean = Traffic::default();
-        self.clean_since = now;
+        self.reset_evidence(now);
         Verdict::GoBack
     }
 }
@@ -304,7 +333,11 @@ pub(super) fn path_header(path: PeerPath) -> HeaderValue {
 }
 
 pub(super) fn path_in(headers: &HeaderMap) -> Option<PeerPath> {
-    let mut numbers = headers.get(PEER_PATH_HEADER)?.to_str().ok()?.split(',');
+    let mut fields = headers.get_all(PEER_PATH_HEADER).iter();
+    let mut numbers = fields.next()?.to_str().ok()?.split(',');
+    if fields.next().is_some() {
+        return None;
+    }
     let mut next = || numbers.next()?.parse::<u64>().ok();
     let path = PeerPath {
         round_trip: Duration::from_micros(next()?),
@@ -333,9 +366,16 @@ struct Link {
 /// looked at: there is nothing to learn, and nothing to gain.
 const WORTH_A_LOOK: u64 = 100;
 /// How long the other relay may take to answer.
-const ANSWER: Duration = Duration::from_millis(900);
+pub(super) const ANSWER: Duration = Duration::from_millis(900);
 /// How long HTTP/2 may take to connect. A short link needs a few round trips.
 const CONNECT: Duration = Duration::from_secs(2);
+
+/// Bound background traffic independently of the readiness pass. A peer
+/// that stops answering cannot occupy a probe for every other destination.
+async fn measure(looks: impl IntoIterator<Item = impl Future<Output = ()>>) {
+    let mut pending = stream::iter(looks).buffer_unordered(MAX_CONCURRENT_PEER_PROBES);
+    while pending.next().await.is_some() {}
+}
 
 impl Links {
     pub(crate) fn new() -> Self {
@@ -373,7 +413,10 @@ impl Links {
         for gone in before.values() {
             peer.client.leave_nearby(&gone.destination);
         }
-        join_all(self.judged.values_mut().map(|link| link.look(peer))).await;
+        let mut links: Vec<_> = self.judged.values_mut().collect();
+        links.sort_unstable_by_key(|link| !link.judge.is_near());
+        let looks: Vec<_> = links.into_iter().map(|link| link.look(peer)).collect();
+        measure(looks).await;
         let mut choices: Vec<_> = self.judged.values().map(Link::choice).collect();
         choices.sort_by(|a, b| a.node_id.cmp(&b.node_id));
         peer.choices.send_if_modified(|published| {
@@ -410,16 +453,27 @@ impl Link {
             peer.client.leave_nearby(&self.destination);
             self.judge = Judge::new(Instant::now());
             self.stands_over = now;
+            self.asked_at = 0;
             self.tell();
         }
         self.stands_over == PeerCarrier::Http3
     }
 
     async fn look(&mut self, peer: &PeerRuntime) {
-        if !self.stands_over_http3(peer).await {
+        let until = Instant::now() + ANSWER;
+        if matches!(
+            timeout_at(until, self.stands_over_http3(peer)).await,
+            Ok(false)
+        ) {
             return;
         }
-        let here = peer.client.path_to(&self.destination).await;
+        let local = peer.client.path_to(&self.destination);
+        let here = timeout_at(until, local).await.ok().flatten();
+        self.assess(peer, here, until).await;
+    }
+
+    /// Combine this side's counts with a bounded request over the call path.
+    async fn assess(&mut self, peer: &PeerRuntime, here: Option<PeerPath>, until: Instant) {
         let sent = here.map_or(0, |path| path.sent);
         if !self.judge.is_near() && sent.saturating_sub(self.asked_at) < WORTH_A_LOOK {
             // The counts start again with a new connection.
@@ -427,12 +481,29 @@ impl Link {
             return;
         }
         self.asked_at = sent;
-        let until = Instant::now() + ANSWER;
+        let selected = if self.judge.is_near() {
+            let Some(connection) = peer.client.selected_call_connection(&self.destination) else {
+                // Only this loop may qualify a replacement. An answer over
+                // the primary cannot keep a dead secondary selected.
+                peer.client.leave_nearby(&self.destination);
+                self.judge.refused(Instant::now());
+                self.tell();
+                return;
+            };
+            Some(connection)
+        } else {
+            None
+        };
         let there = async {
-            let destination = self.destination.clone();
-            // What the calls take, so that they stay where they are answered
-            // when only the other one stops getting through.
-            let connection = peer.client.connect_for_call(destination).await.ok()?;
+            let connection = match selected {
+                Some(connection) => connection,
+                None => peer
+                    .client
+                    .connect_for_request(self.destination.clone())
+                    .await
+                    .ok()?,
+            };
+            PeerRuntime::probe_identity(&connection, &self.target)?;
             let mut opening = false;
             let answer = peer.ask_health(&connection, &self.target, until, &mut opening, true);
             answer.await.ok().flatten()
@@ -442,8 +513,18 @@ impl Link {
         match self.judge.look(seen, Instant::now()) {
             Verdict::Stay => return,
             Verdict::GoNear => {
-                let connect = timeout(CONNECT, peer.client.go_nearby(&self.destination)).await;
-                if !matches!(connect, Ok(Ok(()))) {
+                // The primary's report qualifies a *trial*. The candidate
+                // must independently prove the target and answer health.
+                let target = &self.target;
+                let until = Instant::now() + CONNECT;
+                let candidate = peer
+                    .client
+                    .go_nearby(&self.destination, |connection| async move {
+                        peer.probe_connection(&connection, target, until, &mut false)
+                            .await
+                            .is_ok()
+                    });
+                if !matches!(timeout_at(until, candidate).await, Ok(Ok(()))) {
                     self.judge.refused(Instant::now());
                 }
             }

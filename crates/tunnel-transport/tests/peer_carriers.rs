@@ -1862,6 +1862,10 @@ async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> Te
     server.stop().await
 }
 
+async fn approve_relay_b(candidate: tunnel_transport::PeerConnectionHandle) -> bool {
+    candidate.peer_identity().role_id() == "relay-b"
+}
+
 /// What a call and a stream that may last are given to run over.
 async fn call_and_stream(
     client: &PeerClient,
@@ -1891,7 +1895,7 @@ async fn calls_go_over_a_nearby_connection_only_while_told_to() -> TestResult {
     let destination = PeerDestination::new(server.udp, SERVER_NAME);
     assert_eq!(call_and_stream(&client, &destination).await?, [Http3; 2]);
 
-    client.go_nearby(&destination).await?;
+    client.go_nearby(&destination, approve_relay_b).await?;
     assert_eq!(
         call_and_stream(&client, &destination).await?,
         [Http2, Http3]
@@ -1901,8 +1905,8 @@ async fn calls_go_over_a_nearby_connection_only_while_told_to() -> TestResult {
     timeout(PATIENCE, open.recv_response()).await??;
 
     let stats = client.pool_stats().await;
-    assert_eq!(stats.max_connection_permits, 2 * capacity);
-    assert_eq!(stats.available_connection_permits, 2 * capacity - 2);
+    assert_eq!(stats.max_connection_permits, capacity);
+    assert_eq!(stats.available_connection_permits, capacity - 2);
 
     // Both sides count what they send, over both.
     let body = vec![7; 200_000];
@@ -1923,17 +1927,17 @@ async fn calls_go_over_a_nearby_connection_only_while_told_to() -> TestResult {
     timeout(PATIENCE, async { tokio::try_join!(sending, receiving) }).await??;
     if cfg!(target_os = "linux") {
         let here = client.path_to(&destination).await.expect("connected");
-        let there = server.stats.path_from("relay-a").expect("connected");
+        let there = server.stats.path_from("relay-a").await.expect("connected");
         for path in [here, there] {
             // Loopback packets carry up to 64 KiB.
             assert!(path.sent > 4 && path.lost <= path.sent, "{path:?}");
             assert!(path.round_trip < Duration::from_secs(1), "{path:?}");
         }
-        assert_eq!(server.stats.path_from("relay-c"), None);
+        assert_eq!(server.stats.path_from("relay-c").await, None);
     } else {
         // One unobservable path invalidates the sample, even with live QUIC.
         assert_eq!(client.path_to(&destination).await, None);
-        assert_eq!(server.stats.path_from("relay-a"), None);
+        assert_eq!(server.stats.path_from("relay-a").await, None);
     }
 
     // The call under way ends where it is.
@@ -1944,22 +1948,238 @@ async fn calls_go_over_a_nearby_connection_only_while_told_to() -> TestResult {
 
     // A connection that ends in between costs no call: the next one takes the
     // other, and once there is a new one, that is used again.
-    client.go_nearby(&destination).await?;
+    client.go_nearby(&destination, approve_relay_b).await?;
     let near = client.connect_for_call(destination.clone()).await?;
     assert_eq!(near.carrier(), Http2);
     timeout(PATIENCE, near.shutdown()).await??;
     assert_eq!(call_and_stream(&client, &destination).await?, [Http3; 2]);
-    timeout(PATIENCE, async {
-        while call_and_stream(&client, &destination).await?[0] != Http2 {
-            sleep(Duration::from_millis(5)).await;
-        }
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-    })
-    .await??;
+    // Calls cannot bypass the chooser's cooldown with a fresh TCP dial.
+    for _ in 0..12 {
+        assert_eq!(call_and_stream(&client, &destination).await?, [Http3; 2]);
+    }
+    assert!(
+        client
+            .pool_stats()
+            .await
+            .pooled_connections
+            .iter()
+            .all(|c| c.carrier != Http2 || c.closed)
+    );
+    client.go_nearby(&destination, approve_relay_b).await?;
+    assert_eq!(
+        call_and_stream(&client, &destination).await?,
+        [Http2, Http3]
+    );
 
     timeout(PATIENCE, client.shutdown()).await??;
     let refused = client.connect_for_call(destination.clone()).await;
     assert!(matches!(refused, Err(PeerTransportError::Cancelled)));
+    server.stop().await
+}
+
+/// Both carriers and every destination share the same outbound budget.
+/// The final eighth must still admit new primaries under saturation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nearby_calls_share_sixteen_links_and_keep_two_primary_permits() -> TestResult {
+    use PeerCarrier::{Http2, Http3};
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default().spreading_over(16);
+    let (client, identity) =
+        client_of_list(&pki, &a, pins(&[&b]), limits.clone(), &[Http3, Http2])?;
+    let client = client.with_nearby(Http2, identity.tcp_client_config(pki.ca.pem().as_bytes())?)?;
+    let mut servers = Vec::new();
+    for _ in 0..9 {
+        let server = Server::start_with(
+            at_one_port().await?,
+            &pki,
+            &b,
+            pins(&[&a]),
+            limits.clone(),
+            &[Http2],
+        )?;
+        let dest = PeerDestination::new(server.udp, SERVER_NAME);
+        servers.push((server, dest));
+    }
+    for (_, dest) in &servers[..7] {
+        assert_eq!(
+            client.connect_for_request(dest.clone()).await?.carrier(),
+            Http3
+        );
+        client.go_nearby(dest, approve_relay_b).await?;
+        assert_eq!(call_and_stream(&client, dest).await?, [Http2, Http3]);
+    }
+    assert_eq!(client.pool_stats().await.available_connection_permits, 2);
+    for (_, dest) in &servers[7..] {
+        let refused = client.go_nearby(dest, approve_relay_b).await;
+        assert!(
+            matches!(refused, Err(PeerTransportError::Capacity)),
+            "{refused:?}"
+        );
+        assert_eq!(call_and_stream(&client, dest).await?, [Http3; 2]);
+    }
+    let stats = client.pool_stats().await;
+    assert_eq!(stats.max_connection_permits, 16);
+    assert_eq!(stats.available_connection_permits, 0);
+    assert_eq!(stats.pooled_connections.len(), 16);
+
+    // Closing one peer must release both its connections and its selection.
+    let first = &servers[0].1;
+    timeout(PATIENCE, client.close_peer(first)).await??;
+    assert!(client.selected_call_connection(first).is_none());
+    let remaining = client.pool_stats().await;
+    assert_eq!(remaining.available_connection_permits, 2);
+    assert_eq!(remaining.pooled_connections.len(), 14);
+    timeout(PATIENCE, client.shutdown()).await??;
+    for (server, _) in servers {
+        server.stop().await?;
+    }
+    Ok(())
+}
+
+/// A completed, checked 1 KiB echo over the path selected for a short call.
+async fn checked_call(
+    client: &PeerClient,
+    destination: &PeerDestination,
+    expected: PeerCarrier,
+    sequence: usize,
+) -> Result<Duration, PeerTransportError> {
+    let mut payload = [7_u8; 1024];
+    payload[..8].copy_from_slice(&(sequence as u64).to_be_bytes());
+    let started = Instant::now();
+    let connection = client.connect_for_call(destination.clone()).await?;
+    assert_eq!(connection.carrier(), expected);
+    let mut stream = connection.open(post("/count")).await?;
+    stream.send_chunk(Bytes::copy_from_slice(&payload)).await?;
+    stream.finish().await?;
+    assert_eq!(stream.recv_response().await?.status(), StatusCode::OK);
+    let mut offset = 0;
+    while let Some(chunk) = stream.recv_chunk().await? {
+        let bytes = chunk.as_bytes();
+        let end = offset + bytes.len();
+        assert_eq!(bytes, &payload[offset..end]);
+        offset = end;
+    }
+    assert_eq!(offset, payload.len());
+    Ok(started.elapsed())
+}
+
+/// Block both directions of UDP after establishing both paths. Each selected
+/// call reaches the owner exactly once while the primary stream is stuck.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_calls_survive_a_midstream_udp_cut() -> TestResult {
+    use PeerCarrier::{Http2, Http3};
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &[Http2]).await?;
+    let wire = Wire::before(server.tcp).await?;
+    let udp = Datagrams::on(wire.address, server.udp).await?;
+    let (client, identity) = client_of_list(&pki, &a, pins(&[&b]), limits, &[Http3, Http2])?;
+    let client = client.with_nearby(Http2, identity.tcp_client_config(pki.ca.pem().as_bytes())?)?;
+    let destination = PeerDestination::new(wire.address, SERVER_NAME);
+    let primary = client.connect_for_request(destination.clone()).await?;
+    assert_eq!(primary.carrier(), Http3);
+    let mut held = primary.open(post("/echo")).await?;
+    timeout(PATIENCE, held.recv_response()).await??;
+    echoes(&mut held, b"before").await?;
+    client.go_nearby(&destination, approve_relay_b).await?;
+    udp.cut.store(true, Ordering::Release);
+    held.send_chunk(Bytes::from_static(b"delayed")).await?;
+    assert!(
+        timeout(Duration::from_millis(100), held.recv_chunk())
+            .await
+            .is_err()
+    );
+    for sequence in 0..8 {
+        timeout(
+            Duration::from_secs(2),
+            checked_call(&client, &destination, Http2, sequence),
+        )
+        .await??;
+    }
+    assert_eq!(server.counted.load(Ordering::SeqCst), 8);
+    udp.cut.store(false, Ordering::Release);
+    assert_eq!(
+        timeout(PATIENCE, held.recv_chunk())
+            .await??
+            .expect("resumed stream")
+            .as_bytes(),
+        b"delayed"
+    );
+    client.leave_nearby(&destination);
+    timeout(PATIENCE, checked_call(&client, &destination, Http3, 8)).await??;
+    assert_eq!(server.counted.load(Ordering::SeqCst), 9);
+    drop((held, primary));
+    timeout(PATIENCE, client.shutdown()).await??;
+    server.stop().await
+}
+
+/// Manual, paired loopback comparison. Preselect HTTP/2 without reducing the
+/// production thresholds. Exclude setup and verify every reply and carrier.
+#[ignore = "manual short paired HTTP/3 and selected HTTP/2 timings"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paired_short_calls() -> TestResult {
+    use PeerCarrier::{Http2, Http3};
+    use futures_util::{StreamExt, TryStreamExt, stream};
+
+    const CALLS: usize = 512;
+    const WARM: usize = 32;
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    let server = Server::start_with(
+        at_one_port().await?,
+        &pki,
+        &b,
+        pins(&[&a]),
+        limits.clone(),
+        &[Http2],
+    )?;
+    let destination = PeerDestination::new(server.udp, SERVER_NAME);
+    let (baseline, _) = client(&pki, &a, pins(&[&b]), limits.clone(), Http3)?;
+    let (auto, identity) = client_of_list(&pki, &a, pins(&[&b]), limits, &[Http3, Http2])?;
+    let auto = auto.with_nearby(Http2, identity.tcp_client_config(pki.ca.pem().as_bytes())?)?;
+    assert_eq!(call_and_stream(&auto, &destination).await?, [Http3; 2]);
+    auto.go_nearby(&destination, approve_relay_b).await?;
+    assert_eq!(call_and_stream(&auto, &destination).await?, [Http2, Http3]);
+
+    let mut total = 0;
+    for parallel in [1, 8] {
+        for round in 1..=4 {
+            let mut pair = [(&baseline, Http3), (&auto, Http2)];
+            if round % 2 == 0 {
+                pair.reverse();
+            }
+            for (client, carrier) in pair {
+                let batch = |start: usize, count: usize| {
+                    stream::iter(start..start + count)
+                        .map(|id| checked_call(client, &destination, carrier, id))
+                        .buffer_unordered(parallel)
+                        .try_collect::<Vec<_>>()
+                };
+                timeout(PATIENCE, batch(total, WARM)).await??;
+                total += WARM;
+                let started = Instant::now();
+                let mut samples = timeout(PATIENCE, batch(total, CALLS)).await??;
+                let elapsed = started.elapsed();
+                total += CALLS;
+                assert_eq!(samples.len(), CALLS);
+                assert_eq!(server.counted.load(Ordering::SeqCst), total);
+                samples.sort_unstable();
+                let percentile = |p: usize| samples[(p * CALLS).div_ceil(100) - 1].as_micros();
+                println!(
+                    "paired parallel={parallel} round={round} carrier={carrier} calls={CALLS} rps={:.1} p50_us={} p95_us={} p99_us={}",
+                    CALLS as f64 / elapsed.as_secs_f64(),
+                    percentile(50),
+                    percentile(95),
+                    percentile(99)
+                );
+            }
+        }
+    }
+    timeout(PATIENCE, baseline.shutdown()).await??;
+    timeout(PATIENCE, auto.shutdown()).await??;
     server.stop().await
 }
 
@@ -1972,11 +2192,21 @@ async fn without_a_nearby_connection_calls_stay_where_they_are() -> TestResult {
     let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &[]).await?;
     let (client, identity) = client(&pki, &a, pins(&[&b]), limits, PeerCarrier::Http3)?;
     let destination = PeerDestination::new(server.udp, SERVER_NAME);
-    assert!(client.go_nearby(&destination).await.is_err());
+    assert!(
+        client
+            .go_nearby(&destination, approve_relay_b)
+            .await
+            .is_err()
+    );
 
     let tls = identity.tcp_client_config(pki.ca.pem().as_bytes())?;
     let client = client.with_nearby(PeerCarrier::Http2, tls)?;
-    assert!(client.go_nearby(&destination).await.is_err());
+    assert!(
+        client
+            .go_nearby(&destination, approve_relay_b)
+            .await
+            .is_err()
+    );
     let carriers = call_and_stream(&client, &destination).await?;
     assert_eq!(carriers, [PeerCarrier::Http3; 2]);
     server.stop().await

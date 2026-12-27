@@ -49,7 +49,7 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
-use tunnel_tcp_start::{PathCounts, PathReader};
+use tunnel_tcp_start::PathReader;
 
 use super::{
     ConnectionDrain, DiagnosticsSlot, DrainEvent, FORCED_JOIN_GRACE, PeerConnectionDrain,
@@ -980,8 +980,8 @@ impl TcpLink {
         self.heard.reads.load(Ordering::Relaxed)
     }
 
-    pub(super) fn path(&self) -> Option<PathCounts> {
-        self.path.as_ref()?.read().ok()
+    pub(super) fn path_reader(&self) -> Option<Arc<PathReader>> {
+        self.path.clone()
     }
 
     pub(super) fn close(&self) {

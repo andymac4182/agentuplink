@@ -7,19 +7,25 @@
 //! days never goes there, and neither does a call that would have to wait for
 //! the connection.
 
-use std::{collections::HashSet, net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, Weak},
+};
 
-use tokio::{sync::Semaphore, sync::watch, time::Instant};
+use tokio::sync::watch;
 
 use super::{
-    Checkout, PeerCarrier, PeerClient, PeerConnectionHandle, PeerDestination, PeerPoolShared,
-    PeerTransportError, choice::Dialer, tcp::TcpDialer,
+    ClientConnection, ConnectionHandleLease, PeerCarrier, PeerClient, PeerConnectionHandle,
+    PeerDestination, PeerPoolShared, PeerTransportError, VerifyPinSnapshot, choice::Dialer,
+    tcp::TcpDialer,
 };
 
 pub(super) struct Nearby {
     pub(super) client: PeerClient,
-    /// The peers whose calls go over `client`.
-    peers: watch::Sender<HashSet<Peer>>,
+    /// Only the exact connection that passed the caller's check is eligible.
+    /// A weak reference never keeps an idle or retired connection alive.
+    peers: watch::Sender<HashMap<Peer, Weak<ClientConnection>>>,
 }
 
 type Peer = (SocketAddr, String);
@@ -32,7 +38,8 @@ impl PeerClient {
     /// Be able to make connections over `carrier` beside this client's own
     /// ([`Self::go_nearby`]). Call this last: they get what the client has now.
     ///
-    /// They count against a limit of their own, as large as the client's.
+    /// Both pools share the configured limit. A secondary cannot consume
+    /// the reserve for new first links or their successors.
     ///
     /// # Errors
     /// `carrier` does not run over TCP, or the configuration cannot serve it.
@@ -44,7 +51,7 @@ impl PeerClient {
         let source = self.endpoint.local_addr().ok().map(|local| local.ip());
         let client = Self {
             dialers: Arc::new([Dialer::Tcp(TcpDialer::new(carrier, source, tls, true)?)]),
-            connections: Arc::new(Semaphore::new(self.limits.max_connections)),
+            secondary: true,
             state: PeerPoolShared::new(),
             cancel: self.cancel.child_token(),
             nearby: None,
@@ -63,20 +70,35 @@ impl PeerClient {
         self.nearby.is_some()
     }
 
-    /// Open a connection to `destination` beside the client's own, and send the
-    /// calls that begin from now on over it.
+    /// Check a candidate before directing new calls to it. The caller must
+    /// confirm the destination's identity and health over this connection.
+    /// A failed or timed-out check never publishes the candidate.
     ///
     /// # Errors
-    /// The peer cannot be reached that way. Its calls stay where they are.
-    pub async fn go_nearby(&self, destination: &PeerDestination) -> Result<(), PeerTransportError> {
+    /// The candidate did not connect or the caller did not approve it.
+    pub async fn go_nearby<F, Fut>(
+        &self,
+        destination: &PeerDestination,
+        check: F,
+    ) -> Result<(), PeerTransportError>
+    where
+        F: FnOnce(PeerConnectionHandle) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
         let nearby = self
             .nearby
             .as_ref()
             .ok_or(PeerTransportError::InvalidLimits)?;
-        nearby.client.connect(destination.clone()).await?;
-        nearby
-            .peers
-            .send_if_modified(|peers| peers.insert(peer(destination)));
+        let candidate = nearby.client.connect(destination.clone()).await?;
+        if !check(candidate.clone()).await {
+            candidate.inner.close_for_shutdown();
+            return Err(PeerTransportError::PolicyRejected);
+        }
+        let selected = Arc::downgrade(&candidate.inner);
+        nearby.peers.send_modify(|peers| {
+            peers.retain(|_, connection| connection.strong_count() > 0);
+            peers.insert(peer(destination), selected);
+        });
         Ok(())
     }
 
@@ -87,7 +109,7 @@ impl PeerClient {
         if let Some(nearby) = &self.nearby {
             nearby
                 .peers
-                .send_if_modified(|peers| peers.remove(&peer(destination)));
+                .send_if_modified(|peers| peers.remove(&peer(destination)).is_some());
         }
     }
 
@@ -100,31 +122,60 @@ impl PeerClient {
         &self,
         destination: PeerDestination,
     ) -> Result<PeerConnectionHandle, PeerTransportError> {
-        if let Some(nearby) = &self.nearby
-            && nearby.peers.borrow().contains(&peer(&destination))
-            && let Some(connection) = nearby.client.open_connection(destination.clone()).await
-        {
+        if let Some(connection) = self.selected_call_connection(&destination) {
             return Ok(connection);
         }
         self.connect_for_request(destination).await
     }
 
-    /// A connection that is there already. If there is none, one is made for
-    /// the calls that come later.
-    async fn open_connection(&self, destination: PeerDestination) -> Option<PeerConnectionHandle> {
-        let deadline = Instant::now() + self.limits.handshake_timeout;
-        let checkout = self.check_out(destination, self.limits.spread, false, deadline);
-        match checkout.await.ok()? {
-            Checkout::Reuse { handle, .. } => Some(handle),
-            Checkout::Dial(to_dial) => {
-                let client = self.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = client.take_turn(to_dial, deadline).await {
-                        tracing::debug!(%error, "no connection beside the relay peer's first");
-                    }
-                });
-                None
-            }
+    /// Take an approved connection only while its lease, identity, pins and
+    /// liveness remain current. Calls never initiate a reconnection. Only the
+    /// chooser retries, after its cooldown and another successful check.
+    #[must_use]
+    pub fn selected_call_connection(
+        &self,
+        destination: &PeerDestination,
+    ) -> Option<PeerConnectionHandle> {
+        let nearby = self.nearby.as_ref()?;
+        let selected = nearby.peers.borrow();
+        let inner = selected.get(&peer(destination))?.upgrade()?;
+        if self.cancel.is_cancelled()
+            || inner.cancel.is_cancelled()
+            || inner.connection.is_closed()
+            || inner.peer_closes_over_tcp()
+            || inner.is_silent()
+            || self
+                .pin_provider
+                .snapshot()
+                .verify(&inner.identity)
+                .is_err()
+            || self
+                .local_identity
+                .as_ref()
+                .is_some_and(|key| key.generation() > inner.local_generation)
+        {
+            return None;
+        }
+        let lease = ConnectionHandleLease::checkout(&inner.uses, &inner.handles)?;
+        Some(PeerConnectionHandle {
+            inner,
+            _lease: lease,
+        })
+    }
+
+    /// Stop using a failed connection without disturbing a newer choice.
+    pub fn reject_selected_call(&self, destination: &PeerDestination, incarnation: u64) {
+        if let Some(nearby) = &self.nearby {
+            nearby.peers.send_if_modified(|peers| {
+                let key = peer(destination);
+                if let Some(selected) = peers.get(&key).and_then(Weak::upgrade)
+                    && selected.incarnation == incarnation
+                {
+                    peers.remove(&key);
+                    return true;
+                }
+                false
+            });
         }
     }
 }

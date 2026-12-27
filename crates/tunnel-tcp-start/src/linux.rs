@@ -66,10 +66,15 @@ impl Link for TcpStream {
     fn lookup(&self, request: &mut Option<Request>) -> io::Result<Sample> {
         let request = match request {
             Some(request) => request,
-            None => request.insert(request_for(self, self.local_addr()?, self.peer_addr()?)?),
+            None => request.insert(path_request(self)?),
         };
         ask(request)
     }
+}
+
+/// Build a name without querying netlink on the connection setup path.
+pub(crate) fn path_request(stream: &TcpStream) -> io::Result<Request> {
+    request_for(stream, stream.local_addr()?, stream.peer_addr()?)
 }
 
 /// Ask about a connection by its name alone.

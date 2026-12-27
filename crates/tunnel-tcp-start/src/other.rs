@@ -14,6 +14,10 @@ pub(crate) fn probe() -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+pub(crate) fn path_request(_: &TcpStream) -> io::Result<Request> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 pub(crate) fn ask(_: &Request) -> io::Result<Sample> {
     Err(io::ErrorKind::Unsupported.into())
 }

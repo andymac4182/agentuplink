@@ -27,9 +27,10 @@ use tokio::{task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{Catalog, MemoryCatalog};
 use tunnel_transport::{
-    ApprovedPeerPins, PeerClient, PeerDestination, PeerRequestHandler, PeerServer,
-    PeerServerStream, PeerTransportError, PeerTransportLimits, TlsIdentity,
-    load_peer_client_config_from_pem, load_peer_server_config_from_pem, spki_sha256_from_der,
+    ApprovedPeerPins, PeerCarrier, PeerClient, PeerDestination, PeerRequestHandler, PeerServer,
+    PeerServerStream, PeerTcpListener, PeerTransportError, PeerTransportLimits,
+    RotatingPeerIdentity, TlsIdentity, load_peer_client_config_from_pem,
+    load_peer_server_config_from_pem, spki_sha256_from_der,
 };
 
 use crate::{
@@ -314,6 +315,7 @@ impl FixturePki {
 /// relay.
 pub(crate) struct PeerRouteParts {
     pub(crate) server_endpoint: quinn::Endpoint,
+    tcp: Option<PeerTcpListener>,
     /// The destination's approved pin set: the source's certificate.
     pub(crate) server_pins: ApprovedPeerPins,
     pub(crate) limits: PeerTransportLimits,
@@ -347,6 +349,10 @@ struct Asking {
     streams: usize,
     /// `cluster.tolerated_unreachable_peers`.
     tolerates: usize,
+    /// Offer HTTP/2 on the same port and enable the second client pool.
+    choice: bool,
+    /// TCP presents a fleet-approved certificate for a different node.
+    other_tcp_peer: bool,
 }
 
 impl Asking {
@@ -355,6 +361,8 @@ impl Asking {
             links: None,
             streams,
             tolerates: 0,
+            choice: false,
+            other_tcp_peer: false,
         }
     }
 }
@@ -368,6 +376,7 @@ async fn peer_route_parts_with(
     let pki = FixturePki::new();
     let source_leaf = pki.issue_peer(SOURCE_NODE);
     let destination_leaf = pki.issue_peer(DESTINATION_NODE);
+    let alternate = asking.other_tcp_peer.then(|| pki.issue_peer("probe-other"));
     let source_chain = pki.chain(&source_leaf);
     let destination_chain = pki.chain(&destination_leaf);
     let source_pin = spki_sha256_from_der(&source_leaf.der)
@@ -400,9 +409,32 @@ async fn peer_route_parts_with(
             .apply_to_server_config(&mut server_config)
             .expect("offered streams");
     }
-    let server_endpoint =
-        quinn::Endpoint::server(server_config, SocketAddr::from(([127, 0, 0, 1], 0)))
-            .expect("probe server endpoint");
+    let (server_endpoint, tcp) = loop {
+        let endpoint =
+            quinn::Endpoint::server(server_config.clone(), SocketAddr::from(([127, 0, 0, 1], 0)))
+                .expect("probe server endpoint");
+        if !asking.choice {
+            break (endpoint, None);
+        }
+        let address = endpoint.local_addr().expect("probe server address");
+        let socket = match tokio::net::TcpListener::bind(address).await {
+            Ok(socket) => socket,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("probe TCP socket: {error}"),
+        };
+        let tcp_leaf = alternate.as_ref().unwrap_or(&destination_leaf);
+        let identity = RotatingPeerIdentity::from_pem(
+            pki.chain(tcp_leaf).as_bytes(),
+            tcp_leaf.private_key_pem.as_bytes(),
+            pki.ca_pem.as_bytes(),
+        )
+        .expect("server identity");
+        let tls = identity
+            .tcp_server_config(pki.ca_pem.as_bytes())
+            .expect("TCP server TLS");
+        let listener = PeerTcpListener::new(socket, tls, &[PeerCarrier::Http2]).with_path_counts();
+        break (endpoint, Some(listener));
+    };
     let destination_address = server_endpoint.local_addr().expect("destination address");
 
     let mut client_endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -448,9 +480,11 @@ async fn peer_route_parts_with(
     let server_router = owner_router(DESTINATION_NODE, DESTINATION_BOOT);
     let client = PeerClient::new(
         client_endpoint,
-        ApprovedPeerPins::new([
-            spki_sha256_from_der(&destination_leaf.der).expect("destination pin")
-        ])
+        ApprovedPeerPins::new(
+            std::iter::once(&destination_leaf)
+                .chain(&alternate)
+                .map(|leaf| spki_sha256_from_der(&leaf.der).expect("destination pin")),
+        )
         .expect("client pins"),
         PeerTransportLimits {
             max_streams_per_connection: asking.streams,
@@ -458,6 +492,24 @@ async fn peer_route_parts_with(
         },
     )
     .expect("peer client");
+    let client = if asking.choice {
+        let identity = RotatingPeerIdentity::from_pem(
+            source_chain.as_bytes(),
+            source_leaf.private_key_pem.as_bytes(),
+            pki.ca_pem.as_bytes(),
+        )
+        .expect("client identity");
+        let tls = identity
+            .tcp_client_config(pki.ca_pem.as_bytes())
+            .expect("TCP client TLS");
+        client
+            .with_carriers(&[PeerCarrier::Http3, PeerCarrier::Http2], tls.clone())
+            .expect("ordered carriers")
+            .with_nearby(PeerCarrier::Http2, tls)
+            .expect("secondary pool")
+    } else {
+        client
+    };
     let server_client = PeerClient::new(
         server_client_endpoint,
         ApprovedPeerPins::new([spki_sha256_from_der(&source_leaf.der).expect("source pin")])
@@ -483,6 +535,7 @@ async fn peer_route_parts_with(
     ));
     PeerRouteParts {
         server_endpoint,
+        tcp,
         server_pins: ApprovedPeerPins::new([
             spki_sha256_from_der(&source_leaf.der).expect("source server pin")
         ])
@@ -504,15 +557,15 @@ async fn peer_route_parts_with(
     }
 }
 
-struct H3Fixture {
-    client_runtime: Arc<PeerRuntime>,
+pub(super) struct H3Fixture {
+    pub(super) client_runtime: Arc<PeerRuntime>,
     server_runtime: Arc<PeerRuntime>,
     client_readiness: Arc<PeerReadiness>,
     server_readiness: Arc<PeerReadiness>,
     client_provider: ReadyProvider,
     server_provider: ReadyProvider,
     server_route: PeerRouteTarget,
-    target: PeerRouteTarget,
+    pub(super) target: PeerRouteTarget,
     mode: Arc<AtomicU8>,
     customer_started: Arc<tokio::sync::Notify>,
     release_customer: Arc<tokio::sync::Notify>,
@@ -564,6 +617,30 @@ impl H3Fixture {
         .await
     }
 
+    pub(super) async fn with_choice(handler: Option<Arc<dyn PeerRequestHandler>>) -> Self {
+        Self::with_choice_identity(handler, false).await
+    }
+
+    pub(super) async fn with_choice_identity(
+        handler: Option<Arc<dyn PeerRequestHandler>>,
+        other_tcp_peer: bool,
+    ) -> Self {
+        let asking = Asking {
+            choice: true,
+            other_tcp_peer,
+            ..Asking::for_streams(8)
+        };
+        Self::new_with_optional_handler(
+            ProbeMode::Runtime,
+            8,
+            Duration::from_secs(4),
+            Duration::from_secs(10),
+            handler,
+            asking,
+        )
+        .await
+    }
+
     async fn new_with_optional_handler(
         mode: ProbeMode,
         max_streams_per_connection: usize,
@@ -574,6 +651,7 @@ impl H3Fixture {
     ) -> Self {
         let PeerRouteParts {
             server_endpoint,
+            tcp,
             server_pins,
             limits,
             client_runtime,
@@ -619,7 +697,12 @@ impl H3Fixture {
             handler,
         )
         .expect("peer server");
-        server_runtime.set_accepted(server.diagnostics());
+        let server = if let Some(tcp) = tcp {
+            server_runtime.set_accepted(server.diagnostics());
+            server.with_tcp(tcp)
+        } else {
+            server
+        };
         let server_task = tokio::spawn(server.serve(cancel.clone()));
 
         Self {
@@ -691,7 +774,7 @@ impl H3Fixture {
             .expect("unapproved destination route");
     }
 
-    fn destination(&self) -> PeerDestination {
+    pub(super) fn destination(&self) -> PeerDestination {
         PeerDestination::new(
             self.target
                 .peer_endpoint()
@@ -725,7 +808,7 @@ impl H3Fixture {
             .expect("consumer stream request")
     }
 
-    async fn shutdown(self) {
+    pub(super) async fn shutdown(self) {
         self.cancel.cancel();
         let server_result = timeout(Duration::from_secs(3), self.server_task)
             .await
@@ -779,11 +862,6 @@ async fn real_h3_probe_accepts_authenticated_empty_eof() {
     fixture.shutdown().await;
 }
 
-/// **E1-43.** After a trust change -- signed membership no longer approves
-/// the key a route was proven with -- the relay must not answer ready from
-/// the evidence its next refresh pass is about to discard.  `/readyz` and
-/// public admission are this one call, so before the fix a load balancer
-/// read ready and the relay refused public work at that pass.
 /// Carry enough for the link to be worth a look, and take one.
 async fn busy_look(fixture: &H3Fixture, links: &mut peer_choice::Links) -> peer_choice::Why {
     let peer = &fixture.client_runtime;
@@ -793,15 +871,107 @@ async fn busy_look(fixture: &H3Fixture, links: &mut peer_choice::Links) -> peer_
         path.map_or(0, |path| path.sent)
     };
     let before = sent().await;
-    while sent().await < before + 100 {
-        let connection = peer.client.connect(destination.clone()).await;
-        let connection = connection.expect("connected");
-        let request = H3Fixture::health_request();
-        // Whether it is answered does not matter.
-        drop(connection.open(request).await.expect("a stream"));
-    }
+    timeout(Duration::from_secs(5), async {
+        while sent().await < before + 100 {
+            let connection = peer
+                .client
+                .connect(destination.clone())
+                .await
+                .expect("connected");
+            let request = H3Fixture::health_request();
+            drop(connection.open(request).await.expect("a stream"));
+        }
+    })
+    .await
+    .expect("generate enough QUIC packets for the next look");
     links.look(peer, vec![fixture.target.clone()]).await;
     peer.link_choices()[0].why
+}
+
+/// A typed failure on the selected connection must not withdraw an
+/// answering primary, even when peer_links is omitted.
+#[tokio::test]
+async fn peer_choice_secondary_failures_only_retire_that_connection() {
+    let fixture = H3Fixture::with_choice(None).await;
+    let peer = &fixture.client_runtime;
+    let dest = fixture.destination();
+    assert!(!peer.client.spreads());
+    peer.refresh_required_routes(vec![fixture.target.clone()])
+        .await
+        .expect("primary");
+    let target = &fixture.target;
+    let select = || async {
+        peer.client
+            .go_nearby(&dest, |connection| async move {
+                peer.probe_connection(
+                    &connection,
+                    target,
+                    TokioInstant::now() + peer_choice::ANSWER,
+                    &mut false,
+                )
+                .await
+                .is_ok()
+            })
+            .await
+            .expect("selected");
+        peer.client
+            .selected_call_connection(&dest)
+            .expect("secondary")
+    };
+    let connection = select().await;
+    let hook = RouteUnreachableHook {
+        readiness: Some((fixture.client_readiness.clone(), fixture.target.clone())),
+        link: (peer.client.clone(), dest.clone()),
+        secondary: Some(connection.incarnation()),
+        liveness: None,
+        owner_route: (peer.router.clone(), absence_tests::open_owner_token()),
+    };
+    hook.observe(&PeerRuntimeError::Transport(PeerTransportError::Silent))
+        .await;
+    assert!(peer.is_ready());
+    assert!(peer.client.selected_call_connection(&dest).is_none());
+    assert_eq!(
+        peer.client
+            .connect_for_call(dest.clone())
+            .await
+            .unwrap()
+            .carrier(),
+        PeerCarrier::Http3
+    );
+    connection.shutdown().await.expect("close old secondary");
+    let replacement = select().await;
+    assert_ne!(connection.incarnation(), replacement.incarnation());
+    hook.observe(&PeerRuntimeError::Transport(PeerTransportError::GoAway))
+        .await;
+    let current = peer
+        .client
+        .selected_call_connection(&dest)
+        .expect("new selection");
+    assert_eq!(current.incarnation(), replacement.incarnation());
+    assert!(peer.is_ready());
+    drop((connection, replacement, current));
+    fixture.shutdown().await;
+}
+
+/// Fixed and older peers can answer health without offering any counters.
+#[tokio::test]
+async fn peer_choice_does_not_require_counters_for_readiness() {
+    let fixture = H3Fixture::new(ProbeMode::Runtime, 8).await;
+    let runtime = &fixture.client_runtime;
+    assert!(!runtime.chooses_transport());
+    let connection = runtime
+        .client
+        .connect(fixture.destination())
+        .await
+        .expect("HTTP/3");
+    let deadline = TokioInstant::now() + Duration::from_secs(2);
+    let path = runtime
+        .ask_health(&connection, &fixture.target, deadline, &mut false, true)
+        .await
+        .expect("ordinary health response");
+    assert!(path.is_none());
+    assert!(runtime.link_choices().is_empty());
+    fixture.shutdown().await;
 }
 
 /// Each look takes what both relays have counted, and one that no longer
@@ -810,7 +980,7 @@ async fn busy_look(fixture: &H3Fixture, links: &mut peer_choice::Links) -> peer_
 async fn a_link_is_judged_by_what_both_relays_say() {
     use peer_choice::{Links, Why};
 
-    let fixture = H3Fixture::new(ProbeMode::Runtime, 8).await;
+    let fixture = H3Fixture::with_choice(None).await;
     let mut links = Links::new();
     for _ in 0..3 {
         assert_eq!(busy_look(&fixture, &mut links).await, Why::NotKnown);
@@ -828,6 +998,11 @@ async fn a_link_is_judged_by_what_both_relays_say() {
     fixture.shutdown().await;
 }
 
+/// **E1-43.** After a trust change -- signed membership no longer approves
+/// the key a route was proven with -- the relay must not answer ready from
+/// the evidence its next refresh pass is about to discard.  `/readyz` and
+/// public admission are this one call, so before the fix a load balancer
+/// read ready and the relay refused public work at that pass.
 #[tokio::test]
 async fn readiness_is_withheld_from_a_trust_change_until_the_route_is_proven_again() {
     let fixture = H3Fixture::new(ProbeMode::Runtime, 2).await;

@@ -5,6 +5,28 @@
 
 use std::{sync::Arc, time::Duration};
 
+use tokio::sync::Semaphore;
+
+// A kernel query can block on older Linux versions. Keep the permit inside
+// the worker, even if the requesting health stream times out or disappears.
+static READERS: Semaphore = Semaphore::const_new(4);
+const READ_TIMEOUT: Duration = Duration::from_millis(150);
+
+async fn read_counts<T: Send + 'static>(
+    slots: &'static Semaphore,
+    read: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    let permit = slots.try_acquire().ok()?;
+    let worker = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        read()
+    });
+    tokio::time::timeout(READ_TIMEOUT, worker)
+        .await
+        .ok()?
+        .ok()?
+}
+
 use super::{
     ClientConnection, PeerCarrier, PeerClient, PeerDestination, PeerLink, PeerServerDiagnostics,
     PoolCommand,
@@ -39,7 +61,7 @@ impl PeerPath {
 impl PeerLink {
     /// `None` over TCP where the system does not say, which is everywhere but
     /// on Linux.
-    fn path(&self) -> Option<PeerPath> {
+    async fn path(&self) -> Option<PeerPath> {
         match self {
             Self::Quic(connection) => {
                 let path = connection.stats().path;
@@ -49,11 +71,15 @@ impl PeerLink {
                     lost: path.lost_packets,
                 })
             }
-            Self::Tcp(link) => link.path().map(|path| PeerPath {
-                round_trip: path.rtt,
-                sent: path.sent,
-                lost: path.sent_again,
-            }),
+            Self::Tcp(link) => {
+                let reader = link.path_reader()?;
+                let path = read_counts(&READERS, move || reader.read().ok()).await?;
+                Some(PeerPath {
+                    round_trip: path.rtt,
+                    sent: path.sent,
+                    lost: path.sent_again,
+                })
+            }
         }
     }
 }
@@ -66,7 +92,7 @@ impl PeerClient {
             for connection in client.open_to(destination).await {
                 // Missing TCP counts alongside QUIC must not look like a
                 // loss-free link.
-                let seen = connection.connection.path()?;
+                let seen = connection.connection.path().await?;
                 path = Some(path.map_or(seen, |prior| seen.and(prior)));
             }
         }
@@ -98,18 +124,42 @@ impl PeerClient {
 impl PeerServerDiagnostics {
     /// What this side has seen of the connections that `peer_node_id` opened:
     /// mostly the answers that it sent there.
-    #[must_use]
-    pub fn path_from(&self, peer_node_id: &str) -> Option<PeerPath> {
-        self.slots
-            .iter()
-            .filter_map(|cell| cell.borrow().clone())
-            .filter(|connection| {
-                connection.peer_node_id == peer_node_id && !connection.connection.is_closed()
-            })
-            .try_fold(None, |prior, connection| {
-                let seen = connection.connection.path()?;
-                Some(Some(prior.map_or(seen, |prior| seen.and(prior))))
-            })
-            .flatten()
+    pub async fn path_from(&self, peer_node_id: &str) -> Option<PeerPath> {
+        let mut path = None;
+        for slot in self.slots.iter() {
+            let Some(connection) = slot.borrow().clone() else {
+                continue;
+            };
+            if connection.peer_node_id == peer_node_id && !connection.connection.is_closed() {
+                let seen = connection.connection.path().await?;
+                path = Some(path.map_or(seen, |prior| seen.and(prior)));
+            }
+        }
+        path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stalled_path_read_does_not_block_the_runtime_or_free_its_slot() {
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let (release, wait) = std::sync::mpsc::channel();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let blocked = tokio::spawn(read_counts(&SLOT, move || {
+            let _ = started.send(());
+            wait.recv_timeout(Duration::from_secs(5)).ok()
+        }));
+        ready.await.expect("reader started");
+        assert_eq!(blocked.await.unwrap(), None);
+        assert_eq!(SLOT.available_permits(), 0);
+        assert_eq!(read_counts(&SLOT, || Some(())).await, None);
+        release.send(()).expect("reader still running");
+        let _permit = tokio::time::timeout(Duration::from_secs(2), SLOT.acquire())
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

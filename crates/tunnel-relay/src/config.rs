@@ -745,8 +745,12 @@ pub struct ClusterConfig {
     /// With `"auto"` this relay measures each link and chooses by itself.
     /// Everything goes over HTTP/3, or HTTP/2 where UDP does not pass, but the
     /// calls to a relay nearby take HTTP/2 while the link loses nothing.
-    #[serde(default)]
-    pub peer_transport: PeerTransport,
+    ///
+    /// Rust callers keep using a nonempty list. To opt into automatic
+    /// selection use [`ClusterConfig::AUTO_PEER_TRANSPORT`] instead. Empty
+    /// lists in TOML are rejected, including in automatic mode.
+    #[serde(default = "http3_alone", deserialize_with = "peer_carriers")]
+    pub peer_transport: Vec<PeerCarrier>,
     /// What this relay accepts from the others. Absent, what `peer_transport`
     /// names. To change a running cluster, add the new one here on every relay
     /// first, then change `peer_transport`.
@@ -759,65 +763,17 @@ pub struct ClusterConfig {
     pub peer_congestion: MasqueCongestion,
 }
 
-/// What a relay reaches the others over: a list, the preferred one first.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PeerTransport {
-    list: Vec<PeerCarrier>,
-    chosen_by_relay: bool,
+fn http3_alone() -> Vec<PeerCarrier> {
+    vec![PeerCarrier::Http3]
 }
 
-impl PeerTransport {
-    /// Each link is measured, and takes what does best on it.
-    #[must_use]
-    pub fn auto() -> Self {
-        Self {
-            list: vec![PeerCarrier::Http3, PeerCarrier::Http2],
-            chosen_by_relay: true,
-        }
-    }
-
-    /// Whether the relay chooses for each link, and not the list's order.
-    #[must_use]
-    pub const fn is_auto(&self) -> bool {
-        self.chosen_by_relay
-    }
-
-    /// Only Linux can measure both the QUIC and the TCP side of the choice.
-    /// The ordered fallback list still works everywhere.
-    pub(crate) const fn measures_paths(&self) -> bool {
-        self.is_auto() && cfg!(target_os = "linux")
-    }
-}
-
-impl Default for PeerTransport {
-    fn default() -> Self {
-        vec![PeerCarrier::Http3].into()
-    }
-}
-
-impl From<Vec<PeerCarrier>> for PeerTransport {
-    fn from(list: Vec<PeerCarrier>) -> Self {
-        Self {
-            list,
-            chosen_by_relay: false,
-        }
-    }
-}
-
-impl std::ops::Deref for PeerTransport {
-    type Target = [PeerCarrier];
-
-    fn deref(&self) -> &[PeerCarrier] {
-        &self.list
-    }
-}
-
-impl<'de> Deserialize<'de> for PeerTransport {
-    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        Ok(match PeerNames::deserialize(input)? {
-            PeerNames::One(name) if name == "auto" => Self::auto(),
-            names => names.carriers()?.into(),
-        })
+fn peer_carriers<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<PeerCarrier>, D::Error> {
+    match PeerNames::deserialize(input)? {
+        PeerNames::One(name) if name == "auto" => Ok(ClusterConfig::AUTO_PEER_TRANSPORT),
+        PeerNames::Several(names) if names.is_empty() => Err(serde::de::Error::custom(
+            "cluster.peer_transport must name at least one transport",
+        )),
+        names => names.carriers(),
     }
 }
 
@@ -850,10 +806,37 @@ fn accepted_peer_carriers<'de, D: serde::Deserializer<'de>>(
 }
 
 impl ClusterConfig {
+    /// No fixed order was supplied. This reserved value is produced only by
+    /// the scalar "auto" in TOML. The omitted setting remains HTTP/3 alone.
+    pub const AUTO_PEER_TRANSPORT: Vec<PeerCarrier> = Vec::new();
+
+    /// Whether to choose the transport of short calls on each link.
+    #[must_use]
+    pub fn chooses_peer_transport(&self) -> bool {
+        self.peer_transport.is_empty()
+    }
+
+    /// Fixed lists retain their order. Automatic mode always has exactly
+    /// these two carriers, including on hosts without TCP statistics.
+    #[must_use]
+    pub fn outgoing_peer_transports(&self) -> &[PeerCarrier] {
+        if self.chooses_peer_transport() {
+            &[PeerCarrier::Http3, PeerCarrier::Http2]
+        } else {
+            &self.peer_transport
+        }
+    }
+
+    pub(crate) fn measures_paths(&self) -> bool {
+        self.chooses_peer_transport() && cfg!(target_os = "linux")
+    }
+
     /// The transports this relay accepts from the others.
     #[must_use]
     pub fn accepted_peer_transports(&self) -> &[PeerCarrier] {
-        self.peer_accept.as_deref().unwrap_or(&self.peer_transport)
+        self.peer_accept
+            .as_deref()
+            .unwrap_or_else(|| self.outgoing_peer_transports())
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -867,7 +850,7 @@ impl ClusterConfig {
             let twice = |(place, transport)| transports[..place].contains(transport);
             !transports.is_empty() && !transports.iter().enumerate().any(twice)
         };
-        if !each_once(&self.peer_transport) {
+        if !each_once(self.outgoing_peer_transports()) {
             return Err(ConfigError::Invalid(
                 "cluster.peer_transport must name at least one transport, and none twice",
             ));
@@ -3233,9 +3216,9 @@ consumer_tls_private_key = "consumer-key.pem"
                 .map(|config| config.cluster.expect("the table"))
         };
         let today = cluster("").unwrap();
-        assert_eq!(*today.peer_transport, [PeerCarrier::Http3]);
-        assert!(!today.peer_transport.is_auto());
-        assert!(!today.peer_transport.measures_paths());
+        assert_eq!(today.peer_transport, [PeerCarrier::Http3]);
+        assert!(!today.chooses_peer_transport());
+        assert!(!today.measures_paths());
         assert_eq!(today.accepted_peer_transports(), [PeerCarrier::Http3]);
         assert_eq!(today.peer_congestion, MasqueCongestion::Cubic);
 
@@ -3245,7 +3228,7 @@ consumer_tls_private_key = "consumer-key.pem"
         assert_eq!(plain.accepted_peer_transports(), [PeerCarrier::Http1Plain]);
         assert_eq!(plain.peer_congestion, MasqueCongestion::Bbr);
         let moving = cluster("peer_accept = [\"http3\", \"http2\"]").unwrap();
-        assert_eq!(*moving.peer_transport, [PeerCarrier::Http3]);
+        assert_eq!(moving.peer_transport, [PeerCarrier::Http3]);
         assert_eq!(
             moving.accepted_peer_transports(),
             [PeerCarrier::Http3, PeerCarrier::Http2]
@@ -3254,22 +3237,23 @@ consumer_tls_private_key = "consumer-key.pem"
         // A list keeps its order, and all of it is accepted.
         let list = cluster("peer_transport = [\"http2\", \"http3\"]").unwrap();
         assert_eq!(
-            *list.peer_transport,
+            list.peer_transport,
             [PeerCarrier::Http2, PeerCarrier::Http3]
         );
-        assert_eq!(list.accepted_peer_transports(), &*list.peer_transport);
-        assert!(!list.peer_transport.is_auto());
+        assert_eq!(list.accepted_peer_transports(), &list.peer_transport);
+        assert!(!list.chooses_peer_transport());
 
         // The relay chooses, and accepts all it may choose from.
         let auto = cluster("peer_transport = \"auto\"").unwrap();
-        assert!(auto.peer_transport.is_auto());
-        assert_eq!(
-            auto.peer_transport.measures_paths(),
-            cfg!(target_os = "linux")
-        );
+        assert!(auto.chooses_peer_transport());
+        assert_eq!(auto.measures_paths(), cfg!(target_os = "linux"));
         let fixed = cluster(r#"peer_transport = ["http3", "http2"]"#).unwrap();
-        assert!(!fixed.peer_transport.measures_paths());
-        assert_eq!(*fixed.peer_transport, *auto.peer_transport);
+        assert!(!fixed.measures_paths());
+        assert_eq!(fixed.peer_transport, auto.outgoing_peer_transports());
+        let mut configured = auto.clone();
+        configured.peer_transport = vec![PeerCarrier::Http2, PeerCarrier::Http3];
+        configured.validate().expect("public Vec API");
+        assert!(!configured.chooses_peer_transport());
         let both = [PeerCarrier::Http3, PeerCarrier::Http2];
         assert_eq!(auto.accepted_peer_transports(), both);
 
@@ -3281,7 +3265,7 @@ consumer_tls_private_key = "consumer-key.pem"
         );
         let embedded = ServeConfig::parse(&embedded).unwrap();
         assert_eq!(
-            *embedded.cluster.expect("the table").peer_transport,
+            embedded.cluster.expect("the table").peer_transport,
             [PeerCarrier::Http2Plain, PeerCarrier::Http2]
         );
 

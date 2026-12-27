@@ -41,6 +41,14 @@ fn endpoints_with_client_limits(
     server_limits: &PeerTransportLimits,
     client_limits: Option<&PeerTransportLimits>,
 ) -> TestResult<Endpoints> {
+    Ok(endpoints_with_tcp(server_limits, client_limits, false)?.0)
+}
+
+fn endpoints_with_tcp(
+    server_limits: &PeerTransportLimits,
+    client_limits: Option<&PeerTransportLimits>,
+    tcp: bool,
+) -> TestResult<(Endpoints, Option<PeerTcpListener>)> {
     let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?;
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -73,7 +81,17 @@ fn endpoints_with_client_limits(
         ca.pem().as_bytes(),
     )?;
     server_limits.apply_to_server_config(&mut server_config)?;
-    let server = quinn::Endpoint::server(server_config, "127.0.0.1:0".parse()?)?;
+    let (server, socket) = loop {
+        let server = quinn::Endpoint::server(server_config.clone(), "127.0.0.1:0".parse()?)?;
+        if !tcp {
+            break (server, None);
+        }
+        match std::net::TcpListener::bind(server.local_addr()?) {
+            Ok(socket) => break (server, Some(socket)),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
     let destination = PeerDestination::new(server.local_addr()?, "localhost");
     let mut client_endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
     let mut client_config = load_peer_client_config_from_pem(
@@ -90,12 +108,35 @@ fn endpoints_with_client_limits(
         ApprovedPeerPins::new([server_pin])?,
         client_limits.cloned().unwrap_or_else(limits),
     )?;
-    Ok(Endpoints {
-        server,
-        client,
-        destination,
-        pins: SharedPeerPins::new(ApprovedPeerPins::new([client_pin])?)?,
-    })
+    let (client, listener) = if let Some(socket) = socket {
+        let ca = ca.pem();
+        let identity = |chain: &str, key: &str| {
+            crate::RotatingPeerIdentity::from_pem(chain.as_bytes(), key.as_bytes(), ca.as_bytes())
+        };
+        let clients = identity(&client_chain, &client_key)?.tcp_client_config(ca.as_bytes())?;
+        let servers = identity(&server_chain, &server_key)?.tcp_server_config(ca.as_bytes())?;
+        socket.set_nonblocking(true)?;
+        let listener = PeerTcpListener::new(
+            tokio::net::TcpListener::from_std(socket)?,
+            servers,
+            &[PeerCarrier::Http2],
+        );
+        (
+            client.with_nearby(PeerCarrier::Http2, clients)?,
+            Some(listener),
+        )
+    } else {
+        (client, None)
+    };
+    Ok((
+        Endpoints {
+            server,
+            client,
+            destination,
+            pins: SharedPeerPins::new(ApprovedPeerPins::new([client_pin])?)?,
+        },
+        listener,
+    ))
 }
 
 // Use raw Quinn on the configured endpoints to observe connection credit before
@@ -734,6 +775,129 @@ async fn closed_by_client(server: quinn::Endpoint) -> TestResult<Vec<u8>> {
     }
 }
 
+async fn unpooled_primary(
+    client: &PeerClient,
+    destination: &PeerDestination,
+) -> TestResult<(DialTurn, Arc<ClientConnection>)> {
+    let (reply, checkout) = oneshot::channel();
+    client
+        .pool()
+        .send(PoolCommand::Checkout {
+            destination: destination.clone(),
+            spread: false,
+            pins: client.pin_provider.snapshot(),
+            local_identity: None,
+            reply,
+        })
+        .await
+        .map_err(|_| "the pool task is gone")?;
+    let Checkout::Dial {
+        previous: None,
+        local_generation,
+        begin_with: 0,
+        peer_closes: false,
+        turn,
+        ..
+    } = timeout(BOUND, checkout).await???
+    else {
+        return Err("the first checkout did not get the dial turn".into());
+    };
+    let dialed = client
+        .dial(
+            destination.clone(),
+            local_generation,
+            Instant::now() + BOUND,
+            &[0],
+        )
+        .await?;
+    Ok((turn, dialed))
+}
+
+// Delay the primary driver's completion past the join deadline. Its
+// supervisor must still report the error, and the secondary must close in
+// parallel even though the first join will fail.
+#[tokio::test]
+async fn close_peer_joins_both_carriers_under_one_deadline() -> TestResult {
+    let limits = limits();
+    let (
+        Endpoints {
+            server,
+            client,
+            destination,
+            pins,
+        },
+        listener,
+    ) = endpoints_with_tcp(&limits, None, true)?;
+    let server = PeerServer::new_with_pin_provider(
+        server,
+        pins,
+        limits.clone(),
+        |_: &TlsIdentity, _: &Request<()>| true,
+        |_: TlsIdentity, _: Request<()>, _: PeerServerStream| async { Ok(()) },
+    )?
+    .with_tcp(listener.expect("TCP enabled"));
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(server.serve(cancel.clone()));
+    let (turn, mut dialed) = unpooled_primary(&client, &destination).await?;
+    // Both transports are real. Hold the real primary task handles for
+    // cleanup and substitute a stuck driver behind its normal join queue.
+    let (joins, requests) = mpsc::channel(CONNECTION_JOIN_QUEUE);
+    let original = std::mem::replace(&mut Arc::get_mut(&mut dialed).unwrap().joins, joins);
+    let stuck = tokio::spawn(std::future::pending());
+    let supervisor = tokio::spawn(supervise_client_connection(
+        requests,
+        stuck,
+        tokio::spawn(async {}),
+    ));
+    let primary = client.finish_dial(turn, dialed).await?;
+    client
+        .go_nearby(&destination, |candidate| async move {
+            candidate.peer_identity().role_id() == "c246-server"
+        })
+        .await?;
+    let secondary = client
+        .selected_call_connection(&destination)
+        .expect("selected");
+    assert_eq!(primary.carrier(), PeerCarrier::Http3);
+    assert_eq!(secondary.carrier(), PeerCarrier::Http2);
+
+    tokio::time::pause();
+    let start = Instant::now();
+    let close = client.close_peer(&destination);
+    tokio::pin!(close);
+    tokio::select! {
+        () = secondary.inner.cancel.cancelled() => {},
+        ended = &mut close => panic!("close returned before HTTP/2 was cancelled: {ended:?}"),
+    }
+    assert!(start.elapsed() < limits.drain_timeout);
+    let result = timeout(BOUND, close).await?;
+    assert!(
+        matches!(result, Err(PeerTransportError::Timeout)),
+        "{result:?}"
+    );
+    assert!(start.elapsed() >= limits.drain_timeout);
+    assert!(start.elapsed() <= limits.drain_timeout + Duration::from_millis(2));
+    tokio::time::resume();
+    assert!(primary.inner.connection.is_closed());
+    assert!(secondary.inner.connection.is_closed());
+    assert!(client.pool_stats().await.pooled_connections.is_empty());
+    assert!(client.selected_call_connection(&destination).is_none());
+    let (reply, joined) = oneshot::channel();
+    original
+        .send(JoinRequest {
+            deadline: Instant::now() + BOUND,
+            reply,
+        })
+        .await
+        .map_err(|_| "primary supervisor closed")?;
+    timeout(BOUND, joined).await???;
+    drop((primary, secondary));
+    timeout(BOUND, supervisor).await??;
+    cancel.cancel();
+    timeout(BOUND, task).await???;
+    Ok(())
+}
+
 // A dial that finishes after `PeerClient::shutdown` took the pooled
 // connections it joins must not be pooled behind it: nothing would close it,
 // join its tasks or return its connection permit until the last clone of the
@@ -749,38 +913,7 @@ async fn dial_finished_after_shutdown_is_closed_joined_and_not_pooled() -> TestR
     } = endpoints(&limits())?;
     let server_task = tokio::spawn(closed_by_client(server));
 
-    let (reply, checkout) = oneshot::channel();
-    client
-        .pool()
-        .send(PoolCommand::Checkout {
-            destination: destination.clone(),
-            spread: false,
-            patient: true,
-            pins: client.pin_provider.snapshot(),
-            local_identity: None,
-            reply,
-        })
-        .await
-        .map_err(|_| "the pool task is gone")?;
-    let Checkout::Dial(ToDial {
-        previous: None,
-        local_generation,
-        begin_with: 0,
-        peer_closes: false,
-        turn,
-        ..
-    }) = timeout(BOUND, checkout).await???
-    else {
-        return Err("the first checkout did not get the dial turn".into());
-    };
-    let dialed = client
-        .dial(
-            destination.clone(),
-            local_generation,
-            Instant::now() + BOUND,
-            &[0],
-        )
-        .await?;
+    let (turn, dialed) = unpooled_primary(&client, &destination).await?;
     let max_connections = limits().max_connections;
     assert_eq!(client.connections.available_permits(), max_connections - 1);
     assert!(dialed.connection.quic().close_reason().is_none());

@@ -8,7 +8,7 @@ use std::{
 
 use tokio::net::TcpStream;
 
-use crate::{control::Link, wire::Request};
+use crate::wire::Request;
 
 /// The state of a connection's path, as the sending side sees it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,7 +26,8 @@ pub struct PathCounts {
 /// Reads the counts of one connection, for as long as that exists.
 ///
 /// It names the connection and doesn't hold it, so whoever owns the socket may
-/// wrap or close it. One reading is one short system call, on Linux only.
+/// wrap or close it. Only [`Self::read`] queries Linux socket diagnostics.
+/// That query can block on older kernels. Use a bounded blocking worker.
 #[derive(Debug)]
 pub struct PathReader {
     request: Request,
@@ -63,10 +64,8 @@ impl PathReader {
     /// # Errors
     /// The system does not report on its connections, or `stream` has none.
     pub fn new(stream: &TcpStream) -> io::Result<Self> {
-        let mut request = None;
-        stream.lookup(&mut request)?;
         Ok(Self {
-            request: request.ok_or(io::ErrorKind::NotConnected)?,
+            request: crate::sys::path_request(stream)?,
             sent: Counter::default(),
             sent_again: Counter::default(),
         })
