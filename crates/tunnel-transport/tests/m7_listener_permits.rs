@@ -31,9 +31,8 @@ const SLOW_BODY: &str = "slow-done";
 
 /// Pre-request bound used by the permit-exhaustion fixture.  It is long enough
 /// that 64 real handshakes complete well inside it, so the "further connection
-/// is refused" observation cannot pass by accident.  Two seconds
-/// were too few on a busy Windows computer.
-const FILL_PRE_REQUEST: Duration = Duration::from_secs(6);
+/// is refused" observation cannot pass by accident.
+const FILL_PRE_REQUEST: Duration = Duration::from_secs(4);
 /// Pre-request bound used by the survival fixture, which needs a bound much
 /// shorter than the in-flight request it must outlive.
 const SURVIVAL_PRE_REQUEST: Duration = Duration::from_millis(300);
@@ -165,11 +164,15 @@ async fn silent_tls_connections_release_listener_permits_within_the_pre_request_
     let timeouts = ListenerTimeouts {
         handshake_timeout: Duration::from_secs(5),
         pre_request_timeout: FILL_PRE_REQUEST,
-        http1_header_read_timeout: Duration::from_millis(500),
+        // Hyper counts this one on a silent connection too, and the listener takes
+        // none that is longer than the one above.  At half a second it
+        // closed the first of the 64 before a busy computer had them all.
+        http1_header_read_timeout: FILL_PRE_REQUEST,
     };
     let fixture = Fixture::start(timeouts).await?;
 
     // Fill every listener permit with handshaken-but-silent TLS connections.
+    let began = Instant::now();
     let mut handshakes = JoinSet::new();
     for _ in 0..DEFAULT_MAX_CONCURRENT_HANDSHAKES {
         let address = fixture.address;
@@ -185,7 +188,7 @@ async fn silent_tls_connections_release_listener_permits_within_the_pre_request_
     while let Some(joined) = handshakes.join_next().await {
         silent.push(joined??);
     }
-    let filled_at = Instant::now();
+    let (filled_at, filled_in) = (Instant::now(), began.elapsed());
     assert_eq!(
         silent.len(),
         DEFAULT_MAX_CONCURRENT_HANDSHAKES,
@@ -213,6 +216,7 @@ async fn silent_tls_connections_release_listener_permits_within_the_pre_request_
         );
     }
     let closed_after = filled_at.elapsed();
+    eprintln!("64 connections in {filled_in:?}, closed {closed_after:?} later");
     assert!(
         closed_after < FILL_PRE_REQUEST + Duration::from_secs(3),
         "silent connections were closed after {closed_after:?}, beyond the configured bound"
