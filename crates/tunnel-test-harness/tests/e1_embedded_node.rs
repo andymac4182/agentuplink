@@ -123,23 +123,16 @@ const PROCESS_BOUND: Duration = Duration::from_secs(15);
 const SCENARIO_BOUND: Duration = Duration::from_secs(900);
 const NODE_IDS: [&str; 3] = ["relay-a", "relay-b", "relay-c"];
 const INCARNATION: &str = "e1-incarnation-a";
-/// Case 5: how soon after a member is killed its peers must be unready.  One
-/// refresh pass: a 5 s tick plus a 5 s probe deadline, with margin.
-const FAIL_CLOSED_BOUND: Duration = Duration::from_secs(14);
-/// Case 5: how long after a member is killed its peers may stay unready.
-/// The beacon lifetime (15 s) plus two refresh passes of at most 10 s each,
-/// with margin for scheduling on a loaded host.
-const ABSENT_PEER_BOUND: Duration = Duration::from_secs(50);
+/// Case 5: how soon after a member is killed a request for its device must be
+/// refused at once, as not dispatched.  One refresh pass: a 5 s tick plus a
+/// 5 s probe deadline, with margin.
+const MISSED_BOUND: Duration = Duration::from_secs(14);
 /// Case 5: the longest a request already riding the pooled peer connection
 /// to a killed owner may wait for its typed answer (E1-23): the peer
 /// connection liveness timeout (15 s, kept honest by QUIC keep-alive every
 /// 5 s), with margin for scheduling on a loaded host.  It was the peer idle
 /// timeout, 60 s, before E1-23.
 const IN_WINDOW_BOUND: Duration = Duration::from_secs(22);
-/// Case 5: the excuse can never come sooner than this after a kill.  The
-/// beacon is refreshed every 5 s and lives 15 s, so it outlives its writer
-/// by at least 10 s, and a second confirming pass is at least 5 s later.
-const MIN_EXCUSE_DELAY: Duration = Duration::from_secs(12);
 
 fn fail<T>(message: impl Into<String>) -> Gate<T> {
     Err(message.into())
@@ -991,6 +984,20 @@ impl Deployment {
                 return fail(format!(
                     "{what}: relays {instances:?} answered {observed:?} after {bound:?}, expected {status}"
                 ));
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Ask every relay in `instances` for its readiness until one is not
+    /// ready, and say which.
+    async fn first_unready(&self, instances: &[usize]) -> Gate<String> {
+        loop {
+            for instance in instances {
+                let status = self.relay_ready(*instance).await?;
+                if status != 200 {
+                    return Ok(format!("relay {instance} answered /readyz with {status}"));
+                }
             }
             sleep(Duration::from_millis(250)).await;
         }
@@ -2750,11 +2757,10 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
 
     // Case 5 (task row E1-14): the owning host is killed outright, with no
     // chance to release its lease or delete its liveness beacon, and is NOT
-    // brought back.  The survivors fail closed at first -- every member is a
-    // required peer route -- and then, once the dead member's beacon has
-    // lapsed and two refresh passes have confirmed it, become ready again
-    // by themselves.  The device gets a fresh session on a survivor without
-    // anyone touching it, the inventory, or the survivors.
+    // brought back.  The survivors stay ready throughout (M7-C243): only
+    // requests for the dead member's own device are refused, and typed, until
+    // its lease has ended.  The device then gets a fresh session on a survivor
+    // without anyone touching it, the inventory, or the survivors.
     let settled = wait_owner(catalog, &device, "owner before kill", |owner| {
         deployment.hosts[owner.0].process.is_some()
     })
@@ -2802,75 +2808,72 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
             is("disconnected"),
         )
         .await?;
-    // Fail closed first: both survivors withdraw readiness while the dead
-    // member's beacon is still present.
-    let unready_after = deployment
-        .wait_relays(&survivors, 503, FAIL_CLOSED_BOUND, "survivors unready")
-        .await?;
-    require(
-        killed_at.elapsed() < Duration::from_secs(15),
-        "the survivors were not observed unready before the beacon could lapse",
-    )?;
-    // A consumer request for the device while the dead owner's lease is
-    // still live and the survivors are unready gets a typed refusal,
-    // promptly: no hang, no success.  (A request in the few seconds before
-    // the survivors' next refresh pass notices the dead peer still rides the
-    // pooled peer connection; that window is older than E1-14 and is not
-    // what this case measures.)
-    let asked_at = Instant::now();
-    let (lease_status, lease_body) = deployment.echo(0, survivors[0], b"case5-lease").await?;
-    require(
-        lease_status == 503 && asked_at.elapsed() < Duration::from_secs(15),
-        format!(
-            "a request for a device whose owner was just killed answered {lease_status} after {:?}: {}",
-            asked_at.elapsed(),
-            String::from_utf8_lossy(&lease_body)
-        ),
-    )?;
-    eprintln!(
-        "e1: case 5 request while the dead owner's lease is live: {lease_status} {} ({:?} after the kill)",
-        String::from_utf8_lossy(&lease_body).trim(),
-        killed_at.elapsed()
-    );
-    // Then ready again with the member still dead and nothing restarted.
-    deployment
-        .wait_relays(
-            &survivors,
-            200,
-            ABSENT_PEER_BOUND.saturating_sub(killed_at.elapsed()),
-            "survivors ready again with a member dead",
+    let recovered = async {
+        // While the dead owner's lease is still live a request for its device
+        // is never served, and once the peer is known to be missing it is
+        // refused at once.  (A request in the few seconds before that still
+        // rides the pooled peer connection; `in_window` measures that.)
+        let refused_after = loop {
+            let asked_at = Instant::now();
+            let (status, body) = deployment.echo(0, survivors[0], b"case5-lease").await?;
+            let text = String::from_utf8_lossy(&body).into_owned();
+            require(
+                status != 200,
+                format!("a request for a device whose owner was just killed was served: {text}"),
+            )?;
+            if status == 503
+                && text.contains("\"PEER_UNAVAILABLE\"")
+                && text.contains("\"not_dispatched\"")
+                && asked_at.elapsed() < Duration::from_secs(2)
+            {
+                eprintln!(
+                    "e1: case 5 request while the dead owner's lease is live: {status} {}",
+                    text.trim()
+                );
+                break killed_at.elapsed();
+            }
+            require(
+                killed_at.elapsed() < MISSED_BOUND,
+                format!(
+                    "requests for the killed owner's device were not refused at once after {MISSED_BOUND:?}; the last answered {status} after {:?}: {text}",
+                    asked_at.elapsed()
+                ),
+            )?;
+            sleep(Duration::from_millis(250)).await;
+        };
+        let fresh = wait_owner(
+            catalog,
+            &device,
+            "fresh session after owner kill",
+            |owner| owner.0 != settled.0 && owner.1 != settled.1,
         )
         .await?;
-    let excused_after = killed_at.elapsed();
-    require(
-        excused_after >= MIN_EXCUSE_DELAY,
-        format!("the survivors excused the dead member after only {excused_after:?}"),
-    )?;
+        deployment
+            .wait_device_event(
+                kill_from,
+                "reconnected after owner kill",
+                STEP,
+                is("reconnected"),
+            )
+            .await?;
+        let reconnected_after = killed_at.elapsed();
+        for instance in &survivors {
+            deployment
+                .wait_echo(0, *instance, &format!("case5-down-via{instance}"))
+                .await?;
+        }
+        Ok::<_, String>((refused_after, fresh, reconnected_after))
+    };
+    let (refused_after, fresh, reconnected_after) = tokio::select! {
+        recovered = recovered => recovered?,
+        unready = deployment.first_unready(&survivors) => {
+            return fail(format!("{} {:?} after another host was killed", unready?, killed_at.elapsed()));
+        }
+    };
     require(
         deployment.hosts[settled.0].process.is_none(),
         "control: the killed host is still down",
     )?;
-    let fresh = wait_owner(
-        catalog,
-        &device,
-        "fresh session after owner kill",
-        |owner| owner.0 != settled.0 && owner.1 != settled.1,
-    )
-    .await?;
-    deployment
-        .wait_device_event(
-            kill_from,
-            "reconnected after owner kill",
-            STEP,
-            is("reconnected"),
-        )
-        .await?;
-    let reconnected_after = killed_at.elapsed();
-    for instance in &survivors {
-        deployment
-            .wait_echo(0, *instance, &format!("case5-down-via{instance}"))
-            .await?;
-    }
     let (window_status, window_body, window_elapsed) = in_window
         .await
         .map_err(|error| format!("in-window request task: {error}"))??;
@@ -2914,7 +2917,7 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
             .await?;
     }
     eprintln!(
-        "e1: case 5 passed (owner host {} killed; survivors unready after {unready_after:?}, ready again {excused_after:?} after the kill with the host still down; fresh session {} owned by host {} {reconnected_after:?} after the kill; host returned)",
+        "e1: case 5 passed (owner host {} killed; survivors ready throughout; requests for its device refused at once from {refused_after:?} after the kill; fresh session {} owned by host {} {reconnected_after:?} after the kill; host returned)",
         settled.0, fresh.1, fresh.0
     );
 
