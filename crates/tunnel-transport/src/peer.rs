@@ -2741,6 +2741,9 @@ impl Drop for ClientConnection {
 /// connection alone (E1-23).
 struct ConnectionHandleLease {
     handles: Arc<AtomicUsize>,
+    // A checkout normally has just one owner. Allocate the shared
+    // lifetime only when a caller makes a second handle.
+    shared: OnceLock<Arc<()>>,
 }
 
 impl ConnectionHandleLease {
@@ -2751,7 +2754,7 @@ impl ConnectionHandleLease {
     /// The use is counted first.  Once that has succeeded a pending claim
     /// can no longer win its compare-and-swap, and the next claim needs a
     /// fresh idle period, by which time the handle count is visible.
-    fn checkout(uses: &AtomicU64, handles: &Arc<AtomicUsize>) -> Option<Arc<Self>> {
+    fn checkout(uses: &AtomicU64, handles: &Arc<AtomicUsize>) -> Option<Self> {
         if !record_connection_use(uses) {
             return None;
         }
@@ -2760,23 +2763,42 @@ impl ConnectionHandleLease {
 
     /// Take a lease on a connection this caller has just dialled, which no
     /// idle period can have elapsed on.
-    fn dialed(uses: &AtomicU64, handles: &Arc<AtomicUsize>) -> Arc<Self> {
+    fn dialed(uses: &AtomicU64, handles: &Arc<AtomicUsize>) -> Self {
         let lease = Self::hold(handles);
         let _ = record_connection_use(uses);
         lease
     }
 
-    fn hold(handles: &Arc<AtomicUsize>) -> Arc<Self> {
+    fn hold(handles: &Arc<AtomicUsize>) -> Self {
         handles.fetch_add(1, Ordering::AcqRel);
-        Arc::new(Self {
-            handles: handles.clone(),
-        })
+        Self {
+            handles: Arc::clone(handles),
+            shared: OnceLock::new(),
+        }
+    }
+}
+
+impl Clone for ConnectionHandleLease {
+    fn clone(&self) -> Self {
+        let group = self.shared.get_or_init(|| Arc::new(()));
+        Self {
+            handles: self.handles.clone(),
+            shared: OnceLock::from(Arc::clone(group)),
+        }
     }
 }
 
 impl Drop for ConnectionHandleLease {
     fn drop(&mut self) {
-        self.handles.fetch_sub(1, Ordering::AcqRel);
+        // Every shared owner consumes its token this way, so exactly
+        // one releases the checkout even when the drops race.
+        if self
+            .shared
+            .take()
+            .is_none_or(|group| Arc::into_inner(group).is_some())
+        {
+            self.handles.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -2786,7 +2808,7 @@ impl Drop for ConnectionHandleLease {
 #[derive(Clone)]
 pub struct PeerConnectionHandle {
     inner: Arc<ClientConnection>,
-    _lease: Arc<ConnectionHandleLease>,
+    _lease: ConnectionHandleLease,
 }
 
 impl PeerConnectionHandle {
@@ -3066,17 +3088,53 @@ struct CheckoutWaiter {
     reply: oneshot::Sender<Result<Checkout, PeerTransportError>>,
 }
 
+impl CheckoutWaiter {
+    // Register a single close notification synchronously. An exhausted
+    // Tokio budget can otherwise return Pending before installing it.
+    // This polls only the oneshot's closed state, never the caller.
+    fn still_waiting(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+        std::pin::pin!(tokio::task::unconstrained(self.reply.closed()))
+            .poll(cx)
+            .is_pending()
+    }
+
+    fn trim_closed_ends(waiters: &mut std::collections::VecDeque<Self>) {
+        while waiters.front().is_some_and(|w| w.reply.is_closed()) {
+            waiters.pop_front();
+        }
+        while waiters.back().is_some_and(|w| w.reply.is_closed()) {
+            waiters.pop_back();
+        }
+    }
+}
+
 /// Watch a dial only when it looks full. A closed caller then invalidates
 /// that observation without another message or allocation per waiter.
-struct DialChanged(AtomicBool);
+// The actor counts new arrivals since the last full observation.
+// Removals preserve FIFO, so at most this many tail entries lack a
+// watcher. A cancellation may safely make this an overestimate.
+#[derive(Default)]
+struct DialChanged {
+    dirty: AtomicBool,
+    // Only the pool task updates this count. Other threads can wake it.
+    unobserved: AtomicUsize,
+}
+
+impl DialChanged {
+    fn appended(&self) {
+        let next = self.unobserved.load(Ordering::Relaxed).saturating_add(1);
+        self.unobserved.store(next, Ordering::Relaxed);
+        self.dirty.fetch_or(true, Ordering::Release);
+    }
+}
 
 impl std::task::Wake for DialChanged {
     fn wake(self: Arc<Self>) {
-        self.0.store(true, Ordering::Release);
+        self.dirty.fetch_or(true, Ordering::Release);
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.0.store(true, Ordering::Release);
+        self.dirty.fetch_or(true, Ordering::Release);
     }
 }
 
@@ -3093,23 +3151,56 @@ impl DialSlot {
         }
         if changed
             .as_ref()
-            .is_some_and(|signal| !signal.0.load(Ordering::Acquire))
+            .is_some_and(|signal| !signal.dirty.load(Ordering::Acquire))
         {
             return;
         }
-        // If the cancellation itself left room, no watch is needed.
-        // Keep any old signal dirty until all current callers are armed.
-        waiters.retain(|w| !w.reply.is_closed());
+        // An expired oldest request or a cancelled retry often frees
+        // the only position we need. Avoid scanning the rest of the line.
+        CheckoutWaiter::trim_closed_ends(waiters);
         if waiters.len() + 1 < room {
             return;
         }
-        let signal = changed.get_or_insert_with(|| Arc::new(DialChanged(AtomicBool::new(false))));
-        // A concurrent close is visible to the following check or sets
-        // this flag for the next full observation.
-        signal.0.swap(false, Ordering::AcqRel);
+        // Clear before checking closed senders. A concurrent close
+        // appears in this scan or invalidates the next observation.
+        if let Some(signal) = changed.as_ref() {
+            signal.dirty.swap(false, Ordering::AcqRel);
+        }
+        // At the limit, a single vacated position is enough. Move the
+        // shorter side in one block and preserve FIFO. A plain queue
+        // past the limit can need multiple positions, so compact once.
+        if waiters.len() + 1 == room {
+            if let Some(index) = waiters.iter().position(|w| w.reply.is_closed()) {
+                waiters.remove(index);
+            }
+        } else {
+            waiters.retain(|w| !w.reply.is_closed());
+        }
+        if waiters.len() + 1 < room {
+            // A short scan can leave other closed callers in the line.
+            if let Some(signal) = changed.as_ref() {
+                signal.dirty.fetch_or(true, Ordering::Release);
+            }
+            return;
+        }
+        let missing = changed.as_ref().map_or(waiters.len(), |signal| {
+            signal.unobserved.swap(0, Ordering::Relaxed)
+        });
+        if missing == 0 {
+            return;
+        }
+        let signal = changed.get_or_insert_with(|| Arc::new(DialChanged::default()));
         let waker = std::task::Waker::from(Arc::clone(signal));
         let mut cx = std::task::Context::from_waker(&waker);
-        waiters.retain_mut(|w| w.reply.poll_closed(&mut cx).is_pending());
+        // Every new entry is appended at the back. A stable removal
+        // cannot move an unobserved caller outside this suffix.
+        let mut closed = false;
+        for waiter in waiters.iter_mut().rev().take(missing) {
+            closed |= !waiter.still_waiting(&mut cx);
+        }
+        if closed {
+            waiters.retain(|w| !w.reply.is_closed());
+        }
     }
 }
 
@@ -3297,12 +3388,7 @@ impl PeerPool {
                 // Plain checkouts can wait behind one dial even when
                 // spreading is disabled. Keep the line proportional to
                 // peak live demand under repeated cancellation.
-                while waiters.front().is_some_and(|w| w.reply.is_closed()) {
-                    waiters.pop_front();
-                }
-                while waiters.back().is_some_and(|w| w.reply.is_closed()) {
-                    waiters.pop_back();
-                }
+                CheckoutWaiter::trim_closed_ends(waiters);
                 if !waiters.is_empty() && waiters.len() == waiters.capacity() {
                     waiters.retain(|w| !w.reply.is_closed());
                     // Avoid rescanning the full line after every near-full
@@ -3313,7 +3399,7 @@ impl PeerPool {
                     }
                 }
                 if let Some(changed) = changed {
-                    changed.0.store(true, Ordering::Release);
+                    changed.appended();
                 }
                 waiters.push_back(waiter);
                 return;
@@ -3981,7 +4067,7 @@ impl PeerClient {
         &self,
         destination: PeerDestination,
     ) -> Result<PeerConnectionHandle, PeerTransportError> {
-        let pooled = self.connect(destination.clone()).await?;
+        let pooled = self.connect(destination).await?;
         if !pooled.inner.is_silent() {
             return Ok(pooled);
         }
@@ -3998,7 +4084,12 @@ impl PeerClient {
                 _lease: lease,
             });
         }
-        self.connect(destination).await
+        // Only a failed replacement needs another owned destination.
+        // The parallel dial used the exact same link as the pooled one.
+        let retry = dialed.destination.clone();
+        drop(lease);
+        drop(dialed);
+        self.connect(retry).await
     }
 
     /// Whether requests to one peer are spread over several connections.
@@ -6915,7 +7006,7 @@ mod tests {
             panic!("full row was not watched")
         };
         let signal = Arc::clone(flag);
-        assert!(!signal.0.load(Ordering::Acquire));
+        assert!(!signal.dirty.load(Ordering::Acquire));
         let references = Arc::strong_count(&signal);
         for _ in 0..64 {
             pool.prepare_links(&to);
@@ -6923,26 +7014,160 @@ mod tests {
         }
         assert_eq!(references, Arc::strong_count(&signal));
         drop(pending.remove(3));
-        assert!(signal.0.load(Ordering::Acquire));
+        assert!(signal.dirty.load(Ordering::Acquire));
         pool.prepare_links(&to);
         assert_eq!(pool.used(&to), 6);
         assert_eq!(pool.link_with_room(&to), Some(0));
-        assert!(signal.0.load(Ordering::Acquire));
+        assert!(signal.dirty.load(Ordering::Acquire));
 
         // Plain checkouts that enter after monitoring began must also
         // invalidate the cached occupancy, even before they are polled.
         let more = checkout(&mut pool, &to);
-        assert!(signal.0.load(Ordering::Acquire));
+        assert!(signal.dirty.load(Ordering::Acquire));
         pool.prepare_links(&to);
-        assert!(!signal.0.load(Ordering::Acquire));
+        assert!(!signal.dirty.load(Ordering::Acquire));
         drop(more);
-        assert!(signal.0.load(Ordering::Acquire));
+        assert!(signal.dirty.load(Ordering::Acquire));
         pool.prepare_links(&to);
         assert_eq!(pool.used(&to), 6);
         drop(pending);
         drop(owner);
         observe_ended_turn(&mut pool).await;
         assert!(pool.dials.is_empty());
+    }
+
+    #[tokio::test]
+    async fn full_dial_recycles_cancelled_positions_and_preserves_grant_order() {
+        let to = PeerDestination::new("127.0.0.1:1".parse().unwrap(), "peer.test");
+        let mut pool = dial_pool(1);
+        pool.limits.max_connections = 1;
+        pool.limits.max_streams_per_connection = 8;
+        let mut first = checkout(&mut pool, &to);
+        let owner = granted_turn(&mut first).unwrap();
+        let mut line = (0..6)
+            .map(|_| checkout(&mut pool, &to))
+            .collect::<std::collections::VecDeque<_>>();
+        let spread = |pool: &mut PeerPool| {
+            let (reply, answer) = oneshot::channel();
+            pool.handle(PoolCommand::Checkout {
+                destination: to.clone(),
+                spread: true,
+                pins: SharedPeerPins::empty().snapshot(),
+                local_identity: None,
+                reply,
+            });
+            answer
+        };
+        // Exercise both a cached full line and queues with a freshly
+        // inserted, as yet unobserved caller. Rotate past the ring end.
+        for (i, pos) in [0, 0, 0, 5, 5, 5, 3, 3, 3, 1, 1, 4, 4, 2, 5, 1, 0]
+            .into_iter()
+            .cycle()
+            .take(4096)
+            .enumerate()
+        {
+            if i % 11 == 0 {
+                assert!(matches!(
+                    spread(&mut pool).try_recv(),
+                    Ok(Err(PeerTransportError::Capacity))
+                ));
+            }
+            drop(line.remove(pos).unwrap());
+            let mut answer = spread(&mut pool);
+            assert!(matches!(
+                answer.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            line.push_back(answer);
+            assert_eq!(pool.used(&to), 7);
+            assert_eq!(pool.dials.len(), 1);
+        }
+        // Plain checkouts can exceed the spreading threshold. A single
+        // cancelled position must not accidentally admit an eighth call.
+        line.push_back(checkout(&mut pool, &to));
+        drop(line.remove(3).unwrap());
+        assert!(matches!(
+            spread(&mut pool).try_recv(),
+            Ok(Err(PeerTransportError::Capacity))
+        ));
+        drop(line.remove(0).unwrap());
+        let mut answer = spread(&mut pool);
+        assert!(matches!(
+            answer.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        line.push_back(answer);
+        drop(owner);
+        for mut answer in line {
+            observe_ended_turn(&mut pool).await;
+            drop(granted_turn(&mut answer).expect("surviving calls retain arrival order"));
+        }
+        observe_ended_turn(&mut pool).await;
+        assert!(pool.dials.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_late_close_is_observed_when_registration_used_the_last_task_budget() {
+        async fn exhaust_budget() {
+            for _ in 0..4096 {
+                if !tokio::task::coop::has_budget_remaining() {
+                    return;
+                }
+                tokio::task::consume_budget().await;
+            }
+            panic!("a spawned task should have a finite cooperative budget");
+        }
+        // A spawned task has a real scheduler budget even if the test
+        // itself is driven by an unconstrained block_on.
+        tokio::spawn(async {
+            let to = PeerDestination::new("127.0.0.1:1".parse().unwrap(), "peer.test");
+            let mut pool = dial_pool(1);
+            pool.limits.max_connections = 1;
+            pool.limits.max_streams_per_connection = 8;
+            let mut first = checkout(&mut pool, &to);
+            let owner = granted_turn(&mut first).unwrap();
+            let mut line = (0..6).map(|_| checkout(&mut pool, &to)).collect::<Vec<_>>();
+            exhaust_budget().await;
+            pool.prepare_links(&to);
+            // Flush any deferred wake caused by an exhausted budget. The
+            // next clean observation must still hear a later cancellation.
+            tokio::task::yield_now().await;
+            pool.prepare_links(&to);
+            let Some(DialSlot::Dialing {
+                changed: Some(changed),
+                ..
+            }) = pool.dials.get(&to)
+            else {
+                panic!("the full line needs a close watcher");
+            };
+            let observed = Arc::clone(changed);
+            assert!(!observed.dirty.load(Ordering::Acquire));
+            drop(line.remove(3));
+            assert!(observed.dirty.load(Ordering::Acquire));
+            pool.prepare_links(&to);
+            assert_eq!(pool.link_with_room(&to), Some(0));
+            // Repeat for an arrival after the first observation, rather
+            // than a caller in the initial group.
+            exhaust_budget().await;
+            let addition = checkout(&mut pool, &to);
+            tokio::task::yield_now().await;
+            pool.prepare_links(&to);
+            assert!(!observed.dirty.load(Ordering::Acquire));
+            assert_eq!(pool.link_with_room(&to), None);
+            drop(addition);
+            assert!(observed.dirty.load(Ordering::Acquire));
+            pool.prepare_links(&to);
+            assert_eq!(pool.link_with_room(&to), Some(0));
+            drop(owner);
+            for mut receiver in line {
+                observe_ended_turn(&mut pool).await;
+                drop(granted_turn(&mut receiver).expect("live callers must retain FIFO order"));
+            }
+            observe_ended_turn(&mut pool).await;
+            assert!(pool.dials.is_empty());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -7046,6 +7271,57 @@ mod tests {
             "a claimed connection was handed out"
         );
         assert_eq!(eviction.handles.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_single_handle_only_shares_its_lease_on_clone() {
+        let handles = Arc::new(AtomicUsize::new(0));
+        let first = ConnectionHandleLease::hold(&handles);
+        let second = ConnectionHandleLease::hold(&handles);
+        assert!(first.shared.get().is_none());
+        assert_eq!(handles.load(Ordering::Acquire), 2);
+        let alias = first.clone();
+        let another = alias.clone();
+        assert_eq!(handles.load(Ordering::Acquire), 2);
+        drop((alias, first));
+        assert_eq!(handles.load(Ordering::Acquire), 2);
+        drop(second);
+        assert_eq!(handles.load(Ordering::Acquire), 1);
+        drop(another);
+        assert_eq!(handles.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn simultaneous_first_clones_and_final_drops_release_one_checkout() {
+        let handles = Arc::new(AtomicUsize::new(0));
+        let lease = ConnectionHandleLease::hold(&handles);
+        let together = std::sync::Barrier::new(4);
+        let readers = &lease;
+        let copies = std::thread::scope(|threads| {
+            let mut clones = Vec::new();
+            for _ in 0..4 {
+                clones.push(threads.spawn(|| {
+                    together.wait();
+                    readers.clone()
+                }));
+            }
+            clones
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        drop(lease);
+        assert_eq!(handles.load(Ordering::Acquire), 1);
+        std::thread::scope(|threads| {
+            for copy in copies {
+                let together = &together;
+                threads.spawn(move || {
+                    together.wait();
+                    drop(copy);
+                });
+            }
+        });
+        assert_eq!(handles.load(Ordering::Acquire), 0);
     }
 
     /// A checkout served just before the idle period ends counts as a use:
