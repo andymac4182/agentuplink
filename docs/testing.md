@@ -3126,6 +3126,25 @@ copy of one, is outside the scan. Run `git fetch --prune --all` first when the
 result is being used as a release gate rather than a spot check; CI's
 `fetch-depth: 0` checkout satisfies this for the refs it fetches.
 
+## Linux archive trial on glibc 2.28 (E1-81)
+
+The Ubuntu 24.04 release builds and their default checks are unchanged.
+Only the local trial passes `--check-glibc-2-28` to
+[`verify_release_archive.py`](../scripts/verify_release_archive.py). For each
+of the four unpacked programs it reads ELF version needs, checks the newest
+numeric glibc version and compares the complete set with the undefined
+dynamic symbols from GNU `objdump -T`. Empty, unrecognized or conflicting
+glibc requirements fail. The usual library allowlist still applies.
+With `--self-test` the trial also has to reject a newer version planted in
+a disposable copy of `tunnel-deadman`.
+
+Run `python3 -B scripts/test_verify_release_archive.py` and
+`python3 -B scripts/test_package_release.py` without a compiler. The
+[ELF fixtures](../scripts/test_verify_release_archive.py) cover both Linux
+architectures, malformed input, the 2.28 boundary, reader failures and the
+default path. These fixtures cannot establish that a real archive starts
+on a glibc 2.28 host. Track each native run separately in [E1-81](tasks.md).
+
 ## Gates by milestone
 
 | Milestone | Required evidence before completion |

@@ -38,6 +38,9 @@ prints, not left to a reader to infer:
   portability  every binary's dynamic dependencies are system libraries a
                clean machine of that OS has (ELF DT_NEEDED, Mach-O `otool -L`,
                PE import table)
+  glibc        (--check-glibc-2-28 only) on Linux, compare the ELF version
+               requirements with objdump's undefined dynamic symbols and
+               refuse imports newer than the npm addons' baseline (E1-81)
   signature    (macOS) what README.txt says of the programs' signatures is so.
                With `--macos-team`, every program is signed with that team's
                Developer ID, with the hardened runtime and Apple's timestamp,
@@ -68,7 +71,8 @@ from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from package_release import (  # noqa: E402
-    MACOS_UNSIGNED, macos_signed, binaries_for, device_only, device_side_example, named_examples, unresolved_links,
+    BUILT_TARGETS, MACOS_UNSIGNED, macos_signed, binaries_for, device_only, device_side_example,
+    named_examples, unresolved_links,
 )
 
 TOP_LEVEL = {"LICENSE", "README.txt", "bin", "docs", "examples", "notices", "release.json"}
@@ -428,11 +432,15 @@ MACOS_SYSTEM_PREFIXES = ("/usr/lib/", "/System/")
 WINDOWS_REDISTRIBUTABLE = re.compile(r"^(vcruntime|msvcp|concrt|vccorlib)[0-9_]*\.dll$", re.I)
 
 
-def elf_needed(path: Path) -> list[str]:
-    data = path.read_bytes()
+def elf_sections(data: bytes) -> list[tuple]:
     (shoff,) = struct.unpack_from("<Q", data, 0x28)
     shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
-    sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize) for i in range(shnum)]
+    return [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize) for i in range(shnum)]
+
+
+def elf_needed(path: Path) -> list[str]:
+    data = path.read_bytes()
+    sections = elf_sections(data)
     dynamic = [s for s in sections if s[1] == 6]  # SHT_DYNAMIC
     if not dynamic:
         return []
@@ -447,6 +455,102 @@ def elf_needed(path: Path) -> list[str]:
             start = strtab[4] + value
             names.append(data[start:data.index(b"\0", start)].decode())
     return names
+
+
+GLIBC_FLOOR = (2, 28)
+GLIBC_TARGETS = tuple(t for t in BUILT_TARGETS if t.endswith("-unknown-linux-gnu"))
+
+
+def glibc_version(name: str) -> tuple[int, ...]:
+    # Do not silently discard e.g. GLIBC_PRIVATE or GLIBC_ABI_DT_RELR.
+    if not re.fullmatch(r"GLIBC_[0-9]+(?:\.[0-9]+)+", name):
+        raise ValueError("unrecognized glibc requirement")
+    return tuple(map(int, name[6:].split(".")))
+
+
+def elf_glibc_versions(path: Path) -> set[tuple[int, ...]]:
+    """Read SHT_GNU_verneed records, ignoring unrelated strings in the file."""
+    data = path.read_bytes()
+    if data[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", data, 0x3A)[0] != 64:
+        raise ValueError("expected little-endian ELF64 section headers")
+    sections = elf_sections(data)
+
+    def contents(section):
+        offset, size = section[4:6]
+        if offset + size > len(data):
+            raise ValueError("truncated ELF section")
+        return data[offset:offset + size]
+
+    versions = set()
+    for section in sections:
+        if section[1] != 0x6FFFFFFE:  # SHT_GNU_verneed
+            continue
+        link, count = section[6:8]
+        if link >= len(sections) or sections[link][1] != 3 or not count:
+            raise ValueError("invalid version needs or string table")
+        needs, strings = contents(section), contents(sections[link])
+        need = 0
+        for group in range(count):
+            version, entries, _, first, following = struct.unpack_from("<HHIII", needs, need)
+            if (version != 1 or not entries or first < 16 or
+                    bool(following) != (group + 1 < count)):
+                raise ValueError("invalid version need chain")
+            end = need + following if following else len(needs)
+            entry = need + first
+            for index in range(entries):
+                if entry + 16 > end:
+                    raise ValueError("truncated version auxiliary record")
+                _, _, _, name, step = struct.unpack_from("<IHHII", needs, entry)
+                if not name or name >= len(strings) or strings[name] == 0:
+                    raise ValueError("invalid version name")
+                if (step and step < 16) or bool(step) != (index + 1 < entries):
+                    raise ValueError("invalid version auxiliary chain")
+                text = strings[name:strings.index(b"\0", name)].decode("ascii")
+                if text.startswith("GLIBC_"):
+                    versions.add(glibc_version(text))
+                entry += step
+            need = end
+    return versions
+
+
+def objdump_glibc_versions(path: Path) -> set[tuple[int, ...]]:
+    """Independently read versioned imports, as in the Linux addon job."""
+    output = subprocess.run(["objdump", "-T", str(path)], env={**os.environ, "LC_ALL": "C"},
+                            capture_output=True, text=True, check=True, timeout=30).stdout
+    versions = set()
+    for line in output.splitlines():
+        match = re.search(r"\*UND\*\s+[0-9a-fA-F]+\s+\(?(GLIBC_[^\s)]+)\)?\s+", line)
+        if match:
+            versions.add(glibc_version(match[1]))
+    return versions
+
+
+def check_glibc(root: Path, target: str) -> Result:
+    """Local E1-81 trial. The normal release verifier needs no binutils."""
+    if target not in GLIBC_TARGETS:
+        return fail("glibc", "glibc-target", "the glibc trial requires a GNU/Linux release target")
+    notes = []
+    for name in binaries_for(target):
+        binary = root / "bin" / name
+        try:
+            versions = elf_glibc_versions(binary)
+        except (OSError, ValueError, struct.error):
+            return fail("glibc", "glibc-unreadable", f"invalid ELF version requirements in bin/{name}")
+        if not versions:
+            return fail("glibc", "no-glibc-versions-read", f"no glibc versions in bin/{name}")
+        newest = max(versions)
+        dotted = ".".join(map(str, newest))
+        if newest > GLIBC_FLOOR:
+            return fail("glibc", "glibc-too-new", f"bin/{name} needs glibc {dotted}, above 2.28")
+        try:
+            imports = objdump_glibc_versions(binary)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return fail("glibc", "objdump-failed", f"cannot read objdump -T imports for bin/{name}")
+        if imports != versions:
+            return fail("glibc", "glibc-disagreement",
+                        f"bin/{name} ELF version requirements and objdump -T imports disagree")
+        notes.append(f"bin/{name} newest GLIBC_{dotted}, {len(versions)} distinct versions")
+    return Result("glibc", True, f"{len(notes)} binaries within glibc 2.28 by both readers", notes=notes)
 
 
 def pe_imports(path: Path) -> list[str]:
@@ -570,16 +674,24 @@ def check_signature(root: Path, target: str, team: str | None, tool=codesign) ->
 
 
 def run_checks(root: Path, archive: Path, checksum: Path, target: str, sha: str | None,
-               run: str | None, team: str | None = None) -> list[Result]:
+               run: str | None, team: str | None = None, *, glibc_trial: bool = False) -> list[Result]:
     with tempfile.TemporaryDirectory(prefix="verify-cwd-") as workdir:
         work = Path(workdir)
         results = [check_checksums(archive, checksum), check_layout(root, archive, target, sha, run)]
         if not results[-1].ok:
             return results
-        results.append(check_targets(root, target))
+        if glibc_trial:
+            # Diagnose a too-new binary before the first loader failure.
+            results.append(check_glibc(root, target))
+            if any(not result.ok for result in results):
+                return results
+        targets = check_targets(root, target)
+        results.append(targets)
+        if glibc_trial and not targets.ok:
+            return results
         results.append(check_notices(root))
         results.append(check_assets(root, target, work))
-        if results[2].ok:
+        if targets.ok:
             results.append(check_cli(root, target, work))
         results.append(check_portability(root, target))
         if target_os_arch(target)[0] == "macos":
@@ -604,7 +716,8 @@ def _decoy(path: Path, exit_code: int) -> None:
 
 
 def controls(root: Path, archive: Path, checksum: Path, target: str,
-             witnesses: set[str] | None = None, team: str | None = None) -> list[tuple[str, str, bool | None, str]]:
+             witnesses: set[str] | None = None, team: str | None = None, *,
+             glibc_trial: bool = False) -> list[tuple[str, str, bool | None, str]]:
     """(control, witness wanted, passed or None if skipped, detail) per planted defect.
 
     `witnesses` runs only the controls wanting those witnesses; the unit
@@ -739,6 +852,16 @@ def controls(root: Path, archive: Path, checksum: Path, target: str,
         return check_portability(root, target, reader=reader)
     expect("a planted import the clean OS lacks", "non-system-dependency", planted_import)
 
+    if glibc_trial:
+        def newer_glibc(tmp):
+            # Change version names in a disposable copy, keeping offsets
+            # intact. Only read this copy's headers, never execute it.
+            copy = _copy(root, tmp)
+            sentinel = copy / "bin" / "tunnel-deadman"
+            sentinel.write_bytes(re.sub(rb"GLIBC_2(?=\.[0-9])", b"GLIBC_9", sentinel.read_bytes()))
+            return check_glibc(copy, target)
+        expect("a newer glibc import in the sentinel (E1-81)", "glibc-too-new", newer_glibc)
+
     def signature_replaced(tmp):
         if team is None:
             return None
@@ -760,7 +883,11 @@ def main() -> int:
     parser.add_argument("--macos-team", default="",
                         help="the Apple team that must have signed the programs; empty for an unsigned release")
     parser.add_argument("--self-test", action="store_true", help="also run the planted-defect controls")
+    parser.add_argument("--check-glibc-2-28", action="store_true", dest="glibc_trial",
+                        help="local Linux trial only: check version needs and objdump -T imports against 2.28")
     args = parser.parse_args()
+    if args.glibc_trial and args.target not in GLIBC_TARGETS:
+        parser.error("--check-glibc-2-28 requires a GNU/Linux release target")
     archive = args.archive.resolve()
     checksum = (args.checksum or archive.with_name(archive.name + ".sha256")).resolve()
     print(f"verify_release_archive: {archive.name} for {args.target} on {'/'.join(host_os_arch())}")
@@ -773,7 +900,7 @@ def main() -> int:
             print(f"FAILED  unpack: {error}  [witness=unsafe-archive]")
             return 1
         results = run_checks(root, archive, checksum, args.target, args.sha, args.run,
-                             args.macos_team or None)
+                             args.macos_team or None, glibc_trial=args.glibc_trial)
         for result in results:
             print(result.render())
         failed = [r.name for r in results if not r.ok]
@@ -782,7 +909,8 @@ def main() -> int:
         if args.self_test and not failed:
             print("self-test: each planted defect must fail with its own witness")
             for label, witness, passed, detail in controls(root, archive, checksum, args.target,
-                                                               team=args.macos_team or None):
+                                                          team=args.macos_team or None,
+                                                          glibc_trial=args.glibc_trial):
                 control_failures += passed is False
                 status = "SKIPPED" if passed is None else "ok    " if passed else "FAILED"
                 print(f"  {status}  {label} -> want {witness}: {detail}")
