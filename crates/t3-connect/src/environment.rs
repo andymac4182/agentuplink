@@ -222,37 +222,38 @@ pub(crate) async fn connect(
             .machines
             .as_ref()
             .is_some_and(|options| options.wait_for_ready);
-    let mint = mint(app, &target, address, client, environment_id, device_id);
     if !check {
-        return mint.await;
+        return mint(app, &target, address, client, environment_id, device_id).await;
     }
 
-    let open =
-        async {
-            wait_for_machine(async || {
-                health(app, &target, address, environment_id)
-                    .await
-                    .map(drop)
-            })
-            .await?;
-            // An unlink, replacement or revocation during startup must not
-            // authorize a different target, even if it has the same name.
-            let current = managed(app, &client.user_id, environment_id).await?;
-            // Registering the service can change its local port on the same device.
-            if current.address.as_ref().is_none_or(|now| {
-                now.device_id != address.device_id || now.account != client.user_id
-            }) || current.environment.public_key != target.environment.public_key
-                || current.environment.machine != target.environment.machine
-                || current.environment.linked_at != target.environment.linked_at
-            {
-                return Err(ApiError::ConnectNotAuthorized(
-                    ConnectReason::ManagedEndpointMismatch,
-                ));
-            }
-            client.check_access(app).await?;
-            client.check_expiry()?;
-            mint.await
-        };
+    let open = async {
+        let mismatch = ApiError::ConnectNotAuthorized(ConnectReason::ManagedEndpointMismatch);
+        if address.account != client.user_id {
+            return Err(mismatch);
+        }
+        wait_for_machine(async || {
+            health(app, &target, address, &client.user_id, environment_id)
+                .await
+                .map(drop)
+        })
+        .await?;
+        // Registering the service can change its local port on the same device.
+        // An unlink, replacement or revocation must not authorize another target.
+        let current = managed(app, &client.user_id, environment_id).await?;
+        let now = current.address.as_ref().ok_or(mismatch)?;
+        if now.device_id != address.device_id
+            || now.account != client.user_id
+            || current.environment.endpoint != target.environment.endpoint
+            || current.environment.public_key != target.environment.public_key
+            || current.environment.machine != target.environment.machine
+            || current.environment.linked_at != target.environment.linked_at
+        {
+            return Err(mismatch);
+        }
+        client.check_access(app).await?;
+        client.check_expiry()?;
+        mint(app, &current, now, client, environment_id, device_id).await
+    };
     tokio::time::timeout(ANSWER_TIMEOUT, open)
         .await
         .unwrap_or(Err(ApiError::EndpointTimedOut))
@@ -348,7 +349,7 @@ pub(crate) async fn status(
             Some("tunnel_released"),
         ));
     };
-    let response: HealthResponse = match health(app, &managed, address, environment_id).await {
+    let response = match health(app, &managed, address, user_id, environment_id).await {
         Ok(response) => response,
         Err(ApiError::EndpointTimedOut) => {
             return Ok(offline(
@@ -389,6 +390,7 @@ async fn health(
     app: &App,
     managed: &Managed,
     address: &PublicAddress,
+    user_id: &str,
     environment_id: &str,
 ) -> Result<HealthResponse, ApiError> {
     let now = Utc::now();

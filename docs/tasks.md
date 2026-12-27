@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T20:17:40+10:00
+Last updated: 2026-12-27T20:20:47+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5822,3 +5822,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T19:43:45+10:00 | T3C-61-BROWSER | new scope | Joined the trial at `96aaf274` with `9fc1ca3f` for item 14. Fork web source pinned to `3a5f5b5b`. The reported step 6 transient still needs a local browser reproduction. |
 | 2026-12-27T19:56:48+10:00 | T3C-61-BROWSER | readiness implementation | On `82840ef8` plus this change (macOS arm64, Rust 1.100.1), `cargo fmt --all -- --check` and `git diff --check` passed. Added default-off `[public.machines] wait_for_ready`, paused-clock regressions and a two-mode socket test. Link visibility alone allows a 502. The actual step 6 subtype remains unobserved. Builds, affected tests, strict Clippy, workspace and network acceptance, Docker and browser execution deferred during competing builds. |
 | 2026-12-27T20:17:40+10:00 | T3C-61-BROWSER | trial preparation | On `ca86fbe8` plus this change, Node 26.15.1 syntax checks and all seven `node --test scripts/t3-connect/trial-*.test.mjs` tests passed. A dedicated loopback Redis answered PING and exited without files. Inventory tests used a fake Docker client. The read-only local tag list had no trial or Node base tag. Preflight exited 2 for missing manager dependencies, relay, fork pin and web and Linux builds, connector and Playwright. No installs, Cargo builds, browser launches or Docker builds, pulls or runs in this pass. |
+| 2026-12-27T20:20:47+10:00 | T3C-61-BROWSER | readiness review | Source review of `c6b6f9a0` caught a missing subject parameter after extracting the health helper. Both callers now pass the authenticated account explicitly. The opt-in mint uses the freshly resolved address after checking the device, link and client again. `cargo fmt --all -- --check`, `cargo metadata --locked --offline --no-deps --format-version 1` and `git diff --check` passed. No Rust compilation or execution yet. |
