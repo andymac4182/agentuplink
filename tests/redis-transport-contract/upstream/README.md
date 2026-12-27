@@ -72,3 +72,25 @@ conditions and disclaimer with redistributed source, and reproduce them
 in accompanying materials for binaries incorporating that code. Do not
 use contributor names for endorsement. Preserve the MIT permission and
 copyright notice with copies or substantial portions of that subdirectory.
+
+## Opt-in local checks
+
+The new integration target is disabled by default. Run it using a current
+`redis-server` on PATH. The [fixture](../tests/upstream/server.rs) starts a
+fresh instance for each live test, bound to 127.0.0.1 with persistence off.
+It never takes a Redis URL. Scripted replies use in-memory duplex streams
+and virtual Tokio time.
+
+```sh
+M=tests/redis-transport-contract/Cargo.toml
+cargo test --locked --manifest-path "$M" --test upstream --features upstream
+cargo test --locked --manifest-path "$M" --test upstream --features upstream,transport
+cargo test --locked -p redis-transport -- --include-ignored --test-threads=2
+```
+
+The [integer probe](../tests/upstream/wire.rs) adapts
+[the upstream parsing check](https://github.com/redis-rs/redis-rs/blob/beae89b8cf8880bb69520421cdba8a68344efda3/redis/src/parser.rs#L1221).
+The local clients follow the [RESP integer grammar](https://redis.io/docs/latest/develop/reference/protocol-spec/#integers).
+They accept signed decimal digits, including leading zeroes. They reject
+whitespace even though the upstream fallback trims it. A malformed frame
+after dispatch is an unknown outcome and the connection is retired.

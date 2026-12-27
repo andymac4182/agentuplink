@@ -15,7 +15,8 @@ pub fn open(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Lane {
 }
 
 #[cfg(feature = "transport")]
-pub struct Lane(transport::Shared);
+#[derive(Clone)]
+pub struct Lane(pub(crate) transport::Shared);
 #[cfg(feature = "transport")]
 impl Lane {
     pub async fn query_before(
@@ -44,7 +45,7 @@ impl Lane {
 }
 
 #[cfg(feature = "transport")]
-fn owned(value: transport::Value<'_>) -> Value {
+pub(crate) fn owned(value: transport::Value<'_>) -> Value {
     use transport::Value as V;
     match value {
         V::Status(data) => Value::Simple(data.to_vec()),

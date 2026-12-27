@@ -1,0 +1,73 @@
+//! Independent RESP2 equivalents of the pinned redis-rs cases. See
+//! ../../upstream/README.md for counts, limitations and third-party notices.
+#![forbid(unsafe_code)]
+
+#[path = "../../src/adapter.rs"]
+mod adapter;
+
+mod server;
+mod wire;
+
+use Value::{Array, Bulk, Integer as Int, NullArray, Simple};
+#[cfg(feature = "transport")]
+use adapter::Lane;
+use adapter::{Error, Value, open};
+#[cfg(not(feature = "transport"))]
+use fixture::Lane;
+use server::Redis;
+use std::time::Duration;
+use tokio::time::Instant;
+
+fn end() -> Instant {
+    Instant::now() + Duration::from_secs(3)
+}
+
+fn bulk(bytes: impl AsRef<[u8]>) -> Value {
+    Bulk(Some(bytes.as_ref().to_vec()))
+}
+
+fn ok() -> Value {
+    Simple(b"OK".to_vec())
+}
+
+fn rejected(code: &str) -> Value {
+    Value::Rejected(code.into())
+}
+
+fn args(line: &str) -> Vec<Vec<u8>> {
+    line.split_ascii_whitespace()
+        .map(|s| s.as_bytes().to_vec())
+        .collect()
+}
+
+async fn command(lane: &Lane, line: &str) -> Result<Value, Error> {
+    lane.query_before(&args(line), end()).await
+}
+
+async fn check(lane: &Lane, steps: &[(&str, Value)]) {
+    for (line, expected) in steps {
+        let answer = command(lane, line).await.unwrap();
+        assert_eq!(&answer, expected, "{}", line.split(' ').next().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn binary_round_trip() {
+    let redis = Redis::start().await;
+    let lane = redis.lane().await;
+    let key = b"\0key \xFE\r\n".to_vec();
+    for value in [vec![], b"\0x\r\n-ERR \xff".to_vec(), (0u8..=255).collect()] {
+        let set = [b"SET".to_vec(), key.clone(), value.clone()];
+        assert_eq!(lane.query_before(&set, end()).await, Ok(ok()));
+        let get = [b"GET".to_vec(), key.clone()];
+        assert_eq!(lane.query_before(&get, end()).await, Ok(bulk(value)));
+    }
+    check(
+        &lane,
+        &[
+            ("PING", Simple(b"PONG".to_vec())),
+            ("GET absent", Bulk(None)),
+        ],
+    )
+    .await;
+}
