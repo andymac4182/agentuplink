@@ -1031,17 +1031,38 @@ root with Rust 1.100.1 and a fresh, dedicated `CARGO_TARGET_DIR`.
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
 export CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1
 cargo --locked fmt -p redis-transport -- --check
+cargo --locked fmt --all -- --check
 cargo check --locked -j 1 -p redis-transport --lib
+cargo clippy --locked -j 1 -p redis-transport --lib -- -D warnings
 cargo clippy --locked -j 1 -p redis-transport --all-targets -- -D warnings
 cargo test --locked -j 1 -p redis-transport --lib shared::schedules
 cargo test --locked -j 1 -p redis-transport
+TMPDIR="$CARGO_TARGET_DIR" cargo test --locked -j 1 -p redis-transport -- --include-ignored
+```
+
+The last command requires `redis-server` on PATH. The
+[Redis fixtures](../crates/redis-transport/tests/real.rs) start disposable
+servers bound to 127.0.0.1. On macOS 27.0 arm64 with Rust 1.100.1 and
+Redis 8.10.3, the rerun at `52758b1c` passed formatting, the library check,
+strict client Clippy and all 74 tests (23 unit, 4 connect, 12 lease, 29
+shared and 6 real Redis). The default run on the same code passed 68
+with the six real cases ignored.
+
+Each failure below was reproduced with its regression and any test-only
+hooks added before the corresponding fix. The same filters passed at
+`52758b1c`.
+
+```sh
+cargo test --locked -j 1 -p redis-transport --lib shared::schedules::cancellation_after_mailbox_pending_shares_the_previous_sweep -- --exact
+cargo test --locked -j 1 -p redis-transport --lib --test shared --no-fail-fast -- runtime_drop_ failed_publication
+cargo test --locked -j 1 -p redis-transport --lib shared::schedules::dispatch_
 ```
 
 - **AU-REDIS-DRIVER-01** keeps one request unanswered. A second runtime
   submits and cancels C after the driver stops receiving mail and before
   it clears B's notification. On `9fc1ca3f` with the test added, the next
   collection left a caller asleep. The regression checks the wake, exact
-  reuse of two commands and 28 bytes, refusal of an extra admission and
+  reuse of two commands and 28 bytes, blocking of a further request and
   the wire order. A cancelled drain must still close the connection.
 - **AU-REDIS-DRIVER-02** stops a current-thread owner before its first
   poll and after a command reaches the peer. At `7215ecfb` both tests
