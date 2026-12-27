@@ -132,3 +132,68 @@ here. What a session does without an answer (T3C-60, M6-C905, M6-C906) is in
 error means "no answer"**. The categories have to be the same with both kinds,
 `LOADING` included, and the table in [redis-gap.md](redis-gap.md) becomes a test
 that runs with each. The judge runs on top of that work, not beside it.
+
+## REDIS-01 local join, 2026-12-27
+
+On macOS arm64 with Rust 1.100.1 and Redis 8.10.3, the join at
+`eb9f752e` passed 238 non-ignored catalog and transport tests. The 41
+explicit Redis catalog cases included lost single and grouped renewal
+answers, malformed replies, ACL and timeout stages, and same-primary
+reconnection. A proxy counted 11 initial sockets and no new sockets for
+unchanged modes. Switching on opened six. After severing the connections
+each of those six reconnected once. During return to maintenance 2,048
+mixed grant and denial calls got their expected outcomes. Returning to off
+changed the last two lanes. A separate relay process with a TLS Redis
+forwarder recovered across a Redis restart and confirmed off on SIGHUP
+after removal of the key.
+
+The driver now checks the deadline before handing back either kind of
+buffer. Queued callers hear a timeout on silence, and a protocol failure is
+visible before a second observer can release the lane. A malformed sibling
+probe also restores redis-rs. The 10 s connect budget leaves PING and INFO
+their own 2 s each. The fleet checker requires the requested sequence and,
+as of `6e7c7bc4`, rejects any logged automatic fallback or failed change.
+The command inventory on Redis 8.10.3 exposed BLMOVEM as blocking. It now
+requires a lease.
+
+### Short matched comparison
+
+[Raw samples](evidence/redis-01/loopback-evalsha.csv) from the release
+contract race on the shared host, one loopback Redis connection per cell,
+two Tokio workers, 64 callers, EVALSHA returning three 256-byte values.
+Two adjacent rounds reverse the order, each with 200 ms warmup and 1 s
+measured. Compare owned replies across all three clients.
+
+| Client | Commands/s by round | p99 ms by round |
+| --- | ---: | ---: |
+| Catalog redis-rs batcher | 74,857 / 71,525 | 2.343 / 2.311 |
+| Redis Twin | 85,014 / 80,214 | 1.999 / 2.968 |
+| redis-transport | 52,801 / 83,937 | 4.826 / 2.287 |
+
+All 748,913 operations across owned and view cells succeeded, with no
+timeouts or late successes. The spread is too wide to select a winner.
+The race exercises the clients directly. It measures neither relay CPU
+nor end-to-end call latency. Keep the default off. The full fleet judge,
+cluster rollout and hosted checks remain outstanding for this join.
+
+### Repeat the focused checks
+
+Use a disposable loopback primary. Set `TUNNEL_CATALOG_REDIS_URL` to its
+Redis URL and `REDIS_TWIN_TEST_ADDRESS` to its host:port. Use a dedicated
+`CARGO_TARGET_DIR` and disable incremental builds and dev/test debug info.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -p redis-transport -p tunnel-catalog -p tunnel-relay -p tunnel-test-harness -- -D warnings
+cargo test --locked -p tunnel-catalog -p redis-transport --no-fail-fast
+cargo test --locked -p tunnel-catalog --test redis_lane_reconnect --test redis_authority_lost_reply --test redis_connection_stage --test redis_catalog --test redis_maintenance_queue -- --ignored --test-threads=2
+cargo test --locked -p tunnel-relay --test public redis_transport_switch -- --ignored
+cargo test --locked -p redis-transport -- --include-ignored
+python3 -B scripts/test_relay_fleet_transport.py
+M=tests/redis-transport-contract
+cargo run --locked --manifest-path "$M/Cargo.toml"
+cargo run --locked --manifest-path "$M/Cargo.toml" --features transport
+cargo test --locked --release --manifest-path "$M/race/Cargo.toml"
+cargo build --locked --release --manifest-path "$M/race/Cargo.toml"
+"$CARGO_TARGET_DIR/release/redis-contract-race" --real --fresh --paired --matched --owned --workloads evalsha --concurrency 64 --rounds 2 --seconds 1
+```
