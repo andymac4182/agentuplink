@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T20:04:42+10:00
+Last updated: 2026-12-27T20:13:03+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -1866,7 +1866,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 
 | ID | Task | Status | Owner | Acceptance or evidence | Completed at |
 |---|---|---|---|---|---|
-| AU-PHONE-16 | [ ] Verify removal and relinking in the Rust phone gateway on loopback. | implemented awaiting verification | codex-swallow | Joined `c5eb3833` to `9fc1ca3f` as `10833d7f`. Client keepalives are opt-in. Idle readiness and the removal test passed individually. The locked sealed and sealed-app suites, bounded FFI checks, strict Clippy, formatting and diff checks remain. | — |
+| AU-PHONE-16 | [ ] Verify removal and relinking in the Rust phone gateway on loopback. | implemented awaiting verification | codex-swallow | Joined `c5eb3833` to `9fc1ca3f` as `10833d7f`. Client keepalives are opt-in. Idle readiness, removal and ordered ticket cleanup passed individually. Rerun the locked suites, bounded FFI checks, strict Clippy, formatting and diff checks. | — |
 | AU-HEALTH-01 | [ ] Check exit registration and candidate cancellation, WebSocket and capsule shutdown, tenant drains, peer forwarding, adapter cancellation, response framing and upload reservations. | implemented awaiting verification | codex-martin | Local component results below. Workspace checks and full networking acceptance remain open. | — |
 
 On macOS arm64 at `f85eba7e`, Rust 1.100.1 and Node 26.15.1, 14 focused Rust tests and 21 AI SDK tests passed.
@@ -5823,3 +5823,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T19:58:37+10:00 | AU-PHONE-16 | reproduction | On the join of `9fc1ca3f` and `c5eb3833`, `cargo test --locked -p tunnel-sealed-app --test phone a_removed_app_is_told_and_a_new_link_lets_it_in -- --exact` stopped at E0624. Using `Store::approved()` and the one listed ID let it run. Open then returned `Unreachable` after 15 seconds. Check whether an idle connection reports the welcome and WebSocket readiness without a request. The closure assertion and package checks remain open. |
 | 2026-12-27T20:02:06+10:00 | AU-PHONE-16 | idle connection defect | On `10833d7f` with the new regression, `cargo test --locked -p tunnel-sealed --lib tests::an_idle_app_hears_the_welcome_and_websocket_settings -- --exact` failed. The connection had read the welcome but `welcomed()` timed out without an HTTP request. Wake readiness on HTTP/2 input and retain the existing refusal and disconnect meanings. |
 | 2026-12-27T20:04:42+10:00 | AU-PHONE-16 | focused rerun | The idle test passed after observing the HTTP/2 task through startup. The removal test confirmed a live WebSocket ended within eight seconds, the saved key made a fresh connection and got `NotApproved`, and a new link with a different key served a request. Timeout and unrelated socket errors fail the test. Both focused commands above passed on the fix applied to `10833d7f`. |
+| 2026-12-27T20:10:49+10:00 | AU-PHONE-16 | package rerun and new scope | At `881dc62f`, `cargo test --locked -p tunnel-sealed -p tunnel-sealed-app` passed 74 sealed, 3 sealed-app unit and 11 of 12 phone tests. Only `a_relay_without_a_place_is_shown_a_ticket` failed and it also failed alone. The Rust gateway reported `Done` while forgetting tickets was still queued. Wait for the file update attempt and discard tickets from a closed gateway. |
+| 2026-12-27T20:13:03+10:00 | AU-PHONE-16 | ticket close | The ticket owner now acknowledges `Forget` after its save attempt and ignores late tickets from the closed gateway. The new [ticket regression](../crates/tunnel-sealed-app/src/tickets.rs) passed together with the two [phone cases](../crates/tunnel-sealed-app/tests/phone.rs) for tickets and removal. Optional file errors still leave the library usable. |

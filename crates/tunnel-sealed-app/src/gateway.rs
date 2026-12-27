@@ -421,7 +421,7 @@ impl Owner {
             let told = connection.clone();
             tokio::spawn(async move {
                 if told.welcomed().await.is_ok() {
-                    options.tickets.put(&options.id, told.tickets()).await;
+                    options.tickets.put(&options.id, told.tickets(), stop).await;
                 }
             });
             Ok(Opened { number, connection })
