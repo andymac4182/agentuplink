@@ -141,12 +141,15 @@ A file read answers at most 64 KiB at a time, so a read on an open connection al
 
 ## End-to-end encrypted traffic
 
-The relay cannot shrink what it cannot read. For [encrypted traffic](end-to-end-encryption.md) the app and the machine have to do it, before they encrypt:
+For [sealed connections](end-to-end-encryption.md#the-protocol), off by
+default, the outer WebSocket carries TLS records. The Rust app and machine
+negotiate no WebSocket compression there. The HTTP proxy also skips body
+zstd in [both directions](../crates/tunnel-http-bridge/tests/body_zstd.rs)
+for WebSockets.
 
-- Compress each message by itself, with no history, and say in the encrypted part whether it is compressed.
-- Never compress a sign-in token, a key or a header in the same block as other text.
-- Skip messages under 512 bytes, and content that is compressed already.
-- Limit the original size and the ratio before expanding, as [`BODY_ZSTD`](http-forwarding.md#compressed-bodies) does with 16 KiB and 32:1.
-- The app needs a zstd decoder. A browser has none built in that every version supports, so agree on the format when the connection opens.
-
-That is not built. Where an encrypted body goes through the HTTP proxy, the tunnel tries each piece once, at 5 µs per 16 KiB, and sends it plain.
+Inside that connection, each end advertises whether it can unpack HTTP
+bodies. The sender can [pack an eligible body](../crates/tunnel-sealed/src/packed.rs)
+as a separate zstd frame before encryption. An older peer that omits this
+capability receives plain bodies. An inner WebSocket keeps the extensions
+its own endpoints negotiate, such as `permessage-deflate`. The machine
+passes those frames through unchanged. See the [loopback checks](testing.md#sealed-http2-flow-control).

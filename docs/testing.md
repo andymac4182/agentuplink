@@ -1202,6 +1202,38 @@ An in-flight operation limit that is only relay-global is not a tenant-isolation
 
 Measure peak resident memory, queue high-water marks, end-to-end latency, fairness, and bytes transferred. A successful checksum proves content integrity; a successful return code alone does not. Use a streaming generator and sink so the harness does not conceal relay buffering by preloading entire files into memory.
 
+### Sealed HTTP/2 flow control
+
+```sh
+cargo test --locked -p tunnel-sealed --lib tests::flow:: -- --test-threads=1
+cargo test --locked -p tunnel-sealed --lib tests::smaller::
+cargo test --locked -p tunnel-http-bridge --test body_zstd a_websocket_is_never_compressed_and_never_held_back
+cargo clippy --locked -p tunnel-sealed --all-targets -- -D warnings
+```
+
+[The flow tests](../crates/tunnel-sealed/src/tests/flow.rs) open one sealed
+WebSocket over bounded in-memory streams. They use the real app and machine,
+TLS, HTTP/2 and a TCP service on `127.0.0.1`. A small exchange completes before
+each case. The service closes each ordinary HTTP/1 connection after its reply
+so a pooled socket cannot hide a leaked permit.
+
+For each direction, the generator produces 18 MiB plus 17 bytes in 32 KiB
+pieces with the offset in every word. Identity encoding keeps these bodies
+out of zstd. With the reader stopped, both producer and carrier must reach
+8 MiB before a small sibling completes. The producer must stay below the
+whole body, with a 16 MiB test ceiling including HTTP/1 and kernel buffers.
+The download carrier gets 512 KiB beyond the stream window for framing and
+the sibling. The upload producer may lead the carrier by at most 2 MiB.
+Carrier counts include framing. The fixture does not measure process memory.
+
+On resume, compare every byte and require EOF. On cancellation, require the
+producer to drop early and another request to use the app's only service
+slot on the same sealed connection. Separate tests check the outer upgrade,
+inner HTTP compression and inner WebSocket extension and frame forwarding.
+The [HTTP bridge test](../crates/tunnel-http-bridge/tests/body_zstd.rs)
+checks the proxy's record kinds separately. These checks need no Redis or
+deployed relay. Track execution in [E2EE-FLOW](tasks.md#end-to-end-encryption).
+
 ### Physical versus logical queue occupancy
 
 A session's logical admission count (`queue_messages`, which is pending
