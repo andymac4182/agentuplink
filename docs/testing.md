@@ -1299,8 +1299,20 @@ out of zstd. With the reader stopped, both producer and carrier must reach
 8 MiB before a small sibling completes. The producer must stay below the
 whole body, with a 16 MiB test ceiling including HTTP/1 and kernel buffers.
 The download carrier gets 512 KiB beyond the stream window for framing and
-the sibling. The upload producer may lead the carrier by at most 2 MiB.
-Carrier counts include framing. The fixture does not measure process memory.
+the sibling.
+
+Before yielding each upload piece, the producer records the maximum of
+body bytes produced minus outbound carrier bytes since the upload began,
+with a floor of zero. This peak must stay at or below 2 MiB through resume
+or cancellation. Carrier counts include framing and sibling traffic, so
+the difference can understate queued payload bytes. The fixture does not
+measure process memory. The 50 ms quiet interval controls when the reader
+resumes or cancels. It has no role in sampling the peak.
+
+`an_upload_spike_survives_the_carrier_catching_up` drives the same generator
+without timers or sockets. After exactly 2 MiB, it pulls one extra piece,
+advances the carrier by the full backlog, then pulls another piece. The
+final lead is 32 KiB. The recorded peak must still exceed the limit.
 
 On resume, compare every byte and require EOF. On cancellation, require the
 producer to drop early and another request to use the app's only service

@@ -24,6 +24,7 @@ const LENGTH: usize = 18 * MIB + 17;
 // Both producers are outside HTTP/2. Allow for Hyper's send buffer, HTTP/1
 // staging and the loopback TCP queues, which vary by platform.
 const MOST_AHEAD: usize = WINDOW + 8 * MIB;
+const MAX_UPLOAD_LEAD: usize = 2 * MIB;
 const LIMIT: Duration = Duration::from_secs(15);
 
 // Keep only the HTTP upgrade head, never a recording of the transfer.
@@ -66,18 +67,70 @@ fn piece(at: usize) -> Bytes {
     bytes.into()
 }
 
-/// Count bytes only as Hyper asks for them. Dropping the body closes the watch.
-fn producer() -> (Body, watch::Receiver<usize>) {
-    let (made, seen) = watch::channel(0);
+#[derive(Clone, Copy, Default)]
+struct Progress {
+    produced: usize,
+    peak_lead: usize,
+}
+
+impl Progress {
+    fn upload_within_limit(&self) -> bool {
+        self.peak_lead <= MAX_UPLOAD_LEAD
+    }
+}
+
+/// The lead can only grow when Hyper asks for another piece. Record it
+/// before yielding that piece, even if the observer misses a watch update.
+/// Dropping the body closes the watch.
+fn producer(wire: &watch::Receiver<Traffic>, before: usize) -> (Body, watch::Receiver<Progress>) {
+    let wire = wire.clone();
+    let (made, seen) = watch::channel(Progress::default());
     let pieces = (0..LENGTH).step_by(PIECE).map(move |at| {
         let data = piece(at);
-        made.send_replace(at + data.len());
+        let carried = wire.borrow().bytes - before;
+        made.send_modify(|progress| {
+            progress.produced = at + data.len();
+            let lead = progress.produced.saturating_sub(carried);
+            progress.peak_lead = progress.peak_lead.max(lead);
+        });
         Ok::<_, io::Error>(Frame::data(data))
     });
     (
         StreamBody::new(futures_util::stream::iter(pieces)).boxed(),
         seen,
     )
+}
+
+#[tokio::test]
+async fn an_upload_spike_survives_the_carrier_catching_up() {
+    async fn pull(body: &mut Body) {
+        let data = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(data.len(), PIECE);
+    }
+
+    // Exclude earlier traffic on this connection. No socket, timers or
+    // scheduler interleaving are needed to drive the real body producer.
+    let before = 3 * MIB;
+    let (carrier, wire) = watch::channel(Traffic {
+        bytes: before,
+        ..Traffic::default()
+    });
+    let (mut body, made) = producer(&wire, before);
+    for _ in 0..MAX_UPLOAD_LEAD / PIECE {
+        pull(&mut body).await;
+    }
+    assert_eq!(made.borrow().peak_lead, MAX_UPLOAD_LEAD);
+    assert!(made.borrow().upload_within_limit());
+
+    // Go one piece over, drain it all, then publish a smaller lead before
+    // observing either update. A check of the final difference would pass.
+    pull(&mut body).await;
+    carrier.send_modify(|seen| seen.bytes += MAX_UPLOAD_LEAD + PIECE);
+    pull(&mut body).await;
+    let progress = made.borrow();
+    assert_eq!(progress.produced - (wire.borrow().bytes - before), PIECE);
+    assert_eq!(progress.peak_lead, MAX_UPLOAD_LEAD + PIECE);
+    assert!(!progress.upload_within_limit());
 }
 
 async fn check_order<B>(body: B)
@@ -237,7 +290,7 @@ impl Finish {
     async fn paused(
         self,
         session: &mut Session,
-        made: &mut watch::Receiver<usize>,
+        made: &mut watch::Receiver<Progress>,
         mut wire: watch::Receiver<Traffic>,
         before: usize,
     ) {
@@ -246,13 +299,13 @@ impl Finish {
         wire.wait_for(|seen| seen.bytes - before >= WINDOW)
             .await
             .expect("carrier closed early");
-        made.wait_for(|&bytes| bytes >= WINDOW)
+        made.wait_for(|progress| progress.produced >= WINDOW)
             .await
             .expect("producer ended early");
         // TCP queues vary by platform. Start the quiet interval again on
         // progress. A closed watch means the producer didn't stay blocked.
         loop {
-            let ahead = *made.borrow_and_update();
+            let ahead = made.borrow_and_update().produced;
             assert!(
                 ahead <= MOST_AHEAD,
                 "read {ahead} bytes with the reader paused"
@@ -268,10 +321,10 @@ impl Finish {
     }
 }
 
-async fn cancelled(made: &mut watch::Receiver<usize>) {
+async fn cancelled(made: &mut watch::Receiver<Progress>) {
     while made.changed().await.is_ok() {}
     assert!(
-        *made.borrow() < LENGTH,
+        made.borrow().produced < LENGTH,
         "cancelled producer ran to completion"
     );
 }
@@ -280,7 +333,7 @@ async fn download(finish: Finish) {
     let mut session = finish.session().await;
     let wire = session.down.clone();
     let before = wire.borrow().bytes;
-    let (data, mut made) = producer();
+    let (data, mut made) = producer(&wire, before);
     let request = Request::get(format!("https://{HOST}/download"))
         .body(app::empty())
         .unwrap();
@@ -321,7 +374,7 @@ async fn upload(finish: Finish) {
     let mut session = finish.session().await;
     let wire = session.up.clone();
     let before = wire.borrow().bytes;
-    let (data, mut made) = producer();
+    let (data, mut made) = producer(&wire, before);
     let request = Request::post(format!("https://{HOST}/upload"))
         .header(header::CONTENT_ENCODING, "identity")
         .header(header::CONTENT_LENGTH, LENGTH)
@@ -329,14 +382,6 @@ async fn upload(finish: Finish) {
         .unwrap();
     let (request, reply, answer) = session.start(request).await;
     finish.paused(&mut session, &mut made, wire, before).await;
-    // The machine can transfer credit into its HTTP/1 socket. Independently
-    // bound what the app read but has yet to put on the carrier.
-    let carried = session.up.borrow().bytes - before;
-    let pending = (*made.borrow()).saturating_sub(carried);
-    assert!(
-        pending <= 2 * MIB,
-        "app read {pending} bytes ahead of the carrier"
-    );
     match finish {
         Finish::Resume => {
             check_order(request.into_body()).await;
@@ -354,6 +399,13 @@ async fn upload(finish: Finish) {
             drop((request, reply));
         }
     }
+    // Include the resumed tail or the last poll before cancellation.
+    let progress = *made.borrow();
+    assert!(
+        progress.upload_within_limit(),
+        "app read up to {} bytes ahead of the carrier",
+        progress.peak_lead
+    );
     session.close().await;
 }
 
