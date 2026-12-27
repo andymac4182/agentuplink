@@ -21,6 +21,7 @@ const THREADS: usize = 2;
 /// # Errors
 /// When the system starts no more threads.
 pub fn handle() -> io::Result<Handle> {
+    watch("main", &Handle::current());
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
     if let Some(runtime) = RUNTIME.get() {
         return Ok(runtime.handle().clone());
@@ -34,5 +35,32 @@ pub fn handle() -> io::Result<Handle> {
     if let Err(late) = RUNTIME.set(runtime) {
         late.shutdown_background();
     }
+    watch("sessions", RUNTIME.get().expect("just set").handle());
     Ok(RUNTIME.get().expect("just set").handle().clone())
+}
+
+fn watch(name: &'static str, on: &Handle) {
+    let handle = on.clone();
+    on.spawn(async move {
+        let mut seen = Vec::new();
+        let started = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let asked = std::time::Instant::now();
+            let _ = handle.spawn(async {}).await;
+            seen.push(asked.elapsed());
+            if seen.len() >= 5 {
+                seen.sort();
+                eprintln!(
+                    "QUEUE {name} {:.1} s median {:?} worst {:?} waiting {} alive {}",
+                    started.elapsed().as_secs_f32(),
+                    seen[seen.len() / 2],
+                    seen[seen.len() - 1],
+                    handle.metrics().global_queue_depth(),
+                    handle.metrics().num_alive_tasks()
+                );
+                seen.clear();
+            }
+        }
+    });
 }

@@ -6057,18 +6057,39 @@ impl ControlLiveness {
 /// Every client already answers a Ping on a data socket; the Pong carries
 /// nothing and is dropped.
 fn data_keepalive_ticker() -> tokio::time::Interval {
-    control_ping_ticker()
+    trial_ticker(trial("TRIAL_DATA_MS", 10_000))
 }
-
-/// The relay's Ping schedule on one device control socket: the first Ping one
-/// interval after admission, and a late tick is delayed rather than burst.
-fn control_ping_ticker() -> tokio::time::Interval {
-    let mut pings = tokio::time::interval_at(
-        tokio::time::Instant::now() + DEVICE_CONTROL_PING_INTERVAL,
-        DEVICE_CONTROL_PING_INTERVAL,
-    );
+fn trial(name: &'static str, or: u64) -> u64 {
+    static SEEN: std::sync::OnceLock<[u64; 2]> = std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| {
+        ["TRIAL_DATA_MS", "TRIAL_GRID_MS"].map(|name| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+        })
+    });
+    match (name, seen) {
+        ("TRIAL_DATA_MS", [0, _]) => or,
+        ("TRIAL_DATA_MS", [data, _]) => *data,
+        (_, [_, grid]) => *grid,
+    }
+}
+fn trial_ticker(period: u64) -> tokio::time::Interval {
+    static START: std::sync::LazyLock<tokio::time::Instant> =
+        std::sync::LazyLock::new(tokio::time::Instant::now);
+    let mut first = tokio::time::Instant::now() + Duration::from_millis(period);
+    let grid = trial("TRIAL_GRID_MS", 0);
+    if grid != 0 {
+        let at = u64::try_from((first - *START).as_millis()).unwrap_or(0);
+        first = *START + Duration::from_millis(at - at % grid);
+    }
+    let mut pings = tokio::time::interval_at(first, Duration::from_millis(period));
     pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     pings
+}
+fn control_ping_ticker() -> tokio::time::Interval {
+    trial_ticker(10_000)
 }
 
 /// EC-061: the single exit of the owner-local control task.

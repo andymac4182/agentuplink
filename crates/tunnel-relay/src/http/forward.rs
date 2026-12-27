@@ -3171,6 +3171,8 @@ async fn forward_known_call(
     known: KnownCall,
     watch: &mut Option<Arc<CallWatch>>,
 ) -> Response {
+    let trial_at = Instant::now();
+    let mut trial = vec![];
     let KnownCall {
         exports,
         target,
@@ -3371,8 +3373,12 @@ async fn forward_known_call(
         .as_mut()
         .and_then(|read| read.owner.take())
         .map(|owner| (owner, read_start));
+    trial.push(("before", trial_at.elapsed()));
     let mut authorized = match authorize_forward(&state, &target, pinned).await {
-        Ok(value) => value,
+        Ok(value) => {
+            trial.push(("authorized", trial_at.elapsed()));
+            value
+        }
         Err(response) => {
             if let Some(wait) = &mut wait {
                 wait.refused(response.status());
@@ -3473,6 +3479,7 @@ async fn forward_known_call(
             Some(route) => route,
             None => owner_route(&state, prepared.scope, owner_read.take()).await,
         };
+        trial.push(("route", trial_at.elapsed()));
         // The owner can have changed since the sender chose this way for it.
         if let Ok(Some((_, route @ OwnerRoute::Remote { .. }))) = &route
             && let Some(relays) = addressed.as_ref().and_then(|it| it.relays.as_ref())
@@ -3533,6 +3540,7 @@ async fn forward_known_call(
             }
             Err(error) => Err(OpenRefusal::Peer(error)),
         };
+        trial.push(("opened", trial_at.elapsed()));
         let refusal = match opened {
             Ok(opened) => {
                 if let Some(wait) = &mut wait {
@@ -3700,6 +3708,14 @@ async fn forward_known_call(
         );
     });
     let response = head.await;
+    if trial_at.elapsed() > Duration::from_millis(700) {
+        eprintln!(
+            "STAGE {:.1?} head {:.1?} {}",
+            trial,
+            trial_at.elapsed(),
+            response.status()
+        );
+    }
     let _ = body_stats_tx.send(response.body().stats());
     if let Some(explained) = explain_interruption(
         &response,

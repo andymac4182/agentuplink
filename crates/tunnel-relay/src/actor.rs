@@ -8058,7 +8058,20 @@ impl RelayActor {
         // one batch goes before a command, and one more for every 64 commands
         // that were there before it.
         let mut others = 0_usize;
+        let (mut t_from, mut t_count, mut t_busy, mut t_worst) =
+            (Instant::now(), 0_u32, Duration::ZERO, (Duration::ZERO, ""));
+        let mut t_cleanups = 0_u32;
         loop {
+            t_cleanups += 1;
+            if t_from.elapsed() > Duration::from_millis(500) {
+                eprintln!(
+                    "ACTOR commands {t_count} busy {t_busy:.0?} of {:.0?} worst {t_worst:.0?} waiting {} turns {t_cleanups}",
+                    t_from.elapsed(),
+                    self.rx.len()
+                );
+                (t_from, t_count, t_busy, t_worst, t_cleanups) =
+                    (Instant::now(), 0, Duration::ZERO, (Duration::ZERO, ""), 0);
+            }
             others = others.saturating_sub(1);
             tokio::select! {
                 biased;
@@ -8119,6 +8132,7 @@ impl RelayActor {
                     let maintenance_tick = matches!(&command, Command::Tick);
                     let scope = command.http_maintenance_scope();
                     let started = Instant::now();
+                    let t_name = if maintenance_tick { "tick" } else { "other" };
                     self.handle(command).await;
                     if !shutdown {
                         self.after_command_http_maintenance(scope).await;
@@ -8130,6 +8144,9 @@ impl RelayActor {
                         self.maintenance_tick_pending.store(false, Ordering::Release);
                     }
                     self.actor_load.record(started.elapsed());
+                    t_count += 1;
+                    t_busy += started.elapsed();
+                    if started.elapsed() > t_worst.0 { t_worst = (started.elapsed(), t_name); }
                     if shutdown || !self.lifecycle.is_running() {
                         break;
                     }
@@ -26267,6 +26284,20 @@ impl Relay {
         };
         // Bind the device UDP port before starting any public or private
         // listener task. The boot-fence startup path owns failure cleanup.
+        let http3_threads = std::env::var("TRIAL_H3")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map(|n| {
+                &*Box::leak(Box::new(
+                    tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(n)
+                        .thread_name("http3-exits")
+                        .enable_all()
+                        .build()
+                        .expect("threads"),
+                ))
+            });
+        let http3_guard = http3_threads.map(tokio::runtime::Runtime::enter);
         let masque_server = match &listeners {
             PublicListeners::Sockets { device_tls, .. } if listener_options.device_masque => Some(
                 tunnel_masque::Server::bind_after_restart(
@@ -26290,6 +26321,7 @@ impl Relay {
             ),
             _ => None,
         };
+        drop(http3_guard);
         let (peer_runtime, peer_task, peer_diagnostics, peer_planned_cancel, peer_stop) =
             if let Some((peer, peer_runtime)) = peer {
                 let owner_callback = http::peer_ingress_handler_with_control_attach_barrier(
@@ -26518,12 +26550,15 @@ impl Relay {
                         );
                         if let Some(server) = masque_server {
                             let udp = async move {
-                                server
-                                    .serve(masque_handler, stop_masque, device_cancel)
-                                    .await
-                                    .map_err(|error| {
-                                        tunnel_transport::TransportError::Http(error.to_string())
-                                    })
+                                let serve =
+                                    server.serve(masque_handler, stop_masque, device_cancel);
+                                match http3_threads {
+                                    Some(threads) => threads.spawn(serve).await.expect("serve"),
+                                    None => serve.await,
+                                }
+                                .map_err(|error| {
+                                    tunnel_transport::TransportError::Http(error.to_string())
+                                })
                             };
                             tokio::try_join!(tcp, udp)?;
                             Ok(())

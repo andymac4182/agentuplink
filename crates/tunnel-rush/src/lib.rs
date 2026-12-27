@@ -91,6 +91,23 @@ impl Rush {
     /// mostly at once, when that is more than `patience` away: the caller is
     /// better off asking again than waiting for an answer that comes too late.
     pub async fn may_start(&self, came: Instant, patience: Duration) -> bool {
+        if !self.may_start_paced(came, patience).await {
+            return false;
+        }
+        static GATE: LazyLock<usize> = LazyLock::new(|| {
+            std::env::var("TRIAL_GATE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(usize::MAX)
+        });
+        let runtime = tokio::runtime::Handle::current();
+        while runtime.metrics().global_queue_depth() > *GATE && came.elapsed() < patience {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        true
+    }
+
+    async fn may_start_paced(&self, came: Instant, patience: Duration) -> bool {
         let mut due = came;
         loop {
             let now = Instant::now();
