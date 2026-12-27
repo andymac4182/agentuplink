@@ -33,7 +33,7 @@ slow reader's stream ended instead of waiting.
 let go.
 
 `Connection::with_joined_reads` lets a read join up to 32 chunks that have
-already arrived. Quinn keeps every packet as a chunk of its own, so a large
+already arrived, within the most bytes its caller takes at once. Quinn keeps every packet as a chunk of its own, so a large
 body otherwise costs a lock of the connection, a timer and the caller's
 accounting for every 1.4 KB. A read never waits for more than the first
 chunk, and a chunk alone isn't copied. A stream that is no longer read can

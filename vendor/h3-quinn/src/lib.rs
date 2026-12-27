@@ -44,7 +44,7 @@ pub struct Connection {
     opening_bi: Option<BoxStreamSync<'static, <OpenBi<'static> as Future>::Output>>,
     incoming_uni: BoxStreamSync<'static, <AcceptUni<'static> as Future>::Output>,
     opening_uni: Option<BoxStreamSync<'static, <OpenUni<'static> as Future>::Output>>,
-    joined_reads: bool,
+    joined_reads: Option<usize>,
 }
 
 impl Connection {
@@ -60,17 +60,18 @@ impl Connection {
                 Some((conn.accept_uni().await, conn))
             })),
             opening_uni: None,
-            joined_reads: false,
+            joined_reads: None,
         }
     }
 
     /// Join up to [`CHUNKS_IN_ONE_READ`] packets that have already arrived in
-    /// one read of a stream. A stream whose reader stops then holds up to
-    /// that many outside flow control instead of one, so use this only where
-    /// the number of connections and streams is small.
-    pub fn with_joined_reads(self) -> Self {
+    /// one read of a stream, and never more than `most_bytes`. A stream whose
+    /// reader stops then holds up to that many outside flow control instead
+    /// of one, so use this only where the number of connections and streams
+    /// is small.
+    pub fn with_joined_reads(self, most_bytes: usize) -> Self {
         Self {
-            joined_reads: true,
+            joined_reads: Some(most_bytes),
             ..self
         }
     }
@@ -227,7 +228,7 @@ pub struct OpenStreams {
     conn: quinn::Connection,
     opening_bi: Option<BoxStreamSync<'static, <OpenBi<'static> as Future>::Output>>,
     opening_uni: Option<BoxStreamSync<'static, <OpenUni<'static> as Future>::Output>>,
-    joined_reads: bool,
+    joined_reads: Option<usize>,
 }
 
 impl<B> quic::OpenStreams<B> for OpenStreams
@@ -412,11 +413,13 @@ pub struct RecvStream {
     stream_id: StreamId,
     is_0rtt: bool,
     stopped: bool,
-    joined_reads: bool,
+    joined_reads: Option<usize>,
+    /// What a joined read took beyond the most bytes it may return.
+    unread: Bytes,
 }
 
 impl RecvStream {
-    fn new(stream: quinn::RecvStream, joined_reads: bool) -> Self {
+    fn new(stream: quinn::RecvStream, joined_reads: Option<usize>) -> Self {
         let num: u64 = stream.id().into();
         let stream_id = num.try_into().expect("invalid stream id");
         Self {
@@ -425,6 +428,7 @@ impl RecvStream {
             stream_id,
             stopped: false,
             joined_reads,
+            unread: Bytes::new(),
         }
     }
 }
@@ -446,12 +450,15 @@ impl quic::RecvStream for RecvStream {
         // have already arrived takes the connection's lock once, and the
         // caller does its work for each chunk once. This never waits for
         // more, and one chunk alone is passed on as it is.
+        if !self.unread.is_empty() {
+            let most = self.joined_reads.unwrap_or(usize::MAX);
+            let next = self.unread.len().min(most.max(SMALLEST_PACKET));
+            return Poll::Ready(Ok(Some(self.unread.split_to(next))));
+        }
         let mut chunks = [const { Bytes::new() }; CHUNKS_IN_ONE_READ];
-        let most = if self.joined_reads {
-            CHUNKS_IN_ONE_READ
-        } else {
-            1
-        };
+        let most = self.joined_reads.map_or(1, |bytes| {
+            (bytes / SMALLEST_PACKET).clamp(1, CHUNKS_IN_ONE_READ)
+        });
         let read = {
             let mut read = std::pin::pin!(self.stream.read_chunks(&mut chunks[..most]));
             match read.as_mut().poll(cx) {
@@ -462,7 +469,19 @@ impl quic::RecvStream for RecvStream {
                 }
             }
         };
-        Poll::Ready(Ok(read.map(|read| join_chunks(&mut chunks[..read]))))
+        let Some(read) = read else {
+            return Poll::Ready(Ok(None));
+        };
+        let mut joined = join_chunks(&mut chunks[..read]);
+        // The other side chooses how large its packets are. One alone is
+        // passed on whatever its size, as without joining.
+        if let Some(most) = self.joined_reads.filter(|_| read > 1) {
+            let most = most.max(SMALLEST_PACKET);
+            if joined.len() > most {
+                self.unread = joined.split_off(most);
+            }
+        }
+        Poll::Ready(Ok(Some(joined)))
     }
 
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
@@ -494,6 +513,10 @@ impl quic::Is0rtt for RecvStream {
 /// How many chunks one read may join. It also bounds what a stream can hold
 /// outside Quinn's flow control: this many packets.
 pub const CHUNKS_IN_ONE_READ: usize = 32;
+
+/// The packet size that every QUIC path carries. It says how many packets a
+/// small limit has room for.
+const SMALLEST_PACKET: usize = 1_200;
 
 /// Join chunks that follow each other, in an allocation of exactly their size.
 fn join_chunks(chunks: &mut [Bytes]) -> Bytes {

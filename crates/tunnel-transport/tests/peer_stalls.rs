@@ -787,7 +787,7 @@ async fn readers_that_stop_hold_one_packet_unless_reads_are_joined() -> TestResu
             }
             let mut quic = h3_quinn::Connection::new(accepted);
             if joined {
-                quic = quic.with_joined_reads();
+                quic = quic.with_joined_reads(limits.max_chunk_bytes);
             }
             let mut streams = Vec::new();
             for _ in 0..STREAMS {
