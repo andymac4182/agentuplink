@@ -288,14 +288,28 @@ async fn a_repeated_pass_pushes_out_nobody_who_is_in() {
         .unwrap();
     ask(&mut http, "").await.unwrap();
     let request = kept.try_recv().unwrap().1;
-    let mut crowd = Vec::new();
+    let (mut crowd, mut served) = (Vec::new(), Vec::new());
     for _ in 0..crate::room::OF_ONE_APP * 4 {
         let (mut one, end) = duplex(1 << 14);
-        home.serve(end);
+        served.push(home.serve(end));
         one.write_all(&request).await.unwrap();
         crowd.push(one);
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // All that are too many leave, and for that alone.  A busy computer takes a
+    // while to read 128 requests.
+    let too_many = served.len() - crate::room::OF_ONE_APP;
+    let gone = async {
+        while served.iter().filter(|it| it.is_finished()).count() < too_many {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), gone)
+        .await
+        .expect("too many stay");
+    for one in served.into_iter().filter(JoinHandle::is_finished) {
+        let ended = one.await.unwrap();
+        assert!(matches!(ended, Ended::Crowded), "{ended:?}");
+    }
     ask(&mut http, "still here").await.unwrap();
     // One of them each, the app's own and what is left of making the home.
     assert!(home.machine.room.guests() <= crate::room::OF_ONE_APP + 2);
