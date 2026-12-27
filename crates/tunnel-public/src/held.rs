@@ -16,7 +16,8 @@ use chrono::Utc;
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Limited};
 use serde_json::json;
-use tokio::{task::JoinSet, time::Instant};
+use tokio::{sync::Semaphore, task::JoinSet, time::Instant};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tunnel_catalog::PublicAddress;
 use uuid::Uuid;
 
@@ -339,16 +340,52 @@ async fn deliver(
     Ok(answer)
 }
 
-/// A device says it is back.  `true` when requests wait for it; they are on
-/// their way then.
+/// Immediate retries share the periodic pass's tenant budget and lifetime.
+/// A wake is a hint. Under pressure the durable queue stays with Redis for
+/// the next pass, without spawning another waiter for a delivery claim.
+pub(crate) struct Drains {
+    slots: Arc<Semaphore>,
+    stop: CancellationToken,
+    tasks: TaskTracker,
+}
+
+impl Drains {
+    pub(crate) fn new(stop: CancellationToken, tasks: TaskTracker) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(DRAINS)),
+            stop,
+            tasks,
+        }
+    }
+
+    fn try_start(&self, work: impl Future<Output = ()> + Send + 'static) {
+        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+            return;
+        };
+        let stop = self.stop.clone();
+        self.tasks.spawn(async move {
+            let _slot = slot;
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => {}
+                () = work => {}
+            }
+        });
+    }
+}
+
+/// A device says it is back. Returns `true` when requests wait for it.
+/// If all drains are busy, the periodic pass will retry them.
 ///
 /// # Errors
 /// Redis.
 pub async fn wake(tenant: &Arc<Tenant>, name: &str) -> Result<bool, StoreError> {
     let pending = tenant.store.held_at(name, 0, Utc::now()).await?.is_some();
     if pending {
-        let (tenant, name) = (Arc::clone(tenant), name.to_owned());
-        tokio::spawn(async move { drain(&tenant, &name).await });
+        let (owner, name) = (Arc::clone(tenant), name.to_owned());
+        tenant
+            .drains
+            .try_start(async move { drain(&owner, &name).await });
     }
     Ok(pending)
 }
@@ -369,8 +406,14 @@ pub(crate) async fn keep_draining(tenant: Arc<Tenant>) {
             if drains.len() >= DRAINS {
                 drains.join_next().await;
             }
+            let Ok(slot) = tenant.drains.slots.clone().acquire_owned().await else {
+                return;
+            };
             let tenant = tenant.clone();
-            drains.spawn(async move { drain(&tenant, &name).await });
+            drains.spawn(async move {
+                let _slot = slot;
+                drain(&tenant, &name).await;
+            });
         }
         while drains.join_next().await.is_some() {}
     }
@@ -450,6 +493,28 @@ mod tests {
     use tunnel_catalog::AddressAccess;
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn immediate_drains_share_capacity_and_end_with_the_tenant() {
+        let stop = CancellationToken::new();
+        let tasks = TaskTracker::new();
+        let drains = Drains::new(stop.clone(), tasks.clone());
+        let periodic = drains.slots.clone().acquire_owned().await.unwrap();
+        for _ in 1..DRAINS {
+            drains.try_start(std::future::pending());
+        }
+        drains.try_start(std::future::pending());
+        assert_eq!(tasks.len(), DRAINS - 1);
+        drop(periodic);
+        drains.try_start(std::future::pending());
+        assert_eq!(tasks.len(), DRAINS);
+        tasks.close();
+        stop.cancel();
+        tokio::time::timeout(CLAIM_POLL, tasks.wait())
+            .await
+            .unwrap();
+        assert_eq!(drains.slots.available_permits(), DRAINS);
+    }
 
     #[test]
     fn a_sender_cannot_forge_what_the_relay_says() {

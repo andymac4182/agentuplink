@@ -130,6 +130,7 @@ export function createFilesApi(options: FilesApiOptions): TunnelFilesApi {
   }
   const ceiling = options.maxReferences ?? MAX_REFERENCES;
   const references = new Map<string, Reference>();
+  let pendingUploads = 0;
   const incomplete = new Set<string>();
 
   const refuse = (code: FilesystemError['code'], operation: string, path?: string): never => {
@@ -141,6 +142,10 @@ export function createFilesApi(options: FilesApiOptions): TunnelFilesApi {
       retryable: false,
     });
   };
+
+  if (!Number.isInteger(ceiling) || ceiling < 0 || ceiling > MAX_REFERENCES) {
+    refuse('EINVAL', 'createFilesApi:maxReferences');
+  }
 
   /** Only references this adapter minted. A foreign provider key is refused. */
   const resolve = (
@@ -181,7 +186,7 @@ export function createFilesApi(options: FilesApiOptions): TunnelFilesApi {
     },
 
     async uploadFile(call: FilesV4UploadFileCallOptions): Promise<FilesV4UploadFileResult> {
-      if (references.size >= ceiling) {
+      if (references.size + pendingUploads >= ceiling) {
         // "On overload reject before creating a file. No implicit oldest-file
         // deletion." The refusal happens here, before a name is chosen.
         refuse('RESOURCE_EXHAUSTED', 'uploadFile');
@@ -195,6 +200,9 @@ export function createFilesApi(options: FilesApiOptions): TunnelFilesApi {
       // the name could choose any name in the directory.
       const path = `${directory === '/' ? '' : directory}/${id}`;
       validatePath(path, bounds);
+      // Reserve before the first await. A failed write may need cleanup
+      // indefinitely, so the cleanup set cannot count active reservations.
+      pendingUploads += 1;
       incomplete.add(path);
       let byteSize = 0;
       try {
@@ -221,6 +229,8 @@ export function createFilesApi(options: FilesApiOptions): TunnelFilesApi {
           incomplete.delete(path);
         }
         throw error;
+      } finally {
+        pendingUploads -= 1;
       }
       incomplete.delete(path);
       const createdAtMs = Date.now();

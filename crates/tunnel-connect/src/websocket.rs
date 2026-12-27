@@ -19,7 +19,7 @@ use bytes::Bytes as Buffer;
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     time::{Instant, MissedTickBehavior},
 };
 use tokio_util::sync::PollSender;
@@ -57,16 +57,22 @@ fn broken(error: Error) -> io::Error {
 struct Socket {
     inbound: mpsc::Receiver<io::Result<Buffer>>,
     outbound: PollSender<Buffer>,
+    _lifetime: oneshot::Sender<()>,
 }
 
 impl Socket {
     fn new(socket: WebSocket) -> Self {
         let (to_connection, inbound) = mpsc::channel(INBOUND);
         let (outbound, from_connection) = mpsc::channel(OUTBOUND);
-        tokio::spawn(pump(socket, to_connection, from_connection));
+        // Watching inbound.closed() with a cloned sender would hide EOF
+        // from the reader until the writing half also finished.
+        let (lifetime, left) = oneshot::channel();
+        let (sink, stream) = socket.split();
+        tokio::spawn(pump(sink, stream, to_connection, from_connection, left));
         Self {
             inbound,
             outbound: PollSender::new(outbound),
+            _lifetime: lifetime,
         }
     }
 
@@ -97,17 +103,20 @@ impl Socket {
 
     fn close(&mut self) {
         self.outbound.close();
+        // poll_datagrams reserves before looking for the next datagram.
+        // close alone keeps that unused permit and its sender alive.
+        self.outbound.abort_send();
     }
 }
 
 async fn pump(
-    socket: WebSocket,
+    mut sink: impl futures_util::Sink<Message> + Unpin,
+    mut stream: impl futures_util::Stream<Item = Result<Message, Error>> + Unpin,
     inbound: mpsc::Sender<io::Result<Buffer>>,
     mut outbound: mpsc::Receiver<Buffer>,
+    left: oneshot::Receiver<()>,
 ) {
-    let (mut sink, mut stream) = socket.split();
     let unheard = AtomicBool::new(false);
-    let left = inbound.clone();
     let reading = async {
         // Dropped with this, which is the end for whoever reads.
         let inbound = inbound;
@@ -161,7 +170,7 @@ async fn pump(
     };
     let given_up = async {
         // Whoever had the other ends has let go of them.
-        left.closed().await;
+        let _ = left.await;
         tokio::time::sleep(LINGER).await;
     };
     tokio::select! {
@@ -318,8 +327,62 @@ impl AsyncWrite for Datagrams {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_datagrams(cx))?;
-        this.socket.close();
+        if this.socket.outbound.get_ref().is_some() {
+            ready!(this.poll_datagrams(cx))?;
+            this.socket.close();
+        }
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn datagram_shutdown_releases_the_unused_reservation() {
+        use tokio::io::AsyncWriteExt;
+
+        let (tx, mut rx) = mpsc::channel(OUTBOUND);
+        let socket = Socket {
+            inbound: mpsc::channel(INBOUND).1,
+            outbound: PollSender::new(tx),
+            _lifetime: oneshot::channel().0,
+        };
+        let mut stream = Datagrams {
+            socket,
+            unread: Buffer::new(),
+            capsules: Capsules::default(),
+        };
+        stream.write_all(&datagram(b"last")).await.unwrap();
+        stream.shutdown().await.unwrap();
+        stream.shutdown().await.unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Buffer::from_static(b"last"));
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_close_delivers_queued_bytes_then_eof_with_writer_open() {
+        let (tx, mut inbound) = mpsc::channel(INBOUND);
+        let (_writer, rx) = mpsc::channel(OUTBOUND);
+        let (lifetime, left) = oneshot::channel();
+        let bytes = Buffer::from_static(b"last");
+        let stream = futures_util::stream::iter([
+            Ok(Message::Binary(bytes.clone())),
+            Ok(Message::Close(None)),
+        ]);
+        let task = tokio::spawn(pump(futures_util::sink::drain(), stream, tx, rx, left));
+        assert_eq!(inbound.recv().await.unwrap().unwrap(), bytes);
+        assert!(
+            tokio::time::timeout(PING, inbound.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(lifetime);
+        tokio::time::timeout(LINGER + PING, task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

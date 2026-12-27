@@ -341,18 +341,27 @@ impl Dispatcher {
             .map_err(|_| FailureStage::Writing)?;
         stream.flush().await.map_err(|_| FailureStage::Writing)?;
 
-        let mut response = Vec::new();
-        stream
-            .read_to_end(&mut response)
+        read_response(stream, MAX_WIRE_BYTES)
             .await
-            .map_err(|_| FailureStage::Reading)?;
-        if response.is_empty() {
-            // The connection closed with no answer at all, after we had
-            // written the whole request. Dispatched; outcome unknown.
-            return Err(FailureStage::Reading);
-        }
-        parse_response(&response).ok_or(FailureStage::Reading)
+            .map_err(|_| FailureStage::Reading)
     }
+}
+
+// Allow framing overhead above the largest supported capture. Bound the raw
+// exchange too, including header bytes and chunk extensions discarded later.
+const MAX_WIRE_BYTES: u64 = tunnel_cua::MAX_RESPONSE_BODY_LIMIT + (1 << 20);
+
+async fn read_response(
+    stream: impl tokio::io::AsyncRead + Unpin,
+    limit: u64,
+) -> std::io::Result<(u16, Vec<u8>)> {
+    let mut response = Vec::new();
+    let mut reader = stream.take(limit + 1);
+    reader.read_to_end(&mut response).await?;
+    if reader.limit() == 0 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    parse_response(&response).ok_or_else(|| std::io::ErrorKind::InvalidData.into())
 }
 
 /// Where in the exchange a failure happened.
@@ -397,13 +406,31 @@ fn parse_response(bytes: &[u8]) -> Option<(u16, Vec<u8>)> {
     let head = core::str::from_utf8(&bytes[..separator]).ok()?;
     let mut lines = head.split("\r\n");
     let status = lines.next()?.split_whitespace().nth(1)?.parse().ok()?;
-    let chunked = lines.any(|line| {
-        line.split_once(':').is_some_and(|(name, value)| {
-            name.trim().eq_ignore_ascii_case("transfer-encoding")
-                && value.trim().eq_ignore_ascii_case("chunked")
-        })
-    });
+    let mut chunked = false;
+    let mut length = None;
+    for line in lines {
+        let (name, value) = line.split_once(':')?;
+        let value = value.trim();
+        if name.trim().eq_ignore_ascii_case("transfer-encoding") {
+            if chunked || !value.eq_ignore_ascii_case("chunked") {
+                return None;
+            }
+            chunked = true;
+        } else if name.trim().eq_ignore_ascii_case("content-length") {
+            let declared = value.parse::<usize>().ok()?;
+            if !value.bytes().all(|b| b.is_ascii_digit())
+                || length.is_some_and(|previous| previous != declared)
+            {
+                return None;
+            }
+            length = Some(declared);
+        }
+    }
     let body = &bytes[separator + 4..];
+    // An intact event prefix is not evidence that the entire answer arrived.
+    if length.is_some_and(|expected| chunked || expected != body.len()) {
+        return None;
+    }
     if chunked {
         return Some((status, dechunk(body)?));
     }
@@ -423,11 +450,12 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
         if size == 0 {
             return (body == b"\r\n").then_some(out);
         }
-        if body.len() < size + 2 || &body[size..size + 2] != b"\r\n" {
+        let end = size.checked_add(2)?;
+        if body.get(size..end)? != b"\r\n" {
             return None;
         }
         out.extend_from_slice(&body[..size]);
-        body = &body[size + 2..];
+        body = &body[end..];
     }
 }
 
@@ -440,6 +468,12 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
 /// # Errors
 /// Any I/O failure, or a response this function cannot parse.
 pub async fn read_commands(endpoint: BackendEndpoint) -> std::io::Result<Vec<String>> {
+    tokio::time::timeout(DEFAULT_DEADLINE, fetch_commands(endpoint))
+        .await
+        .map_err(|_| std::io::ErrorKind::TimedOut)?
+}
+
+async fn fetch_commands(endpoint: BackendEndpoint) -> std::io::Result<Vec<String>> {
     let mut stream = TcpStream::connect(endpoint.address()).await?;
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
@@ -448,9 +482,10 @@ pub async fn read_commands(endpoint: BackendEndpoint) -> std::io::Result<Vec<Str
     );
     stream.write_all(request.as_bytes()).await?;
     stream.flush().await?;
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).await?;
-    let (_, body) = parse_response(&response).ok_or(std::io::ErrorKind::InvalidData)?;
+    let (status, body) = read_response(stream, tunnel_cua::DEFAULT_RESPONSE_BODY_LIMIT).await?;
+    if status != 200 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
     let value: Value =
         serde_json::from_slice(&body).map_err(|_| std::io::ErrorKind::InvalidData)?;
     // The released server's `commands` is an object keyed by command name
@@ -1109,6 +1144,47 @@ mod tests {
         assert_eq!(parse_response(response), None);
         let short = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\ndata:\r\n0\r\n\r\n";
         assert_eq!(parse_response(short), None);
+    }
+
+    #[test]
+    fn identity_framing_requires_the_entire_declared_body() {
+        let event = "data: {\"success\": true}\n\n";
+        for length in [event.len() - 1, event.len() + 1] {
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{event}");
+            assert_eq!(parse_response(response.as_bytes()), None);
+        }
+        assert_eq!(
+            parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok"),
+            None
+        );
+    }
+
+    #[test]
+    fn impossible_chunk_length_is_an_incomplete_answer() {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            usize::MAX
+        );
+        assert_eq!(parse_response(response.as_bytes()), None);
+    }
+
+    #[tokio::test]
+    async fn response_limit_rejects_overflow_without_waiting_for_eof() {
+        let response = b"HTTP/1.1 200 OK\r\n\r\nok";
+        let limit = response.len() as u64;
+        assert_eq!(
+            super::read_response(&response[..], limit).await.unwrap(),
+            (200, b"ok".to_vec())
+        );
+        let mut bytes = &b"HTTP/1.1 200 OK\r\n\r\nok!!"[..];
+        assert_eq!(
+            super::read_response(&mut bytes, limit)
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(bytes, b"!");
     }
 
     /// An identity-framed body, as the fixture writes, is unchanged.

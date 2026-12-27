@@ -1491,7 +1491,7 @@ impl AcpExport {
         }
         let bytes = Arc::new(AtomicU64::new(0));
         let (sender, body) =
-            ChannelResponseBody::channel(connection.limits.sse_response_body(), bytes);
+            ChannelResponseBody::pump_channel(connection.limits.sse_response_body(), bytes);
         // A clone of the body's sender goes with the request to subscribe, so
         // the connection's watchdog can see this stream break even if the
         // agent never sends another message. Without it, a broken stream on a
@@ -1704,26 +1704,20 @@ async fn pump_stream(
     counters: Arc<Counters>,
     shutdown: CancellationToken,
 ) {
+    // Shutdown must release the pump even if the consumer has stopped
+    // polling a full body. Keep the terminal error ordered behind prior data.
+    let Some(failure) = sender.reserve_failure().await else {
+        return;
+    };
     loop {
         let compact = tokio::select! {
-            () = shutdown.cancelled() => {
-                // A connection that ended while a stream was open fails the
-                // body rather than ending it cleanly: `docs/acp.md` refuses to
-                // let a broken ACP stream look like an orderly one.
-                sender.fail(StreamFailure::Interrupted).await;
-                return;
-            }
+            biased;
+            () = shutdown.cancelled() => break,
             message = queue.recv() => message,
         };
         let Some(compact) = compact else {
-            // The queue ended.  **Which ending that is depends on why**, and
-            // the two must not be confused: a connection that was closed ends
-            // its targets and then drops them, so the queue running dry *after*
-            // the shutdown signal is a broken stream, not an orderly one. A
-            // `select!` that happened to pick this branch first would otherwise
-            // deliver a clean end of stream for a transport that failed.
             if shutdown.is_cancelled() {
-                sender.fail(StreamFailure::Interrupted).await;
+                break;
             }
             return;
         };
@@ -1732,10 +1726,15 @@ async fn pump_stream(
         counters
             .sse_bytes
             .fetch_add(event.len() as u64, Ordering::Relaxed);
-        if sender.send(event).await.is_err() {
-            return;
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            result = sender.send(event) => if result.is_err() {
+                return;
+            },
         }
     }
+    failure.send(Err(StreamFailure::Interrupted));
 }
 
 /// Serve the connection's commands until `work` finishes.
@@ -2336,6 +2335,39 @@ mod phase_tests {
         TargetEvent, TargetPhase,
     };
     use crate::sse::{ChannelResponseBody, StreamSender};
+
+    #[tokio::test]
+    async fn shutdown_interrupts_a_full_body_and_preserves_the_terminal_error() {
+        use crate::sse::STREAM_QUEUE;
+        use http_body_util::BodyExt;
+
+        let (sender, mut body) =
+            ChannelResponseBody::pump_channel(1024, Arc::new(AtomicU64::new(0)));
+        let (tx, rx) = tokio::sync::mpsc::channel(STREAM_QUEUE + 1);
+        for _ in 0..=STREAM_QUEUE {
+            tx.try_send(bytes::Bytes::from_static(b"{}")).unwrap();
+        }
+        let shutdown = CancellationToken::new();
+        let pump = super::pump_stream(rx, sender, Arc::default(), shutdown.clone());
+        tokio::pin!(pump);
+        tokio::select! {
+            biased;
+            () = &mut pump => panic!("pump ended before shutdown"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(tx.capacity(), STREAM_QUEUE + 1);
+        shutdown.cancel();
+        tokio::select! {
+            biased;
+            () = &mut pump => {}
+            () = std::future::ready(()) => panic!("shutdown waited for body credit"),
+        }
+        for _ in 0..STREAM_QUEUE {
+            assert!(body.frame().await.unwrap().is_ok());
+        }
+        assert!(body.frame().await.unwrap().is_err());
+        assert!(body.frame().await.is_none());
+    }
 
     /// A live body's sender, and the body that keeps it open.
     fn body() -> (StreamSender, ChannelResponseBody) {

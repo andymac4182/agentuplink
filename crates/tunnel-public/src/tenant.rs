@@ -81,6 +81,7 @@ pub struct Tenant {
     pub edge: Edge,
     pub adapter: Option<Arc<dyn Opened>>,
     pub(crate) owners: Owners,
+    pub(crate) drains: crate::held::Drains,
     /// Cancelled when open connections must not go on.
     pub(crate) streams: CancellationToken,
 }

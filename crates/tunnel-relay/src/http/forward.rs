@@ -49,6 +49,7 @@ use futures_util::{FutureExt as _, future::Either};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use tunnel_http_bridge::{
     Addressed, BodyZstdAnswer, BridgeConfig, CarrierClosed, CarrierEvent, CarrierReader,
     CarrierWriter, ChannelBody, ExchangeReport, Execution, FrameSender, GatewayError,
@@ -1399,6 +1400,15 @@ pub(crate) struct PeerHop {
     reader_task: JoinHandle<()>,
 }
 
+impl Drop for PeerHop {
+    fn drop(&mut self) {
+        // Dropping the join handles detaches both tasks. Even cancellation
+        // during the first flush wait must wake them so a silent peer cannot
+        // hold the shared byte budget until the exchange deadline.
+        self.shared.stop.cancel();
+    }
+}
+
 impl PeerHop {
     fn send_in_flight_high_water(&self) -> usize {
         self.shared
@@ -1439,22 +1449,20 @@ impl PeerHop {
     }
 
     /// Let the writer flush its terminal record, then stop both tasks.
-    pub(crate) async fn finish(self, grace: Duration) {
-        let Self {
-            shared,
-            writer_task,
-            reader_task,
-        } = self;
-        let mut writer_task = writer_task;
-        let ended = tokio::time::timeout(grace, &mut writer_task).await;
-        shared.stop.cancel();
+    pub(crate) async fn finish(mut self, grace: Duration) {
+        let ended = tokio::time::timeout(grace, &mut self.writer_task).await;
+        self.shared.stop.cancel();
         // Told to stop, a writer that has sent its FIN still finishes its
         // stream.  An abort resets it, and with it goes what the peer has not
         // read yet.
-        if ended.is_err() && tokio::time::timeout(grace, &mut writer_task).await.is_err() {
-            writer_task.abort();
+        if ended.is_err()
+            && tokio::time::timeout(grace, &mut self.writer_task)
+                .await
+                .is_err()
+        {
+            self.writer_task.abort();
         }
-        let _ = reader_task.await;
+        let _ = (&mut self.reader_task).await;
     }
 }
 
@@ -4676,9 +4684,22 @@ impl<W: CarrierWriter> CarrierWriter for FinObserved<W> {
     }
 }
 
-async fn both_finished(mut up: watch::Receiver<bool>, mut down: watch::Receiver<bool>) {
-    let _ = up.wait_for(|finished| *finished).await;
-    let _ = down.wait_for(|finished| *finished).await;
+async fn both_finished(up: &mut watch::Receiver<bool>, down: &mut watch::Receiver<bool>) -> bool {
+    // A failed pump drops its sender too. Let its JoinHandle report the
+    // failure and give the other pump its terminal grace period.
+    if up.wait_for(|finished| *finished).await.is_err() {
+        return false;
+    }
+    down.wait_for(|finished| *finished).await.is_ok()
+}
+
+fn owner_outcome(end: Option<OutboundEnd>, fin_observed: bool) -> Outcome {
+    // Deadline and admission cancellation can stop either pump before FIN.
+    match end {
+        Some(OutboundEnd::Finished) => Outcome::Complete,
+        None if fin_observed => Outcome::Complete,
+        _ => Outcome::Aborted,
+    }
 }
 
 /// [`pump_inbound`] for a direction whose sender is shared.
@@ -4867,8 +4888,8 @@ pub(crate) async fn handle_peer_http_stream(
     let (actor_writer, actor_reader, signal_task, freeze) = actor_carriers(&handle, registration);
     // The ingress's progress clocks pause for exactly this owner's freeze.
     let pause_task = tokio::spawn(hop_writer.pauser().relay(freeze));
-    let (up_finished_tx, up_finished) = watch::channel(false);
-    let (down_finished_tx, down_finished) = watch::channel(false);
+    let (up_finished_tx, mut up_finished) = watch::channel(false);
+    let (down_finished_tx, mut down_finished) = watch::channel(false);
     let (down_tx, down_rx, down_stats) = channel(HANDOFF_CAPACITY);
     let verdict = Arc::new(OwnerVerdict::default());
     let (method_tx, method_rx) = watch::channel(None);
@@ -4913,11 +4934,18 @@ pub(crate) async fn handle_peer_http_stream(
             None => std::future::pending::<()>().await,
         }
     };
-    let mut up_out = up_out;
-    let mut down_out = down_out;
+    // Cancellation of the owner request can drop this future at either
+    // wait below. Keep the same teardown as the explicit exit path even
+    // when a pump is parked on the actor or its opposite direction.
+    let signal_task = AbortOnDropHandle::new(signal_task);
+    let pause_task = AbortOnDropHandle::new(pause_task);
+    let up_in = AbortOnDropHandle::new(up_in);
+    let down_in = AbortOnDropHandle::new(down_in);
+    let mut up_out = AbortOnDropHandle::new(up_out);
+    let mut down_out = AbortOnDropHandle::new(down_out);
     let (mut up_end, mut down_end) = (None::<OutboundEnd>, None::<OutboundEnd>);
     tokio::select! {
-        () = both_finished(up_finished, down_finished) => {}
+        true = both_finished(&mut up_finished, &mut down_finished) => {}
         () = tokio::time::sleep_until(deadline) => {}
         () = admission_cancelled => {}
         end = &mut up_out => {
@@ -4965,10 +4993,6 @@ pub(crate) async fn handle_peer_http_stream(
         cleanup.disarm();
     }
     hop.finish(RELAY_TERMINAL_GRACE).await;
-    let aborted = |end: Option<OutboundEnd>| match end {
-        Some(OutboundEnd::Finished) | None => Outcome::Complete,
-        Some(_) => Outcome::Aborted,
-    };
     let verdict = verdict.get();
     handle
         .http_forward_diagnostics()
@@ -4983,8 +5007,8 @@ pub(crate) async fn handle_peer_http_stream(
             peer_receive_queue_high_water: receive_high_water,
             peer_coincident: coincident,
             peer_window: PEER_HOP_WINDOW_BYTES,
-            request_outcome: outcome_label(aborted(up_end)),
-            response_outcome: outcome_label(aborted(down_end)),
+            request_outcome: outcome_label(owner_outcome(up_end, *up_finished.borrow())),
+            response_outcome: outcome_label(owner_outcome(down_end, *down_finished.borrow())),
             error_code: verdict.map(|detail| detail.code.as_str()),
             execution: verdict
                 .map_or(Execution::Unknown, |detail| detail.execution)
@@ -5899,6 +5923,77 @@ mod tests {
 
         fn cancel(&mut self) {
             let _ = self.ended.set(HopWriterEnd::Cancel);
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_requires_both_fins_even_when_the_pumps_have_exited() {
+        for (request, response) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (up, mut up_rx) = watch::channel(false);
+            let (down, mut down_rx) = watch::channel(false);
+            if request {
+                up.send_replace(true);
+            }
+            if response {
+                down.send_replace(true);
+            }
+            drop((up, down));
+            assert_eq!(
+                both_finished(&mut up_rx, &mut down_rx).await,
+                request && response
+            );
+        }
+        assert_eq!(owner_outcome(None, false), Outcome::Aborted);
+        assert_eq!(owner_outcome(None, true), Outcome::Complete);
+        assert_eq!(
+            owner_outcome(Some(OutboundEnd::CarrierClosed), true),
+            Outcome::Aborted
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_a_peer_hop_releases_credit_even_during_flush() {
+        for during_flush in [false, true] {
+            let ended = Arc::default();
+            let send = Unanswered {
+                ended: Arc::clone(&ended),
+            };
+            let aggregate = unshared_aggregate();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+            let (mut writer, reader, hop) =
+                spawn_peer_hop(send, Stalled, deadline, Arc::clone(&aggregate));
+            writer
+                .data(Bytes::from_static(b"held"))
+                .await
+                .expect("data");
+            assert!(aggregate.current().0 > 0);
+            // The owner's pause relay keeps the command channel open.
+            let _pauser = writer.pauser();
+            drop((writer, reader));
+
+            if during_flush {
+                assert!(
+                    tokio::time::timeout(
+                        Duration::from_millis(1),
+                        hop.finish(Duration::from_secs(10)),
+                    )
+                    .await
+                    .is_err()
+                );
+            } else {
+                drop(hop);
+            }
+
+            // A sibling must be able to use the entire budget again.
+            let budget = HOP_AGGREGATE_BYTES as u64;
+            assert!(
+                aggregate
+                    .acquire_send(budget, tokio::time::sleep(Duration::from_secs(1)))
+                    .await
+            );
+            aggregate.release_send(budget);
+            assert_eq!(ended.get(), Some(&HopWriterEnd::Cancel));
+            assert_eq!(aggregate.current(), (0, 0));
         }
     }
 
