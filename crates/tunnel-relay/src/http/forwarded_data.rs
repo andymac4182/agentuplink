@@ -6,21 +6,27 @@
 //! Otherwise two relays that both have a full window each wait for the other
 //! to read, until a time limit ends the carrier.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    future::poll_fn,
+    sync::atomic::{AtomicBool, Ordering},
+    task::Poll,
+    time::Duration,
+};
 
 use axum::extract::ws::Message;
-use futures_util::{SinkExt as _, StreamExt as _};
+use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
 use tokio::{
     sync::mpsc,
-    time::{Instant, timeout},
+    time::{Instant, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
-use tunnel_cluster::peer_frame::PeerRecordKind;
+use tunnel_cluster::peer_frame::{PeerRecord, PeerRecordKind};
+use tunnel_transport::PeerTransportError;
 use uuid::Uuid;
 
 use super::{
-    PeerTransportDiagnosticOutcome, PeerTransportDiagnosticRole, data_keepalive_ticker, masque,
-    peer_keepalive_ticker, peer_transport_diagnostic_outcome, warm,
+    PeerTransportDiagnosticOutcome, PeerTransportDiagnosticRole, PingTicker, data_keepalive_ticker,
+    masque, peer_keepalive_ticker, peer_transport_diagnostic_outcome, ping_sent, warm,
 };
 use crate::{
     actor::{DataOutbound, DataRegistration, RelayHandle},
@@ -32,6 +38,65 @@ use crate::{
 /// Answers to Pings and Keepalives that wait for the other direction's
 /// writer. One that finds this full is dropped; those before it still go.
 const ANSWERS: usize = 8;
+
+enum DeviceOutput {
+    Write(Message),
+    Keepalive,
+    End,
+}
+
+/// Preserve the fair choice between an owner record, a Ping and a queued
+/// Pong. At expiry give a buffered owner record the last word, just as on
+/// control. A local heartbeat cannot buy another idle interval.
+async fn next_device_output(
+    owner: impl Future<Output = Result<Option<PeerRecord>, PeerRuntimeError>>,
+    deadline: &mut Instant,
+    idle: Duration,
+    ended: &CancellationToken,
+    pings: &mut PingTicker,
+    pongs: &mut mpsc::Receiver<bytes::Bytes>,
+) -> Result<DeviceOutput, PeerRuntimeError> {
+    tokio::pin!(owner);
+    let local = async {
+        tokio::select! {
+            _ = pings.tick() => Message::Ping(Default::default()),
+            Some(payload) = pongs.recv() => Message::Pong(payload),
+        }
+    };
+    let record = tokio::select! {
+        () = ended.cancelled() => return Ok(DeviceOutput::End),
+        record = &mut owner => record?,
+        output = before_expiry(*deadline, local) => match output {
+            Some(message) => return Ok(DeviceOutput::Write(message)),
+            None => owner.now_or_never().ok_or(PeerTransportError::Timeout)??,
+        },
+    };
+    let Some(record) = record else {
+        return Ok(DeviceOutput::End);
+    };
+    *deadline = Instant::now() + idle;
+    Ok(match record.kind() {
+        PeerRecordKind::CompleteDeviceData => {
+            DeviceOutput::Write(Message::Binary(record.body().to_vec().into()))
+        }
+        // The owner's answer never causes an echo.
+        PeerRecordKind::Keepalive => DeviceOutput::Keepalive,
+        _ => DeviceOutput::End,
+    })
+}
+
+/// Tokio's timeout polls the work first. Check the clock on every poll so
+/// a tie cannot take a queued Pong or start or resume a partial write.
+async fn before_expiry<T>(deadline: Instant, work: impl Future<Output = T>) -> Option<T> {
+    tokio::pin!(work);
+    let guarded = poll_fn(|cx| {
+        if Instant::now() >= deadline {
+            return Poll::Ready(None);
+        }
+        work.as_mut().poll(cx).map(Some)
+    });
+    timeout_at(deadline, guarded).await.unwrap_or_default()
+}
 
 /// Forward a device's data socket to the owner's peer stream until either
 /// ends.
@@ -64,6 +129,7 @@ pub(super) async fn pump_ingress(
                     if let Err(error) = send.send_message(PeerRecordKind::Keepalive, &[]).await {
                         return End::Peer(error);
                     }
+                    ping_sent(&mut keepalives);
                 }
                 inbound = from_device.next() => {
                     match inbound {
@@ -84,9 +150,7 @@ pub(super) async fn pump_ingress(
             }
         }
     };
-    // The owner gives up on this stream when nothing of it is taken for that
-    // long, so a device that takes nothing is not worth waiting for either.
-    let write_limit = peer_idle_timeout;
+    let mut peer_deadline = Instant::now() + peer_idle_timeout;
     // The device's side is over, so its writer stops between two messages.
     let device_ended = CancellationToken::new();
     // `false` beside the result: a message to the device was given up,
@@ -94,36 +158,33 @@ pub(super) async fn pump_ingress(
     let to_device_pump = async {
         // E1-10: keep an idle data socket alive through a proxy's idle timeout.
         let mut pings = data_keepalive_ticker();
-        let mut last_peer_inbound = Instant::now();
         loop {
-            // One absolute deadline until an owner record arrives: a tick or a
-            // device frame must not restart the owner's idle bound.
-            let peer_deadline = last_peer_inbound + peer_idle_timeout;
-            let message = tokio::select! {
-                () = device_ended.cancelled() => return (Ok(()), true),
-                _ = pings.tick() => Message::Ping(Default::default()),
-                Some(payload) = pongs.recv() => Message::Pong(payload),
-                remote = recv.recv_message_until(peer_deadline) => {
-                    let record = match remote {
-                        Ok(Some(record)) => record,
-                        Ok(None) => return (Ok(()), true),
-                        Err(error) => return (Err(error), true),
-                    };
-                    last_peer_inbound = Instant::now();
-                    match record.kind() {
-                        PeerRecordKind::CompleteDeviceData => {
-                            Message::Binary(record.body().to_vec().into())
-                        }
-                        // The owner's answer: it refreshed the deadline above and
-                        // is never answered, so keepalives cannot echo.
-                        PeerRecordKind::Keepalive => continue,
-                        _ => return (Ok(()), true),
-                    }
-                }
+            let next = next_device_output(
+                recv.recv_message_until(peer_deadline),
+                &mut peer_deadline,
+                peer_idle_timeout,
+                &device_ended,
+                &mut pings,
+                &mut pongs,
+            )
+            .await;
+            let message = match next {
+                Ok(DeviceOutput::Write(message)) => message,
+                Ok(DeviceOutput::Keepalive) => continue,
+                Ok(DeviceOutput::End) => return (Ok(()), true),
+                Err(error) => return (Err(error), true),
             };
-            match timeout(write_limit, to_device.send(message)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(())) | Err(_) => return (Ok(()), false),
+            let ping = matches!(message, Message::Ping(_));
+            match before_expiry(peer_deadline, to_device.send(message)).await {
+                Some(Ok(())) if ping => ping_sent(&mut pings),
+                Some(Ok(())) => {}
+                Some(Err(())) => return (Ok(()), false),
+                None => {
+                    return (
+                        Err(PeerRuntimeError::Transport(PeerTransportError::Timeout)),
+                        false,
+                    );
+                }
             }
         }
     };
@@ -153,10 +214,10 @@ pub(super) async fn pump_ingress(
     recv.cancel();
     // A reset is also how the owner ends a session that is revoked, and this
     // relay may notice it in a write first. Either way the device gets a
-    // close and not a cut, unless a message was given up.
+    // close unless a message was given up or the idle budget is gone.
     if whole {
         let close = async { to_device.send(Message::Close(None)).await.is_ok() };
-        let _ = warm::within_limit(close).await;
+        let _ = before_expiry(peer_deadline, warm::within_limit(close)).await;
     }
     result
 }
@@ -288,4 +349,108 @@ pub(super) async fn pump_owner(
         return Err(PeerRuntimeError::Closed);
     }
     ended
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{pending, ready};
+
+    use tokio::time::{advance, sleep_until};
+
+    use super::super::{DEVICE_CONTROL_PING_INTERVAL as PERIOD, ping_ticker};
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_forwarded_ping_has_only_the_remaining_peer_budget() {
+        let start = Instant::now();
+        let idle = Duration::from_secs(9);
+        let mut deadline = start + idle;
+        // Pin the 9.960 s turn independently of the runtime's round origin.
+        let mut pings = ping_ticker(Duration::from_millis(9_960), PERIOD);
+        let (_tx, mut pongs) = mpsc::channel(ANSWERS);
+        let ended = CancellationToken::new();
+        advance(Duration::from_millis(980)).await;
+        let inbound = ready(Ok(Some(PeerRecord::keepalive())));
+        let next = next_device_output(inbound, &mut deadline, idle, &ended, &mut pings, &mut pongs);
+        assert!(matches!(next.await, Ok(DeviceOutput::Keepalive)));
+        assert_eq!(deadline, start + Duration::from_millis(9_980));
+
+        let next = next_device_output(
+            pending(),
+            &mut deadline,
+            idle,
+            &ended,
+            &mut pings,
+            &mut pongs,
+        );
+        assert!(matches!(
+            next.await,
+            Ok(DeviceOutput::Write(Message::Ping(_)))
+        ));
+        assert_eq!(deadline - Instant::now(), Duration::from_millis(20));
+        assert_eq!(before_expiry(deadline, pending::<()>()).await, None);
+        assert_eq!(Instant::now(), start + Duration::from_millis(9_980));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_precedes_a_tied_ping_pong_and_resumed_write() {
+        let mut deadline = Instant::now() + PERIOD;
+        let mut pings = data_keepalive_ticker();
+        let (tx, mut pongs) = mpsc::channel(ANSWERS);
+        let ended = CancellationToken::new();
+        let mut finished = false;
+        let write = async {
+            sleep_until(deadline).await;
+            finished = true;
+        };
+        assert_eq!(before_expiry(deadline, write).await, None);
+        assert!(!finished);
+        assert_eq!(before_expiry(deadline, ready(7)).await, None);
+        tx.try_send(bytes::Bytes::new()).unwrap();
+        let next = next_device_output(
+            pending(),
+            &mut deadline,
+            PERIOD,
+            &ended,
+            &mut pings,
+            &mut pongs,
+        );
+        assert!(matches!(
+            next.await,
+            Err(PeerRuntimeError::Transport(PeerTransportError::Timeout))
+        ));
+        assert_eq!(pongs.len(), 1);
+        assert_eq!(Instant::now(), deadline);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_buffered_owner_record_wins_expiry_and_renews_its_own_write_budget() {
+        let mut deadline = Instant::now() + PERIOD;
+        let mut pings = data_keepalive_ticker();
+        let (tx, mut pongs) = mpsc::channel(ANSWERS);
+        let ended = CancellationToken::new();
+        advance(PERIOD).await;
+        tx.try_send(bytes::Bytes::new()).unwrap();
+        let record = PeerRecord::from_slice(PeerRecordKind::CompleteDeviceData, &[7]).unwrap();
+        let next = next_device_output(
+            ready(Ok(Some(record))),
+            &mut deadline,
+            PERIOD,
+            &ended,
+            &mut pings,
+            &mut pongs,
+        );
+        assert!(matches!(
+            next.await,
+            Ok(DeviceOutput::Write(Message::Binary(_)))
+        ));
+        assert_eq!(pongs.len(), 1);
+        assert_eq!(deadline, Instant::now() + PERIOD);
+        assert_eq!(
+            before_expiry(deadline, tokio::time::sleep(PERIOD / 2)).await,
+            Some(())
+        );
+        assert_eq!(before_expiry(deadline, pending::<()>()).await, None);
+        assert_eq!(Instant::now(), deadline);
+    }
 }

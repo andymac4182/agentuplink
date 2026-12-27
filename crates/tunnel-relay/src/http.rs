@@ -4475,9 +4475,13 @@ async fn handle_remote_device_control(
                     break;
                 }
             };
+            let ping = matches!(message, Message::Ping(_));
             let write = send_device_socket(&mut *socket, message);
             if write_while_alive(write, &mut liveness, &nobody_asks).await != Some(true) {
                 break;
+            }
+            if ping {
+                ping_sent(&mut pings);
             }
         }
         Ok(())
@@ -5363,6 +5367,7 @@ async fn handle_peer_device_control(
                     write_while_alive(write, &mut liveness, &silence_check)
                         .await
                         .ok_or(PeerTransportError::Timeout)??;
+                    ping_sent(&mut pings);
                 }
                 PeerControlEvent::IdleTimeout => {
                     return Err(PeerRuntimeError::Transport(PeerTransportError::Timeout));
@@ -6266,8 +6271,13 @@ impl ControlSocketTask {
     }
 
     async fn write(&mut self, message: Message) -> Option<bool> {
+        let ping = matches!(message, Message::Ping(_));
         let write = send_device_socket(&mut self.socket, message);
-        write_while_alive(write, &mut self.liveness, &self.silence_check).await
+        let sent = write_while_alive(write, &mut self.liveness, &self.silence_check).await;
+        if ping && sent == Some(true) {
+            ping_sent(&mut self.pings);
+        }
+        sent
     }
 }
 
@@ -6297,8 +6307,8 @@ async fn write_while_alive<T>(
         tokio::select! {
             biased;
             done = &mut write => return Some(done),
-            () = silence_check.asked() => liveness.ask(tokio::time::Instant::now()),
             () = tokio::time::sleep_until(liveness.deadline()) => return None,
+            () = silence_check.asked() => liveness.ask(tokio::time::Instant::now()),
         }
     }
 }
@@ -6307,6 +6317,15 @@ async fn write_while_alive<T>(
 use pings_together::PingTicker;
 #[cfg(not(feature = "pings-together"))]
 type PingTicker = tokio::time::Interval;
+
+/// Only a completed heartbeat can stand in for the next periodic turn.
+/// The default interval retains Tokio's original Delay scheduling.
+fn ping_sent(pings: &mut PingTicker) {
+    #[cfg(feature = "pings-together")]
+    pings.sent();
+    #[cfg(not(feature = "pings-together"))]
+    let _ = pings;
+}
 
 /// The relay's keepalive on one device data socket (task row E1-10): a
 /// WebSocket Ping every [`DEVICE_CONTROL_PING_INTERVAL`], sent by the relay
@@ -6728,6 +6747,7 @@ impl DataSocketTask {
                     if let Err(cause) = sent {
                         return Some(cause);
                     }
+                    ping_sent(pings);
                 }
                 DataEvent::Fill => {
                     if !rx.is_empty() {
@@ -7796,7 +7816,10 @@ mod tests {
     #[cfg(not(feature = "pings-together"))]
     #[tokio::test(start_paused = true)]
     async fn default_ping_timers_keep_individual_deadlines_and_delay_late_ticks() {
-        use super::{DEVICE_CONTROL_PING_INTERVAL as PERIOD, data_keepalive_ticker};
+        use super::{
+            DEVICE_CONTROL_PING_INTERVAL as PERIOD, control_ping_ticker, data_keepalive_ticker,
+            ping_sent,
+        };
         use tokio::time::{Duration, Instant, advance};
 
         let due = Instant::now() + PERIOD;
@@ -7810,6 +7833,19 @@ mod tests {
         let resumed = Instant::now();
         assert_eq!(first.tick().await, due + PERIOD);
         assert_eq!(first.tick().await, resumed + PERIOD);
+
+        // The feature-off Delay interval still schedules from the late poll,
+        // even when the write finishes just as the aligned turn would fire.
+        let admitted = Instant::now();
+        let mut control = control_ping_ticker();
+        advance(Duration::from_millis(5_900)).await;
+        assert_eq!(control.tick().await, admitted + super::FIRST_PING);
+        advance(Duration::from_millis(5_100)).await;
+        ping_sent(&mut control);
+        assert_eq!(
+            control.tick().await,
+            admitted + Duration::from_millis(15_900)
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -8085,6 +8121,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_write_that_waits_ends_with_the_device_and_sooner_when_asked() {
         use super::{ControlLiveness, write_while_alive};
+        use futures_util::FutureExt;
         let check = crate::silence::SilenceCheck::default();
         let began = tokio::time::Instant::now();
         let mut liveness = ControlLiveness::new(began);
@@ -8108,6 +8145,17 @@ mod tests {
             write_while_alive(std::future::ready(7), &mut liveness, &check).await,
             Some(7),
             "a write that is done wins"
+        );
+        // A stream of new questions cannot keep a blocked write alive.
+        check.ask();
+        let blocked = std::future::pending::<()>();
+        assert_eq!(
+            write_while_alive(blocked, &mut liveness, &check).await,
+            None
+        );
+        assert!(
+            check.asked().now_or_never().is_some(),
+            "the expired write consumed a new question"
         );
     }
 

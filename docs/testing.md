@@ -87,31 +87,75 @@ and socket counts. Run the WebSocket M2 suite separately.
 ## Relay Ping rounds
 
 The optional `tunnel-relay/pings-together` feature groups nearby deadlines
-in 50 ms rounds. The first device control Ping still arms the exit at one
-second. Data and peer timers can start less than one round early. Subsequent
-ticks keep the original period, including a fractional third of the peer
-idle timeout. A late timer emits one event. If another would be due in less
-than half a period, it rejoins a round near one period from now.
+in 50 ms rounds. With the feature off, Tokio's individual deadlines and
+`Delay` still apply. With it on, the first device control Ping is due at
+exactly one second (LOSS-05). Data and peer timers can start less than one
+round early. Subsequent ticks retain the period, including a fractional
+third of the peer idle timeout. Only inbound traffic renews liveness.
+
+After a late tick and again after a successful Ping or peer Keepalive
+write, skip missed turns and shift a turn less than half a period away by
+half a period. This keeps the offset within the half, even after a common
+stall. An urgent reconnect probe still goes first. Its successful write
+covers a coincident periodic turn. The spacing applies to periodic traffic
+only. A failed or partial write never counts as delivery.
+
+On either build, forwarded data writes share the owner's absolute receive
+deadline. A buffered owner record wins a tie, renewing the deadline before
+its write. A local Ping, Pong or blocked write loses a tie. The ingress
+cancels both peer halves before any bounded close attempt.
 
 Each socket keeps its own timer. There is no shared list of sockets or queue
 of Ping requests. Dropping a socket drops its timer. A full output queue
 cannot consume another socket's turn. A round can still wake many sockets
-at once. Measure scheduling delays and the effect on unrelated calls before
-making a claim about fairness or CPU savings.
+at once. The 20,000-timer test models the deadlines of 200 evenly populated
+slots. It does not run 20,000 tasks or measure scheduler delay.
+
+Run the focused checks serially in one isolated Cargo target. Confirm the
+default test runs in the first pass and the grouped tests in the second.
 
 ```sh
-cargo test --locked -p tunnel-relay --lib default_ping_timers
-cargo test --locked -p tunnel-relay --lib --features pings-together pings_together::
-cargo test --locked -p tunnel-relay --lib --features pings-together forwarded_control_
-cargo test --locked -p tunnel-relay --lib --features pings-together peer_control_
-cargo clippy --locked -p tunnel-relay --all-targets -- -D warnings
-cargo clippy --locked -p tunnel-relay --all-targets --features pings-together -- -D warnings
+set -eu
+cargo fmt --all -- --check
+for cadence in default pings-together; do
+  cargo test --locked -p tunnel-relay --features "$cadence" --lib -- \
+    default_ping_timers pings_together:: http::forwarded_data::tests:: \
+    forwarded_control_ peer_control_ a_write_that_waits a_question_during_a_write \
+    output_that_never_ends round_trip::tests:: silence::tests:: --test-threads=1
+  cargo clippy --locked -p tunnel-relay --features "$cadence" --all-targets -- -D warnings
+done
+```
+
+When process tests are authorized, set `TEST_REDIS_URL` to a dedicated
+disposable loopback Redis and `CARGO_TARGET_DIR` to the same isolated
+directory. Each pass must show one LOSS-05 and both ignored forwarded
+tests passing.
+
+```sh
+set -eu
+: "${TEST_REDIS_URL:?dedicated loopback Redis required}"
+export TUNNEL_EXIT_NODE_BIN="${CARGO_TARGET_DIR:?}/debug/tunnel-exit-node"
+export TUNNEL_RELAY_BIN="$CARGO_TARGET_DIR/debug/tunnel-relay"
+for cadence in default pings-together; do
+  cargo build --locked -p tunnel-relay -p tunnel-exit-node --bins --features "tunnel-relay/$cadence"
+  cargo test --locked -p tunnel-relay --features "$cadence" --test m6_reconnect_process \
+    loss05_a_path_lost_soon_after_connecting_is_noticed -- --ignored --exact --test-threads=1 --nocapture
+  cargo test --locked -p tunnel-test-harness --features "tunnel-relay/$cadence" --lib -- \
+    --ignored --exact --test-threads=1 --nocapture \
+    production_cluster::forwarded_control_liveness::m6c68_forwarded_control_releases_a_blackholed_device_and_reconnects \
+    production_cluster::forwarded_control_liveness::cli_reconnect::m6c68_cli_reconnects_after_both_forwarded_paths_vanish
+done
 ```
 
 Repeat the [direct transport checks](#direct-device-transport-checks), M1,
 M2 and [M7](#repeatable-m7-harness-commands) with both relay builds against
-disposable loopback Redis. Include the forwarded idle and cut-path cases.
-The paused-clock checks cover scheduling only.
+disposable loopback Redis. For performance evidence compare the latest
+main, the default build here and the grouped build with identical relay
+settings, CPU allocations, Redis, exit mix and call load. Include a common
+stall and recovery at node scale. Record idle CPU, per-second throughput,
+p99 call latency, delayed ticks, Ping RTT samples, reconnects and session
+losses. The fleet summary alone does not measure tick delays or Ping RTT.
+Do not infer CPU or fairness improvements from the arithmetic test.
 
 ## TCP slow-start checks
 
