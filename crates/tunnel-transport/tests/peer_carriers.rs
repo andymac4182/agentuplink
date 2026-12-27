@@ -401,7 +401,9 @@ struct Wire {
 
 impl Wire {
     async fn before(server: SocketAddr) -> TestResult<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        // Nothing is to answer over UDP there, and a TCP port given out alone
+        // now and then has the number of the server's UDP port.
+        let (_, listener) = at_one_port().await?;
         let address = listener.local_addr()?;
         let (record, seen) = watch::channel(Vec::new());
         let cut = Arc::new(AtomicBool::new(false));
@@ -1683,7 +1685,8 @@ async fn a_held_connection_outlives_the_return_to_a_better_transport() -> TestRe
         let (client, _) = client_of_list(&pki, &a, pins(&[&b]), limits, &list)?;
         let destination = PeerDestination::new(wire.address, SERVER_NAME);
         let held = client.connect(destination.clone()).await?;
-        assert_eq!(held.carrier(), PeerCarrier::Http2);
+        let ports = (wire.address, server.udp, server.tcp);
+        assert_eq!(held.carrier(), PeerCarrier::Http2, "{most}: {ports:?}");
 
         let _datagrams = Datagrams::on(wire.address, server.udp).await?;
         let until = Instant::now() + Duration::from_secs(if returns { 5 } else { 1 });
