@@ -4,16 +4,17 @@
 use crate::{
     Error, Value,
     cancel::Cancellations,
-    slots::{Permit, Slots},
+    capacity::{Capacity, Permit},
     wire::{Frame, Layout},
 };
 use atomic_waker::AtomicWaker;
 use crossbeam_queue::ArrayQueue;
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicU8, AtomicUsize, Ordering},
 };
 use std::{future::poll_fn, task::Poll};
+#[cfg(test)]
 use tokio::time::Instant;
 
 const QUEUED: usize = 0;
@@ -39,15 +40,14 @@ const MAX_SPILL: usize = 4096;
 /// A complete reply. Views borrow this handle's storage. Drop the handle when
 /// finished to release its slot. Holding every slot backpressures new queries.
 pub struct Response {
-    ticket: Ticket,
+    ticket: Exchange<Arc<Cache>>,
     layout: Layout,
 }
 
 impl Response {
     #[inline]
     pub fn view(&self) -> Frame<'_> {
-        let packet = self.ticket.cell().packet.get().expect("completed reply");
-        self.layout.view(&packet.buffer)
+        self.ticket.view(self.layout)
     }
 }
 
@@ -82,36 +82,44 @@ impl Packet {
     }
 }
 
+// The existing ready byte also tells the receiver whether the producer
+// has released its reference. Only a view may be read while shared.
+const PENDING: u8 = 0;
+const EXCLUSIVE: u8 = 1;
+const SHARED_VIEW: u8 = 2;
+
 // One waiter per exchange. The signal outlives the producer separately
 // from the cell, so waking and consuming a reply need no exclusive guard.
 struct Signal {
-    posted: AtomicBool,
+    posted: AtomicU8,
     waker: AtomicWaker,
 }
 
 impl Signal {
     fn new() -> Self {
         Self {
-            posted: AtomicBool::new(false),
+            posted: AtomicU8::new(PENDING),
             waker: AtomicWaker::new(),
         }
     }
 
     #[inline]
-    fn notified(&self, waker: &std::task::Waker) -> bool {
-        if !self.posted.load(Ordering::Acquire) {
-            self.waker.register(waker);
-            if !self.posted.load(Ordering::Acquire) {
-                return false;
-            }
+    fn notified(&self, waker: &std::task::Waker) -> u8 {
+        let posted = self.posted.load(Ordering::Acquire);
+        if posted != PENDING {
+            return posted;
+        }
+        self.waker.register(waker);
+        let posted = self.posted.load(Ordering::Acquire);
+        if posted != PENDING {
             // Posting may have raced with registration.
             self.waker.take();
         }
-        true
+        posted
     }
 
     fn post(&self) {
-        self.posted.store(true, Ordering::Release);
+        self.posted.store(EXCLUSIVE, Ordering::Release);
         self.waker.wake();
     }
 }
@@ -129,21 +137,27 @@ pub(crate) struct Cache {
     idle: Bank,
     // Box the cache-padded queue headers as well as deferring their slots.
     extra: [OnceLock<Box<Bank>>; 3],
-    slots: Slots,
+    slots: Arc<Capacity>,
     generation: AtomicUsize,
     size: usize,
     spill_keep: usize,
 }
 
 impl Cache {
+    #[cfg(test)]
     pub fn new(cap: usize) -> Arc<Self> {
+        Self::with_capacity(Capacity::lane(1, 1, cap))
+    }
+
+    pub fn with_capacity(slots: Arc<Capacity>) -> Arc<Self> {
+        let cap = slots.callers();
         let size = cap.min(MAX_CACHED);
         let secondary = size.saturating_sub(PRIMARY).max(1);
         Arc::new(Self {
             cancellations: Cancellations::new(cap),
             idle: Bank::new(size.min(SMALL)),
             extra: std::array::from_fn(|_| OnceLock::new()),
-            slots: Slots::new(cap),
+            slots,
             generation: AtomicUsize::new(0),
             size,
             // Preserve all primary buffers. Only very large windows need a
@@ -154,7 +168,6 @@ impl Cache {
 
     pub fn close(&self) {
         self.cancellations.close();
-        self.slots.close();
         self.trim();
     }
 
@@ -184,18 +197,23 @@ impl Cache {
     }
 
     #[cfg(test)]
+    pub fn available(&self) -> usize {
+        self.slots.available()
+    }
+
+    #[cfg(test)]
     pub fn cached(&self) -> usize {
         self.banks().map(Bank::len).sum()
     }
 
-    #[inline]
+    #[cfg(test)]
     pub fn try_reserve(&self) -> Result<Option<Permit<'_>>, Error> {
-        self.slots.try_reserve()
+        self.slots.try_slot()
     }
 
-    #[cold]
+    #[cfg(test)]
     pub async fn reserve(&self, deadline: Instant) -> Result<Permit<'_>, Error> {
-        self.slots.reserve(deadline).await
+        self.slots.slot(deadline).await
     }
 
     #[inline]
@@ -278,12 +296,12 @@ impl Cache {
     }
 
     #[inline]
-    pub fn checkout(self: &Arc<Self>, permit: Permit<'_>, n: usize) -> (Ticket, Producer) {
+    pub fn checkout(self: &Arc<Self>, permit: Permit<'_>, n: usize) -> (Ticket<'_>, Producer) {
         let generation = self.generation.load(Ordering::Acquire);
         let (cell, mut packet) = if let Some(mut cell) = self.take() {
             let inner = Arc::get_mut(&mut cell).expect("idle cell has no other owners");
             *inner.state.get_mut() = QUEUED;
-            inner.ready.posted.store(false, Ordering::Relaxed);
+            inner.ready.posted.store(PENDING, Ordering::Relaxed);
             let packet = inner.packet.take().expect("previous exchange completed");
             (cell, packet)
         } else {
@@ -307,8 +325,8 @@ impl Cache {
         packet.buffer.reserve_exact(n);
         packet.owner = Some(cell.clone());
         let producer = Producer(packet);
-        let ticket = Ticket {
-            cache: self.clone(),
+        let ticket = Exchange {
+            cache: self,
             cell: Some(cell),
             generation,
             reusable: false,
@@ -408,32 +426,35 @@ impl Producer {
 
     fn send(mut self, result: Result<Output, Error>) {
         let cell = self.owner.take().expect("active producer");
+        // Classify a private result once. A rejected view request is
+        // still an owned error, so its receiver must wait for release.
+        let shared = matches!(&result, Ok(Output::View(_)));
         self.output = Some(result);
         assert!(cell.packet.set(self.0).is_ok());
-        signal(cell);
+        signal(cell, shared);
     }
 }
 
 impl Drop for Packet {
     fn drop(&mut self) {
         // A failed send, deadline or shutdown still owes a live receiver a
-        // wake. Only Ticket::drop sets CANCELLED, and it owns detaching the
+        // wake. Only the receiver sets CANCELLED, and it owns detaching the
         // task in that case. Avoid cloning the signal or waking it again.
         if let Some(cell) = self.owner.take()
             && cell.state.load(Ordering::Acquire) & CANCELLED == 0
         {
-            signal(cell);
+            signal(cell, false);
         }
     }
 }
 
-fn signal(cell: Arc<Cell>) {
-    if cell.packet.get().and_then(|packet| packet.view()).is_some() {
+fn signal(cell: Arc<Cell>, shared: bool) {
+    if shared {
         // Immutable views need no exclusive handoff. Detach the pending
         // wake before releasing the cell, so we cannot take a subsequent
         // generation's waker. A racing reader may consume the published
         // layout immediately but cannot recycle until the reference drops.
-        cell.ready.posted.store(true, Ordering::Release);
+        cell.ready.posted.store(SHARED_VIEW, Ordering::Release);
         let wake = cell.ready.waker.take();
         drop(cell);
         if let Some(waker) = wake {
@@ -450,21 +471,26 @@ fn signal(cell: Arc<Cell>) {
     signal.post();
 }
 
-pub(crate) struct Ticket {
-    cache: Arc<Cache>,
+// A submission already borrows its lane until completion. Ordinary
+// queries and explicit pipelines need no extra reference to the shared
+// cache. Only a retained view can escape the submitting future.
+pub(crate) type Ticket<'a> = Exchange<&'a Arc<Cache>>;
+
+pub(crate) struct Exchange<C: AsRef<Cache>> {
+    cache: C,
     cell: Option<Arc<Cell>>,
     generation: usize,
     reusable: bool,
 }
 
-impl Ticket {
+impl<C: AsRef<Cache>> Exchange<C> {
     fn cell(&self) -> &Cell {
         self.cell.as_ref().expect("active receiver")
     }
 
     fn withdraw(&self) {
         let cell = self.cell();
-        if cell.ready.posted.load(Ordering::Acquire) {
+        if cell.ready.posted.load(Ordering::Acquire) != PENDING {
             return;
         }
         let before = cell.state.fetch_or(CANCELLED, Ordering::AcqRel);
@@ -473,8 +499,9 @@ impl Ticket {
         // A racing post may already have detached the waker to wake it.
         cell.ready.waker.take();
         let indexed = before >> 2;
-        if indexed != 0 && !cell.ready.posted.load(Ordering::Acquire) {
+        if indexed != 0 && cell.ready.posted.load(Ordering::Acquire) == PENDING {
             self.cache
+                .as_ref()
                 .cancellations
                 .mark(indexed - 1, before & SENT != 0);
         }
@@ -485,21 +512,25 @@ impl Ticket {
         debug_assert!(!self.reusable, "one result per exchange");
         // Once published, the driver owns the deadline and drops the
         // producer on timeout. No per-request timer or second wakeup.
-        poll_fn(move |cx| {
-            if self.cell().ready.notified(cx.waker()) {
-                Poll::Ready(self.take_result())
-            } else {
-                Poll::Pending
-            }
+        poll_fn(move |cx| match self.cell().ready.notified(cx.waker()) {
+            PENDING => Poll::Pending,
+            posted => Poll::Ready(self.take_result(posted)),
         })
     }
 
     #[inline]
-    fn take_result(&mut self) -> Result<Output, Error> {
-        if let Some(layout) = self.cell().packet.get().and_then(|packet| packet.view()) {
+    fn take_result(&mut self, posted: u8) -> Result<Output, Error> {
+        if posted == SHARED_VIEW {
+            let layout = self
+                .cell()
+                .packet
+                .get()
+                .and_then(|packet| packet.view())
+                .expect("shared result holds a view");
             self.reusable = true;
             return Ok(Output::View(layout));
         }
+        debug_assert_eq!(posted, EXCLUSIVE);
         let cell = Arc::get_mut(self.cell.as_mut().expect("active receiver"))
             .expect("producer released its reference before signalling");
         let Some(packet) = cell.packet.get_mut() else {
@@ -515,32 +546,58 @@ impl Ticket {
         packet.output.take().expect("one receiver per packet")
     }
 
-    pub fn response(self, layout: Layout) -> Response {
-        Response {
-            ticket: self,
-            layout,
-        }
+    #[inline]
+    pub fn view(&self, layout: Layout) -> Frame<'_> {
+        let packet = self.cell().packet.get().expect("completed reply");
+        layout.view(&packet.buffer)
     }
 
     fn recycle(&mut self) {
-        self.cache.store(self.cell.take().expect("active receiver"));
-        // A trim could have drained the queues between the generation check
-        // and our push. In that rare case discard cached cells again. Do not
-        // advance the generation or invalidate any newer live tickets.
-        if self.cache.generation.load(Ordering::SeqCst) != self.generation {
-            self.cache.drain();
+        let cache = self.cache.as_ref();
+        cache.store(self.cell.take().expect("active receiver"));
+        // A trim may have drained the queues between the generation check
+        // and the push. Never bring back a cell from before the trim.
+        if cache.generation.load(Ordering::SeqCst) != self.generation {
+            cache.drain();
+        }
+        cache.slots.release();
+    }
+}
+
+impl Exchange<&Arc<Cache>> {
+    #[inline]
+    pub fn response(mut self, layout: Layout) -> Response {
+        debug_assert!(self.reusable);
+        Response {
+            ticket: Exchange {
+                cache: Arc::clone(self.cache),
+                cell: self.cell.take(),
+                generation: self.generation,
+
+                reusable: true,
+            },
+            layout,
         }
     }
 }
 
-impl Drop for Ticket {
+impl<C: AsRef<Cache>> Drop for Exchange<C> {
     fn drop(&mut self) {
-        if self.reusable && self.cache.generation.load(Ordering::Acquire) == self.generation {
+        // The cell carries ownership of exactly one slot. The original
+        // ticket is empty after it transfers that ownership to a view.
+        if self.cell.is_none() {
+            return;
+        }
+        if self.reusable
+            && self.cache.as_ref().generation.load(Ordering::Acquire) == self.generation
+        {
             self.recycle();
-        } else if !self.reusable {
+            return;
+        }
+        if !self.reusable {
             self.withdraw();
         }
-        self.cache.slots.release();
+        self.cache.as_ref().slots.release();
     }
 }
 
@@ -548,6 +605,104 @@ impl Drop for Ticket {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_retained_response_owns_an_extra_cache_reference() {
+        let cache = Cache::new(1);
+        let weak = Arc::downgrade(&cache);
+        for owned in [true, false] {
+            let (mut ticket, sender) = cache.checkout(cache.try_reserve().unwrap().unwrap(), 32);
+            assert_eq!(Arc::strong_count(&cache), 1);
+            assert!(sender.commit_at(None, 0));
+            if owned {
+                sender.single(Frame::Bulk(Some(b"123")), false);
+            } else {
+                sender.pipeline(vec![Value::Integer(7)]);
+            }
+            assert!(matches!(ticket.receive().await.unwrap(), Output::Owned(_)));
+            assert_eq!(Arc::strong_count(&cache), 1);
+            drop(ticket);
+            assert_eq!(cache.slots.available(), 1);
+        }
+        let (mut ticket, sender) = cache.checkout(cache.try_reserve().unwrap().unwrap(), 32);
+        assert!(sender.commit_at(None, 0));
+        sender.single(Frame::Bulk(Some(b"escapes")), true);
+        let Output::View(layout) = ticket.receive().await.unwrap() else {
+            panic!("expected view")
+        };
+        assert_eq!(Arc::strong_count(&cache), 1);
+        assert_eq!(ticket.view(layout), Frame::Bulk(Some(b"escapes")));
+        let retained = ticket.response(layout);
+        assert_eq!(Arc::strong_count(&cache), 2);
+        assert!(cache.try_reserve().unwrap().is_none());
+        cache.close();
+        drop(cache);
+        assert!(weak.upgrade().is_some());
+        assert_eq!(retained.view(), Frame::Bulk(Some(b"escapes")));
+        drop(retained);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn borrowed_ticket_returns_its_credit_on_cancel_error_and_projection() {
+        let cache = Cache::new(1);
+        let (cancelled, pending) = cache.checkout(cache.try_reserve().unwrap().unwrap(), 1);
+        drop(cancelled);
+        assert!(!pending.commit_at(None, 0));
+        drop(pending);
+        assert_eq!(cache.slots.available(), 1);
+
+        let (mut ticket, committed) = cache.checkout(cache.try_reserve().unwrap().unwrap(), 1);
+        assert!(committed.commit_at(None, 0));
+        drop(committed);
+        assert!(matches!(ticket.receive().await, Err(Error::OutcomeUnknown)));
+        drop(ticket);
+        assert_eq!(cache.slots.available(), 1);
+
+        let (mut ticket, producer) = cache.checkout(cache.try_reserve().unwrap().unwrap(), 1);
+        assert!(producer.commit_at(None, 0));
+        producer.single(Frame::Integer(42), true);
+        let Output::View(layout) = ticket.receive().await.unwrap() else {
+            panic!("expected view")
+        };
+        assert_eq!(ticket.view(layout), Frame::Integer(42));
+        assert_eq!(cache.slots.available(), 0);
+        drop(ticket);
+        assert_eq!(cache.slots.available(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn notification_follows_the_actual_reply_even_for_rejected_views() {
+        let cache = Cache::new(1);
+        for request in 0..4 {
+            let (mut ticket, sender) = cache.checkout(cache.try_reserve().unwrap().unwrap(), 16);
+            assert_eq!(sender.cell().ready.posted.load(Ordering::Acquire), PENDING);
+            assert!(sender.commit_at(None, 0));
+            match request {
+                0 => sender.single(Frame::Bulk(Some(b"head")), true),
+                1 => sender.single(Frame::Rejected(b"ERR"), true),
+                2 => sender.single(Frame::Bulk(Some(b"tail")), false),
+                _ => drop(sender),
+            }
+            let posted = ticket.cell().ready.posted.load(Ordering::Acquire);
+            assert_eq!(posted, if request == 0 { SHARED_VIEW } else { EXCLUSIVE });
+            let result = ticket.receive().await;
+            match request {
+                0 => {
+                    let Ok(Output::View(layout)) = result else {
+                        panic!("view")
+                    };
+                    assert_eq!(ticket.response(layout).view(), Frame::Bulk(Some(b"head")));
+                }
+                1 => assert!(matches!(result,Err(Error::Server(code)) if code == "ERR")),
+                2 => assert!(
+                    matches!(result,Ok(Output::Owned(Value::Bulk(Some(data)))) if data == b"tail")
+                ),
+                _ => assert!(matches!(result, Err(Error::OutcomeUnknown))),
+            }
+        }
+        assert_eq!(cache.slots.available(), 1);
+    }
 
     #[test]
     fn abandoning_a_suspended_caller_releases_its_waker_before_the_producer() {
@@ -584,7 +739,7 @@ mod tests {
             assert!(cache.try_reserve().unwrap().is_some());
             let signal = producer.cell().ready.clone();
             drop(producer);
-            assert!(!signal.posted.load(Ordering::Relaxed));
+            assert_eq!(signal.posted.load(Ordering::Relaxed), PENDING);
             assert_eq!(calls.0.load(Ordering::Relaxed), 0);
         }
     }
@@ -750,7 +905,11 @@ mod tests {
         );
         // The receiving thread runs after the release store but before the
         // producer drops its reference. A view can be read, never recycled.
-        producer.cell().ready.posted.store(true, Ordering::Release);
+        producer
+            .cell()
+            .ready
+            .posted
+            .store(SHARED_VIEW, Ordering::Release);
         let Output::View(layout) = ticket.receive().await.unwrap() else {
             panic!("view")
         };

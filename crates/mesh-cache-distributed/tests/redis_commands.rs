@@ -205,3 +205,75 @@ async fn errors_and_unexpected_responses_are_not_replayed() {
         }
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn overlapping_long_binary_namespaces_keep_distinct_physical_keys_and_results() {
+    let (lane, mut peer) = fixture();
+    let mut a = vec![0xff; 160];
+    a.extend_from_slice(b"\0\r\n");
+    let mut b = a.clone();
+    b.push(b'/');
+    let left = RedisStore::new(lane.clone(), &a, 2, 8).unwrap();
+    let right = RedisStore::new(lane, &b, 2, 8).unwrap();
+    // Both namespace+key concatenations are identical without the length.
+    // Require both commands on the wire before sending either reply.
+    let (first, second, ()) = tokio::join!(
+        biased;
+        left.get(b"/k"),
+        right.get(b"k"),
+        async {
+            for (namespace, key) in [(&a, b"/k".as_slice()), (&b, b"k".as_slice())] {
+                let mut physical = b"mesh-cache\x01".to_vec();
+                physical.extend_from_slice(&(namespace.len() as u32).to_be_bytes());
+                physical.extend_from_slice(namespace);
+                physical.extend_from_slice(key);
+                let eval = peer.command().await;
+                assert_eq!(eval[0].as_slice(), b"EVAL");
+                assert_eq!(eval[2..], [b"1".as_slice(), &physical, b"8"]);
+            }
+            peer.reply(b"*2\r\n:1000\r\n$1\r\nA\r\n*2\r\n:1000\r\n$1\r\nB\r\n").await;
+        }
+    );
+    assert_eq!(first.unwrap().unwrap().value.as_ref(), b"A");
+    assert_eq!(second.unwrap().unwrap().value.as_ref(), b"B");
+    drop((left, right));
+    peer.finished().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_seven_digit_physical_key_can_just_fill_the_lane_request_limit() {
+    let (lane, mut peer) = fixture();
+    // A 64 KiB namespace needs more than two length bytes. Six decimal
+    // digits become seven after namespacing, including one more RESP byte.
+    let namespace = vec![0xa5; 65_536];
+    let key = vec![0xff; 983_001];
+    let store = RedisStore::new(lane, &namespace, key.len(), 1).unwrap();
+    let fits = &key[..983_000];
+    let mut expected = b"*2\r\n$3\r\nDEL\r\n$1048551\r\nmesh-cache\x01\0\x01\0\0".to_vec();
+    expected.extend_from_slice(&namespace);
+    expected.extend_from_slice(fits);
+    expected.extend_from_slice(b"\r\n");
+    assert_eq!(expected.len(), redis_twin::wire::MAX_REQUEST);
+
+    // All pass the store's key check. Only the final DEL fits on the wire.
+    let over = RedisError::Transport(Error::NotDispatched);
+    assert_eq!(store.invalidate(&key).await, Err(over.clone()));
+    assert_eq!(store.get(fits).await.unwrap_err(), over);
+    assert_eq!(
+        store.put(fits, b"v", Duration::from_millis(1)).await,
+        Err(over)
+    );
+
+    let (result, ()) = tokio::join!(store.invalidate(fits), async {
+        let mut wire = vec![0; expected.len()];
+        timeout(Duration::from_secs(4), peer.io.read_exact(&mut wire))
+            .await
+            .expect("missing full-size DEL")
+            .unwrap();
+        assert!(wire == expected, "full-size DEL bytes differ");
+        peer.reply(b":1\r\n").await;
+    });
+    result.unwrap();
+    drop(store);
+    peer.finished().await;
+}

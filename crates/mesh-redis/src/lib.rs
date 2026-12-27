@@ -70,14 +70,85 @@ pub trait Command {
             out.extend_from_slice(b"\r\n");
             return;
         }
-        if count < 10 {
-            out.extend_from_slice(&[b'*', b'0' + count as u8]);
-        } else {
-            out.push(b'*');
-            decimal(out, count);
-        }
+        array_start(out, count);
         self.fields().for_each(|bytes| append_bulk(out, bytes));
         out.extend_from_slice(b"\r\n");
+    }
+}
+
+/// A command with a caller-supplied prefix on one binary argument.
+/// Keep both slices borrowed until the exact request size is admitted.
+#[derive(Clone, Copy)]
+pub struct Prefixed<'a> {
+    before: &'a [&'a [u8]],
+    prefix: &'a [u8],
+    field: &'a [u8],
+    after: &'a [&'a [u8]],
+    size: usize,
+}
+
+impl<'a> Prefixed<'a> {
+    /// Field zero is the verb and cannot be changed. Reject missing fields,
+    /// overflows and requests exceeding the full wire limit.
+    #[inline]
+    pub fn prepare(
+        args: &'a [&'a [u8]],
+        index: usize,
+        prefix: &'a [u8],
+        limit: usize,
+    ) -> Option<Self> {
+        let (before, rest) = args.split_at_checked(index)?;
+        if before.is_empty() {
+            return None;
+        }
+        let (field, after) = rest.split_first()?;
+        let n = field.len().checked_add(prefix.len())?;
+        // Only this bulk header changes. Subtract before adding so the
+        // combined length is never rounded down on overflow.
+        let size = (args.packed_len(limit)? - digits(field.len()))
+            .checked_add(prefix.len())?
+            .checked_add(digits(n))?;
+        (size <= limit).then_some(Self {
+            before,
+            prefix,
+            field,
+            after,
+            size,
+        })
+    }
+
+    /// Exact number of bytes appended by [Self::encode].
+    #[inline]
+    pub fn packed_len(self) -> usize {
+        self.size
+    }
+
+    /// Append directly to a reserved pipeline or command buffer.
+    #[inline]
+    pub fn encode(self, out: &mut Vec<u8>) {
+        let start = out.len();
+        array_start(out, self.before.len() + 1 + self.after.len());
+        for bytes in self.before {
+            append_bulk(out, bytes);
+        }
+        bulk_start(out, self.prefix.len() + self.field.len());
+        out.extend_from_slice(self.prefix);
+        out.extend_from_slice(self.field);
+        for bytes in self.after {
+            append_bulk(out, bytes);
+        }
+        out.extend_from_slice(b"\r\n");
+        debug_assert_eq!(out.len() - start, self.size);
+    }
+}
+
+#[inline]
+fn array_start(out: &mut Vec<u8>, count: usize) {
+    if count < 10 {
+        out.extend_from_slice(&[b'*', b'0' + count as u8]);
+    } else {
+        out.push(b'*');
+        decimal(out, count);
     }
 }
 
@@ -113,7 +184,12 @@ fn digits(n: usize) -> usize {
 // independent Vec append per argument while retaining one payload copy.
 #[inline]
 fn append_bulk(out: &mut Vec<u8>, bytes: &[u8]) {
-    let n = bytes.len();
+    bulk_start(out, bytes.len());
+    out.extend_from_slice(bytes);
+}
+
+#[inline]
+fn bulk_start(out: &mut Vec<u8>, n: usize) {
     match n {
         0..=9 => out.extend_from_slice(&[b'\r', b'\n', b'$', b'0' + n as u8, b'\r', b'\n']),
         10..=99 => out.extend_from_slice(&BULK_LINES[n]),
@@ -128,7 +204,6 @@ fn append_bulk(out: &mut Vec<u8>, bytes: &[u8]) {
             out.extend_from_slice(b"\r\n");
         }
     }
-    out.extend_from_slice(bytes);
 }
 
 const PAIRS: [[u8; 2]; 100] = {
@@ -411,5 +486,44 @@ mod tests {
             matches!(poll_write_frame(&mut writer, &mut cx, frame, &mut offset), Poll::Ready(Err(e)) if e.kind() == ErrorKind::WriteZero)
         );
         assert_eq!(offset, 0);
+    }
+}
+
+#[cfg(test)]
+mod prefixed_tests {
+    use super::{Command, Prefixed};
+
+    #[test]
+    fn exact_at_bulk_and_array_decimal_boundaries() {
+        let mut out = Vec::new();
+        for size in [0, 1, 9, 10, 99, 100, 999, 1000, 9999, 10000] {
+            let key = (0..size).map(|n| n as u8).collect::<Vec<_>>();
+            for i in [0, size / 2, size] {
+                let (prefix, suffix) = key.split_at(i);
+                for (count, index) in [(2, 1), (5, 1), (5, 3), (10, 9), (101, 55)] {
+                    let mut fields: Vec<&[u8]> = vec![b"\0\r\n\xff"; count];
+                    fields[0] = b"GET";
+                    fields[index] = &key;
+                    let mut expected = vec![0xab];
+                    fields.encode(&mut expected);
+                    let size = expected.len() - 1;
+                    fields[index] = suffix;
+                    assert!(Prefixed::prepare(&fields, index, prefix, size - 1).is_none());
+                    let plan = Prefixed::prepare(&fields, index, prefix, size).unwrap();
+                    assert_eq!(plan.packed_len(), size);
+                    out.clear();
+                    out.push(0xab);
+                    plan.encode(&mut out);
+                    assert_eq!(out, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn argument_must_exist_and_cannot_be_the_verb() {
+        for index in [0, 2, usize::MAX] {
+            assert!(Prefixed::prepare(&[b"DEL", b"x"], index, b"ns", 100).is_none());
+        }
     }
 }

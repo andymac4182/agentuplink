@@ -1,30 +1,58 @@
-//! Joint count and wire-byte admission. A reservation precedes allocation,
+//! Joint caller, count and wire-byte admission. A reservation precedes allocation,
 //! travels with its queued request and survives driver lookahead. The consumer
 //! returns it only after staging or dropping that request. No other code can
 //! publish into this lane's channel.
 use crate::Error;
+use atomic_waker::AtomicWaker;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
 use tokio::{
-    sync::{Notify, Semaphore},
+    sync::Semaphore,
     time::{Instant, timeout_at},
 };
 
-// The validated configuration fits 32 bits for bytes and 17 for count.
+// 32 bits of waiting bytes, 17 bits of queued requests, 12 bits of active
+// callers and three signal bits. Larger configured caller windows use the
+// same FIFO with an exact side counter. No configuration or limit is rounded.
 const BYTES: u64 = u32::MAX as u64;
 const ITEM: u64 = 1 << 32;
 const COUNT: u64 = ((1 << 17) - 1) << 32;
-const WAITING: u64 = 1 << 62;
+const SLOT: u64 = 1 << 49;
+const SLOTS: u64 = ((1 << 12) - 1) << 49;
+const INLINE: u64 = SLOTS / SLOT;
+const QUEUE_WAIT: u64 = 1 << 61;
+const SLOT_WAIT: u64 = 1 << 62;
+const WAITING: u64 = QUEUE_WAIT | SLOT_WAIT;
 const CLOSED: u64 = 1 << 63;
 
 pub(crate) struct Capacity {
     used: AtomicU64,
     bytes: u64,
     items: u64,
+    callers: u64,
+    spare: AtomicU64,
     turn: Semaphore,
-    released: Notify,
+    released: AtomicWaker,
+}
+
+// Checkout transfers this part of a joint claim to a ticket. Its lifetime
+// includes unpolled results and retained replies, independent of staging.
+pub(crate) struct Permit<'a>(Option<&'a Capacity>);
+
+impl Permit<'_> {
+    pub fn transfer(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        if let Some(gate) = self.0 {
+            gate.release();
+        }
+    }
 }
 
 pub(crate) struct Reservation {
@@ -55,127 +83,274 @@ impl Drop for Reservation {
         if self.amount == 0 {
             return;
         }
-        let before = self.owner.used.fetch_sub(self.amount, Ordering::AcqRel);
-        if before & WAITING != 0 {
-            self.owner.released.notify_one();
-        }
+        self.owner.give_back(self.amount, QUEUE_WAIT);
     }
 }
 
-// Always disarm notifications before releasing the FIFO turn, including when
-// a waiter times out or is cancelled while blocked on a large request.
+// Detach the task and disarm both return paths while still holding the turn,
+// including on timeout or cancellation.
 struct Waiting<'a>(&'a Capacity);
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
+        self.0.released.take();
         self.0.used.fetch_and(!WAITING, Ordering::AcqRel);
     }
 }
 
 impl Capacity {
-    pub fn new(queue: usize, bytes: usize) -> Arc<Self> {
+    pub fn lane(queue: usize, bytes: usize, callers: usize) -> Arc<Self> {
         debug_assert!((1..=65_536).contains(&queue));
         debug_assert!((1..=u32::MAX as usize).contains(&bytes));
+        debug_assert_ne!(callers, 0);
         Arc::new(Self {
             used: AtomicU64::new(0),
             bytes: bytes as u64,
             items: (queue as u64) * ITEM,
+            callers: callers as u64,
+            spare: AtomicU64::new(callers as u64),
             turn: Semaphore::new(1),
-            released: Notify::new(),
+            released: AtomicWaker::new(),
         })
+    }
+
+    pub fn callers(&self) -> usize {
+        self.callers as usize
     }
 
     pub fn close(&self) {
         self.used.fetch_or(CLOSED, Ordering::AcqRel);
         self.turn.close();
-        self.released.notify_one();
+        self.released.wake();
     }
 
-    // Ordinary calls do not construct the semaphore, notification or
-    // timeout futures. Both paths check the same limits and FIFO turn.
     #[inline]
-    pub fn try_reserve(
+    fn give_back(&self, amount: u64, signal: u64) {
+        let old = self.used.fetch_sub(amount, Ordering::AcqRel);
+        if old & signal != 0 {
+            self.released.wake();
+        }
+    }
+
+    #[inline]
+    pub fn release(&self) {
+        if self.callers <= INLINE {
+            self.give_back(SLOT, SLOT_WAIT);
+        } else {
+            self.spare.fetch_add(1, Ordering::Release);
+            // Pair even an out-of-line return with arming SLOT_WAIT. A load
+            // alone could miss the head's simultaneous spare-count recheck.
+            self.give_back(0, SLOT_WAIT);
+        }
+    }
+
+    #[inline]
+    fn grant(self: &Arc<Self>, n: u64) -> (Permit<'_>, Reservation) {
+        (
+            Permit(Some(self)),
+            Reservation {
+                owner: self.clone(),
+                amount: ITEM + n,
+            },
+        )
+    }
+
+    #[inline]
+    pub fn try_admit(
         self: &Arc<Self>,
         n: usize,
         deadline: Instant,
-    ) -> Result<Option<Reservation>, Error> {
+    ) -> Result<Option<(Permit<'_>, Reservation)>, Error> {
         let n = n as u64;
         if n == 0 || n > self.bytes || Instant::now() >= deadline {
             return Err(Error::NotDispatched);
         }
-        // This is a read of the semaphore count. No acquisition, release or
-        // wait-list lock on the ordinary path. Handoff to another waiter keeps
-        // the count at zero until all older waiters have had a turn.
-        if self.turn.available_permits() != 0 && self.claim(n, false)? {
-            return Ok(Some(Reservation {
-                owner: self.clone(),
-                amount: ITEM + n,
-            }));
+        // A queued successor keeps the count at zero through the handoff.
+        if self.turn.available_permits() != 0 && self.claim(n, false)? == 0 {
+            return Ok(Some(self.grant(n)));
         }
         Ok(None)
     }
 
+    // Called only after an unsuccessful validated try_admit. The single FIFO
+    // owner checks the same absolute deadline before any actual grant.
     #[cold]
-    pub async fn reserve(
+    pub async fn admit(
         self: &Arc<Self>,
         n: usize,
         deadline: Instant,
-    ) -> Result<Reservation, Error> {
-        if let Some(credit) = self.try_reserve(n, deadline)? {
-            return Ok(credit);
+    ) -> Result<(Permit<'_>, Reservation), Error> {
+        let n = n as u64;
+        if n == 0 || n > self.bytes {
+            return Err(Error::NotDispatched);
         }
-        timeout_at(deadline, self.wait(n as u64, deadline))
-            .await
-            .unwrap_or(Err(Error::NotDispatched))
+        self.wait(n, deadline).await?;
+        Ok(self.grant(n))
     }
 
-    fn claim(&self, n: u64, head: bool) -> Result<bool, Error> {
+    // A zero result means the entire claim succeeded. Otherwise return the
+    // resource that must change before it can succeed. A zero-byte request
+    // is only used by isolated slot tests and never enters the lane.
+    #[inline]
+    fn claim(&self, n: u64, head: bool) -> Result<u64, Error> {
+        if self.callers > INLINE {
+            return self.claim_wide(n, head);
+        }
+        self.commit(n, head, SLOT)
+    }
+
+    #[inline]
+    fn commit(&self, n: u64, head: bool, slot: u64) -> Result<u64, Error> {
+        let amount = if n == 0 { 0 } else { ITEM + n };
         let mut seen = self.used.load(Ordering::Acquire);
         loop {
             if seen & CLOSED != 0 {
                 return Err(Error::NotDispatched);
             }
             if (!head && seen & WAITING != 0)
-                || seen & COUNT >= self.items
-                || (seen & BYTES) + n > self.bytes
+                || (n != 0 && (seen & COUNT >= self.items || (seen & BYTES) + n > self.bytes))
             {
-                return Ok(false);
+                return Ok(QUEUE_WAIT);
+            }
+            if (seen & SLOTS) / SLOT >= self.callers {
+                return Ok(SLOT_WAIT);
             }
             match self.used.compare_exchange_weak(
                 seen,
-                seen + ITEM + n,
+                seen + amount + slot,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Ok(true),
+                Ok(_) => return Ok(0),
                 Err(actual) => seen = actual,
             }
         }
     }
 
     #[cold]
-    async fn wait(self: &Arc<Self>, n: u64, deadline: Instant) -> Result<Reservation, Error> {
-        let _turn = self
-            .turn
-            .acquire()
-            .await
-            .map_err(|_| Error::NotDispatched)?;
-        self.used.fetch_or(WAITING, Ordering::AcqRel);
-        let _waiting = Waiting(self);
-        loop {
+    fn claim_wide(&self, n: u64, head: bool) -> Result<u64, Error> {
+        if self
+            .spare
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |free| {
+                free.checked_sub(1)
+            })
+            .is_err()
+        {
+            return if self.used.load(Ordering::Acquire) & CLOSED != 0 {
+                Err(Error::NotDispatched)
+            } else {
+                Ok(SLOT_WAIT)
+            };
+        }
+        // No suspension while holding a partial credit. Only a racing fast
+        // claimant can owe the head a wake when returning provisional credit.
+        let result = self.commit(n, head, 0);
+        if !matches!(result, Ok(0)) {
+            if head {
+                self.spare.fetch_add(1, Ordering::Release);
+            } else {
+                self.release();
+            }
+        }
+        result
+    }
+
+    #[cold]
+    async fn wait(&self, n: u64, deadline: Instant) -> Result<(), Error> {
+        timeout_at(deadline, async {
+            let _turn = self
+                .turn
+                .acquire()
+                .await
+                .map_err(|_| Error::NotDispatched)?;
             if Instant::now() >= deadline {
                 return Err(Error::NotDispatched);
             }
-            if self.claim(n, true)? {
-                return Ok(Reservation {
-                    owner: self.clone(),
-                    amount: ITEM + n,
-                });
+            let mut armed = self.claim(n, true)?;
+            if armed == 0 {
+                return Ok(());
             }
-            // Only the head waits here. A release either precedes our claim
-            // check or observes WAITING and leaves a wakeup, even if the
-            // notification occurs before this await.
-            self.released.notified().await;
+            self.used.fetch_or(armed, Ordering::AcqRel);
+            let _waiting = Waiting(self);
+            // Only one head can park. Register, then check actual credit,
+            // including the case where the missing resource changed while
+            // arming. A slot return need not wake a byte-bound waiter.
+            std::future::poll_fn(|cx| {
+                use std::task::Poll;
+                self.released.register(cx.waker());
+                loop {
+                    if Instant::now() >= deadline {
+                        return Poll::Ready(Err(Error::NotDispatched));
+                    }
+                    let need = self.claim(n, true)?;
+                    if need == 0 {
+                        return Poll::Ready(Ok(()));
+                    }
+                    if armed & need != 0 {
+                        return Poll::Pending;
+                    }
+                    self.used.fetch_or(need, Ordering::AcqRel);
+                    armed |= need;
+                }
+            })
+            .await
+        })
+        .await
+        .unwrap_or(Err(Error::NotDispatched))
+    }
+
+    #[cfg(test)]
+    fn new(queue: usize, bytes: usize) -> Arc<Self> {
+        Self::lane(queue, bytes, queue)
+    }
+
+    #[cfg(test)]
+    fn try_reserve(
+        self: &Arc<Self>,
+        n: usize,
+        deadline: Instant,
+    ) -> Result<Option<Reservation>, Error> {
+        Ok(self.try_admit(n, deadline)?.map(|(_slot, queue)| queue))
+    }
+
+    #[cfg(test)]
+    pub async fn reserve(
+        self: &Arc<Self>,
+        n: usize,
+        deadline: Instant,
+    ) -> Result<Reservation, Error> {
+        if let Some(queue) = self.try_reserve(n, deadline)? {
+            return Ok(queue);
+        }
+        Ok(self.admit(n, deadline).await?.1)
+    }
+
+    #[cfg(test)]
+    pub fn try_slot(&self) -> Result<Option<Permit<'_>>, Error> {
+        Ok(
+            (self.turn.available_permits() != 0 && self.claim(0, false)? == 0)
+                .then(|| Permit(Some(self))),
+        )
+    }
+
+    #[cfg(test)]
+    pub async fn slot(&self, deadline: Instant) -> Result<Permit<'_>, Error> {
+        if let Some(slot) = self.try_slot()? {
+            return Ok(slot);
+        }
+        self.wait(0, deadline).await?;
+        Ok(Permit(Some(self)))
+    }
+
+    #[cfg(test)]
+    pub fn available(&self) -> usize {
+        let state = self.used.load(Ordering::Acquire);
+        if state & CLOSED != 0 {
+            0
+        } else if self.callers <= INLINE {
+            (self.callers - (state & SLOTS) / SLOT) as usize
+        } else {
+            self.spare.load(Ordering::Acquire) as usize
         }
     }
 
@@ -337,5 +512,195 @@ mod tests {
             gate.try_reserve(1, deadline()),
             Err(Error::NotDispatched)
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn joined_limits_and_staged_returns_are_exact_across_the_inline_boundary() {
+        for callers in [INLINE as usize, INLINE as usize + 1, 67_585] {
+            let gate = Capacity::lane(65_536, u32::MAX as usize, callers);
+            let mut slots = Vec::new();
+            let mut group = None;
+            // Fill both queue counters to their validated maxima without
+            // allocating any request payload or requiring a Redis process.
+            for i in 0..65_536 {
+                let size = if i == 0 {
+                    u32::MAX as usize - 65_535
+                } else {
+                    1
+                };
+                let (slot, credit) = gate.try_admit(size, deadline()).unwrap().unwrap();
+                if i < callers - 1 {
+                    slots.push(slot);
+                }
+                credit.accumulate(&mut group);
+            }
+            assert_eq!(gate.occupied(), (65_536, u32::MAX as usize));
+            assert_eq!(gate.available(), callers - slots.len());
+            assert!(gate.try_admit(1, deadline()).unwrap().is_none());
+            assert_eq!(gate.available(), callers - slots.len());
+            drop(group);
+            assert_eq!(gate.occupied(), (0, 0));
+            while slots.len() < callers {
+                let (slot, credit) = gate.try_admit(1, deadline()).unwrap().unwrap();
+                drop(credit);
+                slots.push(slot);
+            }
+            assert_eq!(gate.available(), 0);
+            let mut first = Box::pin(gate.admit(3, deadline()));
+            pending(first.as_mut()).await;
+            assert_eq!(gate.occupied(), (0, 0));
+            drop(slots.pop());
+            assert!(gate.try_admit(1, deadline()).unwrap().is_none());
+            drop(first.await.unwrap());
+            drop(slots);
+            assert_eq!(gate.available(), callers);
+            assert_eq!(gate.occupied(), (0, 0));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn joined_credit_is_given_only_to_a_live_polled_owner() {
+        for callers in [2, INLINE as usize + 1] {
+            let gate = Capacity::lane(2, 8, callers);
+            let now = Instant::now();
+            let held: Vec<_> = (0..callers)
+                .map(|_| gate.try_slot().unwrap().unwrap())
+                .collect();
+            let mut stale = Box::pin(gate.admit(7, now + Duration::from_millis(20)));
+            let mut middle = Box::pin(gate.admit(2, deadline()));
+            let mut tail = Box::pin(gate.admit(3, deadline()));
+            pending(stale.as_mut()).await;
+            pending(middle.as_mut()).await;
+            pending(tail.as_mut()).await;
+            drop(held);
+            tokio::time::advance(Duration::from_millis(20)).await;
+            assert!(matches!(stale.await, Err(Error::NotDispatched)));
+            // The successor owns only the turn until polled. A fresh caller
+            // cannot consume the newly available room in the meantime.
+            assert_eq!(gate.available(), callers);
+            assert_eq!(gate.occupied(), (0, 0));
+            assert!(gate.try_admit(1, deadline()).unwrap().is_none());
+            pending(tail.as_mut()).await;
+            drop(middle);
+            let pair = tail.await.unwrap();
+            assert_eq!(gate.occupied(), (1, 3));
+            assert_eq!(gate.available(), callers - 1);
+            drop(pair);
+            assert_eq!(gate.available(), callers);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn joined_head_switches_from_queue_to_slot_and_detaches_its_waker() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Context, Wake, Waker};
+        struct Task(AtomicUsize);
+        impl Wake for Task {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let gate = Capacity::lane(1, 8, 2);
+        let (first, queue) = gate.try_admit(8, deadline()).unwrap().unwrap();
+        let second = gate.try_slot().unwrap().unwrap();
+        let task = Arc::new(Task(AtomicUsize::new(0)));
+        let wake = Waker::from(task.clone());
+        let mut context = Context::from_waker(&wake);
+        let mut caller = Box::pin(gate.admit(4, deadline()));
+        assert!(caller.as_mut().poll(&mut context).is_pending());
+        assert_eq!(gate.used.load(Ordering::Acquire) & WAITING, QUEUE_WAIT);
+        drop(queue);
+        assert_eq!(task.0.swap(0, Ordering::Relaxed), 1);
+        assert!(caller.as_mut().poll(&mut context).is_pending());
+        assert_ne!(gate.used.load(Ordering::Acquire) & SLOT_WAIT, 0);
+        assert_eq!(gate.occupied(), (0, 0));
+        drop(first);
+        assert_eq!(task.0.swap(0, Ordering::Relaxed), 1);
+        drop(caller);
+        assert_eq!(gate.used.load(Ordering::Acquire) & WAITING, 0);
+        drop(second);
+        assert_eq!(task.0.load(Ordering::Relaxed), 0);
+        assert_eq!(gate.available(), 2);
+        drop(wake);
+        assert_eq!(Arc::strong_count(&task), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn joined_slot_returns_do_not_wake_a_queue_bound_head() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Context, Wake, Waker};
+        struct Task(AtomicUsize);
+        impl Wake for Task {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        for callers in [3, INLINE as usize + 1] {
+            let gate = Capacity::lane(2, 8, callers);
+            let (slot, queue) = gate.try_admit(6, deadline()).unwrap().unwrap();
+            let task = Arc::new(Task(AtomicUsize::new(0)));
+            let wake = Waker::from(task.clone());
+            let mut caller = Box::pin(gate.admit(3, deadline()));
+            assert!(
+                caller
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&wake))
+                    .is_pending()
+            );
+            assert_eq!(gate.available(), callers - 1);
+            drop(slot);
+            assert_eq!(task.0.load(Ordering::Relaxed), 0);
+            assert_eq!(gate.available(), callers);
+            // A younger request could fit, but must not pass this head.
+            assert!(gate.try_admit(1, deadline()).unwrap().is_none());
+            drop(queue);
+            assert_eq!(task.0.load(Ordering::Relaxed), 1);
+            gate.close();
+            assert!(matches!(caller.await, Err(Error::NotDispatched)));
+            assert_eq!(gate.occupied(), (0, 0));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn joined_contention_recycles_the_last_slot_at_both_widths() {
+        for callers in [3, INLINE as usize + 1] {
+            let gate = Capacity::lane(2, 16, callers);
+            let retained: Vec<_> = (0..callers - 3)
+                .map(|_| gate.try_slot().unwrap().unwrap())
+                .collect();
+            let mut jobs = tokio::task::JoinSet::new();
+            for task in 0..16 {
+                let gate = gate.clone();
+                jobs.spawn(async move {
+                    for i in 0..100 {
+                        let size = 1 + (task + i) % 16;
+                        let (slot, credit) = match gate.try_admit(size, deadline()).unwrap() {
+                            Some(pair) => pair,
+                            None => gate.admit(size, deadline()).await.unwrap(),
+                        };
+                        let (used, bytes) = gate.occupied();
+                        assert!((1..=2).contains(&used));
+                        assert!((size..=16).contains(&bytes));
+                        assert!(gate.available() <= 2);
+                        if i % 2 == 0 {
+                            drop(credit);
+                            tokio::task::yield_now().await;
+                            drop(slot);
+                        } else {
+                            drop(slot);
+                            tokio::task::yield_now().await;
+                            drop(credit);
+                        }
+                    }
+                });
+            }
+            while let Some(job) = jobs.join_next().await {
+                job.unwrap();
+            }
+            assert_eq!(gate.available(), 3);
+            drop(retained);
+            assert_eq!(gate.available(), callers);
+            assert_eq!(gate.occupied(), (0, 0));
+        }
     }
 }

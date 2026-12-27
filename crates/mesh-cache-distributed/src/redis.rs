@@ -9,11 +9,10 @@ use redis_twin::{
     Lane,
     wire::{Frame, MAX_REQUEST},
 };
-use std::{borrow::Cow, fmt, time::Duration};
+use std::{fmt, time::Duration};
 use tokio::time::Instant;
 
 const PREFIX: &[u8] = b"mesh-cache\x01";
-const INLINE_KEY: usize = 128;
 // Redis scripts represent numbers as doubles. Keep integer milliseconds exact.
 const MAX_TTL_MS: u64 = (1_u64 << 53) - 1;
 
@@ -110,26 +109,11 @@ impl RedisStore {
         })
     }
 
-    fn key<'a>(
-        &self,
-        key: &[u8],
-        buf: &'a mut [u8; INLINE_KEY],
-    ) -> Result<Cow<'a, [u8]>, RedisError> {
+    fn check_key(&self, key: &[u8]) -> Result<(), RedisError> {
         if key.len() > self.max_key_bytes {
             return Err(RedisError::KeyTooLarge);
         }
-        // Construction checked this sum even at the maximum key length.
-        let len = self.prefix.len() + key.len();
-        if let Some(out) = buf.get_mut(..len) {
-            let (head, tail) = out.split_at_mut(self.prefix.len());
-            head.copy_from_slice(&self.prefix);
-            tail.copy_from_slice(key);
-            return Ok(Cow::Borrowed(out));
-        }
-        let mut encoded = Vec::with_capacity(len);
-        encoded.extend_from_slice(&self.prefix);
-        encoded.extend_from_slice(key);
-        Ok(Cow::Owned(encoded))
+        Ok(())
     }
 
     fn hit(&self, frame: Frame<'_>, started: Instant) -> Result<Option<Hit>, RedisError> {
@@ -175,12 +159,11 @@ impl Store for RedisStore {
     type Error = RedisError;
 
     async fn get(&self, key: &[u8]) -> Result<Option<Hit>, RedisError> {
-        let mut buf = [0; INLINE_KEY];
-        let key = self.key(key, &mut buf)?;
-        let args: [&[u8]; 5] = [b"EVAL", READ, b"1", &key, &self.range_end];
+        self.check_key(key)?;
+        let args: [&[u8]; 5] = [b"EVAL", READ, b"1", key, &self.range_end];
         let started = Instant::now();
         self.lane
-            .query_with(&args, |reply| self.hit(reply, started))
+            .query_prefixed_with(&args, 3, &self.prefix, |reply| self.hit(reply, started))
             .await?
     }
 
@@ -195,12 +178,11 @@ impl Store for RedisStore {
         if value.len() > self.max_value_bytes {
             return Err(RedisError::ValueTooLarge);
         }
-        let mut buf = [0; INLINE_KEY];
-        let key = self.key(key, &mut buf)?;
+        self.check_key(key)?;
         let mut digits = [0; 16];
-        let args: [&[u8]; 5] = [b"SET", &key, value, b"PX", decimal(ms as u64, &mut digits)];
+        let args: [&[u8]; 5] = [b"SET", key, value, b"PX", decimal(ms as u64, &mut digits)];
         self.lane
-            .query_with(&args, |reply| match reply {
+            .query_prefixed_with(&args, 1, &self.prefix, |reply| match reply {
                 Frame::Simple(b"OK") => Ok(()),
                 _ => Err(RedisError::UnexpectedReply),
             })
@@ -208,11 +190,10 @@ impl Store for RedisStore {
     }
 
     async fn invalidate(&self, key: &[u8]) -> Result<(), RedisError> {
-        let mut buf = [0; INLINE_KEY];
-        let key = self.key(key, &mut buf)?;
-        let args: [&[u8]; 2] = [b"DEL", &key];
+        self.check_key(key)?;
+        let args: [&[u8]; 2] = [b"DEL", key];
         self.lane
-            .query_with(&args, |reply| match reply {
+            .query_prefixed_with(&args, 1, &self.prefix, |reply| match reply {
                 Frame::Integer(0 | 1) => Ok(()),
                 _ => Err(RedisError::UnexpectedReply),
             })

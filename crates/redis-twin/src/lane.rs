@@ -286,10 +286,14 @@ impl Lane {
         // must own a joint count + byte reservation, including lookahead.
         // This avoids a second semaphore and duplicate queue accounting.
         let (tx, rx) = crate::publication::channel();
-        let capacity = Capacity::new(config.queue, config.waiting_bytes);
+        let capacity = Capacity::lane(
+            config.queue,
+            config.waiting_bytes,
+            crate::window::Window::callers(&config),
+        );
         // Bound the waiting queue, lookahead and active window even if callers
         // stop polling completed replies or retain borrowed views indefinitely.
-        let cache = Cache::new(crate::window::Window::callers(&config));
+        let cache = Cache::with_capacity(capacity.clone());
         runtime.spawn(driver::run(
             stream,
             input,
@@ -366,7 +370,7 @@ impl Lane {
         args: &[A],
         deadline: Option<Instant>,
         mode: Mode,
-        finish: impl FnOnce(Ticket, Output) -> T,
+        finish: impl FnOnce(Ticket<'_>, Output) -> T,
     ) -> impl Future<Output = Result<T, Error>> {
         self.submit(
             deadline,
@@ -398,8 +402,51 @@ impl Lane {
         args: &[A],
         project: impl FnOnce(wire::Frame<'_>) -> T,
     ) -> Result<T, Error> {
-        let response = self.query_view(args).await?;
-        Ok(project(response.view()))
+        self.single(args, None, Mode::View, move |ticket, output| {
+            Self::project_reply(ticket, output, project)
+        })
+        .await
+    }
+
+    #[inline]
+    fn project_reply<T>(
+        ticket: Ticket<'_>,
+        output: Output,
+        project: impl FnOnce(wire::Frame<'_>) -> T,
+    ) -> T {
+        let Output::View(layout) = output else {
+            unreachable!("requested a projected reply")
+        };
+        project(ticket.view(layout))
+    }
+
+    /// Project a reply with a prefix prepended to one argument directly in
+    /// the lane's request buffer. This avoids building a temporary namespaced
+    /// key, including while waiting for queue or byte capacity. Field zero is
+    /// the command verb and cannot be prefixed.
+    pub async fn query_prefixed_with<T>(
+        &self,
+        args: &[&[u8]],
+        index: usize,
+        prefix: &[u8],
+        project: impl FnOnce(wire::Frame<'_>) -> T,
+    ) -> Result<T, Error> {
+        self.submit(
+            None,
+            |config| {
+                if !independent(args) {
+                    return Err(Error::NotDispatched);
+                }
+                let plan =
+                    mesh_redis::Prefixed::prepare(args, index, prefix, config.limits.request)
+                        .ok_or(Error::NotDispatched)?;
+                Ok((plan.packed_len(), plan))
+            },
+            mesh_redis::Prefixed::encode,
+            Mode::View,
+            move |ticket, output| Self::project_reply(ticket, output, project),
+        )
+        .await
     }
 
     pub async fn pipeline<A: AsRef<[u8]>>(&self, commands: &[Vec<A>]) -> Result<Vec<Value>, Error> {
@@ -483,7 +530,7 @@ impl Lane {
         commands: &[impl AsRef<[A]>],
         deadline: Instant,
         view: bool,
-        finish: impl FnOnce(Ticket, Output) -> T,
+        finish: impl FnOnce(Ticket<'_>, Output) -> T,
     ) -> impl Future<Output = Result<T, Error>> {
         self.submit(
             Some(deadline),
@@ -500,26 +547,16 @@ impl Lane {
         prepare: impl FnOnce(&Config) -> Result<(usize, P), Error>,
         encode: impl FnOnce(P, &mut Vec<u8>),
         mode: Mode,
-        finish: impl FnOnce(Ticket, Output) -> T,
+        finish: impl FnOnce(Ticket<'_>, Output) -> T,
     ) -> Result<T, Error> {
         let inbox = &*self.0;
-        let explicit = deadline.is_some();
         let deadline = deadline.unwrap_or_else(|| Instant::now() + inbox.config.timeout);
         let (n, plan) = prepare(&inbox.config)?;
-        // Blocked slot reservations enforce the deadline themselves. On a
-        // free slot, byte admission checks the clock before any allocation.
-        if n > inbox.config.waiting_bytes || (explicit && Instant::now() >= deadline) {
-            return Err(Error::NotDispatched);
-        }
-        // Neither encoding nor the response handoff can allocate until both
-        // the outstanding-caller window and the waiting budgets are reserved.
-        let active = match inbox.cache.try_reserve()? {
-            Some(slot) => slot,
-            None => inbox.cache.reserve(deadline).await?,
-        };
-        let reservation = match inbox.capacity.try_reserve(n, deadline)? {
-            Some(credit) => credit,
-            None => inbox.capacity.reserve(n, deadline).await?,
+        // One clock check before admission. Neither packet allocation nor
+        // encoding begins until the caller owns both parts of the grant.
+        let (active, reservation) = match inbox.capacity.try_admit(n, deadline)? {
+            Some(pair) => pair,
+            None => inbox.capacity.admit(n, deadline).await?,
         };
         let (mut ticket, mut reply) = inbox.cache.checkout(active, n);
         encode(plan, &mut reply.buffer);
@@ -546,7 +583,7 @@ impl Lane {
 }
 
 #[inline]
-fn owned(_: Ticket, output: Output) -> Value {
+fn owned(_: Ticket<'_>, output: Output) -> Value {
     let Output::Owned(value) = output else {
         unreachable!("requested an owned reply")
     };
@@ -554,7 +591,7 @@ fn owned(_: Ticket, output: Output) -> Value {
 }
 
 #[inline]
-fn group_values(_: Ticket, output: Output) -> Vec<Value> {
+fn group_values(_: Ticket<'_>, output: Output) -> Vec<Value> {
     let Output::Owned(Value::Array(values)) = output else {
         unreachable!("requested an explicit pipeline")
     };
@@ -562,7 +599,7 @@ fn group_values(_: Ticket, output: Output) -> Vec<Value> {
 }
 
 #[inline]
-fn retained(ticket: Ticket, output: Output) -> Response {
+fn retained(ticket: Ticket<'_>, output: Output) -> Response {
     let Output::View(layout) = output else {
         unreachable!("requested a retained reply")
     };
@@ -611,8 +648,12 @@ mod tests {
     ) -> (Lane, DuplexStream, impl Future<Output = ()>) {
         let (socket, peer) = duplex(bytes);
         let (tx, rx) = crate::publication::channel();
-        let capacity = Capacity::new(config.queue, config.waiting_bytes);
-        let cache = Cache::new(crate::window::Window::callers(&config));
+        let capacity = Capacity::lane(
+            config.queue,
+            config.waiting_bytes,
+            crate::window::Window::callers(&config),
+        );
+        let cache = Cache::with_capacity(capacity.clone());
         let owner = driver::run(
             Box::new(socket),
             Input::new(config.limits),
@@ -633,6 +674,257 @@ mod tests {
             peer,
             owner,
         )
+    }
+
+    // The owner is manually stepped, so fail a missing wake or incomplete
+    // batch immediately instead of waiting on an undriven socket forever.
+    async fn after_prefixed_step<F: Future>(result: F) -> F::Output {
+        tokio::time::timeout(std::time::Duration::from_millis(1), result)
+            .await
+            .expect("incomplete prefixed lane step")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prefixed_credit_includes_the_decimal_carry_before_checkout() {
+        let args: [&[u8]; 2] = [b"DEL", b"12345678"];
+        let expected = b"*2\r\n$3\r\nDEL\r\n$10\r\n\0\xff12345678\r\n";
+        let n = expected.len();
+        for (request, waiting_bytes) in [(n, n + 1), (n + 1, n)] {
+            let (lane, mut peer, owner) = stepped_lane(
+                Config {
+                    limits: wire::Limits {
+                        request,
+                        ..wire::Limits::default()
+                    },
+                    waiting_bytes,
+                    ..Config::default()
+                },
+                64,
+            );
+            let mut owner = pin!(owner);
+
+            // Warm a reusable packet. An early checkout would remove it
+            // even if the eventual command never obtained byte credit.
+            let mut warm = pin!(lane.query_args(&[b"PING"]));
+            poll_pending(warm.as_mut()).await;
+            poll_pending(owner.as_mut()).await;
+            after_prefixed_step(peer.read_exact(&mut [0; 14]))
+                .await
+                .unwrap();
+            peer.write_all(b":0\r\n").await.unwrap();
+            poll_pending(owner.as_mut()).await;
+            assert_eq!(after_prefixed_step(warm).await, Ok(Value::Integer(0)));
+            assert_eq!(lane.0.cache.cached(), 1);
+
+            // Fail once against the request cap and once against the
+            // independent waiting-byte cap, without publishing anything.
+            let bad = lane.query_prefixed_with(&args, 1, b"\0\xffx", |_| ());
+            assert_eq!(after_prefixed_step(bad).await, Err(Error::NotDispatched));
+            assert_eq!(lane.0.capacity.occupied(), (0, 0));
+
+            let held = waiting_bytes - n + 1;
+            let credit = lane
+                .0
+                .capacity
+                .reserve(held, Instant::now() + lane.0.config.timeout)
+                .await
+                .unwrap();
+            {
+                let mut cancelled = pin!(lane.query_prefixed_with(&args, 1, b"\0\xff", |_| ()));
+                poll_pending(cancelled.as_mut()).await;
+                assert_eq!(lane.0.cache.cached(), 1);
+            }
+            let mut call = pin!(lane.query_prefixed_with(&args, 1, b"\0\xff", |f| f.into_owned()));
+            poll_pending(call.as_mut()).await;
+            assert_eq!(lane.0.capacity.occupied(), (1, held));
+            assert_eq!(lane.0.cache.cached(), 1);
+            drop(credit);
+            poll_pending(call.as_mut()).await;
+            assert_eq!(lane.0.capacity.occupied(), (1, n));
+            assert_eq!(lane.0.cache.cached(), 0);
+            poll_pending(owner.as_mut()).await;
+            let mut bytes = [0; 30];
+            after_prefixed_step(peer.read_exact(&mut bytes))
+                .await
+                .unwrap();
+            assert_eq!(&bytes, expected);
+            assert_eq!(lane.0.capacity.occupied(), (0, 0));
+            peer.write_all(b":1\r\n").await.unwrap();
+            poll_pending(owner.as_mut()).await;
+            assert_eq!(after_prefixed_step(call).await, Ok(Value::Integer(1)));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prefixed_batch_drains_a_cancelled_middle_reply() {
+        let (lane, mut peer, owner) = stepped_lane(
+            Config {
+                queue: 3,
+                batch_commands: 3,
+                max_batches: 1,
+                ..Config::default()
+            },
+            128,
+        );
+        let mut owner = pin!(owner);
+        let args: [&[u8]; 2] = [b"DEL", b"k"];
+        let mut first = pin!(lane.query_prefixed_with(&args, 1, b"a/", |f| f.into_owned()));
+        let mut middle = Box::pin(lane.query_prefixed_with(&args, 1, b"b/", |_| ()));
+        let mut last = pin!(lane.query_prefixed_with(&args, 1, b"c/", |f| f.into_owned()));
+        poll_pending(first.as_mut()).await;
+        poll_pending(middle.as_mut()).await;
+        poll_pending(last.as_mut()).await;
+        let expected = concat!(
+            "*2\r\n$3\r\nDEL\r\n$3\r\na/k\r\n",
+            "*2\r\n$3\r\nDEL\r\n$3\r\nb/k\r\n",
+            "*2\r\n$3\r\nDEL\r\n$3\r\nc/k\r\n",
+        )
+        .as_bytes();
+        assert_eq!(lane.0.capacity.occupied(), (3, expected.len()));
+        poll_pending(owner.as_mut()).await;
+        let mut bytes = vec![0; expected.len()];
+        after_prefixed_step(peer.read_exact(&mut bytes))
+            .await
+            .unwrap();
+        assert_eq!(bytes, expected);
+        assert_eq!(lane.0.capacity.occupied(), (0, 0));
+
+        drop(middle);
+        peer.write_all(b":1\r\n-ERR abandoned\r").await.unwrap();
+        poll_pending(owner.as_mut()).await;
+        poll_pending(last.as_mut()).await;
+        peer.write_all(b"\n:0\r\n").await.unwrap();
+        poll_pending(owner.as_mut()).await;
+        assert_eq!(after_prefixed_step(first).await, Ok(Value::Integer(1)));
+        assert_eq!(after_prefixed_step(last).await, Ok(Value::Integer(0)));
+        assert!(!lane.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unpublished_queue_waiter_does_not_take_a_response_slot() {
+        let config = Config {
+            queue: 1,
+            max_batches: 1,
+            batch_commands: 1,
+            ..Config::default()
+        };
+        let (lane, _peer, _driver) = stepped_lane(config, 64);
+        let mut first = Box::pin(lane.query_args(&[b"PING"]));
+        let mut second = Box::pin(lane.query_args(&[b"PING"]));
+        poll_pending(first.as_mut()).await;
+        poll_pending(second.as_mut()).await;
+        assert_eq!(lane.0.capacity.occupied(), (1, 14));
+        assert_eq!(lane.0.cache.available(), 2);
+        drop((second, first));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queue_and_slot_pressure_share_fifo_without_holding_partial_credit() {
+        let config = Config {
+            queue: 1,
+            max_batches: 1,
+            batch_commands: 1,
+            ..Config::default()
+        };
+        let (lane, mut peer, driver) = stepped_lane(config, 128);
+        let mut owner = pin!(driver);
+        let held: Vec<_> = (0..3)
+            .map(|_| lane.0.cache.try_reserve().unwrap().unwrap())
+            .collect();
+        let mut oldest = Box::pin(lane.query_args(&[b"PING"]));
+        let mut first = Box::pin(lane.query_args(&[b"GET", b"aaa"]));
+        let mut next = Box::pin(lane.query_args(&[b"GET", b"bbb"]));
+        poll_pending(oldest.as_mut()).await;
+        poll_pending(first.as_mut()).await;
+        assert_eq!(lane.0.capacity.occupied(), (0, 0));
+        // Cancel just after a slot was returned. A new arrival must
+        // wait behind the first live caller even before that caller polls.
+        drop(held);
+        drop(oldest);
+        poll_pending(next.as_mut()).await;
+        assert_eq!(lane.0.capacity.occupied(), (0, 0));
+        poll_pending(first.as_mut()).await;
+        assert_eq!(lane.0.capacity.occupied(), (1, 22));
+        poll_pending(owner.as_mut()).await;
+        let mut frame = [0; 22];
+        peer.read_exact(&mut frame).await.unwrap();
+        assert_eq!(&frame, b"*2\r\n$3\r\nGET\r\n$3\r\naaa\r\n");
+        poll_pending(next.as_mut()).await;
+        peer.write_all(b":1\r\n").await.unwrap();
+        poll_pending(owner.as_mut()).await;
+        assert_eq!(first.await, Ok(Value::Integer(1)));
+        peer.read_exact(&mut frame).await.unwrap();
+        assert_eq!(&frame, b"*2\r\n$3\r\nGET\r\n$3\r\nbbb\r\n");
+        peer.write_all(b":2\r\n").await.unwrap();
+        poll_pending(owner.as_mut()).await;
+        assert_eq!(next.await, Ok(Value::Integer(2)));
+        assert_eq!(lane.0.capacity.occupied(), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retained_reply_releases_one_slot_to_the_oldest_live_query() {
+        use std::time::Duration;
+        let (lane, mut peer, driver) = stepped_lane(
+            Config {
+                queue: 1,
+                max_batches: 1,
+                batch_commands: 1,
+                ..Config::default()
+            },
+            128,
+        );
+        let mut owner = pin!(driver);
+        let mut held = Vec::new();
+        for i in 0..3 {
+            let mut query = Box::pin(lane.query_view(&[b"PING"]));
+            poll_pending(query.as_mut()).await;
+            poll_pending(owner.as_mut()).await;
+            peer.read_exact(&mut [0; 14]).await.unwrap();
+            peer.write_all(&[b':', b'0' + i, b'\r', b'\n'])
+                .await
+                .unwrap();
+            poll_pending(owner.as_mut()).await;
+            held.push(query.await.unwrap());
+        }
+        assert_eq!(lane.0.cache.available(), 0);
+        let now = Instant::now();
+        let mut early =
+            Box::pin(lane.query_args_before(&[b"PING"], now + Duration::from_millis(5)));
+        let mut first = Box::pin(lane.query_args(&[b"GET", b"aaa"]));
+        let mut last = Box::pin(lane.query_args(&[b"GET", b"bbb"]));
+        poll_pending(early.as_mut()).await;
+        poll_pending(first.as_mut()).await;
+        poll_pending(last.as_mut()).await;
+        drop(held.pop());
+        tokio::time::advance(Duration::from_millis(5)).await;
+        assert_eq!(early.await, Err(Error::NotDispatched));
+        poll_pending(last.as_mut()).await;
+        assert_eq!(lane.0.capacity.occupied(), (0, 0));
+        poll_pending(first.as_mut()).await;
+        poll_pending(owner.as_mut()).await;
+        let mut frame = [0; 22];
+        peer.read_exact(&mut frame).await.unwrap();
+        assert_eq!(&frame, b"*2\r\n$3\r\nGET\r\n$3\r\naaa\r\n");
+        poll_pending(last.as_mut()).await;
+        assert_eq!(lane.0.capacity.occupied(), (0, 0));
+        peer.write_all(b":3\r\n").await.unwrap();
+        poll_pending(owner.as_mut()).await;
+        // The result has arrived but the caller has not yet polled it.
+        poll_pending(last.as_mut()).await;
+        assert_eq!(lane.0.capacity.occupied(), (0, 0));
+        assert_eq!(first.await, Ok(Value::Integer(3)));
+        poll_pending(last.as_mut()).await;
+        poll_pending(owner.as_mut()).await;
+        peer.read_exact(&mut frame).await.unwrap();
+        assert_eq!(&frame, b"*2\r\n$3\r\nGET\r\n$3\r\nbbb\r\n");
+        peer.write_all(b":4\r\n").await.unwrap();
+        poll_pending(owner.as_mut()).await;
+        assert_eq!(last.await, Ok(Value::Integer(4)));
+        assert_eq!(held[0].view(), wire::Frame::Integer(0));
+        assert_eq!(held[1].view(), wire::Frame::Integer(1));
+        drop(held);
+        assert_eq!(lane.0.cache.available(), 3);
+        assert_eq!(lane.0.capacity.occupied(), (0, 0));
     }
 
     #[tokio::test(start_paused = true)]

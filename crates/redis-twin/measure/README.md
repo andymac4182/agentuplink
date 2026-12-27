@@ -32,6 +32,10 @@ Run `cargo run --release --locked -- --contention-controls` to inspect the fixtu
 
 The default `views` feature enables the retained response API and strict warm allocation checks. For historical measurements of a client that predates `Lane::query_view`, use `--no-default-features`. That compatibility mode has different warm allocation ceilings and omits the admission and cold diagnostics.
 
+### Namespace admission
+
+For each physical key width of 9, 10, 128, 129 and 4,096 bytes, the fixture holds a PING in a lane with room for one more queued command. The flat and prefixed commands must wait for wire bytes without allocating. A one-byte oversize prefix must be rejected before checkout. Each cancelled waiter must leave the same remaining capacity. These are local admission costs, with no Redis response or network latency included. The instruction ceiling is 2,700 per cancelled wait and 520 per preflight rejection. The widest key measured 2,233 instructions or fewer when waiting and 410 or fewer on rejection over three local release runs.
+
 ### Optional comparisons
 
 Set `BATCHER_SOURCE` to a local Rust module implementing the batch adapter interface in `src/uplink.rs`. Use the `uplink` feature to measure this reference over redis-rs 1.8.5 on a Tokio duplex stream. The module is compiled into the test executable. Use reviewed local Rust code.

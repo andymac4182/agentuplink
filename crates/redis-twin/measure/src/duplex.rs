@@ -508,6 +508,94 @@ pub fn run(report: &mut Report) {
             lane::<Transport<true>>(report, &rt, size, true);
         }
     }
+    #[cfg(feature = "views")]
+    prefixed_admission(report, &rt);
+}
+
+// Enter the current-thread runtime without driving it. A queued PING takes
+// 14 bytes of the exact request budget. There is a free queue position and
+// room in the caller window, but the next complete command cannot fit.
+#[cfg(feature = "views")]
+fn prefixed_admission(report: &mut Report, rt: &Runtime) {
+    use redis_twin::{Config, Error, wire};
+    use std::{
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    let _entered = rt.enter();
+    let mut cx = Context::from_waker(Waker::noop());
+    for width in [9usize, 10, 128, 129, 4096] {
+        let key = b"\x00\r\n\xfftail".as_slice();
+        let split = width - key.len();
+        let prefix = vec![0xa5; split + 1];
+        let logical: [&[u8]; 2] = [b"DEL", key];
+        let mut physical = prefix[..split].to_vec();
+        physical.extend_from_slice(key);
+        let flat: [&[u8]; 2] = [b"DEL", &physical];
+        let waiting_bytes = wire::packed_len(&flat).unwrap();
+        let (io, _peer) = duplex(64);
+        let lane = Session::with_config(
+            io,
+            Config {
+                queue: 2,
+                waiting_bytes,
+                timeout: Duration::from_secs(60),
+                ..Config::default()
+            },
+        )
+        .unwrap()
+        .into_lane()
+        .unwrap();
+        let mut head = pin!(lane.query_args(&[b"PING"]));
+        assert!(head.as_mut().poll(&mut cx).is_pending());
+        for case in [
+            "flat_wait_credit",
+            "prefix_wait_credit",
+            "prefix_over_credit",
+        ] {
+            let mut once = || {
+                let result = if case == "flat_wait_credit" {
+                    pin!(lane.query_with(black_box(&flat), |_| ())).poll(&mut cx)
+                } else {
+                    let end = split + usize::from(case == "prefix_over_credit");
+                    pin!(lane.query_prefixed_with(
+                        black_box(&logical),
+                        1,
+                        black_box(&prefix[..end]),
+                        |_| ()
+                    ))
+                    .poll(&mut cx)
+                };
+                if case == "prefix_over_credit" {
+                    assert_eq!(result, Poll::Ready(Err(Error::NotDispatched)));
+                } else {
+                    assert_eq!(result, Poll::Pending);
+                }
+                // Dropping a pending admission also exercises waiter unlinking.
+            };
+            for _ in 0..64 {
+                once();
+            }
+            let n = 4096;
+            // Zero heap traffic in every repeat. Over-budget commands
+            // return during preflight without registering a FIFO waiter.
+            let instructions = if case == "prefix_over_credit" {
+                520
+            } else {
+                2_700
+            };
+            let limit = Some(Limit(0, 0, 0, 0, instructions));
+            report.row("twin", case, width, "request", n, limit, || {
+                let start = Start::now();
+                for _ in 0..n {
+                    once();
+                }
+                start.finish()
+            });
+        }
+        assert!(head.as_mut().poll(&mut cx).is_pending());
+    }
 }
 
 // Cycle through two 32-entry channel blocks and all primary reply slots.

@@ -51,6 +51,16 @@ fn regression_limits() {
     ] {
         ensure_budget(&csv, mode, label, size);
     }
+    #[cfg(feature = "views")]
+    for width in [9, 10, 128, 129, 4096] {
+        for case in [
+            "flat_wait_credit",
+            "prefix_wait_credit",
+            "prefix_over_credit",
+        ] {
+            ensure_budget(&csv, mode, case, width);
+        }
+    }
     assert!(!csv.contains(",fail"));
 }
 
