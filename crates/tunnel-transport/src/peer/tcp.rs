@@ -1010,10 +1010,7 @@ async fn peer_vanished(
     let mut unanswered = Unanswered::default();
     let mut steps = tokio::time::interval(peer_silence::STEP);
     steps.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // One question is out at a time, and TCP sends it again by itself. When it
-    // has waited for as long as a peer may be held up, that counts as asking
-    // once more, for the last time.
-    let (mut asked, mut held) = (0, 0_u32);
+    let mut asked = 0_u64;
     // The shortest way there and back, because one that was held up once would
     // otherwise be waited for that long again.
     let (mut asked_at, mut trip) = (Instant::now(), None);
@@ -1026,20 +1023,17 @@ async fn peer_vanished(
         let writes = heard.writes.load(Ordering::Relaxed);
         let waited = questions.waiting;
         if questions.waits() {
-            held += 1;
-            let far = trip.unwrap_or_default() * peer_silence::ROUND_TRIPS * 3;
-            let last = silence.close.max(far) + peer_silence::STEP * 2;
-            let waited = peer_silence::STEP * held;
-            if held == 1 || (waited >= last && waited < last + peer_silence::STEP) {
-                asked += 1;
-            }
+            // Count the same outstanding PING at each look. Any read starts
+            // the silence clock over, even if it was not the PONG. The next
+            // look must still see a question. Unanswered supplies the RTT
+            // allowance and the final grace without another wire PING.
+            asked = asked.wrapping_add(1);
         } else {
-            held = 0;
             if waited {
                 let took = asked_at.elapsed().saturating_sub(peer_silence::STEP);
                 trip = Some(trip.map_or(took, |trip: Duration| trip.min(took)));
-                cost = cost.min(writes - before);
-                answered = before + cost;
+                cost = cost.min(writes.wrapping_sub(before));
+                answered = before.wrapping_add(cost);
             }
             let quiet = heard.last().elapsed();
             if quiet >= interval || (quiet >= peer_silence::STEP && writes != answered) {
@@ -1851,6 +1845,80 @@ mod tests {
         };
         let (ended, ()) = tokio::join!(serving, last);
         ended.expect("served to its end");
+    }
+
+    // A peer that can still send a last WINDOW_UPDATE after it stops reading.
+    // Observe an actual PING, then leave it unanswered on the open connection.
+    async fn pending_ping(late: Option<Duration>) {
+        use tokio::io::AsyncReadExt as _;
+        use tokio::time::{sleep, timeout};
+
+        let silence = PeerSilence::default();
+        let limits = PeerTransportLimits::default().noticing_silence(silence);
+        let (near, mut far) = tokio::io::duplex(64 * 1024);
+        let last = LastLook::default();
+        let (_sender, link, driver) =
+            start_client(Watched::new(Box::new(near)), &limits, false, last.clone())
+                .await
+                .expect("client");
+        far.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+            .await
+            .expect("SETTINGS");
+        let driver = tokio::spawn(driver);
+        let ping = async {
+            far.read_exact(&mut [0; 24]).await.expect("client preface");
+            loop {
+                let mut head = [0; 9];
+                far.read_exact(&mut head).await.expect("frame header");
+                let size = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+                far.read_exact(&mut vec![0; size]).await.expect("frame");
+                if head[3] == 6 {
+                    assert_eq!(head, [0, 0, 8, 6, 0, 0, 0, 0, 0]);
+                    break;
+                }
+            }
+        };
+        timeout(Duration::from_secs(8), ping).await.expect("PING");
+
+        if let Some(delay) = late {
+            sleep(delay).await;
+            far.write_all(&[0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+                .await
+                .expect("WINDOW_UPDATE");
+        }
+        let since = Instant::now();
+        sleep(peer_silence::STEP).await;
+        if late.is_some() {
+            assert!(link.received() >= 2, "the last frame arrived");
+        }
+        assert!(!last.is_silent(link.received()), "a fresh read counts");
+        let ended = timeout(silence.close + peer_silence::STEP * 6, driver)
+            .await
+            .expect("an unanswered PING still ends the connection")
+            .expect("driver");
+        assert!(matches!(ended, Err(PeerTransportError::Timeout)));
+        assert!(since.elapsed() >= silence.close + peer_silence::STEP * 2);
+        assert!(link.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_ping_without_late_traffic() {
+        pending_ping(None).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_ping_with_a_read_on_the_first_look() {
+        pending_ping(Some(peer_silence::STEP / 2)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_ping_with_a_read_while_silent() {
+        pending_ping(Some(Duration::from_millis(1_625))).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_ping_with_a_read_during_the_last_answer_grace() {
+        pending_ping(Some(Duration::from_millis(4_625))).await;
     }
 
     /// **M7-C240.** As over HTTP/3, a request that begins to wait just after a
