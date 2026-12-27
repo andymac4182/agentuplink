@@ -1,0 +1,719 @@
+//! A phone's app at its own address, with a machine behind a relay that these
+//! tests play.  The relay ends TLS and can cut, stall, swap the machine and
+//! say that it is full.  `sealed.rs` among the relay's public address tests
+//! has a whole relay.
+
+use std::{
+    convert::Infallible,
+    io,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use futures_util::{SinkExt, StreamExt};
+use http::{Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::{body::Incoming, service::service_fn};
+use hyper_util::rt::TokioIo;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::watch,
+};
+use tokio_tungstenite::tungstenite::{
+    Message, client::IntoClientRequest, handshake::derive_accept_key, protocol::Role,
+};
+use tokio_util::sync::CancellationToken;
+use tunnel_connector::LoopbackOrigin;
+use tunnel_sealed::{Machine as MachinesEnd, Store};
+use tunnel_sealed_app::{Answer, App, Call, Config, Failure, Machine, Open};
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// Says what it got, echoes WebSockets, and has a page that moved.
+async fn service(
+    mut request: Request<Incoming>,
+) -> Result<Response<Full<bytes::Bytes>>, Infallible> {
+    let head = format!(
+        "{} {}\n{:?}",
+        request.method(),
+        request.uri(),
+        request.headers()
+    );
+    if let Some(key) = request.headers().get("sec-websocket-key") {
+        let accept = derive_accept_key(key.as_bytes());
+        tokio::spawn(async move {
+            let io = TokioIo::new(hyper::upgrade::on(&mut request).await.unwrap());
+            let socket =
+                tokio_tungstenite::WebSocketStream::from_raw_socket(io, Role::Server, None);
+            let (mut sink, mut stream) = socket.await.split();
+            sink.send(Message::text(head)).await.unwrap();
+            while let Some(Ok(message)) = stream.next().await {
+                if sink.send(message).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let answer = Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-accept", accept);
+        return Ok(answer.body(Full::default()).unwrap());
+    }
+    if request.uri().path() == "/moved" {
+        let answer = Response::builder()
+            .status(302)
+            .header("location", "/there?x=1");
+        return Ok(answer.body(Full::default()).unwrap());
+    }
+    let body = request.into_body().collect().await.unwrap().to_bytes();
+    let said = [head.as_bytes(), b"\n", &body].concat();
+    Ok(Response::new(Full::new(said.into())))
+}
+
+struct Home {
+    _directory: tempfile::TempDir,
+    store: Store,
+    machine: Arc<MachinesEnd>,
+}
+
+impl Home {
+    async fn new(hostname: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let serving = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service_fn(service))
+                    .with_upgrades();
+                tokio::spawn(serving);
+            }
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::in_state(directory.path());
+        let origin = LoopbackOrigin::new("127.0.0.1", port).unwrap();
+        let machine = MachinesEnd::open(store.clone(), origin, |_| {}).unwrap();
+        machine.at(hostname).await.unwrap();
+        let machine = Arc::new(machine);
+        Self {
+            _directory: directory,
+            store,
+            machine,
+        }
+    }
+
+    fn at(&self, hostname: &str) -> Machine {
+        Machine {
+            hostname: hostname.to_owned(),
+            key: self.machine.fingerprint().to_string(),
+        }
+    }
+
+    /// The secret in a link of the machine's.
+    fn link(&self) -> String {
+        let link = self.store.invite(HOUR).unwrap().unwrap().encode();
+        link.rsplit_once('.').unwrap().1.to_owned()
+    }
+}
+
+#[derive(Default)]
+struct Mood {
+    /// Requests for a WebSocket.
+    came: AtomicUsize,
+    /// Answers that no place is left, unless a ticket comes along.
+    full: AtomicBool,
+}
+
+struct Relay {
+    hostname: String,
+    roots: String,
+    mood: Arc<Mood>,
+    /// Who is behind the address.
+    machine: watch::Sender<Arc<MachinesEnd>>,
+    /// Cuts what is open.
+    cut: watch::Sender<CancellationToken>,
+    /// Lets bytes through while it is true.
+    flows: watch::Sender<bool>,
+}
+
+/// Carries bytes while `flows`, and otherwise holds them without a word.
+async fn carry(
+    mut from: impl tokio::io::AsyncRead + Unpin,
+    mut to: impl tokio::io::AsyncWrite + Unpin,
+    mut flows: watch::Receiver<bool>,
+) {
+    let mut piece = vec![0; 16 << 10];
+    while let Ok(read @ 1..) = from.read(&mut piece).await {
+        if flows.wait_for(|it| *it).await.is_err() || to.write_all(&piece[..read]).await.is_err() {
+            break;
+        }
+        let _ = to.flush().await;
+    }
+    let _ = to.shutdown().await;
+}
+
+impl Relay {
+    async fn new() -> (Self, Home) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hostname = format!("localhost:{}", listener.local_addr().unwrap().port());
+        let home = Home::new(&hostname).await;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let certificate = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        let certificate = certificate.self_signed(&key).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap();
+        let relay = Self {
+            hostname,
+            roots: certificate.pem(),
+            mood: Arc::default(),
+            machine: watch::Sender::new(home.machine.clone()),
+            cut: watch::Sender::new(CancellationToken::new()),
+            flows: watch::Sender::new(true),
+        };
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let (hostname, mood) = (relay.hostname.clone(), relay.mood.clone());
+        let (machine, cut) = (relay.machine.subscribe(), relay.cut.subscribe());
+        let flows = relay.flows.subscribe();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (acceptor, hostname, mood) = (acceptor.clone(), hostname.clone(), mood.clone());
+                let (machine, cut) = (machine.borrow().clone(), cut.borrow().clone());
+                let flows = flows.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        let Ok(byte) = tls.read_u8().await else {
+                            return;
+                        };
+                        head.push(byte);
+                    }
+                    mood.came.fetch_add(1, Ordering::SeqCst);
+                    let text = String::from_utf8_lossy(&head).to_lowercase();
+                    if mood.full.load(Ordering::SeqCst) && !text.contains("x-sealed-ticket:") {
+                        let busy = b"HTTP/1.1 503 x\r\nagent-uplink-error: busy\r\ncontent-length: 0\r\n\r\n";
+                        let _ = tls.write_all(busy).await;
+                        let _ = tls.shutdown().await;
+                        return;
+                    }
+                    let (near, mut far) = tokio::io::duplex(1 << 16);
+                    far.write_all(&head).await.unwrap();
+                    let (from_app, to_app) = tokio::io::split(tls);
+                    let (from_machine, to_machine) = tokio::io::split(far);
+                    tokio::select! {
+                        () = cut.cancelled() => {}
+                        _ = machine.serve_websocket(near, &hostname) => {}
+                        _ = carry(from_app, to_machine, flows.clone()) => {}
+                        _ = carry(from_machine, to_app, flows) => {}
+                    }
+                });
+            }
+        });
+        (relay, home)
+    }
+
+    fn cut(&self) {
+        let before = self.cut.send_replace(CancellationToken::new());
+        before.cancel();
+    }
+
+    fn app(&self) -> App {
+        self.app_with(None)
+    }
+
+    fn app_with(&self, tickets: Option<PathBuf>) -> App {
+        let config = Config {
+            tickets,
+            roots: Some(self.roots.clone()),
+        };
+        App::start(&config).unwrap()
+    }
+
+    fn came(&self) -> usize {
+        self.mood.came.load(Ordering::SeqCst)
+    }
+}
+
+struct Opened {
+    /// `127.0.0.1:PORT`.
+    authority: String,
+    /// `/SECRET/`.
+    inside: String,
+    key: String,
+}
+
+fn opened(answer: Answer) -> Opened {
+    match answer {
+        Answer::Open {
+            http_base_url,
+            ws_base_url,
+            app_key,
+        } => {
+            assert_eq!(ws_base_url, http_base_url.replace("http://", "ws://"));
+            let rest = http_base_url.strip_prefix("http://").unwrap();
+            let (authority, inside) = rest.split_once('/').unwrap();
+            assert!(authority.starts_with("127.0.0.1:"), "{authority}");
+            assert_eq!(inside.len(), 44, "{inside}");
+            Opened {
+                authority: authority.to_owned(),
+                inside: format!("/{inside}"),
+                key: app_key,
+            }
+        }
+        Answer::Failed { failure, detail } => panic!("{failure:?}: {detail}"),
+        Answer::Done => panic!("no address"),
+    }
+}
+
+fn failure(answer: Answer) -> Failure {
+    match answer {
+        Answer::Failed { failure, .. } => failure,
+        Answer::Open { .. } | Answer::Done => panic!("it opened"),
+    }
+}
+
+async fn by_link(app: &App, machine: &Machine, secret: &str) -> Answer {
+    app.call(Call::Open(Open {
+        machine: machine.clone(),
+        app_key: None,
+        invite_secret: Some(secret.to_owned()),
+        device_name: "A phone".into(),
+    }))
+    .await
+}
+
+async fn by_key(app: &App, machine: &Machine, key: &str) -> Answer {
+    app.call(Call::Open(Open {
+        machine: machine.clone(),
+        app_key: Some(key.to_owned()),
+        invite_secret: None,
+        device_name: String::new(),
+    }))
+    .await
+}
+
+/// Any request, as any program on the phone can send it.
+async fn send(authority: &str, head: &str, body: &[u8]) -> io::Result<(String, String)> {
+    let mut stream = TcpStream::connect(authority).await?;
+    let length = body.len();
+    let head = format!("{head}\r\nconnection: close\r\ncontent-length: {length}\r\n\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await?;
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    let (head, body) = answer
+        .split_once("\r\n\r\n")
+        .ok_or(io::ErrorKind::InvalidData)?;
+    Ok((head.to_owned(), body.to_owned()))
+}
+
+impl Opened {
+    async fn get(&self, path: &str) -> io::Result<(String, String)> {
+        let (inside, authority) = (&self.inside, &self.authority);
+        let head = format!("GET {inside}{path} HTTP/1.1\r\nhost: {authority}");
+        send(authority, &head, b"").await
+    }
+
+    async fn works(&self) {
+        let (head, body) = self.get("seen?a=b").await.unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(body.starts_with("GET /seen?a=b\n"), "{body}");
+    }
+
+    async fn socket(
+        &self,
+        path: &str,
+    ) -> Result<tokio_tungstenite::WebSocketStream<TcpStream>, tokio_tungstenite::tungstenite::Error>
+    {
+        let request = format!("ws://{}{path}", self.authority).into_client_request()?;
+        let stream = TcpStream::connect(&self.authority).await?;
+        Ok(tokio_tungstenite::client_async(request, stream).await?.0)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_opens_a_machine_and_the_key_opens_it_again() {
+    let (relay, home) = Relay::new().await;
+    let machine = home.at(&relay.hostname);
+    let link = home.link();
+    let app = relay.app();
+    let first = opened(by_link(&app, &machine, &link).await);
+    first.works().await;
+
+    let inside = first.inside.trim_matches('/').to_owned();
+    let head = format!(
+        "POST {}upload HTTP/1.1\r\nhost: {}\r\nauthorization: DPoP x\r\nreferer: http://{}{}page",
+        first.inside, first.authority, first.authority, first.inside
+    );
+    let large = "some text to send\n".repeat(100_000);
+    let (_, body) = send(&first.authority, &head, large.as_bytes())
+        .await
+        .unwrap();
+    assert!(body.starts_with("POST /upload\n"));
+    assert!(body.ends_with(&large));
+    assert!(body.contains("\"authorization\": \"DPoP x\""));
+    // The machine hears the address without what only this app may know.
+    assert!(body.contains(&format!("\"host\": \"{}\"", first.authority)));
+    assert!(body.contains(&format!("\"referer\": \"http://{}/page\"", first.authority)));
+    assert!(!body.contains(&inside));
+    let (head, _) = first.get("moved").await.unwrap();
+    assert!(
+        head.contains(&format!("location: {}there?x=1", first.inside)),
+        "{head}"
+    );
+
+    // The same link once more, as when the answer got lost.
+    let again = opened(by_link(&app, &machine, &link).await);
+    assert_eq!(
+        (&again.authority, &again.key),
+        (&first.authority, &first.key)
+    );
+    // And from another phone.
+    let other = relay.app();
+    assert_eq!(
+        failure(by_link(&other, &machine, &link).await),
+        Failure::LinkInvalid
+    );
+    drop(app);
+
+    let app = relay.app();
+    let later = opened(by_key(&app, &machine, &first.key).await);
+    later.works().await;
+    assert_ne!(later.inside, first.inside);
+    let same = opened(by_key(&app, &machine, &first.key).await);
+    assert_eq!(same.inside, later.inside);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_gets_in_without_the_secret() {
+    let (relay, home) = Relay::new().await;
+    let machine = home.at(&relay.hostname);
+    let app = relay.app();
+    let open = opened(by_link(&app, &machine, &home.link()).await);
+    let (inside, authority) = (&open.inside, &open.authority);
+    let mut wrong = inside.clone().into_bytes();
+    wrong[20] = if wrong[20] == b'A' { b'B' } else { b'A' };
+    let wrong = String::from_utf8(wrong).unwrap();
+    let came = relay.came();
+    let host = format!("host: {authority}");
+    for head in [
+        format!("GET / HTTP/1.1\r\n{host}"),
+        format!("GET /seen HTTP/1.1\r\n{host}"),
+        format!("GET {wrong}seen HTTP/1.1\r\n{host}"),
+        format!("GET {} HTTP/1.1\r\n{host}", inside.trim_end_matches('/')),
+        format!("GET /seen?{inside} HTTP/1.1\r\n{host}"),
+        format!("GET /../{inside}seen HTTP/1.1\r\n{host}"),
+        format!("OPTIONS * HTTP/1.1\r\n{host}"),
+        format!("GET http://{authority}/seen HTTP/1.1\r\n{host}"),
+        format!("CONNECT {authority} HTTP/1.1\r\n{host}"),
+        // A web page elsewhere whose name leads here.
+        format!("GET {inside}seen HTTP/1.1\r\nhost: evil.example"),
+        format!("GET {inside}seen HTTP/1.1\r\nhost: localhost:1"),
+    ] {
+        let (head, body) = send(authority, &head, b"").await.unwrap();
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+        assert_eq!(body, "");
+        assert!(!head.contains("seen"), "{head}");
+    }
+    for path in ["/ws".to_owned(), format!("{wrong}ws")] {
+        let refused = open.socket(&path).await.unwrap_err();
+        assert!(refused.to_string().contains("404"), "{refused}");
+    }
+    open.works().await;
+    assert_eq!(relay.came(), came.max(2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_websocket_works_beside_requests() {
+    let (relay, home) = Relay::new().await;
+    let machine = home.at(&relay.hostname);
+    let app = relay.app();
+    let open = opened(by_link(&app, &machine, &home.link()).await);
+    let mut socket = open
+        .socket(&format!("{}ws?ticket=1", open.inside))
+        .await
+        .unwrap();
+    let head = socket.next().await.unwrap().unwrap().into_text().unwrap();
+    assert!(head.starts_with("GET /ws?ticket=1\n"), "{head}");
+    assert!(!head.contains(open.inside.trim_matches('/')));
+    let large = "x".repeat(300_000);
+    for text in ["hello", large.as_str()] {
+        socket.send(Message::text(text)).await.unwrap();
+        assert_eq!(socket.next().await.unwrap().unwrap(), Message::text(text));
+        open.works().await;
+    }
+    assert_eq!(relay.came(), 2);
+    socket.close(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_key_in_the_machines_place_stops_the_app() {
+    let (relay, home) = Relay::new().await;
+    let machine = home.at(&relay.hostname);
+    let app = relay.app();
+    let open = opened(by_link(&app, &machine, &home.link()).await);
+    // The relay leads to a machine of its own, which would let anyone in.
+    let impostor = Home::new(&relay.hostname).await;
+    relay.machine.send_replace(impostor.machine.clone());
+    relay.cut();
+    assert_eq!(
+        failure(by_key(&app, &machine, &open.key).await),
+        Failure::WrongKey
+    );
+    let (head, _) = open.get("seen").await.unwrap();
+    assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+    assert!(open.socket(&format!("{}ws", open.inside)).await.is_err());
+    // A link of the right machine doesn't help either, and stays good.
+    let link = home.link();
+    assert_eq!(
+        failure(by_link(&app, &machine, &link).await),
+        Failure::WrongKey
+    );
+    relay.machine.send_replace(home.machine.clone());
+    opened(by_link(&app, &machine, &link).await).works().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_app_is_told_and_a_new_link_lets_it_in() {
+    let (relay, home) = Relay::new().await;
+    let machine = home.at(&relay.hostname);
+    let app = relay.app();
+    let open = opened(by_link(&app, &machine, &home.link()).await);
+    let mut socket = open.socket(&format!("{}ws", open.inside)).await.unwrap();
+    socket.next().await.unwrap().unwrap();
+    let id = home.store.apps().unwrap()[0].id;
+    assert!(home.store.remove(id).unwrap());
+    let ended = tokio::time::timeout(Duration::from_secs(8), socket.next()).await;
+    assert!(!matches!(ended, Ok(Some(Ok(message))) if !message.is_close()));
+    assert_eq!(
+        failure(by_key(&app, &machine, &open.key).await),
+        Failure::NotApproved
+    );
+    let again = opened(by_link(&app, &machine, &home.link()).await);
+    assert_ne!(again.key, open.key);
+    again.works().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_comes_back_after_a_cut_and_a_bad_link_ends_nothing() {
+    let (relay, home) = Relay::new().await;
+    let machine = home.at(&relay.hostname);
+    let app = relay.app();
+    let open = opened(by_link(&app, &machine, &home.link()).await);
+    for _ in 0..5 {
+        relay.cut();
+        let back = async {
+            while !matches!(open.get("seen").await, Ok((head, _)) if head.contains(" 200 ")) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), back)
+            .await
+            .unwrap();
+    }
+    let bad = "A".repeat(43);
+    assert_eq!(
+        failure(by_link(&app, &machine, &bad).await),
+        Failure::LinkInvalid
+    );
+    assert_eq!(
+        failure(by_link(&app, &machine, "short").await),
+        Failure::LinkInvalid
+    );
+    open.works().await;
+    let put_away = Call::Close {
+        machine: machine.clone(),
+    };
+    app.call(put_away).await;
+    assert!(open.get("seen").await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_address_closes_while_the_app_is_away() {
+    let (relay, home) = Relay::new().await;
+    let machine = home.at(&relay.hostname);
+    let app = relay.app();
+    let open = opened(by_link(&app, &machine, &home.link()).await);
+    let mut socket = open.socket(&format!("{}ws", open.inside)).await.unwrap();
+    socket.next().await.unwrap().unwrap();
+    app.call(Call::Away).await;
+    let closed = async {
+        while TcpStream::connect(&open.authority).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(8), closed)
+        .await
+        .unwrap();
+    assert_eq!(
+        failure(by_key(&app, &machine, &open.key).await),
+        Failure::Unreachable
+    );
+    // A look at another app, and back: nothing has to be opened again.
+    let came = relay.came();
+    app.call(Call::Back).await;
+    let same = opened(by_key(&app, &machine, &open.key).await);
+    assert_eq!(
+        (&same.inside, &same.authority),
+        (&open.inside, &open.authority)
+    );
+    same.works().await;
+    socket.send(Message::text("still here")).await.unwrap();
+    assert_eq!(
+        socket.next().await.unwrap().unwrap(),
+        Message::text("still here")
+    );
+    assert_eq!(relay.came(), came);
+
+    // Somebody else has the port when the app comes back.
+    app.call(Call::Away).await;
+    let squatter = async {
+        loop {
+            match TcpListener::bind(&open.authority).await {
+                Ok(listener) => return listener,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    };
+    let squatter = tokio::time::timeout(Duration::from_secs(8), squatter)
+        .await
+        .unwrap();
+    app.call(Call::Back).await;
+    let moved = opened(by_key(&app, &machine, &open.key).await);
+    assert_ne!(moved.authority, open.authority);
+    assert_ne!(moved.inside, open.inside);
+    moved.works().await;
+    // Only so that T3 Code asks for the new address.
+    let ended = tokio::time::timeout(Duration::from_secs(2), socket.next()).await;
+    assert!(!matches!(ended, Ok(Some(Ok(_))) | Err(_)));
+    drop(squatter);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_absence_gives_a_new_address_and_new_connections() {
+    let (relay, home) = Relay::new().await;
+    let machine = home.at(&relay.hostname);
+    let app = relay.app();
+    let open = opened(by_link(&app, &machine, &home.link()).await);
+    app.call(Call::Away).await;
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    // What was open is dead by now, and nobody says so.
+    relay.flows.send_replace(false);
+    let before = relay.came();
+    app.call(Call::Back).await;
+    relay.flows.send_replace(true);
+    let began = Instant::now();
+    let new = opened(by_key(&app, &machine, &open.key).await);
+    assert!(began.elapsed() < Duration::from_secs(2));
+    assert!(relay.came() > before);
+    assert_ne!(new.inside, open.inside);
+    new.works().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_aloud_goes_on_while_the_app_is_away() {
+    let (relay, home) = Relay::new().await;
+    let machine = home.at(&relay.hostname);
+    let app = relay.app();
+    let open = opened(by_link(&app, &machine, &home.link()).await);
+    app.call(Call::Away).await;
+    for _ in 0..12 {
+        open.works().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    app.call(Call::Back).await;
+    let same = opened(by_key(&app, &machine, &open.key).await);
+    assert_eq!(same.inside, open.inside);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_network_costs_no_waiting() {
+    let (relay, home) = Relay::new().await;
+    let machine = home.at(&relay.hostname);
+    let app = relay.app();
+    let open = opened(by_link(&app, &machine, &home.link()).await);
+    let mut socket = open.socket(&format!("{}ws", open.inside)).await.unwrap();
+    socket.next().await.unwrap().unwrap();
+    app.call(Call::Redial).await;
+    let before = relay.came();
+    let same = opened(by_key(&app, &machine, &open.key).await);
+    assert_eq!(same.inside, open.inside);
+    same.works().await;
+    assert!(relay.came() > before);
+    // The old one is not cut, for it may still work.
+    socket.send(Message::text("still here")).await.unwrap();
+    assert_eq!(
+        socket.next().await.unwrap().unwrap(),
+        Message::text("still here")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_without_a_place_is_shown_a_ticket() {
+    let (relay, home) = Relay::new().await;
+    let machine = home.at(&relay.hostname);
+    let kept = tempfile::tempdir().unwrap();
+    let file = kept.path().join("tickets.json");
+    relay.mood.full.store(true, Ordering::SeqCst);
+    // Half of a link's secret is one.
+    let app = relay.app_with(Some(file.clone()));
+    let open = opened(by_link(&app, &machine, &home.link()).await);
+    open.works().await;
+    let id = format!("{}/{}", machine.hostname, machine.key);
+    let tickets = || -> Vec<String> {
+        let text = std::fs::read(&file).unwrap_or_default();
+        let kept: serde_json::Value = serde_json::from_slice(&text).unwrap_or_default();
+        serde_json::from_value(kept[&id].clone()).unwrap_or_default()
+    };
+    // The machine of this test has told no relay how to check them, so what
+    // counts is that the app keeps what it is given, and shows each once.
+    let given = tickets();
+    app.call(Call::Redial).await;
+    let answer = by_key(&app, &machine, &open.key).await;
+    if given.is_empty() {
+        assert_eq!(failure(answer), Failure::Unreachable);
+    } else {
+        opened(answer).works().await;
+        assert!(!tickets().contains(&given[0]));
+    }
+    app.call(Call::Close { machine }).await;
+    assert!(tickets().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_that_is_not_there_is_said_to_be_unreachable() {
+    let (relay, home) = Relay::new().await;
+    let secret = home.link();
+    let nobody = Machine {
+        hostname: "localhost:1".into(),
+        ..home.at(&relay.hostname)
+    };
+    assert_eq!(
+        failure(by_link(&relay.app(), &nobody, &secret).await),
+        Failure::Unreachable
+    );
+    // One whose certificate nobody vouches for is no changed machine.
+    let strict = App::start(&Config::default()).unwrap();
+    let machine = home.at(&relay.hostname);
+    assert_eq!(
+        failure(by_link(&strict, &machine, &secret).await),
+        Failure::Unreachable
+    );
+    assert_eq!(relay.came(), 0);
+}
