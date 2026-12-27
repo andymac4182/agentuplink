@@ -22,7 +22,7 @@ use hyper_util::rt::TokioIo;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{Notify, watch},
 };
 use tokio_tungstenite::tungstenite::{
     Error as WsError, Message, client::IntoClientRequest, error::ProtocolError,
@@ -38,7 +38,12 @@ const HOUR: Duration = Duration::from_secs(3600);
 /// Says what it got, echoes WebSockets, and has a page that moved.
 async fn service(
     mut request: Request<Incoming>,
+    waiting: Arc<Notify>,
 ) -> Result<Response<Full<bytes::Bytes>>, Infallible> {
+    if request.uri().path() == "/wait" {
+        waiting.notify_one();
+        return std::future::pending().await;
+    }
     let head = format!(
         "{} {}\n{:?}",
         request.method(),
@@ -81,16 +86,21 @@ struct Home {
     _directory: tempfile::TempDir,
     store: Store,
     machine: Arc<MachinesEnd>,
+    waiting: Arc<Notify>,
 }
 
 impl Home {
     async fn new(hostname: &str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let waiting = Arc::new(Notify::new());
+        let pending = waiting.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                let pending = pending.clone();
+                let answer = service_fn(move |request| service(request, pending.clone()));
                 let serving = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service_fn(service))
+                    .serve_connection(TokioIo::new(stream), answer)
                     .with_upgrades();
                 tokio::spawn(serving);
             }
@@ -105,6 +115,7 @@ impl Home {
             _directory: directory,
             store,
             machine,
+            waiting,
         }
     }
 
@@ -337,6 +348,26 @@ impl Opened {
         assert!(body.starts_with("GET /seen?a=b\n"), "{body}");
     }
 
+    /// The request and WebSocket connections end independently. Wait for the
+    /// client to see the old request fail before asking it to open again.
+    async fn disconnect_during_request<T>(
+        &self,
+        home: &Home,
+        disconnect: impl Future<Output = T>,
+    ) -> T {
+        let when_serving = async {
+            home.waiting.notified().await;
+            disconnect.await
+        };
+        let both = async { tokio::join!(self.get("wait"), when_serving) };
+        let (request, result) = tokio::time::timeout(Duration::from_secs(8), both)
+            .await
+            .expect("the old session did not end");
+        let (head, _) = request.unwrap();
+        assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+        result
+    }
+
     async fn socket(
         &self,
         path: &str,
@@ -471,8 +502,11 @@ async fn another_key_in_the_machines_place_stops_the_app() {
     let open = opened(by_link(&app, &machine, &home.link()).await);
     // The relay leads to a machine of its own, which would let anyone in.
     let impostor = Home::new(&relay.hostname).await;
-    relay.machine.send_replace(impostor.machine.clone());
-    relay.cut();
+    open.disconnect_during_request(&home, async {
+        relay.machine.send_replace(impostor.machine.clone());
+        relay.cut();
+    })
+    .await;
     assert_eq!(
         failure(by_key(&app, &machine, &open.key).await),
         Failure::WrongKey
@@ -502,10 +536,12 @@ async fn a_removed_app_is_told_and_a_new_link_lets_it_in() {
     let approved = home.store.approved().unwrap();
     assert_eq!(approved.len(), 1);
     let id = approved[0].id.expect("the approved app has an ID");
-    assert!(home.store.remove(id).unwrap());
-    let ended = tokio::time::timeout(Duration::from_secs(8), socket.next())
-        .await
-        .expect("the removed app's WebSocket stayed open");
+    let ended = open
+        .disconnect_during_request(&home, async {
+            assert!(home.store.remove(id).unwrap());
+            socket.next().await
+        })
+        .await;
     // The bridge can end the TCP stream without sending a WebSocket close frame.
     match ended {
         None | Some(Ok(Message::Close(_))) => {}
@@ -692,22 +728,42 @@ async fn a_relay_without_a_place_is_shown_a_ticket() {
     open.works().await;
     let id = format!("{}/{}", machine.hostname, machine.key);
     let tickets = || -> Vec<String> {
-        let text = std::fs::read(&file).unwrap_or_default();
-        let kept: serde_json::Value = serde_json::from_slice(&text).unwrap_or_default();
-        serde_json::from_value(kept[&id].clone()).unwrap_or_default()
+        let text = std::fs::read(&file).unwrap();
+        let mut kept: std::collections::HashMap<String, Vec<String>> =
+            serde_json::from_slice(&text).unwrap();
+        kept.remove(&id).unwrap_or_default()
     };
-    // The machine of this test has told no relay how to check them, so what
-    // counts is that the app keeps what it is given, and shows each once.
-    let given = tickets();
-    app.call(Call::Redial).await;
-    let answer = by_key(&app, &machine, &open.key).await;
-    if given.is_empty() {
-        assert_eq!(failure(answer), Failure::Unreachable);
-    } else {
-        opened(answer).works().await;
-        assert!(!tickets().contains(&given[0]));
-    }
-    app.call(Call::Close { machine }).await;
+    // A fresh instance with only the saved key definitely has no tickets.
+    let cold = relay.app();
+    assert_eq!(
+        failure(by_key(&cold, &machine, &open.key).await),
+        Failure::Unreachable
+    );
+    // Each welcome adds eight. The background WebSocket connection can
+    // spend one from the first batch before its own batch reaches disk.
+    let batch = async {
+        loop {
+            if file.try_exists().unwrap() {
+                let saved = tickets();
+                if saved.len() >= 8 {
+                    return saved;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let given = tokio::time::timeout(Duration::from_secs(3), batch)
+        .await
+        .expect("the app did not save its tickets");
+    assert!(matches!(app.call(Call::Redial).await, Answer::Done));
+    opened(by_key(&app, &machine, &open.key).await)
+        .works()
+        .await;
+    assert!(!tickets().contains(&given[0]));
+    assert!(matches!(
+        app.call(Call::Close { machine }).await,
+        Answer::Done
+    ));
     assert!(tickets().is_empty());
 }
 
