@@ -232,3 +232,40 @@ async fn data_connections_enter_an_older_owner_through_a_new_relay() {
 async fn a_new_owner_with_maintenance_transport_accepts_an_older_ingress() {
     in_a_mixed_group([false, false, true], 2, true).await;
 }
+
+#[test]
+fn a_skipped_generation_is_not_a_second_replacement() {
+    let snapshot = |generation| SessionEvidence {
+        owner: OwnerToken {
+            deployment_incarnation: "mixed".into(),
+            tenant_id: Uuid::from_u128(1),
+            device_id: Uuid::from_u128(2),
+            node_id: "relay-b".into(),
+            boot_id: "boot".into(),
+            session_id: "session".into(),
+            epoch: 7,
+        },
+        session: SessionInfo {
+            session_id: "session".into(),
+            epoch: 7,
+            generation,
+        },
+        connection_id: format!("data-{generation}"),
+        relay_pids: vec![1, 2, 3],
+    };
+    let first = snapshot(1);
+    let mut active = BTreeMap::new();
+    for generation in [1, 3, 3] {
+        observe(&first, &snapshot(generation), &mut active).unwrap();
+    }
+    assert_eq!(active.len(), 2);
+    let mut changed = snapshot(4);
+    changed.session.epoch += 1;
+    assert!(observe(&first, &changed, &mut active).is_err());
+    let mut reused = snapshot(4);
+    reused.connection_id = first.connection_id.clone();
+    assert!(observe(&first, &reused, &mut active).is_err());
+    assert_eq!(active.len(), 2);
+    observe(&first, &snapshot(4), &mut active).unwrap();
+    assert_eq!(active.len(), 3);
+}
