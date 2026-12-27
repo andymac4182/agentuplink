@@ -148,7 +148,7 @@ impl Rush {
         let mut handshake = std::pin::pin!(handshake);
         let mut spent = Duration::ZERO;
         let done = std::future::poll_fn(|context| {
-            let started = Instant::now();
+            let started = std::time::Instant::now();
             let done = handshake.as_mut().poll(context);
             spent += started.elapsed();
             done
@@ -305,7 +305,7 @@ mod tests {
         assert!(came.elapsed() > Duration::from_millis(400));
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn the_pace_never_falls_far_below_what_the_processor_can_do() {
         let mut rush = Rush::new();
         rush.cores = 4;
@@ -320,22 +320,22 @@ mod tests {
             rush.learn(800_000);
         }
         assert_eq!(rush.longest(), 2_000_000);
-        // Failed attempts do not teach the pacer.
+        // Whoever fails tells nothing.  The wait for the other side is none.
         let failed: Result<(), ()> = rush.run(async { Err(()) }).await;
         assert!(failed.is_err() && rush.costs.load(Relaxed) == 800_000);
-
-        // Advance during two polls, with a network wait between them.
-        // Only the 200 us of work should count, even on a busy runner.
-        let slow = async {
-            tokio::time::advance(Duration::from_micros(125)).await;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            tokio::time::advance(Duration::from_micros(75)).await;
-            Ok::<_, ()>(())
-        };
-        let start = Instant::now();
-        rush.run(slow).await.unwrap();
-        assert!(start.elapsed() >= Duration::from_millis(20));
-        assert_eq!(rush.costs.load(Relaxed), 200_000);
+        // A busy computer may interrupt one, and the quickest counts.  Were the
+        // wait counted, none would be quick enough.
+        for _ in 0..50 {
+            let slow = async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok::<_, ()>(())
+            };
+            rush.run(slow).await.unwrap();
+            if rush.costs.load(Relaxed) < 800_000 {
+                return;
+            }
+        }
+        panic!("the wait for the other side is counted");
     }
 
     #[tokio::test(start_paused = true)]

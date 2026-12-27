@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T15:38:35+10:00
+Last updated: 2026-12-27T16:48:16+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5777,3 +5777,6 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T15:19:45+10:00 | PERF-04 | Wake queued peer opens when a transport ends | A held stream exhausted capacity in real H2 and H3 regressions. Both queued requests previously slept past terminal close. Observe driver end only on contention, preserve the first FIFO wait, and leave drain permits untouched. Mesh and transport suites passed 286 tests with 6 ignored. The caller future stayed 4480 bytes. |
 | 2026-12-27T15:34:11+10:00 | PERF-04 | Measure polling cost against the pacing clock | The Linux tunnel-rush assertion on fdbfbd9a uses a wall-clock upper bound sensitive to preemption. The test now supplies 125 and 75 microseconds of poll work around a 20 millisecond wait, then asserts exactly 200 microseconds learned. All 7 tests and strict Clippy passed. No change to limits or cost formula. |
 | 2026-12-27T15:38:35+10:00 | PERF-04 | Wake parked checkouts during graceful GOAWAY | H2 and H3 opens previously waited past a graceful stop while the last stream permit stayed held. Subscribe only on contention. Inspect H2 after subscribing and on pending driver polls with watchers. Both protocols finished admitted bodies and refused queued and late opens. 96 repeated checks, 288 transport and mesh tests, 6 ignored, strict Clippy. Keep the primary reachability hint unchanged. |
+| 2026-12-27T15:18:41+10:00 | M6-C924 | test repaired | Run 52059833658 on `fdbfbd9a` failed in the Linux Rust job: `the_pace_never_falls_far_below_what_the_processor_can_do` let one handshake take at most 0.8 ms, and the computer interrupted it. The test now goes by the quickest of up to 50, as the relay does. With the wait for the other side counted on purpose it still fails. On a loaded Linux runner the old test failed 8 times in 28,984 runs and the new one 0 times in 28,928 (run 52063133774). The pacing itself is unchanged. |
+| 2026-12-27T16:30:56+10:00 | E2EE-12 | re-verified | Run 52059833658, the push run on main of `fdbfbd9a`, passed all 23 jobs: 21 at the first try, and at the second Rust on Linux (the pacing test of the row above) and E1 napi on macOS, which had got no machine. Its pre-release is published (run 52066184786). |
+| 2026-12-27T16:48:16+10:00 | PERF-04 | pacing follow-up | Kept the pacing fix and real-time regression from 1f6a49b4 in place of the local paused-clock experiment. No duplicate test or production clock change. |
