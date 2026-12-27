@@ -430,7 +430,9 @@ impl Link {
         let until = Instant::now() + ANSWER;
         let there = async {
             let destination = self.destination.clone();
-            let connection = peer.client.connect(destination).await.ok()?;
+            // What the calls take, so that they stay where they are answered
+            // when only the other one stops getting through.
+            let connection = peer.client.connect_for_call(destination).await.ok()?;
             let mut opening = false;
             let answer = peer.ask_health(&connection, &self.target, until, &mut opening, true);
             answer.await.ok().flatten()
