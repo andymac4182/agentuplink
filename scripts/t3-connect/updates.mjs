@@ -20,7 +20,7 @@ import { Cluster } from "./cluster.mjs";
 import { delay, T3Host, until } from "./host.mjs";
 import { OpenApp } from "./open-app.mjs";
 import { Stack } from "./stack.mjs";
-import { longestSilence } from "./update-gaps.mjs";
+import { longestSilence, reconnectContext } from "./update-gaps.mjs";
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -101,7 +101,9 @@ const stack = values.cluster
   ? new Cluster({ program: path.resolve(values.cluster), redis: redisUrl, binaries: connector })
   : new Stack({ directory, binaries: connector, redis: redisUrl, cloudfront: true, relay });
 if (!values.cluster) stack.program = from;
-stack.held = values.held;
+const context = reconnectContext(values);
+stack.held = context.heldByTestListener;
+console.log(stack.held ? "Reconnect with a synthetic listener holding requests" : "Reconnect without a holding listener");
 const silence = ({ silent }) => (silent.lowerBound ? "≥" : "") + silent.seconds;
 const watched = [];
 const host = new T3Host({ t3code, stack, directory: path.join(directory, "home") });
@@ -138,7 +140,7 @@ try {
     await delay(3_000);
     await until("both apps are connected", 120, () => watched.every((it) => it.phase() === "connected"));
     await delay(8_000);
-    told.push({ to: name, away: 0, servedAfter: 0, apps: watched.map((it) => it.since(stopped)) });
+    told.push({ ...context, to: name, away: 0, servedAfter: 0, apps: watched.map((it) => it.since(stopped)) });
     fs.writeFileSync(result, JSON.stringify(told, null, 1));
     console.log(`${name}: ${told.at(-1).apps.map((it) => `${it.app} ${it.connectedAgain} s, silent page ${silence(it.page)} terminal ${silence(it.terminal)}`).join("; ")}`);
   };
@@ -164,6 +166,7 @@ try {
       await until("both apps are connected", 120, () => watched.every((it) => it.phase() === "connected" && it.said.findLast(({ phase }) => phase).at > stopped));
       await delay(8_000);
       const update = {
+        ...context,
         to: path.basename(program),
         away,
         stopTook: (ended - stopped) / 1000,

@@ -130,6 +130,10 @@ pub struct Machines {
     /// network, because the secret goes there in the clear.  Without it a
     /// machine can join, and no app can ask for one.
     pub manager: Option<SocketAddr>,
+    /// Check that T3 Code answers through the tunnel before asking a cloud
+    /// machine for a credential. This is local to the relay.
+    #[serde(default)]
+    pub wait_for_ready: bool,
 }
 
 impl Machines {
@@ -185,7 +189,7 @@ impl HttpForward {
     /// What requests leave of the streams a device takes.
     const IDLE_CONNECTIONS: RangeInclusive<usize> = 0..=16;
     /// An app gives its connection up after about as long.
-    const DEVICE_RETURN: RangeInclusive<u64> = 0..=10;
+    pub(crate) const DEVICE_RETURN: RangeInclusive<u64> = 0..=10;
 
     fn validate(&self) -> Result<(), ConfigError> {
         if !Self::OPEN_TIMEOUT.contains(&self.open_timeout_seconds) {
@@ -445,6 +449,18 @@ mod tests {
             "domain = \"t3.example.com\"\nstate_dir = \"/s\"\n{extra}"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn waiting_for_a_cloud_machine_is_opt_in() {
+        let table = "[machines]\nsecret_file = '/s/machines'";
+        assert!(!config(table).machines.unwrap().wait_for_ready);
+        assert!(
+            config(&format!("{table}\nwait_for_ready = true"))
+                .machines
+                .unwrap()
+                .wait_for_ready
+        );
     }
 
     #[test]

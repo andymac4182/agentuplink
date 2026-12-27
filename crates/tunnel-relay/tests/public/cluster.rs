@@ -305,6 +305,120 @@ impl Relays {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_remote_control_owner_does_not_wake_a_returning_device() {
+    use crate::links::{App, WEB_SCOPES};
+    use crate::support::proxy_connection;
+    use tokio::{net::TcpListener, time::timeout};
+
+    let mut deployment = Deployment::direct(OWN_LISTENERS).await;
+    deployment
+        .config
+        .public
+        .as_mut()
+        .unwrap()
+        .http_forward
+        .device_return_seconds = 10;
+    deployment.add("home", "").await;
+    let pair = Relays::start(&mut deployment, 2).await;
+    deployment.until_status("home", StatusCode::OK).await;
+    deployment.proxy = start_proxy(vec![pair.addresses[0].port()]).await;
+    let home = deployment.tenant("home");
+    let session = home.session("ann").await;
+    let app = App::sign_in(&home, &session, "t3-web", WEB_SCOPES).await;
+    let host = Host::start(&home.relay_url).await;
+    let linked = link(&home, &session, &host).await;
+    let here = connector(&home, &linked);
+    here.ready().await;
+    here.stop().await;
+    timeout(Duration::from_secs(3), async {
+        while !pair.relays[0]
+            .1
+            .snapshot()
+            .await
+            .unwrap()
+            .sessions
+            .is_empty()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the ingress observed departure");
+
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    deployment.proxy = format!("http://{}", proxy.local_addr().unwrap());
+    let home = deployment.tenant("home");
+    let running = connector(&home, &linked);
+    let port = pair.addresses[1].port();
+    let owner = &pair.relays[1].1;
+    // Bootstrap and control run normally. The next socket is the data
+    // attachment, which can be delayed independently of the owner claim.
+    let (data, session) = timeout(Duration::from_secs(5), async {
+        loop {
+            let (client, _) = proxy.accept().await.unwrap();
+            if let Some(session) = owner.snapshot().await.unwrap().sessions.into_iter().next() {
+                break (client, session);
+            }
+            tokio::spawn(proxy_connection(client, port));
+        }
+    })
+    .await
+    .expect("control established and data requested");
+    assert_eq!(session.attached_sockets, 1);
+    let (_, store) = deployment.shared().await;
+    let node = &nodes(2)[1];
+    let process = tunnel_public::process_name(node, &boot(node));
+    let key = store.key(
+        "http-ready",
+        &[&process, &session.tenant_id, &session.device_id],
+    );
+    let mut redis = deployment.plain_redis().await;
+    let stale = format!("SET {key} {}:previous EX 10\r\n", session.epoch);
+    redis.write_all(stale.as_bytes()).await.unwrap();
+    let mut line = String::new();
+    tokio::io::BufReader::new(redis)
+        .read_line(&mut line)
+        .await
+        .unwrap();
+    assert_eq!(line, "+OK\r\n");
+    let mut reads = deployment.watch_redis(&key).await;
+    let path = format!("/v1/environments/{ENVIRONMENT_ID}/connect");
+    {
+        let answer = app.call(&home, "POST", &path, json!({}));
+        tokio::pin!(answer);
+        // The second read proves that the first routing hint and the stale
+        // readiness record did not end this wait.
+        let twice = async {
+            for _ in 0..2 {
+                while !reads.recv().await.unwrap().contains("\"GET\"") {}
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = &mut answer => panic!("woke before the data socket"),
+            checked = timeout(Duration::from_secs(4), twice) => checked.expect("two checks"),
+        }
+        assert_eq!(*host.calls.borrow(), (0, 0));
+        assert_eq!(
+            owner.snapshot().await.unwrap().sessions[0].attached_sockets,
+            1
+        );
+        tokio::spawn(proxy_connection(data, port));
+        running.ready().await;
+        let response = timeout(Duration::from_secs(3), answer)
+            .await
+            .expect("ready before the return deadline");
+        assert_eq!(response.ok()["credential"], "minted");
+    }
+    assert_eq!(*host.calls.borrow(), (0, 1));
+    running.stop().await;
+    host.stop();
+    pair.stop().await;
+    deployment.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn a_host_on_one_relay_is_reached_through_another() {
     let mut deployment = Deployment::direct(OWN_LISTENERS).await;
     deployment.add("home", "").await;

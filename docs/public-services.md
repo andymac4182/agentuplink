@@ -480,22 +480,40 @@ request until the device is there.
   more is refused as without the setting. A request that waits holds its
   connection and none of the places under [Shares](#shares).
 
-Only a WebSocket opening with no request body is eligible. A device becomes
-eligible for a later return once its first data socket is ready. Failed joins
-and replacement sockets do not restart the clock. The relay remembers at most
-`max_devices` recent departures and as many devices seen during startup. When
-the startup list fills, only known recent departures can make a request wait.
+Only a WebSocket opening with no request body is eligible. The relay wakes
+its waiters once it hands the active writer to a socket task. If that handoff
+fails, an activated recovery socket can still wake them. Failed joins and
+replacing an active socket do not restart the clock.
+
+The relay remembers at most `max_devices` recent departures and as many
+devices seen during startup. When the startup list fills, only known recent
+departures can make a request wait. Each device event removes up to 256
+expired records. The deadline applies even before a record is removed.
 
 Stopping the relay or ending a tenant's streams cancels its pending waits.
 Before sending a delayed request, the relay checks the address and access
-again. A credential request also checks that the environment is still linked
-and uses the same eight seconds for the wait and the answer together.
+again. The same device can register a new local port. For a delayed credential
+request the relay also checks the client grant, sign-out, device enrollment,
+account, machine, link and key again before signing one mint request.
 
-In a cluster each relay knows only the devices it lost itself. Requests waiting
-for the same device share a check for another owner once a second. An app
-cannot wait at a relay that is not running yet. After a restart T3 Code's first
-request usually finds nobody listening. The setting helps once a listener can
-accept the request.
+A T3 Connect request has up to five seconds from API entry for readiness, even
+if the device return setting is longer. When the separate [cloud machine
+check](cloud-machines.md#opening-a-machine-during-startup) is enabled, the
+return wait uses at most the first four seconds of those five. That leaves
+time for signed health even if a peer report never arrives. The next three
+seconds cover access checks and the single mint. A lost mint reply is
+ambiguous and the relay does not repeat the request. Status and ordinary
+connections keep their own answer timeouts.
+
+In a cluster each relay remembers its own recent departures. Concurrent
+waiters share a lookup, with a second between unsuccessful checks while the
+lookup stays active. Taking over a cancelled lookup can start one sooner.
+Ownership alone cannot wake them. A relay with returning enabled reports a
+successful data handoff for the same tenant, device, process, epoch and
+session. One bounded writer holds up to 1,024 reports and a Redis record
+lasts at most ten seconds. A stale or missing record, an older peer or a full
+queue leaves the wait on its existing deadline. Routing and admission still
+check ownership. A request cannot wait at a relay that is not listening yet.
 
 `tunnel_relay_public_edge_total{outcome="device_waited_for"}` counts the
 requests whose device came. An older relay refuses a file with this setting, so

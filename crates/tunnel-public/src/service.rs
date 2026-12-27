@@ -222,6 +222,10 @@ impl Service {
         if let Some(cluster) = cluster {
             // Before a device can connect here.
             cluster.say().await.map_err(StartError::Redis)?;
+            if let Some(returning) = &shared.relay.returning {
+                let reports = returning.reports();
+                tasks.spawn(until(&stop, cluster.clone().announce(reports)));
+            }
             tasks.spawn(until(&stop, cluster.keep_saying()));
         }
         let (revision, left_out) = registry.refresh().await.map_err(|error| match error {
@@ -954,7 +958,7 @@ impl Front {
         request: Request<Body>,
     ) -> Response {
         // An unknown name and a device that is away look the same.
-        let address = match tenant.address(name).await {
+        let mut address = match tenant.address(name).await {
             Ok(Some(address)) => address,
             Ok(None) => return unavailable(TunnelError::Down),
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -977,7 +981,9 @@ impl Front {
                     // The name may now lead elsewhere, or access may have
                     // changed. Never transfer a held opening to a new address.
                     match tenant.address(name).await {
-                        Ok(Some(current)) if current == address => {}
+                        Ok(Some(current)) if crate::edge::same_destination(&address, &current) => {
+                            address = current;
+                        }
                         Ok(_) => return unavailable(TunnelError::Down),
                         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
                     }

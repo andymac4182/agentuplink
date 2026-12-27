@@ -316,7 +316,7 @@ pub fn is_consent(answer: &Answer) -> bool {
 }
 
 /// The first passkey `people` names.
-fn first_passkey(people: &str) -> &str {
+pub(super) fn first_passkey(people: &str) -> &str {
     let after = people.split("passkey ").nth(1).expect("a passkey");
     after.split_whitespace().next().expect("an id")
 }

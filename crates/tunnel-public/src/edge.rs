@@ -33,6 +33,7 @@ use hyper_util::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
+use tunnel_catalog::PublicAddress;
 use tunnel_connector::TunnelIo;
 use tunnel_http_bridge::{DEFAULT_DEADLINE, PASSED_ERROR};
 use uuid::Uuid;
@@ -54,6 +55,15 @@ const REQUEST_ID: [&str; 2] = ["x-agent-uplink-request", "x-t3-relay-request"];
 /// On an answer the relay gives in a service's place, and only there.  Named
 /// twice for the same reason.
 const ERROR: [&str; 2] = ["agent-uplink-error", "x-t3-relay-error"];
+
+/// A device may re-register a dynamically chosen port on return. A held
+/// request must still be for exactly the same address in every other respect.
+#[must_use]
+pub fn same_destination(original: &PublicAddress, current: &PublicAddress) -> bool {
+    let mut expected = original.clone();
+    expected.origin_port = current.origin_port;
+    expected == *current
+}
 
 /// Say that a request came through a public address.  Without a usable `id` it
 /// still says so.
@@ -813,6 +823,40 @@ impl tokio::io::AsyncWrite for TunnelConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_opening_allows_only_a_fresh_port_on_its_original_address() {
+        use tunnel_catalog::AddressAccess;
+        let original = PublicAddress {
+            tenant_id: Uuid::new_v4(),
+            device_id: Uuid::new_v4(),
+            name: "machine".into(),
+            account: "ann".into(),
+            origin_host: "127.0.0.1".into(),
+            origin_port: 8000,
+            access: AddressAccess::Service,
+            hold: String::new(),
+            generation: 1,
+        };
+        let mut fresh = original.clone();
+        fresh.origin_port = 8001;
+        assert!(same_destination(&original, &fresh));
+        let replacements: [fn(&mut PublicAddress); 8] = [
+            |a| a.tenant_id = Uuid::new_v4(),
+            |a| a.device_id = Uuid::new_v4(),
+            |a| a.name = "other".into(),
+            |a| a.account = "bob".into(),
+            |a| a.origin_host = "::1".into(),
+            |a| a.access = AddressAccess::Members,
+            |a| a.hold = "/hooks".into(),
+            |a| a.generation += 1,
+        ];
+        for change in replacements {
+            let mut replaced = fresh.clone();
+            change(&mut replaced);
+            assert!(!same_destination(&original, &replaced));
+        }
+    }
 
     #[test]
     fn only_a_reused_connection_without_an_answer_allows_a_repeat() {

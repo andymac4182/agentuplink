@@ -1,3 +1,9 @@
+// A listener in front of a stopped relay is a synthetic fixture. The cluster
+// runner never installs it. Keep that distinction in every saved result.
+export function reconnectContext({ held, cluster }) {
+  return { measurement: "reconnect", heldByTestListener: Boolean(held && !cluster) };
+}
+
 // Longest observed silence, including the two edges of a sample window.
 // A gap without a success on both sides is only a lower bound.
 export function longestSilence(samples, start, stop, end) {

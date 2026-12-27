@@ -272,6 +272,9 @@ async fn an_apps_requests_go_to_the_manager_with_who_asks() {
     std::fs::remove_file(file).expect("remove");
 }
 
+#[path = "first_open.rs"]
+mod first_open;
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn the_manager_hears_of_a_machine_and_ends_its_link() {

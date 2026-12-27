@@ -690,7 +690,7 @@ impl Tunnels {
             let Some(cluster) = &self.relay.cluster else {
                 return std::future::pending().await;
             };
-            while !cluster.has_elsewhere(self.tenant, device_id).await {
+            while !cluster.ready_elsewhere(self.tenant, device_id).await {
                 tokio::time::sleep(LOOK_ELSEWHERE).await;
             }
         };

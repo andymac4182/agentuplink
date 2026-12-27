@@ -28,6 +28,7 @@ use chrono::Utc;
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri, header, request::Parts};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use tokio::time::Instant;
 use tunnel_public::{
     identity::AccessError,
     managed::{self, Enrollment},
@@ -135,11 +136,27 @@ impl FromRequestParts<Arc<App>> for User {
 /// A client that proved it holds the key its access token is bound to.
 pub(crate) struct Client {
     pub(crate) user_id: String,
-    thumbprint: String,
+    pub(crate) thumbprint: String,
+    client_id: String,
+    issued_at: i64,
+    pub(crate) expires_at: i64,
     scopes: Vec<String>,
 }
 
 impl Client {
+    /// Check the mutable parts of admission again after waiting for a machine.
+    /// The proof was spent at admission and must never be presented twice.
+    pub(crate) async fn check_access(&self, app: &App) -> Result<(), ApiError> {
+        if !app
+            .identity
+            .is_allowed_since(&self.user_id, self.issued_at)
+            .await?
+        {
+            return Err(ApiError::Auth(AuthReason::NotAuthorized));
+        }
+        require_managed(app, &self.client_id, &self.thumbprint).await
+    }
+
     pub(crate) fn require(&self, scope: &str) -> Result<(), ApiError> {
         if self.scopes.iter().any(|granted| granted == scope) {
             Ok(())
@@ -169,19 +186,16 @@ impl FromRequestParts<Arc<App>> for Client {
             Some((&claims.cnf.jkt, token)),
         )
         .await?;
-        // The token was allowed when it was issued; the operator may have
-        // put the user out since.
-        let allowed = app.identity.is_allowed_since(&claims.sub, claims.iat).await;
-        if !allowed.map_err(ApiError::from)? {
-            return Err(ApiError::Auth(AuthReason::NotAuthorized).into());
-        }
-        // Asked every time: the operator may have removed the device since.
-        require_managed(app, &claims.client_id, &verified.thumbprint).await?;
-        Ok(Self {
+        let client = Self {
             user_id: claims.sub,
             thumbprint: verified.thumbprint,
+            client_id: claims.client_id,
+            issued_at: claims.iat,
+            expires_at: claims.exp,
             scopes: claims.scope.split(' ').map(str::to_owned).collect(),
-        })
+        };
+        client.check_access(app).await?;
+        Ok(client)
     }
 }
 
@@ -393,25 +407,31 @@ async fn trace(mut request: Request<Body>, next: Next) -> Response {
     response
 }
 
-async fn finish(request: Request<Body>, next: Next) -> Response {
-    finish_within(DEADLINE, request, next).await
+async fn finish(mut request: Request<Body>, next: Next) -> Response {
+    let deadline = Instant::now() + DEADLINE;
+    // Start before extraction, including authentication and the request body.
+    request
+        .extensions_mut()
+        .insert(environment::ConnectBudget::until(deadline - SPARE));
+    finish_by(deadline, request, next).await
 }
 
 /// As [`finish`], for requests that the machine manager answers in its time.
 pub(crate) async fn finish_machines(request: Request<Body>, next: Next) -> Response {
     // Its own limit comes first, and says what did not answer.
-    finish_within(tunnel_public::machines::DEADLINE + SPARE, request, next).await
+    let deadline = Instant::now() + tunnel_public::machines::DEADLINE + SPARE;
+    finish_by(deadline, request, next).await
 }
 
 /// CORS, the deadline, and headers every answer has.
-async fn finish_within(deadline: Duration, request: Request<Body>, next: Next) -> Response {
+async fn finish_by(deadline: Instant, request: Request<Body>, next: Next) -> Response {
     let preflight = request.method() == Method::OPTIONS;
     let wants_dpop = request.headers().contains_key("dpop")
         || authorization(request.headers(), "dpop").is_some();
     let mut response = if preflight {
         StatusCode::NO_CONTENT.into_response()
     } else {
-        tokio::time::timeout(deadline, next.run(request))
+        tokio::time::timeout_at(deadline, next.run(request))
             .await
             .unwrap_or_else(|_| {
                 (
@@ -740,6 +760,7 @@ async fn link_t3chat(_: User) -> Failure {
 
 async fn connect(
     State(app): AppState,
+    Extension(budget): Extension<environment::ConnectBudget>,
     client: Client,
     Path(environment_id): Path<String>,
     Payload(request): Payload<ConnectRequest>,
@@ -755,10 +776,10 @@ async fn connect(
     Ok(Json(
         environment::connect(
             &app,
-            &client.user_id,
+            &client,
+            budget,
             &environment_id,
             request.device_id.map(String::from),
-            &client.thumbprint,
         )
         .await?,
     ))

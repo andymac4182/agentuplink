@@ -22,12 +22,12 @@
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
 use tokio::{
-    sync::{OnceCell, watch},
+    sync::{OnceCell, mpsc, watch},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -39,6 +39,9 @@ use crate::tunnels::TunnelError;
 const WAITING: usize = 1_024;
 const PER_TENANT: usize = 512;
 const PER_DEVICE: usize = 16;
+/// Device events run on the relay actor. Expiry checks must not turn a
+/// single event into a scan of every device lost during an outage.
+const HISTORY_BATCH: usize = 256;
 
 /// A device of a tenant's.
 type Device = (Uuid, Uuid);
@@ -50,6 +53,17 @@ pub struct Returning {
     max_devices: usize,
     started: Instant,
     state: watch::Sender<State>,
+    /// One bounded writer per cluster member, never a Redis call on the actor.
+    reports: OnceLock<mpsc::Sender<Ready>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Ready {
+    pub tenant: Uuid,
+    pub device: Uuid,
+    pub epoch: u64,
+    pub session_id: String,
+    pub arrived: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -81,9 +95,13 @@ impl State {
     }
 
     fn forget_older(&mut self, than: Option<Instant>, max_devices: usize) {
-        while let Some(&(at, device)) = self.order.first()
-            && (self.order.len() > max_devices || than.is_some_and(|than| at <= than))
-        {
+        for _ in 0..HISTORY_BATCH {
+            let Some(&(at, device)) = self.order.first() else {
+                break;
+            };
+            if self.order.len() <= max_devices && than.is_none_or(|than| at > than) {
+                break;
+            }
             self.order.pop_first();
             self.left.remove(&device);
         }
@@ -102,6 +120,7 @@ impl Returning {
                 max_devices,
                 started: Instant::now(),
                 state: watch::Sender::default(),
+                reports: OnceLock::new(),
             })
         })
     }
@@ -125,10 +144,35 @@ impl Returning {
         self.change(|state| {
             let now = Instant::now();
             state.remove_departure(device);
+            // Evict before insertion so equal clock readings can never
+            // displace the new departure in favour of an older one.
+            state.forget_older(now.checked_sub(self.limit), self.max_devices - 1);
             state.left.insert(device, now);
             state.order.insert((now, device));
-            state.forget_older(now.checked_sub(self.limit), self.max_devices);
         });
+    }
+
+    pub(crate) fn reports(&self) -> mpsc::Receiver<Ready> {
+        let (tx, rx) = mpsc::channel(WAITING);
+        let _ = self.reports.set(tx);
+        rx
+    }
+
+    /// Only a successful active data handoff can notify other relays. A full
+    /// writer queue leaves them on their ordinary bounded wait.
+    pub fn came_on(&self, tenant: Uuid, device: Uuid, epoch: u64, session_id: &str) {
+        self.came(tenant, device);
+        if let Some(reports) = self.reports.get()
+            && let Ok(permit) = reports.try_reserve()
+        {
+            permit.send(Ready {
+                tenant,
+                device,
+                epoch,
+                session_id: session_id.to_owned(),
+                arrived: Instant::now(),
+            });
+        }
     }
 
     /// A device can be called here.
@@ -277,6 +321,35 @@ mod tests {
         returning
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn local_waiters_survive_a_full_or_closed_peer_report_queue() {
+        let returning = settled().await;
+        let tenant = Uuid::new_v4();
+        let device = Uuid::new_v4();
+        let mut reports = returning.reports();
+        for epoch in 1..=WAITING {
+            returning.came_on(tenant, device, u64::try_from(epoch).unwrap(), "first");
+        }
+        let wakes = async || {
+            returning.left(tenant, device);
+            let wait = returning.wait_for(tenant, device).unwrap();
+            returning.came_on(tenant, device, 2_000, "current");
+            assert!(wait.is_back().await);
+            drop(wait);
+            assert_eq!(returning.sizes(), (0, 0, 0, 0));
+        };
+        wakes().await;
+        assert_eq!(reports.len(), WAITING);
+        let first = reports.try_recv().unwrap();
+        assert_eq!(
+            (first.tenant, first.device, first.epoch),
+            (tenant, device, 1)
+        );
+        assert_eq!(first.session_id, "first");
+        drop(reports);
+        wakes().await;
+    }
+
     #[test]
     fn nothing_waits_without_the_setting() {
         assert!(Returning::new(Duration::ZERO, WAITING).is_none());
@@ -370,6 +443,37 @@ mod tests {
             (state.seen.len(), state.order.len(), state.left.len()),
             (2, 2, 2)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_departure_survives_an_equal_timestamp_at_capacity() {
+        let returning = Returning::new(LIMIT, 1).unwrap();
+        seconds(60).await;
+        let tenant = Uuid::new_v4();
+        let (old, new) = (Uuid::from_u128(2), Uuid::from_u128(1));
+        returning.left(tenant, old);
+        returning.left(tenant, new);
+        assert!(returning.wait_for(tenant, old).is_none());
+        assert!(returning.wait_for(tenant, new).is_some());
+        assert_eq!(returning.sizes().3, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_expires_in_bounded_batches_without_holding_stale_requests() {
+        let returning = settled().await;
+        let tenant = Uuid::new_v4();
+        let last = Uuid::from_u128(HISTORY_BATCH as u128);
+        for index in 0..=HISTORY_BATCH {
+            returning.left(tenant, Uuid::from_u128(index as u128));
+        }
+        seconds(5).await;
+        let other = Uuid::from_u128(u128::MAX);
+        returning.came(tenant, other);
+        assert_eq!(returning.sizes().3, 1);
+        assert!(returning.state.borrow().left.contains_key(&(tenant, last)));
+        assert!(returning.wait_for(tenant, last).is_none());
+        returning.came(tenant, other);
+        assert_eq!(returning.sizes().3, 0);
     }
 
     #[tokio::test(start_paused = true)]

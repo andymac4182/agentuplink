@@ -120,6 +120,48 @@ person's list. It tries for a day.
 Whoever has the secret can add a machine to any account of the relay. Keep it as you keep
 the relay's own keys.
 
+### Opening a machine during startup
+
+The manager gets the environment ID when the relay accepts the machine's pass.
+The account list shows the link a little later. The machine still has to start
+its connector and serve T3 Code. An immediate Open can therefore find the link
+and get `environment_endpoint_unavailable` on the first credential request.
+
+To check readiness on an individual relay, set `wait_for_ready = true` under
+`[public.machines]` in its local configuration. The setting defaults to false.
+It applies to cloud machine links of tenants with `[machines]` only. Each such
+connect asks the linked host for a signed health response first. Only a tunnel
+that is down or an unreachable origin permits another health check. The relay
+checks immediately, then at most 19 more times at 250 ms intervals. An invalid
+answer, a timeout, cancellation or an HTTP error ends the check. No descriptor
+is returned to the caller.
+
+Before asking for one credential, the relay checks that the link, device and
+client access still hold. A port change on that device is allowed. The clock
+starts at API entry, including admission, body reading and the initial lookup.
+All readiness work must finish before five seconds. The relay reserves the
+next three seconds for checking access, signing and getting the mint reply.
+The API has a ninth second to return its answer. A reply at a cutoff is late.
+Ordinary connects and status retain their per-call timeouts.
+
+If the host goes away after it answered, the mint can still fail. The relay
+does not replay it. A lost reply leaves issuance uncertain, and the app can
+start another connect. The opt-in path adds a signed round trip and access
+checks even for a healthy machine. When [waiting for a returning
+device](public-services.md#apps-that-are-faster-than-their-device) is enabled,
+the relay allows that wait up to four of the five readiness seconds. The
+cloud check remains independent and can cover a new machine on a relay
+that has been running for a long time.
+
+The loopback test requires an isolated Redis primary in
+`TUNNEL_CATALOG_REDIS_URL`. Each run covers cloud checking both off and on.
+Run both commands to cover all four settings.
+
+```sh
+cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open:: --test-threads=1
+T3_CONNECT_TEST_DEVICE_RETURN=1 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open:: --test-threads=1
+```
+
 ## Its repository
 
 A machine fetches the repository it was asked for into `/workspace`, once, switches to the

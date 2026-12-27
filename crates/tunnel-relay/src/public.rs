@@ -35,7 +35,7 @@ use crate::{
     HTTP_OPEN_SMALL_256_PENDING_PER_OWNER, HTTP_OPEN_SMALL_256_STREAMS, HttpForwardExport,
     HttpForwardExports, HttpOpenProfile, PeerRuntime, Relay, RelayLimits, RelayOptions,
     RunningRelay, ServeConfig,
-    actor::Comings,
+    actor::{Comings, SessionKey},
     config::PublicEdge,
     health::ReadinessChecks,
     http,
@@ -127,13 +127,31 @@ impl Whereabouts for Owners {
             (!route.is_local()).then(|| process_name(route.node_id(), route.boot_id()))
         })
     }
+
+    fn remote_owner(
+        &self,
+        tenant: Uuid,
+        device: Uuid,
+    ) -> BoxFuture<'_, Option<tunnel_catalog::OwnerToken>> {
+        Box::pin(async move {
+            let scope = OwnerScope::new(tenant, device);
+            // A cached route can still point to the ready predecessor.
+            let route = self.0.resolve_fresh(scope, Utc::now()).await.ok()?;
+            (!route.is_local()).then(|| route.owner_token().clone())
+        })
+    }
 }
 
 struct Returns(Arc<Returning>);
 
 impl Comings for Returns {
-    fn came(&self, tenant_id: Uuid, device_id: Uuid) {
-        self.0.came(tenant_id, device_id);
+    fn came(&self, session: &SessionKey) {
+        self.0.came_on(
+            session.tenant_id,
+            session.device_id,
+            session.epoch,
+            &session.session_id,
+        );
     }
 
     fn left(&self, tenant_id: Uuid, device_id: Uuid) {
