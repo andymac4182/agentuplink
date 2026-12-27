@@ -5273,9 +5273,7 @@ fn peer_control_ping_ticker(peer_idle_timeout: Duration) -> tokio::time::Interva
     let period = DEVICE_CONTROL_PING_INTERVAL
         .min(peer_idle_timeout / 3)
         .max(Duration::from_nanos(1));
-    let mut pings = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-    pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    pings
+    pings_together(period)
 }
 
 async fn handle_peer_device_data(
@@ -6061,13 +6059,30 @@ fn data_keepalive_ticker() -> tokio::time::Interval {
 }
 
 /// The relay's Ping schedule on one device control socket: the first Ping one
-/// interval after admission, and a late tick is delayed rather than burst.
+/// interval after admission, or up to [`TOGETHER`] sooner.
 fn control_ping_ticker() -> tokio::time::Interval {
-    let mut pings = tokio::time::interval_at(
-        tokio::time::Instant::now() + DEVICE_CONTROL_PING_INTERVAL,
-        DEVICE_CONTROL_PING_INTERVAL,
-    );
-    pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    pings_together(DEVICE_CONTROL_PING_INTERVAL)
+}
+
+/// Pings are sent in rounds this far apart.
+const TOGETHER: Duration = Duration::from_millis(50);
+
+/// A Ping every `period`, at the same moments as the other sockets of this
+/// relay whose turn is near.
+///
+/// An idle relay does little but send Pings and read Pongs.  One at a time,
+/// each of them wakes a thread that has just gone to sleep, which costs more
+/// than the message; in rounds one waking serves many sockets, and the Pongs
+/// come back together too.  A late round is skipped, not repeated, so that a
+/// socket keeps its round.
+fn pings_together(period: Duration) -> tokio::time::Interval {
+    static ROUNDS: std::sync::LazyLock<tokio::time::Instant> =
+        std::sync::LazyLock::new(tokio::time::Instant::now);
+    let first = tokio::time::Instant::now() + period;
+    let past_round = (first - *ROUNDS).as_nanos() % TOGETHER.min(period).as_nanos();
+    let past_round = Duration::from_nanos(u64::try_from(past_round).unwrap_or(0));
+    let mut pings = tokio::time::interval_at(first - past_round, period);
+    pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     pings
 }
 
@@ -7320,6 +7335,37 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn sockets_admitted_one_by_one_are_pinged_together() {
+        use super::{DEVICE_CONTROL_PING_INTERVAL, TOGETHER, control_ping_ticker};
+        let sockets = 200;
+        let mut pings = Vec::new();
+        for _ in 0..sockets {
+            tokio::time::advance(std::time::Duration::from_micros(700)).await;
+            pings.push((tokio::time::Instant::now(), control_ping_ticker()));
+        }
+        let mut rounds = std::collections::BTreeSet::new();
+        for (admitted, pings) in &mut pings {
+            let first = pings.tick().await;
+            let waited = first - *admitted;
+            assert!(waited <= DEVICE_CONTROL_PING_INTERVAL);
+            assert!(waited > DEVICE_CONTROL_PING_INTERVAL - TOGETHER);
+            rounds.insert(first);
+        }
+        // 140 ms of arrivals.
+        assert!((3..=4).contains(&rounds.len()), "{} rounds", rounds.len());
+
+        // A socket that comes late to its Ping stays in its round.
+        let (_, late) = &mut pings[0];
+        let round = *rounds.first().expect("a round");
+        tokio::time::advance(
+            round + DEVICE_CONTROL_PING_INTERVAL * 5 / 4 - tokio::time::Instant::now(),
+        )
+        .await;
+        late.tick().await;
+        assert_eq!(late.tick().await, round + DEVICE_CONTROL_PING_INTERVAL * 2);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn forwarded_control_pings_then_expires_a_silent_device() {
         use super::{
             ControlLiveness, ForwardedControlEvent, control_ping_ticker,
@@ -7340,10 +7386,9 @@ mod tests {
                 .await,
                 ForwardedControlEvent::Ping,
             ));
-            assert_eq!(
-                tokio::time::Instant::now(),
-                admitted + super::DEVICE_CONTROL_PING_INTERVAL * interval,
-            );
+            let due = admitted + super::DEVICE_CONTROL_PING_INTERVAL * interval;
+            let early = due - tokio::time::Instant::now();
+            assert!(early < super::TOGETHER, "{early:?} before its time");
         }
         assert!(matches!(
             next_forwarded_control_event(
