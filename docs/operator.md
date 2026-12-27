@@ -1938,8 +1938,22 @@ New since 69a34bf1:
 
 | File of the | Take out | What it does |
 | --- | --- | --- |
+| customer | `http_proxy.connect` | Open connections to where a caller says, as far as the device's owner allows (`connect_policies`). |
+| exit node | `connection.follow_network` | Act as soon as this host reaches the relay from another address, as after a change of Wi-Fi network, instead of waiting for silence. |
+| exit node | `connection.tcp_congestion` | How this exit's operating system paces WebSocket and HTTP/2 uploads to the relay: `"system"` (default, whatever the host uses), `"cubic"` or the opt-in `"bbr"`. |
+| exit node | `exports.ID.proxy.connect_allow` | With `options.connect`, what may be opened through this service, such as `tcp:5900` for this device (docs/connect.md). |
+| exit node | `exports.ID.proxy.keep_idle_seconds` | How many seconds an unused connection to the service is kept for the same caller, at most 60; 0 keeps none. |
+| exit node | `exports.ID.proxy.options.connect` | Open connections to where a caller says, as far as the device's owner allows (`connect_policies`). |
+| exit node | `limits.http_open_renew` | Offer to keep a permission offer fresh for 30 seconds after a call, with one small message a second. |
+| relay | `device_follow_network` | Keep up with a device that changes network. |
+| relay | `device_tcp_congestion` | How the relay's operating system paces WebSocket and HTTP/2 replies to exits on the relay's own device listener: `"system"` (default), `"cubic"` or the opt-in `"bbr"`. |
+| relay | `exit_group_list_ms` | How long in milliseconds, `0..=1000`, the relay may choose from what it last read of a group. |
+| relay | `exit_group_move` | Whether a group's call may go to another exit, once, when the way to its exit's relay failed before anything of the request was sent. |
+| relay | `exit_groups` | Which exit of a group a call goes to: `"even"`, all in turn wherever they are, or `"local-first"`, one of this relay unless it is overloaded beside another. |
 | relay | `http_body_zstd_max_busy_percent` | Leave the bodies of new calls plain while this relay's threads are at least this busy, in percent, `1..=100`. |
+| relay | `http_open_renew` | Keep an offer fresh for the exits in use. |
 | relay | `max_waiting_calls` | Calls that may wait up to 2 seconds for one of the relay's own `max_pending_operations` places, `0..=8192`. |
+| relay | `share_exit_between_callers` | Keep places on an exit free for callers with few calls open there. |
 <!-- settings-since: end -->
 
 For any other version run `python3 scripts/settings-since.py COMMIT` in a
