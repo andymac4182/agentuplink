@@ -1159,6 +1159,10 @@ pub struct ServeConfig {
     /// instead of after 30 seconds of silence. Off by default.
     #[serde(default)]
     pub device_follow_network: bool,
+    /// Use rustls's unbuffered interface on the TCP device listener.
+    /// Off by default. This does not affect consumers or QUIC.
+    #[serde(default)]
+    pub device_quiet_tls: bool,
     /// How accepted TCP device sockets start: `"system"` (default) or the
     /// opt-in `"until-loss"`, which keeps a socket of a long link on Reno
     /// until its first confirmed loss. Linux only
@@ -2000,6 +2004,11 @@ impl ServeConfig {
                 "device_masque_congestion requires device_masque = true",
             ));
         }
+        if self.device_quiet_tls && (self.embedded.is_some() || !self.has_own_listeners()) {
+            return Err(ConfigError::Invalid(
+                "device_quiet_tls requires the relay's own device listener",
+            ));
+        }
         if self.device_tcp_slow_start != Mode::System
             && (self.embedded.is_some() || !self.has_own_listeners())
         {
@@ -2388,6 +2397,7 @@ impl ServeConfig {
                 congestion: self.device_tcp_congestion.kernel_name(),
                 strangers_make_room: true,
                 tcp_start: TcpStart::new(self.device_tcp_slow_start),
+                quiet_tls: self.device_quiet_tls,
                 ..tunnel_transport::AcceptedSocketOptions::default()
             },
             http_forward: self
@@ -3217,6 +3227,26 @@ consumer_tls_private_key = "consumer-key.pem"
         ] {
             assert!(cluster(refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn device_quiet_tls_is_opt_in_and_only_for_the_device_listener() {
+        for (setting, enabled) in [
+            ("", false),
+            ("device_quiet_tls = false", false),
+            ("device_quiet_tls = true", true),
+        ] {
+            let config = ServeConfig::parse(&format!("{setting}\n{}", valid_toml())).unwrap();
+            let options = config.listener_options().unwrap();
+            assert_eq!(options.device.quiet_tls, enabled);
+            assert!(!options.consumer.quiet_tls);
+        }
+        let invalid = format!("device_quiet_tls = 1\n{}", valid_toml());
+        assert!(ServeConfig::parse(&invalid).is_err());
+        let embedded = embedded_toml("relay_hostnames = [\"relay.example.test\"]");
+        let error =
+            ServeConfig::parse(&format!("device_quiet_tls = true\n{embedded}")).unwrap_err();
+        assert!(error.to_string().contains("device_quiet_tls"), "{error}");
     }
 
     #[test]

@@ -25,9 +25,10 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
-use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::sync::CancellationToken;
 use tunnel_tcp_start::{StartStream, TcpStart};
+
+use crate::quiet_tls::{TlsAcceptor, TlsStream};
 
 #[cfg(any(target_os = "macos", all(unix, test)))]
 mod loopback;
@@ -191,6 +192,8 @@ pub struct AcceptedSocketOptions {
     /// The default leaves every socket alone. Connections over the limit are
     /// never touched.
     pub tcp_start: TcpStart,
+    /// Keep no TLS read buffer for a connection on which nothing moves.
+    pub quiet_tls: bool,
 }
 
 /// An opt-in callback for an authenticated device connection that negotiated
@@ -207,7 +210,7 @@ pub struct AcceptedSocketOptions {
 /// listener free for handshakes.  Until then the place bounds the connection.
 pub type AuthenticatedH2 = std::sync::Arc<
     dyn Fn(
-            tokio_rustls::server::TlsStream<StartStream>,
+            crate::TlsStream<StartStream>,
             crate::TlsIdentity,
             tokio::sync::OwnedSemaphorePermit,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
@@ -437,7 +440,7 @@ async fn serve_with_listener_options_and_mode(
     if let Some(turnover) = &turnover {
         turnover.validate()?;
     }
-    let acceptor = TlsAcceptor::from(config);
+    let acceptor = TlsAcceptor::new(config, socket_options.quiet_tls);
     let permits = Arc::new(tokio::sync::Semaphore::new(capacity.max_connections));
     let refusals = Arc::new(tokio::sync::Semaphore::new(capacity.refusal_margin));
     let second = Expected::default();
@@ -2414,6 +2417,7 @@ mod tests {
                 stop_accepting: None,
                 congestion: None,
                 tcp_start: TcpStart::default(),
+                quiet_tls: false,
             },
         ));
 
@@ -2470,6 +2474,7 @@ mod tests {
                 stop_accepting: None,
                 congestion: None,
                 tcp_start: TcpStart::default(),
+                quiet_tls: false,
             },
         ));
 
@@ -2538,6 +2543,7 @@ mod tests {
                 stop_accepting: None,
                 congestion: None,
                 tcp_start: TcpStart::default(),
+                quiet_tls: false,
             },
         ));
 
@@ -2607,6 +2613,7 @@ mod tests {
                 stop_accepting: None,
                 congestion: None,
                 tcp_start: TcpStart::default(),
+                quiet_tls: false,
             },
         ));
 

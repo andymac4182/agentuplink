@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T19:05:56+10:00
+Last updated: 2026-12-27T20:05:49+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -1879,6 +1879,12 @@ cargo clippy --locked --all-targets -p tunnel-exit-node -p tunnel-connect -p tun
 cargo fmt --all -- --check
 node --test --test-reporter=spec packages/client/test/adapters/ai-sdk.test.ts
 ```
+
+### Idle connections on the relay
+
+| ID | Task | Status | Owner | Acceptance or evidence | Completed at |
+|---|---|---|---|---|---|
+| AU-IDLE-01 | [ ] Preserve progress and byte order when either half of an opt-in quiet TLS device stream is cancelled. | implemented awaiting verification | codex-shearwater | Adapted `97e5753b` to `9fc1ca3f`. A read could leave a cancelled writer as the only task the socket woke. A failed send after sealing could invite duplicate plaintext or lose the error on a read. Track both waiters only while blocked, advance by actual short writes and keep failures for the writer. [Five scripted checks and config coverage](testing.md#opt-in-idle-tls-on-device-tcp-sockets-au-idle-01) are written, unrun. Require strict Clippy, locked tests, default and opt-in WebSocket and HTTP/2 acceptance, M1/M2/MASQUE and M7 regressions including [EC-042 and EC-045](m7-edge-cases.md#source-section-5-websocket-specific-edge-cases), and separate idle RSS evidence. | — |
 
 ## Updating rules
 
@@ -5818,3 +5824,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T18:42:42+10:00 | REDIS-01 | startup fallback reporting | codex-linnet preserved a nonzero fallback count published before the relay watcher subscribes. Added redis_fallback_before_subscription_is_reported_once for silent zero, one initial report and later updates. Static checks only here. Gull owns execution. |
 | 2026-12-27T18:58:47+10:00 | M6-C980 | focused rerun | macOS arm64, Rust 1.100.1, Redis 8.10.3 on dedicated loopback ports. Joined `5b369fcb` with `3e34f525` as `dccf800e`. Locked library suites with default ticket behavior passed 177 catalog, 1,752 relay and 477 harness tests (13 ignored). The five-second Redis retry was cut off at the 400 ms test deadline. On `d0745402`, workspace format and locked strict all-target Clippy for all three crates passed with and without `relay-local-tickets`. The opt-in relay passed 1,752 library tests. All 145 ignored public tests passed on a dedicated Redis primary. The skipped-generation regression passed. Mixed cases passed 3/3 per release (two directions and a new owner configured with maintenance transport), each requiring two observed active carrier replacements with the same owner token, session, epoch and relay processes. New debug relay `d07454027378e9f11516fe43859e5a1ad6b458e9-local` had default, public, t3-connect, test-hooks and relay-local-tickets features. Official aarch64-apple-darwin release archives `v0.1.0-main.52059833658.fdbfbd9abd6a` and `v0.1.0-main.51887027534.fd4de2bdaca8` matched GitHub SHA-256 and the binaries reported `fdbfbd9abd6a779f6b42b801bba23555c02f4f2b` and `fd4de2bdaca85b379334a7fead687ed94b72e965`. Their release workflows use default relay features (public, t3-connect). No hosted or full acceptance claim. |
 | 2026-12-27T19:05:56+10:00 | M6-C980 | Merlin join rerun | codex-sparrow joined `befa5855` with `c8735d67` as `027ad210` on macOS arm64 with Rust 1.100.1 and dedicated loopback Redis 8.10.3. Workspace format and strict locked all-target Clippy passed across tunnel-relay, tunnel-catalog, tunnel-test-harness, tunnel-transport, mesh-cache, mesh-cache-distributed, mesh-http, mesh-transport, redis-twin and t3-connect. Their locked library suites with default ticket behavior passed 2,805 tests (16 ignored), including 1,755 relay tests. All 20 relay CLI tests passed. With relay-local-tickets, strict Clippy passed for the first three crates, 1,755 relay library tests passed and all 145 ignored public tests passed. The debug relay reported `027ad210032c85dcfae97d77d5f10ac98e305f3e-local`, built with default, public, t3-connect, test-hooks and relay-local-tickets. The skipped-generation guard passed and all three mixed cases passed with each of `v0.1.0-main.52059833658.fdbfbd9abd6a` and `v0.1.0-main.51887027534.fd4de2bdaca8` (same verified binaries as above). Maintenance configuration was exercised without attributing individual reads to a particular client. Additional locked tests passed for redis_commands with the redis feature (7), e1_peer_liveness (16), peer_carriers (43) and peer_stalls (12), five ignored across those suites. Wider acceptance remains open. |
+| 2026-12-27T20:05:49+10:00 | AU-IDLE-01 | new scope and static review | macOS 27.0 arm64, Rust 1.100.1, `9fc1ca3f` plus this change. `cargo --locked fmt --all -- --check`, `git diff --cached --check` and a dry application of the `e25b7849` transport source hunks passed. The device listener defaults to the existing TLS path. No compilation, tests, Redis, fleet measurements or hosted checks in this pass. |

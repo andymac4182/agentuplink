@@ -84,6 +84,38 @@ through HTTP/2 over TCP. The last gate requires three real five-minute
 rotations on each of the two MASQUE carriers while checking echo responses
 and socket counts. Run the WebSocket M2 suite separately.
 
+### Opt-in idle TLS on device TCP sockets (AU-IDLE-01)
+
+The top-level relay setting `device_quiet_tls = true` selects rustls's
+unbuffered interface on the device TCP listener. Omission and `false` use
+`tokio_rustls`. Consumer HTTPS, QUIC and private peers keep their existing
+paths. A relay without its own device listener rejects the opt-in.
+
+The [send tests](../crates/tunnel-transport/src/quiet_tls_send_tests.rs)
+use an in-memory handshake, then explicit polls of a transport with one write
+waker. Exercise both poll orders, cancellation and replacement, reader-driven
+completion, a blocked flush, and a cancelled shutdown. Compare the exact
+bytes after every short send and the message received by the peer. A zero
+write or error after a prefix must persist through the next writer poll.
+A successful buffered write alone says nothing about delivery.
+
+Run the focused checks first. These commands are pending on this branch.
+
+```sh
+cargo test --locked -p tunnel-transport --lib quiet_tls::tests::send::
+cargo test --locked -p tunnel-relay --lib device_quiet_tls_
+cargo test --locked -p tunnel-transport --lib quiet_tls::
+cargo clippy --locked --all-targets -p tunnel-transport -p tunnel-relay -p tunnel-test-harness -- -D warnings
+```
+
+[Configuration checks](../crates/tunnel-relay/src/config.rs) and
+[in-memory TLS checks](../crates/tunnel-transport/src/quiet_tls_tests.rs)
+do not establish device authentication or socket acceptance. Repeat the
+locked workspace checks, M1, M2, MASQUE and M7 acceptance with dedicated
+loopback Redis. Record which runs actually enable the setting. Include
+WebSocket and HTTP/2 device traffic, refusal, close, rotation and stalled
+writes on both settings. Keep resident memory measurements separate.
+
 ## TCP slow-start checks
 
 `tunnel-tcp-start` is the crate behind the opt-in `until-loss` start of long

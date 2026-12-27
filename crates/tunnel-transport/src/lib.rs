@@ -14,6 +14,8 @@ mod peer;
 mod peer_identity;
 mod peer_probe;
 mod peer_silence;
+mod quiet_tls;
+pub use quiet_tls::{QuietTlsStream, TlsStream};
 pub use tunnel_identity::pem;
 mod room;
 mod server;
