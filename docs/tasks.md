@@ -1861,6 +1861,24 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | LOSS-15 | [x] Find out what a sender that shares the link fairly can do when packets are lost. | verified local | Claude | [sending-fairly-with-loss.md](sending-fairly-with-loss.md): between two relays over HTTP/3, 80 and 200 ms, 0 to 3% loss, beside an HTTP/2 link. Small calls on a connection of their own were as quick as with no download. `quinn-proto` never takes back a slowdown that was a false alarm: with 1% late packets it fell to 0.2 of 12 MB/s, and got 2.1 with the undo. Not slowing down while nothing queues carried 30 to 70 times as much with 1 to 3% loss, but took a line that caps the speed by dropping, so it isn't ready. A lab trial of one to three rounds; nothing of it is built in. | 2026-12-27T07:48:37+10:00 |
 | LOSS-09 | [ ] Let no exit that has served leave for good because its place is taken. | implemented awaiting verification | Claude | **Found:** with 20,000 exits that moved at once and `follow_network` off, 171 ended for good, and 5 in a second run, all as `OWNER_BUSY`. The minute in which that is read as the exit's own old session ran from the end of that session, and one wait between attempts can be as long, so the first refusal of all could be the last. **Now** the minute runs from the first refusal, and after it a device that has served in this process asks less often instead of leaving, as after a violation (M6-C895): how long it was refused cannot tell another connector from a relay that is slow to let go (`the_first_refusal_after_a_long_outage_does_not_end_an_exit`, `owner_busy_never_ends_a_device_that_has_served`). A second connector that never had a session still ends with exit `7`. **Changed for operators:** two machines with one credential no longer end one of them if both have served. **What was behind it:** with this change and no other, none of 20,000 left, but 64 stayed refused for the three minutes that were watched. All used HTTP/2 or HTTP/3. Their connection had ended just as the relay admitted them, the answer was never read, and the relay renewed a session that nobody could end. M6-C894 ends such a session. On main with that fix all 20,000 came back, the last after 161 s. **Open:** a refusal that says whether the owner is alive, which Codex suggests and which needs an addition to the protocol. | — |
 
+## Switchyard connection and adapter checks
+
+| ID | Task | Status | Owner | Acceptance or evidence | Completed at |
+|---|---|---|---|---|---|
+| AU-HEALTH-01 | [ ] Check exit registration and candidate cancellation, WebSocket and capsule shutdown, tenant drains, peer forwarding, adapter cancellation, response framing and upload reservations. | implemented awaiting verification | codex-martin | Local component results below. Workspace checks and full networking acceptance remain open. | — |
+
+On macOS arm64 at `f85eba7e`, Rust 1.100.1 and Node 26.15.1, 14 focused Rust tests and 21 AI SDK tests passed.
+Workspace formatting and strict all-targets Clippy for the eight named crates passed.
+The socket fixtures used loopback. These checks did not cover Redis, the full
+real-socket acceptance harness, desktop control, hosted CI or deployment.
+
+```sh
+cargo test --locked --lib -p tunnel-exit-node -p tunnel-connect -p tunnel-public -p tunnel-relay -p tunnel-acp-export -p tunnel-connector -p tunnel-cua-device -p tunnel-mcp-export --no-fail-fast -- hello_write_ candidate_abort_ datagram_shutdown peer_close_delivers immediate_drains owner_requires dropping_a_peer_hop shutdown_interrupts_a_full_body interrupted_shutdown_cannot identity_framing_requires impossible_chunk_length response_limit_rejects cancellation_releases_request_guard
+cargo clippy --locked --all-targets -p tunnel-exit-node -p tunnel-connect -p tunnel-public -p tunnel-relay -p tunnel-acp-export -p tunnel-connector -p tunnel-cua-device -p tunnel-mcp-export -- -D warnings
+cargo fmt --all -- --check
+node --test --test-reporter=spec packages/client/test/adapters/ai-sdk.test.ts
+```
+
 ## Updating rules
 
 1. Add a stable-ID task when a defect, implementation slice, or missing test is
@@ -5764,3 +5782,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T15:18:41+10:00 | M6-C924 | test repaired | Run 52059833658 on `fdbfbd9a` failed in the Linux Rust job: `the_pace_never_falls_far_below_what_the_processor_can_do` let one handshake take at most 0.8 ms, and the computer interrupted it. The test now goes by the quickest of up to 50, as the relay does. With the wait for the other side counted on purpose it still fails. On a loaded Linux runner the old test failed 8 times in 28,984 runs and the new one 0 times in 28,928 (run 52063133774). The pacing itself is unchanged. |
 | 2026-12-27T16:30:56+10:00 | E2EE-12 | re-verified | Run 52059833658, the push run on main of `fdbfbd9a`, passed all 23 jobs: 21 at the first try, and at the second Rust on Linux (the pacing test of the row above) and E1 napi on macOS, which had got no machine. Its pre-release is published (run 52066184786). |
 | 2026-12-27T16:59:13+10:00 | M7-C239 | test repaired | Run 52069303420 on `1f6a49b4` failed in the Linux Rust job: `a_held_connection_outlives_the_return_to_a_better_transport` reached the relay over HTTP/3 before its UDP path existed. A TCP forwarder with the port number of the server's UDP port gives exactly this failure when forced; on a Linux runner 95 of 2,543,745 ports matched. The forwarder now takes a port that is free for both, and the test names its ports if it fails there again. The transport is unchanged. |
+| 2026-12-27T18:27:36+10:00 | AU-HEALTH-01 | new scope | [Focused checks](#switchyard-connection-and-adapter-checks) on `f85eba7e`. Full acceptance remains open. |
