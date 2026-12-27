@@ -6416,6 +6416,7 @@ async fn start_relay(
         RelayBeaconTiming::default(),
     )
     .map_err(|error| HarnessError::InvalidInput(format!("relay liveness: {error}")))?;
+    if !tunnel_relay::relay_beacon::ROLLING_UPDATE {
     // As `startup.rs` does before it binds: a marker this node's previous
     // boot left is deleted first.
     tunnel_relay::relay_beacon::clear_departure_marker_before_start(
@@ -6425,6 +6426,7 @@ async fn start_relay(
     )
     .await
     .map_err(|error| HarnessError::Redis(format!("clearing departure marker: {error}")))?;
+    }
     let departure_barrier = tunnel_relay::DepartureBarrier::new();
     liveness.install_departure_barrier(Arc::clone(&departure_barrier));
     let peer_runtime = Arc::new(

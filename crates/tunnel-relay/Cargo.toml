@@ -63,6 +63,7 @@ tunnel-public = { path = "../tunnel-public", optional = true }
 x509-parser = "0.18.1"
 
 [features]
+rolling-update = ["tunnel-cluster/rolling-update"]
 default = ["public", "t3-connect"]
 # The `[public]` table and `tunnel-relay public` (docs/public-services.md).
 # The addon does without: an embedded relay cannot serve it.

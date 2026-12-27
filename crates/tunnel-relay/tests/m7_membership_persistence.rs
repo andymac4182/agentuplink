@@ -18,6 +18,7 @@ use std::{
 };
 
 use chrono::{Duration as ChronoDuration, Utc};
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tunnel_catalog::SignedMembershipRecord as CatalogMembershipRecord;
 use tunnel_cluster::membership::{
@@ -529,6 +530,157 @@ async fn restart_restores_fences_and_rejects_a_lower_membership_version() {
         restarted.readiness(),
         MembershipReadiness::Unready(MembershipUnreadyReason::MembershipRejected)
     );
+}
+
+/// Task row M7-C261: what the file of digests beside the fences changes for a
+/// relay that starts again while its records are still the ones it accepted.
+/// Whatever is wrong with that file, the fences alone decide, as before it.
+#[tokio::test]
+#[cfg(feature = "rolling-update")]
+async fn a_restart_takes_the_record_it_had_accepted_and_no_other() {
+    let directory = TestDirectory::new();
+    let beside = directory.path.join(format!(
+        "{}.records",
+        directory
+            .state_path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("the name of the state file")
+    ));
+    let (issuer, _trusted) = issuer_and_trusted_key();
+    let authority = Arc::new(TestCheckpointAuthority::new(Arc::clone(&issuer)));
+    let source = TestMembershipSource::new(directory.state_path());
+    // One start of the relay, up to its first look at the records.  When it
+    // took them, it is over once their digests are on disk.
+    let start = async |records: Vec<CatalogMembershipRecord>, first: bool| {
+        let store = if first {
+            open_store(&directory)
+        } else {
+            let identity =
+                MembershipVersionStateIdentity::new(DEPLOYMENT_ID, DEPLOYMENT_INCARNATION, NODE_ID)
+                    .expect("state identity");
+            let store = MembershipVersionStateStore::open(directory.state_path(), identity);
+            Arc::new(store.expect("reopen durable state"))
+        };
+        let sha256: [u8; 32] = Sha256::digest(&records[0].bytes).into();
+        source.replace(records).await;
+        let runtime = build_runtime(&source, &authority, &issuer, Arc::clone(&store), BOOT_ID);
+        let started = runtime.bootstrap().await.map(|_| ());
+        // Nothing here can say that the thread behind the store has written, or
+        // had nothing to write, so give it a moment after the file is right.
+        for _ in 0..500 {
+            let digests = store.load_record_digests();
+            let saved = digests.records.get(NODE_ID).map(|digest| digest.sha256);
+            if started.is_err() || saved == Some(sha256) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        started
+    };
+    let conflicts = |started: Result<(), MembershipRuntimeError>, why: &str| {
+        assert!(
+            matches!(
+                started,
+                Err(MembershipRuntimeError::Membership(
+                    MembershipError::EqualVersionConflict { version: 2, .. }
+                ))
+            ),
+            "{why}: {started:?}"
+        );
+    };
+    let named = |version, name: &str| {
+        let mut signed = record(&issuer, version);
+        let mut plain: serde_json::Value =
+            serde_json::from_slice(&signed.bytes).expect("a signed record");
+        plain
+            .as_object_mut()
+            .expect("an object")
+            .retain(|key, _| key != "signature" && key != "publisher_key_id");
+        let mut plain: MembershipRecord = serde_json::from_value(plain).expect("its record");
+        plain.peer_endpoint = format!("{name}:8443");
+        plain.server_name = name.to_owned();
+        signed.bytes = issuer.sign_membership_bytes(plain).expect("signed again");
+        signed
+    };
+    let (older, accepted, another) = (
+        record(&issuer, 1),
+        named(2, "10.0.0.1"),
+        named(2, "10.0.0.2"),
+    );
+
+    start(vec![older], true).await.expect("a first start");
+    let before = std::fs::read(&beside).expect("the digest of version 1");
+    start(vec![accepted.clone()], false)
+        .await
+        .expect("version 2");
+    let digests = std::fs::read(&beside).expect("the digest of version 2");
+    assert_ne!(before, digests);
+    start(vec![accepted.clone()], false)
+        .await
+        .expect("the record it had accepted");
+    conflicts(
+        start(vec![another.clone()], false).await,
+        "another record of the same version",
+    );
+    assert_eq!(std::fs::read(&beside).expect("digests"), digests);
+
+    // The fences go down first.  A relay that is killed before the digests
+    // follow leaves those of an older version, which say nothing.
+    for (wrong, why) in [
+        (before, "digests that are older than the fences"),
+        (digests[..digests.len() / 2].to_vec(), "damaged digests"),
+        (b"{}".to_vec(), "digests of nothing"),
+    ] {
+        std::fs::write(&beside, wrong).expect("change the digests");
+        conflicts(start(vec![accepted.clone()], false).await, why);
+    }
+    let aside = directory.path.join("aside");
+    std::fs::rename(&beside, &aside).expect("take the digests away");
+    conflicts(start(vec![accepted.clone()], false).await, "no digests");
+    std::fs::rename(&aside, &beside).expect("the file again");
+
+    // Whoever can write here can choose between two records of this version
+    // that the authority itself signed, and nothing else: one without its
+    // signature stays out, and so does an older one.
+    let mut forged = another.clone();
+    let text = String::from_utf8(forged.bytes).expect("a record as text");
+    forged.bytes = text.replace("10.0.0.2", "10.0.0.3").into_bytes();
+    let names = |record: &CatalogMembershipRecord| {
+        let mut other: serde_json::Value = serde_json::from_slice(&digests).expect("digests");
+        let sha256: [u8; 32] = Sha256::digest(&record.bytes).into();
+        other["digests"]["records"][NODE_ID]["sha256"] =
+            serde_json::to_value(sha256).expect("a digest");
+        std::fs::write(&beside, serde_json::to_vec(&other).expect("digests")).expect("swap");
+    };
+    names(&forged);
+    let started = start(vec![forged], false).await;
+    assert!(
+        matches!(
+            started,
+            Err(MembershipRuntimeError::Membership(
+                MembershipError::SignatureInvalid
+            ))
+        ),
+        "a forged record: {started:?}"
+    );
+    names(&another);
+    start(vec![another], false)
+        .await
+        .expect("the other record that the authority signed");
+    std::fs::write(&beside, &digests).expect("the right digests again");
+    let started = start(vec![record(&issuer, 1)], false).await;
+    assert!(
+        matches!(
+            started,
+            Err(MembershipRuntimeError::Membership(
+                MembershipError::VersionRollback { highest: 2, .. }
+            ))
+        ),
+        "an older record: {started:?}"
+    );
+    start(vec![accepted], false).await.expect("as it was");
 }
 
 /// M6-C276 (2): a catalog read that fails after the checkpoint fence was

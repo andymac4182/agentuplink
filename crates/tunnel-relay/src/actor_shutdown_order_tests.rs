@@ -22,7 +22,7 @@ use tunnel_transport::SharedPeerPins;
 
 use super::*;
 use crate::{
-    PeerListenerConfig, PeerProbeState, PeerRuntime,
+    ListenerSocketOptions, PeerListenerConfig, PeerProbeState, PeerRuntime,
     peer_runtime::{
         PeerRuntimeError,
         peer_readiness::{PeerListenerState, PeerReadiness, PeerRouteTarget},
@@ -453,6 +453,64 @@ async fn e1_39_a_dropped_relay_stops_its_peer_listener_at_once_and_announces_not
         "a dropped relay with a present beacon was excused"
     );
     fixture.finish().await;
+}
+
+/// Task row M7-C262: a start that is refused leaves its node departed, up to
+/// the last step that can refuse one.  The device UDP port is taken, which a
+/// start finds out late.
+#[tokio::test]
+async fn m7_c262_a_start_that_finds_its_device_port_taken_leaves_the_node_departed() {
+    let PeerRouteParts {
+        server_endpoint,
+        server_pins,
+        limits,
+        client_runtime,
+        server_runtime,
+        ..
+    } = peer_route_parts(4, Duration::from_secs(2), Duration::from_secs(2)).await;
+    let beacons = SwitchableBeacons::new();
+    beacons
+        .depart(
+            DESTINATION_NODE,
+            "the last process",
+            Duration::from_secs(60),
+        )
+        .await;
+    let runtime = Arc::new(
+        PeerRuntime::clone(&server_runtime)
+            .with_relay_liveness(liveness_for(&beacons, DESTINATION_NODE)),
+    );
+    let device = TcpListener::bind("127.0.0.1:0").await.expect("device");
+    let _taken = UdpSocket::bind(device.local_addr().expect("address")).expect("its UDP port");
+    let tls = test_server_config();
+    let refused = Relay::start_with_peer_and_listener_options(
+        RelayOptions::new(test_oidc()),
+        Arc::new(HeldCatalog::new()),
+        TcpListener::bind("127.0.0.1:0").await.expect("consumer"),
+        device,
+        tls.clone(),
+        tls,
+        PeerListenerConfig {
+            endpoint: server_endpoint,
+            tcp: None,
+            pins: SharedPeerPins::new(server_pins).expect("peer pins"),
+            limits,
+        },
+        runtime,
+        ListenerSocketOptions {
+            device_masque: true,
+            ..ListenerSocketOptions::default()
+        },
+    )
+    .await
+    .err()
+    .expect("the port is taken");
+    assert!(
+        refused.to_string().contains("device MASQUE listener"),
+        "{refused}"
+    );
+    assert!(beacons.departed(DESTINATION_NODE).await.is_some());
+    let _ = client_runtime.shutdown().await;
 }
 
 /// The peer listener's stop signal is no longer a child of the shared

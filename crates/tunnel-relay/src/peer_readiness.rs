@@ -57,6 +57,9 @@ pub const DEFAULT_PEER_PROBE_TTL: Duration = Duration::from_secs(15);
 /// independent of the transport's per-operation idle timeout so a peer which
 /// sends periodic unrelated bytes cannot keep readiness admission alive.
 pub const PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the second question of a pass may take, to a peer whose new
+/// process announced itself while the first one went unanswered.
+pub(super) const RETURNED_PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Consecutive refresh passes that must each find a required route's probe
 /// unreachable and its relay liveness beacon absent before the route is
@@ -1713,6 +1716,17 @@ impl PeerReadiness {
         )
         .await
         .map(|applied| applied.published)
+    }
+
+    /// Whether `boot_id` follows a process that answered a probe of this
+    /// route, as [`Self::record_beacon_boot_at`] recorded it.  Of a peer that
+    /// never answered this says no.
+    pub(super) fn is_successor_boot(&self, target: &PeerRouteTarget, boot_id: &str) -> bool {
+        let table = self.current_table();
+        let route = table.routes.get(&target.key());
+        route
+            .and_then(|route| route.beacon_boot.as_deref())
+            .is_some_and(|heard| heard != boot_id)
     }
 
     /// Whether the route is excused right now and that excuse was begun by
