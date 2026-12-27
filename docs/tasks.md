@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T15:34:11+10:00
+Last updated: 2026-12-27T15:38:35+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5776,3 +5776,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T15:14:28+10:00 | PERF-05 | Compact early deadlines | Redis Twin retains a zero-capacity early heap on ordered calls. Codex compared native-width, 32-bit and inline IDs over 45 shapes in six orders. Chose lazy 32-bit IDs, including a regression at slot 65,536. At 512 reverse deadlines this reduced requested bytes from 8,160 to 4,064 and retained bytes from 4,096 to 2,048. Inline cost more instructions. The release client passed 139 checks including two live Redis tests, Clippy, 10 allocation and eight CPU gates and eight comparator tests. No claim about GET throughput from this component measurement. |
 | 2026-12-27T15:19:45+10:00 | PERF-04 | Wake queued peer opens when a transport ends | A held stream exhausted capacity in real H2 and H3 regressions. Both queued requests previously slept past terminal close. Observe driver end only on contention, preserve the first FIFO wait, and leave drain permits untouched. Mesh and transport suites passed 286 tests with 6 ignored. The caller future stayed 4480 bytes. |
 | 2026-12-27T15:34:11+10:00 | PERF-04 | Measure polling cost against the pacing clock | The Linux tunnel-rush assertion on fdbfbd9a uses a wall-clock upper bound sensitive to preemption. The test now supplies 125 and 75 microseconds of poll work around a 20 millisecond wait, then asserts exactly 200 microseconds learned. All 7 tests and strict Clippy passed. No change to limits or cost formula. |
+| 2026-12-27T15:38:35+10:00 | PERF-04 | Wake parked checkouts during graceful GOAWAY | H2 and H3 opens previously waited past a graceful stop while the last stream permit stayed held. Subscribe only on contention. Inspect H2 after subscribing and on pending driver polls with watchers. Both protocols finished admitted bodies and refused queued and late opens. 96 repeated checks, 288 transport and mesh tests, 6 ignored, strict Clippy. Keep the primary reachability hint unchanged. |

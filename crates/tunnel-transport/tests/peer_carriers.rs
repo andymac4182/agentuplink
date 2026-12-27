@@ -1059,10 +1059,10 @@ async fn a_peer_that_stops_at_once_is_not_a_failure_of_the_network() -> TestResu
     Ok(())
 }
 
-/// A terminal link wakes every checkout without taking a place away from
-/// a stream its caller still owns. A separate task proves a real wakeup,
-/// since the stop itself cannot cause the parked open to be polled again.
-async fn queued_checkout_after_close(carrier: PeerCarrier) -> TestResult {
+/// A terminal close or live GOAWAY wakes every checkout without taking a
+/// place from a stream its caller still owns. Stop from another task so the
+/// stop itself cannot cause the parked open to be polled again.
+async fn queued_checkout_on_stop(carrier: PeerCarrier, planned: bool) -> TestResult {
     use tunnel_transport::{PeerOpenProgress, PeerTransportOpenStage};
 
     let pki = Pki::new();
@@ -1070,6 +1070,7 @@ async fn queued_checkout_after_close(carrier: PeerCarrier) -> TestResult {
     let limits = PeerTransportLimits {
         max_streams_per_connection: 1,
         stream_timeout: PATIENCE * 6,
+        drain_timeout: PATIENCE * 6,
         ..PeerTransportLimits::default()
     };
     let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
@@ -1096,31 +1097,63 @@ async fn queued_checkout_after_close(carrier: PeerCarrier) -> TestResult {
             tokio::pin!(open);
             assert!(futures_util::poll!(&mut open).is_pending());
             ready.send(()).expect("waiting for the parked open");
-            let error = open.await.err().expect("the link has ended");
+            let error = open.await.err().expect("the peer is closing");
             assert_eq!(
                 progress.stage(),
                 PeerTransportOpenStage::StreamPermitCheckout
             );
-            assert!(
-                matches!(error, PeerTransportError::Quic(_)),
-                "{carrier}: {error}"
-            );
+            if planned {
+                assert!(
+                    matches!(error, PeerTransportError::GoAway),
+                    "{carrier}: {error}"
+                );
+            } else {
+                assert!(
+                    matches!(error, PeerTransportError::Quic(_)),
+                    "{carrier}: {error}"
+                );
+            }
         });
         timeout(PATIENCE, parked).await??;
     }
 
-    server.stop().await?;
+    // An emergency HTTP/2 stop writes NO_ERROR GOAWAY before closing.
+    // Cut the connection outright to exercise a close *without* GOAWAY.
+    let cut = !planned && carrier == PeerCarrier::Http2;
+    if planned {
+        server.planned.cancel();
+    } else if cut {
+        server.task.abort();
+    } else {
+        server.emergency.cancel();
+    }
     timeout(PATIENCE, async {
         while let Some(result) = waiting.join_next().await {
             result.expect("parked open");
         }
     })
     .await
-    .map_err(|_| format!("{carrier}: stream checkout slept through a terminal close"))?;
+    .map_err(|_| format!("{carrier}: stream checkout did not wake during stop"))?;
     assert_eq!(counted.load(Ordering::SeqCst), 0);
     let stats = client.pool_stats_for(&destination).await.expect("link");
-    assert!(stats.closed);
+    assert_eq!(stats.closed, !planned);
     assert_eq!(stats.available_stream_permits, 0);
+    if planned {
+        // The connection must still be alive. A checkout arriving after
+        // the announcement cannot use its last stream place either.
+        assert!(matches!(
+            handle.open_until(post("/count"), Instant::now()).await,
+            Err(PeerTransportError::GoAway)
+        ));
+        server.release.send_replace(true);
+        held.finish().await?;
+        timeout(PATIENCE, held.recv_response()).await??;
+        let body = timeout(PATIENCE, held.recv_chunk())
+            .await??
+            .expect("held reply");
+        assert_eq!(body.as_bytes(), b"admitted");
+        assert!(timeout(PATIENCE, held.recv_chunk()).await??.is_none());
+    }
     let (send, recv) = held.split();
     drop(send);
     assert_eq!(
@@ -1132,27 +1165,52 @@ async fn queued_checkout_after_close(carrier: PeerCarrier) -> TestResult {
         0
     );
     drop(recv);
-    assert_eq!(
-        client
-            .pool_stats_for(&destination)
-            .await
-            .expect("link")
-            .available_stream_permits,
-        1
-    );
+    // During H3 drain the driver can take all returned permits for its
+    // GOAWAY acknowledgement before the next stats query.
+    if !planned || carrier != PeerCarrier::Http3 {
+        assert_eq!(
+            client
+                .pool_stats_for(&destination)
+                .await
+                .expect("link")
+                .available_stream_permits,
+            1
+        );
+    }
     drop(handle);
-    timeout(PATIENCE, client.shutdown()).await??;
+    let stopped = timeout(PATIENCE, server.task).await?;
+    let joined = timeout(PATIENCE, client.shutdown()).await?;
+    if cut {
+        assert!(stopped.expect_err("aborted server").is_cancelled());
+        assert!(
+            matches!(joined, Err(PeerTransportError::Quic(_))),
+            "{joined:?}"
+        );
+    } else {
+        stopped??;
+        joined?;
+    }
     Ok(())
 }
 
 #[tokio::test]
 async fn an_ended_link_wakes_stream_permit_waiters_http2() -> TestResult {
-    queued_checkout_after_close(PeerCarrier::Http2).await
+    queued_checkout_on_stop(PeerCarrier::Http2, false).await
 }
 
 #[tokio::test]
 async fn an_ended_link_wakes_stream_permit_waiters_http3() -> TestResult {
-    queued_checkout_after_close(PeerCarrier::Http3).await
+    queued_checkout_on_stop(PeerCarrier::Http3, false).await
+}
+
+#[tokio::test]
+async fn a_live_goaway_wakes_stream_permit_waiters_http2() -> TestResult {
+    queued_checkout_on_stop(PeerCarrier::Http2, true).await
+}
+
+#[tokio::test]
+async fn a_live_goaway_wakes_stream_permit_waiters_http3() -> TestResult {
+    queued_checkout_on_stop(PeerCarrier::Http3, true).await
 }
 
 /// Both ends may stop in the same moment, and each then writes to a connection

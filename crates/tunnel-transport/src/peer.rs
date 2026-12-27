@@ -2071,8 +2071,8 @@ enum LocalCloseCause {
 enum ClientConnectionPhase {
     /// Usable for new request streams.
     Live,
-    /// The peer sent (or implied) an HTTP/3 GOAWAY: no new stream is opened,
-    /// and the driver acknowledges it once every stream lease is returned.
+    /// The peer sent (or implied) GOAWAY. Open no more streams. On HTTP/3
+    /// the driver acknowledges it once every stream lease is returned.
     RemoteGoAway,
     /// This side closed the connection.  `remote_goaway` records whether a
     /// peer GOAWAY had also been observed, so a later open is still refused
@@ -2200,6 +2200,29 @@ fn publish_client_connection_event(
         }
         None => false,
     })
+}
+
+/// Inspect a dedicated HTTP/2 sender that never dispatches requests. It
+/// has no pending stream, so poll_ready reports the connection state but
+/// does not register a waker for subsequent GOAWAY frames.
+fn h2_open_error(sender: &mut h2::client::SendRequest<Bytes>) -> Option<h2::Error> {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match sender.poll_ready(&mut context) {
+        std::task::Poll::Ready(Err(error)) => Some(error),
+        _ => None,
+    }
+}
+
+fn observe_h2_goaway(
+    sender: &mut h2::client::SendRequest<Bytes>,
+    phase: &watch::Sender<ClientConnectionPhase>,
+) {
+    if let Some(error) = h2_open_error(sender)
+        && error.is_go_away()
+        && matches!(wire::classify_h2_error(&error), PeerTransportError::GoAway)
+    {
+        publish_client_connection_event(phase, ClientConnectionEvent::RemoteGoAway);
+    }
 }
 
 /// Resolve once a peer GOAWAY has been observed on the connection.
@@ -2402,9 +2425,7 @@ impl ClientConnection {
         match &self.sender {
             RequestSender::Http3 { .. } => false,
             RequestSender::Http2 { sender, .. } => {
-                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-                let ready = sender.clone().poll_ready(&mut context);
-                self.phase().remote_goaway() || matches!(ready, std::task::Poll::Ready(Err(_)))
+                self.phase().remote_goaway() || h2_open_error(&mut sender.clone()).is_some()
             }
         }
     }
@@ -2432,9 +2453,19 @@ impl ClientConnection {
             &self.stream_permits,
             deadline,
             || async {
+                // Only queued requests subscribe. Check the current value
+                // as well as later changes to cover a raced announcement.
+                let mut phase = self.phase.subscribe();
+                if let RequestSender::Http2 { sender, .. } = &self.sender {
+                    // Subscribe before taking the h2 state lock. Either we
+                    // see the GOAWAY here, or the driver sees a receiver
+                    // after processing it under that same lock.
+                    observe_h2_goaway(&mut sender.clone(), &self.phase);
+                }
                 tokio::select! {
                     biased;
                     () = self.cancel.cancelled() => PeerTransportError::Cancelled,
+                    () = remote_goaway_observed(&mut phase) => PeerTransportError::GoAway,
                     _ = self.connection.closed() => {
                         // Local shutdown can race the first branch.
                         if self.cancel.is_cancelled() {
@@ -4573,7 +4604,7 @@ impl PeerClient {
         let last_look = LastLook::default();
         let dialed = match &self.dialers[carrier] {
             choice::Dialer::Tcp(dialer) => {
-                self.dial_tcp(dialer, destination, deadline, &cancel, &last_look)
+                self.dial_tcp(dialer, destination, deadline, &cancel, &last_look, &phase)
                     .await?
             }
             choice::Dialer::Quic => {
@@ -4600,6 +4631,7 @@ impl PeerClient {
         deadline: Instant,
         connection_cancel: &CancellationToken,
         last_look: &LastLook,
+        phase: &watch::Sender<ClientConnectionPhase>,
     ) -> Result<Dialed, PeerTransportError> {
         let (io, identity) = with_checkout_deadline(
             &self.cancel,
@@ -4618,7 +4650,21 @@ impl PeerClient {
         )
         .await??;
         let cancel = connection_cancel.clone();
+        let phase = phase.clone();
+        let mut probe = sender.clone();
+        let mut driver = driver;
         let driver_task = tokio::spawn(async move {
+            // The H2 connection can accept GOAWAY and remain pending until
+            // admitted streams finish. Only inspect it when a request is
+            // queued, after a real driver poll. Terminal results have their
+            // own wakeup via TcpLink::closed.
+            let driver = std::future::poll_fn(move |cx| {
+                let result = driver.as_mut().poll(cx);
+                if result.is_pending() && phase.receiver_count() != 0 {
+                    observe_h2_goaway(&mut probe, &phase);
+                }
+                result
+            });
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => Ok(()),
