@@ -3,9 +3,9 @@ use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::time::timeout;
 
-const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+pub(super) const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
 
-async fn receive(peer: &mut DuplexStream, want: &[u8]) {
+pub(super) async fn receive(peer: &mut DuplexStream, want: &[u8]) {
     let mut bytes = vec![0; want.len()];
     peer.read_exact(&mut bytes).await.unwrap();
     assert_eq!(bytes, want);

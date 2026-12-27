@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T19:50:14+10:00
+Last updated: 2026-12-27T19:57:18+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5827,3 +5827,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T19:27:14+10:00 | REDIS-RS-01 | wire coverage | The [wire decisions](../tests/redis-transport-contract/upstream/cases/wire.cases) cover parser, error and AFL scenarios. Both clients passed 14 opt-in tests and strict standalone all-target Clippy on b4135a86 plus the new probes. RESP3 refusal checks do not count as RESP3 decoding. Command, runtime and remaining source mappings are in progress. |
 | 2026-12-27T19:41:38+10:00 | REDIS-RS-01 | transaction and string coverage | Added [89 decisions](../tests/redis-transport-contract/upstream/cases/groups.cases) and live cases for groups, 100 concurrent callers, competing transactions, two-node loopback READONLY and EXECABORT, conditional writes and expiry. Standalone strict Clippy and 33 transport / 28 Twin tests passed on fef5e6f8 plus changes. Removed the duplicate in-progress REDIS-RS-02 row while preserving its first completion. Remaining work includes collections, setup, lifecycle behavior, modules and the full mapping audit. |
 | 2026-12-27T19:50:14+10:00 | REDIS-RS-01 | collection coverage | Added [107 decisions](../tests/redis-transport-contract/upstream/cases/collections.cases) with field expiry, list and sorted-set operations, bit operations and cursor sweeps. Verified 53 transport and 32 Twin cases, standalone fmt and strict Clippy on cf7511cf plus changes. The server can filter expired fields before it removes the key. Assert both states with bounded polling. Twin lacks field TTL and scan verbs. |
+| 2026-12-27T19:57:18+10:00 | REDIS-RS-01 | script and runtime coverage | Added [runtime](../tests/redis-transport-contract/upstream/cases/runtime.cases), [script](../tests/redis-transport-contract/upstream/cases/scripts.cases) and [cache](../tests/redis-transport-contract/upstream/cases/cache.cases) decisions. At 50c43c08 plus changes, 73 transport and 52 Twin checks passed, including stalled writes, cancellation, competing large frames and real script errors after a write. Standalone strict Clippy and fmt passed. Unsupported subscription delivery and client cache behavior remain excluded. |
