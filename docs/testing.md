@@ -1126,6 +1126,31 @@ and a shared error after driver loss. After an in-flight write and the
 first drain both lose their callers, eight other drains and `ended()`
 must wait for the reply. A later drain observes the recorded result.
 
+**AU-REDIS-DRIVER-05** checks expiry before any further dispatch. With
+the tests added to `d9e25628`, a queued `INCR` reached the peer at 11 ms
+on a 10 ms drain. A ready reply at 10 ms produced drain success. Both
+failures persisted at `afe6c5a2`. That version also wrote a second byte
+when a one-byte socket became writable at expiry, dispatched after a
+shorter deadline arrived during gathering, and accepted an overdue reply
+after the write caller left.
+
+The driver checks the shared deadline even when ready I/O keeps it from
+polling the timer. It samples the earlier of the request and drain deadlines
+before each claim and each reply delivery. It also checks before writing
+or flushing and when recording success. A shorter deadline applies as soon
+as it is published, even before the driver receives its wake.
+
+- An expired queued write produces zero bytes and `TimedOut / Queue / No`.
+  The partial write stops at one byte with `TimedOut / Reply / Unknown`.
+  The next command stays unsent. The driver retries neither.
+- A ready reply succeeds one nanosecond before the cutoff. At equality
+  and one nanosecond after it, the command stays uncertain and the drain
+  times out. A cancelled or timed-out caller leaves a reply outstanding.
+  A late reply cannot turn that debt into a successful drain.
+- When the first delivery from one read shortens the drain, only that
+  timely result succeeds. The test uses both the shared input buffer
+  and a request's own buffer. In both cases the drain times out.
+
 ## Frame parsing and transport conformance
 
 Give the frame codec independent tests before introducing real sockets. Test round trips, negotiated versions, unknown frame kinds, malformed lengths, truncated payloads, invalid encoding, duplicate identifiers, sequence violations, binary payloads, and configured maximum sizes. Parsing must reject oversized input before allocating according to an attacker-supplied length.

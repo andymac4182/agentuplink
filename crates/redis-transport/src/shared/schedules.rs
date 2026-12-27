@@ -462,3 +462,214 @@ async fn drain_orders_commands_by_publication_not_reservation() {
     assert!(ready_now(accepted).is_ok());
     assert_eq!(ready_now(drain), Ok(()));
 }
+
+#[tokio::test(start_paused = true)]
+async fn drain_expired_before_first_poll_never_writes_a_queued_command() {
+    let (shared, mut driver, mut peer) = fixture(SharedConfig::default());
+    let now = Instant::now();
+    let mut write = pin!(shared.run(Request::new("INCR").arg("k"), now + Duration::from_secs(60)));
+    assert!(poll_once(write.as_mut()).is_pending());
+    let mut drain = pin!(shared.drain(now + Duration::from_millis(10)));
+    assert!(poll_once(drain.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(11)).await;
+    let result = poll_once(Pin::new(&mut driver));
+    assert!(
+        poll_once(pin!(peer.read_u8())).is_pending(),
+        "expired drain wrote to the socket"
+    );
+    assert!(result.is_ready());
+    assert_eq!(
+        ready_now(write).unwrap_err(),
+        Error::unsent(Kind::TimedOut, Stage::Queue)
+    );
+    assert_eq!(
+        ready_now(drain),
+        Err(Error::unsent(Kind::TimedOut, Stage::Reply))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_checks_the_exact_cutoff_with_a_ready_reply() {
+    let tick = Duration::from_nanos(1);
+    let step = Duration::from_millis(10);
+    for cutoff in [step + tick, step, step - tick] {
+        let (shared, mut driver, mut peer) = fixture(SharedConfig::default());
+        let now = Instant::now();
+        let mut write =
+            pin!(shared.run(Request::new("INCR").arg("k"), now + Duration::from_secs(60)));
+        assert!(poll_once(write.as_mut()).is_pending());
+        let mut drain = pin!(shared.drain(now + cutoff));
+        assert!(poll_once(drain.as_mut()).is_pending());
+        assert!(poll_once(Pin::new(&mut driver)).is_pending());
+        expect_wire(&mut peer, &[INCR]);
+        ready_now(peer.write_all(b":1\r\n")).unwrap();
+        tokio::time::advance(step).await;
+        ready_now(&mut driver);
+        if step < cutoff {
+            assert_eq!(ready_now(drain), Ok(()));
+            assert!(matches!(
+                ready_now(write).unwrap().value(),
+                Value::Integer(1)
+            ));
+        } else {
+            assert_eq!(
+                ready_now(drain),
+                Err(Error::unsent(Kind::TimedOut, Stage::Reply))
+            );
+            assert_eq!(
+                ready_now(write).unwrap_err(),
+                Error::unanswered(Kind::TimedOut)
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_expiry_stops_a_partial_write_and_the_next_batch() {
+    let (shared, mut driver, _) = fixture(SharedConfig {
+        batches: 1,
+        far_batches: 1,
+        batch_commands: 1,
+        ..SharedConfig::default()
+    });
+    let (stream, mut peer) = duplex(1);
+    driver.stream = stream;
+    let now = Instant::now();
+    let far = now + Duration::from_secs(60);
+    let mut write = pin!(shared.run(Request::new("INCR").arg("k"), far));
+    let mut queued = pin!(shared.run(Request::new("PING"), far));
+    assert!(poll_once(write.as_mut()).is_pending());
+    assert!(poll_once(queued.as_mut()).is_pending());
+    let mut drain = pin!(shared.drain(now + Duration::from_millis(10)));
+    assert!(poll_once(drain.as_mut()).is_pending());
+    assert!(poll_once(Pin::new(&mut driver)).is_pending());
+    assert_eq!(driver.written, 1);
+    tokio::time::advance(Duration::from_millis(10)).await;
+    // The next write is ready on the same poll as expiry.
+    assert_eq!(ready_now(peer.read_u8()).unwrap(), INCR[0]);
+    ready_now(&mut driver);
+    assert!(poll_once(pin!(peer.read_u8())).is_pending());
+    assert_eq!(
+        ready_now(write).unwrap_err(),
+        Error::unanswered(Kind::TimedOut)
+    );
+    assert_eq!(
+        ready_now(queued).unwrap_err(),
+        Error::unsent(Kind::TimedOut, Stage::Queue)
+    );
+    assert_eq!(
+        ready_now(drain),
+        Err(Error::unsent(Kind::TimedOut, Stage::Reply))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_shortened_during_gather_stops_dispatch_without_another_poll() {
+    let (shared, mut driver, mut peer) = fixture(SharedConfig::default());
+    let far = Instant::now() + Duration::from_secs(60);
+    let mut write = pin!(shared.run(Request::new("INCR").arg("k"), far));
+    assert!(poll_once(write.as_mut()).is_pending());
+    let mut drain = pin!(shared.drain(far));
+    assert!(poll_once(drain.as_mut()).is_pending());
+    // Even before the driver can collect the notice, the new cutoff applies.
+    let other = shared.clone();
+    driver.before_dispatch = Some(Box::new(move || {
+        let mut earlier = pin!(other.drain(Instant::now()));
+        assert!(poll_once(earlier.as_mut()).is_pending());
+    }));
+    ready_now(&mut driver);
+    assert!(poll_once(pin!(peer.read_u8())).is_pending());
+    assert_eq!(
+        ready_now(write).unwrap_err(),
+        Error::unsent(Kind::TimedOut, Stage::Queue)
+    );
+    assert_eq!(
+        ready_now(drain),
+        Err(Error::unsent(Kind::TimedOut, Stage::Reply))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_cannot_succeed_on_an_overdue_reply_after_the_caller_left() {
+    for cancel in [true, false] {
+        let (shared, mut driver, mut peer) = fixture(SharedConfig::default());
+        let now = Instant::now();
+        let mut write = Box::pin(shared.run(
+            Request::new("INCR").arg("k"),
+            now + Duration::from_millis(5),
+        ));
+        assert!(poll_once(write.as_mut()).is_pending());
+        let mut drain = pin!(shared.drain(now + Duration::from_millis(10)));
+        assert!(poll_once(drain.as_mut()).is_pending());
+        assert!(poll_once(Pin::new(&mut driver)).is_pending());
+        expect_wire(&mut peer, &[INCR]);
+        if cancel {
+            drop(write);
+        } else {
+            tokio::time::advance(Duration::from_millis(5)).await;
+            assert!(poll_once(Pin::new(&mut driver)).is_pending());
+            assert_eq!(
+                ready_now(write).unwrap_err(),
+                Error::unanswered(Kind::TimedOut)
+            );
+        }
+        let mut other = pin!(shared.drain(now + Duration::from_secs(1)));
+        assert!(poll_once(other.as_mut()).is_pending());
+        assert_eq!(driver.owed.len(), 1);
+        ready_now(peer.write_all(b":1\r\n")).unwrap();
+        tokio::time::advance(Duration::from_millis(10)).await;
+        ready_now(&mut driver);
+        let timeout = Err(Error::unsent(Kind::TimedOut, Stage::Reply));
+        assert_eq!(ready_now(drain), timeout);
+        assert_eq!(ready_now(other), timeout);
+        assert_eq!(ready_now(shared.drain(now)), timeout);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_shortened_between_two_deliveries_from_one_read() {
+    // A caller woken by the first result brings the cutoff forward while
+    // the driver is still processing the same buffer.
+    struct Stop(Shared);
+    impl Wake for Stop {
+        fn wake(self: Arc<Self>) {
+            assert!(poll_once(pin!(self.0.drain(Instant::now()))).is_pending());
+        }
+    }
+    for in_place in [false, true] {
+        let (shared, mut driver, mut peer) = fixture(SharedConfig::default());
+        let far = Instant::now() + Duration::from_secs(60);
+        let waker = Waker::from(Arc::new(Stop(shared.clone())));
+        let mut context = Context::from_waker(&waker);
+        let mut first = pin!(shared.run(Request::new("INCR").arg("k"), far));
+        let mut second = pin!(shared.run(Request::new("INCR").arg("k"), far));
+        assert!(first.as_mut().poll(&mut context).is_pending());
+        assert!(second.as_mut().poll(&mut context).is_pending());
+        let mut drain = pin!(shared.drain(far));
+        assert!(poll_once(drain.as_mut()).is_pending());
+        assert!(poll_once(Pin::new(&mut driver)).is_pending());
+        expect_wire(&mut peer, &[INCR, INCR]);
+        let bytes = &mut driver.owed[0].parcel.as_mut().unwrap().bytes;
+        if in_place {
+            bytes.reserve(BUSY_INPUT);
+        } else {
+            bytes.shrink_to_fit();
+        }
+        ready_now(peer.write_all(b":1\r\n:2\r\n")).unwrap();
+        ready_now(&mut driver);
+        let results = [ready_now(first), ready_now(second)];
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        for (index, result) in results.into_iter().enumerate() {
+            match result {
+                Ok(reply) => {
+                    assert!(matches!(reply.value(), Value::Integer(n) if n == index as i64 + 1))
+                }
+                Err(error) => assert_eq!(error, Error::unanswered(Kind::TimedOut)),
+            }
+        }
+        assert_eq!(
+            ready_now(drain),
+            Err(Error::unsent(Kind::TimedOut, Stage::Reply))
+        );
+    }
+}

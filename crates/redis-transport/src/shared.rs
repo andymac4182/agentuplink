@@ -273,7 +273,9 @@ impl Shared {
     /// All drains share the earliest deadline and the same final result.
     /// Dropping a polled drain withdraws only that caller's wait. Success
     /// requires all dispatched requests to have received their replies,
-    /// including those whose callers left.
+    /// including those whose callers left. At or after the deadline the
+    /// driver stops dispatch and reports a timeout. Unclaimed requests
+    /// are unsent. Claimed requests without a timely reply may have run.
     pub async fn drain(&self, deadline: Instant) -> Result<(), Error> {
         self.room.close(false);
         if self.room.shorten(deadline) {
@@ -363,17 +365,49 @@ impl Room {
     }
 
     fn drain_deadline(&self) -> Option<Instant> {
-        match self.drain.load(Ordering::Acquire) {
+        self.decode_deadline(self.drain.load(Ordering::Acquire))
+    }
+
+    fn decode_deadline(&self, due: u64) -> Option<Instant> {
+        match due {
             0 | u64::MAX => None,
             due => Some(self.origin + Duration::from_nanos(due - 1)),
         }
     }
 
-    fn finish(&self, result: Result<(), Kind>) {
-        if self.drain.swap(0, Ordering::AcqRel) != 0 {
-            let _ = self.outcome.set(result);
-            self.finished.notify_waiters();
+    fn until(&self, deadline: Instant) -> Instant {
+        self.drain_deadline()
+            .map_or(deadline, |end| deadline.min(end))
+    }
+
+    fn check_drain(&self) -> Result<(), Kind> {
+        if self
+            .drain_deadline()
+            .is_some_and(|end| end <= Instant::now())
+        {
+            return Err(Kind::TimedOut);
         }
+        Ok(())
+    }
+
+    fn finish(&self, result: Result<(), Kind>) {
+        // Include even a shorter deadline published during the last read
+        // or while closing the mailbox. Later callers only observe the result.
+        let due = self.drain.swap(0, Ordering::AcqRel);
+        if due == 0 {
+            return;
+        }
+        let result = if result.is_ok()
+            && self
+                .decode_deadline(due)
+                .is_some_and(|end| end <= Instant::now())
+        {
+            Err(Kind::TimedOut)
+        } else {
+            result
+        };
+        let _ = self.outcome.set(result);
+        self.finished.notify_waiters();
     }
 
     async fn result(&self) -> Result<(), Kind> {
@@ -644,6 +678,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     fn step(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Kind>> {
         loop {
             self.collect(context);
+            // Ready I/O can keep this loop running without polling the timer.
+            self.room.check_drain()?;
             if self.out.is_empty()
                 && self.batches < self.distance.batches
                 && !self.waiting.is_empty()
@@ -762,14 +798,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             if abandoned {
                 continue;
             }
-            let now = Instant::now();
-            if parcel.deadline <= now {
-                parcel.go_back(Err(Error::unsent(Kind::TimedOut, Stage::Queue)));
-                continue;
-            }
             #[cfg(test)]
             if let Some(hook) = self.before_dispatch.take() {
                 hook();
+            }
+            let deadline = self.room.until(parcel.deadline);
+            let now = Instant::now();
+            if deadline <= now {
+                parcel.go_back(Err(Error::unsent(Kind::TimedOut, Stage::Queue)));
+                continue;
             }
             // Withdrawal may have won since the earlier abandonment check.
             if !parcel.sent.set() {
@@ -807,6 +844,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     /// Whether a batch has gone out whole.
     fn write(&mut self, context: &mut Context<'_>) -> Result<bool, Kind> {
         while self.written < self.out.len() {
+            self.room.check_drain()?;
             let rest = &self.out[self.written..];
             match Pin::new(&mut self.stream).poll_write(context, rest) {
                 Poll::Ready(Ok(0)) => return Err(Kind::Closed),
@@ -819,6 +857,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             }
         }
         if self.unflushed {
+            self.room.check_drain()?;
             match Pin::new(&mut self.stream).poll_flush(context) {
                 Poll::Ready(Ok(())) => self.unflushed = false,
                 Poll::Ready(Err(error)) => return Err(broken(&error)),
@@ -840,6 +879,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     fn read(&mut self, context: &mut Context<'_>) -> Result<bool, Kind> {
         let mut any = false;
         loop {
+            self.room.check_drain()?;
             let (count, room) = match self.read_once(context) {
                 Poll::Ready(read) => read?,
                 Poll::Pending => return Ok(any),
@@ -905,8 +945,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
 
     // A ready read can win the poll against an already due timer. Consume
     // the bytes for alignment but never confirm an expired operation.
-    fn deliver(parcel: Box<Parcel>) {
-        let outcome = if Instant::now() >= parcel.deadline {
+    fn deliver(&self, parcel: Box<Parcel>) {
+        let outcome = if self.room.until(parcel.deadline) <= Instant::now() {
             Err(Error::unanswered(Kind::TimedOut))
         } else {
             Ok(())
@@ -943,7 +983,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             let last = owed.left == 0;
             let now = *completed.get_or_insert_with(Instant::now);
             if last && let Some(parcel) = self.settle(now) {
-                Self::deliver(parcel);
+                self.deliver(parcel);
             }
         }
         self.progress(completed);
@@ -969,7 +1009,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 self.progress(completed);
                 let others = self.answer(&parcel.bytes[at..]);
                 parcel.bytes.truncate(at);
-                Self::deliver(parcel);
+                self.deliver(parcel);
                 return others;
             }
         }
@@ -1093,16 +1133,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 parcel.go_back(Err(Error::unanswered(why.clone())));
             }
         }
-        for parcel in self.waiting.drain(..) {
+        // Admission may already say Closed because a drain started. Work
+        // ahead of its cutoff still needs the actual timeout classification.
+        let queued = if matches!(ended, Err(Kind::TimedOut)) {
+            Kind::TimedOut
+        } else {
+            Kind::Closed
+        };
+        let refuse = |parcel: Box<Parcel>, kind| {
             self.room
                 .leave(Taken::share(parcel.commands, parcel.bytes.len()));
-            parcel.go_back(Err(Error::unsent(self.room.queue_failure(), Stage::Queue)));
+            parcel.go_back(Err(Error::unsent(kind, Stage::Queue)));
+        };
+        for parcel in self.waiting.drain(..) {
+            refuse(parcel, queued.clone());
         }
         while let Some(mail) = ready!(poll_last(&mut self.mailbox, context)) {
-            if let Mail::Command(parcel) = mail {
-                self.room
-                    .leave(Taken::share(parcel.commands, parcel.bytes.len()));
-                parcel.go_back(Err(Error::unsent(self.room.queue_failure(), Stage::Queue)));
+            match mail {
+                Mail::Command(parcel) if self.ending => refuse(parcel, Kind::Closed),
+                Mail::Command(parcel) => refuse(parcel, queued.clone()),
+                Mail::Drain => self.ending = true,
+                Mail::Sweep => {}
             }
         }
         self.room.finish(ended.clone());
