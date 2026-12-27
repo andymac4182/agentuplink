@@ -245,6 +245,9 @@ would save a whole handshake for each join. It needs a new protocol feature (M6-
 
 ### Memory for an exit
 
+For the next measurements, see [the idle memory plan](idle-exit-measurements.md).
+The figures below predate the optional `device_quiet_tls` path.
+
 What one more idle exit adds to the relay's memory, from two counts of each
 kind (1,000 and 4,000 over WebSocket and T3 Connect, 500 and 2,000 over the
 others), on December 26, 2026:
