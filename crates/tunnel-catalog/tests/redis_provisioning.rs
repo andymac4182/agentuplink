@@ -1135,16 +1135,18 @@ async fn m6c950_group_requires_an_explicit_transition_and_a_new_publication() {
         assert!(get(&namespace, "meta:continuity").await.is_none());
     }
     set(&namespace, "meta:redis_run_id", &previous).await;
-    let _: usize = admin
-        .hset(&directory, "relay-b", entry("01"))
-        .await
-        .unwrap();
-    assert!(rebind().await.is_err());
-    assert_eq!(
-        get(&namespace, "meta:redis_run_id").await,
-        Some(previous.clone())
-    );
-    assert!(get(&namespace, "meta:continuity").await.is_none());
+    for invalid in ["01", "0", "18446744073709551615", "18446744073709551616"] {
+        let _: usize = admin
+            .hset(&directory, "relay-b", entry(invalid))
+            .await
+            .unwrap();
+        assert!(rebind().await.is_err());
+        assert_eq!(
+            get(&namespace, "meta:redis_run_id").await,
+            Some(previous.clone())
+        );
+        assert!(get(&namespace, "meta:continuity").await.is_none());
+    }
 
     // The latest publication may have stopped after just one node. Keep
     // its higher floor and compare adjacent versions above 2^53 exactly.
@@ -1165,7 +1167,26 @@ async fn m6c950_group_requires_an_explicit_transition_and_a_new_publication() {
         RedisCatalog::connect_with_deployment_incarnation(&url(), &namespace, INCARNATION)
             .await
             .unwrap();
+    assert!(
+        serving
+            .enable_operator_rebinding("unpublished-node")
+            .await
+            .is_err()
+    );
     assert!(serving.enable_operator_rebinding("relay-a").await.is_err());
+    // A failed startup check must not install a group scope or silently
+    // treat a damaged transition as an ordinary startup.
+    for invalid in [
+        "group:truncated".to_owned(),
+        format!("group:{previous}:{run}:00"),
+        format!("group:{run}:{run}:0"),
+        format!("group:{previous}:{run}:18446744073709551616"),
+    ] {
+        set(&namespace, "meta:continuity", &invalid).await;
+        assert!(serving.enable_operator_rebinding("relay-a").await.is_err());
+        assert_eq!(get(&namespace, "meta:continuity").await, Some(invalid));
+    }
+    set(&namespace, "meta:continuity", &proof).await;
     let _: usize = admin
         .hset(&directory, "relay-a", entry("9007199254740992"))
         .await
@@ -1181,6 +1202,7 @@ async fn m6c950_group_requires_an_explicit_transition_and_a_new_publication() {
     );
     serving.enable_operator_rebinding("relay-a").await.unwrap();
     assert!(serving.enable_run_rebinding().is_err());
+    assert!(serving.enable_operator_rebinding("relay-b").await.is_err());
     assert!(matches!(
         serving
             .enable_restart_continuity(std::time::Duration::from_secs(1))

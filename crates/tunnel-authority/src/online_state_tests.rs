@@ -407,10 +407,21 @@ fn a_redis_that_restarted_in_place_is_approved_by_naming_both_runs() {
         (RUN_A, RUN_A),
         (RUN_A, "short"),
         ("short", RUN_B),
+        (RUN_A, &RUN_B.to_ascii_uppercase()),
     ] {
         assert!(approve_restart(&fixture.config, previous, next).is_err());
         assert_eq!(fs::read(&fixture.config.state_path).unwrap(), before);
     }
+    let mut wrong = fixture.config.clone();
+    wrong.signing_key_path = fixture.write(
+        "another.der",
+        &MembershipIssuer::generate("another").unwrap().1,
+    );
+    assert!(approve_restart(&wrong, RUN_A, RUN_B).is_err());
+    let mut wrong = fixture.config.clone();
+    wrong.endpoint_policy.allowed_ports = vec![8445];
+    assert!(approve_restart(&wrong, RUN_A, RUN_B).is_err());
+    assert_eq!(fs::read(&fixture.config.state_path).unwrap(), before);
     approve_restart(&fixture.config, RUN_A, RUN_B).unwrap();
     let mut engine = fixture.engine();
     assert_eq!(engine.expected_run(), RUN_B);

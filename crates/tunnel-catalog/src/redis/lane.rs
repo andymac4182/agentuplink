@@ -212,10 +212,21 @@ if not incarnation or not run then return {'unbound'} end
 if incarnation ~= ARGV[1] then return {'incarnation'} end
 local generation = redis.call('GET', KEYS[4]) or '0'
 if run ~= ARGV[2] then return {'run', generation} end
-local proof = redis.call('GET', KEYS[3]) or ''
-local previous, target, floor = proof:match('^group:([a-f0-9]+):([a-f0-9]+):(%d+)$')
-if ARGV[3] == '' and target ~= run then
+local proof = redis.call('GET', KEYS[3])
+if not proof or (#proof == 32 and proof:match('^[a-f0-9]+$')) then
+  if ARGV[3] ~= '' then return {'run', generation} end
   -- Ordinary startup. Discard an obsolete single-relay witness as before.
+  if proof then redis.call('DEL', KEYS[3]) end
+  return {'ok', generation}
+end
+local previous, target, floor = proof:match('^group:([a-f0-9]+):([a-f0-9]+):(%d+)$')
+if not previous or #previous ~= 40 or #target ~= 40 or previous == target or
+   (#floor > 1 and floor:sub(1, 1) == '0') or #floor > 20 or
+   (#floor == 20 and floor >= '18446744073709551615') then
+  return {'invalid'}
+end
+if ARGV[3] == '' and target ~= run then
+  -- A full recovery can install another binding in a new incarnation.
   redis.call('DEL', KEYS[3])
   return {'ok', generation}
 end
@@ -230,6 +241,7 @@ if not ok or type(value) ~= 'table' or type(value.version) ~= 'string' then
 end
 local version = value.version
 if not version:match('^[1-9]%d*$') or #version > 20 or
+   (#version == 20 and version > '18446744073709551615') or
    #version < #floor or (#version == #floor and version <= floor) then
   return {'run', generation}
 end
@@ -246,6 +258,7 @@ pub(super) fn group_decision(reply: &[String]) -> Result<(u64, bool), CatalogErr
             Ok((number, status == "ok"))
         }
         [status] if status == "unbound" => Err(CatalogError::Conflict(NAMESPACE_UNBOUND)),
+        [status] if status == "invalid" => Err(CatalogError::Conflict(CONTINUITY_MISMATCH)),
         [status] if status == "incarnation" => Err(CatalogError::Conflict(
             "active deployment incarnation or Redis authority run",
         )),
@@ -445,6 +458,14 @@ impl BindingShared {
     fn now_ms(&self) -> u64 {
         u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
+
+    fn set_scope(&self, scope: RebindScope) -> Result<(), CatalogError> {
+        match self.scope.set(scope) {
+            Ok(()) => Ok(()),
+            Err(scope) if self.scope.get() == Some(&scope) => Ok(()),
+            Err(_) => Err(CatalogError::Conflict(REBIND_SCOPE_CONFLICT)),
+        }
+    }
 }
 
 /// What a re-binding decision needs from the binding, read in one step.
@@ -569,7 +590,11 @@ impl BindingState {
         // Another lane may have moved or refused this binding while the
         // script ran. A decision is good only for its exact source run.
         if self.bound_run_is(run) {
-            return Ok(());
+            return if approved {
+                Ok(())
+            } else {
+                Err(CatalogError::Conflict(RUN_BINDING_CHANGED))
+            };
         }
         if !self.bound_run_is(previous) {
             return Err(CatalogError::Conflict(RUN_BINDING_CHANGED));
@@ -745,6 +770,32 @@ impl RunBinding {
             .is_some_and(|scope| scope.group.is_some())
     }
 
+    pub(super) fn check_scope(&self, scope: &RebindScope) -> Result<(), CatalogError> {
+        if self.shared.scope.get().is_some_and(|old| old != scope) {
+            return Err(CatalogError::Conflict(REBIND_SCOPE_CONFLICT));
+        }
+        Ok(())
+    }
+
+    /// Keep lanes pinned if the startup check fails. Install the scope and
+    /// the first generation together, before the actor can plan a move.
+    pub(super) async fn start_group(
+        &self,
+        scope: RebindScope,
+        run: String,
+        generation: u64,
+    ) -> Result<(), CatalogError> {
+        self.ask(move |state| {
+            if !state.bound_run_is(&run) {
+                return Err(CatalogError::Conflict(RUN_BINDING_CHANGED));
+            }
+            state.shared.set_scope(scope)?;
+            state.saw_generation(&run, generation)
+        })
+        .await
+        .ok_or_else(|| actor_gone("Redis run binding is not running"))?
+    }
+
     pub(super) async fn saw_generation(
         &self,
         run: &str,
@@ -783,11 +834,7 @@ impl RunBinding {
     /// scope changes nothing, and one with a different scope is refused and
     /// keeps the first.
     pub(super) fn set_scope(&self, scope: RebindScope) -> Result<(), CatalogError> {
-        match self.shared.scope.set(scope) {
-            Ok(()) => Ok(()),
-            Err(scope) if self.shared.scope.get() == Some(&scope) => Ok(()),
-            Err(_) => Err(CatalogError::Conflict(REBIND_SCOPE_CONFLICT)),
-        }
+        self.shared.set_scope(scope)
     }
 
     pub(super) fn has_scope(&self) -> bool {
@@ -1762,6 +1809,10 @@ impl AuthorityLane {
             connection_generation,
             run_id,
         } = self.admit(deadline).await?;
+        let binding = &self.group.binding;
+        if binding.operator_only() && !binding.still_binds(&run_id) {
+            return Err(CatalogError::Conflict(RUN_BINDING_CHANGED));
+        }
         if tokio::time::Instant::now() >= deadline {
             return Err(CatalogError::Database(redis_timeout()));
         }
@@ -1779,8 +1830,19 @@ impl AuthorityLane {
             DispatchedFailure::Definite
         };
         match result {
+            // A sibling can adopt the new run while a command waits for
+            // its reply. The old reply cannot authorize an operation on
+            // this run, and a dispatched write must never be replayed.
+            Ok(Ok(_)) if binding.operator_only() && !binding.still_binds(&run_id) => {
+                Err(match dispatched {
+                    DispatchedFailure::Definite => CatalogError::Conflict(RUN_BINDING_CHANGED),
+                    DispatchedFailure::Unknown => {
+                        CatalogError::WriteOutcomeUnknown(UnknownWriteCause::InvalidReply)
+                    }
+                })
+            }
             Ok(Ok(value)) => {
-                self.group.binding.contact();
+                binding.contact();
                 Ok(value)
             }
             // A reply that missed the deadline is a timeout however it was
@@ -3682,6 +3744,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reply_from_the_previous_group_run_is_not_an_authorization() {
+        for dispatched in [DispatchedFailure::Definite, DispatchedFailure::Unknown] {
+            let server = FakeAuthority::start("lane-run-a").await;
+            let connector = Over::RedisRs.connector(&server.url());
+            let group = Arc::new(LaneGroup::default());
+            let lane = verified_lane(&connector, "lane-run-a", &group).await;
+            group.binding.set_scope(group_scope()).unwrap();
+            let reply = lane
+                .execute(
+                    async |connection, run| {
+                        assert_eq!(run, "lane-run-a");
+                        let value = redis::cmd("PING").query_async::<String>(connection).await?;
+                        // Another lane finishes the move while this command
+                        // is in flight, before its caller gets the result.
+                        group
+                            .binding
+                            .ask(|state| {
+                                state
+                                    .finish_group("lane-run-a", "lane-run-b", 1, true)
+                                    .unwrap();
+                            })
+                            .await
+                            .unwrap();
+                        Ok(value)
+                    },
+                    dispatched,
+                )
+                .await;
+            match dispatched {
+                DispatchedFailure::Definite => assert!(matches!(
+                    reply,
+                    Err(CatalogError::Conflict(RUN_BINDING_CHANGED))
+                )),
+                DispatchedFailure::Unknown => assert!(matches!(
+                    reply,
+                    Err(CatalogError::WriteOutcomeUnknown(
+                        UnknownWriteCause::InvalidReply
+                    ))
+                )),
+            }
+            drop(lane);
+            server.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
     async fn a_late_lane_cannot_undo_an_adoption_or_an_observed_revocation() {
         let binding = RunBinding::default();
         binding.initialize("run-a");
@@ -3700,6 +3808,7 @@ mod tests {
                 assert!(state.finish_group("run-a", "run-c", 42, false).is_err());
                 state.finish_group("run-a", "run-c", 42, true).unwrap();
                 state.finish_group("run-a", "run-c", 42, true).unwrap();
+                assert!(state.finish_group("run-a", "run-c", 42, false).is_err());
                 assert!(state.finish_group("run-a", "run-d", 43, true).is_err());
                 assert!(state.saw_generation("run-a", 100).is_err());
                 state.finish_group("run-c", "run-d", 43, true).unwrap();

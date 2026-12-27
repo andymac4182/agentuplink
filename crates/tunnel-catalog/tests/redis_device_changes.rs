@@ -402,8 +402,8 @@ async fn every_writer_names_the_devices_it_changed_and_no_other_moves_the_number
     bed.end().await;
 }
 
-/// A restarted Redis is refused by comparing generations as text, the shorter
-/// one first: a zero in front would pass an older copy for a newer one.
+/// The restart decision requires a canonical decimal generation even at the
+/// top of the u64 range. Writers must normalize older padded values too.
 #[tokio::test]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL"]
 async fn the_number_is_written_without_a_zero_in_front() {

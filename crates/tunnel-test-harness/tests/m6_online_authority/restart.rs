@@ -34,7 +34,7 @@ impl OwnRedis {
         fs::write(
             directory.path().join("redis.conf"),
             format!(
-                "bind 127.0.0.1 {OTHER_WAY}\nport {}\ndir {path}\nsave \"\"\nappendonly yes\nappendfsync always\nno-appendfsync-on-rewrite no\nmaxmemory-policy noeviction\nuser {username} on >{password} ~tunnel-catalog:{namespace}:membership:operator:* +ping +info +eval +hget +hlen +hset +expire\n",
+                "bind 127.0.0.1 {OTHER_WAY}\nport {}\ndir {path}\nsave \"\"\nappendonly yes\nappendfsync always\nno-appendfsync-on-rewrite no\naof-load-truncated no\nmaxmemory-policy noeviction\nuser {username} on >{password} ~tunnel-catalog:{namespace}:membership:operator:* +ping +info +eval +hget +hlen +hset +expire\n",
                 address.port()
             ),
         )
@@ -240,7 +240,8 @@ impl Group {
             .map_err(|_| "the authority went on with another Redis run")?;
         let output = process.stderr();
         let diagnostic = String::from_utf8_lossy(&output);
-        let refused = diagnostic.contains("Redis run differs from independent durable approval")
+        let refused = diagnostic
+            .contains("Redis run differs from independent durable approval; recovery required")
             || diagnostic.contains(
                 "membership publication conflict; independent authority state review required",
             );
@@ -301,6 +302,38 @@ impl Group {
                 "a call was answered without the operator's word",
             )?;
             sleep(Duration::from_millis(500)).await;
+        }
+        Ok(())
+    }
+
+    async fn all_unready(&self) -> GateResult {
+        for relay in &self.fixture.relays {
+            let (status, _) = common::health_request(
+                relay.consumer,
+                &self.fixture.pki.server_ca.certificate_der,
+                "/readyz",
+            )
+            .await
+            .map_err(|_| "read a relay's readiness")?;
+            require(status == 503, "a relay accepted an unapproved or older run")?;
+        }
+        Ok(())
+    }
+
+    async fn all_ready(&mut self) -> GateResult {
+        let fixture = &mut self.fixture;
+        require(
+            fixture.relay_processes.len() == 3,
+            "a relay process is missing",
+        )?;
+        for (relay, process) in fixture.relays.iter().zip(&mut fixture.relay_processes) {
+            wait_for_ready(
+                process,
+                relay.consumer,
+                &fixture.pki.server_ca.certificate_der,
+            )
+            .await
+            .map_err(|_| "a serving relay did not return to readiness")?;
         }
         Ok(())
     }
@@ -417,20 +450,7 @@ scenario!(a_group_is_out_until_both_commands_are_given, |group| {
         "group restart: served again {took:?} after the authority started, {:?} after the first command",
         asked.elapsed()
     );
-    let fixture = &mut group.fixture;
-    require(
-        fixture.relay_processes.len() == 3,
-        "a relay process is missing",
-    )?;
-    for (relay, process) in fixture.relays.iter().zip(&mut fixture.relay_processes) {
-        wait_for_ready(
-            process,
-            relay.consumer,
-            &fixture.pki.server_ca.certificate_der,
-        )
-        .await
-        .map_err(|_| "a serving relay did not return to readiness")?;
-    }
+    group.all_ready().await?;
 
     // One owner, and a newer one than before.
     let fresh = RedisCatalog::connect_for_recovery(
@@ -467,6 +487,7 @@ scenario!(
         group
             .stays_out("relay-command-only", Duration::from_secs(8))
             .await?;
+        group.all_unready().await?;
         group.authority_ends().await?;
         require(
             group.approve(&next, &DECLARED)?.0,
@@ -476,10 +497,56 @@ scenario!(
         group.fixture.start_authority().await?;
         group
             .serves_within("after-early-rebind", Duration::from_secs(90))
-            .await
-            .map(drop)
+            .await?;
+        group.all_ready().await?;
+
+        // A second restart needs its own commands. Neither the existing
+        // transition nor the last confirmed publication can be reused.
+        group.fixture.stop_authority().await?;
+        group.redis.kill();
+        let mut admin = group.redis.start().await?;
+        group
+            .stays_out("second-restart", Duration::from_secs(4))
+            .await?;
+        group.bring_back(&mut admin).await?;
+        group
+            .serves_within("after-second-restart", Duration::from_secs(90))
+            .await?;
+        group.all_ready().await
     }
 );
+
+scenario!(a_single_relay_rebind_cannot_move_a_serving_group, |group| {
+    group.fixture.stop_authority().await?;
+    group.redis.kill();
+    let mut admin = group.redis.start().await?;
+    let next = redis_run(&mut admin).await?;
+    // Even with a fresh publication, merely changing the run binding
+    // as a single relay would is not the two-declaration group command.
+    let catalog = RedisCatalog::connect_for_recovery(
+        &group.redis.url(),
+        group.fixture.inventory["redis_namespace"]
+            .as_str()
+            .ok_or("namespace")?,
+        "authority-incarnation-a",
+    )
+    .await
+    .map_err(|_| "connect to the restarted Redis")?;
+    catalog
+        .rebind_restarted_redis_run()
+        .await
+        .map_err(|_| "single-relay rebind")?;
+    require(
+        group.approve(&next, &DECLARED)?.0,
+        "approve on the authority only",
+    )?;
+    group.fixture.redis_run = next;
+    group.fixture.start_authority().await?;
+    let client = group.fixture.client(&group.fixture.relays[0].identity)?;
+    group.fixture.wait_checkpoint(&client).await?;
+    group.stays_out("single-relay-rebind", WATCHED).await?;
+    group.all_unready().await
+});
 
 scenario!(
     a_device_revoked_just_before_the_restart_stays_out,
@@ -517,16 +584,7 @@ scenario!(
         group.stays_out("older-copy", WATCHED).await?;
         // A refusal at the former owner alone leaves two other possible
         // entry points. Check the relays that were idle at revocation too.
-        for relay in &group.fixture.relays {
-            let (status, _) = common::health_request(
-                relay.consumer,
-                &group.fixture.pki.server_ca.certificate_der,
-                "/readyz",
-            )
-            .await
-            .map_err(|_| "read a relay's readiness after rollback")?;
-            require(status == 503, "a relay accepted the older copy")?;
-        }
+        group.all_unready().await?;
         revoked.credential_probe_fails().await
     }
 );
@@ -780,8 +838,8 @@ scenario!(two_live_redis_and_a_wrong_word_end_the_old_owner, |group| {
     require(old_served <= new_served, "two relays served one device")
 });
 
-// Each command changes one value, whole or not at all, so one that ends in the
-// middle is simply given again.
+// The relay command changes the binding and its transition together. The
+// authority replaces the durable state as one file. Neither may tear.
 scenario!(the_commands_can_be_cut_off_and_given_again, |group| {
     let old_run = group.fixture.redis_run.clone();
     group.redis.kill();
@@ -798,17 +856,25 @@ scenario!(the_commands_can_be_cut_off_and_given_again, |group| {
             .as_str()
             .ok_or("namespace")?
     );
+    let continuity = bound.replace("meta:redis_run_id", "meta:continuity");
+    let transition = format!("group:{old_run}:{next}:");
     let mut moved_at = None;
     for delay in (0..400).step_by(20) {
         cut_off(&group.fixture.relay_binary, &rebind, delay).await?;
-        let run: String = redis::cmd("GET")
+        let (run, proof): (String, Option<String>) = redis::cmd("MGET")
             .arg(&bound)
+            .arg(&continuity)
             .query_async(&mut admin)
             .await
             .map_err(|_| "read the run that is bound")?;
         require(
-            run == old_run || run == next,
-            "a run id was written in part",
+            (run == old_run && proof.is_none())
+                || (run == next
+                    && proof
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix(&transition))
+                        .is_some_and(|floor| floor.parse::<u64>().is_ok())),
+            "the run and restart record were not written together",
         )?;
         require(moved_at.is_none() || run == next, "the binding went back")?;
         if run == next && moved_at.is_none() {
@@ -835,6 +901,10 @@ scenario!(the_commands_can_be_cut_off_and_given_again, |group| {
     ];
     approve.extend(DECLARED);
     let mut approved_at = None;
+    let before = group.fixture.state()?;
+    let mut expected = before.clone();
+    expected["expected_redis_run_id"] = next.clone().into();
+    expected["confirmed"] = serde_json::Value::Null;
     for delay in (0..60).step_by(3) {
         cut_off(&group.fixture.authority_binary, &approve, delay).await?;
         let state = group.fixture.state()?;
@@ -842,8 +912,8 @@ scenario!(the_commands_can_be_cut_off_and_given_again, |group| {
             .as_str()
             .ok_or("no approved run")?;
         require(
-            run == old_run || run == next,
-            "a run id was approved in part",
+            state == before || state == expected,
+            "a partial authority approval",
         )?;
         require(
             approved_at.is_none() || run == next,
@@ -857,10 +927,7 @@ scenario!(the_commands_can_be_cut_off_and_given_again, |group| {
     // Whole by now, or done by this one; then refused, with nothing changed.
     let _ = operate(&group.fixture.authority_binary, &approve)?;
     let approved = group.fixture.state()?;
-    require(
-        approved["expected_redis_run_id"] == next.as_str(),
-        "the repeated approval did not take",
-    )?;
+    require(approved == expected, "the repeated approval did not take")?;
     require(
         !operate(&group.fixture.authority_binary, &approve)?.0
             && group.fixture.state()? == approved,

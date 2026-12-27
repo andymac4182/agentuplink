@@ -183,6 +183,7 @@ only; this guide does not assert a current hosted result.
 | Supervisor IPC, `status` | Supported on Linux and macOS: `tunnel-exit-node status` reads a redacted snapshot over an owner-only Unix socket ([runtime.md](runtime.md#supervisor-status-ipc)); **not on Windows** | M6-06, M6-C206 |
 | Backup and restore of the Redis catalog | Operator's Redis tooling; recovery approvals can be signed with `tunnel-authority`, with independent fencing and revocation reconciliation still required | M6-C22 |
 | A Redis restart in place that keeps its data (one relay) | Supported: a serving relay with `redis_restart_continuity_seconds` re-binds by itself on a durable Redis (`appendfsync always`); a relay started after the restart does so with its witness file, and needs `tunnel-relay rebind-redis-run` once without it (section 4). A Redis that came back empty or older than the relay's last token is refused. **Failover to a replica, or a restore: not supported this way** | M6-C65 |
+| A Redis restart in place that keeps its data (a group) | [Two explicit commands](#a-group-after-a-redis-restart) after fencing the old run. The authority and relays refuse a changed run by default. | M6-C950 |
 | Metrics and audit log | Metrics: a minimal, opt-in, unauthenticated listener on a loopback or private address (`metrics_bind`, section 5). Audit log: **not supported in this alpha** | M6-C24 |
 | One relay and its Redis on Fly.io | Dockerfiles, `fly.toml` files, a runbook and a cost list in [deploy-fly.md](deploy-fly.md), proved with Docker on one machine and run on Fly: one relay serves from an image built from `main`, measured end to end from a Mac (reconnect through a relay restart included) | M6-C70 |
 
@@ -2023,10 +2024,10 @@ of snapshotting it. The older *relay* is not affected: it ignores the key.
 **Backup and restore.** Only the Redis catalog holds durable state. Back it up
 with your Redis tooling, using the durability settings in
 [cluster.md](cluster.md#redis-durability-backup-and-recovery). Leases, presence
-and tickets are not recoverable state. A restore, a cluster's Redis restart,
-or any doubt about which Redis is authoritative must go through recovery. Do
-not just restart the relays. A single relay's Redis that restarted in place
-has its own path, below.
+and tickets are not recoverable state. A restore or any doubt about which
+Redis is authoritative requires fenced recovery. A verified in-place restart
+has separate procedures below for a single relay and for
+[a group](#a-group-after-a-redis-restart).
 
 Relays notice an older copy by themselves when they next ask, within half a
 second: Redis is another run, or its device change number went back. They can't
@@ -2119,8 +2120,8 @@ before Redis went away (plus any time the token loop was failing) holds it
 too and can lack writes acknowledged after it -- including a `revoke-grant`,
 `revoke-device` or `revoke-credential` you ran in that window. So do not set
 it on a replicated or failover Redis, and never restore a backup under it. It
-is refused with `[cluster]`: a cluster relay never adopts another Redis run,
-by token or by re-attestation. The relay itself stays up across the restart;
+is refused with `[cluster]`. The [group procedure](#a-group-after-a-redis-restart)
+requires both operator commands. A single relay stays up across the restart;
 device sessions end with `AUTHORITY_UNAVAILABLE` and the devices reconnect by
 themselves. Measured with the shipped binaries on an AOF Redis
 (`scripts/m6-redis-restart-verify.sh`): the echo was served again 0.3 to 54 s
@@ -2225,10 +2226,10 @@ backup had, such as a revoked credential or grant; use recovery or a new
 namespace instead.
 
 <a id="a-group-after-a-redis-restart"></a>
-**A group after a Redis restart (M6-C950).** A group of relays never accepts a
-restarted Redis by itself, and neither does its membership authority. After any
-restart, an update included, every relay of the group answers 503 and the
-authority ends, until you give two commands. Plan Redis updates for that.
+**A group after a Redis restart (M6-C950).** Plan for downtime even for a
+Redis update. A running group refuses the changed run and loses readiness.
+The membership authority exits when it detects the mismatch. Restoring
+service requires a command on one relay and another on the stopped authority.
 
 First make sure of two things. Nothing can check them for you:
 
@@ -2243,8 +2244,11 @@ tunnel-relay rebind-redis-run --config /etc/agent-tunnel/relay.toml \
   --redis-restarted-in-place --old-redis-unreachable
 ```
 
-Run it once, on any relay's machine. It prints both run ids and the second
-command, for the authority, which must be stopped:
+Run it once using a relay's `[cluster]` configuration. Its Redis user must be
+able to read the membership directory (`HLEN`, `HGETALL`) and write the run
+binding and restart record together (`MSET`). Keep the publisher's separate
+ACL unchanged. The command prints both run IDs and the next command. Stop the
+authority if it is still running, then run the following on its host.
 
 ```sh shape-only
 tunnel-authority approve-redis-restart --config /var/lib/agentuplink-authority/secrets/authority.toml \
@@ -2252,9 +2256,18 @@ tunnel-authority approve-redis-restart --config /var/lib/agentuplink-authority/s
   --redis-restarted-in-place --old-redis-unreachable
 ```
 
-Start the authority again. The relays follow without a restart and devices join
-again by themselves. A relay of a version from before these commands stays out
-until you restart it.
+Start the authority again. Each running relay waits for a publication for its
+node newer than the directory at rebind, and checks signed membership and
+checkpoints as usual. Check `/readyz` on each relay. A relay that exited
+during the outage needs starting again. Let upgraded relays recover before
+restarting an older relay, which stays out until restarted and can clear the
+restart record at startup. Devices configured to reconnect can then rejoin.
+
+If a command lost its reply, check the bound run and the authority's
+`expected_redis_run_id` before retrying. Repeating the relay command on the
+same run leaves the recorded version unchanged. The authority refuses a
+repeated approval once its state names the new run. If the IDs disagree
+with the expected transition, stop and use fenced recovery.
 
 A relay that could not give a device free while Redis was away ends with exit
 status 1 when it is stopped later, and logs `left an owner release unsettled`:
@@ -2265,10 +2278,11 @@ ownership within 30 seconds.
 with the other. Two relays can then own the same device, and a device or a
 person you revoke in one is still let in through the other. **If the first is
 wrong**, whatever the old copy held is valid again, such as a revoked
-credential. A relay that kept running refuses a Redis that holds less than it
-has read (`class=continuity`), and never goes back to one it has left; one that
-you start afterwards can't tell. In either case stop the relays and use the
-recovery below.
+credential. A running relay rejects a generation below the highest one it
+has observed (`class=continuity`) and requires a transition from its own
+previous run. This cannot detect writes lost since its last observation.
+A restarted relay loses that observation. In either case stop the relays
+and use the recovery below.
 
 For a large tenant, size [sessions and descriptors](exit-fleets.md#plan-the-relay-budget)
 and see the [group index upgrade](exit-fleets.md#upgrade-an-existing-namespace)

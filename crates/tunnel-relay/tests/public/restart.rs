@@ -460,6 +460,12 @@ async fn without_proof_an_operator_decides_and_the_relay_goes_on() {
     machine.stop_redis();
     machine.copy_data("before");
     machine.start_redis(DURABLE).await;
+    // Using the group command with a single relay's file must not silently
+    // perform a different recovery.
+    assert!(!machine.operate(
+        &["rebind-redis-run"],
+        &["--redis-restarted-in-place", "--old-redis-unreachable"]
+    ));
     assert!(machine.operate(&["rebind-redis-run"], &["--redis-restarted-in-place"]));
     assert!(machine.operate(&["public", "list"], &[]));
     assert!(machine.witness().exists(), "looking changes nothing");

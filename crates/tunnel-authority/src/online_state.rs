@@ -300,6 +300,13 @@ pub fn approve_restart(config: &Config, previous_run: &str, expected_run: &str) 
     if state.expected_redis_run_id != previous_run {
         return Err("the approved Redis run is not the previous one named; nothing changed");
     }
+    // Only an inventory this configuration could publish may be carried
+    // forward. Refuse a different signer or endpoint policy before writing.
+    state.inventory.validate(
+        config,
+        config.issuer(&state.inventory)?.as_ref(),
+        Utc::now(),
+    )?;
     state.expected_redis_run_id = expected_run.into();
     state.confirmed = None;
     store.replace(&state.bytes()?)

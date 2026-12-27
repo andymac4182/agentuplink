@@ -986,13 +986,13 @@ impl RedisCatalog {
             String::new(),
             node_id.to_owned(),
         ];
-        binding.set_scope(scope)?;
+        binding.check_scope(&scope)?;
         let reply: Vec<String> = self.eval(lane::SCRIPT_GROUP_RESTART, &keys, &args).await?;
         let (generation, approved) = lane::group_decision(&reply)?;
         if !approved {
             return Err(CatalogError::Conflict(RUN_BINDING_CHANGED));
         }
-        binding.saw_generation(&run, generation).await
+        binding.start_group(scope, run, generation).await
     }
 
     fn rebind_scope(&self, group: Option<lane::GroupRestart>) -> Result<RebindScope, CatalogError> {
@@ -1136,9 +1136,12 @@ impl RedisCatalog {
             ]);
             args.push(MAX_SIGNED_MEMBERSHIP_RECORDS.to_string());
         }
-        let reply: Vec<String> = self
-            .eval_durable_write(SCRIPT_OPERATOR_REBIND_RUN, &keys, &args)
-            .await?;
+        let reply: Vec<String> = if group {
+            self.eval_durable_write(SCRIPT_OPERATOR_REBIND_RUN, &keys, &args)
+                .await?
+        } else {
+            self.eval(SCRIPT_OPERATOR_REBIND_RUN, &keys, &args).await?
+        };
         match reply.as_slice() {
             [status, current] if status == "current" => Ok(RedisRunRebind::AlreadyCurrent {
                 run_id: current.clone(),
@@ -1148,6 +1151,7 @@ impl RedisCatalog {
                 run_id: current.clone(),
             }),
             [status] if status == "unbound" => Err(CatalogError::Conflict(NAMESPACE_UNBOUND)),
+            [status] if status == "invalid" => Err(CatalogError::Conflict(CONTINUITY_MISMATCH)),
             [status] if status == "incarnation" => {
                 Err(CatalogError::Conflict("active deployment incarnation"))
             }
@@ -4932,7 +4936,8 @@ if ARGV[3] then
       return {'invalid'}
     end
     local version = value.version
-    if not version:match('^[1-9]%d*$') or #version > 20 then return {'invalid'} end
+    if not version:match('^[1-9]%d*$') or #version > 20 or
+       (#version == 20 and version >= '18446744073709551615') then return {'invalid'} end
     if #version > #floor or (#version == #floor and version > floor) then floor = version end
   end
   local proof = 'group:' .. run .. ':' .. ARGV[2] .. ':' .. floor

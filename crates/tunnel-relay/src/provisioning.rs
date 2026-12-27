@@ -1104,6 +1104,12 @@ pub async fn rebind_redis_run(args: &[OsString]) -> Result<String, Box<dyn Error
     }
     let config = load_config(&config_path)?;
     let group = config.cluster.is_some();
+    if unreachable && !group {
+        return Err(ProvisioningError::Usage(
+            "--old-redis-unreachable requires a [cluster] configuration. Check the relay configuration before re-binding the Redis run",
+        )
+        .into());
+    }
     if group && !unreachable {
         return Err(ProvisioningError::Usage(
             "rebind-redis-run in a group also requires --old-redis-unreachable: declare that the Redis from before has ended and that no relay, authority or other program can still reach it. If one can, two relays can own the same device and a revoked one can stay connected. A Redis that was restored or replaced needs the recovery workflow",
