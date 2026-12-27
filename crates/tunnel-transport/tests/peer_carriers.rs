@@ -2142,6 +2142,45 @@ async fn relays_with_different_chunk_sizes_understand_each_other() -> TestResult
     Ok(())
 }
 
+/// The owner echoes a large request in small pieces, then the ingress
+/// receives one large DATA frame from an owner that assembled the request.
+#[cfg(feature = "joined-relay-reads")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http3_accepts_a_large_send_with_a_512_byte_receiver_in_either_direction() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let small = PeerTransportLimits {
+        max_chunk_bytes: 512,
+        ..PeerTransportLimits::default()
+    };
+    let large = PeerTransportLimits::default();
+    let body: Vec<u8> = (0..large.max_chunk_bytes)
+        .map(|n| (n % 251) as u8)
+        .collect();
+    assert!(body.len() > small.max_chunk_bytes);
+    let carrier = PeerCarrier::Http3;
+    for (ours, theirs, path) in [
+        (large.clone(), small.clone(), "/echo"),
+        (small, large, "/owned"),
+    ] {
+        let server = Server::start(&pki, &b, pins(&[&a]), theirs, &[carrier]).await?;
+        let (client, _) = client(&pki, &a, pins(&[&b]), ours, carrier)?;
+        let reply = timeout(
+            PATIENCE,
+            exchange(&client, server.address(carrier), path, &body),
+        )
+        .await??;
+        assert_eq!(in_use(&client).await, carrier);
+        assert!(
+            reply == body,
+            "mismatched {path} body, got {} bytes",
+            reply.len()
+        );
+        server.stop().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_peer_that_never_starts_http_is_given_one_deadline() -> TestResult {
     let pki = Pki::new();

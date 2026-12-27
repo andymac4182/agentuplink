@@ -866,30 +866,15 @@ async fn readers_that_stop_hold_one_packet_unless_reads_are_joined() -> TestResu
             for stream in &mut streams {
                 let read = poll_fn(|cx| stream.poll_data(cx)).await?.ok_or("no data")?;
                 let most = if joined {
-                    h3_quinn::CHUNKS_IN_ONE_READ
+                    h3_quinn::MAX_JOINED_BYTES.min(limits.max_chunk_bytes)
                 } else {
-                    1
+                    PACKET
                 };
-                assert!(
-                    read.len() <= most * PACKET,
-                    "{} bytes in one read",
-                    read.len()
-                );
+                assert!(read.len() <= most, "{} bytes in one read", read.len());
                 total += read.len();
             }
             links.push((link, quic, streams, writers));
         }
-        assert!(
-            total
-                <= connections
-                    * STREAMS
-                    * PACKET
-                    * if joined {
-                        h3_quinn::CHUNKS_IN_ONE_READ
-                    } else {
-                        1
-                    }
-        );
         held.push(total / connections);
         for (link, ..) in &links {
             link.close(0_u32.into(), b"done");
@@ -902,7 +887,7 @@ async fn readers_that_stop_hold_one_packet_unless_reads_are_joined() -> TestResu
 }
 
 /// MPATH-09: one packet may itself exceed the receiver's cap. Check the
-/// direct path, the first joined size and a suffix crossing packet boundaries.
+/// sub-packet reads, uneven boundaries and EOF without sending a full batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn joined_reads_never_exceed_the_limit_or_wait_for_a_batch() -> TestResult {
     use h3::quic::RecvStream as _;
@@ -920,33 +905,144 @@ async fn joined_reads_never_exceed_the_limit_or_wait_for_a_batch() -> TestResult
     let (link, accepted) = tokio::try_join!(dial, accept)?;
     let mut quic = h3_quinn::Connection::new(accepted);
     let body = payload(65);
-    for cap in [1_024, 2_399, 2_400, 8_191, 65_536] {
+    for cap in [512, 1_024, 2_399, 2_400, 8_191, 65_536] {
         quic = quic.with_joined_reads(cap);
-        let (mut send, _) = link.open_bi().await?;
-        send.write_all(b"x").await?;
+        timeout(Duration::from_secs(5), async {
+            let (mut send, _recv) = link.open_bi().await?;
+            send.write_all(b"x").await?;
+            let mut stream = poll_fn(|cx| {
+                <h3_quinn::Connection as h3::quic::Connection<Bytes>>::poll_accept_bidi(
+                    &mut quic, cx,
+                )
+            })
+            .await?;
+            let first = poll_fn(|cx| stream.poll_data(cx)).await?;
+            assert_eq!(first, Some(Bytes::from_static(b"x")));
+            // The initial flow-control credit can be less than the body.
+            let write = async {
+                send.write_all(&body).await?;
+                send.finish()?;
+                TestResult::Ok(())
+            };
+            let read = async {
+                let mut received = 0;
+                while let Some(chunk) = poll_fn(|cx| stream.poll_data(cx)).await? {
+                    assert!(
+                        (1..=cap).contains(&chunk.len()),
+                        "limit {cap}, got {}",
+                        chunk.len()
+                    );
+                    let end = received + chunk.len();
+                    assert_eq!(chunk, &body[received..end]);
+                    received = end;
+                }
+                assert_eq!(received, body.len());
+                assert!(poll_fn(|cx| stream.poll_data(cx)).await?.is_none());
+                TestResult::Ok(())
+            };
+            tokio::try_join!(write, read)?;
+            TestResult::Ok(())
+        })
+        .await??;
+    }
+    link.close(0_u32.into(), b"done");
+    Ok(())
+}
+
+/// MPATH-09: Quinn's assembler compacts 2,049 adjacent fragments into
+/// one chunk. After a single small read, further bytes must still be in
+/// Quinn, charged against its window and subject to the peer's reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compacted_input_stays_under_flow_control_until_the_next_joined_read() -> TestResult {
+    use h3::quic::{RecvStream as _, StreamErrorIncoming};
+    use std::future::poll_fn;
+    const FRAGMENTS: usize = 2_049;
+    const SIZE: usize = 100;
+    const CAP: usize = 8_191;
+    let limits = PeerTransportLimits {
+        max_stream_body_bytes: FRAGMENTS * SIZE,
+        ..PeerTransportLimits::default()
+    };
+    let (client, _, server, _) = quic_endpoints(&limits, &limits)?;
+    let exercise = async {
+        let dial = client.connect(server.local_addr()?, NAME)?;
+        let accept = async {
+            server
+                .accept()
+                .await
+                .ok_or(quinn::ConnectionError::LocallyClosed)?
+                .await
+        };
+        let (link, accepted) = tokio::try_join!(dial, accept)?;
+        // One frame at a time, so the sender cannot coalesce our writes.
+        let fill = || async {
+            let (mut send, recv) = link.open_bi().await?;
+            for _ in 0..FRAGMENTS {
+                let frames = accepted.stats().frame_rx.stream;
+                send.write_all(&[7; SIZE]).await?;
+                while accepted.stats().frame_rx.stream == frames {
+                    tokio::task::yield_now().await;
+                }
+            }
+            TestResult::Ok((send, recv))
+        };
+        // Confirm the same input really does produce an oversized chunk.
+        let (mut probe, _reply) = fill().await?;
+        let (_response, mut raw) = accepted.accept_bi().await?;
+        let compact = raw
+            .read_chunk(usize::MAX, true)
+            .await?
+            .ok_or("missing probe")?;
+        assert!(
+            compact.bytes.len() > 64 * 1_024,
+            "probe only got {} bytes",
+            compact.bytes.len()
+        );
+        probe.finish()?;
+        while raw.read_chunk(usize::MAX, true).await?.is_some() {}
+        probe.stopped().await?;
+
+        let mut quic = h3_quinn::Connection::new(accepted.clone()).with_joined_reads(CAP);
+        let (mut send, _reply) = fill().await?;
         let mut stream = poll_fn(|cx| {
             <h3_quinn::Connection as h3::quic::Connection<Bytes>>::poll_accept_bidi(&mut quic, cx)
         })
         .await?;
-        let first = timeout(Duration::from_secs(2), poll_fn(|cx| stream.poll_data(cx))).await??;
-        assert_eq!(first, Some(Bytes::from_static(b"x")));
-        send.write_all(&body).await?;
-        send.finish()?;
-        let mut received = 0;
-        while let Some(chunk) =
-            timeout(Duration::from_secs(2), poll_fn(|cx| stream.poll_data(cx))).await??
-        {
-            assert!(
-                (1..=cap).contains(&chunk.len()),
-                "limit {cap}, got {}",
-                chunk.len()
-            );
-            let end = received + chunk.len();
-            assert_eq!(chunk, &body[received..end]);
-            received = end;
+        let first = poll_fn(|cx| stream.poll_data(cx))
+            .await?
+            .ok_or("missing batch")?;
+        assert_eq!(first.len(), CAP);
+        assert!(first.iter().all(|&byte| byte == 7));
+        // CAP is below the window's 1/8 update threshold. Consuming the
+        // entire compacted chunk would let the sender write again.
+        assert!(
+            timeout(Duration::from_millis(100), send.write(b"x"))
+                .await
+                .is_err()
+        );
+        let resets = accepted.stats().frame_rx.reset_stream;
+        send.reset(73_u32.into())?;
+        while accepted.stats().frame_rx.reset_stream == resets {
+            tokio::task::yield_now().await;
         }
-        assert_eq!(received, body.len());
-    }
-    link.close(0_u32.into(), b"done");
-    Ok(())
+        assert!(matches!(
+            poll_fn(|cx| stream.poll_data(cx)).await,
+            Err(StreamErrorIncoming::StreamTerminated { error_code: 73 })
+        ));
+
+        let (mut send, _reply) = link.open_bi().await?;
+        send.write_all(&[9; CAP + 1]).await?;
+        let mut stream = poll_fn(|cx| {
+            <h3_quinn::Connection as h3::quic::Connection<Bytes>>::poll_accept_bidi(&mut quic, cx)
+        })
+        .await?;
+        assert!(poll_fn(|cx| stream.poll_data(cx)).await?.is_some());
+        stream.stop_sending(81);
+        stream.stop_sending(82);
+        assert_eq!(send.stopped().await?, Some(81_u32.into()));
+        assert!(poll_fn(|cx| stream.poll_data(cx)).await.is_err());
+        link.close(0_u32.into(), b"done");
+        TestResult::Ok(())
+    };
+    timeout(Duration::from_secs(20), exercise).await?
 }

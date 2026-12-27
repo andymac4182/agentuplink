@@ -64,11 +64,10 @@ impl Connection {
         }
     }
 
-    /// Join up to [`CHUNKS_IN_ONE_READ`] packets that have already arrived in
-    /// one read of a stream, and never more than `most_bytes`. A stream whose
-    /// reader stops then holds up to that many outside flow control instead
-    /// of one, so use this only where the number of connections and streams
-    /// is small. Zero disables joining.
+    /// Read up to `most_bytes` already available ordered bytes in one poll,
+    /// capped by [`MAX_JOINED_BYTES`]. Zero restores single-chunk reads.
+    /// Only opt in on links with a bounded number of streams, as a stalled
+    /// consumer can hold this many bytes outside QUIC flow control.
     pub fn with_joined_reads(self, most_bytes: usize) -> Self {
         Self {
             joined_reads: (most_bytes != 0).then_some(most_bytes),
@@ -414,8 +413,6 @@ pub struct RecvStream {
     is_0rtt: bool,
     stopped: bool,
     joined_reads: Option<usize>,
-    /// What a joined read took beyond the most bytes it may return.
-    unread: Bytes,
 }
 
 impl RecvStream {
@@ -428,7 +425,6 @@ impl RecvStream {
             stream_id,
             stopped: false,
             joined_reads,
-            unread: Bytes::new(),
         }
     }
 }
@@ -446,44 +442,26 @@ impl quic::RecvStream for RecvStream {
                 ReadError::ClosedStream,
             ))));
         }
-        // Preserve the original one-chunk path for every non-opted-in link.
-        // For a cap smaller than two packets Quinn can split one chunk in
-        // place. In particular a 1 KiB cap is smaller than a typical packet.
-        let limit = self.joined_reads.unwrap_or(usize::MAX);
-        if self.joined_reads.is_none() || limit < 2 * PACKET_ESTIMATE {
-            let mut read = std::pin::pin!(self.stream.read_chunk(limit, true));
+        let Some(limit) = self.joined_reads else {
+            let mut read = std::pin::pin!(self.stream.read_chunk(usize::MAX, true));
             return Poll::Ready(
                 ready!(read.as_mut().poll(cx))
                     .map(|chunk| chunk.map(|c| c.bytes))
                     .map_err(convert_read_error_to_stream_error),
             );
-        }
-        if !self.unread.is_empty() {
-            let next = self.unread.len().min(limit);
-            return Poll::Ready(Ok(Some(self.unread.split_to(next))));
-        }
-        let mut chunks = [const { Bytes::new() }; CHUNKS_IN_ONE_READ];
-        let most = (limit / PACKET_ESTIMATE).min(CHUNKS_IN_ONE_READ);
-        let read = {
-            let mut read = std::pin::pin!(self.stream.read_chunks(&mut chunks[..most]));
-            match read.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(read)) => read,
-                Poll::Ready(Err(error)) => {
-                    return Poll::Ready(Err(convert_read_error_to_stream_error(error)))
-                }
-            }
         };
-        let Some(read) = read else {
+        // Quinn may compact many fragments into one chunk. Its ordered
+        // poll_read caps each removal at the remaining buffer space and
+        // returns immediately after exhausting currently available data.
+        // All excess stays in Quinn, subject to flow control and RESET.
+        let mut bytes = vec![0; limit.min(MAX_JOINED_BYTES)];
+        let n = ready!(self.stream.poll_read(cx, &mut bytes))
+            .map_err(convert_read_error_to_stream_error)?;
+        if n == 0 {
             return Poll::Ready(Ok(None));
-        };
-        let mut joined = join_chunks(&mut chunks[..read]);
-        // Chunk sizes vary. Retain the ordered suffix even when one chunk
-        // alone exceeds the limit. Never poll Quinn past that suffix.
-        if joined.len() > limit {
-            self.unread = joined.split_off(limit);
         }
-        Poll::Ready(Ok(Some(joined)))
+        bytes.truncate(n);
+        Poll::Ready(Ok(Some(Bytes::from(bytes.into_boxed_slice()))))
     }
 
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
@@ -492,7 +470,6 @@ impl quic::RecvStream for RecvStream {
             return;
         }
         let error_code = VarInt::from_u64(error_code).expect("invalid error_code");
-        self.unread = Bytes::new();
         self.stream.stop(error_code).ok();
         self.stopped = true;
     }
@@ -513,24 +490,9 @@ impl quic::Is0rtt for RecvStream {
     }
 }
 
-/// How many chunks one read may join. It also bounds what a stream can hold
-/// outside Quinn's flow control: this many packets.
-pub const CHUNKS_IN_ONE_READ: usize = 32;
-
-/// A sizing estimate for the batch. The actual byte cap is enforced separately.
-const PACKET_ESTIMATE: usize = 1_200;
-
-/// Join chunks that follow each other, in an allocation of exactly their size.
-fn join_chunks(chunks: &mut [Bytes]) -> Bytes {
-    if let [only] = chunks {
-        return std::mem::take(only);
-    }
-    let mut joined = Vec::with_capacity(chunks.iter().map(Bytes::len).sum());
-    for chunk in chunks {
-        joined.extend_from_slice(&std::mem::take(chunk));
-    }
-    Bytes::from(joined)
-}
+/// Maximum byte budget of a joined read, equivalent to 32 full UDP
+/// payloads on a 1,500-byte IPv4 path. QUIC chunk sizes can be much larger.
+pub const MAX_JOINED_BYTES: usize = 32 * 1_472;
 
 fn convert_read_error_to_stream_error(error: ReadError) -> StreamErrorIncoming {
     match error {
