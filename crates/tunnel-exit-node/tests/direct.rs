@@ -230,7 +230,11 @@ async fn read_on_the_way(
         }
         String::from_utf8(asked).unwrap()
     };
+    // An app that cannot connect asks nothing, as when no port is left.
+    let reading = timeout(SOON, reading);
     let (opened, asked) = tokio::join!(open(&here, machine, key, invite), reading);
+    let opened = opened.map(drop);
+    let asked = asked.unwrap_or_else(|_| panic!("nothing was asked: {opened:?}"));
     assert_eq!(opened.is_ok(), at.is_some());
     asked
 }
@@ -438,7 +442,8 @@ async fn one_app_that_asks_all_the_time_holds_up_no_other() {
     }
     let during = another_gets_in(&desk).await;
     assert!(!flood.is_finished(), "the flood was over before");
-    timeout(SOON, flood).await.unwrap().unwrap();
+    // Its thousand pauses of 1 ms are 15 ms each on Windows.
+    timeout(SOON * 3, flood).await.unwrap().unwrap();
     let after = another_gets_in(&desk).await;
     eprintln!("another app got in after {during:?}, and {after:?} once it was over");
     assert!(

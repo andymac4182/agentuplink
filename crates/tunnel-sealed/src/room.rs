@@ -118,8 +118,11 @@ impl Room {
             let oldest = those.next().map(|place| place.since);
             oldest.filter(|_| those.count() + 1 >= ARRIVING_DIRECTLY)
         };
-        if let Some(since) = oldest {
-            tokio::time::sleep(TO_ASK.saturating_sub(since.elapsed())).await;
+        let wait = oldest.map(|since| TO_ASK.saturating_sub(since.elapsed()));
+        // Even a sleep of no time lasts until the timer's next tick.  On Windows
+        // that is 15 ms, and it would be that for each one of a crowd.
+        if let Some(wait) = wait.filter(|wait| !wait.is_zero()) {
+            tokio::time::sleep(wait).await;
         }
     }
 

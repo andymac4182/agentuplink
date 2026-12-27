@@ -103,6 +103,9 @@ tokio = { version = "1.54.2", features = ["test-util"] }
 # M6-C25: signs a genuine X.509 v1 certificate at test time; no v1 generator
 # in the tree can, and no key material is committed.
 ring = "0.17.14"
+# `direct.rs` decodes a sealed hello, on Windows too, where the crate itself
+# does not use base64 (already locked).
+base64 = "0.23.1"
 
 # `reconnect_cli.rs` resets a connection mid-handshake (`SO_LINGER` 0).
 [target.'cfg(unix)'.dev-dependencies]
