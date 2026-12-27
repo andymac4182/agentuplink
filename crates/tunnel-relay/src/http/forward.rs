@@ -3259,7 +3259,10 @@ async fn forward_once(
     };
     // The caller is known before the call takes a place here, so a request
     // without a valid token never holds one.
-    let (claims, permit) = match state.enter(oidc, &authorization).await {
+    let (claims, permit) = match state
+        .enter(oidc, &authorization, request.extensions().get())
+        .await
+    {
         Ok(entered) => entered,
         Err(NotEntered::Full) => return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS),
         Err(NotEntered::Unready) => return cluster_unready_error(),
@@ -7490,6 +7493,10 @@ mod waiting_size_tests {
         size_of::<R>()
     }
 
+    fn size6<A, B, C, D, E, F, R>(_: impl Fn(A, B, C, D, E, F) -> R) -> usize {
+        size_of::<R>()
+    }
+
     /// A handler is allocated whole when its request comes in, and a thousand
     /// may wait for a place. What only a running call needs comes later.
     #[test]
@@ -7497,12 +7504,12 @@ mod waiting_size_tests {
         let sizes = [
             ("proxy", size2(http_proxy_route)),
             ("service", size3(http_forward_route)),
-            ("devices", size2(super::super::list_devices)),
-            ("services", size3(super::super::list_services)),
-            ("echo", size4(super::super::echo)),
-            ("stream", size4(super::super::echo_stream)),
-            ("descriptor", size4(super::super::fs::serve_descriptor)),
-            ("session", size5(super::super::fs::upgrade_session)),
+            ("devices", size3(super::super::list_devices)),
+            ("services", size4(super::super::list_services)),
+            ("echo", size5(super::super::echo)),
+            ("stream", size5(super::super::echo_stream)),
+            ("descriptor", size5(super::super::fs::serve_descriptor)),
+            ("session", size6(super::super::fs::upgrade_session)),
         ];
         println!("{sizes:?}, running {}", size3(forward_with_place));
         for (name, size) in sizes {
