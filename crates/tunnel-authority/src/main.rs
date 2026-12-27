@@ -28,6 +28,7 @@ Usage:
   tunnel-authority sign-recovery-approval --key PATH --key-id ID --observation PATH --approval PATH --expected-nonce NONCE --output PATH
   tunnel-authority initialize-membership --config PATH --inventory PATH --expected-redis-run-id RUN
   tunnel-authority approve-membership --config PATH --inventory PATH --expected-revision N --expected-redis-run-id RUN
+  tunnel-authority approve-redis-restart --config PATH --previous-redis-run-id RUN --expected-redis-run-id RUN --redis-restarted-in-place --old-redis-unreachable
   tunnel-authority check-config --config PATH
   tunnel-authority serve --config PATH
 
@@ -60,6 +61,12 @@ initializes or repairs state. initialize-membership explicitly approves the
 independently supplied Redis run; approve-membership requires the service stopped
 and a higher inventory revision. Both version allocators survive approvals and
 incarnation changes. Recovery and CA private keys must not be given to serve.
+approve-redis-restart, with the service stopped, accepts the new run of a Redis
+that restarted from its own files, for the same incarnation and inventory. The
+two last flags are your word that it was not restored or replaced, and that no
+relay, authority or other program can still reach the old one. If one can, two
+relays can own the same device, and a revoked one can stay connected. Run
+tunnel-relay rebind-redis-run first: it prints both run ids.
 Use separate keys for membership and recovery. Never roll back the state volume;
 a valid whole-volume rollback cannot be detected from that same volume alone.
 ";
@@ -86,6 +93,11 @@ enum Command {
         expected_run: String,
         expected_revision: u64,
     },
+    ApproveRestart {
+        config: OsString,
+        previous_run: String,
+        expected_run: String,
+    },
     Serve {
         config: OsString,
     },
@@ -111,7 +123,13 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
     }
     if matches!(
         command.to_str(),
-        Some("initialize-membership" | "approve-membership" | "check-config" | "serve")
+        Some(
+            "initialize-membership"
+                | "approve-membership"
+                | "approve-redis-restart"
+                | "check-config"
+                | "serve"
+        )
     ) {
         return parse_online(command.to_str().ok_or("invalid command")?, args);
     }
@@ -177,11 +195,25 @@ fn parse_online(command: &str, args: impl Iterator<Item = OsString>) -> Result<C
             "--expected-redis-run-id",
             "--expected-revision",
         ][..],
+        "approve-redis-restart" => &[
+            "--config",
+            "--previous-redis-run-id",
+            "--expected-redis-run-id",
+        ][..],
         _ => return Err("unknown authority command"),
+    };
+    // What only the operator can know, each to be said exactly once.
+    let mut undeclared = match command {
+        "approve-redis-restart" => vec!["--redis-restarted-in-place", "--old-redis-unreachable"],
+        _ => Vec::new(),
     };
     let mut args = args;
     let mut options = BTreeMap::new();
     while let Some(flag) = args.next() {
+        if let Some(said) = undeclared.iter().position(|name| flag == *name) {
+            undeclared.remove(said);
+            continue;
+        }
         let name = allowed
             .iter()
             .copied()
@@ -191,6 +223,11 @@ fn parse_online(command: &str, args: impl Iterator<Item = OsString>) -> Result<C
         if value.is_empty() || options.insert(name, value).is_some() {
             return Err("empty or duplicate option");
         }
+    }
+    if !undeclared.is_empty() {
+        return Err(
+            "approve-redis-restart requires --redis-restarted-in-place and --old-redis-unreachable; see --help",
+        );
     }
     let mut take = |name| options.remove(name).ok_or("missing required option");
     let config = take("--config")?;
@@ -209,6 +246,11 @@ fn parse_online(command: &str, args: impl Iterator<Item = OsString>) -> Result<C
             expected_revision: text(take("--expected-revision")?)?
                 .parse()
                 .map_err(|_| "expected revision must be an unsigned integer")?,
+        }),
+        "approve-redis-restart" => Ok(Command::ApproveRestart {
+            config,
+            previous_run: text(take("--previous-redis-run-id")?)?,
+            expected_run: text(take("--expected-redis-run-id")?)?,
         }),
         _ => Err("unknown authority command"),
     }
@@ -407,6 +449,21 @@ fn run(command: Command) -> Result<()> {
             )?;
             println!(
                 "Approved membership inventory; both version allocators preserved; publication required."
+            );
+            Ok(())
+        }
+        Command::ApproveRestart {
+            config,
+            previous_run,
+            expected_run,
+        } => {
+            online_state::approve_restart(
+                &online_config::Config::load(Path::new(&config))?,
+                &previous_run,
+                &expected_run,
+            )?;
+            println!(
+                "Approved Redis run {expected_run} after {previous_run}, on your word that Redis restarted in place; not verified. Start the authority to publish."
             );
             Ok(())
         }

@@ -1652,6 +1652,9 @@ DOCS_SHAPE_ONLY_PERMITTED = {
     # authority; `scripts/m6-redis-restart-verify.sh` runs it against a Redis
     # it restarts, with cargo-built binaries.
     ("tunnel-relay", "rebind-redis-run"),
+    # M6-C950: the authority's half in a group, on its own host with its own
+    # state.
+    ("tunnel-authority", "approve-redis-restart"),
     # M6-C900: has every relay read its devices again, through the Redis
     # authority.
     ("tunnel-relay", "recheck-devices"),
@@ -1695,8 +1698,8 @@ DOCS_PINNED_SECTIONS: dict[str, tuple[int, int, int]] = {
     # commands, +5 assertions.
     "3. Deployment": (17, 20, 2),
     # M6-C65 added `rebind-redis-run` to section 4 as a third shape-only
-    # command.
-    "4. Service installation, upgrade, backup and recovery": (0, 0, 3),
+    # command, and M6-C950 the two commands of a group.
+    "4. Service installation, upgrade, backup and recovery": (0, 0, 5),
     "6. Diagnostics": (4, 7, 0),
 }
 # M6-C219: two untagged fences (the P-256 key example, section 2.2, from

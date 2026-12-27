@@ -159,7 +159,9 @@ impl RedisCatalog {
             .await?;
         match reply.as_slice() {
             [status, run, generation, kept, entries @ ..] if status == "ok" => {
-                let number = parse_u64_decimal(generation)?
+                let generation = parse_u64_decimal(generation)?;
+                self.lane_group.binding().saw_generation(generation);
+                let number = generation
                     .checked_sub(parse_u64_decimal(kept)?)
                     .ok_or_else(invalid)?;
                 let entries = entries
@@ -443,6 +445,20 @@ mod tests {
                     }),
                 };
                 assert!(holds, "{name} does not do what WRITERS says: {writes:?}");
+                // SCRIPT_REBIND_RUN compares generations as text, so each
+                // written one comes out of decimal_increment.
+                for call in &commits {
+                    let value = call.split(',').nth(1).map(str::trim);
+                    assert_eq!(value, Some("next_generation"), "{name}");
+                }
+                for line in body.lines().map(str::trim_start) {
+                    let set = ["local next_generation", "next_generation"];
+                    if commits.is_empty() || !set.iter().any(|set| line.starts_with(set)) {
+                        continue;
+                    }
+                    let counted = ["= decimal_increment(", "= advance_generation("];
+                    assert!(counted.iter().any(|by| line.contains(by)), "{name}: {line}");
+                }
             }
         }
         for (name, _) in WRITERS {

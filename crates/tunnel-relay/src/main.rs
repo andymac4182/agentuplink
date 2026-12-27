@@ -478,7 +478,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
         _ => {
             return Err(
-                "usage: tunnel-relay [--help | --version | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | recheck-devices --config PATH | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | set-body-zstd --config PATH --tenant UUID --device UUID --service UUID --state on|off [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]".into(),
+                "usage: tunnel-relay [--help | --version | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place [--old-redis-unreachable] | rebuild-exit-node-group-index --config PATH --writers-stopped | recheck-devices --config PATH | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | set-body-zstd --config PATH --tenant UUID --device UUID --service UUID --state on|off [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]".into(),
             );
         }
     }
@@ -1191,9 +1191,11 @@ async fn open_authority(config: &ServeConfig) -> Result<Authority, Box<dyn Error
     }
     .map_err(boxed)?;
     // M6-C65: a single relay may adopt a restarted Redis run the namespace
-    // allows; a cluster relay never does (recovery stays the cluster's path).
+    // allows.  One of a group does so only on the operator's word (M6-C950).
     if config.cluster.is_none() {
         catalog.enable_run_rebinding()?;
+    } else {
+        catalog.enable_operator_rebinding()?;
     }
     // A single relay that opted in also keeps a continuity witness, so a
     // Redis restart that kept this relay's last acknowledged write is
@@ -1843,7 +1845,7 @@ const RELAY_SUBCOMMANDS: [&str; 23] = [
 fn print_help() {
     println!(
         "tunnel-relay — authenticated multi-user Agent Tunnel relay\n\n\
-         Usage: tunnel-relay [--help | --version | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | recheck-devices --config PATH | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | set-body-zstd --config PATH --tenant UUID --device UUID --service UUID --state on|off [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]\n\n\
+         Usage: tunnel-relay [--help | --version | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place [--old-redis-unreachable] | rebuild-exit-node-group-index --config PATH --writers-stopped | recheck-devices --config PATH | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | set-body-zstd --config PATH --tenant UUID --device UUID --service UUID --state on|off [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]\n\n\
          --version                 Print the version and the source commit this binary was built from.\n\
          demo-enrollment --settings PATH\n\
                                   Handle one HTTP demo approval over the private service socket.\n\
@@ -1866,9 +1868,12 @@ fn print_help() {
                                   Consume one approval and activate the candidate.\n\
          activate-first-incarnation --config PATH\n\
                                   Bind the configured incarnation to an empty namespace.\n\
-         rebind-redis-run --config PATH --redis-restarted-in-place\n\
+         rebind-redis-run --config PATH --redis-restarted-in-place [--old-redis-unreachable]\n\
                                   After Redis restarted from its own persistence, bind\n\
-                                  the namespace to the new Redis run (single relay).\n\
+                                  the namespace to the new Redis run. A [cluster] relay\n\
+                                  needs both flags: if a relay can still reach the old\n\
+                                  Redis, two relays can own the same device and a revoked\n\
+                                  one can stay connected. Never after a restore.\n\
          rebuild-exit-node-group-index --config PATH --writers-stopped\n\
                                   Rebuild group membership with relays and writers stopped.\n\
          recheck-devices --config PATH\n\

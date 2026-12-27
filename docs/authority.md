@@ -218,6 +218,13 @@ for a confirmed new round. A removed client pin is refused immediately after
 restart, even if publication is unavailable. Newly approved clients receive 503
 until the new inventory has a confirmed round. There is no live reload.
 
+If Redis only restarted in place, `approve-redis-restart` accepts its new run for
+the same incarnation and inventory. It needs the previous run id, the new one
+and two declarations, and drops the confirmation, so no checkpoint is signed
+before the records have been published to the new run. `rebind-redis-run` on a
+relay comes first. When you may use it, and what goes wrong otherwise, is in
+[operator.md](operator.md#a-group-after-a-redis-restart).
+
 For publisher-key rotation, add the new public key alongside the current key
 and roll each relay process so it loads that trust before signing with the new
 key. Copying the trust file alone does not reload it; SIGHUP stages a peer

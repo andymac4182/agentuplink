@@ -945,18 +945,41 @@ impl RedisCatalog {
     /// Single relay only (M6-C65): let this catalog's lanes adopt a new Redis
     /// run the namespace allows -- one an operator re-attested with
     /// `rebind-redis-run`, or, with a continuity witness, one holding this
-    /// process's last acknowledged token.  A catalog that never calls this,
-    /// including every `[cluster]` relay's, refuses any run but the one it
-    /// connected to, as before M6-C65.  Calling it again is a no-op; after the
+    /// process's last acknowledged token.  A catalog that never calls this
+    /// refuses any run but the one it connected to, as before M6-C65; a relay
+    /// of a group calls [`Self::enable_operator_rebinding`] instead.  Calling
+    /// it again is a no-op; after the
     /// configured incarnation changed it is a `Conflict` and the first scope
     /// is kept.
     pub fn enable_run_rebinding(&self) -> Result<(), CatalogError> {
+        self.set_rebind_scope(false)
+    }
+
+    /// A relay of a group (M6-C950): let this catalog's lanes adopt a new
+    /// Redis run once an operator bound the namespace to it with
+    /// `rebind-redis-run`, and never on their own.
+    ///
+    /// The operator's word is what says that Redis came back in place and that
+    /// nothing reaches the old one.  Two mistakes are caught here all the
+    /// same: a Redis whose catalog is older than what this process has read is
+    /// refused (`continuity`), and one this process has left is never taken
+    /// back.  Neither proves that the word was right.
+    ///
+    /// # Errors
+    /// `Conflict` when a different scope was configured before.
+    pub fn enable_operator_rebinding(&self) -> Result<(), CatalogError> {
+        self.set_rebind_scope(true)
+    }
+
+    fn set_rebind_scope(&self, refuse_older_catalog: bool) -> Result<(), CatalogError> {
         let incarnation = self.configured_incarnation()?;
         self.lane_group.binding().set_scope(RebindScope {
             incarnation: incarnation.to_owned(),
             incarnation_key: self.active_incarnation_key(),
             run_key: self.redis_run_id_key(),
             continuity_key: self.continuity_key(),
+            generation_key: self.catalog_generation_key(),
+            refuse_older_catalog,
         })
     }
 
@@ -1188,15 +1211,16 @@ impl RedisCatalog {
         };
         match &tokens {
             Some(tokens) if sound => {
-                arguments.push("1".to_owned());
+                arguments.extend(["1".to_owned(), String::new()]);
                 arguments.extend(tokens.iter().cloned());
             }
-            _ => arguments.push("0".to_owned()),
+            _ => arguments.extend(["0".to_owned(), String::new()]),
         }
         let keys = [
             self.active_incarnation_key(),
             self.redis_run_id_key(),
             self.continuity_key(),
+            self.catalog_generation_key(),
         ];
         let reply: Vec<String> = self
             .eval(lane::SCRIPT_REBIND_RUN, &keys, &arguments)

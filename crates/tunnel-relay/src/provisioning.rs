@@ -1052,6 +1052,10 @@ pub async fn activate_first_incarnation(config_path: &Path) -> Result<String, Bo
 /// The declaration `rebind-redis-run` requires (M6-C65).
 pub const REDIS_RESTARTED_IN_PLACE_FLAG: &str = "--redis-restarted-in-place";
 
+/// The second declaration `rebind-redis-run` requires in a group (M6-C950):
+/// a single relay cannot be on the old Redis and the new one, a group can.
+pub const OLD_REDIS_UNREACHABLE_FLAG: &str = "--old-redis-unreachable";
+
 /// `tunnel-relay rebind-redis-run --config RELAY.toml
 /// --redis-restarted-in-place` (task row M6-C65): after an orderly Redis
 /// restart that kept its data, move the namespace's run binding to the new
@@ -1063,12 +1067,14 @@ pub const REDIS_RESTARTED_IN_PLACE_FLAG: &str = "--redis-restarted-in-place";
 /// cannot distinguish a restart that kept every acknowledged write from a
 /// restore of an older consistent backup, so the operator must declare, with
 /// the flag, that Redis restarted from its own persistence and was not
-/// restored or replaced.  A single relay only: a `[cluster]` deployment's
-/// Redis recovery is the approved `recover` workflow (M6-C22).
+/// restored or replaced.  In a `[cluster]` deployment the operator also
+/// declares that nothing reaches the old Redis any more (M6-C950); what this
+/// cannot cover stays with the approved `recover` workflow (M6-C22).
 pub async fn rebind_redis_run(args: &[OsString]) -> Result<String, Box<dyn Error>> {
-    const USAGE: &str = "rebind-redis-run requires --config PATH --redis-restarted-in-place";
+    const USAGE: &str = "rebind-redis-run requires --config PATH --redis-restarted-in-place, and in a group --old-redis-unreachable";
     let mut config_path = None;
     let mut declared = false;
+    let mut unreachable = false;
     let mut index = 0;
     while index < args.len() {
         let argument = args[index]
@@ -1084,6 +1090,7 @@ pub async fn rebind_redis_run(args: &[OsString]) -> Result<String, Box<dyn Error
                 config_path = Some(PathBuf::from(value));
             }
             REDIS_RESTARTED_IN_PLACE_FLAG if !declared => declared = true,
+            OLD_REDIS_UNREACHABLE_FLAG if !unreachable => unreachable = true,
             _ => return Err(ProvisioningError::Usage(USAGE).into()),
         }
         index += 1;
@@ -1096,9 +1103,10 @@ pub async fn rebind_redis_run(args: &[OsString]) -> Result<String, Box<dyn Error
         .into());
     }
     let config = load_config(&config_path)?;
-    if config.cluster.is_some() {
+    let group = config.cluster.is_some();
+    if group && !unreachable {
         return Err(ProvisioningError::Usage(
-            "rebind-redis-run is for a single relay; a [cluster] deployment recovers Redis with the recovery workflow",
+            "rebind-redis-run in a group also requires --old-redis-unreachable: declare that the Redis from before has ended and that no relay, authority or other program can still reach it. If one can, two relays can own the same device and a revoked one can stay connected. A Redis that was restored or replaced needs the recovery workflow",
         )
         .into());
     }
@@ -1118,17 +1126,31 @@ pub async fn rebind_redis_run(args: &[OsString]) -> Result<String, Box<dyn Error
             format!("Redis run re-binding refused: {error}; stage=authority_identity class={class}")
         })?;
     Ok(match outcome {
-        tunnel_catalog::RedisRunRebind::AlreadyCurrent { run_id } => format!(
-            "Namespace {} is already bound to Redis run {run_id}; nothing changed.",
-            config.redis_namespace
-        ),
+        tunnel_catalog::RedisRunRebind::AlreadyCurrent { run_id } => {
+            format!(
+                "Namespace {} is already bound to Redis run {run_id}; nothing changed.",
+                config.redis_namespace
+            ) + if group {
+                "\nIf an earlier try was cut off before it printed the membership authority's command, the previous run id is expected_redis_run_id in the authority's state file."
+            } else {
+                ""
+            }
+        }
         tunnel_catalog::RedisRunRebind::Rebound {
             previous_run_id,
             run_id,
-        } => format!(
-            "Re-bound namespace {} (deployment incarnation {}) from Redis run {previous_run_id} to {run_id}, on the operator's declaration that Redis restarted in place; not verified.",
-            config.redis_namespace, config.deployment_incarnation
-        ),
+        } => {
+            format!(
+                "Re-bound namespace {} (deployment incarnation {}) from Redis run {previous_run_id} to {run_id}, on the operator's declaration that Redis restarted in place; not verified.",
+                config.redis_namespace, config.deployment_incarnation
+            ) + &if group {
+                format!(
+                    "\nThe serving relays follow by themselves. The membership authority does not: stop it and run\n  tunnel-authority approve-redis-restart --config AUTHORITY.toml --previous-redis-run-id {previous_run_id} --expected-redis-run-id {run_id} {REDIS_RESTARTED_IN_PLACE_FLAG} {OLD_REDIS_UNREACHABLE_FLAG}\nthen start it again. A relay of a version without this command must be restarted."
+                )
+            } else {
+                String::new()
+            }
+        }
     })
 }
 

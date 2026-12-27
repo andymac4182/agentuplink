@@ -406,7 +406,7 @@ def check_cli(root: Path, target: str, work: Path) -> Result:
         completed = probe(root / "bin" / "tunnel-authority", ["--help"], work)
         probes += 1
         required = ("generate-key", "sign-recovery-approval", "initialize-membership",
-                    "approve-membership", "check-config", "serve")
+                    "approve-membership", "approve-redis-restart", "check-config", "serve")
         if (completed.returncode != 0 or any(
                 f"tunnel-authority {command}" not in completed.stdout for command in required)):
             return fail("cli", "authority-help", "tunnel-authority --help lacks required authority commands")

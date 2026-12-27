@@ -636,7 +636,7 @@ fn fence_bytes(path: &Path, highest: Option<u64>) -> GateResult<Vec<u8>> {
     Ok(bytes)
 }
 
-struct Revocations {
+pub(super) struct Revocations {
     config: ConnectConfig,
     credential: tunnel_catalog::CredentialRecord,
     principal: Uuid,
@@ -644,7 +644,7 @@ struct Revocations {
 }
 
 impl Revocations {
-    fn new(fixture: &Fixture) -> GateResult<Self> {
+    pub(super) fn new(fixture: &Fixture) -> GateResult<Self> {
         let device = fixture
             .topology
             .devices_a
@@ -706,7 +706,25 @@ impl Revocations {
         })
     }
 
-    async fn credential_probe(&self, denied: bool) -> GateResult {
+    /// The revoked device gets no session, whatever the reason.
+    pub(super) async fn credential_probe_fails(&self) -> GateResult {
+        let probed = timeout(
+            PROCESS_BOUND,
+            connect(ConnectOptions::new(self.config.clone())),
+        )
+        .await;
+        let Ok(Ok(mut handle)) = probed else {
+            return Ok(());
+        };
+        let ready = timeout(PROCESS_BOUND, handle.wait_ready()).await;
+        let _ = timeout(PROCESS_BOUND, handle.stop()).await;
+        require(
+            !ready.is_ok_and(|result| result.is_ok()),
+            "a revoked device got a session",
+        )
+    }
+
+    pub(super) async fn credential_probe(&self, denied: bool) -> GateResult {
         let connected = timeout(
             PROCESS_BOUND,
             connect(ConnectOptions::new(self.config.clone())),
@@ -730,7 +748,7 @@ impl Revocations {
         }
     }
 
-    async fn revoke(&self, fixture: &Fixture, operator_config: &Path) -> GateResult {
+    pub(super) async fn revoke(&self, fixture: &Fixture, operator_config: &Path) -> GateResult {
         let base = [
             "--config".into(),
             operator_config.display().to_string(),
@@ -786,7 +804,7 @@ impl Revocations {
         Ok(())
     }
 
-    async fn denied(&self, fixture: &Fixture) -> GateResult {
+    pub(super) async fn denied(&self, fixture: &Fixture) -> GateResult {
         // Positive traffic immediately adjacent to the negatives rules out
         // dependency unavailability masquerading as authorization denial.
         fixture.canary("revocation-positive-control").await?;
