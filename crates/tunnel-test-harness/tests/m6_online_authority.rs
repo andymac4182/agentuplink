@@ -947,6 +947,17 @@ impl Fixture {
         token: &str,
         denied: bool,
     ) -> GateResult {
+        self.canary_at(0, phase, token, denied).await
+    }
+
+    /// A call that enters through this relay.
+    async fn canary_at(
+        &self,
+        relay: usize,
+        phase: &'static str,
+        token: &str,
+        denied: bool,
+    ) -> GateResult {
         let started = Instant::now();
         let mut observed = canary_diagnostics::Observation::default();
         observed.stage = "tls_setup";
@@ -971,7 +982,7 @@ impl Fixture {
             .with_no_client_auth();
             tls.alpn_protocols = vec![b"http/1.1".to_vec()];
             observed.stage = "tcp_connect";
-            let socket = tokio::net::TcpStream::connect(self.relays[0].consumer)
+            let socket = tokio::net::TcpStream::connect(self.relays[relay].consumer)
                 .await
                 .map_err(|_| "non-owner consumer TCP")?;
             observed.stage = "tls_connect";

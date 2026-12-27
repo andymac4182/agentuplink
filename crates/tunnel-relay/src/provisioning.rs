@@ -1115,10 +1115,16 @@ pub async fn rebind_redis_run(args: &[OsString]) -> Result<String, Box<dyn Error
             format!("Redis run re-binding refused: {error}; stage=authority_identity class={class}")
         })?;
     Ok(match outcome {
-        tunnel_catalog::RedisRunRebind::AlreadyCurrent { run_id } => format!(
-            "Namespace {} is already bound to Redis run {run_id}; nothing changed.",
-            config.redis_namespace
-        ),
+        tunnel_catalog::RedisRunRebind::AlreadyCurrent { run_id } => {
+            format!(
+                "Namespace {} is already bound to Redis run {run_id}; nothing changed.",
+                config.redis_namespace
+            ) + if group {
+                "\nIf an earlier try was cut off before it printed the membership authority's command, the previous run id is expected_redis_run_id in the authority's state file."
+            } else {
+                ""
+            }
+        }
         tunnel_catalog::RedisRunRebind::Rebound {
             previous_run_id,
             run_id,
