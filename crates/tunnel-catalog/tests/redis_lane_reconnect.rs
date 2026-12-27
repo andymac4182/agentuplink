@@ -449,6 +449,9 @@ async fn run_transport_scenario(proxied: RedisCatalog, proxy: &SeveringProxy) {
     use_every_lane().await;
     assert_eq!(proxy.accepted(), LANES);
     let change = async |which| proxied.use_transport(which).await.expect("change");
+    change(RedisTransport::Off).await;
+    assert_eq!(proxy.accepted(), LANES);
+    change(RedisTransport::Authorization).await;
     change(RedisTransport::Authorization).await;
     use_every_lane().await;
     assert_eq!(proxy.accepted(), LANES + CHANGED);
@@ -489,9 +492,11 @@ async fn run_transport_scenario(proxied: RedisCatalog, proxy: &SeveringProxy) {
     };
     tokio::join!(mixed, switch);
     use_every_lane().await;
+    assert_eq!(proxy.accepted(), LANES + 2 * CHANGED + AUTHORIZATION_LANES);
+    change(RedisTransport::Off).await;
     change(RedisTransport::Off).await;
     use_every_lane().await;
-    assert_eq!(proxy.accepted(), LANES + 4 * CHANGED);
+    assert_eq!(proxy.accepted(), LANES + 3 * CHANGED);
 }
 
 #[tokio::test]

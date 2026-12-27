@@ -146,6 +146,14 @@ async def far_away(port, target, seconds):
         await server.serve_forever()
 
 
+def check_transport_changes(log, requested):
+    prefix = "Redis transport in use: "
+    confirmed = [line.partition(prefix)[2].strip() for line in log.splitlines() if prefix in line]
+    if confirmed != requested:
+        raise SystemExit(f"Redis transport switches incomplete or out of order: {confirmed!r} vs {requested!r}")
+    return len(confirmed)
+
+
 class Fleet:
     def __init__(self, options, directory):
         self.options = options
@@ -501,7 +509,10 @@ class Fleet:
         path = self.directory / "relay.toml"
         original = path.read_text()
         lines = [line for line in original.splitlines(True) if not line.startswith("redis_transport")]
-        if len(lines) == len(original.splitlines()):
+        if which not in ("maintenance", "authorization"):
+            raise SystemExit("expected redis-transport:maintenance or redis-transport:authorization")
+        settings = [line.strip() for line in original.splitlines() if line.startswith("redis_transport")]
+        if settings != ['redis_transport = "off"']:
             raise SystemExit("redis-transport needs --settings 'redis_transport = \"off\"'")
         before, counted = self.snapshot(), self.counts()
         words = [word for kind in KINDS for word in (f"--{kind}", counted.get(kind, 0))]
@@ -509,16 +520,16 @@ class Fleet:
             "call", *words, "--rate", 500, "--up", 256, "--down", 256, "--seconds", self.options.call_seconds,
             "--callers", self.options.callers)], stdout=subprocess.PIPE, text=True)
         log = self.logs / "relay.log"
-        since, asked = log.stat().st_size, 0
-        for each in ([which, "off"] * 10 + [which]):
+        since = log.stat().st_size
+        requested = [which, "off"] * 10 + [which]
+        for each in requested:
             time.sleep(self.options.call_seconds / 25)
             path.write_text(f'redis_transport = "{each}"\n' + "".join(lines))
             self.relay.send_signal(signal.SIGHUP)
-            asked += 1
         result = json.loads(calls.communicate()[0])
-        changed = log.read_bytes()[since:].decode(errors="replace").count("Redis transport in use")
+        changed = check_transport_changes(log.read_bytes()[since:].decode(errors="replace"), requested)
         after = self.counts()
-        self.report("transport", which=which, signals=asked, changed=changed, **result,
+        self.report("transport", which=which, signals=len(requested), changed=changed, **result,
                     lost=after["losses"] - counted["losses"], ready=after["ready"],
                     **self.compare(before, self.snapshot()))
 

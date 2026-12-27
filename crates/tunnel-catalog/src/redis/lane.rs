@@ -1133,6 +1133,9 @@ impl LaneActor {
                 if let Some(report) = probed
                     && self.state.holds(report.connection_generation)
                 {
+                    if !report.passed {
+                        self.fallback_if_unreadable();
+                    }
                     let _ = self.state.transition(if report.passed {
                         LaneEvent::ProbePassed {
                             loss_generation: report.loss_generation,
@@ -1151,17 +1154,20 @@ impl LaneActor {
                 // and advances the group loss generation; a connection a
                 // sibling caller already released or replaced is left alone.
                 if self.state.holds(connection_generation) {
-                    if let LanePhase::Connected { connection, .. } = &self.state.phase
-                        && connection.is_unreadable()
-                    {
-                        self.go_back();
-                    }
+                    self.fallback_if_unreadable();
                     let _ = self.state.transition(LaneEvent::ConnectionLost);
                     self.group.loss_generation.fetch_add(1, Ordering::AcqRel);
                 }
                 let _ = done.send(());
             }
             LaneCommand::Change { connector, done } => {
+                if self.change.is_none()
+                    && self.connector.same(&connector)
+                    && matches!(&self.state.phase, LanePhase::Connected { connection, .. } if !connection.is_lost())
+                {
+                    let _ = done.send(Ok(()));
+                    return;
+                }
                 let next = Change {
                     task: self.open(connector.clone()),
                     connector,
@@ -1198,6 +1204,14 @@ impl LaneActor {
     /// Redis wrote something that the transport can't read.  A new connection
     /// would meet it again, so redis-rs opens the next, until an operator
     /// says otherwise.
+    fn fallback_if_unreadable(&mut self) {
+        if !matches!(&self.state.phase, LanePhase::Connected { connection, .. } if connection.is_unreadable())
+        {
+            return;
+        }
+        self.go_back();
+    }
+
     fn go_back(&mut self) {
         if let (Connector::Transport(_), Connector::RedisRs(_)) = (&self.connector, &self.home) {
             self.connector = self.home.clone();
@@ -2416,6 +2430,7 @@ mod tests {
         reply_delay_ms: Arc<AtomicU64>,
         script_requests: mpsc::Sender<ParsedCommand>,
         script_noscript_once: Arc<AtomicBool>,
+        malformed_ping: Arc<AtomicBool>,
         script_noperm: Arc<AtomicBool>,
         script_reply: watch::Receiver<Option<&'static [u8]>>,
     }
@@ -2437,6 +2452,7 @@ mod tests {
         /// Sever requests for the accept task, which owns the connections.
         severs: mpsc::Sender<Sever>,
         script_noscript_once: Arc<AtomicBool>,
+        malformed_ping: Arc<AtomicBool>,
         script_noperm: Arc<AtomicBool>,
         /// What every script is answered with, bytes and all.
         script_reply: watch::Sender<Option<&'static [u8]>>,
@@ -2473,6 +2489,7 @@ mod tests {
             let accepted = Arc::new(AtomicUsize::new(0));
             let (severs, sever_requests) = mpsc::channel(8);
             let script_noscript_once = Arc::new(AtomicBool::new(false));
+            let malformed_ping = Arc::new(AtomicBool::new(false));
             let script_noperm = Arc::new(AtomicBool::new(false));
             let (script_reply, served_script_reply) = watch::channel(None);
             let (script_requests, script_commands) = mpsc::channel(32);
@@ -2485,6 +2502,7 @@ mod tests {
                     reply_delay_ms: Arc::clone(&reply_delay_ms),
                     script_requests,
                     script_noscript_once: Arc::clone(&script_noscript_once),
+                    malformed_ping: Arc::clone(&malformed_ping),
                     script_noperm: Arc::clone(&script_noperm),
                     script_reply: served_script_reply,
                 },
@@ -2500,6 +2518,7 @@ mod tests {
                 accepted,
                 severs,
                 script_noscript_once,
+                malformed_ping,
                 script_noperm,
                 script_reply,
                 script_commands,
@@ -2678,6 +2697,7 @@ mod tests {
                         pending.drain(..consumed);
                         let reply = match command.name.as_str() {
                             "CLIENT" => b"+OK\r\n".to_vec(),
+                            "PING" if replies.malformed_ping.swap(false, Ordering::AcqRel) => b"?bad\r\n".to_vec(),
                             "PING" => b"+PONG\r\n".to_vec(),
                             "INFO" => {
                                 let body =
@@ -4035,6 +4055,46 @@ mod tests {
         discover_the_loss(over, &lane, "severed lane").await;
         assert_eq!(ping(&lane).await.expect("connects again"), "PONG");
         assert_eq!(server.accepted(), accepted + 1);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fallback_survives_a_failed_probe_and_a_competing_loss_observer() {
+        let server = FakeAuthority::start("lane-run-a").await;
+        let group = Arc::new(LaneGroup::default());
+        let home = Over::RedisRs.connector(&server.url());
+        let lane = verified_lane(&home, "lane-run-a", &group).await;
+        let transport = Over::Transport.connector(&server.url());
+        lane.change(transport.clone()).await.unwrap();
+        server.malformed_ping.store(true, Ordering::Release);
+        group.loss_generation.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(ping(&lane).await.unwrap(), "PONG");
+        assert_eq!(*group.went_back().borrow(), 1);
+
+        lane.change(transport).await.unwrap();
+        let Verified::Ready(mut admitted) = lane.verify(None).await.unwrap() else {
+            panic!()
+        };
+        server.malformed_ping.store(true, Ordering::Release);
+        let cmd = redis::cmd("PING");
+        let mut query = Box::pin(cmd.query_async::<String>(&mut admitted.connection));
+        // Submit once, then leave the failed request unpolled while a different
+        // caller sees the closed connection and releases its generation.
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(query.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        discover_the_loss(Over::Transport, &lane, "competing observer").await;
+        assert_eq!(*group.went_back().borrow(), 2);
+        assert!(query.await.is_err());
+        lane.release_lost(admitted.connection_generation).await;
+        assert_eq!(ping(&lane).await.unwrap(), "PONG");
+        let Verified::Ready(now) = lane.verify(None).await.unwrap() else {
+            panic!()
+        };
+        assert!(!now.connection.is_transport());
+        assert_eq!(*group.went_back().borrow(), 2);
         server.shutdown().await;
     }
 

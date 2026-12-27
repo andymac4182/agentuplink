@@ -245,6 +245,12 @@ impl Shared {
                 .is_some_and(|silent| silent + self.config.handover >= self.config.silence)
     }
 
+    /// Available before the driver publishes a protocol failure to any caller.
+    #[must_use]
+    pub fn protocol_failed(&self) -> bool {
+        self.room.closed.load(Ordering::Acquire) == Room::PROTOCOL
+    }
+
     /// Wait until the connection has ended, for whatever reason.
     pub async fn ended(&self) {
         self.mailbox.closed().await;
@@ -382,6 +388,7 @@ impl Room {
     // waiting for admission. Publish the cause before waking those callers.
     const CLOSED: u8 = 1;
     const SILENT: u8 = 2;
+    const PROTOCOL: u8 = 3;
 
     fn queue_failure(&self) -> Kind {
         match self.closed.load(Ordering::Acquire) {
@@ -811,6 +818,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         Poll::Ready(answered.map(|()| (count, room)).map_err(Kind::Protocol))
     }
 
+    // A ready read can win the poll against an already due timer. Consume
+    // the bytes for alignment but never confirm an expired operation.
+    fn deliver(parcel: Box<Parcel>) {
+        let outcome = if Instant::now() >= parcel.deadline {
+            Err(Error::unanswered(Kind::TimedOut))
+        } else {
+            Ok(())
+        };
+        parcel.go_back(outcome);
+    }
+
     /// Give each caller its part of what has come.
     fn answer(&mut self, mut rest: &[u8]) -> Result<(), Violation> {
         let mut completed = None;
@@ -840,7 +858,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             let last = owed.left == 0;
             let now = *completed.get_or_insert_with(Instant::now);
             if last && let Some(parcel) = self.settle(now) {
-                parcel.go_back(Ok(()));
+                Self::deliver(parcel);
             }
         }
         self.progress(completed);
@@ -866,7 +884,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 self.progress(completed);
                 let others = self.answer(&parcel.bytes[at..]);
                 parcel.bytes.truncate(at);
-                parcel.go_back(Ok(()));
+                Self::deliver(parcel);
                 return others;
             }
         }
@@ -984,6 +1002,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     /// while a caller is between its place in the mailbox and its parcel in
     /// it, or that parcel would lie there and the caller wait for ever.
     fn end(&mut self, ended: &Result<(), Kind>, context: &mut Context<'_>) -> Poll<()> {
+        if matches!(ended, Err(Kind::Protocol(_))) {
+            self.room.closed.store(Room::PROTOCOL, Ordering::Release);
+        }
         self.room.close(matches!(ended, Err(Kind::TimedOut)));
         self.mailbox.close();
         let why = ended.clone().err().unwrap_or(Kind::Closed);

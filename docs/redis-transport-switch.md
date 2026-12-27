@@ -2,10 +2,10 @@
 
 Status: built and compared, off by default. See [the result](#the-result).
 
-The relay talks to Redis over seven connections, called lanes: four that
-authorize, two for maintenance (renewals of owners, checks of devices) and one
-for the rest. [`redis-transport`](../crates/redis-transport/README.md) would
-carry what goes over a lane. Everything above stays: the scripts, the keys, who
+The relay talks to Redis over eleven connections, called lanes: four that
+authorize, two for maintenance (renewals of owners, checks of devices), four for owner claims and releases, and one
+for the rest. [`redis-transport`](../crates/redis-transport/README.md) can
+carry the first six. Owner claims, releases and the general lane stay on redis-rs. Everything above stays: the scripts, the keys, who
 may bind to a restarted Redis, and what the relay does when an answer is lost.
 
 ## What to expect
@@ -48,7 +48,7 @@ and relays of a group can differ. The lane for the rest stays on redis-rs: it
 has a `MULTI`, which a shared connection of ours refuses, and it is not busy.
 
 **It changes in a running relay, both ways, and no machine is disconnected.**
-The relay reads this one setting again on `SIGHUP`. Each lane then opens a
+The relay reads this one setting again on `SIGHUP`. Each lane changing clients opens a
 connection of the other kind beside its own and checks it as at a start. Only
 when it has passed do new commands go there, and the old connection ends once
 its last answer is in. If it does not pass, the lane keeps what it has and says
@@ -95,6 +95,8 @@ can be judged in the same runs.
 
 ## The result
 
+Historical measurements from Claude’s branch before the eleven-lane join. The original fleet script counted log lines without checking their order. Recheck with the stricter script before relying on the switch counts.
+
 December 27, 2026, one machine with 4 cores for the relay, Redis, all exits and
 the callers. "On" is `"authorization"`, so six of the seven lanes. All rows
 but the first are on top of `claude/redis-use`.
@@ -113,7 +115,7 @@ but the first are on top of `claude/redis-use`.
 Medians are of the runs' medians. 63 changes there and back with 20,000 exits
 and 500 calls a second lost no session and failed no call.
 
-**So it passes, and it gains little:** up to 5% of the relay's processor time,
+**The original comparison found little gain.** up to 5% of the relay's processor time,
 and nothing that a caller or an exit would notice. By itself the client does
 up to four times the work of redis-rs, but the relay's Redis client is a small
 part of what a call costs. That is no reason to turn it on everywhere. It stays

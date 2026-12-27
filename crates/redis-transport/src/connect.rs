@@ -163,7 +163,18 @@ impl<V: Verify, D: Dial> Factory<V, D> {
         &self,
         deadline: Instant,
     ) -> Result<Verified<D::Stream, V::Identity>, Error> {
-        let deadline = deadline.min(Instant::now() + self.config.budget);
+        self.connect_with_verification_budget(deadline, Duration::ZERO)
+            .await
+    }
+
+    /// As in [Self::connect], with extra time after login for verification.
+    /// The caller's absolute deadline and each step limit still apply.
+    pub async fn connect_with_verification_budget(
+        &self,
+        limit: Instant,
+        extra: Duration,
+    ) -> Result<Verified<D::Stream, V::Identity>, Error> {
+        let deadline = limit.min(Instant::now() + self.config.budget);
         let stream = self.dial.dial(deadline).await?;
         let mut line = Line::new(stream, self.config.reply);
         let step = || deadline.min(Instant::now() + self.config.step);
@@ -177,6 +188,7 @@ impl<V: Verify, D: Dial> Factory<V, D> {
                 }
             }
         }
+        let deadline = limit.min(deadline + extra);
         let mut fresh = Fresh {
             line: &mut line,
             deadline,

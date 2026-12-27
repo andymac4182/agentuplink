@@ -5,11 +5,6 @@
 //! decodes.  The transport's task ends every wait at the caller's deadline
 //! and says whether the command had left, so nothing here has to guess it.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-
 use redis::{Arg, Cmd, ErrorKind, Pipeline, RedisError, RedisResult, Value};
 use redis_transport::{Error, Kind, Request, Sent, Shared, Value as Answer};
 use tokio::time::{Duration, Instant};
@@ -27,8 +22,6 @@ pub(super) struct Transport {
     /// The last command of this handle left, or nobody can say that it did
     /// not.
     may_have_run: bool,
-    /// Someone had an answer here that the transport could not read.
-    unreadable: Arc<AtomicBool>,
 }
 
 impl Transport {
@@ -36,12 +29,11 @@ impl Transport {
         Self {
             shared,
             may_have_run: false,
-            unreadable: Arc::default(),
         }
     }
 
     pub(super) fn is_unreadable(&self) -> bool {
-        self.unreadable.load(Ordering::Relaxed)
+        self.shared.protocol_failed()
     }
 
     pub(super) fn is_lost(&self) -> bool {
@@ -100,9 +92,6 @@ impl Transport {
             Ok(reply) => reply.values().map(value).collect(),
             Err(error) => {
                 self.may_have_run = error.sent() != Sent::No;
-                if matches!(error.kind(), Kind::Protocol(_)) {
-                    self.unreadable.store(true, Ordering::Relaxed);
-                }
                 match error.server() {
                     // The answer to one command is its value, an error too.
                     Some(answered) => Ok(vec![server_error(answered.line().text())?]),

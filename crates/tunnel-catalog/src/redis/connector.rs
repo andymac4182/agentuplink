@@ -47,6 +47,14 @@ type Opening<'a> =
     Pin<Box<dyn Future<Output = Result<(Shared, String), CatalogConnectionError>> + Send + 'a>>;
 
 impl Connector {
+    pub(super) fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::RedisRs(a), Self::RedisRs(b)) => Arc::ptr_eq(a, b),
+            (Self::Transport(a), Self::Transport(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     pub(super) fn redis_rs(client: redis::Client, config: redis::AsyncConnectionConfig) -> Self {
         Self::RedisRs(Arc::new(RedisRs { client, config }))
     }
@@ -163,9 +171,10 @@ impl Verify for RunId {
 impl<D: Dial> Opens for Factory<RunId, D> {
     fn open(&self) -> Opening<'_> {
         Box::pin(async move {
-            let deadline = Instant::now() + REDIS_CONNECT_TIMEOUT;
+            let checks = REDIS_OPERATION_TIMEOUT * 2;
+            let deadline = Instant::now() + REDIS_CONNECT_TIMEOUT + checks;
             let connection = self
-                .connect(deadline)
+                .connect_with_verification_budget(deadline, checks)
                 .await
                 .map_err(|error| stage(&error))?;
             Ok(connection.share(shared_config()))
@@ -270,6 +279,33 @@ mod tests {
             "INFO" => format!("${}\r\n{INFO}\r\n", INFO.len()),
             _ => "+OK\r\n".into(),
         })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn verification_has_its_own_budget_after_a_slow_dial() {
+        use std::time::Duration;
+        struct Slow;
+        impl Dial for Slow {
+            type Stream = tokio::io::DuplexStream;
+            async fn dial(&self, deadline: Instant) -> Result<Self::Stream, Error> {
+                assert_eq!(deadline - Instant::now(), REDIS_CONNECT_TIMEOUT);
+                tokio::time::sleep(Duration::from_secs(9)).await;
+                let (stream, mut peer) = tokio::io::duplex(4096);
+                tokio::spawn(async move {
+                    let mut bytes = [0; 1024];
+                    for command in ["PING", "INFO"] {
+                        assert!(peer.read(&mut bytes).await.unwrap() > 0);
+                        tokio::time::sleep(Duration::from_millis(750)).await;
+                        peer.write_all(good(command).unwrap().as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                });
+                Ok(stream)
+            }
+        }
+        let (_, run) = Connector::over(Slow).open().await.unwrap();
+        assert_eq!(run, "run-a");
     }
 
     /// What an operator reads about a start that failed is the same, step
