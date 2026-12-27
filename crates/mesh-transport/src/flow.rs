@@ -1,4 +1,8 @@
-//! Aggregate QUIC credit for HTTP/3 streams.
+//! Aggregate QUIC credit and peer stream admission.
+
+use mesh_http::{BodyBudget, BodyDirection};
+use std::sync::{Arc, atomic::AtomicUsize};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The default maximum body bytes counted for one request direction.
 pub const DEFAULT_PEER_STREAM_BODY_BYTES: usize = 256 * 1024;
@@ -111,6 +115,372 @@ impl PeerWindows {
         connection.set_max_concurrent_bi_streams(streams);
         connection.set_max_concurrent_uni_streams(Self::UNI_STREAMS);
         Ok(())
+    }
+}
+
+/// Acquire one stream place, preserving the original FIFO wait on contention.
+///
+/// The caller checks for an already closed connection first. An immediate
+/// grant needs no timer or close listener. Only a queued checkout calls
+/// `on_wait`. Its future must report local cancellation and terminal
+/// transport closure. Either takes priority over a simultaneous grant.
+/// The caller must also recheck terminal state after a queued grant, as
+/// the transport can stop between the two polls. A grant at or beyond
+/// the deadline is returned to the semaphore, even on the immediate path.
+/// `capacity` supplies the caller's error for an exhausted deadline or
+/// a closed semaphore. The semaphore belongs to the drain as well as to
+/// checkouts, so a dead connection must not close it to wake this wait.
+pub async fn acquire_stream_before<E, Stop>(
+    permits: &Arc<Semaphore>,
+    deadline: tokio::time::Instant,
+    on_wait: impl FnOnce() -> Stop,
+    capacity: impl Fn() -> E,
+) -> Result<OwnedSemaphorePermit, E>
+where
+    Stop: Future<Output = E>,
+{
+    use std::{future::poll_fn, pin::pin, task::Poll};
+
+    // timeout_at polls the inner future first. If both are ready when a
+    // waiter resumes, never let the expired place escape to dispatch.
+    let admit = |place| {
+        if tokio::time::Instant::now() >= deadline {
+            Err(capacity())
+        } else {
+            Ok(place)
+        }
+    };
+    let mut permit = pin!(permits.clone().acquire_owned());
+    let first = poll_fn(|cx| Poll::Ready(permit.as_mut().poll(cx))).await;
+    if let Poll::Ready(result) = first {
+        return admit(result.map_err(|_| capacity())?);
+    }
+
+    let mut stop = pin!(on_wait());
+    let mut checkout = pin!(tokio::time::timeout_at(deadline, permit));
+    poll_fn(|cx| {
+        if let Poll::Ready(error) = stop.as_mut().poll(cx) {
+            return Poll::Ready(Err(error));
+        }
+        match checkout.as_mut().poll(cx) {
+            Poll::Ready(Ok(Ok(place))) => Poll::Ready(admit(place)),
+            Poll::Ready(_) => Poll::Ready(Err(capacity())),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
+/// A single stream admission shared by the send and receive directions.
+/// Each half keeps its byte budget. Retaining a received body chunk keeps
+/// only byte credit, so a stalled consumer cannot hold a stream place.
+pub struct StreamLease {
+    direction: Option<BodyDirection>,
+    permits: Arc<Semaphore>,
+}
+
+impl StreamLease {
+    /// Take ownership of an admitted stream and create both halves.
+    ///
+    /// # Panics
+    /// Panics if the supplied permit does not represent exactly one stream.
+    pub fn pair(
+        permit: OwnedSemaphorePermit,
+        connection: Arc<AtomicUsize>,
+        max_stream: usize,
+        max_connection: usize,
+        max_chunk: usize,
+    ) -> (Self, Self) {
+        assert_eq!(permit.num_permits(), 1);
+        let (send, recv) = BodyDirection::pair(connection, max_stream, max_connection, max_chunk);
+        let permits = permit.semaphore().clone();
+        let other = permits.clone();
+        // Prepare both owners first. Only infallible moves follow the transfer.
+        permit.forget();
+        (
+            Self {
+                direction: Some(send),
+                permits,
+            },
+            Self {
+                direction: Some(recv),
+                permits: other,
+            },
+        )
+    }
+}
+
+impl std::ops::Deref for StreamLease {
+    type Target = Arc<BodyBudget>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.direction
+            .as_ref()
+            .expect("live stream direction")
+            .budget()
+    }
+}
+
+impl Drop for StreamLease {
+    fn drop(&mut self) {
+        if self.direction.take().is_some_and(BodyDirection::finish) {
+            self.permits.add_permits(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn pair(places: &Arc<Semaphore>, bytes: &Arc<AtomicUsize>) -> (StreamLease, StreamLease) {
+        StreamLease::pair(
+            places.clone().try_acquire_owned().unwrap(),
+            bytes.clone(),
+            16,
+            16,
+            8,
+        )
+    }
+
+    #[test]
+    fn immediate_checkout_needs_no_timer_or_close_listener() {
+        use std::{
+            pin::pin,
+            task::{Context, Waker},
+        };
+        let places = Arc::new(Semaphore::new(1));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut ready = pin!(acquire_stream_before(
+            &places,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            || -> std::future::Pending<()> { panic!("queued an immediate grant") },
+            || (),
+        ));
+        let std::task::Poll::Ready(Ok(permit)) = ready.as_mut().poll(&mut cx) else {
+            panic!("a free stream must be granted on the first poll")
+        };
+        assert_eq!(places.available_permits(), 0);
+        drop(permit);
+        assert_eq!(places.available_permits(), 1);
+    }
+
+    #[test]
+    fn checkout_race_expired_free_permit_never_reaches_the_caller() {
+        use std::{
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+        let places = Arc::new(Semaphore::new(1));
+        let mut cx = Context::from_waker(Waker::noop());
+        // A free place does not need a Tokio timer, including on expiry.
+        let mut expired = pin!(acquire_stream_before(
+            &places,
+            tokio::time::Instant::now(),
+            || -> std::future::Pending<()> { panic!("no listener needed") },
+            || (),
+        ));
+        assert!(matches!(
+            expired.as_mut().poll(&mut cx),
+            Poll::Ready(Err(()))
+        ));
+        assert_eq!(places.available_permits(), 1);
+    }
+
+    #[test]
+    fn ending_a_queued_checkout_passes_a_racing_grant_to_the_next_waiter() {
+        use std::{
+            pin::pin,
+            task::{Context, Poll, Waker},
+            time::Duration,
+        };
+        use tokio::{sync::oneshot, time::Instant};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let places = Arc::new(Semaphore::new(1));
+            let held = places.clone().try_acquire_owned().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let (signal, ended) = oneshot::channel::<()>();
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut first = pin!(acquire_stream_before(
+                &places,
+                deadline,
+                || async {
+                    ended.await.unwrap();
+                    "closed"
+                },
+                || "full",
+            ));
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            let mut next = pin!(acquire_stream_before(
+                &places,
+                deadline,
+                std::future::pending,
+                || "full",
+            ));
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            drop(held);
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            signal.send(()).unwrap();
+            assert!(matches!(
+                first.as_mut().poll(&mut cx),
+                Poll::Ready(Err("closed"))
+            ));
+            let permit = next.await.unwrap();
+            assert_eq!(places.available_permits(), 0);
+            let expired =
+                acquire_stream_before(&places, Instant::now(), std::future::pending, || "full")
+                    .await;
+            assert!(matches!(expired, Err("full")));
+            drop(permit);
+            assert_eq!(places.available_permits(), 1);
+        });
+    }
+
+    #[test]
+    fn retained_chunks_hold_bytes_but_release_stream_in_either_order() {
+        for reverse in [false, true] {
+            let places = Arc::new(Semaphore::new(1));
+            let weak = Arc::downgrade(&places);
+            let bytes = Arc::new(AtomicUsize::new(0));
+            let (send, recv) = pair(&places, &bytes);
+            let owned = recv
+                .receive_owned(bytes::Bytes::from_static(b"abcd"))
+                .unwrap();
+            let shared = recv.receive(bytes::Bytes::from_static(b"efgh")).unwrap();
+            let held = shared.clone();
+            assert_eq!(send.stream_bytes(), 8);
+            let (first, second) = if reverse { (recv, send) } else { (send, recv) };
+            drop(first);
+            assert_eq!(places.available_permits(), 0);
+            assert_eq!(second.stream_bytes(), 8);
+            drop(second);
+            assert_eq!(places.available_permits(), 1);
+            let next = pair(&places, &bytes);
+            let in_flight = next.0.reserve(8).unwrap();
+            assert!(next.1.reserve(1).is_err());
+            assert_eq!(next.0.stream_bytes(), 8);
+            drop(in_flight);
+            drop(next);
+            drop(places);
+            assert!(weak.upgrade().is_none());
+            assert_eq!(bytes.load(Ordering::Acquire), 8);
+            drop(shared);
+            assert_eq!(bytes.load(Ordering::Acquire), 8);
+            drop(owned);
+            assert_eq!(bytes.load(Ordering::Acquire), 4);
+            drop(held);
+            assert_eq!(bytes.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn cancelling_one_half_after_close_does_not_release_the_live_half() {
+        let places = Arc::new(Semaphore::new(1));
+        let (send, recv) = pair(&places, &Arc::new(AtomicUsize::new(0)));
+        let task = async move {
+            std::future::pending::<()>().await;
+            drop(send);
+        };
+        places.close();
+        drop(task);
+        assert_eq!(places.available_permits(), 0);
+        drop(recv);
+        assert_eq!(places.available_permits(), 1);
+        assert!(places.is_closed());
+    }
+
+    #[test]
+    fn cancellation_before_or_after_grant_wakes_the_next_place() {
+        use std::task::{Context, Poll, Wake, Waker};
+
+        #[derive(Default)]
+        struct Count(AtomicUsize);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        for cancel_after_grant in [false, true] {
+            let places = Arc::new(Semaphore::new(1));
+            let bytes = Arc::new(AtomicUsize::new(0));
+            let (a, b) = pair(&places, &bytes);
+            let held = a.reserve(8).unwrap();
+            let mut live_half = Some(b);
+            let first_wake = Arc::new(Count::default());
+            let next_wake = Arc::new(Count::default());
+            let first_waker = Waker::from(first_wake.clone());
+            let next_waker = Waker::from(next_wake.clone());
+            let mut next_cx = Context::from_waker(&next_waker);
+            let mut next = std::pin::pin!(places.clone().acquire_owned());
+            {
+                let mut first = std::pin::pin!(places.clone().acquire_owned());
+                let mut first_cx = Context::from_waker(&first_waker);
+                assert!(first.as_mut().poll(&mut first_cx).is_pending());
+                assert!(next.as_mut().poll(&mut next_cx).is_pending());
+                drop(a);
+                assert_eq!(first_wake.0.load(Ordering::Relaxed), 0);
+                if cancel_after_grant {
+                    drop(live_half.take());
+                    assert_eq!(first_wake.0.load(Ordering::Relaxed), 1);
+                }
+                assert_eq!(next_wake.0.load(Ordering::Relaxed), 0);
+                // Drop the future itself, including an unobserved grant.
+            }
+            if !cancel_after_grant {
+                assert_eq!(next_wake.0.load(Ordering::Relaxed), 0);
+                drop(live_half.take());
+                assert_eq!(first_wake.0.load(Ordering::Relaxed), 0);
+            }
+            assert_eq!(next_wake.0.load(Ordering::Relaxed), 1);
+            let Poll::Ready(Ok(place)) = next.poll(&mut next_cx) else {
+                panic!("next waiter did not receive the released place");
+            };
+            assert_eq!(places.available_permits(), 0);
+            assert_eq!(bytes.load(Ordering::Acquire), 8);
+            drop(place);
+            assert_eq!(places.available_permits(), 1);
+            drop(held);
+            assert_eq!(bytes.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn simultaneous_halves_release_one_place() {
+        let places = Arc::new(Semaphore::new(1));
+        let (send, recv) = pair(&places, &Arc::new(AtomicUsize::new(0)));
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                barrier.wait();
+                drop(send);
+            });
+            barrier.wait();
+            drop(recv);
+        });
+        assert_eq!(places.available_permits(), 1);
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn unwind_before_and_after_transfer_releases_exact_count() {
+        let places = Arc::new(Semaphore::new(2));
+        for n in [2, 1] {
+            let permit = places.clone().try_acquire_many_owned(n).unwrap();
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (send, _recv) =
+                    StreamLease::pair(permit, Arc::new(AtomicUsize::new(0)), 8, 8, 4);
+                drop(send);
+                panic!("handler cancelled");
+            }));
+            assert!(panic.is_err());
+            assert_eq!(places.available_permits(), 2);
+        }
     }
 }
 

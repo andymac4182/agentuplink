@@ -11,10 +11,14 @@ use std::sync::{
 #[inline]
 pub fn tail_hash(key: &str) -> u64 {
     let bytes = key.as_bytes();
-    let tail = &bytes[bytes.len().saturating_sub(16)..];
-    let hash = tail.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-    });
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |hash: u64, byte: u8| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    // Real block IDs supply all sixteen bytes. Give that loop a fixed
+    // trip count while keeping the original byte order and short tails.
+    let hash = match bytes.last_chunk::<16>() {
+        Some(&tail) => tail.into_iter().fold(OFFSET, mix),
+        None => bytes.iter().copied().fold(OFFSET, mix),
+    };
     hash ^ (hash >> 29)
 }
 
@@ -243,5 +247,28 @@ mod tests {
             assert_eq!(pinned.unwrap().value, 1);
             assert_eq!(front.visit("key", |hit| hit.unwrap().value), 2);
         });
+    }
+
+    #[test]
+    fn tail_hint_matches_the_original_for_short_long_and_split_unicode_tails() {
+        let reference = |key: &str| {
+            let bytes = key.as_bytes();
+            let tail = &bytes[bytes.len().saturating_sub(16)..];
+            let hash = tail.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+            hash ^ (hash >> 29)
+        };
+        for size in 0..=128 {
+            let key = "0".repeat(size);
+            for prefix in ["", "π", "A😃", "key/"] {
+                let full = format!("{prefix}{key}");
+                assert_eq!(tail_hash(&full), reference(&full));
+            }
+        }
+        for i in 0..4096u64 {
+            let id = format!("b{:064x}", i.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            assert_eq!(tail_hash(&id), reference(&id));
+        }
     }
 }

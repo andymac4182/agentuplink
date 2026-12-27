@@ -27,6 +27,55 @@ use super::h3_quinn;
 use super::{init_tracing, Pair};
 
 #[tokio::test]
+async fn empty_data_is_not_eof_on_either_half() {
+    let mut pair = Pair::default();
+    let mut server = pair.server();
+    let exchange = async {
+        let (tx, rx) = tokio::join!(pair.client(), server.next());
+        let (sender, receiver) = tokio::join!(client::new(tx), server::Connection::new(rx));
+        let (mut driver, mut client) = sender.unwrap();
+        let mut incoming = receiver.unwrap();
+        let request = async {
+            let mut stream = client
+                .send_request(Request::post("http://localhost/body").body(()).unwrap())
+                .await
+                .unwrap();
+            stream.send_data(Bytes::new()).await.unwrap();
+            stream.send_data(Bytes::from_static(b"u")).await.unwrap();
+            stream.send_data(Bytes::new()).await.unwrap();
+            stream.finish().await.unwrap();
+            assert_eq!(
+                stream.recv_response().await.unwrap().status(),
+                StatusCode::OK
+            );
+            let reply = stream.recv_data().await.unwrap().expect("response DATA");
+            assert_eq!(reply.chunk(), b"d");
+            assert!(stream.recv_data().await.unwrap().is_none());
+        };
+        let response = async {
+            let (_, mut stream) = get_stream_blocking(&mut incoming).await.unwrap();
+            let upload = stream.recv_data().await.unwrap().expect("request DATA");
+            assert_eq!(upload.chunk(), b"u");
+            assert!(stream.recv_data().await.unwrap().is_none());
+            stream.send_response(Response::new(())).await.unwrap();
+            stream.send_data(Bytes::new()).await.unwrap();
+            stream.send_data(Bytes::from_static(b"d")).await.unwrap();
+            stream.send_data(Bytes::new()).await.unwrap();
+            stream.finish().await.unwrap();
+        };
+        tokio::select! {
+            _ = async { tokio::join!(request, response) } => {}
+            why = future::poll_fn(|cx| driver.poll_close(cx)) => {
+                panic!("connection ended before both bodies: {why:?}");
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), exchange)
+        .await
+        .expect("empty DATA stalled an exchange");
+}
+
+#[tokio::test]
 async fn get() {
     init_tracing();
     let mut pair = Pair::default();

@@ -211,7 +211,7 @@ impl<S: Store> Store for Layered<S> {
         .ok_or(Error::Busy)?;
         let _global =
             Admission::try_take(&self.readers, self.limits.max_readers).ok_or(Error::Busy)?;
-        let flight = self.flights.join_bytes_at(key, start).ok_or(Error::Busy)?;
+        let mut flight = self.flights.join_bytes_at(key, start).ok_or(Error::Busy)?;
         let state = flight.state();
         let observed = timeout_at(deadline, async {
             if let Some(result) = state.result.get() {
@@ -268,7 +268,21 @@ impl<S: Store> Store for Layered<S> {
             return Err(Error::Timeout);
         }
         match observed {
-            Ok(hit) => Ok(hit.as_ref().filter(|h| h.expires_at > now).cloned()),
+            Ok(Some(hit)) if hit.expires_at <= now => Ok(None),
+            // A Redis value that could not be promoted may have just one
+            // owner. Its first Bytes clone allocates a sharing header.
+            // The byte handle is only a hint. Require exclusive access to
+            // the retired flight before moving out its completed result.
+            Ok(Some(hit)) if hit.value.is_unique() => {
+                let result = match flight.try_state_mut() {
+                    Some(state) => state.result.take(),
+                    None => flight.state().result.get().cloned(),
+                };
+                result
+                    .expect("already observed a published hit")
+                    .map_err(Error::Backend)
+            }
+            Ok(hit) => Ok(hit.clone()),
             Err(error) => Err(Error::Backend(error.clone())),
         }
     }

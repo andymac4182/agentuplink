@@ -201,6 +201,81 @@ impl<T> Drop for Reads<T> {
     }
 }
 
+/// Fetch the sole candidate in the caller's task. The transport must be
+/// cooperative when creating, polling and dropping the request. Unlike a
+/// spawned attempt, it can borrow the peer, block and transport. Boxed async
+/// trait methods already return an unpinned handle to their pinned future.
+///
+/// There is no hedge. Check the original deadline again after verification.
+/// A miss or cancellation is silent. A transport error, rejected value or
+/// panicking request reports one fault. The verifier and fault callback are
+/// synchronous, just as in [`get_from_peers`].
+pub async fn get_one_inline<F, V, E>(
+    limits: ReadLimits,
+    fetch: impl FnOnce() -> F,
+    verify: impl FnOnce(&V) -> bool,
+    on_error: impl FnOnce(),
+) -> Result<Option<V>, ReadTimeout>
+where
+    F: Future<Output = Result<Option<V>, E>> + Unpin,
+{
+    use std::{
+        future::poll_fn,
+        panic::{AssertUnwindSafe, catch_unwind},
+        pin::Pin,
+        task::Poll,
+    };
+    // Match task isolation even if cancellation drops a pending transport.
+    struct Pending<T>(Option<T>);
+    impl<T> Drop for Pending<T> {
+        fn drop(&mut self) {
+            if let Some(request) = self.0.take() {
+                let _ = catch_unwind(AssertUnwindSafe(|| drop(request)));
+            }
+        }
+    }
+
+    limits.check()?;
+    if limits.max_attempts == 0 {
+        return Ok(None);
+    }
+    let mut pending = Pending(catch_unwind(AssertUnwindSafe(fetch)).ok());
+    limits.check()?;
+    let read = poll_fn(|cx| {
+        catch_unwind(AssertUnwindSafe(|| {
+            let Some(request) = pending.0.as_mut() else {
+                return Poll::Ready(None);
+            };
+            let result = Pin::new(request).poll(cx);
+            if result.is_ready() {
+                // A panicking destructor must not publish a successful read.
+                drop(pending.0.take());
+            }
+            result.map(Some)
+        }))
+        .unwrap_or(Poll::Ready(None))
+    });
+    let result = time::timeout_at(limits.deadline, read)
+        .await
+        .map_err(|_| ReadTimeout)?;
+    drop(pending);
+    limits.check()?;
+    match result {
+        Some(Ok(Some(value))) => {
+            let valid = verify(&value);
+            limits.check()?;
+            if valid {
+                return Ok(Some(value));
+            }
+        }
+        Some(Ok(None)) => return Ok(None),
+        _ => {}
+    }
+    on_error();
+    limits.check()?;
+    Ok(None)
+}
+
 /// Return the first verified value, or `Ok(None)` when candidates run out.
 ///
 /// Starts one request and allows a second after the hedge delay. Each miss
@@ -315,6 +390,98 @@ mod tests {
     impl Drop for Live {
         fn drop(&mut self) {
             self.0.fetch_sub(1, SeqCst);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inline_attempt_accepts_borrowed_values_and_honors_the_original_budget() {
+        use std::future::ready;
+        let name = String::from("member");
+        let value = || ready(Ok::<_, ()>(Some(&name)));
+        let fault = || panic!("unexpected fault");
+        let hit = get_one_inline(limits(), value, |v| std::ptr::eq(*v, &name), fault).await;
+        assert_eq!(hit, Ok(Some(&name)));
+
+        let mut budget = limits();
+        budget.max_attempts = 0;
+        let never = || -> std::future::Ready<Result<Option<u8>, ()>> { panic!("out of budget") };
+        assert_eq!(
+            get_one_inline(budget, never, |_| true, fault).await,
+            Ok(None)
+        );
+        budget.deadline = Instant::now();
+        assert_eq!(
+            get_one_inline(budget, never, |_| true, fault).await,
+            Err(ReadTimeout)
+        );
+        let budget = limits();
+        let late = || {
+            Box::pin(async {
+                time::sleep_until(budget.deadline).await;
+                Ok::<_, ()>(Some(&name))
+            })
+        };
+        assert_eq!(
+            get_one_inline(budget, late, |_| panic!("late value"), fault).await,
+            Err(ReadTimeout)
+        );
+    }
+
+    #[cfg(panic = "unwind")]
+    #[tokio::test(start_paused = true)]
+    async fn inline_attempt_isolates_faults_and_releases_a_cancelled_request_once() {
+        use std::{cell::Cell, pin::Pin, task::Poll};
+        struct Request<'a>(&'static str, &'a Cell<usize>);
+        impl Future for Request<'_> {
+            type Output = Result<Option<u8>, ()>;
+            fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+                match self.0 {
+                    "panic" => panic!("poll"),
+                    "cancel" | "timeout" => Poll::Pending,
+                    "miss" => Poll::Ready(Ok(None)),
+                    "error" => Poll::Ready(Err(())),
+                    _ => Poll::Ready(Ok(Some(7))),
+                }
+            }
+        }
+        impl Drop for Request<'_> {
+            fn drop(&mut self) {
+                self.1.set(self.1.get() + 1);
+                if matches!(self.0, "drop" | "cancel" | "timeout") {
+                    panic!("drop");
+                }
+            }
+        }
+        for mode in [
+            "new", "panic", "drop", "miss", "error", "reject", "cancel", "timeout",
+        ] {
+            let drops = Cell::new(0);
+            let faults = Cell::new(0);
+            let read = get_one_inline(
+                limits(),
+                || {
+                    assert_ne!(mode, "new");
+                    Request(mode, &drops)
+                },
+                |_| mode != "reject",
+                || faults.set(faults.get() + 1),
+            );
+            if mode == "cancel" {
+                tokio::select! {
+                    biased;
+                    _=read => panic!("blocked request finished"),
+                    ()=std::future::ready(()) => {}
+                }
+            } else if mode == "timeout" {
+                assert_eq!(read.await, Err(ReadTimeout));
+            } else {
+                assert_eq!(read.await, Ok(None));
+            }
+            assert_eq!(drops.get(), usize::from(mode != "new"));
+            assert_eq!(
+                faults.get(),
+                usize::from(!matches!(mode, "miss" | "cancel" | "timeout"))
+            );
         }
     }
 

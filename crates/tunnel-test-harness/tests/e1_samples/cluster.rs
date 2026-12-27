@@ -65,7 +65,7 @@ const PROCESS_BOUND: Duration = Duration::from_secs(15);
 /// A restarted relay waits for the authority's next membership round (20 s);
 /// a first start is quicker, and this bounds either.
 const READY_BOUND: Duration = Duration::from_secs(90);
-/// After an instance is killed the others stop being ready once their probe
+/// In this strict fixture the survivors stop being ready once their probe
 /// of it fails, and are ready again once its liveness beacon (15 s) has
 /// lapsed and been confirmed.  Measured on two runs when this check was
 /// added (macOS arm64, 2026-12-11): not ready 6 s after the kill, ready
@@ -387,7 +387,10 @@ async fn deploy(
             checkpoint_endpoint: &endpoint,
             node_id: &node_fixture.node_id,
         }
-        .render()
+        // This gate checks the transition to unready and back on both
+        // survivors. The normal three-relay policy keeps serving when
+        // one peer is lost and the other is reachable (M7-C243).
+        .render_strict()
         .replace(
             &format!(
                 "checkpoint_authority_trust_path = {}",

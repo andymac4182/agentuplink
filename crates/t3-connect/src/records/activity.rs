@@ -37,6 +37,39 @@ fn thread_query(key: &str) -> redis::Cmd {
     command
 }
 
+// Rendering reads the thread ID from the JSON. Only trimming needs a
+// field name for each value it might remove after a concurrent update.
+fn display_queries(keys: impl Iterator<Item = String>) -> redis::Pipeline {
+    let mut pipeline = redis::Pipeline::with_capacity(keys.size_hint().0);
+    for key in keys {
+        let mut command = redis::Cmd::with_capacity(2, "HVALS".len() + key.len());
+        command.arg("HVALS").arg(key);
+        pipeline.add_command(command);
+    }
+    pipeline
+}
+
+fn display_states(environments: Vec<redis::Value>) -> Result<Vec<AgentActivityState>, StoreError> {
+    // Reuse each HVALS array and consume its strings in place. Redis has
+    // already parsed the response, so no second vector per environment.
+    let count = environments
+        .iter()
+        .filter_map(redis::Value::as_sequence)
+        .map(<[_]>::len)
+        .sum();
+    let mut states = Vec::with_capacity(count);
+    for group in environments {
+        let values = group
+            .into_sequence()
+            .map_err(|_| StoreError::Corrupt("activity"))?;
+        for value in values {
+            let raw = redis::from_redis_value::<String>(value).map_err(redis::RedisError::from)?;
+            states.push(thread_state(&raw)?);
+        }
+    }
+    Ok(states)
+}
+
 // Keep the original JSON for comparison. Re-encoding a parsed state can
 // change whitespace, field order and the stored spelling of trimmed text.
 type DatedThread = (Option<DateTime<Utc>>, String, String);
@@ -155,12 +188,11 @@ impl Records {
         &self,
         identities: impl IntoIterator<Item = EnvironmentIdentity<'a>>,
     ) -> redis::Pipeline {
-        let identities = identities.into_iter();
-        let mut pipeline = redis::Pipeline::with_capacity(identities.size_hint().0);
-        for identity in identities {
-            pipeline.add_command(thread_query(&self.activity_key(&identity.digest())));
-        }
-        pipeline
+        display_queries(
+            identities
+                .into_iter()
+                .map(|identity| self.activity_key(&identity.digest())),
+        )
     }
 
     /// What several environments may show, in one round trip.
@@ -172,14 +204,7 @@ impl Records {
         if pipeline.is_empty() {
             return Ok(Vec::new());
         }
-        let environments: Vec<HashMap<String, String>> = self.query_all(&pipeline).await?;
-        let mut states = Vec::with_capacity(environments.iter().map(HashMap::len).sum());
-        for fields in environments {
-            for raw in fields.into_values() {
-                states.push(thread_state(&raw)?);
-            }
-        }
-        Ok(states)
+        display_states(self.query_all(&pipeline).await?)
     }
 
     /// Drop what no screen would show, then the oldest above the limit.
@@ -318,6 +343,138 @@ mod tests {
             "deepLink": "/thread"
         })
         .to_string()
+    }
+
+    struct DisplayWire {
+        request: Vec<u8>,
+        answers: Option<Vec<redis::Value>>,
+    }
+
+    impl redis::aio::ConnectionLike for DisplayWire {
+        fn req_packed_command<'a>(
+            &'a mut self,
+            _: &'a redis::Cmd,
+        ) -> redis::RedisFuture<'a, redis::Value> {
+            panic!("separate activity read")
+        }
+
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            request: &'a redis::Pipeline,
+            offset: usize,
+            count: usize,
+        ) -> redis::RedisFuture<'a, Vec<redis::Value>> {
+            let answers = self.answers.take().expect("second activity round trip");
+            assert_eq!((offset, count), (0, answers.len()));
+            assert_eq!(request.get_packed_pipeline(), self.request);
+            Box::pin(std::future::ready(Ok(answers)))
+        }
+
+        fn get_db(&self) -> i64 {
+            0
+        }
+    }
+
+    fn values(rows: &[&str]) -> redis::Value {
+        use std::fmt::Write as _;
+        let mut reply = format!("*{}\r\n", rows.len());
+        for raw in rows {
+            write!(reply, "${}\r\n{raw}\r\n", raw.len()).unwrap();
+        }
+        redis::parse_redis_value(reply.as_bytes()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn display_reads_one_pipeline_with_empty_groups_duplicate_values_and_equal_times() {
+        assert!(display_queries(std::iter::empty()).is_empty());
+        assert!(display_states(vec![]).unwrap().is_empty());
+        let at = DateTime::UNIX_EPOCH;
+        let a = raw_state("a", at);
+        let z = raw_state("z", at);
+        let commands = display_queries(["x", "y", "z"].into_iter().map(str::to_owned));
+        let mut wire = DisplayWire {
+            request: b"*2\r\n$5\r\nHVALS\r\n$1\r\nx\r\n*2\r\n$5\r\nHVALS\r\n$1\r\ny\r\n*2\r\n$5\r\nHVALS\r\n$1\r\nz\r\n".to_vec(),
+            answers: Some(vec![values(&[&z,&z]), values(&[]), values(&[&a])]),
+        };
+        let rows = display_states(commands.query_async(&mut wire).await.unwrap()).unwrap();
+        assert!(wire.answers.is_none());
+        let ids: Vec<_> = rows.iter().map(|row| row.thread_id.as_str()).collect();
+        assert_eq!(ids, ["z", "z", "a"]);
+        let summary = crate::contract::activity::aggregate(&rows, at).unwrap();
+        assert_eq!(summary.active_count, 3);
+        assert_eq!(summary.activities[0].thread_id, "z");
+        assert_eq!(summary.activities[2].thread_id, "a");
+        assert_eq!(
+            thread_query("x").get_packed_command(),
+            b"*2\r\n$7\r\nHGETALL\r\n$1\r\nx\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn display_reads_reject_bad_values_and_redis_errors_in_any_group() {
+        let good = raw_state("good", DateTime::UNIX_EPOCH);
+        let query = display_queries(["x", "y"].into_iter().map(str::to_owned));
+        for bad in [
+            values(&["{}"]),
+            redis::parse_redis_value(b"*1\r\n$1\r\n\xff\r\n").unwrap(),
+            redis::parse_redis_value(b"-WRONGTYPE activity\r\n").unwrap(),
+        ] {
+            let mut wire = DisplayWire {
+                request: query.get_packed_pipeline(),
+                answers: Some(vec![values(&[&good]), bad]),
+            };
+            let result = query
+                .query_async(&mut wire)
+                .await
+                .map_err(StoreError::from)
+                .and_then(display_states);
+            assert!(matches!(
+                result,
+                Err(StoreError::Corrupt("activity") | StoreError::Redis(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+    async fn display_reads_preserve_each_environment_and_reject_malformed_json() {
+        use tunnel_public::store::{Store, StoreTls};
+        let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").unwrap();
+        let namespace = format!("test-{}", uuid::Uuid::new_v4().simple());
+        let records = Records(
+            Store::connect(&url, &namespace, StoreTls::default())
+                .await
+                .unwrap(),
+        );
+        let ids = ["z", "missing", "a"].map(|environment_id| EnvironmentIdentity {
+            environment_id,
+            public_key: "test",
+        });
+        assert!(records.activity([]).await.unwrap().is_empty());
+        assert!(records.activity(ids).await.unwrap().is_empty());
+        let [first, empty, last] = ids.map(|id| records.activity_key(&id.digest()));
+        let now = DateTime::UNIX_EPOCH;
+        let mut seed = Batch::default();
+        let z = raw_state("z", now);
+        seed.set_field(&first, "one", &z);
+        seed.set_field(&first, "two", &z);
+        seed.set_field_owned(&last, "three", raw_state("a", now));
+        seed.expire(&first, 60);
+        seed.expire(&last, 60);
+        assert!(records.commit(seed).await.unwrap());
+        let rows = records.activity(ids).await.unwrap();
+        let names: Vec<_> = rows.iter().map(|row| row.thread_id.as_str()).collect();
+        assert_eq!(names, ["z", "z", "a"]);
+        let duplicated = records.activity([ids[2], ids[2]]).await.unwrap();
+        assert_eq!(duplicated, [rows[2].clone(), rows[2].clone()]);
+        let mut damage = Batch::default();
+        damage.set_field(&empty, "malformed", "{}");
+        damage.expire(&empty, 60);
+        assert!(records.commit(damage).await.unwrap());
+        assert!(matches!(
+            records.activity(ids).await,
+            Err(StoreError::Corrupt("activity"))
+        ));
     }
 
     #[test]

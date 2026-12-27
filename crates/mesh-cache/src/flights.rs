@@ -192,6 +192,13 @@ impl<'a, K, S> Share<'a, K, S> {
         Arc::strong_count(&self.entry) > 1
     }
 
+    /// Borrow the state exclusively only once the table, all other shares
+    /// and any late probe have released this entry. Retirement alone does
+    /// not prove that a waiting caller is done with the state.
+    pub fn try_state_mut(&mut self) -> Option<&mut S> {
+        Arc::get_mut(&mut self.entry).map(|entry| &mut entry.state)
+    }
+
     /// The gate or other shared state for this specific flight.
     pub fn state(&self) -> &S {
         &self.entry.state
@@ -249,6 +256,32 @@ mod tests {
         );
         drop(current);
         assert!(table.slots.iter().all(|slot| slot.load().is_none()));
+    }
+
+    #[test]
+    fn retired_state_is_exclusive_only_after_late_observers_leave() {
+        let table = Flights::<String, Option<u32>>::new(PROBES);
+        let mut first = table.join("key").unwrap();
+        assert!(first.try_state_mut().is_none(), "still published");
+        let slot = first.slot;
+        // A probe can observe a generation before retiring it and join
+        // after the replacement generation has already been installed.
+        let seen = slot.load_full().unwrap();
+        first.retire();
+        let current = table.join("key").unwrap();
+        assert!(first.try_state_mut().is_none(), "late probe still holds it");
+        let late = Share::join(slot, &seen);
+        drop(seen);
+        assert!(first.try_state_mut().is_none(), "late share still holds it");
+        drop(late);
+        *first.try_state_mut().unwrap() = Some(42);
+        assert_eq!(*first.state(), Some(42));
+        drop(first);
+        assert_eq!(*current.state(), None);
+        assert!(std::ptr::eq(
+            current.state(),
+            table.join("key").unwrap().state()
+        ));
     }
 
     #[test]

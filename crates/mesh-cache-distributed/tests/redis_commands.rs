@@ -277,3 +277,51 @@ async fn a_seven_digit_physical_key_can_just_fill_the_lane_request_limit() {
     drop(store);
     peer.finished().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn unpromoted_redis_hits_move_only_after_the_last_reader() {
+    use mesh_cache_distributed::{
+        MemoryStore,
+        layers::{Layered, Limits},
+    };
+    let (lane, mut peer) = fixture();
+    let store = RedisStore::new(lane, b"test", 16, 128).unwrap();
+    let physical = b"mesh-cache\x01\0\0\0\x04test\0k".as_slice();
+    let local = MemoryStore::new(1, 1, 4).unwrap();
+    let cache = Layered::new(local, store, Limits::default()).unwrap();
+    // The value plus key cannot fit L1. Two simultaneous reads still
+    // share one server command and one observation. The next read must
+    // reach Redis again and may take ownership of the new observation.
+    let started = Instant::now();
+    let (one, two, ()) = tokio::join!(
+        biased;
+        cache.get(b"\0k"),
+        cache.get(b"\0k"),
+        async {
+            let command = peer.command().await;
+            assert_eq!(command[0], b"EVAL");
+            assert_eq!(command[2..], [b"1".as_slice(), physical, b"128"]);
+            advance(Duration::from_millis(9)).await;
+            peer.reply(b"*2\r\n:2000\r\n$4\r\n\xff\0\r\n\r\n").await;
+        }
+    );
+    let first = one.unwrap().unwrap();
+    let second = two.unwrap().unwrap();
+    assert_eq!(first, second);
+    assert_eq!(first.value.as_ref(), b"\xff\0\r\n");
+    assert_eq!(first.value.as_ptr(), second.value.as_ptr());
+    assert_eq!(first.expires_at, started + Duration::from_secs(2));
+
+    let (fresh, ()) = tokio::join!(cache.get(b"\0k"), async {
+        let command = peer.command().await;
+        assert_eq!(command[0], b"EVAL");
+        assert_eq!(command[2..], [b"1".as_slice(), physical, b"128"]);
+        peer.reply(b"*2\r\n:1000\r\n$4\r\nnext\r\n").await;
+    });
+    let fresh = fresh.unwrap().unwrap();
+    assert_eq!(fresh.value.as_ref(), b"next");
+    assert_ne!(fresh.value.as_ptr(), first.value.as_ptr());
+    assert_eq!(first.value.as_ref(), b"\xff\0\r\n");
+    drop(cache);
+    peer.finished().await;
+}
