@@ -3,18 +3,114 @@
 
 import argparse
 from datetime import datetime, timezone
-import filecmp
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 from statistics import median
 import subprocess
+import sys
 
 
 def check(condition, why):
     if not condition:
         raise ValueError(why)
+
+
+FEATURE = "joined-relay-reads"
+
+
+def digest(path):
+    with path.open("rb") as binary:
+        return hashlib.file_digest(binary, "sha256").hexdigest()
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def cargo_build(*args):
+    cmd = ["cargo", "build", "--locked", "--release", "-j", "1",
+           "--message-format=json-render-diagnostics", *args]
+    lines = output(*cmd).splitlines()
+    return [data for data in map(json.loads, lines) if data["reason"] == "compiler-artifact"]
+
+
+def artifact(events, name):
+    matches = [item for item in events if item["target"]["name"] == name]
+    check(len(matches) == 1, f"need exactly one Cargo artifact for {name}")
+    return matches[0]
+
+
+def build(arguments):
+    """Record the outputs of one clean checkout, never a supplied revision label."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--base", type=Path, help="enable joining and reuse this baseline authority")
+    args = parser.parse_args(arguments)
+    check(not os.getenv("AGENTUPLINK_BUILD_COMMIT"), "use the relay's local Git identity")
+    head = output("git", "rev-parse", "HEAD")
+    check(not output("git", "status", "--porcelain"), "build from a clean tree")
+    args.out.mkdir()
+    flags = ["--features", "tunnel-transport/" + FEATURE] if args.base else []
+    events = cargo_build("--bins", "-p", "tunnel-relay", "-p", "tunnel-authority", *flags)
+    transport = artifact(events, "tunnel_transport")
+    check((FEATURE in transport["features"]) == bool(args.base), "unexpected transport features")
+    binaries = {"tunnel-relay": Path(artifact(events, "tunnel-relay")["executable"])}
+    if args.base:
+        binaries["tunnel-authority"] = args.base / "tunnel-authority"
+    else:
+        binaries["tunnel-authority"] = Path(artifact(events, "tunnel-authority")["executable"])
+    for name, path in binaries.items():
+        os.link(path, args.out / name)
+    if args.base:
+        harness = cargo_build("-p", "tunnel-test-harness", "--features", "masque",
+                              "--example", "relay_groups")
+        check(FEATURE not in artifact(harness, "tunnel_transport")["features"],
+              "keep the same default transport in the load generator")
+        os.link(artifact(harness, "relay_groups")["executable"], args.out / "relay_groups")
+    check(head == output("git", "rev-parse", "HEAD") and not output("git", "status", "--porcelain"),
+          "checkout changed during compilation")
+    record = {
+        "head": head, "rustc": output("rustc", "-Vv"), "lock_sha256": digest(Path("Cargo.lock")),
+        "sha256": {path.name: digest(path) for path in args.out.iterdir()},
+        "transport_artifact": transport,
+    }
+    (args.out / "build.json").write_text(json.dumps(record, indent=2) + "\n")
+    print(json.dumps(verify_build(args.out, head, bool(args.base)), indent=2))
+
+
+def verify_build(directory, head, joined):
+    record = json.loads((directory / "build.json").read_text())
+    transport = record["transport_artifact"]
+    check(transport["target"]["name"] == "tunnel_transport"
+          and transport["profile"]["opt_level"] == "3"
+          and (FEATURE in transport["features"]) == joined,
+          "Cargo built the wrong transport features")
+    names = ["tunnel-relay", "tunnel-authority"] + (["relay_groups"] if joined else [])
+    actual = {name: digest(directory / name) for name in names}
+    check(actual == record["sha256"], "binary changed after build")
+    version = output(directory / "tunnel-relay", "--version")
+    check(record["head"] == head and version.endswith(" commit=" + head + "-local"),
+          "relay source does not match its expected revision")
+    return {"head": head, "sha256": actual, "transport_features": transport["features"],
+            "rustc": record["rustc"], "lock_sha256": record["lock_sha256"]}
+
+
+def verify_inputs(args):
+    base = verify_build(args.base, args.base_head, False)
+    joined = verify_build(args.joined, args.joined_head, True)
+    subprocess.run(["git", "merge-base", "--is-ancestor", args.base_head, args.joined_head], check=True)
+    check(base["rustc"] == joined["rustc"] and base["lock_sha256"] == joined["lock_sha256"],
+          "toolchain or lockfile changed")
+    check(set(joined["transport_features"]) == set(base["transport_features"]) | {FEATURE},
+          "other transport features changed")
+    check(base["sha256"]["tunnel-authority"] == joined["sha256"]["tunnel-authority"],
+          "use the same authority for both arms")
+    check(base["sha256"]["tunnel-relay"] != joined["sha256"]["tunnel-relay"],
+          "relay binaries are identical")
+    return {"base": base, "joined": joined}
 
 
 def percentile(values, percent):
@@ -74,7 +170,7 @@ def trial(args, arm, seed):
     log = args.out / (nonce + ".log")
     samples = args.out / (nonce + ".samples")
     command = [
-        str(args.harness), "--binaries", str(getattr(args, arm)), "--relays", "2",
+        str(args.joined / "relay_groups"), "--binaries", str(getattr(args, arm)), "--relays", "2",
         "--exits", "8", "--placement", "same", "--shares", "0,1", "--caller-relay", "0",
         "--cluster-settings", 'peer_transport = "http3"', "--relay-settings", "http_body_zstd = false",
         "--stop", "none", "--seconds", str(args.seconds), "--rps", str(args.rps),
@@ -112,7 +208,7 @@ def pair(args, index):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("base", "joined", "harness", "out"):
+    for name in ("base", "joined", "out"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--base-head", required=True)
     parser.add_argument("--joined-head", required=True)
@@ -123,15 +219,14 @@ def main():
     args = parser.parse_args()
     check(args.pairs > 0 and args.rps > 0 and args.seconds >= 2 and args.seconds % 2 == 0,
           "use a positive pair count, rate and even duration")
-    check(filecmp.cmp(args.base / "tunnel-authority", args.joined / "tunnel-authority", shallow=False),
-          "use the same authority for both arms")
-    check(not filecmp.cmp(args.base / "tunnel-relay", args.joined / "tunnel-relay", shallow=False),
-          "relay binaries are identical")
+    builds = verify_inputs(args)
     args.out.mkdir()
+    (args.out / "builds.json").write_text(json.dumps(builds, indent=2) + "\n")
     rows = []
     for index in range(args.pairs):
         rows.extend(pair(args, index))
         print(f"matched pair {index + 1}/{args.pairs}", flush=True)
+    check(verify_inputs(args) == builds, "comparison binaries changed during trials")
     keys = ("p50_ms", "p95_ms", "p99_ms", "scheduling_p99_ms", "cpu_seconds_per_gib", "actual_rps")
     medians = {arm: {key: median(row[key] for row in rows if row["arm"] == arm) for key in keys}
                for arm in ("base", "joined")}
@@ -140,4 +235,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["build"]:
+        build(sys.argv[2:])
+    else:
+        main()

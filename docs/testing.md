@@ -93,29 +93,36 @@ Check both directions with asymmetric limits, paused readers, compacted
 input, reset, EOF and sibling progress.
 
 ```sh
-cargo test --locked -p tunnel-transport
-cargo test --locked -p tunnel-transport --features joined-relay-reads
-cargo test --locked -p tunnel-test-harness --features masque --example relay_groups
-cargo build --release --locked --bins -p tunnel-relay -p tunnel-authority \
-  --features tunnel-transport/joined-relay-reads
-cargo build --release --locked -p tunnel-test-harness --features masque --example relay_groups
+cargo test --locked -j 1 -p tunnel-transport
+cargo test --locked -j 1 -p tunnel-transport --features joined-relay-reads
+cargo test --locked -j 1 -p tunnel-test-harness --features masque --example relay_groups
 ```
 
-Compare a baseline relay built with the same release command without
-the feature and an opted-in relay. Use the same authority binary and
-the same harness for both arms. Set `BASE` and `JOINED` to directories each
-containing `tunnel-relay` and `tunnel-authority`, and set `BASE_HEAD` and
-`JOINED_HEAD` to their source commits. Use a new output directory outside
-the checkout on a quiet, disposable Unix host with Redis on the executable
-search path.
+Use one private `CARGO_TARGET_DIR` on a quiet Unix host with Redis on the
+executable search path. Set `BASE_HEAD` to the full baseline commit and
+`JOINED_HEAD` to its full descendant with the change. Use a clean disposable
+worktree and an empty scratch directory `OUT` outside the checkout.
+Save the runner before switching to a baseline that lacks it.
 
 ```sh
+git show "$JOINED_HEAD:scripts/compare-joined-reads.py" > "$OUT/compare.py"
+git switch --detach "$BASE_HEAD"
+python3 -B -P "$OUT/compare.py" build --out "$CARGO_TARGET_DIR/base"
+git switch --detach "$JOINED_HEAD"
 python3 -B -P scripts/test_compare_joined_reads.py
-python3 -B -P scripts/compare-joined-reads.py \
-  --base "$BASE" --base-head "$BASE_HEAD" --joined "$JOINED" --joined-head "$JOINED_HEAD" \
-  --harness "${CARGO_TARGET_DIR:-target}/release/examples/relay_groups" \
-  --seconds 10 --rps 100 --pairs 4 --seed 5317 --out "$OUT"
+python3 -B -P "$OUT/compare.py" build --base "$CARGO_TARGET_DIR/base" --out "$CARGO_TARGET_DIR/joined"
+python3 -B -P "$OUT/compare.py" \
+  --base "$CARGO_TARGET_DIR/base" --base-head "$BASE_HEAD" \
+  --joined "$CARGO_TARGET_DIR/joined" --joined-head "$JOINED_HEAD" \
+  --seconds 10 --rps 100 --pairs 4 --seed 5317 --out "$OUT/measurements"
 ```
+
+The build step runs Cargo in locked release mode with one job, records
+the transport features from Cargo's compiler artifact and hard-links the
+binaries inside the target directory. Both arms use the same authority and
+harness. Before and after the pairs, the runner checks SHA-256 digests,
+embedded relay commits, the feature difference and matching compiler and
+lockfile identities. Retain `builds.json`, run logs and sample files.
 
 The runner alternates build order. Both arms use HTTP/3 alone, body
 compression off, eight exits on relay 1 (`--placement same --shares 0,1`),

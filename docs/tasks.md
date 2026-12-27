@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T21:07:49+10:00
+Last updated: 2026-12-27T21:23:47+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5832,3 +5832,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T20:35:05+10:00 | AU-REDIS-DRIVER-03 | first completion | With the tests at `dc0ea661` the expired group and withdrawn write reached the peer. The fixed driver passed the three deadline boundaries, withdrawal in either order, reuse and driver loss before the first write. On macOS arm64 with Rust 1.100.1, client fmt, the default library check, strict all-target Clippy and 68 default tests passed. Six loopback cases ignored. [Commands and scope](testing.md#shared-redis-driver-schedules). |
 | 2026-12-27T20:36:55+10:00 | AU-REDIS-DRIVER-01, AU-REDIS-DRIVER-02, AU-REDIS-DRIVER-03 | re-verified | On `52758b1c`, macOS 27.0 arm64, Rust 1.100.1 and disposable loopback Redis 8.10.3, all 74 client tests passed including six real Redis cases. Workspace formatting, the default client library check, strict library and all-target client Clippy and the [three regression filters](testing.md#shared-redis-driver-schedules) passed. AU-FORMAL-01, workspace builds, relay acceptance and hosted CI remain separate. |
 | 2026-12-27T21:07:49+10:00 | MPATH-09 | refreshed comparison base | Include the Redis driver changes from `d9e25628` in both arms. Discard the earlier `9fc1ca3f` binary for comparisons. Check build features, binary identity and embedded source revisions before any timings. |
+| 2026-12-27T21:23:47+10:00 | MPATH-09 | transport and provenance follow-up | At `3a234e17`, HTTP/3 accepted a large send with 512-byte receivers in both directions. Compacted input, reset, repeated stop and EOF passed. The HTTP/1 case of `a_planned_stop_finishes_what_was_admitted` observed a stream reset instead of GoAway on the loaded host. Preserve and recheck this separately. Build records now bind compiler features to binary digests and embedded revisions. Performance remains open. |

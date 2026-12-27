@@ -2,6 +2,8 @@
 
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+import json
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -30,6 +32,32 @@ class JoinedReads(unittest.TestCase):
 
     def verify(self):
         return reads.verify(self.events, self.samples, 2, 2)
+
+    def test_build_must_match_revision_features_and_recorded_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for name in ("tunnel-authority", "tunnel-relay", "relay_groups"):
+                (directory / name).write_text(name)
+            record = dict(head="expected", rustc="pinned", lock_sha256="lock",
+                          transport_artifact=dict(target=dict(name="tunnel_transport"),
+                                                  profile=dict(opt_level="3"),
+                                                  features=[reads.FEATURE]),
+                          sha256={p.name: reads.digest(p) for p in directory.iterdir()})
+            manifest = directory / "build.json"
+            manifest.write_text(json.dumps(record))
+            with patch.object(reads, "output", return_value="relay commit=expected-local") as version:
+                check = lambda: reads.verify_build(directory, "expected", True)
+                self.assertEqual(check()["sha256"], record["sha256"])
+                version.return_value = "relay commit=other-local"
+                self.assertRaises(ValueError, check)
+                version.return_value = "relay commit=expected-local"
+                record["transport_artifact"]["features"] = []
+                manifest.write_text(json.dumps(record))
+                self.assertRaises(ValueError, check)
+                record["transport_artifact"]["features"] = [reads.FEATURE]
+                manifest.write_text(json.dumps(record))
+                (directory / "tunnel-relay").write_text("replaced binary")
+                self.assertRaises(ValueError, check)
 
     def test_use_offers_and_both_relays_cost(self):
         row, paths = self.verify()
