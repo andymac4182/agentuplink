@@ -222,6 +222,13 @@ fn opening(form: Form, target: Option<&Target>, parts: &Parts) -> Option<http::R
         .version(Version::HTTP_11)
         .uri(path)
         .extension(Opening);
+    // The caller's connection keeps its place on a full listener (M6-C946).
+    if let Some(standing) = parts
+        .extensions
+        .get::<tunnel_transport::ConnectionStanding>()
+    {
+        request = request.extension(standing.clone());
+    }
     if let Some(token) = token(&parts.headers, &carrier(form)) {
         request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
     }
