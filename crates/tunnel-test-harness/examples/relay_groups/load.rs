@@ -42,6 +42,8 @@ pub struct Sample {
     pub offered_at: u64,
     pub at: u64,
     pub micros: u64,
+    /// Time from the scheduled tick to the spawned task starting.
+    pub scheduling_micros: u64,
     pub status: u16,
     /// The relay's code and whether it dispatched, for a request that failed.
     pub refusal: String,
@@ -168,6 +170,12 @@ pub struct Measurement {
     pub offers: Arc<AtomicUsize>,
 }
 
+struct Offer {
+    id: usize,
+    at: u64,
+    scheduled: Option<Instant>,
+}
+
 pub struct Caller {
     pub measurement: Option<Measurement>,
     pub group: usize,
@@ -241,18 +249,22 @@ impl Caller {
             sleep(self.interval.mul_f64((seed % 1_000) as f64 / 1_000.0)).await;
             ticks
         };
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        if self.measurement.is_none() {
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        }
+        // Measured callers retain the original schedule on a missed tick.
+        // The normal admission limit still applies to every late offer.
         let caller = Arc::new(self);
         let (idle, mut returned) = mpsc::unbounded_channel::<(usize, Sender)>();
         let mut asked = tokio::task::JoinSet::new();
         while !stop.is_cancelled() {
-            ticks.tick().await;
+            let scheduled = ticks.tick().await.into_std();
             while asked.try_join_next().is_some() {}
             let relay = caller.relay_now();
             let connection = std::iter::from_fn(|| returned.try_recv().ok())
                 .find(|(at, sender)| *at == relay && !sender.is_closed());
             number += 1;
-            let offer = if let Some(measurement) = &caller.measurement {
+            let id = if let Some(measurement) = &caller.measurement {
                 if stop.is_cancelled() {
                     break;
                 }
@@ -260,16 +272,21 @@ impl Caller {
             } else {
                 0
             };
-            let offered_at = caller.now();
+            let offer = Offer {
+                id,
+                at: caller.now(),
+                scheduled: caller.measurement.as_ref().map(|_| scheduled),
+            };
             let Some(place) = caller.waiting.begin() else {
                 let _ = caller.samples.send(Sample {
-                    offer,
+                    offer: offer.id,
                     group: caller.group,
                     relay,
                     exit: usize::MAX,
-                    offered_at,
-                    at: offered_at,
+                    offered_at: offer.at,
+                    at: offer.at,
                     micros: 0,
+                    scheduling_micros: 0,
                     status: 0,
                     refusal: "not sent, too many wait".to_owned(),
                     path: String::new(),
@@ -279,7 +296,7 @@ impl Caller {
             let (caller, idle) = (caller.clone(), idle.clone());
             asked.spawn(async move {
                 let _place = place;
-                let done = caller.once(relay, connection, seed, number, offered_at, offer);
+                let done = caller.once(relay, connection, seed, number, offer);
                 if let Some(sender) = done.await {
                     let _ = idle.send((relay, sender));
                 }
@@ -295,10 +312,12 @@ impl Caller {
         connection: Option<(usize, Sender)>,
         seed: u64,
         number: u64,
-        offered_at: u64,
-        offer: usize,
+        offer: Offer,
     ) -> Option<Sender> {
-        let began = Instant::now();
+        let started = Instant::now();
+        let began = offer.scheduled.unwrap_or(started);
+        let scheduling_micros =
+            u64::try_from(started.saturating_duration_since(began).as_micros()).unwrap_or(u64::MAX);
         let mut connection = match connection {
             Some((_, sender)) => Some(sender),
             None => self.connect(relay).await,
@@ -316,12 +335,13 @@ impl Caller {
             }
         };
         let _ = self.samples.send(Sample {
-            offer,
+            offer: offer.id,
             group: self.group,
             relay,
             exit: place,
-            offered_at,
+            offered_at: offer.at,
             at: self.now(),
+            scheduling_micros,
             micros: u64::try_from(began.elapsed().as_micros()).unwrap_or(0),
             status,
             refusal,

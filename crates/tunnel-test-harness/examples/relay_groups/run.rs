@@ -453,6 +453,9 @@ fn measured(
             }
         }
     }
+    if failures > 0 {
+        return Err(format!("{failures} failed offers in measurement interval"));
+    }
     if latencies.is_empty() {
         return Err("no successful offers in measurement interval".to_owned());
     }
@@ -905,6 +908,7 @@ pub async fn run() -> Outcome {
                     it.group == 0 && (steady..stopped).contains(&it.offered_at)
                 ));
                 row.push(json!(it.micros));
+                row.push(json!(it.scheduling_micros));
             }
             json!(row).to_string()
         };
@@ -958,6 +962,7 @@ mod tests {
             offered_at: 150,
             at: 230,
             micros: 80_000,
+            scheduling_micros: 0,
             status: 200,
             refusal: String::new(),
             path: format!("/{id}"),
@@ -987,12 +992,8 @@ mod tests {
         assert!(measured(&[offer(0)], 1, 100..200, &usage, &[]).is_err());
         let mut failed = offer(0);
         failed.status = 0;
-        assert!(measured(&[failed.clone()], 1, 100..200, &usage, &usage).is_err());
-        let result =
-            measured(&[failed, offer(1)], 2, 100..200, &usage, &usage).expect("mixed outcomes");
-        assert_eq!(result["asked"], json!([2]));
-        assert_eq!(result["answered"], 1);
-        assert_eq!(result["failed"], 1);
+        assert!(measured(std::slice::from_ref(&failed), 1, 100..200, &usage, &usage).is_err());
+        assert!(measured(&[failed, offer(1)], 2, 100..200, &usage, &usage).is_err());
     }
 
     #[tokio::test]

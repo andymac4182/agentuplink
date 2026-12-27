@@ -84,6 +84,63 @@ through HTTP/2 over TCP. The last gate requires three real five-minute
 rotations on each of the two MASQUE carriers while checking echo responses
 and socket counts. Run the WebSocket M2 suite separately.
 
+## Joined HTTP/3 relay reads (MPATH-09)
+
+The `tunnel-transport/joined-relay-reads` feature opts the private HTTP/3
+hop into a read capped at the smaller of the local chunk limit and 47,104
+bytes. The default and the device path keep one Quinn chunk per read.
+Check both directions with asymmetric limits, paused readers, compacted
+input, reset, EOF and sibling progress.
+
+```sh
+cargo test --locked -p tunnel-transport
+cargo test --locked -p tunnel-transport --features joined-relay-reads
+cargo test --locked -p tunnel-test-harness --features masque --example relay_groups
+cargo build --release --locked --bins -p tunnel-relay -p tunnel-authority \
+  --features tunnel-transport/joined-relay-reads
+cargo build --release --locked -p tunnel-test-harness --features masque --example relay_groups
+```
+
+Compare a baseline relay built with the same release command without
+the feature and an opted-in relay. Use the same authority binary and
+the same harness for both arms. Set `BASE` and `JOINED` to directories each
+containing `tunnel-relay` and `tunnel-authority`, and set `BASE_HEAD` and
+`JOINED_HEAD` to their source commits. Use a new output directory outside
+the checkout on a quiet, disposable Unix host with Redis on the executable
+search path.
+
+```sh
+python3 -B -P scripts/test_compare_joined_reads.py
+python3 -B -P scripts/compare-joined-reads.py \
+  --base "$BASE" --base-head "$BASE_HEAD" --joined "$JOINED" --joined-head "$JOINED_HEAD" \
+  --harness "${CARGO_TARGET_DIR:-target}/release/examples/relay_groups" \
+  --seconds 10 --rps 100 --pairs 4 --seed 5317 --out "$OUT"
+```
+
+The runner alternates build order. Both arms use HTTP/3 alone, body
+compression off, eight exits on relay 1 (`--placement same --shares 0,1`),
+and `--caller-relay 0`. Fixed placement ignores shares. A seed selects
+identical 1 MiB requests in a pair. The first half after three seconds of
+warmup is the comparison interval. `before_by_relay` includes late completions
+by actual offer time. Latency starts at the scheduled tick, including any
+delay starting the caller task. The last three sample fields give interval
+membership, total microseconds and scheduling microseconds.
+
+A failed drain, missing or duplicate sample, or empty success population
+invalidates a run. The runner requires zero failures, equal nonempty
+request paths, the expected offer count and elapsed time within 1% of the
+requested interval. It recomputes percentiles from the samples. In all
+four `peer_hops_before_mid_after_drained` snapshots, sessions must remain
+`[0, 8]` with no reconnects. Ingress at 0 and owner at 1 must advance
+throughout, each finishing at `offered_all` with reverse counts zero.
+
+Report per-run p99, CPU seconds for each relay, and both relays' combined CPU
+seconds per successful GiB. With these 1 MiB replies the last value is the
+sum of CPU seconds times 1,024 divided by successful calls. RSS snapshots at
+each end do not measure peak memory. Keep host load and any unmatched runs
+with the evidence. Loopback measurements alone cannot establish WAN tails
+or hosted costs.
+
 ## TCP slow-start checks
 
 `tunnel-tcp-start` is the crate behind the opt-in `until-loss` start of long

@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T20:09:23+10:00
+Last updated: 2026-12-27T20:38:53+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5822,3 +5822,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T10:05:52+10:00 | MPATH-09 | new scope and first completion | Brought from an older main. The first version refused joined reads on a link with a chunk limit below 47 KB (`relays_with_different_chunk_sizes_understand_each_other` failed). A read now keeps to the link's limit. |
 | 2026-12-27T19:51:47+10:00 | MPATH-09 | integration in progress | Joined `223b0f3b` onto `9fc1ca3f`. Preserve one-chunk reads by default and for device connections. Check small limits, independent streams, paused readers, CPU and p99 of forwarded 1 MiB replies. Prior measurements predate the final cap. |
 | 2026-12-27T20:09:23+10:00 | MPATH-09 | review follow-up | Hold verification. At `e932e07e` a compacted Quinn chunk could release excess credit before the adapter split the result. Limit the ordered read at the source. The new adapter test stalled on a write larger than initial credit. Bound its duration and drive both sides concurrently. Paired evidence also needs independent offer counts, a complete drain, nonempty samples and checked placement. |
+| 2026-12-27T20:38:53+10:00 | MPATH-09 | comparison gate | [Paired runner](testing.md#joined-http3-relay-reads-mpath-09) now checks weighted placement, both hop counters, every response, matched paths, actual offer counts and elapsed time. Measure scheduling delays from the original ticks. Reject failed measurements. Keep performance open pending matched local runs. |
