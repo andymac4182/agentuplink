@@ -186,7 +186,12 @@ So handshakes have no threads of their own. There they run as fast as the
 system lets them, and what a join needs after its handshake piles up in front
 of the calls.
 
-@@CRASH@@
+After a crash with 10,000 exits of all kinds, which shared four processors
+with the relay, the last exit was back after 23 to 28 s in five runs, before
+21 to 32 s. Half of them were back after 13 to 17 s, before 11 to 12 s, and more
+attempts were wasted. A relay on a processor of its own had 5,000 exits back as
+soon as before.
+
 ### What one join costs
 
 Processor time for one exit that joins, in milliseconds, on the machine above on December 26, 2026.
