@@ -188,7 +188,9 @@ impl Store {
 
     /// For an app that is approved.  `false` when it was there.
     pub(crate) fn know_pass(&self, app: Fingerprint, pass: &PassKey) -> Result<bool> {
-        if self.pass_at(app).exists() {
+        // One that is damaged is written again.
+        let kept = read_private(&self.pass_at(app));
+        if kept.is_ok_and(|kept| kept == pass.encode()) {
             return Ok(false);
         }
         self.keep_pass(app, pass).map(|()| true)
@@ -197,6 +199,11 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn forget_passes(&self) {
         std::fs::remove_dir_all(self.passes()).unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn damage_pass(&self, id: Fingerprint) {
+        self.write(&self.pass_at(id), b"cut sh", true).unwrap();
     }
 
     fn unannounced_at(&self, app: Fingerprint) -> PathBuf {
@@ -334,6 +341,11 @@ impl Store {
         self.write(&self.0.join("hostname"), hostname.as_bytes(), true)
     }
 
+    /// Where the machine itself takes connections, for the invites to come.
+    pub(crate) fn set_direct(&self, direct: &[String]) -> Result<()> {
+        self.write(&self.0.join("direct"), direct.join("\n").as_bytes(), true)
+    }
+
     /// Let one more app in, once, for as long as `valid`.  `None` when this
     /// machine has not served yet, so that it has no key or no address.
     ///
@@ -341,12 +353,22 @@ impl Store {
     /// Files that cannot be used.
     pub fn invite(&self, valid: Duration) -> Result<Option<Invite>> {
         let hostname = found(std::fs::read_to_string(self.0.join("hostname")))?;
-        let (Some(machine), Some(hostname)) = (self.machine()?, hostname) else {
+        let direct = found(std::fs::read_to_string(self.0.join("direct")))?;
+        let direct: Vec<_> = direct
+            .iter()
+            .flat_map(|direct| direct.lines().map(str::to_owned))
+            .collect();
+        let hostname = hostname.unwrap_or_default();
+        let machine = self
+            .machine()?
+            .filter(|_| !hostname.is_empty() || !direct.is_empty());
+        let Some(machine) = machine else {
             return Ok(None);
         };
         let _lock = self.lock()?;
         self.forget_old_invites();
-        let invite = Invite::new(hostname, machine, &self.kept_key(DOOR)?).map_err(Error::other)?;
+        let invite =
+            Invite::new(hostname, machine, direct, &self.kept_key(DOOR)?).map_err(Error::other)?;
         let waiting = Waiting {
             until: now() + valid.as_secs(),
         };
@@ -373,30 +395,36 @@ impl Store {
             }
         }
         let passes = std::fs::read_dir(self.passes());
-        for entry in passes.into_iter().flatten().flatten() {
-            let name = entry.file_name();
-            let id = name.to_str().and_then(Fingerprint::parse);
-            if id.is_some_and(|id| matches!(self.is_expected(id), Ok(false))) {
-                let _ = std::fs::remove_file(entry.path());
+        for path in passes.into_iter().flatten().flatten().map(|it| it.path()) {
+            let id = path.file_name().and_then(|name| name.to_str());
+            if matches!(
+                id.and_then(Fingerprint::parse).map(|id| self.is_past(id)),
+                Some(Ok(None))
+            ) {
+                let _ = std::fs::remove_file(path);
             }
         }
     }
 
-    /// Whether an app or an invite may still come in.
-    fn is_expected(&self, id: Fingerprint) -> Result<bool> {
+    /// Whether an app or an invite is one that only hears why it comes in no
+    /// more.  `None` when nothing is left of it.
+    fn is_past(&self, id: Fingerprint) -> Result<Option<bool>> {
         if self.is_approved(id)? {
-            return Ok(true);
+            return Ok(Some(false));
         }
         let name = format!("{id}.json");
-        match claim(&self.claims().join(&name))? {
-            Some(claim) => Ok(claim.app.is_some()),
-            None => std::fs::exists(self.0.join("invites").join(name)),
+        if let Some(claim) = claim(&self.claims().join(&name))? {
+            return Ok((claim.until > now()).then_some(claim.app.is_none()));
         }
+        if let Some(until) = valid_until(&self.0.join("invites").join(&name))? {
+            return Ok(Some(until <= now()));
+        }
+        let until = valid_until(&self.0.join("removed").join(name))?;
+        Ok(until.filter(|until| *until > now()).map(|_| true))
     }
 
-    /// Use an invite up and approve `app`, whose passes are made with `pass`.
-    /// `None` when it is no invite, or one that ran out or that another app
-    /// used.
+    /// Use an invite up and approve `app`, whose passes are made with `pass`.  `None` when it is no invite, or
+    /// one that ran out or that another app used.
     ///
     /// # Errors
     /// Files that cannot be used.  Nobody else can use the invite after that,
@@ -463,21 +491,18 @@ impl Store {
         mark.map(found).transpose().map(drop)
     }
 
-    /// Every app and invite that can have made a pass.  Files that cannot be
-    /// used now are nobody's.
+    /// Everyone who can have made a pass.  Files that cannot be used now are
+    /// nobody's.
     pub(crate) fn expected(&self) -> Vec<Known> {
         let passes = std::fs::read_dir(self.passes());
-        let known = |entry: std::fs::DirEntry| {
-            let id = Fingerprint::parse(entry.file_name().to_str()?)?;
-            let pass = PassKey::decode(&read_private(&entry.path()).ok()?)?;
-            self.is_expected(id).ok()?.then(|| Known::new(id, &pass))
+        let known = |path: PathBuf| {
+            let id = Fingerprint::parse(path.file_name()?.to_str()?)?;
+            let past = self.is_past(id).ok()??;
+            let pass = PassKey::decode(&read_private(&path).ok()?)?;
+            Some(Known::new(id, past, &pass))
         };
-        passes
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(known)
-            .collect()
+        let paths = passes.into_iter().flatten().flatten().map(|it| it.path());
+        paths.filter_map(known).collect()
     }
 
     pub(crate) fn is_approved(&self, app: Fingerprint) -> Result<bool> {
@@ -745,12 +770,11 @@ mod tests {
         assert!(store.redeem(&secret, app, &pass(), "x").unwrap().is_some());
         let spent = claim(&store.claim_at(&secret)).unwrap().unwrap();
         assert!(spent.app.is_none() && !store.invite_at(&secret).exists());
-        assert!(
-            !store
-                .expected()
-                .iter()
-                .any(|it| it.id == Fingerprint::of(secret.as_bytes()))
-        );
+        let expected = store.expected();
+        let link = expected
+            .iter()
+            .find(|it| it.id == Fingerprint::of(secret.as_bytes()));
+        assert!(link.unwrap().past);
         // Done is done: it brings nobody back.
         assert!(store.remove(app).unwrap());
         assert!(store.redeem(&secret, app, &pass(), "x").unwrap().is_none());

@@ -12,13 +12,14 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tunnel_connector::LoopbackOrigin;
 use tunnel_exit_node::connector::{
-    Asked, ConnectorOptions, Event, Observer, Rejection, Request, Sealing, ask, leave, run,
+    Asked, ConnectorOptions, Direct, Event, Observer, Rejection, Request, Sealing, ask, leave, run,
 };
 use url::Url;
 
 use crate::{
     CliError, allow_command,
     connector_command::{config_error, sealed_mode, stop_on_signal, text, variable},
+    open_files,
 };
 
 const SAVED: &str = "address.json";
@@ -29,6 +30,9 @@ pub(crate) enum Action {
         wanted: Wanted,
         /// `None` leaves it as it was, and off the first time.
         sealed: Option<Sealed>,
+        /// As `sealed`.  Then `None` is off.
+        #[allow(clippy::option_option)]
+        direct: Option<Option<Direct>>,
     },
     Leave {
         server: String,
@@ -66,10 +70,11 @@ impl Sealed {
         }
     }
 
-    fn at(self, origin: LoopbackOrigin) -> Option<Sealing> {
+    fn at(self, origin: LoopbackOrigin, direct: Option<Direct>) -> Option<Sealing> {
         (self != Self::Off).then_some(Sealing {
             origin,
             only: self == Self::Only,
+            direct,
         })
     }
 }
@@ -83,6 +88,8 @@ struct Saved {
     /// Kept, so that a start without the option does not turn it off.
     #[serde(default)]
     sealed: Sealed,
+    #[serde(default)]
+    direct: Option<Direct>,
 }
 
 /// `https://home.example.com`, and nothing after the host.
@@ -112,15 +119,18 @@ pub(crate) fn origin(text: &str) -> Option<LoopbackOrigin> {
 
 /// A server and a name on it, as `join` takes them.
 pub(crate) fn address(text: &str, name: &str) -> Result<(String, String), CliError> {
-    let server = server(text)?;
-    // It becomes a directory.  The relay checks the rest.
+    Ok((server(text)?, plain_name(name)?))
+}
+
+/// One that can be a directory.  The relay checks the rest.
+pub(crate) fn plain_name(name: &str) -> Result<String, CliError> {
     let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
     if name.is_empty() || name.len() > 32 || !name.bytes().all(plain) {
         return Err(CliError::usage(
             "a name is 1 to 32 lower-case letters, digits and hyphens",
         ));
     }
-    Ok((server, name.to_owned()))
+    Ok(name.to_owned())
 }
 
 pub(crate) fn parse(command: &str, args: &[OsString]) -> Result<Action, CliError> {
@@ -131,6 +141,7 @@ pub(crate) fn parse(command: &str, args: &[OsString]) -> Result<Action, CliError
     });
     let (mut place, mut name, mut to, mut access) = (None, None, None, None);
     let (mut webhooks, mut sealed) = (None, None);
+    let (mut listen, mut from, mut at) = (None, None, None);
     while let Some(word) = words.next().transpose()? {
         let slot = match word {
             "--name" => &mut name,
@@ -138,6 +149,9 @@ pub(crate) fn parse(command: &str, args: &[OsString]) -> Result<Action, CliError
             "--access" if joins => &mut access,
             "--webhooks" if joins => &mut webhooks,
             "--sealed" if joins => &mut sealed,
+            "--direct" if joins => &mut listen,
+            "--direct-from" if joins => &mut from,
+            "--direct-at" if joins => &mut at,
             _ if word.starts_with('-') => {
                 return Err(CliError::usage(format!("{command} does not know {word}")));
             }
@@ -177,8 +191,19 @@ pub(crate) fn parse(command: &str, args: &[OsString]) -> Result<Action, CliError
             webhooks: webhooks.map(str::to_owned),
         },
         sealed: sealed.map(Sealed::parse).transpose()?,
+        direct: match (listen, from.or(at)) {
+            (None, None) => None,
+            (Some("off"), None) => Some(None),
+            (Some("off") | None, Some(_)) => return Err(CliError::usage(DIRECT)),
+            (Some(listen), _) => {
+                let direct = Direct::parse(listen, from, at);
+                Some(Some(direct.ok_or_else(|| CliError::usage(DIRECT))?))
+            }
+        },
     })
 }
+
+pub(crate) const DIRECT: &str = "--direct is off, or an address and a port of this machine such as 0.0.0.0:7443; --direct-from is near or anywhere, and --direct-at takes hosts with ports, with commas between";
 
 /// Where a person's things are on this machine.
 pub(crate) fn home() -> Result<PathBuf, CliError> {
@@ -211,7 +236,7 @@ fn saved(directory: &Path) -> Result<Option<Saved>, CliError> {
 
 /// Keep other `join`s for the same address on this machine out until the file
 /// is closed, whatever becomes of this process.
-fn lock(directory: &Path) -> Result<std::fs::File, CliError> {
+pub(crate) fn lock(directory: &Path) -> Result<std::fs::File, CliError> {
     let path = directory.with_extension("lock");
     let failed = |error: std::io::Error| config_error(format!("{}: {error}", path.display()));
     let parent = path.parent().unwrap_or(directory);
@@ -229,7 +254,7 @@ fn lock(directory: &Path) -> Result<std::fs::File, CliError> {
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(config_error(
-            "another join for this address is running on this machine",
+            "another program serves this address on this machine",
         )),
         Err(std::fs::TryLockError::Error(error)) => Err(failed(error)),
     }
@@ -250,9 +275,9 @@ fn save(directory: &Path, saved: &Saved) -> std::io::Result<()> {
 }
 
 /// Tells a person what the connector does.
-struct Terminal {
-    command: String,
-    invite: String,
+pub(crate) struct Terminal {
+    pub(crate) command: String,
+    pub(crate) invite: String,
 }
 
 impl Observer for Terminal {
@@ -283,6 +308,12 @@ impl Observer for Terminal {
                 eprintln!(
                     "Experiment: this machine takes connections that the relay cannot read. {besides}.\nIts key: {key}\nTo let an app in, run: {}",
                     self.invite
+                );
+            }
+            Event::Direct { at } => {
+                let at = at.join(" and ");
+                eprintln!(
+                    "Apps on its own network find it at {at}, without the relay.\nOn a café's or a hotel's Wi-Fi strangers can try that too. They can't get in or read anything. For a computer that travels, take its Tailscale address or leave this off."
                 );
             }
             Event::AppApproved { name, id } => eprintln!("{name} is approved ({id})."),
@@ -320,8 +351,12 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
         Action::Leave { .. } => None,
     };
     let before = saved(&directory)?;
-    let (wanted, asked_sealed) = match action {
-        Action::Join { wanted, sealed } => (wanted, sealed),
+    let (wanted, asked_sealed, asked_direct) = match action {
+        Action::Join {
+            wanted,
+            sealed,
+            direct,
+        } => (wanted, sealed, direct),
         Action::Leave { .. } => {
             let before = before.ok_or_else(|| {
                 config_error(format!("this machine has no address {name} at {server}"))
@@ -368,6 +403,7 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
                     token,
                     hostname,
                     sealed: Sealed::Off,
+                    direct: None,
                 };
                 save(&directory, &saved).map_err(|error| error.to_string())?;
                 Ok(saved)
@@ -382,18 +418,26 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
             }
         }
     };
-    if let Some(sealed) = asked_sealed.filter(|sealed| *sealed != kept.sealed) {
-        kept.sealed = sealed;
+    let sealed = asked_sealed.unwrap_or(kept.sealed);
+    let direct = asked_direct.clone().unwrap_or_else(|| kept.direct.clone());
+    if sealed == Sealed::Off && matches!(asked_direct, Some(Some(_))) {
+        return Err(CliError::usage("--direct needs --sealed on or only"));
+    }
+    if (sealed, &direct) != (kept.sealed, &kept.direct) {
+        (kept.sealed, kept.direct) = (sealed, direct);
         save(&directory, &kept).map_err(|error| config_error(error.to_string()))?;
     }
     let options = ConnectorOptions {
-        sealing: kept.sealed.at(origin),
+        sealing: kept.sealed.at(origin, kept.direct),
         token: kept.token,
         state_dir: directory,
         extra_ca_file,
         proxy,
         allow_file: Some(allow_command::file()?),
     };
+    if options.sealing.is_some() {
+        open_files::ask_for_more();
+    }
     run(options, Arc::new(terminal), stop)
         .await
         .map_err(config_error)
@@ -413,14 +457,19 @@ mod tests {
             "join",
             &words("https://home.example.com --to 3000 --name app"),
         );
-        let Ok(Action::Join { wanted, sealed }) = parsed else {
+        let Ok(Action::Join {
+            wanted,
+            sealed,
+            direct,
+        }) = parsed
+        else {
             panic!("a join");
         };
         assert_eq!(wanted.access, "owner");
         assert_eq!(wanted.server, "https://home.example.com");
         assert_eq!(wanted.origin.url(), "http://127.0.0.1:3000");
         assert_eq!(wanted.webhooks, None);
-        assert_eq!(sealed, None);
+        assert_eq!((sealed, direct), (None, None));
     }
 
     #[test]
@@ -429,10 +478,13 @@ mod tests {
             "origin":{"localHttpHost":"127.0.0.1","localHttpPort":3000},"access":"owner",
             "webhooks":null},"token":"t","hostname":"app--home.example.com"}"#;
         let mut kept: Saved = serde_json::from_str(kept).unwrap();
-        assert_eq!(kept.sealed.at(kept.wanted.origin), None);
+        let origin = kept.wanted.origin;
+        assert_eq!(kept.sealed.at(origin, kept.direct.clone()), None);
         kept.sealed = Sealed::Only;
+        kept.direct = Direct::parse("0.0.0.0:7443", None, None);
         let kept: Saved = serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
-        assert!(kept.sealed.at(kept.wanted.origin).unwrap().only);
+        let sealing = kept.sealed.at(origin, kept.direct).unwrap();
+        assert!(sealing.only && sealing.direct.is_some());
     }
 
     #[test]
@@ -461,6 +513,10 @@ mod tests {
             "https://home.example.com --to 3000 --name app --name b",
             "https://home.example.com --to 3000 --name app --publc",
             "https://home.example.com --to 3000 --name app --sealed yes",
+            "https://home.example.com --to 3000 --name app --direct on",
+            "https://home.example.com --to 3000 --name app --direct 7443",
+            "https://home.example.com --to 3000 --name app --direct-from near",
+            "https://home.example.com --to 3000 --name app --direct off --direct-at a:1",
         ] {
             assert!(parse("join", &words(wrong)).is_err(), "{wrong}");
         }

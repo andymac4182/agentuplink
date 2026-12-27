@@ -8,7 +8,9 @@
 //! strangers nor the relay know them, and to the relay every pass looks new.
 //!
 //! A pass lets nobody in.  It is worth a place to finish the handshake in, no
-//! more, and one that somebody read and repeats is worth that too.
+//! more, and one that somebody read and repeats is worth that too.  A machine
+//! that takes connections itself talks to nobody without one, and there each is
+//! good once ([`crate::direct`]).
 
 use std::{
     sync::Arc,
@@ -74,13 +76,15 @@ fn message(first: &[u8]) -> Vec<u8> {
 pub(crate) struct Known {
     /// Of the app's key, or of the invite.
     pub(crate) id: Fingerprint,
+    /// Removed, used or out of date: it hears why, and that is all.
+    pub(crate) past: bool,
     key: Key,
 }
 
 impl Known {
-    pub(crate) fn new(id: Fingerprint, key: &PassKey) -> Self {
+    pub(crate) fn new(id: Fingerprint, past: bool, key: &PassKey) -> Self {
         let key = key.key();
-        Self { id, key }
+        Self { id, past, key }
     }
 }
 
@@ -172,7 +176,7 @@ mod tests {
         assert_eq!(made, "ge4UpCYHF0eHbYJTi9nOi-aKwfv4wOSC0gHY3T0PAmY");
         let made = URL_SAFE_NO_PAD.decode(made).unwrap();
         let known = [b"another" as &[u8], b"a link", b"a third"]
-            .map(|it| Known::new(Fingerprint::of(it), &PassKey::of(it)));
+            .map(|it| Known::new(Fingerprint::of(it), false, &PassKey::of(it)));
         let id = |found: Option<&Known>| found.map(|it| it.id);
         let link = Some(Fingerprint::of(b"a link"));
         assert_eq!(id(whose(&made, b"hello", &known)), link);
@@ -187,7 +191,7 @@ mod tests {
     fn a_fingerprint_makes_no_pass() {
         let point = b"an app's public key";
         let id = Fingerprint::of(point);
-        let app = [Known::new(id, &PassKey::of(point))];
+        let app = [Known::new(id, false, &PassKey::of(point))];
         for guess in [&id.0[..], id.to_string().as_bytes()] {
             for made in [
                 PassKey::of(guess).pass(b"hello"),

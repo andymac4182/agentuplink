@@ -23,6 +23,7 @@ use tunnel_connector::LoopbackOrigin;
 use crate::{
     link::Io,
     packed::{self, Pack, Unpack},
+    share::{Connector, Share, is_full},
 };
 
 pub(crate) type Body = BoxBody<Bytes, Failure>;
@@ -31,6 +32,10 @@ type Failure = Box<dyn std::error::Error + Send + Sync>;
 /// Less than services commonly keep one, and beside the service a close is
 /// seen at once.
 const KEEP_IDLE: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// More than a window asks for at once.  Those above it are closed after their
+/// answer, so that they keep no place from the app's other connections.
+const MOST_IDLE: usize = 16;
 
 /// For a service to begin its answer to a WebSocket, once it took the
 /// connection.  A plain request has no such limit, here as at the relay: only
@@ -70,7 +75,7 @@ const HOP_BY_HOP: [&str; 9] = [
 
 #[derive(Clone)]
 pub(crate) struct Service {
-    client: Client<HttpConnector, Body>,
+    client: Client<Connector, Body>,
     origin: LoopbackOrigin,
     /// The machine's public name.
     host: HeaderValue,
@@ -93,6 +98,15 @@ fn plain(status: StatusCode) -> Response<Body> {
     let mut answer = Response::new(nothing());
     *answer.status_mut() = status;
     answer
+}
+
+/// What an app hears when the service gave no answer.
+fn failed(error: &(dyn std::error::Error + 'static)) -> Response<Body> {
+    plain(if is_full(error) {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::BAD_GATEWAY
+    })
 }
 
 /// Without what may stand before an `@`.
@@ -137,14 +151,20 @@ async fn carry(here: impl Io, there: impl Io) {
 }
 
 impl Service {
-    pub(crate) fn new(origin: LoopbackOrigin, host: HeaderValue, packs: bool) -> Self {
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(std::time::Duration::from_secs(5)));
+    pub(crate) fn new(
+        origin: LoopbackOrigin,
+        host: HeaderValue,
+        packs: bool,
+        share: Share,
+    ) -> Self {
+        let mut http = HttpConnector::new();
+        http.set_nodelay(true);
+        http.set_connect_timeout(Some(std::time::Duration::from_secs(5)));
         let client = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(KEEP_IDLE)
+            .pool_max_idle_per_host(MOST_IDLE)
             .pool_timer(TokioTimer::new())
-            .build(connector);
+            .build(Connector { http, share });
         Self {
             client,
             origin,
@@ -245,8 +265,9 @@ impl Service {
         } else {
             boxed(body)
         };
-        let Ok(mut answer) = self.client.request(Request::from_parts(head, body)).await else {
-            return plain(StatusCode::BAD_GATEWAY);
+        let mut answer = match self.client.request(Request::from_parts(head, body)).await {
+            Ok(answer) => answer,
+            Err(error) => return failed(&error),
         };
         clean(answer.headers_mut());
         // Only this end says that.
@@ -288,7 +309,7 @@ impl Service {
         headers.insert(header::SEC_WEBSOCKET_KEY, key);
         let mut answer = match timeout(OPEN_WEBSOCKET, self.client.request(ask)).await {
             Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => return plain(StatusCode::BAD_GATEWAY),
+            Ok(Err(error)) => return failed(&error),
             Err(_) => return plain(StatusCode::GATEWAY_TIMEOUT),
         };
         if answer.status() != StatusCode::SWITCHING_PROTOCOLS {

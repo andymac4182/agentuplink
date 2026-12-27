@@ -642,6 +642,7 @@ web_origins = ["https://app.example.test"]
         let sealing = std::env::var_os("T3_CONNECT_TEST_SEALED").map(|_| Sealing {
             origin: tunnel_connector::LoopbackOrigin::new("127.0.0.1", 9).expect("an origin"),
             only: false,
+            direct: None,
         });
         self.connect_sealed(token, machine, sealing)
     }

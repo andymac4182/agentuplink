@@ -11,20 +11,27 @@ use rcgen::PublicKeyData;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
+    sync::watch,
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
-use tokio_tungstenite::tungstenite::handshake;
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{self, handshake},
+};
 use tunnel_connector::{Door, LoopbackOrigin};
 
 use crate::{
-    ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, LARGE_FRAME, Refusal,
-    Store,
+    ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, LARGE_FRAME, PATH,
+    Refusal, Store, ask,
+    direct::{Bounds, Handshake, Place},
+    invite::MOST_DIRECT,
     link::{self, Io},
     pass::{Expected, PASS, PassKey, whose},
     pass_on::Service,
     provider, read_frame,
     room::{Guest, Room},
+    share::{FEW_FILES, Shares},
     to_sign, write_frame,
 };
 
@@ -33,6 +40,8 @@ use crate::{
 pub(crate) const ASK: Duration = Duration::from_secs(5);
 /// For each of TLS and the hello, from someone unknown.
 const STEP: Duration = Duration::from_secs(15);
+/// The same with no relay between, where it holds one of a few turns.
+const STEP_DIRECTLY: Duration = Duration::from_secs(5);
 /// For an app to read why it was refused.
 const LEAVE: Duration = Duration::from_secs(5);
 /// How soon a removed app is out.
@@ -53,6 +62,9 @@ fn read_first(header: &HeaderValue) -> Option<Vec<u8>> {
     let first = URL_SAFE_NO_PAD.decode(header).ok()?;
     (first.first() == Some(&0x16)).then_some(first)
 }
+
+/// What a connection that came directly holds until its app is in.
+type Turn = (Place, Option<Handshake>);
 
 /// How a connection ended.
 #[derive(Debug)]
@@ -78,7 +90,10 @@ pub struct Machine {
     fingerprint: Fingerprint,
     origin: LoopbackOrigin,
     pub(crate) room: Room,
+    direct: watch::Sender<Vec<String>>,
     expected: Expected,
+    bounds: Bounds,
+    shares: Shares,
     let_in: Arc<dyn Fn(&Approved) + Send + Sync>,
 }
 
@@ -131,9 +146,22 @@ impl Machine {
             store,
             origin,
             room: Room::default(),
+            direct: watch::Sender::default(),
             expected: Expected::new(),
+            bounds: Bounds::new(),
+            shares: Shares::new(FEW_FILES),
             let_in: Arc::new(let_in),
         })
+    }
+
+    /// The program may open so many files, or as many as it likes.  The apps
+    /// share a part of them, and until this is said, a part of the 256 that
+    /// macOS allows.
+    #[must_use]
+    pub fn with_files(mut self, files: Option<u64>) -> Self {
+        let files = files.and_then(|files| usize::try_from(files).ok());
+        self.shares = Shares::new(files.unwrap_or(usize::MAX));
+        self
     }
 
     #[must_use]
@@ -153,6 +181,20 @@ impl Machine {
     pub async fn at(&self, hostname: &str) -> io::Result<()> {
         let (store, hostname) = (self.store.clone(), hostname.to_owned());
         tokio::task::spawn_blocking(move || store.set_hostname(&hostname))
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    /// Tell the apps that are let in from now on, and those with an invite,
+    /// where the machine itself takes connections.  The relay never hears it.
+    ///
+    /// # Errors
+    /// A directory that cannot be used.
+    pub async fn at_directly(&self, mut direct: Vec<String>) -> io::Result<()> {
+        direct.truncate(MOST_DIRECT);
+        self.direct.send_replace(direct.clone());
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.set_direct(&direct))
             .await
             .map_err(io::Error::other)?
     }
@@ -208,14 +250,115 @@ impl Machine {
                     None => None,
                 };
                 guest.came(known);
-                let (read, write) = tokio::io::split(link::stream(socket));
-                let read = io::Cursor::new(first).chain(read);
-                let io = tokio::io::join(read, write);
-                self.serve(io, hostname, &guest).await
+                self.sealed(socket, first, hostname, &guest, None).await
             }
             Ok(Err(error)) => Ended::Failed(io::Error::other(error)),
             Err(_) => Ended::Failed(io::ErrorKind::TimedOut.into()),
         }
+    }
+
+    /// Room for one more connection that comes to this machine itself.  While
+    /// there is none, none is to be accepted.
+    pub async fn place(&self) -> Place {
+        let place = self.bounds.place().await;
+        self.room.time_to_ask().await;
+        place
+    }
+
+    /// The same for one that came to this machine itself, at `address`.  Whoever
+    /// has no pass of an app or an invite hears nothing at all: not that this
+    /// is a machine, and not its key, by which it could be known again in
+    /// another place.
+    ///
+    /// The connection counts from this call on, not from when it is polled.
+    pub fn serve_directly<S: Io + 'static>(
+        self: &Arc<Self>,
+        place: Place,
+        mut io: S,
+        address: String,
+    ) -> impl Future<Output = Ended> + Send + use<S> {
+        let (machine, guest) = (self.clone(), self.room.enter_directly());
+        async move {
+            let expected = tokio::select! {
+                () = guest.has_to_leave() => Err(Ended::Crowded),
+                expected = machine.expected(&mut io, &guest) => expected.map_err(Ended::Failed),
+            };
+            let ended = match expected {
+                Ok((first, handshake)) => {
+                    let role = tungstenite::protocol::Role::Server;
+                    let limits = Some(link::limits());
+                    let socket = WebSocketStream::from_raw_socket(io, role, limits).await;
+                    let turn = Some((place, handshake));
+                    return machine.sealed(socket, first, &address, &guest, turn).await;
+                }
+                Err(ended) => ended,
+            };
+            // The place is free once the connection is closed.
+            drop(io);
+            drop(place);
+            ended
+        }
+    }
+
+    /// How the TLS begins of one that came directly, once it has its turn.
+    /// All others are closed without a word, whatever was wrong with them.
+    async fn expected(
+        &self,
+        io: &mut impl Io,
+        guest: &Guest,
+    ) -> io::Result<(Vec<u8>, Option<Handshake>)> {
+        let request = timeout(ASK, ask::read(io)).await??;
+        guest.may_be_expected();
+        let headers = request.headers();
+        let decoded = |name| {
+            headers
+                .get(name)
+                .and_then(|it| URL_SAFE_NO_PAD.decode(it).ok())
+        };
+        let first = headers.get(FIRST).and_then(read_first).unwrap_or_default();
+        let pass = decoded(PASS).unwrap_or_default();
+        let known = self.expected.now(&self.store).await;
+        let from = whose(&pass, &first, &known);
+        // No app of ours is a web page, and every page on this computer or its
+        // network can ask here.
+        let of_a_page = headers.contains_key(http::header::ORIGIN);
+        let from = from.filter(|_| request.uri().path() == PATH && !of_a_page);
+        let from = from
+            .filter(|it| self.bounds.first_time(it.id, &first, &known))
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        let turn = if from.past {
+            guest.is_past();
+            if !self.bounds.past() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            None
+        } else {
+            guest.came(Some(from.id));
+            // An app says nothing more before it has the answer, so whatever is
+            // read meanwhile, its end most of all, is nobody to wait for.
+            let turn = tokio::select! {
+                turn = self.bounds.handshake(from.id) => turn,
+                _ = io.read_u8() => None,
+            };
+            Some(turn.ok_or(io::ErrorKind::PermissionDenied)?)
+        };
+        timeout(ASK, ask::answer(io, &request)).await??;
+        Ok((first, turn))
+    }
+
+    /// What follows the request, after the `first` bytes that came with it.
+    async fn sealed<S: Io + 'static>(
+        &self,
+        socket: WebSocketStream<S>,
+        first: Vec<u8>,
+        hostname: &str,
+        guest: &Guest,
+        direct: Option<Turn>,
+    ) -> Ended {
+        let (read, write) = tokio::io::split(link::stream(socket));
+        let read = io::Cursor::new(first).chain(read);
+        self.serve(tokio::io::join(read, write), hostname, guest, direct)
+            .await
     }
 
     /// Serve one connection that begins with TLS, for a relay that passes it
@@ -223,23 +366,39 @@ impl Machine {
     pub async fn serve_tls(&self, io: impl Io + 'static, hostname: &str) -> Ended {
         let guest = self.room.enter();
         guest.came(None);
-        self.serve(io, hostname, &guest).await
+        self.serve(io, hostname, &guest, None).await
     }
 
-    async fn serve(&self, io: impl Io + 'static, hostname: &str, guest: &Guest<'_>) -> Ended {
+    async fn serve(
+        &self,
+        io: impl Io + 'static,
+        hostname: &str,
+        guest: &Guest,
+        direct: Option<Turn>,
+    ) -> Ended {
+        let step = if direct.is_some() {
+            STEP_DIRECTLY
+        } else {
+            STEP
+        };
         let let_in = tokio::select! {
             () = guest.has_to_leave() => return Ended::Crowded,
-            let_in = self.let_in(io) => let_in,
+            let_in = self.let_in(io, step) => let_in,
         };
         let (tls, app, unpacks) = match let_in {
             Ok(found) => found,
             Err(ended) => return ended,
         };
         guest.is(app);
+        // It gives back what it had to arrive with, and is counted here.
+        let inside = direct.map(|_| self.bounds.inside(app));
+        if matches!(inside, Some(None)) {
+            return Ended::Crowded;
+        }
         let Ok(host) = HeaderValue::try_from(hostname) else {
             return Ended::Failed(io::ErrorKind::InvalidInput.into());
         };
-        let service = Service::new(self.origin, host, unpacks);
+        let service = Service::new(self.origin, host, unpacks, self.shares.of(app));
         let _guard = service.guard();
         let mut http = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
         http.timer(TokioTimer::new())
@@ -271,7 +430,9 @@ impl Machine {
     async fn whose(&self, pass: HeaderValue, first: &[u8]) -> Option<Fingerprint> {
         let pass = URL_SAFE_NO_PAD.decode(pass).ok()?;
         let known = self.expected.now(&self.store).await;
-        whose(&pass, first, &known).map(|it| it.id)
+        whose(&pass, first, &known)
+            .filter(|it| !it.past)
+            .map(|it| it.id)
     }
 
     async fn until_removed(&self, app: Fingerprint) {
@@ -295,13 +456,14 @@ impl Machine {
     async fn let_in<S: Io + 'static>(
         &self,
         io: S,
+        step: Duration,
     ) -> Result<(TlsStream<S>, Fingerprint, bool), Ended> {
         let in_time = |_| Ended::Failed(io::ErrorKind::TimedOut.into());
-        let mut tls = timeout(STEP, self.tls.accept(io))
+        let mut tls = timeout(step, self.tls.accept(io))
             .await
             .map_err(in_time)?
             .map_err(Ended::Failed)?;
-        let hello: Hello = timeout(STEP, read_frame(&mut tls))
+        let hello: Hello = timeout(step, read_frame(&mut tls))
             .await
             .map_err(in_time)?
             .map_err(Ended::Failed)?;
@@ -316,10 +478,11 @@ impl Machine {
             Ok(app) => Answer::Welcome {
                 zstd: true,
                 tickets: self.tickets(app).await,
+                direct: self.direct.borrow().clone(),
             },
             Err(why) => Answer::Refused { why },
         };
-        timeout(STEP, write_frame(&mut tls, &answer))
+        timeout(step, write_frame(&mut tls, &answer))
             .await
             .map_err(in_time)?
             .map_err(Ended::Failed)?;
@@ -352,7 +515,7 @@ impl Machine {
         match self.approved(app).await {
             Ok(true) => {
                 let store = self.store.clone();
-                // Without it the app comes in too, unless there is a crowd.
+                // Without it the app does well by the relay.
                 let known = tokio::task::spawn_blocking(move || store.know_pass(app, &pass));
                 if matches!(known.await, Ok(Ok(true))) {
                     self.expected.changed();

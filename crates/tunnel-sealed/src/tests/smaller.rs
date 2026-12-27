@@ -49,6 +49,7 @@ async fn an_older_end_gets_what_it_knows() {
     let expected = Answer::Welcome {
         zstd: false,
         tickets: Vec::new(),
+        direct: Vec::new(),
     };
     assert_eq!(expected, older);
 

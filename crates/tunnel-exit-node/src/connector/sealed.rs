@@ -35,7 +35,11 @@ use tunnel_connector::{BoxError, Door, LoopbackOrigin, TunnelIo, WriteBody, writ
 use tunnel_http_bridge::ChannelBody;
 use tunnel_sealed::{Machine, PATH, Store};
 
-use super::{Event, Observer, Shared, handler::dial};
+use super::{
+    Event, Observer, Shared,
+    direct::{self, Direct},
+    handler::dial,
+};
 use crate::http_forward::HttpBody;
 
 /// For the first bytes of a stream.  The relay opens one when it has a
@@ -55,7 +59,7 @@ pub(super) const TRY_AGAIN: Duration = Duration::from_secs(60);
 const TLS_HANDSHAKE: u8 = 0x16;
 
 /// What a machine does with connections that the relay cannot read.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Sealing {
     /// The service such a connection leads to.  The relay can move the other
     /// one ([`tunnel_connector::ORIGIN_PATH`]), and never this.
@@ -63,6 +67,9 @@ pub struct Sealing {
     /// Refuse everything else, so that nothing reaches the service on the
     /// relay's word alone.
     pub only: bool,
+    /// Take them at an address of this machine too.  The relay hears nothing
+    /// of it.
+    pub direct: Option<Direct>,
 }
 
 /// What a caller gets where only sealed connections are taken.
@@ -71,6 +78,7 @@ const WHY: &str = "This machine only takes connections that the relay cannot rea
 pub(super) struct Sealed {
     machine: Arc<Machine>,
     only: bool,
+    direct: Option<Direct>,
     hostname: watch::Sender<String>,
     /// Where the HTTP proxy leads such a connection, once it needs to.
     door: OnceCell<(LoopbackOrigin, AbortOnDropHandle<()>)>,
@@ -101,8 +109,9 @@ impl Sealed {
             only: sealing.only,
         });
         Ok(Self {
-            machine: Arc::new(machine),
+            machine: Arc::new(machine.with_files(files())),
             only: sealing.only,
+            direct: sealing.direct,
             hostname: watch::Sender::new(String::new()),
             door: OnceCell::new(),
         })
@@ -110,6 +119,18 @@ impl Sealed {
 
     pub(super) fn only(&self) -> bool {
         self.only
+    }
+
+    /// Take the connections that come to this machine itself, until it is
+    /// dropped.
+    pub(super) async fn serve_directly(&self, observer: &dyn Observer) {
+        let Some(direct) = &self.direct else {
+            // Invites are not to name an address that an earlier run had.  An
+            // app that is told of one all the same goes by the relay.
+            let _ = self.machine.at_directly(Vec::new()).await;
+            return std::future::pending().await;
+        };
+        direct::serve(direct, &self.machine, observer).await;
     }
 
     /// The machine's public name, from the relay.  An app that is led
@@ -171,6 +192,18 @@ impl Sealed {
             .await
             .map(|(origin, _)| *origin)
     }
+}
+
+/// How many files this program may have open.  `None` where the system sets no
+/// limit, as on Windows.
+#[cfg(unix)]
+fn files() -> Option<u64> {
+    rustix::process::getrlimit(rustix::process::Resource::Nofile).current
+}
+
+#[cfg(not(unix))]
+const fn files() -> Option<u64> {
+    None
 }
 
 /// Whether a request of its own asks for a sealed connection.

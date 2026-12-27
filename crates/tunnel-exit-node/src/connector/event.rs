@@ -42,6 +42,10 @@ pub enum Event {
         key: String,
         only: bool,
     },
+    /// Where it takes those connections itself, with no relay between.
+    Direct {
+        at: Vec<String>,
+    },
     /// An app used an invite.
     AppApproved {
         id: String,
@@ -128,6 +132,12 @@ mod tests {
                     only: true,
                 },
                 r#"{"event":"sealed","key":"k","only":true}"#,
+            ),
+            (
+                Event::Direct {
+                    at: vec!["192.168.1.5:7443".into()],
+                },
+                r#"{"event":"direct","at":["192.168.1.5:7443"]}"#,
             ),
             (
                 Event::AppApproved {

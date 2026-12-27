@@ -188,6 +188,16 @@ impl Connection {
         }
     }
 
+    /// Where the machine itself takes connections ([`Invite::direct`]), as it
+    /// said over this connection.  `None` before the first answer.
+    #[must_use]
+    pub fn direct(&self) -> Option<&[String]> {
+        match self.answered.get()? {
+            Answer::Welcome { direct, .. } => Some(direct),
+            Answer::Refused { .. } => None,
+        }
+    }
+
     /// Send a request once there is room for it.  Its body is packed if the
     /// machine has said that it can unpack it and that is worth it, and the
     /// answer is as the service gave it.

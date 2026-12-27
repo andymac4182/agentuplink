@@ -153,7 +153,147 @@ gets a place all the same: it shows the relay [a ticket](sealed-crowds.md).
 | The other side of a WebSocket after one side ended | 5 seconds |
 | A plain request without an answer | None of its own. It ends when the app gives up on it or its connection ends, and an app that is gone without a word is noticed within 2 minutes |
 | Requests at once on one connection | 256 |
+| Connections to the service that one app may have open, over all of its own, and all apps together | Three eighths of the files that the program may open, and half of that for one app. The program asks the system for 8,192 at its start, which gives 1,536 for one app and 3,072 for all. With the 256 of a macOS that refuses, it's 48 and 96. A request beyond that waits for one, and gets 503 after 10 seconds. An open WebSocket is one of them, and one that no request uses is closed after 4 seconds |
 | Bytes in flight for one request, for one connection | 8 MiB, 16 MiB |
+
+### Without the relay
+
+An experiment on top of the experiment, and off unless you ask for it. The machine can take the same connections
+itself, at an address and a port that you choose. On a home or office network the app then doesn't need the relay,
+and it works when the relay is down.
+
+```sh
+# Beside the relay's way
+tunnel-exit-node join https://home.example.com --to 127.0.0.1:3000 --name app --sealed on --direct 0.0.0.0:7443
+# With no relay at all
+tunnel-exit-node direct 0.0.0.0:7443 --to 127.0.0.1:3000 --name desk
+tunnel-exit-node apps invite --name desk
+```
+
+`0.0.0.0` is every IPv4 address the machine has, and `[::]` every one. A program that starts the connector sets
+`RELAY_CONNECTOR_DIRECT`, `RELAY_CONNECTOR_DIRECT_FROM` and `RELAY_CONNECTOR_DIRECT_AT`
+([connector protocol](public-services.md#connector-protocol)).
+
+**It is the same connection, over plain TCP:** the same request, the same TLS inside, the same key and the same list
+of apps. Nothing new decides who gets in. Only the first request can be read on the network, and it says nothing
+about the machine, the app or the link: how TLS begins, and a pass that looks new each time.
+
+**Without a pass there is no answer.** The machine reads the whole request first. If the pass isn't one of an app or a
+link it knows, it closes the connection without a byte. It does the same for another path and for a request that a
+web page made. So a stranger sees neither TLS nor the machine's key. Each pass is good once, for as long as the
+machine remembers it, which is the last 512 of each app and link. After a restart one that somebody recorded gets an answer again, but
+only the app that made it can open that. A removed app, or whoever comes with a used link, still hears why, though
+only twice a second between them all.
+
+**It holds a crowd to a fixed cost.** At most 80 connections are open that aren't let in yet, and 64 that are. While
+the 80 are taken, new ones wait with the operating system. The machine compares passes in memory and begins at most 32
+handshakes at once and 20 a second. A program that may open 256 files, as on macOS, has more than 100 left, of which
+all apps together use at most 96 for the service behind it, by either way. It asks the system for more at its start,
+and where it gets them, the apps have more too. Each pass that comes is compared with those of all apps and links, so with
+80 of them a stranger costs the machine about three times as much as with a few, and in a crowd an app may need a
+second try.
+
+**One app can only hold up itself.** Of those handshakes each app or link gets at most 2 at once and 4 a second, 6
+of them together after a quiet while. Nobody waits longer than a second for a turn: the machine closes the connection
+instead, and the app goes by the relay or asks again. Who leaves while waiting gives the turn back. An app that takes
+a turn and says nothing loses it after 5 seconds, so it takes 16 such apps or links to hold all turns. Once inside,
+one app has at most 8 of the 64 places. An app needs two. Beyond that its new connections are closed, and it goes by
+the relay.
+
+**What an app gives away by looking.** Each time it connects or changes networks it asks at all addresses it knows for
+the machine. In a café somebody else can have `192.168.1.5`, or listen. They learn that address and port, and that
+somebody there uses this software. A name from `--direct-at` also goes out as a DNS question. No key, link or name of
+the machine is in any of it.
+
+**How an app finds it.** A link names the machine's own addresses beside its name at the relay:
+`agentuplink-sealed-0://HOST/KEY.SECRET?direct=192.168.1.5:7443`. A machine without a relay leaves `HOST` out. After
+that the machine says in each encrypted answer where it is now, so a new address at home reaches the app with the
+next connection by the relay. The relay hears none of these addresses, except the one to listen at when somebody
+changes T3 Code's settings over a connection that isn't encrypted to the machine. An app from before takes such a link for
+a damaged one.
+
+**An address proves nothing, only the key does.** A café can have another machine at `192.168.1.5`. The app checks
+the key before it sends anything of its own, gives up on that one without a warning and goes by the relay. A wrong
+key by the relay still stops the app and says so, because the relay finds the machine by its name.
+
+**What an app should do** (T3 Code's Mac app does, on the branch `sealed-direct` of our fork):
+
+1. Try all of the machine's own addresses at once, and the relay 250 ms later, or at once when all of them refuse.
+2. Take a direct one that opens after the relay's, for everything new. What is under way ends where it began, and an
+   open WebSocket moves when it next opens.
+3. When this computer's addresses change or it wakes, ask every open connection whether it's there and end those
+   that say nothing for 3 seconds. Look for the direct way again.
+4. After a direct connection that died without a word, begin with the relay for 5 minutes, or until the network
+   changes. Somebody on it could swallow each one.
+5. Never go on without encryption, whatever fails.
+
+**Who can connect at all.** By default only addresses that look near. Others are cut off before a byte is read, so
+a port that a router opens by mistake stays shut to the internet. `--direct-from anywhere` turns it off.
+
+**Near is no proof of who somebody is.** The machine goes by the address that a connection comes from, and by nothing
+else. It doesn't know your home network from another one. On a café's or hotel's Wi-Fi every guest has a private
+address too, so there every stranger counts as near.
+
+| A connection comes from | Near? | What that means |
+| --- | --- | --- |
+| `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | Always, also when the machine is on another of them | Your home or office with all its parts, its guest Wi-Fi if the router lets it through, every foreign Wi-Fi, a company VPN |
+| `100.64.0.0/10` | Only at an address of the machine in the same range | Tailscale. Some internet providers use the range among customers, who count if the machine has such an address from its provider |
+| `169.254.0.0/16`, `fe80::/10` | Always | Whoever is on the same cable or Wi-Fi |
+| `fc00::/7` | Always | Private IPv6: a home router's, Tailscale's, a company's |
+| Any other IPv6 address | Only in the same `/64` as the address it reached | Your home's network. A second network at home, such as one for guests, isn't. At some hosting companies other customers share a `/64` |
+| `127.0.0.0/8`, `::1` | Always | Programs on the machine, and everybody who comes through one: a reverse proxy, an SSH or ngrok tunnel |
+| Containers and virtual machines, such as `172.17.0.0/16` | Always | Everything that runs there |
+| Any other IPv4 address | Never | The internet |
+
+A connection that is passed on can carry the address of whoever passes it. Docker does that for published ports in
+some setups, and so do some routers. Then everybody on the internet looks near.
+
+**What a stranger who counts as near can do:** see that a port is open, and take a little of the machine's time and
+some of its places. They hear nothing back, so this port doesn't tell them what listens there, or that it's the laptop
+from another café. They can't read a connection, open one without an approved key or an unused link, or push out an app that is
+in. With enough traffic they can still slow new connections down. Then the app goes by the relay.
+
+**So for a laptop that travels,** listen at its Tailscale address in place of `0.0.0.0`, or leave this off. `0.0.0.0`
+takes connections on every network it ever joins. Tailscale's is hidden from most strangers, but some systems also
+answer there for whoever is on the same Wi-Fi and knows the address. A home address such as `192.168.1.5` is no
+protection: another network can hand out the same one.
+
+**A port open to the internet: advised against for now.**
+
+- Everybody can then reach the code that reads the first request, before anyone has shown a pass. It's widely used
+  code and there is little of it, but nobody outside has reviewed how it's put together here.
+- Whoever looks can tell that a port is open at that address, which is often your home's.
+- The relay takes a flood on itself. An open port brings it to your own line, and no limit in the machine helps then.
+
+Away from home, use the relay, or a private network such as Tailscale, whose addresses count as near. If it has to be
+open, forward one port, name it with `--direct-at home.example.com:7443`, and keep the machine's software up to date.
+
+**Not solved:** a machine without a relay whose address changes can't tell the app its new one. It needs a fixed
+address, a name for `--direct-at`, or a new link. macOS and Windows may ask whether the program may take
+connections, and macOS whether the app may look for devices on the network.
+
+| Measured on one computer with four processors, optimized build | Plain http | Encrypted, direct | Encrypted, by a server 80 ms away |
+| --- | --- | --- | --- |
+| New connection to first answer | 15 ms | 27 ms | 187 ms |
+| Small request on an open connection | 0.1 ms | 0.8 ms | 80 ms |
+| 200 MB down, already compressed | 4,054 MB/s | 246 MB/s | 50 MB/s |
+| 200 MB up, already compressed | 669 MB/s | 85 MB/s | 68 MB/s |
+
+The app's end takes most of that time. A gigabit network carries about 117 MB/s, so downloads there are as fast as
+without encryption and uploads reach about three quarters. The server was a stand-in without limits of its own.
+
+`crates/tunnel-exit-node/tests/direct.rs` tests the machine's end over TCP: no relay, a restart, a removed app, strangers
+and a crowd of them, and another machine at the address. `experiments/e2e/hard/direct.mjs` on the branch
+`claude/e2e-encryption` joins it with the Mac app's own code and moves between networks in the middle of work:
+
+| Case | What came of it |
+| --- | --- |
+| The address refuses, or another machine has it | By the server, no later than without a direct address |
+| The address swallows everything | By the server, 250 ms later |
+| The link had no address, and the machine then said one | It moved within a second of a change of network. A 4 MB download and a chat went on where they were |
+| The home network vanishes without a word | Noticed after 5 s, and a chat ran again after 6 s |
+| Home again, and the server is gone | A request answered after 4.4 s |
+| 14 s of constant changes, wrong machines and dead ends | 953 requests right, 6 failed, none wrong |
 
 ### Not there
 
