@@ -54,9 +54,9 @@ use super::{
     ConnectionDrain, DiagnosticsSlot, DrainEvent, FORCED_JOIN_GRACE, PeerConnectionDrain,
     PeerDestination, PeerRequestHandler, PeerRequestPolicy, PeerServerConnectionDiagnostics,
     PeerServerStream, PeerShutdownMode, PeerTransportError, PeerTransportLimits, Places,
-    PlannedDrainSignal, PlannedDrainStep, SharedPeerPins, StreamLease, VerifyPinSnapshot,
-    body_budget, drain_peer_tasks_without_recording_task_errors, join_handle_until,
-    join_handle_until_bounded, map_probe_error, request_outcome, spawn_pin_watcher,
+    PlannedDrainSignal, PlannedDrainStep, SharedPeerPins, VerifyPinSnapshot,
+    drain_peer_tasks_without_recording_task_errors, join_handle_until, join_handle_until_bounded,
+    map_probe_error, request_outcome, spawn_pin_watcher, stream_budgets,
     wire::{H2Body, H2Reply, ServerRx, ServerTx},
 };
 use crate::{
@@ -1306,8 +1306,7 @@ where
                         let stream = PeerServerStream::new(
                             ServerTx::H2(H2Reply::Head(reply)),
                             ServerRx::H2(Some(H2Body::new(body, limits.max_chunk_bytes))),
-                            body_budget(&limits, connection_bytes),
-                            Arc::new(StreamLease { _permit: permit }),
+                            stream_budgets(&limits, connection_bytes, permit),
                             limits.idle_timeout,
                         );
                         serve_stream(

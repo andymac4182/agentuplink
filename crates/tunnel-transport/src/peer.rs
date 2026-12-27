@@ -23,6 +23,7 @@ use std::{
 use bytes::Bytes;
 use http::{Request, Response};
 use mesh_http::{Body, BodyBudget, Chunk, LimitExceeded, ReceivedChunk};
+use mesh_transport::flow::StreamLease;
 use mesh_transport::requests::{RequestCounters, RequestGuard, RequestOutcome};
 use thiserror::Error;
 use tokio::{
@@ -991,10 +992,6 @@ impl PeerLink {
     }
 }
 
-struct StreamLease {
-    _permit: OwnedSemaphorePermit,
-}
-
 impl From<LimitExceeded> for PeerTransportError {
     fn from(error: LimitExceeded) -> Self {
         match error {
@@ -1004,11 +1001,13 @@ impl From<LimitExceeded> for PeerTransportError {
     }
 }
 
-fn body_budget(
+fn stream_budgets(
     limits: &PeerTransportLimits,
     connection_bytes: Arc<AtomicUsize>,
-) -> Arc<BodyBudget> {
-    BodyBudget::new(
+    permit: OwnedSemaphorePermit,
+) -> (StreamLease, StreamLease) {
+    StreamLease::pair(
+        permit,
         connection_bytes,
         limits.max_stream_body_bytes,
         limits.max_connection_body_bytes,
@@ -1283,21 +1282,18 @@ impl PeerServerStream {
     fn new(
         send: ServerTx,
         recv: ServerRx,
-        budget: Arc<BodyBudget>,
-        lease: Arc<StreamLease>,
+        budgets: (StreamLease, StreamLease),
         idle_timeout: Duration,
     ) -> Self {
         Self {
             send: PeerServerSend {
                 inner: send,
-                budget: budget.clone(),
-                _lease: lease.clone(),
+                budget: budgets.0,
                 idle_timeout,
             },
             recv: PeerServerRecv {
                 inner: recv,
-                budget,
-                _lease: lease,
+                budget: budgets.1,
                 idle_timeout,
             },
         }
@@ -1368,8 +1364,7 @@ impl PeerServerStream {
 /// Server-side response sender returned by [`PeerServerStream::split`].
 pub struct PeerServerSend {
     inner: ServerTx,
-    budget: Arc<BodyBudget>,
-    _lease: Arc<StreamLease>,
+    budget: StreamLease,
     idle_timeout: Duration,
 }
 
@@ -1455,8 +1450,7 @@ impl PeerServerSend {
 /// Server-side request body receiver returned by [`PeerServerStream::split`].
 pub struct PeerServerRecv {
     inner: ServerRx,
-    budget: Arc<BodyBudget>,
-    _lease: Arc<StreamLease>,
+    budget: StreamLease,
     idle_timeout: Duration,
 }
 
@@ -1639,23 +1633,20 @@ impl PeerClientStream {
     fn new(
         send: ClientTx,
         recv: ClientRx,
-        budget: Arc<BodyBudget>,
-        lease: Arc<StreamLease>,
+        budgets: (StreamLease, StreamLease),
         connection: Arc<ClientConnection>,
         idle_timeout: Duration,
     ) -> Self {
         Self {
             send: PeerClientSend {
                 inner: send,
-                budget: budget.clone(),
-                _lease: lease.clone(),
+                budget: budgets.0,
                 _connection: connection.clone(),
                 idle_timeout,
             },
             recv: PeerClientRecv {
                 inner: recv,
-                budget,
-                _lease: lease,
+                budget: budgets.1,
                 _connection: connection,
                 idle_timeout,
             },
@@ -1723,8 +1714,7 @@ impl PeerClientStream {
 /// Client-side request sender returned by [`PeerClientStream::split`].
 pub struct PeerClientSend {
     inner: ClientTx,
-    budget: Arc<BodyBudget>,
-    _lease: Arc<StreamLease>,
+    budget: StreamLease,
     _connection: Arc<ClientConnection>,
     idle_timeout: Duration,
 }
@@ -1805,8 +1795,7 @@ impl PeerClientSend {
 /// Client-side response receiver returned by [`PeerClientStream::split`].
 pub struct PeerClientRecv {
     inner: ClientRx,
-    budget: Arc<BodyBudget>,
-    _lease: Arc<StreamLease>,
+    budget: StreamLease,
     _connection: Arc<ClientConnection>,
     idle_timeout: Duration,
 }
@@ -2509,15 +2498,14 @@ impl ClientConnection {
                     }
                 })?;
 
-        let budget = body_budget(&self.limits, self.connection_bytes.clone());
+        let budgets = stream_budgets(&self.limits, self.connection_bytes.clone(), permit);
         if let Some(progress) = progress {
             progress.set_stage(PeerTransportOpenStage::Complete);
         }
         Ok(PeerClientStream::new(
             send,
             recv,
-            budget,
-            Arc::new(StreamLease { _permit: permit }),
+            budgets,
             self.clone(),
             self.limits.idle_timeout,
         ))
@@ -6495,13 +6483,12 @@ where
             stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
             return Ok(());
         }
-        let budget = body_budget(&limits, connection_bytes);
+        let budgets = stream_budgets(&limits, connection_bytes, permit);
         let (send, recv) = stream.split();
         let stream = PeerServerStream::new(
             ServerTx::H3(H3Tx::new(send)),
             ServerRx::H3(recv),
-            budget,
-            Arc::new(StreamLease { _permit: permit }),
+            budgets,
             limits.idle_timeout,
         );
         let handler_future = handler.handle(identity, request, stream);

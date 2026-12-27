@@ -1,4 +1,8 @@
-//! Aggregate QUIC credit for HTTP/3 streams.
+//! Aggregate QUIC credit and peer stream admission.
+
+use mesh_http::{BodyBudget, BodyDirection};
+use std::sync::{Arc, atomic::AtomicUsize};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The default maximum body bytes counted for one request direction.
 pub const DEFAULT_PEER_STREAM_BODY_BYTES: usize = 256 * 1024;
@@ -111,6 +115,222 @@ impl PeerWindows {
         connection.set_max_concurrent_bi_streams(streams);
         connection.set_max_concurrent_uni_streams(Self::UNI_STREAMS);
         Ok(())
+    }
+}
+
+/// A single stream admission shared by the send and receive directions.
+/// Each half keeps its byte budget. Retaining a received body chunk keeps
+/// only byte credit, so a stalled consumer cannot hold a stream place.
+pub struct StreamLease {
+    direction: Option<BodyDirection>,
+    permits: Arc<Semaphore>,
+}
+
+impl StreamLease {
+    /// Take ownership of an admitted stream and create both halves.
+    ///
+    /// # Panics
+    /// Panics if the supplied permit does not represent exactly one stream.
+    pub fn pair(
+        permit: OwnedSemaphorePermit,
+        connection: Arc<AtomicUsize>,
+        max_stream: usize,
+        max_connection: usize,
+        max_chunk: usize,
+    ) -> (Self, Self) {
+        assert_eq!(permit.num_permits(), 1);
+        let (send, recv) = BodyDirection::pair(connection, max_stream, max_connection, max_chunk);
+        let permits = permit.semaphore().clone();
+        let other = permits.clone();
+        // Prepare both owners first. Only infallible moves follow the transfer.
+        permit.forget();
+        (
+            Self {
+                direction: Some(send),
+                permits,
+            },
+            Self {
+                direction: Some(recv),
+                permits: other,
+            },
+        )
+    }
+}
+
+impl std::ops::Deref for StreamLease {
+    type Target = Arc<BodyBudget>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.direction
+            .as_ref()
+            .expect("live stream direction")
+            .budget()
+    }
+}
+
+impl Drop for StreamLease {
+    fn drop(&mut self) {
+        if self.direction.take().is_some_and(BodyDirection::finish) {
+            self.permits.add_permits(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn pair(places: &Arc<Semaphore>, bytes: &Arc<AtomicUsize>) -> (StreamLease, StreamLease) {
+        StreamLease::pair(
+            places.clone().try_acquire_owned().unwrap(),
+            bytes.clone(),
+            16,
+            16,
+            8,
+        )
+    }
+
+    #[test]
+    fn retained_chunks_hold_bytes_but_release_stream_in_either_order() {
+        for reverse in [false, true] {
+            let places = Arc::new(Semaphore::new(1));
+            let weak = Arc::downgrade(&places);
+            let bytes = Arc::new(AtomicUsize::new(0));
+            let (send, recv) = pair(&places, &bytes);
+            let owned = recv
+                .receive_owned(bytes::Bytes::from_static(b"abcd"))
+                .unwrap();
+            let shared = recv.receive(bytes::Bytes::from_static(b"efgh")).unwrap();
+            let held = shared.clone();
+            assert_eq!(send.stream_bytes(), 8);
+            let (first, second) = if reverse { (recv, send) } else { (send, recv) };
+            drop(first);
+            assert_eq!(places.available_permits(), 0);
+            assert_eq!(second.stream_bytes(), 8);
+            drop(second);
+            assert_eq!(places.available_permits(), 1);
+            let next = pair(&places, &bytes);
+            let in_flight = next.0.reserve(8).unwrap();
+            assert!(next.1.reserve(1).is_err());
+            assert_eq!(next.0.stream_bytes(), 8);
+            drop(in_flight);
+            drop(next);
+            drop(places);
+            assert!(weak.upgrade().is_none());
+            assert_eq!(bytes.load(Ordering::Acquire), 8);
+            drop(shared);
+            assert_eq!(bytes.load(Ordering::Acquire), 8);
+            drop(owned);
+            assert_eq!(bytes.load(Ordering::Acquire), 4);
+            drop(held);
+            assert_eq!(bytes.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn cancelling_one_half_after_close_does_not_release_the_live_half() {
+        let places = Arc::new(Semaphore::new(1));
+        let (send, recv) = pair(&places, &Arc::new(AtomicUsize::new(0)));
+        let task = async move {
+            std::future::pending::<()>().await;
+            drop(send);
+        };
+        places.close();
+        drop(task);
+        assert_eq!(places.available_permits(), 0);
+        drop(recv);
+        assert_eq!(places.available_permits(), 1);
+        assert!(places.is_closed());
+    }
+
+    #[test]
+    fn cancellation_before_or_after_grant_wakes_the_next_place() {
+        use std::task::{Context, Poll, Wake, Waker};
+
+        #[derive(Default)]
+        struct Count(AtomicUsize);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        for cancel_after_grant in [false, true] {
+            let places = Arc::new(Semaphore::new(1));
+            let bytes = Arc::new(AtomicUsize::new(0));
+            let (a, b) = pair(&places, &bytes);
+            let held = a.reserve(8).unwrap();
+            let mut live_half = Some(b);
+            let first_wake = Arc::new(Count::default());
+            let next_wake = Arc::new(Count::default());
+            let first_waker = Waker::from(first_wake.clone());
+            let next_waker = Waker::from(next_wake.clone());
+            let mut next_cx = Context::from_waker(&next_waker);
+            let mut next = std::pin::pin!(places.clone().acquire_owned());
+            {
+                let mut first = std::pin::pin!(places.clone().acquire_owned());
+                let mut first_cx = Context::from_waker(&first_waker);
+                assert!(first.as_mut().poll(&mut first_cx).is_pending());
+                assert!(next.as_mut().poll(&mut next_cx).is_pending());
+                drop(a);
+                assert_eq!(first_wake.0.load(Ordering::Relaxed), 0);
+                if cancel_after_grant {
+                    drop(live_half.take());
+                    assert_eq!(first_wake.0.load(Ordering::Relaxed), 1);
+                }
+                assert_eq!(next_wake.0.load(Ordering::Relaxed), 0);
+                // Drop the future itself, including an unobserved grant.
+            }
+            if !cancel_after_grant {
+                assert_eq!(next_wake.0.load(Ordering::Relaxed), 0);
+                drop(live_half.take());
+                assert_eq!(first_wake.0.load(Ordering::Relaxed), 0);
+            }
+            assert_eq!(next_wake.0.load(Ordering::Relaxed), 1);
+            let Poll::Ready(Ok(place)) = next.poll(&mut next_cx) else {
+                panic!("next waiter did not receive the released place");
+            };
+            assert_eq!(places.available_permits(), 0);
+            assert_eq!(bytes.load(Ordering::Acquire), 8);
+            drop(place);
+            assert_eq!(places.available_permits(), 1);
+            drop(held);
+            assert_eq!(bytes.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn simultaneous_halves_release_one_place() {
+        let places = Arc::new(Semaphore::new(1));
+        let (send, recv) = pair(&places, &Arc::new(AtomicUsize::new(0)));
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                barrier.wait();
+                drop(send);
+            });
+            barrier.wait();
+            drop(recv);
+        });
+        assert_eq!(places.available_permits(), 1);
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn unwind_before_and_after_transfer_releases_exact_count() {
+        let places = Arc::new(Semaphore::new(2));
+        for n in [2, 1] {
+            let permit = places.clone().try_acquire_many_owned(n).unwrap();
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (send, _recv) =
+                    StreamLease::pair(permit, Arc::new(AtomicUsize::new(0)), 8, 8, 4);
+                drop(send);
+                panic!("handler cancelled");
+            }));
+            assert!(panic.is_err());
+            assert_eq!(places.available_permits(), 2);
+        }
     }
 }
 
