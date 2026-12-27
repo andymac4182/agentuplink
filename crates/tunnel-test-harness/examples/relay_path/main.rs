@@ -1,18 +1,24 @@
 //! One request through everything: caller, relay, another relay, exit node and
 //! service, each the real program in a network namespace of its own, with a
 //! long or lossy link where you want it. `scripts/path-bench.py` starts it.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod group;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod network;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod run;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod transfer;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    // Keep the Unix fixture type-checked on macOS as well, but never try to
+    // create network namespaces on a host that does not support them.
+    if !cfg!(target_os = "linux") {
+        eprintln!("relay_path needs Linux.");
+        return std::process::ExitCode::FAILURE;
+    }
     if tunnel_transport::install_process_crypto_provider().is_err() {
         eprintln!("relay_path: crypto provider unavailable");
         return std::process::ExitCode::FAILURE;
@@ -30,7 +36,7 @@ async fn main() -> std::process::ExitCode {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 fn main() -> std::process::ExitCode {
     eprintln!("relay_path needs Linux.");
     std::process::ExitCode::FAILURE

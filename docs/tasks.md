@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T19:39:50+10:00
+Last updated: 2026-12-27T19:55:59+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5822,3 +5822,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T10:12:00+10:00 | M7-C258 | new scope | Built and measured on its branch; not reviewed. |
 | 2026-12-27T19:30:33+10:00 | M7-C258 | new integration scope | codex-sparrow joining `6c01d4e5`, including the unbuilt `7c618f18`, to `9fc1ca3f`. HTTP/3 remains the default. Prior measurements are source branch evidence only. |
 | 2026-12-27T19:39:50+10:00 | M7-C258 | integration | The first locked relay peer_choice build found the main-only fixture clone missing the new diagnostics. Use the runtime clone, gate the optional counters and secondary pool on Linux auto mode, preserve idle and retry behavior, and count each carrier only once. Recheck the merged tests and the UDP interruption before review. |
+| 2026-12-27T19:55:59+10:00 | M7-C258 | benchmark integration | The incoming simulator dropped packet and byte accounting required by main’s mesh checks. Keep `scripts/mesh-link.c` identical to `9fc1ca3f` and use `scripts/path-link.c` only for `path-bench.py`. Bound simulator startup, and type-check the Unix fixture on macOS with Linux execution still required. A real Linux namespace trial remains open. |

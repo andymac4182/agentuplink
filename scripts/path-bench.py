@@ -74,15 +74,26 @@ def second_host(options, tag, spaces):
 def start_link(options, work, tag):
     """A program that delays what passes between four network devices."""
     rtt, loss = (float(part) for part in options.link.split(":"))
-    run("cc", "-O2", "-o", work / "mesh-link", ROOT / "scripts/mesh-link.c", "-lpthread")
+    run("cc", "-O2", "-o", work / "path-link", ROOT / "scripts/path-link.c", "-lpthread")
     log = work / "link.log"
     link = subprocess.Popen(
-        [str(part) for part in (work / "mesh-link", 4, int(rtt * 500), int(loss * 10_000),
+        [str(part) for part in (work / "path-link", 4, int(rtt * 500), int(loss * 10_000),
                                 options.rate, int(options.buffer_ms * 1_000), 1, f"{tag}l")],
         stdin=subprocess.PIPE, text=True, stdout=log.open("w"))
-    while "ready" not in log.read_text():
-        time.sleep(0.01)
-    return link, log
+    deadline = time.monotonic() + 15
+    try:
+        while "ready" not in log.read_text():
+            if link.poll() is not None:
+                raise RuntimeError(f"path-link exited before it was ready ({link.returncode})")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("path-link did not become ready in 15 seconds")
+            time.sleep(0.01)
+        return link, log
+    except BaseException:
+        if link.poll() is None:
+            link.kill()
+        link.wait()
+        raise
 
 
 def change(link, steps):
@@ -138,8 +149,10 @@ def main():
     parser.add_argument("--keep", action="store_true", help="keep the logs")
     parser.add_argument("rest", nargs="*")
     options = parser.parse_args()
-    if os.geteuid() != 0:
-        sys.exit("network namespaces need root")
+    if options.steps and options.second_host:
+        parser.error("--steps needs the local path simulator")
+    if sys.platform != "linux" or os.geteuid() != 0:
+        sys.exit("network namespaces need Linux and root")
     release = pathlib.Path(options.target) / "release"
     work = pathlib.Path(tempfile.mkdtemp(prefix="path-bench-"))
     tag = f"pb{os.getpid() % 100_000}x"
