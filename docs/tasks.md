@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T19:48:19+10:00
+Last updated: 2026-12-27T19:52:11+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5822,3 +5822,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T19:18:15+10:00 | REDIS-01 | startup fallback verified locally | Gull pinned the Merlin follow-up to `befa5855`. The locked `--bin tunnel-relay` run passed all 20 tests with zero failures or ignored tests, including `tests::redis_fallback_before_subscription_is_reported_once`. Full fleet and hosted verification remain open. |
 | 2026-12-27T19:30:45+10:00 | REDIS-01-FLEET | new scope | At `3690377f` codex-bittern reproduced a false pass with a synthetic relay log. A failed activation and fallback before the measured window were skipped, and the script accepted 21 changes without a final check. A watcher notification may also arrive after the last read. |
 | 2026-12-27T19:48:19+10:00 | REDIS-01-FLEET | implementation | codex-bittern added a post-change fallback count and checked each explicitly configured relay from spawn through exit, including one unchanged reload outside the 21 measured switches. Both new counter assertions failed against the previous relay, and the fleet rejected that binary at startup. Workspace format and 18 bounded Python checks passed. Redis and lint reruns pending. |
+| 2026-12-27T19:52:11+10:00 | REDIS-01-FLEET | sequence checks | On the `ebc79a55` implementation, `python3 -I -B scripts/test_relay_fleet_transport.py` passed 20 tests. Both clean 21-switch sequences passed. All 510 one-position changes and inserted failures were rejected across the two modes. Tests also reject log truncation, early exit and a warning written during restart. Real Redis and strict lint remain separate. |

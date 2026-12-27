@@ -98,18 +98,26 @@ class TransportChanges(unittest.TestCase):
         return '{"answered": 1}', None
 
     def test_requires_every_confirmation_in_order(self):
-        requested = ["authorization", "off", "authorization"]
-        for modes in (requested[:-1], requested + ["off"], ["authorization"] * 3,
-                      ["off", "authorization", "authorization"]):
-            with self.subTest(modes=modes), self.assertRaises(SystemExit):
-                check = TransportLog(self.log, "off")
-                self.append("".join(ack(mode) for mode in modes))
-                check.expect(requested)
-        for failure in (FALLBACK, FAILED, UNCHANGED, ack("off", 1)):
-            with self.subTest(failure=failure), self.assertRaises(SystemExit):
-                check = TransportLog(self.log, "off")
-                self.append(ack("authorization") + failure + ack("off") + ack("authorization"))
-                check.expect(requested)
+        def check(records, requested):
+            proof = TransportLog(self.log, "off")
+            self.append("".join(records))
+            return proof.expect(requested)
+
+        for target in ("maintenance", "authorization"):
+            requested = [target, "off"] * 10 + [target]
+            lines = [ack(mode) for mode in requested]
+            self.assertEqual(check(lines, requested), 21)
+            for i, mode in enumerate(requested):
+                wrong = "off" if mode == target else target
+                for bad in ("", ack(wrong), lines[i] * 2, ack(mode, 1), ack(mode, 2**64 - 1),
+                            ack(mode, "00"), ack(mode, "0 trailing"), ack(mode, "+0"),
+                            f"tunnel-relay: Redis transport in use: {mode}\n"):
+                    with self.subTest(target=target, index=i, bad=bad), self.assertRaises(SystemExit):
+                        check(lines[:i] + [bad] + lines[i + 1:], requested)
+            for i in range(len(lines) + 1):
+                for failure in (FALLBACK, FAILED, UNCHANGED):
+                    with self.subTest(target=target, index=i, failure=failure), self.assertRaises(SystemExit):
+                        check(lines[:i] + [failure] + lines[i:], requested)
 
     def test_startup_must_confirm_the_explicit_setting_without_any_fallback(self):
         self.config.write_text(" redis_transport='authorization' # explicit\n")
@@ -145,7 +153,7 @@ class TransportChanges(unittest.TestCase):
         self.assertEqual(self.signals, [(signal.SIGHUP, mode, False) for mode in requested]
                          + [(signal.SIGHUP, "authorization", True)])
         self.fleet.report.assert_called_once_with("transport", which="authorization", signals=21,
-                                                changed=21, answered=1, lost=0, ready=1)
+                                                  changed=21, answered=1, lost=0, ready=1)
 
     def test_fallback_before_the_first_switch_is_not_skipped(self):
         self.fleet.start_relay()
@@ -233,8 +241,8 @@ class TransportChanges(unittest.TestCase):
         self.fleet.restart({"ws": 0})
         self.fleet.stop()
         self.assertEqual(self.signals[21:], [(signal.SIGHUP, "maintenance", True),
-                                             (signal.SIGKILL, "maintenance", True),
-                                             (signal.SIGHUP, "maintenance", True)])
+                                            (signal.SIGKILL, "maintenance", True),
+                                            (signal.SIGHUP, "maintenance", True)])
 
     def test_failing_verification_prevents_restart(self):
         self.fleet.start_relay()
@@ -242,6 +250,24 @@ class TransportChanges(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "fell back"):
             self.fleet.restart({"ws": 1})
         self.assertEqual(self.signals, [(signal.SIGHUP, "off", False)])
+
+    def test_lost_log_or_exited_relay_cannot_supply_a_proof(self):
+        self.fleet.start_relay()
+        self.log.write_text("")
+        with self.assertRaisesRegex(SystemExit, "truncated"):
+            self.fleet.stop()
+        self.fleet.start_relay()
+        self.fleet.relay.poll.return_value = 0
+        with self.assertRaisesRegex(SystemExit, "exited"):
+            self.fleet.stop()
+        self.assertFalse(self.signals)
+
+    def test_delayed_warning_during_restart_prevents_reusing_the_log(self):
+        self.fleet.start_relay()
+        self.on_wait = FALLBACK
+        with self.assertRaisesRegex(SystemExit, "fell back"):
+            self.fleet.restart({"ws": 1})
+        self.assertEqual(self.fleet.children, [])
 
     def test_delayed_warning_through_process_exit_invalidates_the_run(self):
         self.fleet.start_relay()
