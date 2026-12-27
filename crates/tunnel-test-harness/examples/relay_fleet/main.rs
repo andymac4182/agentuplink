@@ -6,7 +6,8 @@
 //! this process; `origin` is the service behind them; `call` asks them things
 //! at a fixed rate.  `docs/relay-capacity.md` has the results.
 //!
-//! Everything it makes is synthetic and only on loopback.
+//! Everything it makes is synthetic, and on loopback unless `prepare --host`
+//! names a private address of the relay's own computer.
 
 mod call;
 mod exits;
@@ -14,7 +15,7 @@ mod hostile;
 mod origin;
 mod prepare;
 
-use std::{collections::HashMap, path::PathBuf, str::FromStr};
+use std::{collections::HashMap, net::Ipv4Addr, path::PathBuf, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -66,12 +67,22 @@ impl FromStr for Kind {
 /// Where everything is.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Fleet {
+    /// Where the relay listens.
+    #[serde(default = "loopback")]
+    pub host: Ipv4Addr,
     pub consumer_port: u16,
     pub device_port: u16,
     pub public_port: u16,
     pub origin_port: u16,
     /// The caller's bearer token.
     pub token: String,
+    /// Another caller's, for the same exits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_token: Option<String>,
+}
+
+fn loopback() -> Ipv4Addr {
+    Ipv4Addr::LOCALHOST
 }
 
 /// One exit, as `prepare` wrote it.
@@ -152,5 +163,27 @@ async fn main() -> Result<(), Failure> {
         "origin" => origin::run(&arguments).await,
         "call" => call::run(&arguments).await,
         _ => Err("usage: relay_fleet prepare|exits|hostile|origin|call --dir DIR ...".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn earlier_fleet_files_use_loopback_and_one_caller() {
+        let fleet: Fleet = serde_json::from_value(serde_json::json!({
+            "consumer_port": 1, "device_port": 2, "public_port": 3, "origin_port": 4,
+            "token": "synthetic"
+        }))
+        .unwrap();
+        assert_eq!(fleet.host, Ipv4Addr::LOCALHOST);
+        assert!(fleet.other_token.is_none());
+        assert!(
+            serde_json::to_value(fleet)
+                .unwrap()
+                .get("other_token")
+                .is_none()
+        );
     }
 }

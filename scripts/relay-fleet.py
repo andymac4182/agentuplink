@@ -25,6 +25,7 @@ import asyncio
 import contextlib
 import datetime
 import json
+import math
 import os
 from pathlib import Path
 import resource
@@ -58,9 +59,15 @@ def arguments():
     parser.add_argument("--call-seconds", type=int, default=20)
     parser.add_argument("--few", type=int, default=2, help="busy exits of each kind in the second round of calls")
     parser.add_argument("--callers", type=int, default=256)
+    parser.add_argument("--beside", type=int, default=0,
+                        help="calls per second to private exits from a second sign-in during --calls")
     parser.add_argument("--restart", choices=["none", "kill", "stop"], default="none")
     parser.add_argument("--drop", action="store_true",
                         help="end one process with all its exits at once, as when a network goes")
+    parser.add_argument("--within", type=float, metavar="SECONDS",
+                        help="require an answer from each exit within this time from the final stop signal")
+    parser.add_argument("--crashes", type=int, default=1, help="end the relay this often, before it has all exits back")
+    parser.add_argument("--crash-seconds", type=float, default=3, help="how long it serves between two of them")
     parser.add_argument("--hostile", default="", help="ways to attack the relay, one after the other, like "
                         "still,holds,drips,wakes,deaf,churns,keys")
     parser.add_argument("--hostiles", type=int, default=500, help="hostile exits in each attack")
@@ -83,7 +90,94 @@ def arguments():
     parser.add_argument("--save-ms", type=float, default=0, help="with --saves: what a save takes at least")
     parser.add_argument("--out", type=Path, help="also write the lines here")
     parser.add_argument("--log", type=Path, help="keep what the programs print here")
-    return parser.parse_args()
+    options = parser.parse_args()
+    if options.crashes < 1 or not math.isfinite(options.crash_seconds) or options.crash_seconds < 0:
+        parser.error("--crashes must be positive and --crash-seconds finite and nonnegative")
+    if options.within is not None or options.crashes > 1:
+        if options.restart == "none" or options.drop:
+            parser.error("--within and repeated crashes need --restart kill or stop without --drop")
+    if options.within is not None:
+        if not 0 < options.within <= options.restart_seconds:
+            parser.error("--within must be positive and no larger than --restart-seconds")
+        sizes = [getattr(options, kind) for kind in KINDS]
+        if min(sizes) < 0 or not sum(sizes) or options.per_process <= 0:
+            parser.error("--within needs a nonempty fleet and positive --per-process")
+        try:
+            steps = [float(step) for step in options.steps.split(",")]
+        except ValueError:
+            parser.error("invalid --steps")
+        if steps[-1] != 1 or any(not 0 < step <= 1 for step in steps) or steps != sorted(steps):
+            parser.error("--within needs increasing --steps ending at the full fleet")
+    if options.beside < 0 or (options.beside and (not options.calls or options.ws + options.h2 + options.h3 < 1)):
+        parser.error("--beside needs a positive rate, --calls and private exits")
+    return options
+
+
+def clock_ns():
+    """The same clock as the exit processes, independent of wall time."""
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+
+
+class RestartMark:
+    """One checked response per named exit, after the last relay's death."""
+
+    def __init__(self, held, files, started, ended):
+        self.held = held
+        self.target = sum(held.values())
+        self.files = files
+        self.started = started
+        self.ended = ended
+        self.ready = {}
+        self.answers = {}
+        self.offsets = dict.fromkeys(files, 0)
+
+    def read(self):
+        for path, (kind, start, count) in self.files.items():
+            try:
+                source = path.open("rb")
+            except FileNotFoundError:
+                raise SystemExit("missing fleet answer log, check the relay_fleet example version") from None
+            with source:
+                if os.fstat(source.fileno()).st_size < self.offsets[path]:
+                    raise SystemExit("truncated fleet answer log")
+                source.seek(self.offsets[path])
+                while line := source.readline(256):
+                    if not line.endswith(b"\n"):
+                        if len(line) == 256:
+                            raise SystemExit("oversized fleet answer")
+                        break  # An incomplete last line will be read again.
+                    try:
+                        record = json.loads(line)
+                        index, ready, answered = (record[key] for key in ("exit", "ready_ns", "answered_ns"))
+                    except (ValueError, TypeError, KeyError):
+                        raise SystemExit("invalid fleet answer") from None
+                    now = clock_ns()
+                    if (type(index) is not int or type(ready) is not int
+                            or not start <= index < start + count or not 0 <= index < self.held[kind]
+                            or not self.ended < ready <= now):
+                        raise SystemExit("wrong exit or stale fleet observation")
+                    key = kind, index
+                    if answered is None:
+                        if key in self.ready:
+                            raise SystemExit("duplicate fleet readiness")
+                        self.ready[key] = ready - self.started
+                    else:
+                        if (type(answered) is not int or not ready <= answered <= now
+                                or key not in self.ready or ready - self.started < self.ready[key]):
+                            raise SystemExit("invalid fleet answer time or missing readiness")
+                        if key in self.answers:
+                            raise SystemExit("duplicate fleet answer")
+                        self.answers[key] = answered - self.started
+                    self.offsets[path] = source.tell()
+
+    def times(self, observations):
+        values = sorted(observations.values())
+        return {share: values[n - 1] / 1_000_000_000 for share in (50, 90, 99, 100)
+                if 0 < (n := (self.target * share + 99) // 100) <= len(values)}
+
+    def passed(self, within):
+        return (0 < self.target == len(self.answers)
+                and max(self.answers.values()) <= round(within * 1_000_000_000))
 
 
 def usage(pid):
@@ -163,6 +257,7 @@ class Fleet:
         self.options = options
         self.directory = directory
         self.logs = options.log or directory / "logs"
+        self.mark_files = {}
         self.logs.mkdir(parents=True, exist_ok=True)
         self.children = []
         self.exits = []
@@ -191,8 +286,13 @@ class Fleet:
                 out.write(line + "\n")
 
     def prepare(self):
+        extra = []
+        if self.options.beside:
+            extra.extend(["--beside", "true"])
+        if self.options.within:
+            extra.extend(["--mark", "true"])
         self.run("prepare", "--step", "files", "--settings", self.options.settings + "\n",
-                 "--device-host", self.options.device_host)
+                 "--device-host", self.options.device_host, *extra)
         self.plan = json.loads((self.directory / "plan.json").read_text())
         environment = {**os.environ}
         if self.options.saves:
@@ -300,7 +400,13 @@ class Fleet:
             if len(lines) < 2 or not lines[-2].startswith(b"{"):
                 continue
             newest = json.loads(lines[-2])
-            for name in ("ready", "connects", "losses", "ended"):
+            # Keep the original counters mandatory. Earlier examples do not
+            # report probe totals or attempt timing.
+            names = ["ready", "connects", "losses", "ended"]
+            if getattr(self.options, "within", None):
+                optional = ("answered", "waited", "failed", "joined", "attempts")
+                names.extend(key for key in optional if key in newest)
+            for name in names:
                 total[name] = total.get(name, 0) + newest[name]
             total[kind] = total.get(kind, 0) + newest["ready"]
         return total
@@ -318,8 +424,13 @@ class Fleet:
                 count = min(self.options.per_process, wanted[kind] - start)
                 rate = max(1, self.options.rate * missing[kind] // everything // groups)
                 path = self.logs / f"exits-{kind}-{start}.jsonl"
+                extra = []
+                if self.options.within:
+                    answers = self.directory / f"answers-{kind}-{start}.jsonl"
+                    self.mark_files[answers] = (kind, start, count)
+                    extra = ["--mark", answers, "--last", self.logs / f"last-{kind}-{start}.jsonl"]
                 child = self.spawn(f"exits-{kind}-{start}", self.program(
-                    "exits", "--kind", kind, "--from", start, "--count", count, "--rate", rate),
+                    "exits", "--kind", kind, "--from", start, "--count", count, "--rate", rate, *extra),
                     stdout=open(path, "wb"), env=EXITS_ENVIRONMENT)
                 self.exits.append((child, kind, path))
                 start += count
@@ -391,9 +502,21 @@ class Fleet:
                           for kind in KINDS}
                 before, counted = self.snapshot(), self.counts()
                 words = [word for kind, count in counts.items() for word in (f"--{kind}", count)]
+                beside = None
+                if self.options.beside and any(held[kind] for kind in KINDS if kind != "t3"):
+                    private = [word for kind in KINDS if kind != "t3" for word in (f"--{kind}", held[kind])]
+                    command = self.program("call", *private, "--other", "true", "--rate", self.options.beside,
+                                           "--seconds", self.options.call_seconds, "--callers", 32)
+                    beside = self.spawn("beside", command, stdout=subprocess.PIPE)
                 result = json.loads(self.run("call", *words, "--rate", rate, "--up", up, "--down", down,
                                              "--seconds", self.options.call_seconds,
                                              "--callers", self.options.callers))
+                if beside:
+                    output = beside.communicate()[0]
+                    self.children.remove(beside)
+                    if beside.returncode:
+                        raise SystemExit("second fleet caller failed")
+                    result["beside"] = json.loads(output)
                 after = self.counts()
                 self.report("calls", spread=spread, **result, lost=after["losses"] - counted["losses"],
                             **self.compare(before, self.snapshot()))
@@ -625,17 +748,56 @@ return 'done'
             self.reach_redis()))
         return more
 
-    def restart(self, held):
+    def measure_answers(self, held, started, ended, before, serving):
+        mark = RestartMark(held, self.mark_files, started, ended)
+        deadline = started + self.options.restart_seconds * 1_000_000_000
+        while True:
+            if self.relay.poll() is not None or any(child.poll() is not None for child, _, _ in self.exits):
+                raise SystemExit("a fleet process ended during the restart check")
+            mark.read()
+            left = deadline - clock_ns()
+            if len(mark.answers) == mark.target or left <= 0:
+                break
+            time.sleep(min(0.25, left / 1_000_000_000))
+        passed = mark.passed(self.options.within)
+        self.report("restarted", how=self.options.restart, ended=round((ended - started) / 1e9, 1),
+                    serving=round(serving, 1), back_seconds=mark.times(mark.ready), answered_seconds=mark.times(mark.answers),
+                    answered=len(mark.answers), target=mark.target, within=self.options.within, passed=passed,
+                    crashes=self.options.crashes, exits=self.counts(), **self.compare(before, self.snapshot()))
+        if not passed:
+            raise SystemExit(f"not every exit answered within {self.options.within} s of the final stop signal")
+
+    def restart(self, held, *, again=False):
         """End the relay, start it at once and wait for every exit."""
         target = sum(held.values())
         connects = self.counts()["connects"]
+        marked = not again and getattr(self.options, "within", None)
+        if (again or marked) and self.relay.poll() is not None:
+            raise SystemExit("the relay ended before the restart signal")
         started = time.monotonic()
+        if marked:
+            started_ns = clock_ns()
         self.relay.send_signal(signal.SIGKILL if self.options.restart == "kill" else signal.SIGTERM)
         self.relay.wait()
+        if again or marked:
+            expected = (-signal.SIGKILL,) if self.options.restart == "kill" else (0, -signal.SIGTERM)
+            if self.relay.returncode not in expected:
+                raise SystemExit(f"the relay did not exit on the requested {self.options.restart} signal")
+        if marked:
+            ended_ns = clock_ns()
+            # No exit can issue its probe until the last old relay is gone.
+            tmp = self.directory / "mark-after.tmp"
+            tmp.write_text(str(ended_ns))
+            tmp.replace(self.directory / "mark-after")
         self.children.remove(self.relay)
         ended = time.monotonic() - started
         self.start_relay()
         serving = time.monotonic() - started
+        if again:
+            time.sleep(self.options.crash_seconds)
+            return
+        if marked:
+            return self.measure_answers(held, started_ns, ended_ns, self.snapshot(), serving)
         before, back = self.snapshot(), {}
         while time.monotonic() - started < self.options.restart_seconds:
             counts = self.counts()
@@ -674,6 +836,8 @@ def main():
             held = wanted
             if fleet.relay.poll() is not None:
                 raise SystemExit("the relay ended")
+            if options.within and not whole:
+                raise SystemExit("the full fleet must connect before measuring a restart")
             fleet.idle()
             fleet.call(held)
             if not whole:
@@ -685,6 +849,8 @@ def main():
         if options.drop:
             fleet.drop()
         elif options.restart != "none":
+            for _ in range(options.crashes - 1):
+                fleet.restart(held, again=True)
             fleet.restart(held)
             fleet.idle()
     finally:

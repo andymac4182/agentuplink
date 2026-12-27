@@ -4,8 +4,9 @@
 //! behind shows it.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -21,17 +22,25 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::pki_types::ServerName;
 use serde_json::json;
 use tokio::{
+    io::AsyncWriteExt,
     net::{TcpSocket, TcpStream},
+    sync::mpsc,
     time::Instant,
 };
 use tunnel_http_forward::proxy::{EXIT_NODE_ID, SERVICE_ID};
 use uuid::Uuid;
 
-use crate::{Arguments, DOMAIN, Exit, Failure, Fleet, Kind, TENANT};
+use crate::{
+    Arguments, DOMAIN, Exit, Failure, Fleet, Kind, TENANT,
+    exits::{Counts, States, now_ns},
+};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// Callers come from this many addresses, as people do.
-const NETWORKS: usize = 32;
+/// Callers come from this many addresses, as people do, when the relay is on
+/// this computer. Otherwise `--sources` names the addresses they have.
+const NETWORKS: u8 = 32;
+/// Callers in a process of exits, each with a connection of its own.
+const ASKERS: usize = 48;
 /// Requests that share one HTTP/2 connection.
 const PER_CONNECTION: usize = 32;
 
@@ -44,9 +53,11 @@ enum Target {
 
 struct Load {
     fleet: Fleet,
+    sources: Vec<Ipv4Addr>,
     targets: Vec<Target>,
     up: Bytes,
     down: usize,
+    check_padding: bool,
     rate: f64,
     total: u64,
     next: AtomicU64,
@@ -57,7 +68,8 @@ struct Load {
 
 #[derive(Default)]
 struct Results {
-    micros: Vec<u32>,
+    /// The first call of this run to an exit, and those after it.
+    micros: [Vec<u32>; 2],
     failures: BTreeMap<String, u64>,
     /// Answers in each second.
     seconds: BTreeMap<u64, u64>,
@@ -66,16 +78,19 @@ struct Results {
 type Secured = TokioIo<tokio_rustls::client::TlsStream<TcpStream>>;
 
 async fn dial(
+    load: &Load,
     tls: &Arc<rustls::ClientConfig>,
     name: String,
     port: u16,
     from: usize,
 ) -> Result<Secured, Failure> {
     let socket = TcpSocket::new_v4()?;
-    let from = u8::try_from(from % NETWORKS)? + 1;
-    socket.bind(SocketAddr::from((Ipv4Addr::new(127, 0, 9, from), 0)))?;
+    if !load.sources.is_empty() {
+        let source = load.sources[from % load.sources.len()];
+        socket.bind(SocketAddr::from((source, 0)))?;
+    }
     let socket = socket
-        .connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+        .connect(SocketAddr::from((load.fleet.host, port)))
         .await?;
     socket.set_nodelay(true)?;
     let name = ServerName::try_from(name)?;
@@ -140,7 +155,7 @@ impl Caller {
                     Some(sender) if !sender.is_closed() => sender,
                     public => {
                         let name = format!("relay.{DOMAIN}");
-                        let socket = dial(&load.http1, name, port, self.index).await?;
+                        let socket = dial(load, &load.http1, name, port, self.index).await?;
                         let (sender, connection) = http1::handshake(socket).await?;
                         tokio::spawn(connection);
                         public.insert(sender)
@@ -152,16 +167,29 @@ impl Caller {
         };
         let status = response.status();
         let body = response.into_body().collect().await?.to_bytes();
-        if status != StatusCode::OK {
-            let text: String = String::from_utf8_lossy(&body).chars().take(120).collect();
-            return Err(Refused(format!("{} {text}", status.as_u16())).into());
-        }
-        let received = body.first_chunk().map(|it| u64::from_be_bytes(*it));
-        if received != Some(load.up.len() as u64) || body.len() != load.down {
-            return Err("not the whole request or answer".into());
-        }
-        Ok(())
+        validate_answer(status, &body, load.up.len(), load.down, load.check_padding)
     }
+}
+
+fn validate_answer(
+    status: StatusCode,
+    body: &[u8],
+    sent: usize,
+    expected: usize,
+    check_padding: bool,
+) -> Result<(), Failure> {
+    if status != StatusCode::OK {
+        let text: String = String::from_utf8_lossy(body).chars().take(120).collect();
+        return Err(Refused(format!("{} {text}", status.as_u16())).into());
+    }
+    let received = body.first_chunk().map(|it| u64::from_be_bytes(*it));
+    if received != Some(sent as u64)
+        || body.len() != expected
+        || (check_padding && body[8..].iter().any(|&byte| byte != 0))
+    {
+        return Err("not the whole request or answer".into());
+    }
+    Ok(())
 }
 
 async fn connect_http2(
@@ -169,6 +197,7 @@ async fn connect_http2(
     index: usize,
 ) -> Result<http2::SendRequest<Full<Bytes>>, Failure> {
     let socket = dial(
+        load,
         &load.http2,
         "localhost".into(),
         load.fleet.consumer_port,
@@ -202,7 +231,8 @@ async fn caller(load: Arc<Load>, mut caller: Caller) -> Results {
         let failure = match asked {
             Ok(Ok(())) => {
                 let took = due.elapsed().as_micros();
-                results.micros.push(u32::try_from(took).unwrap_or(u32::MAX));
+                let again = usize::from(index >= load.targets.len() as u64);
+                results.micros[again].push(u32::try_from(took).unwrap_or(u32::MAX));
                 *results
                     .seconds
                     .entry(load.started.elapsed().as_secs())
@@ -226,18 +256,22 @@ async fn caller(load: Arc<Load>, mut caller: Caller) -> Results {
     }
 }
 
+fn target(exit: &Exit) -> Target {
+    match exit {
+        Exit::Own {
+            device, service, ..
+        } => Target::Own(*device, *service),
+        Exit::T3 { name, .. } => Target::Public(format!("{name}--{TENANT}.{DOMAIN}")),
+    }
+}
+
 /// So many exits of each kind, taken in turn.
 fn targets(arguments: &Arguments) -> Result<Vec<Target>, Failure> {
     let mut kinds = Vec::new();
     for kind in Kind::ALL {
         let count: usize = arguments.get(kind.name(), 0)?;
         let exits = arguments.exits(kind, 0, count)?;
-        kinds.push(exits.into_iter().map(|exit| match exit {
-            Exit::Own {
-                device, service, ..
-            } => Target::Own(device, service),
-            Exit::T3 { name, .. } => Target::Public(format!("{name}--{TENANT}.{DOMAIN}")),
-        }));
+        kinds.push(exits.into_iter().map(|exit| target(&exit)));
     }
     let mut all = Vec::new();
     loop {
@@ -251,28 +285,191 @@ fn targets(arguments: &Arguments) -> Result<Vec<Target>, Failure> {
     Ok(all)
 }
 
-pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
-    let rate: u32 = arguments.get("rate", 1_000)?;
-    let seconds: u32 = arguments.get("seconds", 20)?;
-    let callers: usize = arguments.get("callers", 256)?;
-    let up: usize = arguments.get("up", 256)?;
+fn times(mut micros: Vec<u32>) -> Option<serde_json::Value> {
+    micros.sort_unstable();
+    let last = micros.len().checked_sub(1)?;
+    let at = |hundredths: usize| {
+        let index = (micros.len() * hundredths / 10_000).min(last);
+        f64::from(micros[index]) / 1_000.0
+    };
+    Some(json!({"p50": at(5_000), "p95": at(9_500), "p99": at(9_900), "max": at(10_000)}))
+}
+
+fn load(arguments: &Arguments, targets: Vec<Target>) -> Result<Load, Failure> {
     let ca = std::fs::read(arguments.directory.join("public-ca.pem"))?;
     let tls = |protocol: &[u8]| {
         tunnel_identity::load_server_auth_client_config_from_pem_with_alpn(&ca, &[protocol])
             .map_err(|error| error.to_string())
     };
-    let load = Arc::new(Load {
-        fleet: arguments.fleet()?,
-        targets: targets(arguments)?,
-        up: vec![0; up].into(),
-        down: arguments.get("down", 256)?,
-        rate: rate.into(),
-        total: u64::from(rate) * u64::from(seconds),
+    let mut fleet = arguments.fleet()?;
+    if arguments.get("other", false)? {
+        fleet.token = fleet
+            .other_token
+            .take()
+            .ok_or("--other needs a fleet prepared with --beside")?;
+    }
+    let sources = match arguments.get("sources", String::new())?.as_str() {
+        "" if fleet.host.is_loopback() => (1..=NETWORKS)
+            .map(|n| Ipv4Addr::new(127, 0, 9, n))
+            .collect(),
+        "" => Vec::new(),
+        some => some.split(',').map(str::parse).collect::<Result<_, _>>()?,
+    };
+    Ok(Load {
+        fleet,
+        sources,
+        targets,
+        up: vec![0; 256].into(),
+        down: 256,
+        check_padding: false,
+        rate: 1.0,
+        total: 0,
         next: AtomicU64::new(0),
-        started: Instant::now() + Duration::from_secs(1),
+        started: Instant::now(),
         http1: tls(b"http/1.1")?,
         http2: tls(b"h2")?,
+    })
+}
+
+/// The driver publishes one cutoff after the final relay has exited. No
+/// registration or call from an earlier run can supply an answer. Give each
+/// index one worker, one place in its queue and at most one in-flight GET.
+pub(super) fn askers(
+    arguments: &Arguments,
+    exits: &[Exit],
+    states: States,
+    from: usize,
+    path: PathBuf,
+    counts: Arc<Counts>,
+) -> Result<(), Failure> {
+    let mut probe = load(arguments, exits.iter().map(target).collect())?;
+    probe.up = Bytes::new();
+    probe.check_padding = true;
+    let load = Arc::new(probe);
+    let cutoff = arguments.directory.join("mark-after");
+    let file = std::fs::File::create_new(path)?;
+    tokio::spawn(async move {
+        let after = loop {
+            match tokio::fs::read_to_string(&cutoff).await {
+                Ok(text) => match text.parse::<u64>() {
+                    Ok(after) => break after,
+                    Err(_) => return,
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(_) => return,
+            }
+        };
+        let (tx, rx) = mpsc::channel(ASKERS);
+        for index in 0..ASKERS.min(states.len()) {
+            let (load, states, tx) = (load.clone(), states.clone(), tx.clone());
+            tokio::spawn(async move {
+                let mut caller = Caller {
+                    index,
+                    public: None,
+                    own: None,
+                };
+                probe_exits(index, states, after, tx, async |exit| {
+                    let call = caller.ask(&load, &load.targets[exit]);
+                    match tokio::time::timeout(Duration::from_secs(2), call).await {
+                        Ok(Ok(())) => true,
+                        Ok(Err(error)) if error.is::<Refused>() => false,
+                        _ => {
+                            (caller.public, caller.own) = (None, None);
+                            false
+                        }
+                    }
+                })
+                .await;
+            });
+        }
+        drop(tx);
+        if write_observations(file, from, rx, &counts).await.is_err() {
+            eprintln!("could not record the fleet answers");
+        }
     });
+    Ok(())
+}
+
+/// A readiness timestamp alone cannot pass the mark. Only a complete reply
+/// received while that session is still ready supplies the second timestamp.
+type Observation = (usize, u64, Option<u64>);
+
+async fn write_observations(
+    file: std::fs::File,
+    from: usize,
+    mut rx: mpsc::Receiver<Observation>,
+    counts: &Counts,
+) -> std::io::Result<()> {
+    let mut file = tokio::fs::File::from_std(file);
+    let mut batch = Vec::with_capacity(ASKERS);
+    while rx.recv_many(&mut batch, ASKERS).await != 0 {
+        let mut lines = String::new();
+        let mut n = 0;
+        for (index, ready, answered) in batch.drain(..) {
+            let line = json!({"exit": from + index, "ready_ns": ready, "answered_ns": answered});
+            lines.push_str(&line.to_string());
+            lines.push('\n');
+            n += u64::from(answered.is_some());
+        }
+        file.write_all(lines.as_bytes()).await?;
+        file.flush().await?;
+        counts.answered.fetch_add(n, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+async fn probe_exits(
+    index: usize,
+    states: States,
+    after: u64,
+    tx: mpsc::Sender<Observation>,
+    mut ask: impl AsyncFnMut(usize) -> bool,
+) {
+    let mut pending: VecDeque<_> = (index..states.len())
+        .step_by(ASKERS)
+        .map(|exit| (exit, false))
+        .collect();
+    while !pending.is_empty() {
+        for _ in 0..pending.len() {
+            let (exit, mut reported) = pending.pop_front().expect("one turn per pending exit");
+            let ready = states[exit].borrow().ready_ns;
+            if ready > after {
+                if !reported {
+                    if tx.send((exit, ready, None)).await.is_err() {
+                        return;
+                    }
+                    reported = true;
+                }
+                if ask(exit).await && states[exit].borrow().ready_ns == ready {
+                    if tx.send((exit, ready, Some(now_ns()))).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            // A failure never creates a new task or another queue entry.
+            pending.push_back((exit, reported));
+        }
+        if !pending.is_empty() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+}
+
+pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
+    let rate: u32 = arguments.get("rate", 1_000)?;
+    let seconds: u32 = arguments.get("seconds", 20)?;
+    let callers: usize = arguments.get("callers", 256)?;
+    let up: usize = arguments.get("up", 256)?;
+    let mut load = load(arguments, targets(arguments)?)?;
+    load.up = vec![0; up].into();
+    load.down = arguments.get("down", 256)?;
+    load.rate = rate.into();
+    load.total = u64::from(rate) * u64::from(seconds);
+    load.started = Instant::now() + Duration::from_secs(1);
+    let load = Arc::new(load);
     if load.targets.is_empty() {
         return Err("no exits to call".into());
     }
@@ -293,7 +490,9 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
     let mut results = Results::default();
     for one in running {
         let one = one.await?;
-        results.micros.extend(one.micros);
+        for (all, some) in results.micros.iter_mut().zip(one.micros) {
+            all.extend(some);
+        }
         for (failure, count) in one.failures {
             *results.failures.entry(failure).or_default() += count;
         }
@@ -301,14 +500,9 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
             *results.seconds.entry(second).or_default() += count;
         }
     }
-    results.micros.sort_unstable();
     let took = load.started.elapsed().as_secs_f64();
-    let at = |hundredths: usize| {
-        let index = (results.micros.len() * hundredths / 10_000).min(results.micros.len() - 1);
-        f64::from(results.micros[index]) / 1_000.0
-    };
-    let times = (!results.micros.is_empty())
-        .then(|| json!({"p50": at(5_000), "p95": at(9_500), "p99": at(9_900), "max": at(10_000)}));
+    let [first, again] = results.micros;
+    let all = [first.as_slice(), again.as_slice()].concat();
     println!(
         "{}",
         json!({
@@ -317,10 +511,12 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
             "up": up,
             "down": load.down,
             "asked": load.total,
-            "answered": results.micros.len(),
+            "answered": all.len(),
             "failures": results.failures,
             "seconds": took,
-            "milliseconds": times,
+            "milliseconds": times(all),
+            "first": {"answered": first.len(), "milliseconds": times(first)},
+            "again": {"answered": again.len(), "milliseconds": times(again)},
             "slowest_second": results.seconds.iter()
                 .filter(|(second, _)| **second > 0 && **second < u64::from(seconds) - 1)
                 .map(|(_, count)| count)
@@ -328,4 +524,116 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
         })
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_probe_requires_the_complete_synthetic_answer() {
+        let mut answer = [0; 256];
+        let check = |status, data: &[u8]| validate_answer(status, data, 0, 256, true);
+        check(StatusCode::OK, &answer).unwrap();
+        let refused = check(StatusCode::SERVICE_UNAVAILABLE, &answer).unwrap_err();
+        assert!(refused.is::<Refused>());
+        for size in [0, 7, 8, 255] {
+            assert!(check(StatusCode::OK, &answer[..size]).is_err());
+        }
+        for offset in [7, 255] {
+            answer[offset] = 1;
+            assert!(check(StatusCode::OK, &answer).is_err());
+            answer[offset] = 0;
+        }
+    }
+
+    #[tokio::test]
+    async fn observations_include_the_process_offset_and_count_only_complete_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("observations");
+        let file = std::fs::File::create_new(&path).unwrap();
+        let counts = Counts::default();
+        let (tx, rx) = mpsc::channel(3);
+        tx.try_send((0, 10, None)).unwrap();
+        tx.try_send((1, 11, None)).unwrap();
+        tx.try_send((1, 11, Some(25))).unwrap();
+        drop(tx);
+        write_observations(file, 7, rx, &counts).await.unwrap();
+        assert_eq!(counts.answered.load(Ordering::Relaxed), 1);
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.ends_with('\n'));
+        let rows: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                json!({"exit": 7, "ready_ns": 10, "answered_ns": null}),
+                json!({"exit": 8, "ready_ns": 11, "answered_ns": null}),
+                json!({"exit": 8, "ready_ns": 11, "answered_ns": 25}),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn an_old_registration_waits_for_a_fresh_ready_and_a_failure_never_counts() {
+        use crate::exits::Status;
+        let (status, reader) = tokio::sync::watch::channel(Status::default());
+        status.send_modify(|s| s.ready_ns = 9);
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut calls = 0;
+        let probe = probe_exits(0, vec![reader].into(), 10, tx, async |exit| {
+            assert_eq!(exit, 0);
+            assert_eq!(status.borrow().ready_ns, 11);
+            calls += 1;
+            calls == 2
+        });
+        let rejoin = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(rx.try_recv().is_err());
+            status.send_modify(|s| s.ready_ns = 11);
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(probe, rejoin);
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(rx.try_recv().unwrap(), (0, 11, None));
+        assert!(matches!(rx.try_recv(), Ok((0, 11, Some(_)))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_during_a_probe_cannot_claim_the_new_session_or_block_another_exit() {
+        use crate::exits::Status;
+        let (status, reader) = tokio::sync::watch::channel(Status::default());
+        let (other, other_reader) = tokio::sync::watch::channel(Status::default());
+        status.send_modify(|s| s.ready_ns = 20);
+        other.send_modify(|s| s.ready_ns = 30);
+        let mut states = vec![reader; ASKERS];
+        states.push(other_reader);
+        let mut calls = Vec::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let probe = probe_exits(0, states.into(), 10, tx, async |exit| {
+            calls.push(exit);
+            if calls.len() == 1 {
+                status.send_modify(|s| s.ready_ns = 0);
+                status.send_modify(|s| s.ready_ns = 40);
+            }
+            true
+        });
+        tokio::time::timeout(Duration::from_secs(1), probe)
+            .await
+            .unwrap();
+        assert_eq!(calls, [0, ASKERS, 0]);
+        assert_eq!(rx.try_recv().unwrap(), (0, 20, None));
+        assert_eq!(rx.try_recv().unwrap(), (ASKERS, 30, None));
+        assert!(matches!(rx.try_recv(), Ok((ASKERS, 30, Some(_)))));
+        assert!(matches!(rx.try_recv(), Ok((0, 40, Some(_)))));
+        assert!(rx.try_recv().is_err());
+    }
 }

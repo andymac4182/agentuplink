@@ -149,6 +149,10 @@ of them with the exits' own side of the handshakes. An exit over HTTP/3
 notices a crash only after 25 s without an answer; one over WebSocket or HTTP/2
 at once.
 
+Those times measure connections. A connected exit can still fail to answer.
+The [optional restart check](#restart-answer-deadline) measures a complete
+response from each exit separately.
+
 When 1,000 or 2,000 exits of one kind dropped at the same moment, the
 others kept their sessions.
 
@@ -349,7 +353,7 @@ so that they read nothing for 35 seconds. The relay took 79 MiB over WebSocket (
 | Rotations that prepare at once | 8 for a relay | The sockets kept for replacements | One for each 128 of `max_devices`, 8 to 256. 20,000 exits need 67 a second. |
 | Streams of public addresses | 512, 384 of them for clients | The relay's own routes | `[public] max_streams`; one for each of `max_devices` unless set. One client still gets 96. |
 | Ended sockets waiting for the relay's actor | 64. One more made the relay end **every** session: 1,000 HTTP/2 exits that dropped at once did. | Memory | A place in the queue for each socket and stream, taken before it is admitted. `max_devices` × (2 × `max_streams_per_device` + 4) + `max_pending_operations` places; past that a new one is refused, so nothing waits elsewhere. Only an ended one takes memory, 104 bytes: 8 MB when 20,000 exits with four sockets each end together, 275 MB if they also had 128 streams each. Other work goes after 64 of them. |
-| Calls at once | 128 unless set, 8,192 at most | Memory and Redis | Unchanged. Set it. |
+| Calls at once | 128 unless set, 8,192 at most | Memory and Redis | A relay cannot keep a call open to each of 20,000 exits simultaneously. A restart check probes them in groups. |
 | Wide windows | One grant for each stream, without a sum | Nothing | `http_wide_credit_mib` |
 | Connections the system holds for the relay | 1,024 | The system | 4,096, and no more than `somaxconn` |
 
@@ -421,3 +425,63 @@ JSON: `slowest_second` is the least number of answers in a whole second, and
 16 GB of memory and 20,000 open files for a process. `--hostile holds,deaf` adds
 attackers, one kind after the other. `--drop` ends one
 process with all its exits at once and checks the others.
+
+### Restart answer deadline
+
+Without `--within`, a restart keeps the connection check and sends no probe
+traffic. On Linux, start with two exits in separate processes and the
+disposable loopback Redis that the script starts. Use a matching relay and
+example. With a custom Cargo target directory, point the script at both
+binaries explicitly.
+
+```sh
+scripts/relay-fleet.py --ws 2 --per-process 1 --idle 6 \
+  --restart kill --restart-seconds 45 --within 30 \
+  --relay "${CARGO_TARGET_DIR:-target}/release/tunnel-relay" \
+  --program "${CARGO_TARGET_DIR:-target}/release/examples/relay_fleet"
+```
+
+The mixed trial uses the settings and T3 names above. Its 30-second limit
+is an acceptance criterion. It needs a fresh measurement on this revision.
+
+```sh
+scripts/relay-fleet.py --ws 1250 --h2 1250 --h3 5500 --t3 2000 --rate 700 \
+  --per-process 2750 --idle 6 --restart kill --restart-seconds 45 --within 30 \
+  --relay "${CARGO_TARGET_DIR:-target}/release/tunnel-relay" \
+  --program "${CARGO_TARGET_DIR:-target}/release/examples/relay_fleet" \
+  --settings "$(cat fleet.toml)"
+```
+
+The clock starts just before the final stop signal. Once that process has
+exited, each exit must become ready again and answer a synthetic GET on that
+session. The caller checks the status, request byte count and all 256 bytes
+of the reply. Each process has at most 48 callers. A failed call rejoins the
+back of its caller's queue. A reconnect during a call invalidates the reply.
+
+In the `restarted` line, `back_seconds` gives the first fresh readiness
+observed for 50%, 90%, 99% and 100% of exits. `answered_seconds` gives the
+same shares for complete replies. Each transport and exit index counts once.
+The check compares monotonic nanoseconds before display rounding. A reply
+exactly on the limit passes. A missing or late reply fails the command.
+`--restart-seconds` bounds observation, so late replies can still be reported.
+The sampled `exits` counters can lag these events.
+
+* `--crashes 4 --crash-seconds 3` restarts the relay four times with three
+  seconds of serving between restarts. Only the last restart arms the check.
+* With `--within`, `--log DIR` retains a snapshot in `last-*.jsonl` of each
+  exit's latest failure code and readiness, refreshed every two seconds
+  when changed. The private exits report cumulative milliseconds spent in
+  backoff (`waited`), failed attempts (`failed`) and successful attempts
+  (`joined`), plus the number of retries (`attempts`).
+* With `--calls`, `--beside RATE` runs a second sign-in of the same user
+  against the private exits with the same grants. Its results are under
+  `beside`. The main call report retains the totals and separates the first
+  request per exit (`first`) from subsequent requests (`again`).
+
+Run the short checks separately from a fleet trial.
+
+```sh
+python3 -IB -m unittest discover -s scripts -p 'test_relay_fleet*.py'
+cargo test --locked -p tunnel-test-harness --features fleet --example relay_fleet
+cargo clippy --locked -p tunnel-test-harness --all-targets --features fleet -- -D warnings
+```

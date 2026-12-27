@@ -2,7 +2,7 @@
 //!
 //! Twice: `--step files` before Redis starts, `--step catalog` after.
 
-use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
@@ -26,6 +26,7 @@ use crate::{Arguments, DOMAIN, Exit, Failure, Fleet, Kind, TENANT, exits_file};
 const ISSUER: &str = "https://issuer.fleet.test/";
 const AUDIENCE: &str = "agent-tunnel";
 const CALLER: &str = "fleet-caller";
+const OTHER: &str = "other-caller";
 /// Who vouches for the people with T3 machines.  Nobody signs in.
 const PEOPLE: &str = "https://people.fleet.test";
 /// Also what the catalog's fleet page takes.
@@ -62,10 +63,24 @@ fn server(names: &[&str]) -> Result<[String; 3], Failure> {
     Ok([ca.pem(), leaf.pem(), key.serialize_pem()])
 }
 
-fn free_port() -> Result<u16, Failure> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port())
+/// During a crash run keep listeners below Linux's usual ephemeral range.
+/// Otherwise an exit can take a relay port while the relay is down.
+fn free_port(host: Ipv4Addr, crash: bool, used: &mut BTreeSet<u16>) -> Result<u16, Failure> {
+    for _ in 0..100 {
+        let port = if crash {
+            20_000 + (Uuid::new_v4().as_u128() % 10_000) as u16
+        } else {
+            0
+        };
+        let Ok(listener) = std::net::TcpListener::bind((host, port)) else {
+            continue;
+        };
+        let port = listener.local_addr()?.port();
+        if used.insert(port) {
+            return Ok(port);
+        }
+    }
+    Err("no free port".into())
 }
 
 fn files(arguments: &Arguments) -> Result<(), Failure> {
@@ -74,6 +89,14 @@ fn files(arguments: &Arguments) -> Result<(), Failure> {
     std::fs::create_dir_all(directory.join("machines"))?;
     let write = |name: &str, text: &str| std::fs::write(directory.join(name), text);
 
+    let host: Ipv4Addr = arguments.get("host", Ipv4Addr::LOCALHOST)?;
+    if !host.is_loopback() && !host.is_private() {
+        return Err("expected a private or loopback fleet address".into());
+    }
+    let crash = arguments.get("mark", false)?;
+    let mut used = BTreeSet::new();
+    let mut port = |address| free_port(address, crash, &mut used);
+
     let [ca, chain, key] = server(&["localhost", "127.0.0.1", &format!("*.{DOMAIN}")])?;
     write("public-ca.pem", &ca)?;
     write("public.pem", &chain)?;
@@ -81,7 +104,7 @@ fn files(arguments: &Arguments) -> Result<(), Failure> {
 
     let suffix = Uuid::new_v4().simple().to_string();
     let plan = Plan {
-        redis_port: free_port()?,
+        redis_port: port(Ipv4Addr::LOCALHOST)?,
         namespace: format!("test-http-fleet-{suffix}"),
         incarnation: format!("fleet-{suffix}"),
     };
@@ -95,20 +118,27 @@ fn files(arguments: &Arguments) -> Result<(), Failure> {
         }]})
         .to_string(),
     )?;
-    let token = oidc.issue_with(
-        CALLER,
-        OidcTokenOptions {
-            expires_in: Duration::from_secs(12 * 60 * 60),
-            scope: Some("http:invoke".to_owned()),
-            ..OidcTokenOptions::default()
-        },
-    )?;
+    let sign = |subject| {
+        oidc.issue_with(
+            subject,
+            OidcTokenOptions {
+                expires_in: Duration::from_secs(12 * 60 * 60),
+                scope: Some("http:invoke".to_owned()),
+                ..OidcTokenOptions::default()
+            },
+        )
+    };
     let fleet = Fleet {
-        consumer_port: free_port()?,
-        device_port: free_port()?,
-        public_port: free_port()?,
-        origin_port: free_port()?,
-        token,
+        host,
+        consumer_port: port(host)?,
+        device_port: port(host)?,
+        public_port: port(host)?,
+        origin_port: port(Ipv4Addr::LOCALHOST)?,
+        token: sign(CALLER)?,
+        other_token: arguments
+            .get("beside", false)?
+            .then(|| sign(OTHER))
+            .transpose()?,
     };
     write("fleet.json", &serde_json::to_string(&fleet)?)?;
     write("plan.json", &serde_json::to_string(&plan)?)?;
@@ -127,14 +157,14 @@ fn files(arguments: &Arguments) -> Result<(), Failure> {
     let settings: String = arguments.get("settings", String::new())?;
     // With a name for devices the listener has to answer at any address.
     let device_ip = match arguments.get("device-host", String::new())?.as_str() {
-        "" => "127.0.0.1",
-        _ => "0.0.0.0",
+        "" => host,
+        _ => Ipv4Addr::UNSPECIFIED,
     };
     write(
         "relay.toml",
         &format!(
             r#"{settings}
-consumer_bind = "127.0.0.1:{consumer}"
+consumer_bind = "{host}:{consumer}"
 device_bind = "{device_ip}:{device}"
 device_masque = true
 oidc_issuer = "{ISSUER}"
@@ -155,7 +185,7 @@ consumer_tls_private_key = "{here}/public-key.pem"
 profiles = ["http-proxy-v1"]
 [public]
 domain = "{DOMAIN}"
-bind = "127.0.0.1:{public}"
+bind = "{host}:{public}"
 public_port = {public}
 tls_cert_chain = "{here}/public.pem"
 tls_private_key = "{here}/public-key.pem"
@@ -197,6 +227,7 @@ async fn catalog(arguments: &Arguments) -> Result<(), Failure> {
         user_id: Uuid::new_v4(),
         display_name: "Fleet caller".into(),
     };
+    let fleet = arguments.fleet()?;
     let mut first = RedisCatalog::connect_with_tls(&url, &plan.namespace, tls()).await?;
     first.configure_deployment_incarnation(&plan.incarnation)?;
     first.activate_first_deployment_incarnation().await?;
@@ -207,11 +238,15 @@ async fn catalog(arguments: &Arguments) -> Result<(), Failure> {
                 display_name: "Fleet".into(),
                 active: true,
             }],
-            identities: vec![PrincipalIdentity {
-                issuer: ISSUER.into(),
-                subject: CALLER.into(),
-                user_id: caller.user_id,
-            }],
+            // --beside uses two sign-ins of the same user with the same grants.
+            identities: std::iter::once(CALLER)
+                .chain(fleet.other_token.as_ref().map(|_| OTHER))
+                .map(|subject| PrincipalIdentity {
+                    issuer: ISSUER.into(),
+                    subject: subject.into(),
+                    user_id: caller.user_id,
+                })
+                .collect(),
             memberships: vec![MembershipRecord {
                 tenant_id,
                 user_id: caller.user_id,
@@ -236,6 +271,9 @@ async fn catalog(arguments: &Arguments) -> Result<(), Failure> {
         ..CertificateProfile::server_with_loopback_ip("localhost")
     };
     let device_host: String = arguments.get("device-host", String::new())?;
+    if fleet.host != Ipv4Addr::LOCALHOST {
+        profile.dns_names.push(fleet.host.to_string());
+    }
     if !device_host.is_empty() {
         profile.dns_names.push(device_host);
     }
