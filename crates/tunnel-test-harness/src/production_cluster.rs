@@ -6612,7 +6612,6 @@ async fn start_relay(
                     stop_accepting: None,
                     congestion: None,
                     tcp_start: Default::default(),
-                    quiet_tls: false,
                 },
                 device: AcceptedSocketOptions {
                     send_buffer_bytes: harness.device_send_buffer_bytes,
@@ -6624,7 +6623,6 @@ async fn start_relay(
                     stop_accepting: None,
                     congestion: None,
                     tcp_start: Default::default(),
-                    quiet_tls: config.device_quiet_tls,
                 },
                 consumer_upgrade_barrier,
                 consumer_peer_admission_barrier,

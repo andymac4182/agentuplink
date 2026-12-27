@@ -192,8 +192,6 @@ pub struct AcceptedSocketOptions {
     /// The default leaves every socket alone. Connections over the limit are
     /// never touched.
     pub tcp_start: TcpStart,
-    /// Keep no TLS read buffer for a connection on which nothing moves.
-    pub quiet_tls: bool,
 }
 
 /// An opt-in callback for an authenticated device connection that negotiated
@@ -208,9 +206,15 @@ pub struct AcceptedSocketOptions {
 /// admits the device to a bounded pool of its own drops the place then, as a
 /// WebSocket upgrade does, so that a fleet of connected devices leaves the
 /// listener free for handshakes.  Until then the place bounds the connection.
-pub type AuthenticatedH2 = std::sync::Arc<
+pub type AuthenticatedH2 = H2Callback<tokio_rustls::server::TlsStream<StartStream>>;
+
+/// The same handoff for a [selectable device listener](crate::DeviceTlsAcceptor).
+/// The stream variant identifies the configured TLS implementation.
+pub type DeviceH2 = H2Callback<TlsStream<StartStream>>;
+
+type H2Callback<IO> = Arc<
     dyn Fn(
-            crate::TlsStream<StartStream>,
+            IO,
             crate::TlsIdentity,
             tokio::sync::OwnedSemaphorePermit,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
@@ -316,7 +320,7 @@ pub async fn serve_with_http2_window(
     serve_with_listener_options_and_mode(
         listener,
         router,
-        config,
+        config.into(),
         cancel,
         socket_options,
         ListenerTimeouts::default(),
@@ -345,11 +349,11 @@ pub async fn serve_with_authenticated_h2(
     serve_with_listener_options_and_mode(
         listener,
         router,
-        config,
+        config.into(),
         cancel,
         socket_options,
         ListenerTimeouts::default(),
-        ListenerRouteMode::Direct(h2, Http2RequestWindow::Full.into()),
+        ListenerRouteMode::Direct(h2.map(H2Handler::Buffered), Http2RequestWindow::Full.into()),
     )
     .await
 }
@@ -374,16 +378,54 @@ pub async fn serve_with_pinned_origin(
     socket_options: AcceptedSocketOptions,
     pins: Arc<[crate::SpkiSha256]>,
 ) -> Result<(), TransportError> {
-    serve_with_listener_options_and_mode(
-        listener,
-        router,
-        config,
-        cancel,
-        socket_options,
-        ListenerTimeouts::default(),
-        ListenerRouteMode::PinnedOrigin(pins),
-    )
-    .await
+    TlsAcceptor::from(config)
+        .serve_with_pinned_origin(listener, router, cancel, socket_options, pins)
+        .await
+}
+
+impl TlsAcceptor {
+    /// Like [`serve_with_authenticated_h2`], with a [`DeviceH2`] callback
+    /// that accepts either device stream variant.
+    pub async fn serve_with_authenticated_h2(
+        self,
+        listener: TcpListener,
+        router: Router,
+        cancel: CancellationToken,
+        socket_options: AcceptedSocketOptions,
+        h2: Option<DeviceH2>,
+    ) -> Result<(), TransportError> {
+        serve_with_listener_options_and_mode(
+            listener,
+            router,
+            self,
+            cancel,
+            socket_options,
+            ListenerTimeouts::default(),
+            ListenerRouteMode::Direct(h2.map(H2Handler::Device), Http2RequestWindow::Full.into()),
+        )
+        .await
+    }
+
+    /// Apply [`serve_with_pinned_origin`]'s pin checks on this device listener.
+    pub async fn serve_with_pinned_origin(
+        self,
+        listener: TcpListener,
+        router: Router,
+        cancel: CancellationToken,
+        socket_options: AcceptedSocketOptions,
+        pins: Arc<[SpkiSha256]>,
+    ) -> Result<(), TransportError> {
+        serve_with_listener_options_and_mode(
+            listener,
+            router,
+            self,
+            cancel,
+            socket_options,
+            ListenerTimeouts::default(),
+            ListenerRouteMode::PinnedOrigin(pins),
+        )
+        .await
+    }
 }
 
 /// Serve an Axum router with explicit accepted-socket options and explicit
@@ -405,7 +447,7 @@ pub async fn serve_with_listener_options(
     serve_with_listener_options_and_mode(
         listener,
         router,
-        config,
+        config.into(),
         cancel,
         socket_options,
         timeouts,
@@ -415,15 +457,21 @@ pub async fn serve_with_listener_options(
 }
 
 #[derive(Clone)]
+enum H2Handler {
+    Buffered(AuthenticatedH2),
+    Device(DeviceH2),
+}
+
+#[derive(Clone)]
 enum ListenerRouteMode {
-    Direct(Option<AuthenticatedH2>, Http2Credit),
+    Direct(Option<H2Handler>, Http2Credit),
     PinnedOrigin(Arc<[SpkiSha256]>),
 }
 
 async fn serve_with_listener_options_and_mode(
     listener: TcpListener,
     router: Router,
-    config: Arc<rustls::ServerConfig>,
+    acceptor: TlsAcceptor,
     cancel: CancellationToken,
     socket_options: AcceptedSocketOptions,
     timeouts: ListenerTimeouts,
@@ -440,7 +488,6 @@ async fn serve_with_listener_options_and_mode(
     if let Some(turnover) = &turnover {
         turnover.validate()?;
     }
-    let acceptor = TlsAcceptor::new(config, socket_options.quiet_tls);
     let permits = Arc::new(tokio::sync::Semaphore::new(capacity.max_connections));
     let refusals = Arc::new(tokio::sync::Semaphore::new(capacity.refusal_margin));
     let second = Expected::default();
@@ -1397,13 +1444,27 @@ async fn serve_connection(
                     );
                     return Ok(());
                 };
-                let callback = async move { handler(tls_stream, identity, permit).await };
-                tokio::select! {
+                let callback = async move {
+                    match (handler, tls_stream) {
+                        (H2Handler::Buffered(serve), TlsStream::Usual(stream)) => {
+                            serve(stream, identity, permit).await;
+                        }
+                        (H2Handler::Device(serve), stream) => {
+                            serve(stream, identity, permit).await;
+                        }
+                        (H2Handler::Buffered(_), TlsStream::Quiet(_)) => {
+                            return Err(TransportError::Http(
+                                "buffered HTTP/2 callback requires tokio-rustls".into(),
+                            ));
+                        }
+                    }
+                    Ok(())
+                };
+                return tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => {}
-                    _ = callback => {}
-                }
-                return Ok(());
+                    _ = cancel.cancelled() => Ok(()),
+                    result = callback => result,
+                };
             }
             let credit = credit.connection(tls_stream.get_ref().1.alpn_protocol());
             serve_authenticated_io(
@@ -2417,7 +2478,6 @@ mod tests {
                 stop_accepting: None,
                 congestion: None,
                 tcp_start: TcpStart::default(),
-                quiet_tls: false,
             },
         ));
 
@@ -2474,7 +2534,6 @@ mod tests {
                 stop_accepting: None,
                 congestion: None,
                 tcp_start: TcpStart::default(),
-                quiet_tls: false,
             },
         ));
 
@@ -2543,7 +2602,6 @@ mod tests {
                 stop_accepting: None,
                 congestion: None,
                 tcp_start: TcpStart::default(),
-                quiet_tls: false,
             },
         ));
 
@@ -2613,7 +2671,6 @@ mod tests {
                 stop_accepting: None,
                 congestion: None,
                 tcp_start: TcpStart::default(),
-                quiet_tls: false,
             },
         ));
 

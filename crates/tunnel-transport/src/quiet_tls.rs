@@ -95,7 +95,7 @@ enum Then<'a> {
 
 /// Accepts TLS connections for one listener, all of one kind.
 #[derive(Clone)]
-pub(crate) struct TlsAcceptor {
+pub struct TlsAcceptor {
     config: Arc<ServerConfig>,
     quiet: bool,
 }
@@ -107,7 +107,9 @@ impl From<Arc<ServerConfig>> for TlsAcceptor {
 }
 
 impl TlsAcceptor {
-    pub(crate) fn new(config: Arc<ServerConfig>, quiet: bool) -> Self {
+    /// Choose the unbuffered path only for an explicitly opted-in device
+    /// listener. Converting a server configuration with `From` keeps tokio-rustls.
+    pub fn new(config: Arc<ServerConfig>, quiet: bool) -> Self {
         Self { config, quiet }
     }
 

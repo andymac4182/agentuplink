@@ -106,8 +106,8 @@ exactly once. Separately, put one valid record before a one-shot socket
 reset. The caller must receive all plaintext, including any buffered tail,
 then the reset exactly once.
 
-Run the two regressions first, then all quiet TLS unit tests. The transport
-tests need neither Redis nor a relay process. Record results in
+Run the two regressions first, then all [quiet TLS unit tests](../crates/tunnel-transport/src/quiet_tls_tests.rs).
+The transport tests need neither Redis nor a relay process. Record results in
 [the idle tracker](tasks.md#idle-connections-on-the-relay).
 
 ```sh
@@ -115,16 +115,31 @@ cargo test --locked -j 1 -p tunnel-transport --lib -- --test-threads=1 parked_re
 cargo test --locked -j 1 -p tunnel-transport --lib quiet_tls:: -- --test-threads=1
 ```
 
-Check relay wiring and the harness separately when the larger build can run.
+The [HTTP/2 handoff fixture](../crates/tunnel-transport/tests/quiet_tls_listener.rs)
+uses a complete `AcceptedSocketOptions` literal and the original
+`AuthenticatedH2` parameter type, `tokio_rustls::server::TlsStream<StartStream>`.
+On loopback it checks the device identity and negotiated `h2` ALPN. The
+separate `DeviceTlsAcceptor` entry point hands `DeviceH2` a buffered stream
+for `false` and an unbuffered stream for `true`. The [pinned origin
+fixture](../crates/tunnel-transport/tests/origin_pinning.rs) also checks the
+HTTP/1.1 response and origin marker with each TLS implementation.
+
+```sh
+cargo test --locked -j 1 -p tunnel-transport --test quiet_tls_listener -- --test-threads=1
+cargo test --locked -j 1 -p tunnel-transport --test quiet_tls_listener --test origin_pinning -- --test-threads=1
+cargo clippy --locked -j 1 -p tunnel-transport --all-targets -- -D warnings
+```
+
+Check [relay configuration](../crates/tunnel-relay/src/config.rs) and the
+harness separately when the larger build can run.
 
 ```sh
 cargo test --locked -p tunnel-relay --lib device_quiet_tls_
 cargo clippy --locked --all-targets -p tunnel-transport -p tunnel-relay -p tunnel-test-harness -- -D warnings
 ```
 
-[Configuration checks](../crates/tunnel-relay/src/config.rs) and
-[in-memory TLS checks](../crates/tunnel-transport/src/quiet_tls_tests.rs)
-do not establish device authentication or socket acceptance. Repeat the
+The handoff covers TLS negotiation through the callback. Full relay sessions,
+HTTP/2 frames and rotation still need separate acceptance. Repeat the
 locked workspace checks, M1, M2, MASQUE and M7 acceptance with dedicated
 loopback Redis. Record which runs actually enable the setting. Include
 WebSocket and HTTP/2 device traffic, refusal, close, rotation and stalled

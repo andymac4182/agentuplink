@@ -2397,7 +2397,6 @@ impl ServeConfig {
                 congestion: self.device_tcp_congestion.kernel_name(),
                 strangers_make_room: true,
                 tcp_start: TcpStart::new(self.device_tcp_slow_start),
-                quiet_tls: self.device_quiet_tls,
                 ..tunnel_transport::AcceptedSocketOptions::default()
             },
             http_forward: self
@@ -2452,13 +2451,17 @@ impl ServeConfig {
         let listener_options = self
             .listener_options()
             .map_err(|error| crate::RelayError::Config(error.to_string()))?;
-        crate::Relay::start_with_listener_options(
+        crate::Relay::start_inner(
             options,
             catalog,
-            consumer_listener,
-            device_listener,
-            consumer_tls,
-            device_tls,
+            crate::actor::PublicListeners::Sockets {
+                consumer_listener,
+                device_listener,
+                consumer_tls,
+                device_tls,
+                device_quiet_tls: self.device_quiet_tls,
+            },
+            None,
             listener_options,
         )
         .await
@@ -2542,15 +2545,17 @@ impl ServeConfig {
         options.rotation = self.rotation.clone();
         options.device_follow_network = self.device_follow_network;
         options.cluster = self.cluster.clone();
-        crate::Relay::start_with_peer_and_listener_options(
+        crate::Relay::start_inner(
             options,
             catalog,
-            consumer_listener,
-            device_listener,
-            consumer_tls,
-            device_tls,
-            peer,
-            peer_runtime,
+            crate::actor::PublicListeners::Sockets {
+                consumer_listener,
+                device_listener,
+                consumer_tls,
+                device_tls,
+                device_quiet_tls: self.device_quiet_tls,
+            },
+            Some((peer, peer_runtime)),
             listener_options,
         )
         .await
@@ -3237,9 +3242,7 @@ consumer_tls_private_key = "consumer-key.pem"
             ("device_quiet_tls = true", true),
         ] {
             let config = ServeConfig::parse(&format!("{setting}\n{}", valid_toml())).unwrap();
-            let options = config.listener_options().unwrap();
-            assert_eq!(options.device.quiet_tls, enabled);
-            assert!(!options.consumer.quiet_tls);
+            assert_eq!(config.device_quiet_tls, enabled);
         }
         let invalid = format!("device_quiet_tls = 1\n{}", valid_toml());
         assert!(ServeConfig::parse(&invalid).is_err());
