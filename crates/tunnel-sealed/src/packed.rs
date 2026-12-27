@@ -127,8 +127,10 @@ fn length(headers: &HeaderMap) -> Option<u64> {
 }
 
 /// Whether a body with these headers, to or from `path`, is better packed.
-fn is_worth_it(path: &str, headers: &HeaderMap) -> bool {
-    length(headers).is_none_or(|length| length >= SHORTEST)
+fn is_worth_it(path: &str, headers: &HeaderMap, exact: Option<u64>) -> bool {
+    length(headers)
+        .or(exact)
+        .is_none_or(|length| length >= SHORTEST)
         && !headers.contains_key(header::CONTENT_ENCODING)
         && !private_head(headers)
         && !is_packed_type(headers)
@@ -145,12 +147,12 @@ pub(crate) fn packs_answer(
     *asked != Method::HEAD
         && status != StatusCode::NO_CONTENT
         && status != StatusCode::NOT_MODIFIED
-        && is_worth_it(path, headers)
+        && is_worth_it(path, headers, None)
 }
 
 /// Whether to pack what a request for `path` brings.
-pub(crate) fn packs_request(path: &str, headers: &HeaderMap) -> bool {
-    is_worth_it(path, headers)
+pub(crate) fn packs_request(path: &str, headers: &HeaderMap, exact: Option<u64>) -> bool {
+    is_worth_it(path, headers, exact)
 }
 
 /// Say that the body is packed.
@@ -649,6 +651,20 @@ mod tests {
             whole += piece.len();
         }
         assert_eq!(whole, 64 << 20);
+    }
+
+    #[test]
+    fn a_request_can_have_a_declared_length_an_exact_hint_or_neither() {
+        let mut headers = HeaderMap::new();
+        assert!(packs_request("/", &headers, None));
+        assert!(!packs_request("/", &headers, Some(511)));
+        assert!(packs_request("/", &headers, Some(512)));
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("511"));
+        assert!(!packs_request("/", &headers, None));
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("512"));
+        assert!(packs_request("/", &headers, None));
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
+        assert!(!packs_request("/", &headers, Some(512)));
     }
 
     #[test]

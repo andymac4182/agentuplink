@@ -1207,6 +1207,7 @@ Measure peak resident memory, queue high-water marks, end-to-end latency, fairne
 ```sh
 cargo test --locked -p tunnel-sealed --lib tests::flow:: -- --test-threads=1
 cargo test --locked -p tunnel-sealed --lib tests::smaller::
+cargo test --locked -p tunnel-sealed --lib packed::tests::
 cargo test --locked -p tunnel-http-bridge --test body_zstd a_websocket_is_never_compressed_and_never_held_back
 cargo clippy --locked -p tunnel-sealed --all-targets -- -D warnings
 ```
@@ -1230,6 +1231,9 @@ On resume, compare every byte and require EOF. On cancellation, require the
 producer to drop early and another request to use the app's only service
 slot on the same sealed connection. Separate tests check the outer upgrade,
 inner HTTP compression and inner WebSocket extension and frame forwarding.
+On a warm connection, a fixed POST without a Content-Length header must
+stay plain at 511 bytes and compress at 512 bytes for repetitive text. In
+both cases the service must receive the original length and bytes.
 The [HTTP bridge test](../crates/tunnel-http-bridge/tests/body_zstd.rs)
 checks the proxy's record kinds separately. These checks need no Redis or
 deployed relay. Track execution in [E2EE-FLOW](tasks.md#end-to-end-encryption).

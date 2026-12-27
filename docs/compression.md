@@ -149,7 +149,10 @@ for WebSockets.
 
 Inside that connection, each end advertises whether it can unpack HTTP
 bodies. The sender can [pack an eligible body](../crates/tunnel-sealed/src/packed.rs)
-as a separate zstd frame before encryption. An older peer that omits this
-capability receives plain bodies. An inner WebSocket keeps the extensions
+as a separate zstd frame before encryption. For uploads the app checks
+Content-Length or, if absent, the body's exact size hint. Known lengths
+under 512 bytes stay plain. An unknown length does not require buffering
+the stream to decide. An older peer that omits this capability receives
+plain bodies. An inner WebSocket keeps the extensions
 its own endpoints negotiate, such as `permessage-deflate`. The machine
 passes those frames through unchanged. See the [loopback checks](testing.md#sealed-http2-flow-control).

@@ -213,18 +213,18 @@ impl Connection {
             Some(Answer::Welcome { zstd: true, .. })
         );
         let (mut head, mut body) = request.into_parts();
-        if unpacks
-            && head.method != http::Method::CONNECT
-            && !body.is_end_stream()
-            && packed::packs_request(head.uri.path(), &head.headers)
-        {
-            // Said now, because it would be gone after.
-            if let Some(length) = body.size_hint().exact() {
-                head.headers
-                    .insert(http::header::CONTENT_LENGTH, length.into());
+        if unpacks && head.method != http::Method::CONNECT && !body.is_end_stream() {
+            // Hyper has not yet supplied Content-Length for a fixed body.
+            let exact = body.size_hint().exact();
+            if packed::packs_request(head.uri.path(), &head.headers, exact) {
+                // Preserve the original length before packing hides it.
+                if let Some(length) = exact {
+                    head.headers
+                        .insert(http::header::CONTENT_LENGTH, length.into());
+                }
+                packed::mark(&mut head.headers);
+                body = Pack::new(body)?.map_err(io::Error::other).boxed();
             }
-            packed::mark(&mut head.headers);
-            body = Pack::new(body)?.map_err(io::Error::other).boxed();
         }
         self.http.ready().await.map_err(io::Error::other)?;
         let answer = self.http.send_request(Request::from_parts(head, body));

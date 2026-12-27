@@ -378,6 +378,40 @@ async fn cancelling_a_blocked_upload_releases_the_service_slot() {
 }
 
 #[tokio::test]
+async fn a_fixed_upload_without_a_length_header_observes_the_zstd_cutoff() {
+    timeout(LIMIT, async {
+        let mut session = Session::open(16).await;
+        for length in [511, 512] {
+            // Repetition makes compression unmistakable on either side of
+            // the cutoff. Only the body's exact size hint gives its length.
+            let text = "x".repeat(length);
+            let request = Request::post(format!("https://{HOST}/fixed"))
+                .body(body(&text))
+                .unwrap();
+            let before = session.up.borrow().bytes;
+            let (request, reply, answer) = session.start(request).await;
+            assert_eq!(
+                request.headers()[header::CONTENT_LENGTH],
+                length.to_string().as_str()
+            );
+            let got = request.into_body().collect().await.unwrap().to_bytes();
+            assert!(got == text.as_bytes());
+            let carried = session.up.borrow().bytes - before;
+            assert_eq!(
+                carried < length,
+                length == 512,
+                "{length} body bytes, {carried} on the carrier"
+            );
+            reply.send(Response::new(body("pong"))).unwrap();
+            check_reply(answer).await;
+        }
+        session.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn only_the_inner_http_bodies_are_compressed() {
     timeout(LIMIT, async {
         let mut session = Session::open(16).await;
