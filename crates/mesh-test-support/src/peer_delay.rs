@@ -15,6 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// What the system may hold of the packets that come together.
+const BUFFER: usize = 2 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Profile {
     Delay(u64),
@@ -116,6 +119,11 @@ pub fn start(ingress: SocketAddr, owner: SocketAddr, rtt_ms: u64) -> PeerDelay {
 pub fn start_profile(ingress: SocketAddr, owner: SocketAddr, profile: Profile) -> PeerDelay {
     assert!(ingress.ip().is_loopback() && ingress.ip() == owner.ip() && ingress != owner);
     let socket = UdpSocket::bind(SocketAddr::new(owner.ip(), 0)).unwrap();
+    // A burst that finds no room here is lost, and no profile asked for that.
+    // Windows gives a socket 64 KiB.
+    let options = socket2::SockRef::from(&socket);
+    options.set_recv_buffer_size(BUFFER).unwrap();
+    options.set_send_buffer_size(BUFFER).unwrap();
     socket.set_nonblocking(true).unwrap();
     let address = socket.local_addr().unwrap();
     let stopped = Arc::new(AtomicBool::new(false));
