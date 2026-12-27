@@ -21,13 +21,13 @@ use std::{
 
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use tokio::{
-    sync::{Semaphore, watch},
+    sync::Semaphore,
     time::{Instant, sleep},
 };
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ClientConnection, ClientConnectionPhase, Dialed, PERMITS_TO_TRY, PeerCarrier, PeerClient,
+    ClientConnection, ClientConnectionEvents, Dialed, PERMITS_TO_TRY, PeerCarrier, PeerClient,
     PeerConnectionHandle, PeerDestination, PeerPoolShared, PeerTransportError, PeerTransportLimits,
     PoolCommand, tcp::TcpDialer,
 };
@@ -62,7 +62,7 @@ pub(super) struct Reached {
     pub(super) carrier: usize,
     pub(super) dialed: Dialed,
     pub(super) cancel: CancellationToken,
-    pub(super) phase: watch::Sender<ClientConnectionPhase>,
+    pub(super) phase: Arc<ClientConnectionEvents>,
     pub(super) stream_permits: Arc<Semaphore>,
     pub(super) last_look: LastLook,
 }

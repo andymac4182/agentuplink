@@ -1611,11 +1611,148 @@ mod tests {
         (identity, pins)
     }
 
+    /// A remote GOAWAY is observable without EOF while stream 1 remains open.
+    /// Exercise the first-probe path and the driver's pending-poll path.
+    #[tokio::test]
+    async fn queued_h2_appears_before_or_after_a_pending_goaway() {
+        tokio::time::timeout(Duration::from_secs(3), check_queued_h2_goaway())
+            .await
+            .expect("pending H2 GOAWAY did not complete");
+    }
+
+    async fn check_queued_h2_goaway() {
+        use super::super::{ClientConnection, PeerLink, RequestSender, observe_h2_goaway};
+        use std::task::{Wake, Waker};
+        use tokio::sync::{Semaphore, mpsc};
+
+        #[derive(Default)]
+        struct Wakes(AtomicUsize);
+
+        impl Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        impl Wakes {
+            fn pair() -> (Arc<Self>, Waker) {
+                let target = Arc::new(Self::default());
+                let waker = Waker::from(target.clone());
+                (target, waker)
+            }
+
+            fn count(&self) -> usize {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+
+        for before in [true, false] {
+            let (identity, pin_provider) = peer();
+            let (near, mut far) = tokio::io::duplex(8192);
+            let (mut sender, driver) = h2::client::handshake(near).await.unwrap();
+            let (joins, _requests) = mpsc::channel(1);
+            let connection_permits = Arc::new(Semaphore::new(1));
+            let c = ClientConnection {
+                incarnation: 1,
+                destination: PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test"),
+                identity,
+                pin_provider,
+                connection: PeerLink::Tcp(TcpLink::new(Heard::new())),
+                sender: RequestSender::Http2 {
+                    sender: sender.clone(),
+                    largest: 16384,
+                },
+                joins,
+                stream_permits: Arc::new(Semaphore::new(1)),
+                uses: Arc::default(),
+                handles: Arc::default(),
+                connection_bytes: Arc::default(),
+                limits: PeerTransportLimits {
+                    max_streams_per_connection: 1,
+                    ..PeerTransportLimits::default()
+                },
+                cancel: CancellationToken::new(),
+                phase: Arc::default(),
+                last_look: LastLook::default(),
+                local_generation: 0,
+                carrier: 0,
+                runs_over: PeerCarrier::Http2,
+                _connection_permit: connection_permits.clone().try_acquire_owned().unwrap(),
+            };
+            let mut probe = sender.clone();
+            let phase = c.phase.clone();
+            let mut driver = Box::pin(driver);
+            let mut driver = Box::pin(std::future::poll_fn(move |cx| {
+                let result = driver.as_mut().poll(cx);
+                if result.is_pending() && phase.waiting_h2.load(Ordering::Relaxed) != 0 {
+                    observe_h2_goaway(&mut probe, &phase);
+                }
+                result
+            }));
+            let (driver_wakes, driver_waker) = Wakes::pair();
+            let (first_wakes, first_waker) = Wakes::pair();
+            let (follower_wakes, follower_waker) = Wakes::pair();
+            let mut cx = Context::from_waker(&driver_waker);
+            let mut follower_cx = Context::from_waker(&follower_waker);
+            far.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+            assert!(driver.as_mut().poll(&mut cx).is_pending());
+            assert!(matches!(sender.poll_ready(&mut cx), Poll::Ready(Ok(()))));
+            let _open = sender
+                .send_request(Request::get("https://peer/").body(()).unwrap(), false)
+                .unwrap();
+            assert!(driver.as_mut().poll(&mut cx).is_pending());
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let held = c.stream_permits.clone().try_acquire_owned().unwrap();
+            let mut follower = Box::pin(c.acquire_stream_permit_until(deadline));
+            if !before {
+                let mut first = Box::pin(c.acquire_stream_permit_until(deadline));
+                let mut first_cx = Context::from_waker(&first_waker);
+                assert!(first.as_mut().poll(&mut first_cx).is_pending());
+                assert!(follower.as_mut().poll(&mut follower_cx).is_pending());
+                drop(first);
+                assert_eq!(c.phase.waiting_h2.load(Ordering::Relaxed), 1);
+            }
+            let prior_driver_wakes = driver_wakes.count();
+            assert_eq!(first_wakes.count(), 0);
+            assert_eq!(follower_wakes.count(), 0);
+            // NO_ERROR with last stream 1. Do not finish the open request.
+            far.write_all(&[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            assert!(driver_wakes.count() > prior_driver_wakes);
+            assert!(driver.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(c.phase().remote_goaway(), !before);
+            // Verify delivery before the next poll could discover the flag.
+            assert_eq!(first_wakes.count(), 0, "cancelled head was woken");
+            assert_eq!(
+                follower_wakes.count() > 0,
+                !before,
+                "wrong GOAWAY recipient"
+            );
+            assert!(matches!(
+                follower.as_mut().poll(&mut follower_cx),
+                Poll::Ready(Err(PeerTransportError::GoAway))
+            ));
+            drop(follower);
+            assert!(c.phase().remote_goaway());
+            assert_eq!(c.phase.waiting_h2.load(Ordering::Relaxed), 0);
+            assert_eq!(c.stream_permits.available_permits(), 0);
+            assert!(!c.cancel.is_cancelled());
+            assert_eq!(Arc::strong_count(&c.phase), 2);
+            drop(driver);
+            assert_eq!(Arc::strong_count(&c.phase), 1);
+            drop(held);
+            assert_eq!(c.stream_permits.available_permits(), 1);
+            drop(c);
+            assert_eq!(connection_permits.available_permits(), 1);
+        }
+    }
+
     #[tokio::test]
     async fn dial_pool_checks_silence_on_the_requested_link_after_primary_lookup() {
         use super::super::{
-            Checkout, ClientConnection, ClientConnectionPhase, DialSlot, PeerLink, PeerPool,
-            PoolCommand, RequestSender, choice,
+            Checkout, ClientConnection, DialSlot, PeerLink, PeerPool, PoolCommand, RequestSender,
+            choice,
         };
         use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
@@ -1657,7 +1794,7 @@ mod tests {
                 connection_bytes: Arc::default(),
                 limits: limits.clone(),
                 cancel: CancellationToken::new(),
-                phase: watch::Sender::new(ClientConnectionPhase::Live),
+                phase: Arc::default(),
                 last_look: LastLook::default(),
                 local_generation: 0,
                 carrier: 0,

@@ -1063,7 +1063,26 @@ async fn a_peer_that_stops_at_once_is_not_a_failure_of_the_network() -> TestResu
 /// place from a stream its caller still owns. Stop from another task so the
 /// stop itself cannot cause the parked open to be polled again.
 async fn queued_checkout_on_stop(carrier: PeerCarrier, planned: bool) -> TestResult {
+    // One bound for setup, every waiter, the held stream and shutdown.
+    timeout(
+        Duration::from_secs(4),
+        check_queued_checkout(carrier, planned),
+    )
+    .await
+    .map_err(|_| format!("{carrier} planned={planned} checkout did not complete"))?
+}
+
+async fn check_queued_checkout(carrier: PeerCarrier, planned: bool) -> TestResult {
+    use std::task::{Context, Wake, Waker};
     use tunnel_transport::{PeerOpenProgress, PeerTransportOpenStage};
+
+    struct Ready(Notify);
+
+    impl Wake for Ready {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
 
     let pki = Pki::new();
     let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
@@ -1088,15 +1107,37 @@ async fn queued_checkout_on_stop(carrier: PeerCarrier, planned: bool) -> TestRes
         Err(PeerTransportError::Capacity)
     ));
     let mut waiting = tokio::task::JoinSet::new();
-    for _ in 0..2 {
+    // Cross two complete 32-entry Tokio wake lists on each carrier.
+    for _ in 0..65 {
+        // Poll and then discard an extra open at each queue position.
+        // Each dropped waiter has registered for both GOAWAY and a slot.
+        {
+            let progress = PeerOpenProgress::new();
+            let cancelled = handle.open_with_progress(post("/count"), &progress);
+            tokio::pin!(cancelled);
+            assert!(futures_util::poll!(&mut cancelled).is_pending());
+            assert_eq!(
+                progress.stage(),
+                PeerTransportOpenStage::StreamPermitCheckout
+            );
+        }
         let handle = handle.clone();
         let (ready, parked) = tokio::sync::oneshot::channel();
         waiting.spawn(async move {
             let progress = PeerOpenProgress::new();
             let open = handle.open_with_progress(post("/count"), &progress);
             tokio::pin!(open);
-            assert!(futures_util::poll!(&mut open).is_pending());
+            // A task wake from setup or shutdown must never stand in for
+            // this particular checkout's own terminal wake.
+            let signal = Arc::new(Ready(Notify::new()));
+            let waker = Waker::from(signal.clone());
+            assert!(
+                open.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
             ready.send(()).expect("waiting for the parked open");
+            signal.0.notified().await;
             let error = open.await.err().expect("the peer is closing");
             assert_eq!(
                 progress.stage(),

@@ -1083,7 +1083,7 @@ struct ConnectionIdleEviction {
     stream_permits: Arc<Semaphore>,
     max_streams: usize,
     idle_timeout: Duration,
-    phase: watch::Sender<ClientConnectionPhase>,
+    phase: Arc<ClientConnectionEvents>,
 }
 
 /// One observation of an unused connection: its use counter and when it was
@@ -1973,7 +1973,7 @@ struct ClientConnection {
     /// Where this connection is in its life; see [`ClientConnectionPhase`].
     /// A peer-observed GOAWAY is kept apart from `cancel` so existing
     /// streams stay alive until their leases are returned.
-    phase: watch::Sender<ClientConnectionPhase>,
+    phase: Arc<ClientConnectionEvents>,
     /// Whether the peer acknowledges nothing at the moment
     /// ([`crate::peer_silence`]).
     last_look: LastLook,
@@ -2097,72 +2097,6 @@ enum ClientConnectionEvent {
 }
 
 impl ClientConnectionPhase {
-    /// The next phase, or `None` when `event` changes nothing.
-    ///
-    /// The phases only advance.  A repeated event is absorbed; a shutdown
-    /// never demotes an identity retirement, so the typed cause is kept; and
-    /// a retirement arriving after a shutdown takes the cause over, as the
-    /// retirement is what the connection's streams then report.
-    fn on_event(self, event: ClientConnectionEvent) -> Option<Self> {
-        use ClientConnectionEvent as Event;
-        let next = match (self, event) {
-            (Self::Live, Event::RemoteGoAway) => Self::RemoteGoAway,
-            (Self::RemoteGoAway, Event::RemoteGoAway) => return None,
-            (
-                Self::Closed {
-                    cause,
-                    remote_goaway: false,
-                },
-                Event::RemoteGoAway,
-            ) => Self::Closed {
-                cause,
-                remote_goaway: true,
-            },
-            (
-                Self::Closed {
-                    remote_goaway: true,
-                    ..
-                },
-                Event::RemoteGoAway,
-            ) => return None,
-            (Self::Live, Event::Shutdown) => Self::Closed {
-                cause: LocalCloseCause::Shutdown,
-                remote_goaway: false,
-            },
-            (Self::RemoteGoAway, Event::Shutdown) => Self::Closed {
-                cause: LocalCloseCause::Shutdown,
-                remote_goaway: true,
-            },
-            (Self::Closed { .. }, Event::Shutdown) => return None,
-            (Self::Live, Event::IdentityRetired) => Self::Closed {
-                cause: LocalCloseCause::IdentityRetired,
-                remote_goaway: false,
-            },
-            (Self::RemoteGoAway, Event::IdentityRetired) => Self::Closed {
-                cause: LocalCloseCause::IdentityRetired,
-                remote_goaway: true,
-            },
-            (
-                Self::Closed {
-                    cause: LocalCloseCause::Shutdown,
-                    remote_goaway,
-                },
-                Event::IdentityRetired,
-            ) => Self::Closed {
-                cause: LocalCloseCause::IdentityRetired,
-                remote_goaway,
-            },
-            (
-                Self::Closed {
-                    cause: LocalCloseCause::IdentityRetired,
-                    ..
-                },
-                Event::IdentityRetired,
-            ) => return None,
-        };
-        Some(next)
-    }
-
     /// Whether a peer GOAWAY has been observed on this connection.
     fn remote_goaway(self) -> bool {
         matches!(
@@ -2187,19 +2121,90 @@ impl ClientConnectionPhase {
     }
 }
 
-/// Apply `event` to a connection's published phase.  This is the only place
-/// the phase changes; it returns whether it did.
+/// Events only accumulate. Retirement includes local shutdown, so a
+/// later ordinary shutdown cannot erase it. Remote GOAWAY is independent.
+#[derive(Default)]
+struct ClientConnectionEvents {
+    flags: AtomicU8,
+    goaway: tokio::sync::Notify,
+    waiting_h2: AtomicUsize,
+}
+
+impl ClientConnectionEvents {
+    const GOAWAY: u8 = 1;
+    const SHUTDOWN: u8 = 2;
+    const RETIRED: u8 = 4;
+
+    fn current(&self) -> ClientConnectionPhase {
+        let flags = self.flags.load(Ordering::Acquire);
+        let remote_goaway = flags & Self::GOAWAY != 0;
+        if flags & Self::SHUTDOWN != 0 {
+            let cause = if flags & Self::RETIRED != 0 {
+                LocalCloseCause::IdentityRetired
+            } else {
+                LocalCloseCause::Shutdown
+            };
+            ClientConnectionPhase::Closed {
+                cause,
+                remote_goaway,
+            }
+        } else if remote_goaway {
+            ClientConnectionPhase::RemoteGoAway
+        } else {
+            ClientConnectionPhase::Live
+        }
+    }
+
+    fn register_h2_wait(&self) -> WaitingH2<'_> {
+        self.waiting_h2.fetch_add(1, Ordering::Relaxed);
+        WaitingH2(&self.waiting_h2)
+    }
+}
+
+/// The H2 driver only needs to inspect its sender while checkouts wait.
+struct WaitingH2<'a>(&'a AtomicUsize);
+
+impl Drop for WaitingH2<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn publish_client_connection_event(
-    phase: &watch::Sender<ClientConnectionPhase>,
+    phase: &ClientConnectionEvents,
     event: ClientConnectionEvent,
 ) -> bool {
-    phase.send_if_modified(|phase| match phase.on_event(event) {
-        Some(next) => {
-            *phase = next;
-            true
-        }
-        None => false,
-    })
+    use ClientConnectionEvents as Events;
+    let mask = match event {
+        ClientConnectionEvent::RemoteGoAway => Events::GOAWAY,
+        ClientConnectionEvent::Shutdown => Events::SHUTDOWN,
+        ClientConnectionEvent::IdentityRetired => Events::SHUTDOWN | Events::RETIRED,
+    };
+    let old = phase.flags.fetch_or(mask, Ordering::AcqRel);
+    if old & mask == mask {
+        return false;
+    }
+    if event == ClientConnectionEvent::RemoteGoAway {
+        phase.goaway.notify_waiters();
+    }
+    true
+}
+
+/// A stop can arrive between polling the stop future and the checkout
+/// in one poll. Local close publishes the phase before cancelling the
+/// token. A token can also be cancelled independently of the phase.
+fn after_stream_wait(
+    phase: ClientConnectionPhase,
+    cancel: &CancellationToken,
+    result: Result<OwnedSemaphorePermit, PeerTransportError>,
+) -> Result<OwnedSemaphorePermit, PeerTransportError> {
+    if matches!(phase, ClientConnectionPhase::Closed { .. }) || cancel.is_cancelled() {
+        Err(PeerTransportError::Cancelled)
+    } else if phase.remote_goaway() && matches!(result, Ok(_) | Err(PeerTransportError::Capacity)) {
+        Err(PeerTransportError::GoAway)
+    } else {
+        result
+    }
 }
 
 /// Inspect a dedicated HTTP/2 sender that never dispatches requests. It
@@ -2213,10 +2218,7 @@ fn h2_open_error(sender: &mut h2::client::SendRequest<Bytes>) -> Option<h2::Erro
     }
 }
 
-fn observe_h2_goaway(
-    sender: &mut h2::client::SendRequest<Bytes>,
-    phase: &watch::Sender<ClientConnectionPhase>,
-) {
+fn observe_h2_goaway(sender: &mut h2::client::SendRequest<Bytes>, phase: &ClientConnectionEvents) {
     if let Some(error) = h2_open_error(sender)
         && error.is_go_away()
         && matches!(wire::classify_h2_error(&error), PeerTransportError::GoAway)
@@ -2226,10 +2228,12 @@ fn observe_h2_goaway(
 }
 
 /// Resolve once a peer GOAWAY has been observed on the connection.
-async fn remote_goaway_observed(phase: &mut watch::Receiver<ClientConnectionPhase>) {
-    if phase.wait_for(|phase| phase.remote_goaway()).await.is_err() {
-        // Every publisher is gone, so no GOAWAY can be published any more.
-        std::future::pending::<()>().await;
+async fn remote_goaway_observed(phase: &ClientConnectionEvents) {
+    // An announcement after this creation wakes the Notified even if
+    // it has not yet been polled. Earlier announcements set the bit.
+    let announced = phase.goaway.notified();
+    if !phase.current().remote_goaway() {
+        announced.await;
     }
 }
 
@@ -2335,7 +2339,7 @@ pub const LOCAL_IDENTITY_RETIRED_REASON: &[u8] = b"local identity retired";
 
 impl ClientConnection {
     fn phase(&self) -> ClientConnectionPhase {
-        *self.phase.borrow()
+        self.phase.current()
     }
 
     /// Apply `event` to this connection.  Closing it, for either cause, also
@@ -2449,38 +2453,55 @@ impl ClientConnection {
         if self.cancel.is_cancelled() {
             return Err(PeerTransportError::Cancelled);
         }
-        mesh_transport::flow::acquire_stream_before(
+        let mut queued = false;
+        let result = mesh_transport::flow::acquire_stream_before(
             &self.stream_permits,
             deadline,
-            || async {
-                // Only queued requests subscribe. Check the current value
-                // as well as later changes to cover a raced announcement.
-                let mut phase = self.phase.subscribe();
-                if let RequestSender::Http2 { sender, .. } = &self.sender {
-                    // Subscribe before taking the h2 state lock. Either we
-                    // see the GOAWAY here, or the driver sees a receiver
-                    // after processing it under that same lock.
-                    observe_h2_goaway(&mut sender.clone(), &self.phase);
-                }
-                tokio::select! {
-                    biased;
-                    () = self.cancel.cancelled() => PeerTransportError::Cancelled,
-                    () = remote_goaway_observed(&mut phase) => PeerTransportError::GoAway,
-                    _ = self.connection.closed() => {
-                        // Local shutdown can race the first branch.
-                        if self.cancel.is_cancelled() {
-                            PeerTransportError::Cancelled
-                        } else if self.phase().remote_goaway() {
-                            PeerTransportError::GoAway
-                        } else {
-                            PeerTransportError::Quic("peer connection is closed".to_owned())
+            || {
+                queued = true;
+                async {
+                    let _waiting = match &self.sender {
+                        RequestSender::Http2 { sender, .. } => {
+                            // Register before checking h2. A GOAWAY is either
+                            // already recorded or the driver sees this waiter
+                            // after processing the frame under that same lock.
+                            let waiting = self.phase.register_h2_wait();
+                            observe_h2_goaway(&mut sender.clone(), &self.phase);
+                            Some(waiting)
+                        }
+                        RequestSender::Http3 { .. } => None,
+                    };
+                    tokio::select! {
+                        biased;
+                        () = self.cancel.cancelled() => PeerTransportError::Cancelled,
+                        () = remote_goaway_observed(&self.phase) => PeerTransportError::GoAway,
+                        _ = self.connection.closed() => {
+                            // Local shutdown can race the first branch.
+                            if self.cancel.is_cancelled() {
+                                PeerTransportError::Cancelled
+                            } else if self.phase().remote_goaway() {
+                                PeerTransportError::GoAway
+                            } else {
+                                PeerTransportError::Quic("peer connection is closed".to_owned())
+                            }
                         }
                     }
                 }
             },
             || PeerTransportError::Capacity,
         )
-        .await
+        .await;
+        if queued {
+            return after_stream_wait(self.phase(), &self.cancel, result);
+        }
+        let permit = result?;
+        // The initial token check already ran in this poll. Recheck only
+        // the phase for a shutdown or GOAWAY racing the immediate grant.
+        match self.phase() {
+            ClientConnectionPhase::Live => Ok(permit),
+            ClientConnectionPhase::RemoteGoAway => Err(PeerTransportError::GoAway),
+            ClientConnectionPhase::Closed { .. } => Err(PeerTransportError::Cancelled),
+        }
     }
 
     async fn open(
@@ -4599,7 +4620,7 @@ impl PeerClient {
         carrier: usize,
     ) -> Result<choice::Reached, PeerTransportError> {
         let cancel = self.cancel.child_token();
-        let phase = watch::Sender::new(ClientConnectionPhase::Live);
+        let phase = Arc::new(ClientConnectionEvents::default());
         let stream_permits = Arc::new(Semaphore::new(self.limits.max_streams_per_connection));
         let last_look = LastLook::default();
         let dialed = match &self.dialers[carrier] {
@@ -4631,7 +4652,7 @@ impl PeerClient {
         deadline: Instant,
         connection_cancel: &CancellationToken,
         last_look: &LastLook,
-        phase: &watch::Sender<ClientConnectionPhase>,
+        phase: &Arc<ClientConnectionEvents>,
     ) -> Result<Dialed, PeerTransportError> {
         let (io, identity) = with_checkout_deadline(
             &self.cancel,
@@ -4660,7 +4681,7 @@ impl PeerClient {
             // own wakeup via TcpLink::closed.
             let driver = std::future::poll_fn(move |cx| {
                 let result = driver.as_mut().poll(cx);
-                if result.is_pending() && phase.receiver_count() != 0 {
+                if result.is_pending() && phase.waiting_h2.load(Ordering::Relaxed) != 0 {
                     observe_h2_goaway(&mut probe, &phase);
                 }
                 result
@@ -4693,7 +4714,7 @@ impl PeerClient {
         destination: &PeerDestination,
         deadline: Instant,
         connection_cancel: &CancellationToken,
-        phase: &watch::Sender<ClientConnectionPhase>,
+        phase: &Arc<ClientConnectionEvents>,
         stream_permits: &Arc<Semaphore>,
     ) -> Result<Dialed, PeerTransportError> {
         let connecting = self
@@ -4746,7 +4767,6 @@ impl PeerClient {
         }
         let driver_cancel = connection_cancel.clone();
         let driver_phase = phase.clone();
-        let mut driver_phase_updates = phase.subscribe();
         let driver_wait_permits = stream_permits.clone();
         let driver_max_streams = self.limits.max_streams_per_connection;
         let driver_drain_timeout = self.limits.drain_timeout;
@@ -4760,7 +4780,7 @@ impl PeerClient {
                         let _ = driver.shutdown(0).await;
                         break Ok(());
                     }
-                    _ = remote_goaway_observed(&mut driver_phase_updates) => {
+                    _ = remote_goaway_observed(&driver_phase) => {
                     let permit_count = match u32::try_from(driver_max_streams) {
                         Ok(count) => count,
                         Err(_) => {
@@ -7757,7 +7777,7 @@ mod tests {
             stream_permits: Arc::new(Semaphore::new(4)),
             max_streams: 4,
             idle_timeout,
-            phase: watch::Sender::new(ClientConnectionPhase::Live),
+            phase: Arc::new(ClientConnectionEvents::default()),
         }
     }
 
@@ -8132,6 +8152,138 @@ mod tests {
         assert_eq!(planned.draining_deadline(), Some(deadline));
     }
 
+    #[tokio::test]
+    async fn a_goaway_between_stop_and_grant_returns_only_the_queued_permit() {
+        let permits = Arc::new(Semaphore::new(2));
+        let held = permits.clone().try_acquire_owned().unwrap();
+        let returning = permits.clone().try_acquire_owned().unwrap();
+        let local = CancellationToken::new();
+        let published = Arc::new(ClientConnectionEvents::default());
+        let grant = mesh_transport::flow::acquire_stream_before(
+            &permits,
+            Instant::now() + Duration::from_secs(5),
+            || async {
+                // A different thread can deliver this announcement after
+                // the stop check but before the next acquisition poll.
+                drop(returning);
+                publish_client_connection_event(&published, ClientConnectionEvent::RemoteGoAway);
+                std::future::pending::<PeerTransportError>().await
+            },
+            || PeerTransportError::Capacity,
+        )
+        .await;
+        assert!(grant.is_ok());
+        assert_eq!(permits.available_permits(), 0);
+        let phase = published.current();
+        assert!(matches!(
+            after_stream_wait(phase, &local, grant),
+            Err(PeerTransportError::GoAway)
+        ));
+        assert_eq!(permits.available_permits(), 1);
+        assert!(matches!(
+            after_stream_wait(phase, &local, Err(PeerTransportError::Capacity)),
+            Err(PeerTransportError::GoAway)
+        ));
+        local.cancel();
+        assert!(matches!(
+            after_stream_wait(phase, &local, Err(PeerTransportError::Capacity)),
+            Err(PeerTransportError::Cancelled)
+        ));
+        drop(held);
+        assert_eq!(permits.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn queued_cancellation_racing_a_grant_wins_with_or_without_goaway() {
+        for concurrent_goaway in [false, true] {
+            let permits = Arc::new(Semaphore::new(2));
+            let held = permits.clone().try_acquire_owned().unwrap();
+            let returning = permits.clone().try_acquire_owned().unwrap();
+            let local = CancellationToken::new();
+            let published = ClientConnectionEvents::default();
+            let grant = mesh_transport::flow::acquire_stream_before(
+                &permits,
+                Instant::now() + Duration::from_secs(5),
+                || async {
+                    // Both stop branches went pending. Inject a cancellation
+                    // and a returned permit before polling the checkout.
+                    let mut stop = std::pin::pin!(local.cancelled());
+                    let mut remote = std::pin::pin!(remote_goaway_observed(&published));
+                    assert!(futures_util::poll!(&mut stop).is_pending());
+                    assert!(futures_util::poll!(&mut remote).is_pending());
+                    local.cancel();
+                    if concurrent_goaway {
+                        publish_client_connection_event(
+                            &published,
+                            ClientConnectionEvent::RemoteGoAway,
+                        );
+                    }
+                    drop(returning);
+                    std::future::pending::<PeerTransportError>().await
+                },
+                || PeerTransportError::Capacity,
+            )
+            .await;
+            assert!(grant.is_ok());
+            assert_eq!(permits.available_permits(), 0);
+            let phase = published.current();
+            assert_eq!(phase.remote_goaway(), concurrent_goaway);
+            assert!(matches!(
+                after_stream_wait(phase, &local, grant),
+                Err(PeerTransportError::Cancelled)
+            ));
+            assert_eq!(permits.available_permits(), 1);
+            assert!(matches!(
+                after_stream_wait(phase, &local, Err(PeerTransportError::Capacity)),
+                Err(PeerTransportError::Cancelled)
+            ));
+            drop(held);
+            assert_eq!(permits.available_permits(), 2);
+        }
+    }
+
+    #[test]
+    fn published_close_beats_a_queued_deadline_before_token_cancellation() {
+        let local = CancellationToken::new();
+        for cause in [LocalCloseCause::Shutdown, LocalCloseCause::IdentityRetired] {
+            for remote_goaway in [false, true] {
+                let phase = ClientConnectionPhase::Closed {
+                    cause,
+                    remote_goaway,
+                };
+                assert!(matches!(
+                    after_stream_wait(phase, &local, Err(PeerTransportError::Capacity)),
+                    Err(PeerTransportError::Cancelled)
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn goaway_registration_survives_cancellation_and_late_waiters() {
+        let state = ClientConnectionEvents::default();
+        let wait = || async {
+            let _waiting = state.register_h2_wait();
+            remote_goaway_observed(&state).await;
+        };
+        let mut active = std::pin::pin!(wait());
+        assert!(futures_util::poll!(&mut active).is_pending());
+        {
+            let mut cancelled = std::pin::pin!(wait());
+            assert!(futures_util::poll!(&mut cancelled).is_pending());
+            assert_eq!(state.waiting_h2.load(Ordering::Relaxed), 2);
+        }
+        assert_eq!(state.waiting_h2.load(Ordering::Relaxed), 1);
+        assert!(publish_client_connection_event(
+            &state,
+            ClientConnectionEvent::RemoteGoAway
+        ));
+        assert!(futures_util::poll!(&mut active).is_ready());
+        let mut late = std::pin::pin!(wait());
+        assert!(futures_util::poll!(&mut late).is_ready());
+        assert_eq!(state.waiting_h2.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn client_connection_phase_transition_table() {
         use ClientConnectionEvent::{IdentityRetired, RemoteGoAway, Shutdown};
@@ -8171,7 +8323,27 @@ mod tests {
             (closed(retired, false), Shutdown, None),
             (closed(retired, true), IdentityRetired, None),
         ] {
-            assert_eq!(phase.on_event(event), next, "{phase:?} + {event:?}");
+            let state = ClientConnectionEvents::default();
+            if phase.remote_goaway() {
+                assert!(publish_client_connection_event(&state, RemoteGoAway));
+            }
+            if let Closed { cause, .. } = phase {
+                let close = match cause {
+                    LocalCloseCause::Shutdown => Shutdown,
+                    LocalCloseCause::IdentityRetired => IdentityRetired,
+                };
+                assert!(publish_client_connection_event(&state, close));
+            }
+            assert_eq!(state.current(), phase);
+            assert_eq!(
+                publish_client_connection_event(&state, event),
+                next.is_some()
+            );
+            assert_eq!(
+                state.current(),
+                next.unwrap_or(phase),
+                "{phase:?} + {event:?}"
+            );
         }
         assert!(!Live.remote_goaway() && !Live.identity_retired());
         assert!(goaway.remote_goaway() && !goaway.identity_retired());
@@ -8180,11 +8352,11 @@ mod tests {
         assert!(closed(retired, false).identity_retired());
         assert!(!closed(retired, false).remote_goaway());
 
-        let published = watch::Sender::new(Live);
+        let published = ClientConnectionEvents::default();
         assert!(publish_client_connection_event(&published, RemoteGoAway));
         assert!(!publish_client_connection_event(&published, RemoteGoAway));
         assert!(publish_client_connection_event(&published, IdentityRetired));
-        assert_eq!(*published.borrow(), closed(retired, true));
+        assert_eq!(published.current(), closed(retired, true));
     }
 
     fn drained(events: &[DrainEvent]) -> PeerConnectionDrain {
