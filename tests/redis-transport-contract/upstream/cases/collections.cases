@@ -33,7 +33,7 @@
 [redis/src/cmd.rs]
 230 1201 | - | = | No command-local cache configuration to set or clear.
 421 792 | scan::values | - | Iterate SSCAN results until zero. Twin lacks SSCAN.
-671 678 765 1068 1086 1139 | wire::packed_arguments strings::ordered_keys | = | Exact packed bytes, lengths and field order, SET numeric and binary values, PING.
+671 678 765 1068 1086 1139 | wire::packed_arguments strings::ordered_keys types::integer_arguments | wire::packed_arguments strings::ordered_keys | Exact packed bytes, lengths and field order, SET numeric and binary values, PING. Twin checks its public size preflight and transport its integer writer.
 686 | collections::sets | = | Consume all SMEMBERS, with no cursor iterator required.
 734 | group::reuse | = | Clear between command lists and verify only the second write remains.
 1159 | wire::packed_arguments scan::values | wire::packed_arguments | Exact decimal argument framing including 512. Only transport can also issue cursor commands.

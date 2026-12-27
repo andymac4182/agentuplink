@@ -151,3 +151,53 @@ async fn integer_projection() {
         check_number::<isize>(*i, text);
     }
 }
+
+// Pass the containers themselves through each client's generic byte API.
+// Going through raw() would convert them all to Vec<u8> in the adapter.
+async fn echo<A: AsRef<[u8]>>(lane: &Lane, fields: [A; 2], expected: &[u8]) {
+    #[cfg(feature = "transport")]
+    let got = {
+        let [verb, argument] = fields;
+        let request =
+            transport::Request::new(std::str::from_utf8(verb.as_ref()).unwrap()).arg(argument);
+        adapter::owned(lane.0.run(request, end()).await.unwrap().value())
+    };
+    #[cfg(not(feature = "transport"))]
+    let got = lane.query_args_before(&fields, end()).await.unwrap();
+    assert_eq!(got, bulk(expected));
+}
+
+#[tokio::test]
+async fn byte_containers() {
+    use std::{borrow::Cow, rc::Rc, sync::Arc};
+    let server = Redis::start().await;
+    let lane = server.lane().await;
+    let data = &[0, 2, 0xff, b'\n', b'\r'][..];
+    let pair = [b"ECHO".as_slice(), data];
+    echo(&lane, pair, data).await;
+    echo(&lane, pair.map(Vec::from), data).await;
+    echo(&lane, pair.map(Cow::Borrowed), data).await;
+    echo(&lane, pair.map(|x| Cow::<[u8]>::Owned(x.to_vec())), data).await;
+    echo(&lane, pair.map(Box::<[u8]>::from), data).await;
+    echo(&lane, pair.map(Rc::<[u8]>::from), data).await;
+    echo(&lane, pair.map(Arc::<[u8]>::from), data).await;
+    echo(&lane, ["ECHO", "redis 🦀"], "redis 🦀".as_bytes()).await;
+    echo(&lane, ["ECHO", "line two"].map(String::from), b"line two").await;
+}
+
+#[cfg(feature = "transport")]
+#[tokio::test]
+async fn integer_arguments() {
+    let server = Redis::start().await;
+    let lane = server.lane().await;
+    for n in [0, 42, 512, -1, i64::MIN, i64::MAX] {
+        let request = transport::Request::new("SET")
+            .arg("whole")
+            .number(n)
+            .and("MGET")
+            .args(["whole", "absent"]);
+        let response = lane.0.run(request, end()).await.unwrap();
+        let values: Vec<_> = response.values().map(adapter::owned).collect();
+        assert_eq!(values, [ok(), Array(vec![bulk(n.to_string()), Bulk(None)])]);
+    }
+}

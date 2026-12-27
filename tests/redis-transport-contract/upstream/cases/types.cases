@@ -26,7 +26,8 @@
 
 [redis/tests/test_types.rs]
 16 25 38 48 59 | - wire::truncated_or_clean_end wire::error_codes_are_answers | = | No redis-rs error kind or IO, JSON or rustls source wrapping and downcasting. Check unanswered versus answered calls.
-81 111 146 224 | - wire::packed_arguments | = | No ToRedisArgs size estimates, single-argument hints or Deref forwarding. Check actual lengths and boundaries instead.
+81 146 224 | - wire::packed_arguments types::byte_containers | = | No separate or combined ToRedisArgs metadata, single-argument hints or numeric Deref forwarding. Guard actual lengths and boundaries.
+111 | - wire::packed_arguments | wire::packed_arguments | Twin preflights the exact encoded size of binary and numeric fields and refuses a one-byte shortfall. No typed flattening or payload-only size API. Transport has no public size preflight.
 273 | - types::retained setup::server_info | = | No typed InfoDict getter, numeric cast or missing-key Option. Read raw INFO fields.
 288 | - types::retained setup::roles | - types::retained | No typed Role conversion. Preserve all four reply shapes in memory. Only transport can also request ROLE from a live primary and syncing replica.
 359 385 423 424 425 426 427 428 429 430 431 432 433 434 476 | - types::integer_projection | = | No FromRedisValue casts, range errors or unsigned wrapping. Check the same boundaries with caller-side checked casts and decimal parsing.
@@ -38,7 +39,10 @@
 816 1443 1526 | - wire::refuses_resp3 | = | RESP3 maps, attributes and mixed nested tuples require unsupported frame kinds.
 957 | - types::retained wire::refuses_resp3 | = | No conversion of integer, string, nil or status to bool. The RESP3 Boolean marker is rejected.
 1006 1036 1065 | - types::forms types::retained | = | No Bytes, UUID or CString decoding or type errors. Opaque bytes, 16-byte values and embedded NUL round-trip, with no status or nil coercion.
-1099 1151 1178 1197 | - wire::packed_arguments | = | No std container, Deref or Cow argument expansion or numeric behavior hints. Arguments are explicit byte sequences.
+1099 | types::integer_arguments types::byte_containers | types::byte_containers | String and str arguments reach Redis unchanged. Transport also writes signed integers directly. Neither automatically flattens maps or sets.
+1151 | types::byte_containers | = | Arc, Box and Rc wrapping a binary slice produce identical fields. No automatic number, list or map expansion through Deref.
+1178 | types::byte_containers | = | Borrowed and owned Cow byte slices match the direct binary argument. No implicit conversion from Cow of arbitrary types.
+1197 | - types::byte_containers | = | No Cow argument count or floating-point metadata. Check the observed byte field separately.
 1220 1253 1321 | - wire::packed_arguments | = | No tuple or command-option enum arity, default expire token omission or size hints. Caller provides the tokens.
 1350 1395 | wire::wide_arrays wire::packed_arguments | = | 1000 individual decimal arguments and bulk replies preserve order and count. No typed array inference.
 1374 | types::forms wire::wide_arrays | = | A 1000-byte sequence is one binary argument and round-trips. An integer array of those octets retains 1000 elements.

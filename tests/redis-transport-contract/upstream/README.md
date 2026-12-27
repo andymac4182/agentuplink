@@ -153,12 +153,12 @@ Checks attached only to exclusions never earn credit.
 
 | Source | Both | Transport only | Twin only | Neither | Total |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Test bodies | 164 | 215 | 4 | 905 | 1,288 |
+| Test bodies | 167 | 215 | 5 | 901 | 1,288 |
 | Rust doc blocks | 45 | 41 | 0 | 81 | 167 |
 | Example programs | 7 | 4 | 0 | 4 | 15 |
 | AFL targets | 2 | 0 | 0 | 0 | 2 |
 | AFL seeds | 11 | 0 | 0 | 13 | 24 |
-| All sources | 229 | 260 | 4 | 1,003 | 1,496 |
+| All sources | 232 | 260 | 5 | 999 | 1,496 |
 
 For example, a scripted redirect reply checks preservation of the
 server's code. It gives no credit for cluster discovery, slot routing or

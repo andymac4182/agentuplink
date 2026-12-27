@@ -2,7 +2,7 @@
 [redis/src/parser.rs]
 1180 | - wire::packed_arguments | = | No ValueCodec allocation-transfer API. Check byte order across 8192, 8191 and 8192 byte fields separately.
 1207 | wire::error_codes_are_answers | = | Preserve ERR through DB-index and integer failures. Neither transport assigns redis-rs subtypes.
-1221 | wire::signed_integers | = | Signed and padded decimals, nested offsets, extrema, unfinished prefixes and overflow. RESP2 forbids surrounding spaces.
+1221 | wire::signed_integers wire::padded_integer_budget | = | Signed and padded decimals, nested offsets, extrema, unfinished prefixes, exact byte budgets and overflow. RESP2 forbids surrounding spaces.
 1267 1565 | wire::generated_round_trips wire::malformed_element_is_terminal | = | Bounded generated RESP2 trees plus invalid frames, complete and partial. No combine internals or claim of equivalent sample count.
 1279 | wire::signed_integers wire::nested_error_and_nulls wire::malformed_element_is_terminal wire::incomplete_bulk_at_eof wire::every_chunk_and_mixed_errors | = | Status, bulk, integer, rejection, nulls, nesting, concatenation and malformed framing. RESP3 is checked separately for refusal.
 1370 1873 | wire::aggregate_boundaries | = | Arrays below, at and past each client's own depth bound. Sets have no RESP2 representation.

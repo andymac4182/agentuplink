@@ -399,7 +399,13 @@ async fn packed_arguments() {
             b"b\0\xff\r\n".to_vec(),
         ],
         args("MGET a 512 b 1"),
+        args("MGET one 42 abc def 512"),
+        vec![b"MGET".to_vec(), vec![0, 42, 255], vec![0, 42, 255]],
+        args("MGET 1 255"),
     ];
+    for size in [0, 1, 9, 10, 99, 100] {
+        commands.push(vec![b"GET".to_vec(), vec![b'z'; size]]);
+    }
     for size in [8, 9, 98, 99, 1000] {
         let mut many = args("MGET");
         many.extend((0..size).map(|n| format!("{n}").into_bytes()));
@@ -410,7 +416,31 @@ async fn packed_arguments() {
     }
     let mut wire = Vec::new();
     for cmd in &commands {
+        #[cfg(not(feature = "transport"))]
+        let before = wire.len();
         encode(&Array(cmd.iter().map(bulk).collect()), &mut wire);
+        #[cfg(not(feature = "transport"))]
+        {
+            use fixture::wire::{Limits, pack, packed_len, packed_len_with};
+            let size = wire.len() - before;
+            let bounded = |request| Limits {
+                request,
+                ..Default::default()
+            };
+            assert_eq!(packed_len(cmd), Ok(size));
+            assert_eq!(packed_len_with(cmd, bounded(size)), Ok(size));
+            assert_eq!(
+                packed_len_with(cmd, bounded(size - 1)),
+                Err(Error::NotDispatched)
+            );
+            let mut packed = Vec::with_capacity(size + 1);
+            packed.push(0xab);
+            let initial = packed.as_ptr();
+            pack(cmd, &mut packed);
+            assert_eq!(packed.as_ptr(), initial);
+            assert_eq!(packed[0], 0xab);
+            assert_eq!(&packed[1..], &wire[before..]);
+        }
     }
     let (response, ()) = timeout(Duration::from_secs(1), async {
         tokio::join!(pipeline(&lane, &commands), async {
@@ -463,5 +493,48 @@ async fn incomplete_bulk_at_eof() {
         });
         assert_eq!(got, Err(Error::OutcomeUnknown));
         assert_eq!(command(&lane, "PING").await, Err(Error::NotDispatched));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn padded_integer_budget() {
+    let wire = format!("*2\r\n:+{}42\r\n:5\r\n", "0".repeat(160)).into_bytes();
+    for limit in [wire.len(), wire.len() - 1] {
+        for split in [0, 1, 6, 31, 163, wire.len() - 2] {
+            let (io, mut peer) = duplex(512);
+            #[cfg(feature = "transport")]
+            let lane = Lane(transport::share_verified(
+                io,
+                transport::SharedConfig {
+                    reply: transport::ReplyLimits {
+                        bytes: limit,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ));
+            #[cfg(not(feature = "transport"))]
+            let lane = fixture::Session::with_config(
+                io,
+                fixture::Config {
+                    limits: fixture::wire::Limits {
+                        frame: limit,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .into_lane()
+            .unwrap();
+            let result = frame(&lane, &mut peer, &wire, &[split, wire.len()]).await;
+            if limit == wire.len() {
+                assert_eq!(result, Ok(Array(vec![Int(42), Int(5)])));
+                assert_eq!(frame(&lane, &mut peer, b":9\r\n", &[1]).await, Ok(Int(9)));
+            } else {
+                assert_eq!(result, Err(Error::OutcomeUnknown));
+                assert_eq!(command(&lane, "PING").await, Err(Error::NotDispatched));
+            }
+        }
     }
 }
