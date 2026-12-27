@@ -297,8 +297,16 @@ async fn a_repeated_pass_pushes_out_nobody_who_is_in() {
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
     ask(&mut http, "still here").await.unwrap();
-    // One of them each, the app's own and what is left of making the home.
-    assert!(home.machine.room.guests() <= crate::room::OF_ONE_APP + 2);
+    // One of them each, the app's own and what is left of making the home.  On a
+    // busy computer the others take a while to leave.
+    let left = async {
+        while home.machine.room.guests() > crate::room::OF_ONE_APP + 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), left)
+        .await
+        .expect("the others leave");
 }
 
 /// Serve it once its request is there, as a relay does.

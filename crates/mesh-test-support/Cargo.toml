@@ -12,6 +12,7 @@ listener = ["dep:tokio"]
 quic = ["dep:quinn"]
 
 [dependencies]
+socket2 = "0.6.7"
 tokio = { version = "1.47.1", default-features = false, features = ["io-util", "time"], optional = true }
 quinn = { version = "0.11.11", default-features = false, optional = true }
 

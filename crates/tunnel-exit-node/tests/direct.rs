@@ -233,7 +233,11 @@ async fn read_on_the_way(
         }
         String::from_utf8(asked).unwrap()
     };
+    // An app that cannot connect asks nothing, as when no port is left.
+    let reading = timeout(SOON, reading);
     let (opened, asked) = tokio::join!(open(&here, machine, key, invite), reading);
+    let opened = opened.map(drop);
+    let asked = asked.unwrap_or_else(|_| panic!("nothing was asked: {opened:?}"));
     assert_eq!(opened.is_ok(), at.is_some());
     asked
 }
@@ -382,16 +386,22 @@ async fn strangers_on_the_network_keep_nobody_out() {
 /// to ask.
 async fn another_gets_in(desk: &Desk) -> Duration {
     let (invite, key) = (desk.invite(), AppKey::generate().unwrap());
+    // For the machine to see a link that another program made.
+    tokio::time::sleep(Duration::from_millis(25)).await;
     let began = Instant::now();
     let come = async {
-        loop {
+        for asked in 1.. {
             if let Ok(mut app) = open(&desk.at, invite.machine, &key, Some(&invite)).await
                 && ask(&mut app).await.is_ok_and(|said| said == SECRET)
             {
+                if asked > 1 {
+                    eprintln!("an app had to ask {asked} times");
+                }
                 return began.elapsed();
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        unreachable!()
     };
     timeout(SOON, come)
         .await
