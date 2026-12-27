@@ -1,7 +1,7 @@
 //! What an app may have open at the service.  Each request that is being
-//! answered is a connection there, and a file of this program, of which macOS
-//! allows it 256.  The way by the relay needs some of the same, so an app whose
-//! answers never end is to hold up only itself.
+//! answered is a connection there, and a file of this program, of which the
+//! system allows it only so many.  The way by the relay needs some of the
+//! same, so an app whose answers never end is to hold up only itself.
 
 use std::{
     collections::HashMap,
@@ -27,10 +27,27 @@ use tower_service::Service;
 
 use crate::Fingerprint;
 
+/// What macOS allows a program that did not ask for more.
+pub(crate) const FEW_FILES: usize = 256;
+/// Where the system has no such limit, or a far larger one.
+const MOST_FILES: usize = 8192;
+
+/// Of all apps together, when the program may open `files`.
+pub(crate) const fn of_all(files: usize) -> usize {
+    let files = if files > MOST_FILES {
+        MOST_FILES
+    } else {
+        files
+    };
+    let share = files / 8 * 3;
+    if share > 2 { share } else { 2 }
+}
+
 /// Of one app, over all of its connections.
-pub(crate) const OF_ONE_APP: usize = 48;
-/// Of all apps together.
-pub(crate) const OF_ALL: usize = 96;
+pub(crate) const fn of_one_app(files: usize) -> usize {
+    of_all(files) / 2
+}
+
 /// For a request to wait until another of its app is done.  Longer than a
 /// connection is kept that no request uses.
 const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
@@ -71,10 +88,11 @@ pub(crate) struct Shares {
 }
 
 impl Shares {
-    pub(crate) fn new() -> Self {
+    /// For a program that may open `files`.
+    pub(crate) fn new(files: usize) -> Self {
         Self {
-            all: Arc::new(Semaphore::new(OF_ALL)),
-            each: Each::new(OF_ONE_APP),
+            all: Arc::new(Semaphore::new(of_all(files))),
+            each: Each::new(of_one_app(files)),
         }
     }
 

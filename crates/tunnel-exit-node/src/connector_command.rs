@@ -10,7 +10,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use tunnel_exit_node::connector::{ConnectorOptions, Event, Observer, PROTOCOL, Sealing, run};
 
-use crate::{Cause, CliError, allow_command, join_command};
+use crate::{Cause, CliError, allow_command, join_command, open_files};
 
 /// Events a reader may leave unread, besides what its pipe holds.
 const EVENT_QUEUE: usize = 64;
@@ -143,6 +143,9 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
             text("RELAY_CONNECTOR_SEALED_ORIGIN")?.as_deref(),
         )?,
     };
+    if options.sealing.is_some() {
+        open_files::ask_for_more();
+    }
     let stop = CancellationToken::new();
     tokio::spawn(stop_on_signal(stop.clone()));
     if stop_on_stdin_close {

@@ -24,7 +24,7 @@ use crate::{
     pass_on::Service,
     provider, read_frame,
     room::{Guest, Room},
-    share::Shares,
+    share::{FEW_FILES, Shares},
     to_sign, write_frame,
 };
 
@@ -133,9 +133,19 @@ impl Machine {
             origin,
             room: Room::default(),
             expected: Expected::new(),
-            shares: Shares::new(),
+            shares: Shares::new(FEW_FILES),
             let_in: Arc::new(let_in),
         })
+    }
+
+    /// The program may open so many files, or as many as it likes.  The apps
+    /// share a part of them, and until this is said, a part of the 256 that
+    /// macOS allows.
+    #[must_use]
+    pub fn with_files(mut self, files: Option<u64>) -> Self {
+        let files = files.and_then(|files| usize::try_from(files).ok());
+        self.shares = Shares::new(files.unwrap_or(usize::MAX));
+        self
     }
 
     #[must_use]
