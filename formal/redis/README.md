@@ -9,14 +9,35 @@ and never connect to Redis. Neither verifier changes the relay configuration.
 
 Use a fresh private directory outside the checkout. The installer needs
 11 GiB free, including 6 GiB reserved for other work. Use a host with
-`rustup`, Python 3, curl, tar, zstd and shasum. Run at the repository root.
+`rustup`, Python 3.9 or later, curl, tar, zstd and shasum. Run at the
+repository root in a fresh shell.
 
 ```sh
+set -eu
 work=$(mktemp -d "${TMPDIR:-/tmp}/redis-formal.XXXXXXXX")
 export CARGO_TARGET_DIR="$work/target" TMPDIR="$work"
+export CARGO_BUILD_JOBS=2
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
 sh formal/redis/install.sh "$work/tools"
 python3 -I -B formal/redis/verify-lean.py "$work/tools" --negative
+python3 -I -B formal/redis/verify-kani.py "$work/tools" --negative
+```
+
+For a shorter iteration, omit `--negative` or pass `--crate redis-transport`
+or `--crate redis-twin` to the Kani command. The timer harness runs with Twin.
+The time limit is 300 seconds per Kani harness. A timeout is inconclusive
+and fails the command. Use a quiet machine when reproving the whole set.
+Cargo uses its regular dependency cache. For an already populated cache,
+set `CARGO_NET_OFFLINE=true` before checking. Neither tool is required for
+ordinary Rust builds or tests.
+
+After all verification processes finish, clean the dedicated directory from
+the same shell and then exit that shell.
+
+```sh
+test "$CARGO_TARGET_DIR" = "${work:?}/target"
+cargo clean --locked --target-dir "$CARGO_TARGET_DIR"
+rm -rf -- "$work"
 ```
 
 [install.sh](install.sh) checks the release archive digests for
@@ -25,7 +46,9 @@ python3 -I -B formal/redis/verify-lean.py "$work/tools" --negative
 Kani ships CBMC 6.11.0 and requires its own Rust beta dated 2026-12-22. The
 script uses an isolated rustup home and checks the compiler against the
 release. The project keeps its pinned Rust 1.100.1. The tools directory is
-local to the run and must stay in place until all checks finish.
+local to the run and must stay in place until all checks finish. The release
+pins cover Apple Silicon, Intel macOS and x86-64 Linux. The recorded runs
+used Apple Silicon.
 
 ## What Lean proves
 
@@ -64,3 +87,104 @@ can reserve temporary space past a wall-clock deadline. Its driver checks
 expiry again before handing off. The model makes no claim of zero temporary
 occupancy past the deadline. No proof covers scheduling, liveness, application
 side effects, exactly-once execution at Redis or recovery across connections.
+
+## What Kani checks
+
+[verify-kani.py](verify-kani.py) copies the two clients' source trees to a
+temporary workspace in the dedicated target. It preserves `Cargo.toml`, `Cargo.lock`,
+the workspace membership and the path dependencies. In each selected private
+module it appends one child module pointing at a checked-in proof. Seventeen
+harnesses call production methods directly in the two library crates. Two
+more check the expiry transition and timer index with the abstractions
+described below. The normal build has no proof feature or test hook. A local
+Cargo wrapper supplies `--locked` for Kani's own Cargo invocations.
+
+| Proof source | Production boundary and symbolic cases |
+| --- | --- |
+| [Transport words](kani/redis-transport/words.rs) | `Taken` compares actual packed admission with independent command and byte limits through the configured maxima of 2²⁰ and 2³⁹ − 1. One existing charge and one candidate cover immediate and waiter admission, joint release and refill. `Left` coalesces notifications over four arbitrary tell or hear operations. |
+| [Transport errors](kani/redis-transport/error.rs) | `Gone` is reset before reuse. The harness selects the loss constructor given the sent marker and timeout or closure. Unsent and unknown remain distinct and neither permits script fallback. The harness supplies the branch decision, so it cannot catch a wrong choice by the async caller. A separate check passes `NOSCRIPT` and `NOSCRIPX` through `Error::answered` and `is_noscript`. |
+| [Transport replies](kani/redis-transport/reply.rs) | `Scanner::fits`, `whole` and `renew` match widened arithmetic for two lengths, an optional request boundary and element costs of one or three bytes. `value_ends` decrements two nested array counts and reports a complete reply only on the final element of both. `Values::next` on a fixed status pair consumes only its allowed prefix of zero or one frame, even on repeated calls after exhaustion. |
+| [Twin capacity](kani/redis-twin/capacity.rs) | The harness calls `Capacity::claim` with preloaded queue, byte, slot, waiter and closure fields, including up to 65,536 items, 2³² − 1 bytes and 67,585 caller slots. The oracle checks component limits, rollback of provisional wide credit, separate queue and permit drops and `Waiting` cleanup. Two accumulated reservations refund at once with three older slots held. A new full-size request waits for a caller slot. |
+| [Twin cancellations](kani/redis-twin/cancel.rs) | `Window::callers` and `Cancellations::new` compute a bitmap size covering all indices within the validated queue and batch bounds. Given one initialized word, `mark` and `drain` preserve distinct waiting and active marks, coalesce duplicates and defer when the poll budget is short. |
+| [Twin handoff](kani/redis-twin/handoff.rs) | A pre-index withdrawal or wrong parked position blocks `Producer::commit_at`. After a wrong position the current live owner can still commit. A successful commit resists a second attempt. `Target::withdrawn` on a single reply reports the current owner’s cancellation bit and ignores a detached target. `Exchange::take_result` classifies missing packets using dispatch state and moves an arbitrary owned integer out of a completed packet. |
+| [Twin expiry](kani/redis-twin/lane.rs) | With the producer and value abstractions below, `Target::expire` detaches a single reply or a pipeline, discards partial values and releases the producer exactly once across two expiries and final drop. The count of 1 through 1,024 and the remaining byte budget survive both expiries. |
+| [Twin scripts](kani/redis-twin/script.rs) | `Call::use_source` permits one source attempt on a hash miss. Cases cover success, unsent, unknown, server `BUSY` and server `NOSCRIPT`, including another miss after fallback. |
+| [Twin bulk replies](kani/redis-twin/wire.rs) | After a validated one-byte bulk, `ArrayLayout::observe` and `following` see an arbitrary seven-byte candidate, then a valid frame. The fast path must stop at a mismatch or truncation for every cut of that suffix. This checks which complete replies qualify for batching. The driver supplies the separate group and byte limits. |
+| [Twin deadlines](timers.rs) | A standalone crate includes the production `Deadlines` index directly with ordered `u8` ticks in place of `tokio::time::Instant`. Two out-of-order insertions at ticks 2 and 1, repeated disarm, removal and reuse at tick 3 must preserve the correct owner and due result for every observation tick. |
+
+For the expiry proof alone, `stage_target` copies `enum Group`, `enum Target`
+and `impl Target` verbatim from [lane.rs](../../crates/redis-twin/src/lane.rs)
+into the proof module. It reuses the real array layout. The transition never
+inspects a stored owned value, so the harness represents one by a byte.
+A modeled producer has a cancellation flag and increments a counter on drop.
+This assumes passive payloads and non-panicking destructors. The count
+measures ownership release. It cannot establish when a task wakes or what
+the real packet destructor publishes.
+
+The proofs use a 64-bit host. They cover finite sequential transitions with
+the unwind bounds in each harness. Kani models atomics sequentially. It can
+warn about unsupported operations present in the program. Verification must
+still rule out reaching those operations. The bitmap check begins **after**
+allocation because Kani does not support the standard library's `ptr_mask`
+path during lazy initialization. The handoff checks use a proof-only cache
+parameter on `Exchange`, seed snapshots around commit or exclusive handoff,
+use an empty waker and stop before cache recycling. They avoid the
+unrelated exchange destructor with `ManuallyDrop`. A cache access from those
+checks would panic and fail verification.
+
+The runner checks Kani's JSON report against the complete harness inventory.
+Every declared coverage target must be reached. A missing harness, timeout,
+unwind failure, reachable unsupported operation, unresolved check or unreachable
+harness assertion fails the run. With `--negative`, the runner also mutates a
+private copy of one production module at a time. Allowing one extra Transport
+byte, reversing Twin's sent-bit classification and leaving a producer attached
+at pipeline expiry must each trigger the named assertion failure. The last
+control also regenerates the expiry module from the modified source. Kani
+prints `FAILED` for the three controls. The runner accepts each only after
+finding its intended counterexample.
+
+These checks do not explore scheduling, task wakeup races, the Tokio
+clock, full RESP decoding, the entire driver loop, or every path to the
+checked states. Use the existing client tests and Loom checks alongside them.
+
+### Limits observed while developing the proofs
+
+On the local Mac, trials with a fragmented RESP scanner and arbitrary server
+error text exceeded 70 seconds. A two-item Transport iterator trial exceeded
+120 seconds. The larger three-slot timer experiment was stopped before a
+verdict. An early Twin script run hit an unwind assertion in byte comparison.
+The checked-in bound of ten covers the eight-byte code with unwinding checks
+still enabled. The initialized bitmap assumption above avoids a separate
+unsupported operation.
+
+Trials of the full concrete pipeline type exceeded 120 and 300 seconds.
+Even a detached group exceeded 300 seconds. These timeouts establish no
+result for those concrete paths. The counted producer, deadline index and
+exclusive handoff checks have separate boundaries. The ordinary Twin test
+`expired_retained_group_drains_only_its_remaining_wire_positions` also
+exercises the real driver with late replies.
+
+## Companion checks
+
+Use the same dedicated target and project Rust toolchain before cleanup.
+For the client tests, set `REDIS_TWIN_TEST_ADDRESS` to the host and port
+of a fresh, disposable loopback Redis. Transport's ignored tests start
+their own temporary loopback servers. The unchanged contract probes
+exercise both clients against in-memory streams and a paused clock.
+
+```sh
+cargo fmt --all -- --check
+rustfmt --edition 2024 --config skip_children=true --check formal/redis/kani/*/*.rs formal/redis/timers.rs
+cargo clippy --locked -p redis-transport -p redis-twin --all-targets -- -D warnings
+test -n "${REDIS_TWIN_TEST_ADDRESS:?disposable loopback Redis required}"
+cargo test --locked -p redis-transport -p redis-twin --no-fail-fast -- --include-ignored --test-threads=1
+cargo run --locked --manifest-path tests/redis-transport-contract/Cargo.toml
+cargo run --locked --manifest-path tests/redis-transport-contract/Cargo.toml --features transport
+cargo test --locked --manifest-path crates/redis-transport/loom/Cargo.toml --test words -- --test-threads=1
+```
+
+Clippy covers the normal crate targets. Kani compiles the injected proof
+modules, which need the separate formatting check. The existing Loom suite
+uses the Transport words with Loom atomics. Its three-caller case has a
+preemption bound of two. See [AU-FORMAL-01 in the task tracker](../../docs/tasks.md)
+for local evidence and the revisions checked.

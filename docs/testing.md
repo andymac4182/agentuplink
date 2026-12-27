@@ -14,6 +14,16 @@ open. See
 
 Read [the protocol plan](protocol.md) for authoritative connection and rotation rules, [runtime.md](runtime.md) for mTLS/CLI behavior, [cluster.md](cluster.md) for peer trust and ownership, [the filesystem API](filesystem-api.md) and [adapters](filesystem-adapters.md) for filesystem contracts, and [acp.md](acp.md) for agent HTTP transport. [The integrations plan](integrations.md) also covers computer use. Every implementation milestone must update this document to identify which checks actually run and link to their test code or CI job.
 
+## Opt-in Redis client proofs
+
+The [Redis verification guide](../formal/redis/README.md) gives isolated
+toolchain installation, exact commands, negative controls, assumptions and
+cleanup for AU-FORMAL-01. Kani checks selected production Rust transitions
+in `redis-transport` and `redis-twin`. Lean checks general lifecycle, credit,
+FIFO, slot reuse and script fallback properties of the corresponding models.
+Both run locally without a Redis process. They complement the client tests,
+Loom interleavings and shared contract tests. Neither is a default build step.
+
 ## Current bootstrap checks
 
 Run these commands from the repository root:

@@ -42,7 +42,7 @@ fetch() {
     printf '%s  %s\n' "$3" "$2" | shasum -a 256 -c -
 }
 
-kani=kani-0.69.0
+kani='kani-0.69.0'
 fetch "https://github.com/model-checking/kani/releases/download/$kani/$kani-$host.tar.gz" kani.tar.gz "$kani_hash"
 tar -xzf kani.tar.gz
 rm kani.tar.gz
