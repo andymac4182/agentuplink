@@ -207,7 +207,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<IO> {
 /// The socket has one write slot. Either half can drive the same sealed
 /// bytes, and either future can be dropped without polling again.
 enum SendState {
-    Idle,
+    // A reader can be asleep on inbound data long before the first send.
+    // Keep its waker inline until a send actually blocks.
+    Idle(Option<Waker>),
     Waiting(Arc<Waiters>),
     Failed(io::ErrorKind),
 }
@@ -235,7 +237,7 @@ impl Waiters {
         match op {
             SendOp::Read => self.reader.register(waker),
             SendOp::Write | SendOp::Flush | SendOp::Shutdown => self.writer.register(waker),
-            SendOp::Try => unreachable!("a new write drains the previous one first"),
+            SendOp::Try => {}
         }
     }
 }
@@ -409,7 +411,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> QuietTlsStream<IO> {
             peer_closed: false,
             closing: false,
             failed: None,
-            send: SendState::Idle,
+            send: SendState::Idle(None),
         };
         std::future::poll_fn(|cx| stream.poll_handshake(cx)).await?;
         Ok(stream)
@@ -471,6 +473,41 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> QuietTlsStream<IO> {
         Poll::Ready(result.map(|()| count))
     }
 
+    fn poll_plain(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        self.send_beside_reads(cx);
+        loop {
+            let fits = self.plain.rest().len().min(buf.remaining());
+            if fits > 0 {
+                buf.put_slice(&self.plain.rest()[..fits]);
+                self.plain.take(fits);
+            }
+            // A later socket poll could consume a one-shot error. Return all
+            // progress first, including the tail of a previously decoded record.
+            if buf.remaining() == 0 || buf.filled().len() > before || self.peer_closed {
+                return Poll::Ready(Ok(()));
+            }
+            if let Some(error) = &self.failed {
+                return Poll::Ready(Err(invalid(error.clone())));
+            }
+            match ready!(self.poll_more(cx, buf)) {
+                Ok(0) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "peer closed connection without sending TLS close_notify",
+                    )));
+                }
+                Ok(_) => {}
+                // Two records arrived together. The TLS error is retained
+                // until all plaintext from the good record has been delivered.
+                Err(_) if buf.filled().len() > before && self.failed.is_some() => {
+                    return Poll::Ready(Ok(()));
+                }
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+        }
+    }
+
     fn send_beside_reads(&mut self, cx: &mut Context<'_>) {
         // A read with nothing to send must leave a blocked flush alone.
         if !self.sealed.is_empty() {
@@ -485,8 +522,8 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> QuietTlsStream<IO> {
     /// Make the transition for one poll, including the underlying flush or
     /// shutdown: those can use the same socket waker as a write.
     fn poll_send(&mut self, cx: &mut Context<'_>, op: SendOp) -> Poll<io::Result<()>> {
-        let result = match &self.send {
-            SendState::Idle => self.poll_io(cx, op),
+        let mut result = match &self.send {
+            SendState::Idle(_) => self.poll_io(cx, op),
             SendState::Failed(kind) => {
                 self.sealed = Held::default();
                 return Poll::Ready(Err((*kind).into()));
@@ -497,34 +534,40 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> QuietTlsStream<IO> {
                 self.poll_io(&mut Context::from_waker(&both), op)
             }
         };
-        match &result {
-            Poll::Pending => {
-                // On the first poll the socket already has the caller's waker.
-                if matches!(self.send, SendState::Idle) && !matches!(op, SendOp::Try) {
-                    let waiters = Arc::<Waiters>::default();
-                    waiters.register(op, cx.waker());
-                    self.send = SendState::Waiting(waiters);
-                }
+        if result.is_pending()
+            && let SendState::Idle(reader) = &self.send
+            && (reader.is_some() || !matches!(op, SendOp::Try))
+        {
+            let waiters = Arc::<Waiters>::default();
+            waiters.register(op, cx.waker());
+            if let Some(reader) = reader
+                && !matches!(op, SendOp::Read)
+            {
+                // The socket saw only the writer. Replace that registration now,
+                // even if this accepted write is never followed by a flush.
+                // Recheck only the unsent suffix. Readiness can race this poll.
+                waiters.reader.register(reader);
+                let both = Waker::from(waiters.clone());
+                result = self.poll_io(&mut Context::from_waker(&both), op);
             }
-            Poll::Ready(done) => {
-                if let SendState::Waiting(waiters) = &self.send {
-                    // A transport may keep a copy of the shared waker. Release
-                    // its tasks even if the socket never wakes again.
-                    drop(waiters.reader.take());
-                    if matches!(op, SendOp::Read) {
-                        waiters.writer.wake();
-                    } else {
-                        drop(waiters.writer.take());
-                    }
+            self.send = SendState::Waiting(waiters);
+        }
+        if let Poll::Ready(done) = &result {
+            if let SendState::Waiting(waiters) = &self.send {
+                // Detach both tasks from any copy of the socket waker. A
+                // writer can finish without waking the reader on inbound data.
+                let reader = waiters.reader.take();
+                if matches!(op, SendOp::Read) {
+                    waiters.writer.wake();
+                } else {
+                    drop(waiters.writer.take());
                 }
-                self.send = match done {
-                    Ok(()) => SendState::Idle,
-                    Err(error) => {
-                        // No retry of a partially transmitted TLS record.
-                        self.sealed = Held::default();
-                        SendState::Failed(error.kind())
-                    }
-                };
+                self.send = SendState::Idle(reader);
+            }
+            if let Err(error) = done {
+                // No retry of a partially transmitted TLS record.
+                self.sealed = Held::default();
+                self.send = SendState::Failed(error.kind());
             }
         }
         result
@@ -617,47 +660,18 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for QuietTlsStream<IO> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let before = buf.filled().len();
-        // Tickets, an alert or an answer to new keys that the transport had no
-        // room for. A failure shows up below, or at the next write.
-        this.send_beside_reads(cx);
-        loop {
-            let fits = this.plain.rest().len().min(buf.remaining());
-            if fits > 0 {
-                buf.put_slice(&this.plain.rest()[..fits]);
-                this.plain.take(fits);
+        let result = this.poll_plain(cx, buf);
+        // Replace a cancelled read on the next poll and release completed
+        // readers, including when a reply is still waiting for write space.
+        match &mut this.send {
+            SendState::Idle(reader) => *reader = result.is_pending().then(|| cx.waker().clone()),
+            SendState::Waiting(waiters) if result.is_pending() => {
+                waiters.reader.register(cx.waker())
             }
-            if buf.remaining() == 0 {
-                return Poll::Ready(Ok(()));
-            }
-            let read_some = buf.filled().len() > before;
-            // Everything that came before the end or the error counts.
-            let result = if this.peer_closed {
-                Poll::Ready(Ok(()))
-            } else if let Some(error) = &this.failed {
-                Poll::Ready(Err(invalid(error.clone())))
-            } else {
-                match this.poll_more(cx, buf) {
-                    Poll::Ready(Ok(0)) => Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "peer closed connection without sending TLS close_notify",
-                    ))),
-                    Poll::Ready(Ok(_)) => continue,
-                    Poll::Ready(Err(error)) => {
-                        if buf.filled().len() > before && this.failed.is_some() {
-                            return Poll::Ready(Ok(()));
-                        }
-                        Poll::Ready(Err(error))
-                    }
-                    Poll::Pending => Poll::Pending,
-                }
-            };
-            return if read_some {
-                Poll::Ready(Ok(()))
-            } else {
-                result
-            };
+            SendState::Waiting(waiters) => drop(waiters.reader.take()),
+            SendState::Failed(_) => {}
         }
+        result
     }
 }
 

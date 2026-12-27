@@ -40,6 +40,7 @@ enum Full {
 
 struct Wire {
     handshake: DuplexStream,
+    reset_when_empty: bool,
     room: Option<usize>,
     full: Full,
     waiter: Option<Waker>,
@@ -50,6 +51,7 @@ impl Wire {
     fn new(handshake: DuplexStream) -> Self {
         Self {
             handshake,
+            reset_when_empty: false,
             room: None,
             full: Full::Wait,
             waiter: None,
@@ -68,7 +70,12 @@ impl AsyncRead for Wire {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.handshake).poll_read(cx, out)
+        match Pin::new(&mut self.handshake).poll_read(cx, out) {
+            Poll::Pending if std::mem::take(&mut self.reset_when_empty) => {
+                Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+            }
+            result => result,
+        }
     }
 }
 
@@ -296,7 +303,7 @@ async fn cancelling_shutdown_after_a_prefix_queues_only_one_close() {
         Pin::new(&mut stream).poll_write(&mut cx, b"tail"),
         Poll::Ready(Ok(4))
     ));
-    assert!(matches!(stream.send, super::super::SendState::Idle));
+    assert!(matches!(stream.send, super::super::SendState::Idle(None)));
     {
         let mut close = std::pin::pin!(stream.shutdown());
         assert!(close.as_mut().poll(&mut cx).is_pending());
@@ -320,4 +327,120 @@ async fn cancelling_shutdown_after_a_prefix_queues_only_one_close() {
     peer.reader().read_to_end(&mut text).expect("closed");
     assert_eq!(text, b"tail");
     assert_empty(&stream);
+}
+
+#[tokio::test]
+async fn parked_reader_drains_after_the_first_blocked_writer_is_cancelled() {
+    for flush in [true, false] {
+        let (mut stream, _, _wire) = by_hand_over(Wire::new).await;
+        let reader = Arc::<Count>::default();
+        let read_waker = Waker::from(reader.clone());
+        let mut read_cx = Context::from_waker(&read_waker);
+        pending_read(&mut stream, &mut read_cx);
+        assert_eq!(reader.calls(), 0);
+
+        stream.io.room = Some(2);
+        {
+            let writer = Waker::from(Arc::<Count>::default());
+            let mut cx = Context::from_waker(&writer);
+            assert!(matches!(
+                Pin::new(&mut stream).poll_write(&mut cx, b"once"),
+                Poll::Ready(Ok(4))
+            ));
+            if flush {
+                let mut pending = std::pin::pin!(stream.flush());
+                assert!(pending.as_mut().poll(&mut cx).is_pending());
+            }
+        }
+        let record = stream.sealed.bytes.clone();
+        assert_eq!(stream.io.sent, record[..2]);
+        stream.io.room = Some(record.len());
+        let before = reader.calls();
+        stream.io.unpark();
+        assert!(
+            reader.calls() > before,
+            "parked reader missed readiness, flush={flush}"
+        );
+        pending_read(&mut stream, &mut read_cx);
+        assert_eq!(stream.io.sent, record);
+        assert_empty(&stream);
+    }
+}
+
+#[tokio::test]
+async fn only_the_latest_reader_stays_parked_across_a_writer_driven_drain() {
+    let (mut stream, _, _wire) = by_hand_over(Wire::new).await;
+    let old = Arc::<Count>::default();
+    let reader = Arc::<Count>::default();
+    let read_waker = Waker::from(reader.clone());
+    let mut read_cx = Context::from_waker(&read_waker);
+    let mut write_cx = Context::from_waker(Waker::noop());
+    pending_read(
+        &mut stream,
+        &mut Context::from_waker(&Waker::from(old.clone())),
+    );
+    pending_read(&mut stream, &mut read_cx);
+    let mut expected = Vec::new();
+    for message in [b"lead", b"tail"] {
+        stream.io.room = Some(1);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut write_cx, message),
+            Poll::Ready(Ok(4))
+        ));
+        expected.extend_from_slice(&stream.sealed.bytes);
+        stream.io.room = Some(1024);
+        if message == b"lead" {
+            // Another writer poll can make progress before a readiness event.
+            assert!(matches!(
+                Pin::new(&mut stream).poll_flush(&mut write_cx),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(reader.calls(), 0);
+        } else {
+            stream.io.unpark();
+            assert_eq!(old.calls(), 0);
+            assert!(reader.calls() > 0);
+            pending_read(&mut stream, &mut read_cx);
+        }
+        assert_eq!(stream.io.sent, expected);
+        assert_empty(&stream);
+    }
+}
+
+#[tokio::test]
+async fn plaintext_precedes_a_one_shot_connection_reset() {
+    for split in [false, true] {
+        let (mut stream, mut peer, mut wire) = by_hand_over(Wire::new).await;
+        std::io::Write::write_all(&mut peer.writer(), b"complete").expect("one record");
+        super::give(&mut peer, &mut wire).await;
+        stream.io.reset_when_empty = true;
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut storage = [0; 32];
+        if split {
+            let mut prefix = ReadBuf::new(&mut storage[..3]);
+            assert!(matches!(
+                Pin::new(&mut stream).poll_read(&mut cx, &mut prefix),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(prefix.filled(), b"com");
+        }
+        let mut out = ReadBuf::new(&mut storage);
+        if split {
+            out.put_slice(b"com");
+        }
+        let first = Pin::new(&mut stream).poll_read(&mut cx, &mut out);
+        assert!(
+            matches!(first, Poll::Ready(Ok(()))),
+            "first read: {first:?}"
+        );
+        assert_eq!(out.filled(), b"complete");
+        out.clear();
+        let second = Pin::new(&mut stream).poll_read(&mut cx, &mut out);
+        assert!(
+            matches!(second, Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset)
+        );
+        assert!(out.filled().is_empty());
+        pending_read(&mut stream, &mut cx);
+        assert_empty(&stream);
+    }
 }

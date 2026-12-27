@@ -99,12 +99,26 @@ bytes after every short send and the message received by the peer. A zero
 write or error after a prefix must persist through the next writer poll.
 A successful buffered write alone says nothing about delivery.
 
-Run the focused checks first. These commands are pending on this branch.
+Park the reader before writing the first two bytes. Drop the writer with
+or without a pending flush. Restore capacity and wake the transport once.
+The reader must be woken before any further poll and finish the same record
+exactly once. Separately, put one valid record before a one-shot socket
+reset. The caller must receive all plaintext, including any buffered tail,
+then the reset exactly once.
+
+Run the two regressions first, then all quiet TLS unit tests. The transport
+tests need neither Redis nor a relay process. Record results in
+[the idle tracker](tasks.md#idle-connections-on-the-relay).
 
 ```sh
-cargo test --locked -p tunnel-transport --lib quiet_tls::tests::send::
+cargo test --locked -j 1 -p tunnel-transport --lib -- --test-threads=1 parked_reader_drains plaintext_precedes
+cargo test --locked -j 1 -p tunnel-transport --lib quiet_tls:: -- --test-threads=1
+```
+
+Check relay wiring and the harness separately when the larger build can run.
+
+```sh
 cargo test --locked -p tunnel-relay --lib device_quiet_tls_
-cargo test --locked -p tunnel-transport --lib quiet_tls::
 cargo clippy --locked --all-targets -p tunnel-transport -p tunnel-relay -p tunnel-test-harness -- -D warnings
 ```
 
