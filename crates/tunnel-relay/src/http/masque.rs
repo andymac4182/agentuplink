@@ -58,7 +58,7 @@ impl DeviceSocket {
     pub(super) async fn send_data(
         &mut self,
         message: Message,
-        carrier: &crate::actor::CarrierKey,
+        carrier: &Arc<crate::actor::CarrierKey>,
         handle: &RelayHandle,
     ) -> Result<(), TaskClosureCause> {
         match self {
@@ -68,7 +68,7 @@ impl DeviceSocket {
                 .map_err(|_| TaskClosureCause::WriteFailed),
             Self::Masque(socket) => {
                 duplex::send_with_reads(socket, to_masque_message(message), |bytes| async move {
-                    let _ = handle.inbound_data(carrier.clone(), bytes).await;
+                    let _ = handle.inbound_data(Arc::clone(carrier), bytes).await;
                 })
                 .await
             }
@@ -106,7 +106,7 @@ impl DeviceSocket {
         first: QueuedBytes,
         queue: &mut mpsc::Receiver<DataOutbound>,
         ended: &CancellationToken,
-        carrier: &crate::actor::CarrierKey,
+        carrier: &Arc<crate::actor::CarrierKey>,
         handle: &RelayHandle,
     ) -> Result<Option<DataOutbound>, TaskClosureCause> {
         match self {
