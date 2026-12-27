@@ -17,7 +17,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -61,7 +61,7 @@ use uuid::Uuid;
 use self::peer_readiness::{
     AbsenceChange, DepartureLook, MAX_CONCURRENT_PEER_PROBES, PEER_PROBE_TIMEOUT,
     PeerListenerState, PeerProbeState, PeerReadiness, PeerReadinessError, PeerReadinessRevision,
-    PeerRouteTarget, ProbeFailure, RETURNED_PEER_PROBE_TIMEOUT, RouteRefusal,
+    PeerRouteTarget, ProbeFailure, RETURNED_PEER_PROBE_TIMEOUT, RouteRefusal, WayTo,
 };
 use crate::actor::HttpOpening;
 use crate::http::exit_load::Told;
@@ -902,6 +902,10 @@ pub struct PeerRuntime {
     /// more than one connection to each peer.
     records: Option<TotalBytes>,
     waiting_places: Arc<Semaphore>,
+    /// Ends every such wait when this relay stops.
+    stopping: CancellationToken,
+    /// This relay lets its exits go and stops soon. It still serves.
+    leaving: Arc<AtomicBool>,
 }
 
 /// The value of [`PeerRuntime::records`].  A record is held from its first
@@ -1255,6 +1259,10 @@ const LOST_ROUTE_RETRY: Duration = Duration::from_secs(1);
 /// fourth probe gets the whole [`PEER_PROBE_TIMEOUT`].
 const LOST_ROUTE_PATIENCE: Duration = Duration::from_millis(1500);
 const LOST_ROUTE_PATIENT_EVERY: u32 = 4;
+/// How long a relay that starts asks each peer before it may serve without
+/// it, where unreachable peers are tolerated (task row M7-C264).  It goes on
+/// asking as for any lost route.
+const FIRST_PROBE_PATIENCE: Duration = LOST_ROUTE_PATIENCE;
 
 /// Say that a peer whose route was in `state` answers.
 fn log_answer_again(state: Option<PeerProbeState>, target: &PeerRouteTarget) {
@@ -1443,15 +1451,8 @@ impl PeerRuntime {
     #[cfg(test)]
     pub(crate) fn watching(&self, readiness: Arc<PeerReadiness>) -> Self {
         Self {
-            records: self.records.clone(),
-            client: self.client.clone(),
-            router: Arc::clone(&self.router),
-            bindings: Arc::clone(&self.bindings),
-            source: self.source.clone(),
             readiness: Some(readiness),
-            liveness: self.liveness.clone(),
-            budgets: Arc::clone(&self.budgets),
-            waiting_places: Arc::clone(&self.waiting_places),
+            ..self.clone()
         }
     }
 
@@ -1477,6 +1478,8 @@ impl PeerRuntime {
             liveness: None,
             budgets,
             waiting_places: Arc::new(Semaphore::new(MOVE_WAITING_PLACES)),
+            stopping: CancellationToken::new(),
+            leaving: Arc::default(),
         }
     }
 
@@ -1594,6 +1597,7 @@ impl PeerRuntime {
     #[must_use]
     pub fn reports_ready(&self) -> bool {
         self.is_ready()
+            && !self.leaving.load(Ordering::Acquire)
             && self.readiness.as_ref().is_none_or(|readiness| {
                 self.required_route_targets()
                     .is_none_or(|targets| readiness.is_ready_for(&targets))
@@ -1703,6 +1707,7 @@ impl PeerRuntime {
     /// peer's probe is still answered until the private listener stops.
     /// See [`PeerReadiness::begin_ordered_stop`].
     pub fn begin_ordered_stop(&self) {
+        self.stopping.cancel();
         if let Some(readiness) = &self.readiness {
             readiness.begin_ordered_stop();
         }
@@ -1799,7 +1804,15 @@ impl PeerRuntime {
         let tolerant = readiness.tolerates_unreachable();
         let heard = &readiness;
         let mut probes = stream::iter(targets.into_iter().map(|target| async move {
-            let expires_at = TokioInstant::now() + PEER_PROBE_TIMEOUT;
+            let first = heard
+                .route_readiness(target.node_id())
+                .is_some_and(|route| route.state == PeerProbeState::Pending);
+            let patience = if crate::relay_beacon::ROLLING_UPDATE && tolerant && first {
+                FIRST_PROBE_PATIENCE
+            } else {
+                PEER_PROBE_TIMEOUT
+            };
+            let expires_at = TokioInstant::now() + patience;
             let mut opening = false;
             let mut result = self
                 .probe_route_until(&target, expires_at, &mut opening)
@@ -2356,6 +2369,72 @@ impl PeerRuntime {
     /// relay to another.  They hold no relay-wide permit meanwhile.
     pub(crate) fn waiting_place(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.waiting_places).try_acquire_owned().ok()
+    }
+
+    /// Answer `/readyz` not ready from here on and go on serving: this relay
+    /// lets its exits go before it stops (task row M7-C266).
+    pub fn begin_leaving(&self) {
+        self.leaving.store(true, Ordering::Release);
+    }
+
+    /// Resolves once this relay stops.  A request that only waits must not
+    /// hold that up.
+    pub(crate) async fn stops(&self) {
+        self.stopping.cancelled().await;
+    }
+
+    /// [`Self::waiting_place`] for a request whose way to the owner's relay
+    /// broke.  Half of the places stay free for devices on their way.
+    pub(crate) fn waiting_place_for_a_way(&self) -> Option<OwnedSemaphorePermit> {
+        // Take the place before checking the reserve. Checking first lets
+        // concurrent callers all observe the same final available place.
+        let place = self.waiting_place()?;
+        (self.waiting_places.available_permits() >= MOVE_WAITING_PLACES / 2).then_some(place)
+    }
+
+    /// Whether this relay may serve again, once that is known: true when it
+    /// reaches enough peers, and false when it did not a moment ago either.
+    pub(crate) async fn ready_again(&self) -> bool {
+        let Some(readiness) = &self.readiness else {
+            return false;
+        };
+        let mut changes = readiness.route_changes();
+        loop {
+            changes.borrow_and_update();
+            if self.is_ready() {
+                return true;
+            }
+            let waits = !self.client.pin_snapshot().is_empty()
+                && self.bindings.is_ready()
+                && readiness.lost_a_way_lately();
+            if !waits || changes.changed().await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    /// What is known of the way to this relay, once it is not
+    /// [`WayTo::LostLately`] any more.
+    pub(crate) async fn way_to(&self, node_id: &str) -> WayTo {
+        let Some(readiness) = &self.readiness else {
+            return WayTo::Open;
+        };
+        let mut changes = readiness.route_changes();
+        loop {
+            changes.borrow_and_update();
+            let way = readiness.way_to(node_id);
+            // Nobody is told when time alone makes it `Lost`: a request waits
+            // for less than that.
+            if way != WayTo::LostLately || changes.changed().await.is_err() {
+                return way;
+            }
+        }
+    }
+
+    /// Drop the cached route to a device, so that the next look for its owner
+    /// reads the directory.
+    pub(crate) async fn forget_route(&self, scope: OwnerScope) {
+        self.router.invalidate(scope).await;
     }
 
     /// Route to the owner that the caller's own authority read returned,

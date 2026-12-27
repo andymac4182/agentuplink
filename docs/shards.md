@@ -182,6 +182,21 @@ Behind a load balancer that spreads sockets at random, machines that connect ove
 also need `peer_links = 96` under `[cluster]` ([why](cluster.md)). Machines over HTTP/3, or
 behind a balancer that keeps a machine on one relay, do not.
 
+**Rolling an update.** Test with `cluster.leave_seconds = 20` on the relays
+that will stop. The default is zero. Check version support before adding the
+setting to an older binary. Remove one relay from the balancer, stop it, and
+wait for the replacement to answer `/readyz` with 200 before adding it back.
+Wait for that addition before taking the next relay out. The
+[cluster shutdown sequence](cluster.md#relay-liveness-beacon-and-the-absent-peer-excuse)
+and [exit reconnect policy](runtime.md) describe the opt-ins.
+
+Historical local runs recorded at `b6f22dc6` reported 0 of 26,203 failed
+calls with 20 seconds and 67 of 8,426 with zero. Long transfers and sockets
+were still interrupted. A random balancer can concentrate exits on one
+survivor. In a separate capacity-limited run, 100 of 3,927 calls failed.
+Size for the largest temporary load and check placement before proceeding.
+These figures do not verify another release or an upgrade in production.
+
 **When the shard is full and a relay crashes**, the lost third comes back while the other
 relays carry their own. One surviving relay's share of that, 13,328 idle machines and
 6,672 that lost theirs, was run on one 4-core computer with everything on it, over HTTP/3:

@@ -481,6 +481,7 @@ async fn dropping_running_relay_stops_actor_and_maintenance_sender() {
         catalog: Arc::new(MemoryCatalog::new()),
         cancel: cancel.clone(),
         stop_accepting: CancellationToken::new(),
+        stop_devices: CancellationToken::new(),
         consumer_task: listener_until_cancel(cancel.clone(), Arc::clone(&listeners_finished)),
         device_task: listener_until_cancel(cancel.clone(), Arc::clone(&listeners_finished)),
         peer_task: None,
@@ -558,6 +559,7 @@ async fn shutdown_joins_siblings_after_first_listener_error() {
         catalog: Arc::new(MemoryCatalog::new()),
         cancel: CancellationToken::new(),
         stop_accepting: CancellationToken::new(),
+        stop_devices: CancellationToken::new(),
         consumer_task: consumer_error,
         device_task,
         peer_task: Some(peer_task),
@@ -644,6 +646,48 @@ async fn dropping_started_relay_releases_both_listener_sockets() {
     })
     .await
     .expect("both listener addresses become reusable after relay drop");
+}
+
+/// A registration already in Redis is absent from the drain snapshot.
+#[tokio::test]
+async fn leaving_releases_an_owner_claim_that_finishes_after_the_drain() {
+    let (catalog, tenant, device, identity) = prepared_lifecycle_catalog().await;
+    catalog
+        .hold_claim_after_commit
+        .store(true, Ordering::Release);
+    let handle = test_handle_with_catalog(
+        CancellationToken::new(),
+        Arc::new(catalog.clone()),
+        Duration::from_secs(30),
+    );
+    let registering = handle.clone();
+    let task = tokio::spawn(async move {
+        registering
+            .register_forwarded_control(
+                identity,
+                LIFECYCLE_SPKI.to_owned(),
+                lifecycle_hello(device),
+            )
+            .await
+    });
+    timeout(Duration::from_secs(2), catalog.wait_for_claim())
+        .await
+        .expect("claim committed");
+    assert_eq!(still_claimed(&catalog, tenant, &[device]).await, 1);
+    let gone = handle.let_exits_go(Duration::from_secs(2)).await;
+    assert_eq!(gone, Some(super::ExitsLetGo::default()));
+    catalog
+        .hold_claim_after_commit
+        .store(false, Ordering::Release);
+    catalog.release_claim.notify_one();
+    let result = timeout(Duration::from_secs(2), task)
+        .await
+        .expect("bounded reply")
+        .expect("registration");
+    assert!(matches!(result, Err(RelayError::Shutdown)));
+    // Waiting until shutdown here would mask the leak.
+    assert_eq!(wait_released(&catalog, tenant, &[device]).await, 0);
+    handle.shutdown().await.expect("stop after drain");
 }
 
 #[tokio::test]
@@ -1850,6 +1894,7 @@ async fn e1_33_shutdown_stops_accepting_before_the_actor_is_asked() {
         catalog: Arc::new(MemoryCatalog::new()),
         cancel: cancel.clone(),
         stop_accepting: stop_accepting.clone(),
+        stop_devices: stop_accepting.child_token(),
         consumer_task: listener_until_cancel(cancel.clone(), Arc::clone(&finished)),
         device_task: listener_until_cancel(cancel.clone(), Arc::clone(&finished)),
         peer_task: None,

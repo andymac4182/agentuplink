@@ -39,6 +39,34 @@ retries and failed requests even if every relay regains readiness. The first
 upgrade from a default build has no saved digests. Repeat with the opt-in
 programs in both directories to exercise a warm restart.
 
+### Drain and route recovery
+
+M7-C263 through M7-C268 need both default and opt-in validation. Build the
+relay with `tunnel-relay/rolling-update` for the bounded route wait, shorter
+initial probes and WebSocket restart close. Build exits and the fleet harness
+with `tunnel-exit-node/rolling-update` for the faster reconnect. Pace exit
+release separately with `cluster.leave_seconds`. Zero is the default. Check
+that the binaries being stopped support this setting before using it.
+
+```sh
+cargo test --locked -p tunnel-relay -p tunnel-exit-node -p tunnel-http-bridge -p tunnel-test-harness --features tunnel-relay/rolling-update,tunnel-exit-node/rolling-update,tunnel-test-harness/fleet --lib --bins
+cargo build --locked -p tunnel-relay -p tunnel-authority -p tunnel-exit-node -p tunnel-test-harness --features tunnel-relay/rolling-update,tunnel-exit-node/rolling-update,tunnel-test-harness/fleet --bins
+cargo build --locked -p tunnel-test-harness --features tunnel-relay/rolling-update,tunnel-exit-node/rolling-update,fleet --example relay_groups
+"$BIN/tunnel-test-harness" verify-e1-33-graceful-departure
+"$BIN/tunnel-test-harness" verify-m7-ec025-handover
+"$BIN/examples/relay_groups" --binaries "$BIN" --relays 3 --exits 6 --rps 12 --seconds 6 --between 2 --stop roll --cluster-settings 'leave_seconds = 20'
+```
+
+Check the late claim in `actor_lifecycle_tests`, invalid credentials and the
+shared deadline in `peer_exit_wait_tests`, and the stalled writer and 1012
+cases in `tunnel-http-bridge`. Compare a zero-second stop and a paced stop.
+Repeat with mixed binaries and with `--users 1` for long transfers. Keep
+nonzero process exits, missing traffic between TERM and readiness, duplicate
+application receipts and failed requests visible. Never retry an ambiguous
+request to turn a failed run into a pass. The rolling example does not sample
+survivor readiness. Use the departure gate for that observation. Record the
+exact revision, features, fixtures and outcomes in [the tracker](tasks.md).
+
 ## Current bootstrap checks
 
 Run these commands from the repository root:

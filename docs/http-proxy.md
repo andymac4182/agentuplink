@@ -141,7 +141,11 @@ ignores it in the catalog, and an older exit refuses to start with it.
   is cut off. Each holds one of the exit's request slots, and a new one can
   [wait for a slot](#when-an-exit-is-full) as any call can. The tunnel never
   [compresses](#compress-bodies-inside-the-tunnel) one. HTTP/2 callers cannot
-  open one.
+  open one. With `tunnel-relay/rolling-update`, the relay can send a 1012 close
+  if the origin exchange breaks between frames. It tries for one second and
+  skips that close when a frame is incomplete or the service already sent a
+  close. A stalled write still has a ten-minute progress limit and shutdown
+  has a ten-second limit. Default builds drop a broken exchange.
 - **Cookies:** every service of a relay shares the relay's host name, so a
   browser would send one service's cookies to the next. Use them with one
   service, with callers that keep them apart, or with

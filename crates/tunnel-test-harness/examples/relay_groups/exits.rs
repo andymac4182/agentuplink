@@ -563,7 +563,7 @@ impl Exit {
             }
             let options = ConnectOptions::new(config);
             let session = options.cancellation.clone();
-            let (mut wait, mut busy) = (None, false);
+            let (mut wait, mut busy, mut let_go) = (None, false, false);
             self.tries.fetch_add(1, Relaxed);
             let opened = Instant::now();
             match timeout(Duration::from_secs(30), tunnel_exit_node::connect(options)).await {
@@ -588,13 +588,23 @@ impl Exit {
                         self.went(now);
                         self.tries.store(0, Relaxed);
                         self.refused_for.store(0, Relaxed);
-                        if opened.elapsed() > Duration::from_secs(60) {
+                        // Record the loss at Stopping. Closed has the final reason
+                        // only after both writers finish, just as in the connector.
+                        let lasted = opened.elapsed();
+                        let _ = timeout(Duration::from_secs(5), handle.stop()).await;
+                        let mut stopped = false;
+                        if let tunnel_exit_node::Readiness::Closed { reason } = &*readiness.borrow()
+                        {
+                            let_go = reason.starts_with(tunnel_exit_node::RELAY_LET_GO_SCOPE);
+                            stopped = reason.starts_with(tunnel_exit_node::RELAY_STOPPING_SCOPE);
+                        }
+                        if let_go || stopped || lasted > Duration::from_secs(60) {
                             failures = 0;
                         }
                     } else {
                         self.errors.fetch_add(1, Relaxed);
+                        let _ = timeout(Duration::from_secs(5), handle.stop()).await;
                     }
-                    let _ = timeout(Duration::from_secs(5), handle.stop()).await;
                 }
                 Ok(Err(error)) => {
                     if self.errors.fetch_add(1, Relaxed) == 0 {
@@ -621,7 +631,11 @@ impl Exit {
                     .expect("four bytes"),
             )) / f64::from(u32::MAX);
             let delay = most.mul_f64(0.5 + part / 2.0);
-            let delay = delay.max(wait.unwrap_or_default());
+            let delay = if let_go {
+                Duration::from_millis(200).mul_f64(part)
+            } else {
+                delay.max(wait.unwrap_or_default())
+            };
             tokio::select! {
                 () = stop.cancelled() => {}
                 () = sleep(delay) => {}

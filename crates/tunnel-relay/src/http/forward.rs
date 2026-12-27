@@ -3241,7 +3241,9 @@ async fn forward_once(
     target: PublicForwardTarget,
 ) -> Response {
     let stage_start = matches!(&target, PublicForwardTarget::HttpProxy).then(Instant::now);
-    if let Some(response) = cluster_unready_response(&state) {
+    if !crate::relay_beacon::ROLLING_UPDATE
+        && let Some(response) = cluster_unready_response(&state)
+    {
         return response;
     }
     let Some(exports) = state.http_forward.clone() else {
@@ -3278,6 +3280,20 @@ async fn forward_once(
         Some(addressed) => Cow::Owned(format!("Bearer {}", addressed.bearer)),
         None => Cow::Borrowed(bearer(headers)),
     };
+    // Check the token before taking a bounded place for a broken route.
+    // enter() authenticates it again after the wait, including key changes.
+    let first_wait = if crate::relay_beacon::ROLLING_UPDATE && !cluster_is_ready(&state) {
+        if let Err(error) = oidc.identify(&authorization) {
+            return refused_credential(&error, &exports, oidc, headers, request.uri());
+        }
+        let began = tokio::time::Instant::now();
+        if let Some(response) = open_retry::still_unready(&state, began).await {
+            return response;
+        }
+        Some(began)
+    } else {
+        None
+    };
     // The caller is known before the call takes a place here, so a request
     // without a valid token never holds one.
     let (claims, permit) = match state
@@ -3301,6 +3317,7 @@ async fn forward_once(
         claims,
         permit,
         stage_start,
+        first_wait,
     };
     Box::pin(forward_with_place(state, request, known)).await
 }
@@ -3314,6 +3331,7 @@ struct KnownCall {
     claims: tunnel_catalog::ValidatedClaims,
     permit: OwnedSemaphorePermit,
     stage_start: Option<Instant>,
+    first_wait: Option<tokio::time::Instant>,
 }
 
 /// Forward one call and tell its exit's counts, where calls are counted, how
@@ -3353,6 +3371,7 @@ async fn forward_known_call(
         claims,
         mut permit,
         mut stage_start,
+        first_wait,
     } = known;
     let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
         return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched");
@@ -3657,7 +3676,7 @@ async fn forward_known_call(
     }
     let (mut parts, mut body) = request.into_parts();
     let is_http_proxy = proxy_path.is_some();
-    let mut retry = Retry::default();
+    let mut retry = Retry::new(first_wait);
     let mut known_route = None;
     let mut admission_us = 0;
     // For whoever carries the connection, to ask whether it may go on.
@@ -3799,6 +3818,11 @@ async fn forward_known_call(
         {
             Ok(next) => {
                 permit = next.permit;
+                if crate::relay_beacon::ROLLING_UPDATE
+                    && let Err(error) = oidc.identify(&format!("Bearer {bearer_token}"))
+                {
+                    return refused_credential(&error, &exports, oidc, &spare.headers, &spare.uri);
+                }
                 // A group's call can go on at another exit.
                 if target.device_id != scope.device_id {
                     drop(held_place.take());

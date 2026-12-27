@@ -98,6 +98,8 @@ pub struct ClusterRelay {
     pub rekey: Arc<PeerRekey>,
     membership_handle: crate::MembershipRuntimeHandle,
     shutdown: CancellationToken,
+    /// How long the exits get to move before a stop.
+    leave: std::time::Duration,
     /// This process's liveness beacon (E1-14): refreshed by `beacon_task`
     /// until the relay has drained, then deleted by [`Self::shutdown`].
     liveness: Arc<RelayLiveness>,
@@ -115,6 +117,17 @@ impl ClusterRelay {
         self.shutdown.clone()
     }
 
+    /// Let the exits go to other relays, for as long as
+    /// `cluster.leave_seconds` allows, and only the first time
+    /// ([`RunningRelay::let_exits_go`]). Callers are still served, so a host
+    /// with a listener of its own closes that one afterwards.
+    pub async fn let_exits_go(&mut self) {
+        let window = std::mem::take(&mut self.leave);
+        if !window.is_zero() {
+            self.running.let_exits_go(window).await;
+        }
+    }
+
     /// Drain and stop: the relay is unready, device ownership leases are
     /// released, the departure is announced, the peer listener stops, and
     /// every task is cancelled and joined (`RunningRelay::shutdown` has the
@@ -123,7 +136,8 @@ impl ClusterRelay {
     /// # Errors
     /// The first failure among the relay, the peer readiness task and the
     /// membership runtime; every one is still joined.
-    pub async fn shutdown(self) -> Result<(), StartupError> {
+    pub async fn shutdown(mut self) -> Result<(), StartupError> {
+        self.let_exits_go().await;
         let Self {
             running,
             device_credentials,
@@ -134,6 +148,7 @@ impl ClusterRelay {
             rekey: _,
             membership_handle,
             shutdown,
+            leave: _,
             liveness,
             beacon_task,
             beacon_guard,
@@ -774,6 +789,7 @@ pub async fn start_cluster(
         rekey,
         membership_handle,
         shutdown,
+        leave: Duration::from_secs(cluster.leave_seconds),
         liveness,
         beacon_task,
         beacon_guard,
