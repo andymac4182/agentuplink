@@ -10,7 +10,13 @@ use std::process::{Child, Command, Stdio};
 
 const DECLARED: [&str; 2] = ["--redis-restarted-in-place", "--old-redis-unreachable"];
 /// The second address of each Redis here, for a relay that takes another way to it.
-const OTHER_WAY: &str = "127.0.0.2";
+// macOS does not bind the rest of 127/8 without an interface alias. Its
+// IPv6 loopback lets the old Redis keep its own listener without one.
+const OTHER_WAY: &str = if cfg!(target_os = "macos") {
+    "::1"
+} else {
+    "127.0.0.2"
+};
 /// How long a group without the command is watched staying out.
 const WATCHED: Duration = Duration::from_secs(20);
 
@@ -44,6 +50,13 @@ impl OwnRedis {
         format!("redis://{}/0", self.address)
     }
 
+    fn second_address(&self) -> GateResult<SocketAddr> {
+        Ok(SocketAddr::new(
+            OTHER_WAY.parse().map_err(|_| "second Redis address")?,
+            self.address.port(),
+        ))
+    }
+
     async fn start(&mut self) -> GateResult<redis::aio::MultiplexedConnection> {
         let binary = env::var_os("TUNNEL_REDIS_SERVER_BIN").unwrap_or("redis-server".into());
         let child = Command::new(binary)
@@ -52,19 +65,28 @@ impl OwnRedis {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| "start redis-server")?;
+        let pid = child.id();
         self.process = Some(child);
-        reconnect_admin(&self.url()).await
+        let mut admin = reconnect_admin(&self.url()).await?;
+        // Do not seed or reconfigure a different server if the port was
+        // occupied between choosing it and starting our child.
+        let info: String = redis::cmd("INFO")
+            .arg("server")
+            .query_async(&mut admin)
+            .await
+            .map_err(|_| "read Redis process identity")?;
+        let expected = format!("process_id:{pid}");
+        require(
+            info.lines().any(|line| line == expected),
+            "Redis process is not the fixture child",
+        )?;
+        Ok(admin)
     }
 
     /// Leave this Redis running, reached by its second address only, and give
     /// another one its place: the same address and port, and a copy of its files.
     async fn split(&self) -> GateResult<Self> {
-        let client = redis::Client::open(format!("redis://{OTHER_WAY}:{}/0", self.address.port()));
-        let mut admin = client
-            .map_err(|_| "second Redis address")?
-            .get_multiplexed_async_connection()
-            .await
-            .map_err(|_| "connect by the second address")?;
+        let mut admin = admin_connection(&format!("redis://{}/0", self.second_address()?)).await?;
         let first = self.address.to_string();
         for words in [
             &["CONFIG", "SET", "bind", OTHER_WAY][..],
@@ -216,8 +238,20 @@ impl Group {
         let status = wait_for_exit(&mut process, Duration::from_secs(50))
             .await
             .map_err(|_| "the authority went on with another Redis run")?;
-        let _ = process.shutdown(Duration::from_millis(100)).await;
-        require(!status.success(), "the authority ended as if all was well")
+        let output = process.stderr();
+        let diagnostic = String::from_utf8_lossy(&output);
+        let refused = diagnostic.contains("Redis run differs from independent durable approval")
+            || diagnostic.contains(
+                "membership publication conflict; independent authority state review required",
+            );
+        process
+            .shutdown(Duration::from_millis(100))
+            .await
+            .map_err(|_| "reap the authority after refusal")?;
+        require(
+            !status.success() && refused,
+            "authority did not refuse the changed run",
+        )
     }
 
     /// The two commands and the authority's start, as an operator gives them.
@@ -270,14 +304,6 @@ impl Group {
         }
         Ok(())
     }
-
-    /// Whether the relays' output holds this, one answer for each relay.
-    fn relays_said(&self, words: &str) -> Vec<bool> {
-        let processes = self.fixture.relay_processes.iter();
-        processes
-            .map(|relay| String::from_utf8_lossy(&relay.stderr()).contains(words))
-            .collect()
-    }
 }
 
 async fn in_a_group<F>(scenario: impl FnOnce(Group) -> F + Send + 'static)
@@ -288,13 +314,6 @@ where
     let (group, outcome) = timeout(SCENARIO_BOUND, scenario(group))
         .await
         .expect("the scenario ran past its bound");
-    if outcome.is_err() {
-        for relay in &group.fixture.relay_processes {
-            let text = String::from_utf8_lossy(&relay.stderr()).into_owned();
-            let from = text.len().saturating_sub(1500);
-            eprintln!("relay: {}", text.get(from..).unwrap_or(&text));
-        }
-    }
     let Group {
         mut fixture,
         redis,
@@ -319,7 +338,7 @@ async fn end_relays(fixture: &mut Fixture) -> GateResult {
         let text = String::from_utf8_lossy(&relay.stderr()).into_owned();
         let _ = relay.shutdown(PROCESS_BOUND).await;
         let expected = text.contains("left an owner release unsettled");
-        if !status.is_ok_and(|status| status.success() || expected) {
+        if !status.is_ok_and(|status| status.success() || (expected && status.code() == Some(1))) {
             outcome = Err("a relay did not end well");
         }
     }
@@ -356,11 +375,33 @@ scenario!(a_group_is_out_until_both_commands_are_given, |group| {
     group.authority_ends().await?;
 
     // Each declaration alone is refused, and nothing moves.
-    for some in [&[][..], &DECLARED[..1], &DECLARED[1..]] {
+    let state = group.fixture.state()?;
+    let binding = format!(
+        "tunnel-catalog:{}:meta:redis_run_id",
+        group.fixture.inventory["redis_namespace"]
+            .as_str()
+            .ok_or("namespace")?
+    );
+    for some in [
+        &[][..],
+        &DECLARED[..1],
+        &DECLARED[1..],
+        &[DECLARED[0], DECLARED[1], DECLARED[0]],
+        &[DECLARED[1], DECLARED[0], DECLARED[1]],
+    ] {
         require(!group.rebind(some)?.0, "rebound without both declarations")?;
         require(
             !group.approve(&next, some)?.0,
             "approved without both declarations",
+        )?;
+        let run: String = redis::cmd("GET")
+            .arg(&binding)
+            .query_async(&mut admin)
+            .await
+            .map_err(|_| "read the unchanged run")?;
+        require(
+            run == group.fixture.redis_run && group.fixture.state()? == state,
+            "a refused command changed the binding or approval",
         )?;
     }
     group
@@ -376,10 +417,20 @@ scenario!(a_group_is_out_until_both_commands_are_given, |group| {
         "group restart: served again {took:?} after the authority started, {:?} after the first command",
         asked.elapsed()
     );
+    let fixture = &mut group.fixture;
     require(
-        group.relays_said("AUTHORITY_UNAVAILABLE").len() == 3,
+        fixture.relay_processes.len() == 3,
         "a relay process is missing",
     )?;
+    for (relay, process) in fixture.relays.iter().zip(&mut fixture.relay_processes) {
+        wait_for_ready(
+            process,
+            relay.consumer,
+            &fixture.pki.server_ca.certificate_der,
+        )
+        .await
+        .map_err(|_| "a serving relay did not return to readiness")?;
+    }
 
     // One owner, and a newer one than before.
     let fresh = RedisCatalog::connect_for_recovery(
@@ -401,6 +452,34 @@ scenario!(a_group_is_out_until_both_commands_are_given, |group| {
         "the device came back without a newer owner epoch",
     )
 });
+
+scenario!(
+    a_fast_rebind_does_not_reuse_the_old_authoritys_confirmation,
+    |group| {
+        // The authority can still answer from the last confirmed publication
+        // until its next publish attempt discovers the changed Redis run.
+        // Exercise that interval, without waiting for the authority to exit.
+        group.redis.kill();
+        let mut admin = group.redis.start().await?;
+        let next = redis_run(&mut admin).await?;
+        let (done, said) = group.rebind(&DECLARED)?;
+        require(done && said.contains(&next), "early rebind failed")?;
+        group
+            .stays_out("relay-command-only", Duration::from_secs(8))
+            .await?;
+        group.authority_ends().await?;
+        require(
+            group.approve(&next, &DECLARED)?.0,
+            "approve after early rebind",
+        )?;
+        group.fixture.redis_run = next;
+        group.fixture.start_authority().await?;
+        group
+            .serves_within("after-early-rebind", Duration::from_secs(90))
+            .await
+            .map(drop)
+    }
+);
 
 scenario!(
     a_device_revoked_just_before_the_restart_stays_out,
@@ -436,6 +515,18 @@ scenario!(
         group.authority_ends().await?;
         group.bring_back(&mut admin).await?;
         group.stays_out("older-copy", WATCHED).await?;
+        // A refusal at the former owner alone leaves two other possible
+        // entry points. Check the relays that were idle at revocation too.
+        for relay in &group.fixture.relays {
+            let (status, _) = common::health_request(
+                relay.consumer,
+                &group.fixture.pki.server_ca.certificate_der,
+                "/readyz",
+            )
+            .await
+            .map_err(|_| "read a relay's readiness after rollback")?;
+            require(status == 503, "a relay accepted the older copy")?;
+        }
         revoked.credential_probe_fails().await
     }
 );
@@ -563,9 +654,7 @@ impl Group {
             None,
         )
         .map_err(|_| "second Redis TLS")?;
-        let mut upstream = self.redis.address;
-        upstream.set_ip(OTHER_WAY.parse().map_err(|_| "second address")?);
-        let proxy = RedisTlsProxy::bind(upstream, tls)
+        let proxy = RedisTlsProxy::bind(self.redis.second_address()?, tls)
             .await
             .map_err(|_| "second Redis proxy")?;
         let serving = self.fixture.proxy.as_ref().ok_or("Redis proxy")?.url();

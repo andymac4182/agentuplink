@@ -396,6 +396,10 @@ fn a_redis_that_restarted_in_place_is_approved_by_naming_both_runs() {
     let round = engine.reserve_round().unwrap();
     engine.confirm(round).unwrap();
     let version = engine.state.membership_high_water;
+    let prior = checkpoint(&mut engine);
+    let held = fs::read(&fixture.config.state_path).unwrap();
+    assert!(approve_restart(&fixture.config, RUN_A, RUN_B).is_err());
+    assert_eq!(fs::read(&fixture.config.state_path).unwrap(), held);
     drop(engine);
     let before = fs::read(&fixture.config.state_path).unwrap();
     for (previous, next) in [
@@ -408,11 +412,17 @@ fn a_redis_that_restarted_in_place_is_approved_by_naming_both_runs() {
         assert_eq!(fs::read(&fixture.config.state_path).unwrap(), before);
     }
     approve_restart(&fixture.config, RUN_A, RUN_B).unwrap();
-    let engine = fixture.engine();
+    let mut engine = fixture.engine();
     assert_eq!(engine.expected_run(), RUN_B);
     assert_eq!(engine.state.membership_high_water, version);
+    assert_eq!(engine.state.checkpoint_high_water, prior.checkpoint_version);
     assert_eq!(engine.inventory().revision, 1);
     assert!(matches!(engine.publication, Publication::Unpublished));
+    assert!(engine.checkpoint(NONCE.into()).is_err());
+    assert_eq!(confirm_next(&mut engine), version + 1);
+    let next = checkpoint(&mut engine);
+    assert_eq!(next.checkpoint_version, prior.checkpoint_version + 1);
+    assert_eq!(next.minimum_versions["relay-a"], version + 1);
     drop(engine);
     // The same command again finds another run approved and changes nothing.
     assert!(approve_restart(&fixture.config, RUN_A, RUN_B).is_err());
