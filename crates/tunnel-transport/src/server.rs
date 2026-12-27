@@ -1206,8 +1206,8 @@ where
             // certificates are expected per-connection authentication failures.
             // Task row M6-C52: a certificate refusal is the answer to "why is
             // my device refused", so it is logged at the default level with a
-            // fixed label; anything else (a scanner, a health check's bare
-            // TCP close) stays at debug.
+            // fixed label. DEP-25 can also label negotiation failures.
+            // A health check's bare TCP close stays at debug.
             // Any peer that can reach the listener can trigger it, so the
             // line is rate limited per label (review of M6-C52).
             log_handshake_failure(&TLS_REFUSAL_LOG, listener, &error);
@@ -1797,10 +1797,16 @@ impl ServedConnectionPhase {
     }
 }
 
+#[cfg(feature = "tls-refusal-diagnostics")]
+pub(crate) mod refusals;
+#[cfg(feature = "tls-refusal-diagnostics")]
+use refusals::log_handshake_failure;
+
 /// Log a failed TLS handshake: a certificate refusal at `info` with its fixed
 /// label, rate limited per label; anything else at `debug`.  Served and
 /// over-capacity connections share it (M6-C156).  Returns the refusal label,
 /// if the failure had one.
+#[cfg(not(feature = "tls-refusal-diagnostics"))]
 fn log_handshake_failure(
     limiter: &crate::log_limit::RefusalLogLimiter,
     listener: &'static str,
