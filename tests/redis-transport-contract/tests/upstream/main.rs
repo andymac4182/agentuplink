@@ -71,3 +71,42 @@ async fn binary_round_trip() {
     )
     .await;
 }
+
+#[cfg(not(feature = "transport"))]
+async fn pipeline(lane: &Lane, commands: &[Vec<Vec<u8>>]) -> Result<Vec<Value>, Error> {
+    lane.pipeline_before(commands, end()).await
+}
+
+#[cfg(feature = "transport")]
+fn failure(err: transport::Error) -> Error {
+    match err.sent() {
+        transport::Sent::Unknown => Error::OutcomeUnknown,
+        transport::Sent::No => Error::NotDispatched,
+        transport::Sent::Answered => {
+            Error::Server(err.server().unwrap().code().unwrap().to_owned())
+        }
+    }
+}
+
+#[cfg(feature = "transport")]
+fn request(commands: &[Vec<Vec<u8>>]) -> transport::Request {
+    let first = &commands[0];
+    let mut request =
+        transport::Request::new(std::str::from_utf8(&first[0]).unwrap()).args(&first[1..]);
+    for row in &commands[1..] {
+        request = request
+            .and(std::str::from_utf8(&row[0]).unwrap())
+            .args(&row[1..]);
+    }
+    request
+}
+
+#[cfg(feature = "transport")]
+async fn pipeline(lane: &Lane, commands: &[Vec<Vec<u8>>]) -> Result<Vec<Value>, Error> {
+    let result = lane
+        .0
+        .run(request(commands), end())
+        .await
+        .map_err(failure)?;
+    Ok(result.values().map(adapter::owned).collect())
+}

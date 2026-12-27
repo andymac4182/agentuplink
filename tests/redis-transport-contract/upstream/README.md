@@ -94,3 +94,17 @@ The local clients follow the [RESP integer grammar](https://redis.io/docs/latest
 They accept signed decimal digits, including leading zeroes. They reject
 whitespace even though the upstream fallback trims it. A malformed frame
 after dispatch is an unknown outcome and the connection is retired.
+
+## Reading the mapping
+
+The files in [cases](cases/) are human-reviewed decisions. Under each
+pinned path, the first column lists exact function lines, names, doc
+opening lines or AFL seed names. There are no pathname wildcards or
+catch-all categories. The second column is redis-transport and the third
+is redis-twin. An equals sign repeats the transport decision. Each test
+name identifies a Rust test in the opt-in target. `probe/` names a family
+in the original 78-row binary, and `crate/` names a redis-transport crate
+test. Multiple names require **all** those checks to pass. A leading
+minus excludes the source assertion for that client. Any tests following
+a minus check related boundaries only. The final column explains what
+transfers or why the upstream behavior is outside the client API.
