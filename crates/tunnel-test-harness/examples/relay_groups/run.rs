@@ -6,7 +6,11 @@ use std::{
 };
 
 use serde_json::json;
-use tokio::{sync::mpsc, time::sleep};
+use tokio::{
+    sync::mpsc,
+    task::JoinHandle,
+    time::{sleep, sleep_until, timeout},
+};
 use tokio_util::sync::CancellationToken;
 use tunnel_test_harness::{FixturePki, OidcFixture};
 
@@ -358,6 +362,111 @@ fn course(samples: &[Sample], from: u64, to: u64) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Reject an incomplete measurement even if the only unfinished request
+/// would have landed above the reported percentile.
+async fn drain(mut jobs: Vec<JoinHandle<()>>, budget: Duration) -> Outcome {
+    let result = timeout(budget, futures_util::future::try_join_all(&mut jobs)).await;
+    if matches!(result, Ok(Ok(_))) {
+        return Ok(());
+    }
+    for job in jobs {
+        job.abort();
+    }
+    Err(format!("incomplete measurement drain: {result:?}"))
+}
+
+/// Both sides count a forwarded HTTP stream, including uncompressed hops.
+/// Require every relay's counters so a missing scrape cannot resemble zero.
+async fn forwarding(group: &Group) -> Outcome<serde_json::Value> {
+    let answers = futures_util::future::join_all(group.relays.iter().map(metrics)).await;
+    let mut rows = Vec::new();
+    for answer in answers {
+        let series = answer.ok_or("missing relay metrics")?;
+        let hops = |role: &str| -> Outcome<u64> {
+            let label = format!("role=\"{role}\"");
+            let mut values = series
+                .iter()
+                .filter(|(key, _)| {
+                    key.starts_with("tunnel_relay_http_body_zstd_hops_total{")
+                        && key.contains(&label)
+                })
+                .map(|(_, n)| *n as u64);
+            let first = values.next().ok_or("missing peer hop counter")?;
+            Ok(first + values.sum::<u64>())
+        };
+        let sessions = series
+            .iter()
+            .find(|(name, _)| name == "tunnel_relay_device_sessions")
+            .ok_or("missing session count")?
+            .1 as u64;
+        rows.push(json!({
+            "sessions": sessions,
+            "ingress": hops("ingress")?, "owner": hops("owner")?,
+        }));
+    }
+    Ok(json!(rows))
+}
+
+/// Match each sample to an independently counted offer. Include late
+/// completions by offer time, unlike the legacy completion-time summaries.
+fn measured(
+    samples: &[Sample],
+    offered: usize,
+    span: std::ops::Range<u64>,
+    before: &[(f64, u64)],
+    after: &[(f64, u64)],
+) -> Outcome<serde_json::Value> {
+    if samples.len() != offered {
+        return Err(format!(
+            "incomplete measurement: {offered} offers, {} samples",
+            samples.len()
+        ));
+    }
+    if before.is_empty()
+        || before.len() != after.len()
+        || before
+            .iter()
+            .zip(after)
+            .any(|(a, b)| a.1 == 0 || b.1 == 0 || b.0 < a.0)
+    {
+        return Err("missing or inconsistent relay usage".to_owned());
+    }
+    let mut seen = vec![false; offered];
+    let mut asked = vec![0_u64; before.len()];
+    let mut latencies = Vec::new();
+    let mut failures = 0_u64;
+    for sample in samples {
+        let done = seen
+            .get_mut(sample.offer)
+            .ok_or("sample for unknown offer")?;
+        if std::mem::replace(done, true) {
+            return Err("duplicate sample for one offer".to_owned());
+        }
+        if sample.group == 0 && span.contains(&sample.offered_at) {
+            *asked
+                .get_mut(sample.relay)
+                .ok_or("sample for unknown relay")? += 1;
+            if sample.status == 200 {
+                latencies.push(sample.micros);
+            } else {
+                failures += 1;
+            }
+        }
+    }
+    if latencies.is_empty() {
+        return Err("no successful offers in measurement interval".to_owned());
+    }
+    latencies.sort_unstable();
+    let cpu: Vec<_> = after.iter().zip(before).map(|(a, b)| a.0 - b.0).collect();
+    let rss = |usage: &[(f64, u64)]| usage.iter().map(|row| row.1).collect::<Vec<_>>();
+    Ok(json!({
+        "offered_all": offered, "asked": asked, "cpu_seconds": cpu,
+        "rss_kib_start": rss(before), "rss_kib_end": rss(after),
+        "answered": latencies.len(), "failed": failures, "p50_ms": part(&latencies, 50),
+        "p95_ms": part(&latencies, 95), "p99_ms": part(&latencies, 99),
+    }))
+}
+
 #[allow(clippy::too_many_lines)]
 pub async fn run() -> Outcome {
     let options = Options::read()?;
@@ -547,11 +656,22 @@ pub async fn run() -> Outcome {
     } else {
         (options.rps / 10).max(options.groups * options.relays)
     };
+    let measure = options.answer_bytes > 0 || options.caller_relay.is_some();
+    let observe_hops = measure && options.stop == "none";
+    let mut hops = Vec::new();
+    let offers = Arc::<std::sync::atomic::AtomicUsize>::default();
+    let load_start = Instant::now() + Duration::from_millis(200);
+    let stop_callers = CancellationToken::new();
+    let mut caller_jobs = Vec::new();
     let waiting: Arc<load::Waiting> = Arc::default();
     for n in 0..callers {
         let index = n % options.groups;
         let group = &groups[index];
         let caller = Caller {
+            measurement: measure.then(|| load::Measurement {
+                first: load_start + Duration::from_secs_f64((n as f64 + 0.5) / options.rps as f64),
+                offers: offers.clone(),
+            }),
             group: index,
             relay: options
                 .caller_relay
@@ -573,16 +693,36 @@ pub async fn run() -> Outcome {
             samples: sender.clone(),
             waiting: waiting.clone(),
         };
-        running.push(tokio::spawn(caller.run(stop.clone())));
+        if measure {
+            caller_jobs.push(tokio::spawn(caller.run(stop_callers.clone())));
+        } else {
+            running.push(tokio::spawn(caller.run(stop.clone())));
+        }
     }
-    sleep(Duration::from_secs(3)).await;
+    let warmed = load_start + Duration::from_secs(3);
+    if measure {
+        sleep_until((warmed - Duration::from_millis(50)).into()).await;
+        if observe_hops {
+            hops.push(forwarding(&groups[0]).await?);
+        }
+        sleep_until(warmed.into()).await;
+    } else {
+        sleep(Duration::from_secs(3)).await;
+    }
     let steady = now();
     let before: Vec<_> = groups.iter().map(Group::cpu).collect();
-    let measure = options.answer_bytes > 0 || options.caller_relay.is_some();
     let relays_before = measure.then(|| groups[0].relay_usage()).transpose()?;
     let carried_before = carried();
     let half = Duration::from_secs(options.seconds / 2);
-    sleep(half).await;
+    if measure {
+        if observe_hops {
+            sleep_until((warmed + half / 2).into()).await;
+            hops.push(forwarding(&groups[0]).await?);
+        }
+        sleep_until((warmed + half).into()).await;
+    } else {
+        sleep(half).await;
+    }
     let per_exit: Vec<_> = carried()
         .iter()
         .zip(carried_before)
@@ -595,6 +735,9 @@ pub async fn run() -> Outcome {
         .collect();
     let stopped = now();
     let relays_after = measure.then(|| groups[0].relay_usage()).transpose()?;
+    if observe_hops {
+        hops.push(forwarding(&groups[0]).await?);
+    }
     let cores: Vec<Vec<f64>> = groups
         .iter()
         .zip(before)
@@ -711,14 +854,29 @@ pub async fn run() -> Outcome {
         .map(|it| it.ready_at.load(Relaxed).saturating_sub(stopped) * 1_000)
         .collect();
     arrivals.sort_unstable();
+    if measure {
+        // Keep exits alive until all offers have outcomes.
+        stop_callers.cancel();
+        drain(caller_jobs, Duration::from_secs(20)).await?;
+        if observe_hops {
+            hops.push(forwarding(&groups[0]).await?);
+        }
+    }
     let last = spread(&groups[0]).await;
     stop.cancel();
     drop(sender);
-    let _ = tokio::time::timeout(
-        Duration::from_secs(20),
-        futures_util::future::join_all(running),
-    )
-    .await;
+    if measure {
+        drain(running, Duration::from_secs(20)).await?;
+        if !receiver.is_closed() {
+            return Err("sample writer still active after drain".to_owned());
+        }
+    } else {
+        let _ = timeout(
+            Duration::from_secs(20),
+            futures_util::future::join_all(running),
+        )
+        .await;
+    }
     let mut samples = Vec::new();
     while let Ok(sample) = receiver.try_recv() {
         samples.push(sample);
@@ -733,16 +891,22 @@ pub async fn run() -> Outcome {
             - start.elapsed().as_secs_f64();
         let line = |it: &Sample| {
             let wall = |at: u64| began + at as f64 / 1_000.0;
-            json!([
-                wall(it.offered_at),
-                wall(it.at),
-                it.relay,
-                it.exit,
-                it.status,
-                it.refusal,
-                it.path
-            ])
-            .to_string()
+            let mut row = vec![
+                json!(wall(it.offered_at)),
+                json!(wall(it.at)),
+                json!(it.relay),
+                json!(it.exit),
+                json!(it.status),
+                json!(it.refusal),
+                json!(it.path),
+            ];
+            if measure {
+                row.push(json!(
+                    it.group == 0 && (steady..stopped).contains(&it.offered_at)
+                ));
+                row.push(json!(it.micros));
+            }
+            json!(row).to_string()
         };
         let lines: Vec<_> = samples.iter().map(line).collect();
         std::fs::write(&options.samples, lines.join("\n")).map_err(|error| error.to_string())?;
@@ -766,30 +930,86 @@ pub async fn run() -> Outcome {
         "spread": last,
     });
     if let (Some(before), Some(after)) = (relays_before, relays_after) {
-        // Count all requests offered during the CPU interval, including late
-        // completions. Existing summaries bucket by completion time instead.
-        let mut asked = vec![0_u64; options.relays];
-        let mut latencies = Vec::new();
-        let mut failures = 0_u64;
-        for sample in &samples {
-            if sample.group == 0 && (steady..stopped).contains(&sample.offered_at) {
-                asked[sample.relay] += 1;
-                if sample.status == 200 {
-                    latencies.push(sample.micros);
-                } else {
-                    failures += 1;
-                }
-            }
+        result["before_by_relay"] = measured(
+            &samples,
+            offers.load(Relaxed),
+            steady..stopped,
+            &before,
+            &after,
+        )?;
+        if observe_hops {
+            result["peer_hops_before_mid_after_drained"] = json!(hops);
         }
-        latencies.sort_unstable();
-        let cpu: Vec<_> = after.iter().zip(&before).map(|(a, b)| a.0 - b.0).collect();
-        let rss = |usage: &[(f64, u64)]| usage.iter().map(|row| row.1).collect::<Vec<_>>();
-        result["before_by_relay"] = json!({
-            "asked": asked, "cpu_seconds": cpu, "rss_kib_start": rss(&before), "rss_kib_end": rss(&after),
-            "answered": latencies.len(), "failed": failures, "p50_ms": part(&latencies, 50),
-            "p95_ms": part(&latencies, 95), "p99_ms": part(&latencies, 99),
-        });
     }
     say("result", result);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offer(id: usize) -> Sample {
+        Sample {
+            offer: id,
+            group: 0,
+            relay: 0,
+            exit: 1,
+            offered_at: 150,
+            at: 230,
+            micros: 80_000,
+            status: 200,
+            refusal: String::new(),
+            path: format!("/{id}"),
+        }
+    }
+
+    #[test]
+    fn measured_population_requires_exactly_one_outcome_per_offer() {
+        let usage = [(1.0, 1_000)];
+        let check = |samples: &[Sample]| measured(samples, 2, 100..200, &usage, &usage);
+        assert!(check(&[offer(0)]).is_err());
+        assert!(check(&[offer(0), offer(0)]).is_err());
+        assert!(check(&[offer(0), offer(2)]).is_err());
+        let mut early = offer(1);
+        early.offered_at = 99;
+        let row = check(&[early, offer(0)]).expect("late completion stays in the offer interval");
+        assert_eq!(row["asked"], json!([1]));
+        assert_eq!(row["offered_all"], 2);
+        assert_eq!(row["p99_ms"], 80.0);
+    }
+
+    #[test]
+    fn empty_or_unmeasured_population_cannot_report_fast_tail_latency() {
+        let usage = [(1.0, 1_000)];
+        assert!(measured(&[], 0, 100..200, &usage, &usage).is_err());
+        assert!(measured(&[offer(0)], 1, 10..50, &usage, &usage).is_err());
+        assert!(measured(&[offer(0)], 1, 100..200, &usage, &[]).is_err());
+        let mut failed = offer(0);
+        failed.status = 0;
+        assert!(measured(&[failed.clone()], 1, 100..200, &usage, &usage).is_err());
+        let result =
+            measured(&[failed, offer(1)], 2, 100..200, &usage, &usage).expect("mixed outcomes");
+        assert_eq!(result["asked"], json!([2]));
+        assert_eq!(result["answered"], 1);
+        assert_eq!(result["failed"], 1);
+    }
+
+    #[tokio::test]
+    async fn incomplete_drain_invalidates_measurement() {
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        assert!(drain(vec![stuck], Duration::from_millis(10)).await.is_err());
+        let cancelled = tokio::spawn(std::future::pending::<()>());
+        cancelled.abort();
+        assert!(
+            drain(vec![cancelled], Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+        assert!(
+            drain(vec![tokio::spawn(async {})], Duration::from_secs(1))
+                .await
+                .is_ok()
+        );
+    }
 }

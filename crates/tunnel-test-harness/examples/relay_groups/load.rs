@@ -33,6 +33,8 @@ use super::{
 /// for a wrong one.
 #[derive(Clone)]
 pub struct Sample {
+    /// Assigned before admission, independently of how a request ends.
+    pub offer: usize,
     pub group: usize,
     /// The relay that was asked, and the exit's place in the list.
     pub relay: usize,
@@ -160,7 +162,14 @@ impl Drop for OneWaiting {
     }
 }
 
+/// Only the opt-in measurement uses a common clock and independent offer IDs.
+pub struct Measurement {
+    pub first: Instant,
+    pub offers: Arc<AtomicUsize>,
+}
+
 pub struct Caller {
+    pub measurement: Option<Measurement>,
     pub group: usize,
     pub relay: usize,
     pub consumers: Vec<std::net::SocketAddr>,
@@ -225,9 +234,14 @@ impl Caller {
         let seed = self
             .seed
             .unwrap_or_else(|| uuid::Uuid::new_v4().as_u64_pair().0);
-        let mut ticks = tokio::time::interval(self.interval);
+        let mut ticks = if let Some(measurement) = &self.measurement {
+            tokio::time::interval_at(measurement.first.into(), self.interval)
+        } else {
+            let ticks = tokio::time::interval(self.interval);
+            sleep(self.interval.mul_f64((seed % 1_000) as f64 / 1_000.0)).await;
+            ticks
+        };
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        sleep(self.interval.mul_f64((seed % 1_000) as f64 / 1_000.0)).await;
         let caller = Arc::new(self);
         let (idle, mut returned) = mpsc::unbounded_channel::<(usize, Sender)>();
         let mut asked = tokio::task::JoinSet::new();
@@ -238,9 +252,18 @@ impl Caller {
             let connection = std::iter::from_fn(|| returned.try_recv().ok())
                 .find(|(at, sender)| *at == relay && !sender.is_closed());
             number += 1;
+            let offer = if let Some(measurement) = &caller.measurement {
+                if stop.is_cancelled() {
+                    break;
+                }
+                measurement.offers.fetch_add(1, Relaxed)
+            } else {
+                0
+            };
             let offered_at = caller.now();
             let Some(place) = caller.waiting.begin() else {
                 let _ = caller.samples.send(Sample {
+                    offer,
                     group: caller.group,
                     relay,
                     exit: usize::MAX,
@@ -256,7 +279,7 @@ impl Caller {
             let (caller, idle) = (caller.clone(), idle.clone());
             asked.spawn(async move {
                 let _place = place;
-                let done = caller.once(relay, connection, seed, number, offered_at);
+                let done = caller.once(relay, connection, seed, number, offered_at, offer);
                 if let Some(sender) = done.await {
                     let _ = idle.send((relay, sender));
                 }
@@ -273,6 +296,7 @@ impl Caller {
         seed: u64,
         number: u64,
         offered_at: u64,
+        offer: usize,
     ) -> Option<Sender> {
         let began = Instant::now();
         let mut connection = match connection {
@@ -292,6 +316,7 @@ impl Caller {
             }
         };
         let _ = self.samples.send(Sample {
+            offer,
             group: self.group,
             relay,
             exit: place,
