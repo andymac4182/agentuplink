@@ -172,6 +172,8 @@ impl Shared {
         }
         if let Err(refused) = self.mailbox.send(Some(parcel)) {
             if let Some(parcel) = refused.0 {
+                // The receiver closed between admission and publication.
+                self.room.leave(Taken::share(commands, parcel.bytes.len()));
                 caller.put_back(parcel);
                 caller.keep();
             }
@@ -1046,6 +1048,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             end.go_back(ended.map_err(|kind| Error::unsent(kind, Stage::Reply)));
         }
         Poll::Ready(())
+    }
+}
+
+impl<S> Drop for Driver<S> {
+    fn drop(&mut self) {
+        // Shutdown can skip end(), even before the first poll. Dropping the
+        // mailbox alone cannot wake callers that are still waiting for room.
+        // close preserves the cause already published by end().
+        self.room.close(false);
     }
 }
 

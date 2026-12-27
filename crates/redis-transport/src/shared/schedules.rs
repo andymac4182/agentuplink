@@ -144,3 +144,21 @@ async fn dropping_a_drain_does_not_withdraw_its_marker() {
     ready_now(&mut driver);
     assert!(shared.is_lost());
 }
+
+#[tokio::test(start_paused = true)]
+async fn failed_publication_refunds_the_entire_reservation() {
+    let (shared, mut driver, _peer) = fixture(SharedConfig {
+        queue_commands: 2,
+        queue_bytes: 2 * PING.len(),
+        ..SharedConfig::default()
+    });
+    // Keep admission open but close the receiver, as seen by a caller that
+    // already passed the admission check when the mailbox closed.
+    driver.mailbox.close();
+    for _ in 0..2 {
+        let request = Request::new("PING").and("PING");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let error = ready_now(shared.run(request, deadline)).unwrap_err();
+        assert_eq!(error, Error::unsent(Kind::Closed, Stage::Queue));
+    }
+}

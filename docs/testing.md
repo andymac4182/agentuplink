@@ -1042,6 +1042,15 @@ cargo test --locked -j 1 -p redis-transport
   collection left a caller asleep. The regression checks the wake, exact
   reuse of two commands and 28 bytes, refusal of an extra admission and
   the wire order. A cancelled drain must still close the connection.
+- **AU-REDIS-DRIVER-02** stops a current-thread owner before its first
+  poll and after a command reaches the peer. At `7215ecfb` both tests
+  missed the first capacity wake. With the guard, both the head waiter
+  and the caller behind it wake before time advances. The queued request,
+  both waiters and a later call get `Closed / Queue / No`. A command seen
+  by the peer gets `Closed / Reply / Unknown` and the peer sees EOF.
+  Closing just the receiver also exposed a reservation leak on the second
+  failed publication. Both attempts must now return immediately. The
+  silence and malformed-reply tests check the original cause after close.
 
 These component checks leave the relay setting off by default. Formal
 correspondence, wider network acceptance and hosted CI remain separate.
