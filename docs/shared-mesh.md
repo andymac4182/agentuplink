@@ -1,6 +1,6 @@
 # Shared mesh components
 
-Agent Uplink owns seven small workspace crates also usable from mount-rs
+Agent Uplink owns eight shared workspace crates also usable from mount-rs
 with Cargo Git dependencies pinned to an immutable revision. Keep their
 manifests independent of workspace inheritance and check the Rust 1.95
 consumer before advancing the pin. These packages are unpublished.
@@ -16,8 +16,9 @@ behind it, through the last pending write (MPATH-03). The two 9P adapters use `n
 
 | Crate | Responsibility |
 | --- | --- |
-| [`mesh-cache`](../crates/mesh-cache/README.md) | Checked admission, expiry hints, lookup fronts, queued work, shared fills and a bounded in-memory byte store. Use with default features disabled for numeric limits alone. |
-| [`mesh-cache-distributed`](../crates/mesh-cache-distributed/README.md) | Pluggable L1 and backing stores, optional Redis, deadline-bounded peer reads, placement and batched hint refresh. |
+| [`mesh-cache`](../crates/mesh-cache/README.md) | Checked admission, expiry hints, lookup fronts, queued work, shared fills and a bounded in-memory byte store. The optional `disk` feature adds pinned immutable files and recovery. Byte and entry reservations work without filesystem dependencies. |
+| [`mesh-cache-distributed`](../crates/mesh-cache-distributed/README.md) | Pluggable cache tiers, optional Redis and fill coordination, adaptive peer reads, verified streaming and bounded background work. |
+| [`mesh-coordination`](../crates/mesh-coordination/README.md) | Renewable fenced leases, shared fill results and expiring holder advertisements. Memory for one process and optional Redis for independent processes. |
 | `mesh-http` | Remove connection-specific headers, collect a bounded body, slice large owned records and reserve stream and connection bytes together. |
 | `mesh-transport` | Listener capacity, timeouts, overload decisions, request and socket counters, atomic pin snapshots, QUIC credit and HTTP/3 DATA transfers. |
 | `mesh-test-support` | Development fixtures for RESP framing and a loopback UDP path with delay, loss, payload limits and reordering. The `quic` feature checks initial receive credit. The `listener` feature reads one non-pipelined loopback HTTP/1.1 response at a time. |
@@ -30,6 +31,33 @@ no queue or connection policy. Each consumer owns admission, deadlines,
 server error handling and the decision about whether an operation may
 be repeated. The [client comparison](../tests/redis-transport-contract/race/README.md)
 keeps the two experimental clients and the catalog batcher separate.
+
+## Cache composition
+
+Use immutable, versioned keys and a separate namespace for each trust
+boundary. The caller is responsible for authorizing reads and selecting
+eligible peers. Verify candidates against trusted metadata before accepting
+them. A holder advertisement is a hint. It can outlive an eviction and must
+never grant access or prove that a write succeeded.
+
+* Start with `mesh-cache` for local storage. Share a tier budget across
+  participating stores to cap aggregate use. Keep filesystem support off
+  where the caller has no private cache directory.
+* Use `mesh-cache-distributed` for read-through, peer selection and bounded
+  placement. Give the maintenance worker its own execution time. Cache hits
+  do not have to wait for a remote refresh. The `coordination` feature adds
+  a fill adapter. Enable `redis` as well to use a shared Redis backend.
+* For small objects the fill owner publishes verified bytes under its
+  current token and generation. Followers read them with the remaining
+  lifetime. A timed-out publication can have succeeded. Reconcile against
+  the shared result before repeating work that has side effects.
+* For large objects, stream into a private stage using
+  [`verify_to_stage`](../crates/mesh-cache-distributed/src/stream.rs).
+  Only publish the winner after it passes the integrity and length checks.
+  Use an application-owned manifest for coordinated large transfers.
+
+These APIs are opt-in. Existing relay ownership, catalog data, consumer
+dependency pins and network formats are unchanged.
 
 ## Ownership and trust
 
@@ -121,12 +149,23 @@ Run the shared tests from this checkout.
 
 ```sh
 cargo test --locked -p mesh-http -p mesh-transport -p mesh-test-support --all-features
-cargo test --locked -p mesh-redis -p mesh-cache -p mesh-cache-distributed --all-features
+cargo test --locked -p mesh-redis -p mesh-cache -p mesh-cache-distributed -p mesh-coordination --all-features
+cargo test --locked -p mesh-cache --no-default-features
+cargo test --locked --release --manifest-path crates/mesh-cache-distributed/measure/Cargo.toml
 cargo test --locked -p ninep-wire -p tunnel-fs-ninep
 cargo test --locked -p tunnel-transport --test m6_listener_capacity --test m6_listener_turnover --test m7_listener_permits
 cargo test --locked -p tunnel-transport --test peer_stalls
 cargo test --release --locked -p tunnel-transport --test peer_stalls -- --ignored --nocapture --test-threads=1
 cargo test --locked -p tunnel-transport --test e1_peer_liveness -- --include-ignored --test-threads=1
+```
+
+To exercise the optional cache paths, install the `redis-server` binary
+and start a disposable Redis primary on loopback. Set `REDIS_TWIN_TEST_ADDRESS` to its socket address. This
+runs the shared-store contracts and the coordinated cold-read test with
+ten independent Redis connections.
+
+```sh
+cargo test --locked -p mesh-cache -p mesh-coordination -p mesh-cache-distributed --all-features -- --include-ignored --test-threads=1
 ```
 
 Each impairment profile runs four waves of eight streams. Check the

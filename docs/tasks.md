@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T13:55:03+10:00
+Last updated: 2026-12-28T16:31:15+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1806,6 +1806,9 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 
 | ID | Task | Status | Owner | Acceptance scope and evidence | Completed at |
 | --- | --- | --- | --- | --- | --- |
+| MESH-COORD-01 | Share fenced leases and expiring holder advertisements. | in progress | Codex | [Local checks](shared-mesh.md#verification) for memory and disposable Redis. Check one fill for 100 concurrent callers, stale owner rejection, conditional cleanup, cancellation, expiry and unknown writes. | — |
+| MESH-CACHE-01 | Combine cache tiers, adaptive peer reads, verified streaming and optional fill coordination. | in progress | Codex | [Local checks](shared-mesh.md#verification) for slow and corrupt peers, bounded warming, renewal, loser cleanup and independent reads during maintenance. Check the standalone cache meter and Rust 1.95 consumer. | — |
+| MESH-LOCAL-01 | Bound local admission and add an optional immutable disk tier. | in progress | Codex | [Local checks](shared-mesh.md#verification) for pinned reads, atomic promotion, cancellation, disk headroom, concurrent reservations, startup reconciliation and corruption. | — |
 | PERF-01 | Share bounded transport primitives and test fixtures with mount-rs. Keep relay owner, Redis and record-copy work in the mesh task. | implemented awaiting verification | Codex | [Scope and reruns](shared-mesh.md). Test all shared packages, both consumers, real Redis and delayed and impaired peer streams. Rerun the full workspace and hosted M7, rotation and adapter gates before carrying forward any affected historical verification. | — |
 | PERF-02 | Share raw 9P fields without changing either filesystem profile. | implemented awaiting verification | Codex | [Scope](shared-mesh.md). Re-encode the shared fixtures in both codecs at every split and run both package suites. Keep the profile-specific UTF-8 and qid checks. Rerun filesystem acceptance before renewing its historical verification. | — |
 | MPATH-01 | [x] Read the caller, the grant and the owner of a forwarded HTTP request in one Redis operation at each relay. | implemented awaiting verification | Claude | [What a forwarded request reads](cluster.md). Redis calls for each request: 8 to 3. `redis_pinned_service_lookup_preserves_indices_grant_and_tenant` checks that the owner comes only with a live grant and equals a separate read. Hosted M7 is still to run. | — |
@@ -5842,3 +5845,6 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T12:34:49+10:00 | T3C-72 | first completion | On macOS arm64, `0a890a3e` with T3 Code `061f64d7` passed the strict contract comparison, the 45-operation inventory check with its existing push-address exclusions, 41 unit and nine store tests, formatting and strict workspace Clippy. The two local `verify.mjs` runs passed 13 steps each on Redis 8.10.3 and Node 26.15.1 with OpenID Connect and with passkeys behind the CloudFront stand-in. Both included pairing, WebSocket calls, relay and host restarts and unlinking. Hosted CI remains unverified for this revision. |
 | 2026-12-28T13:28:16+10:00 | AU-HTTP-PIN-01 | new scope and first completion | Checked the historical HTTP pin and current renewal and restart witness references locally. The historical evidence is preserved. Artifact and target acceptance remain open. |
 | 2026-12-28T13:55:03+10:00 | T3C-72 | evidence correction | The verified row cited a sibling branch. It now cites `9dd7940a` in the history of main. Git confirmed the contract files have the same blob on both branches. The original verification date and scope are unchanged. |
+| 2026-12-28T16:31:15+10:00 | MESH-COORD-01 | new scope | Reusable memory and Redis coordination. Local acceptance pending. |
+| 2026-12-28T16:31:15+10:00 | MESH-CACHE-01 | new scope | Optional coordinated cache engine and streaming verification. Local acceptance pending. |
+| 2026-12-28T16:33:34+10:00 | MESH-LOCAL-01 | new scope | Shared admission and optional disk store. Local acceptance pending. |

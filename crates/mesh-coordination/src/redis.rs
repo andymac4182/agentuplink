@@ -1,0 +1,641 @@
+//! Redis-backed fenced leases and bounded singleflight results.
+//!
+//! Each mutation is one Lua script on the caller-supplied `redis_twin::Lane`.
+//! The lane does not replay a write after an ambiguous reply; callers receive
+//! `OperationCertainty::Unknown` and can reconcile with the read methods.
+
+use crate::{
+    AcquireOutcome, BackendError, BackendErrorKind, BackendFuture, BackendOperation,
+    HolderAdvertisement, Lease, LeaseBackend, LeaseKey, LeaseToken, MAX_NAME_BYTES,
+    MAX_NAMESPACE_BYTES, MAX_TTL, MAX_VALUE_BYTES, MIN_TTL, MutationOutcome, OperationCertainty,
+    PublishedOutcome, PublishedValue,
+};
+use bytes::Bytes;
+use redis_twin::{Error as RedisError, Lane, wire::Frame};
+use std::time::Duration;
+use tokio::time::Instant;
+use uuid::Uuid;
+
+const PREFIX: &[u8] = b"mesh-coordination\x01";
+const OWNER_KEY: u8 = b'O';
+const GENERATION_KEY: u8 = b'G';
+const RESULT_KEY: u8 = b'R';
+const MAX_TTL_MS: u64 = MAX_TTL.as_millis() as u64;
+const MAX_RECORD_BYTES: usize = MAX_VALUE_BYTES + 64;
+type PhysicalKeys = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+macro_rules! guarded_script {
+    ($body:literal) => {
+        concat!(
+            r#"local function check_owner()
+if redis.call('EXISTS',KEYS[1])==0 then return 'NOT_OWNER' end
+if redis.call('STRLEN',KEYS[1])>64 then return 'CORRUPT' end
+local ttl=redis.call('PTTL',KEYS[1])
+if ttl==0 then return 'NOT_OWNER' end
+if ttl<0 or ttl>30000 then return 'CORRUPT' end
+local current=redis.call('GET',KEYS[1])
+if current~=ARGV[1] then return 'NOT_OWNER' end
+if redis.call('EXISTS',KEYS[2])==0 or redis.call('STRLEN',KEYS[2])>19 then return 'CORRUPT' end
+if redis.call('PTTL',KEYS[2])~=-1 then return 'CORRUPT' end
+local generation=redis.call('GET',KEYS[2])
+if #generation==0 or string.match(generation,'^[1-9]%d*$')==nil or #generation>19 then return 'CORRUPT' end
+if #generation==19 and generation>'9223372036854775807' then return 'CORRUPT' end
+local requested=ARGV[2]
+if #requested==0 or string.match(requested,'^[1-9]%d*$')==nil or #requested>19 then return 'CORRUPT' end
+if #requested==19 and requested>'9223372036854775807' then return 'CORRUPT' end
+if #generation<#requested or (#generation==#requested and generation<requested) then return 'NOT_OWNER' end
+return 'OK'
+end
+local owner_status=check_owner()
+if owner_status~='OK' then return owner_status end
+"#,
+            $body
+        )
+        .as_bytes()
+    };
+}
+
+const ACQUIRE: &[u8] = br#"if redis.call('EXISTS',KEYS[1])==1 then
+  if redis.call('STRLEN',KEYS[1])>64 then return {'CORRUPT'} end
+  local ttl=redis.call('PTTL',KEYS[1])
+  if ttl<0 or ttl>30000 then return {'CORRUPT'} end
+  local current=redis.call('GET',KEYS[1])
+  if redis.call('EXISTS',KEYS[2])==0 or redis.call('STRLEN',KEYS[2])>19 then return {'CORRUPT'} end
+  if redis.call('PTTL',KEYS[2])~=-1 then return {'CORRUPT'} end
+  local generation=redis.call('GET',KEYS[2])
+  if #generation==0 or string.match(generation,'^[1-9]%d*$')==nil or #generation>19 then return {'CORRUPT'} end
+  if #generation==19 and generation>'9223372036854775807' then return {'CORRUPT'} end
+  local holder_generation=string.match(current,'^[0-9a-f%-]+:([1-9]%d*)$')
+  if not holder_generation or #holder_generation>19 then return {'CORRUPT'} end
+  if #holder_generation==19 and holder_generation>'9223372036854775807' then return {'CORRUPT'} end
+  if #generation<#holder_generation or (#generation==#holder_generation and generation<holder_generation) then return {'CORRUPT'} end
+  return {'BUSY',current,ttl}
+end
+if redis.call('EXISTS',KEYS[2])==1 then
+  if redis.call('STRLEN',KEYS[2])>19 then return {'CORRUPT'} end
+  if redis.call('PTTL',KEYS[2])~=-1 then return {'CORRUPT'} end
+  local prior=redis.call('GET',KEYS[2])
+  if #prior==0 or #prior>19 or string.match(prior,'^%d+$')==nil then return {'CORRUPT'} end
+  if #prior>1 and string.sub(prior,1,1)=='0' then return {'CORRUPT'} end
+  if #prior==19 and prior>='9223372036854775808' then return {'CORRUPT'} end
+  if prior=='9223372036854775807' then return {'EXHAUSTED'} end
+end
+redis.call('INCR',KEYS[2])
+local next=redis.call('GET',KEYS[2])
+local result=redis.call('SET',KEYS[1],ARGV[1]..':'..next,'PX',ARGV[2],'NX')
+if not result then return {'CORRUPT'} end
+return {'ACQUIRED',next}"#;
+
+const HOLDER: &[u8] = br#"if redis.call('EXISTS',KEYS[1])==0 then return false end
+if redis.call('STRLEN',KEYS[1])>64 then return {'CORRUPT'} end
+local ttl=redis.call('PTTL',KEYS[1])
+if ttl==0 then return false end
+if ttl<0 or ttl>30000 then return {'CORRUPT'} end
+local current=redis.call('GET',KEYS[1])
+if redis.call('EXISTS',KEYS[2])==0 or redis.call('STRLEN',KEYS[2])>19 then return {'CORRUPT'} end
+if redis.call('PTTL',KEYS[2])~=-1 then return {'CORRUPT'} end
+local generation=redis.call('GET',KEYS[2])
+if #generation==0 or string.match(generation,'^[1-9]%d*$')==nil or #generation>19 then return {'CORRUPT'} end
+if #generation==19 and generation>'9223372036854775807' then return {'CORRUPT'} end
+local holder_generation=string.match(current,'^[0-9a-f%-]+:([1-9]%d*)$')
+if not holder_generation or #holder_generation>19 then return {'CORRUPT'} end
+if #holder_generation==19 and holder_generation>'9223372036854775807' then return {'CORRUPT'} end
+if #generation<#holder_generation or (#generation==#holder_generation and generation<holder_generation) then return {'CORRUPT'} end
+return {current,ttl}"#;
+
+const RENEW: &[u8] = guarded_script!(
+    r#"redis.call('PEXPIRE',KEYS[1],ARGV[3])
+return 'APPLIED'"#
+);
+
+const PUBLISH: &[u8] = guarded_script!(
+    r#"redis.call('SET',KEYS[3],ARGV[1]..':'..ARGV[3]..':'..ARGV[4],'PX',ARGV[5])
+return 'APPLIED'"#
+);
+
+const RELEASE: &[u8] = guarded_script!(
+    r#"redis.call('DEL',KEYS[1])
+return 'APPLIED'"#
+);
+
+const COMPLETE: &[u8] = guarded_script!(
+    r#"redis.call('SET',KEYS[3],ARGV[1]..':'..ARGV[3]..':'..ARGV[4],'PX',ARGV[5])
+redis.call('DEL',KEYS[1])
+return 'APPLIED'"#
+);
+
+const READ_PUBLISHED: &[u8] = br#"if redis.call('EXISTS',KEYS[1])==0 then return false end
+if redis.call('STRLEN',KEYS[1])>65599 then return -1 end
+local ttl=redis.call('PTTL',KEYS[1])
+if ttl==0 then return false end
+if ttl<0 or ttl>30000 then return -1 end
+local value=redis.call('GET',KEYS[1])
+return {value,ttl}"#;
+
+/// A cloneable Redis backend. The lane is supplied by the caller so the
+/// application controls connection setup, deadlines, and replacement.
+#[derive(Clone)]
+pub struct RedisBackend {
+    lane: Lane,
+}
+
+impl RedisBackend {
+    /// Build a backend over an established RESP2 lane.
+    pub fn new(lane: Lane) -> Self {
+        Self { lane }
+    }
+
+    fn keys(key: &LeaseKey) -> Result<PhysicalKeys, BackendError> {
+        let namespace = key.namespace().as_bytes();
+        let name = key.name().as_bytes();
+        let max_name = if key.is_internal() {
+            704
+        } else {
+            MAX_NAME_BYTES
+        };
+        if namespace.is_empty()
+            || namespace.len() > MAX_NAMESPACE_BYTES
+            || name.is_empty()
+            || name.len() > max_name
+        {
+            return Err(error(
+                BackendOperation::Acquire,
+                OperationCertainty::NotApplied,
+                BackendErrorKind::InvalidKey,
+            ));
+        }
+        let mut base = Vec::with_capacity(PREFIX.len() + 1 + 4 + namespace.len() + name.len());
+        base.extend_from_slice(PREFIX);
+        base.extend_from_slice(&(namespace.len() as u16).to_be_bytes());
+        base.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        base.extend_from_slice(namespace);
+        base.extend_from_slice(name);
+        let mut owner = base.clone();
+        owner.push(OWNER_KEY);
+        let mut generation = Vec::with_capacity(PREFIX.len() + 1 + 2 + namespace.len());
+        generation.extend_from_slice(PREFIX);
+        generation.push(GENERATION_KEY);
+        generation.extend_from_slice(&(namespace.len() as u16).to_be_bytes());
+        generation.extend_from_slice(namespace);
+        let mut result = base;
+        result.push(RESULT_KEY);
+        Ok((owner, generation, result))
+    }
+
+    async fn eval<T>(
+        &self,
+        operation: BackendOperation,
+        source: &'static [u8],
+        keys: &[&[u8]],
+        args: &[&[u8]],
+        write: bool,
+        project: impl FnOnce(Frame<'_>) -> Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
+        let key_count: &'static [u8] = match keys.len() {
+            1 => b"1",
+            2 => b"2",
+            3 => b"3",
+            _ => {
+                return Err(error(
+                    operation,
+                    OperationCertainty::NotApplied,
+                    BackendErrorKind::Capacity,
+                ));
+            }
+        };
+        let mut command = Vec::with_capacity(3 + keys.len() + args.len());
+        command.extend_from_slice(&[b"EVAL".as_slice(), source, key_count]);
+        command.extend_from_slice(keys);
+        command.extend_from_slice(args);
+        match self.lane.query_with(&command, project).await {
+            Ok(result) => result,
+            Err(cause) => Err(redis_error(operation, cause, write)),
+        }
+    }
+}
+
+impl LeaseBackend for RedisBackend {
+    fn acquire<'a>(
+        &'a self,
+        key: &'a LeaseKey,
+        token: LeaseToken,
+        ttl: Duration,
+    ) -> BackendFuture<'a, AcquireOutcome> {
+        Box::pin(async move {
+            let ttl = ttl_arg(BackendOperation::Acquire, ttl)?;
+            let (owner, generation, _) = Self::keys(key).map_err(|mut err| {
+                err.operation = BackendOperation::Acquire;
+                err
+            })?;
+            let token_string = token.as_uuid().to_string();
+            let started = Instant::now();
+            self.eval(
+                BackendOperation::Acquire,
+                ACQUIRE,
+                &[&owner, &generation],
+                &[token_string.as_bytes(), ttl.as_slice()],
+                true,
+                |frame| match frame {
+                    Frame::Array(mut items) => match bulk(items.next()) {
+                        Some(b"ACQUIRED") => {
+                            let Some(generation) = bulk(items.next()).and_then(parse_generation)
+                            else {
+                                return Err(unknown_corrupt(BackendOperation::Acquire));
+                            };
+                            if items.next().is_some() {
+                                return Err(corrupt(BackendOperation::Acquire));
+                            }
+                            Ok(AcquireOutcome::Acquired(Lease {
+                                key: key.clone(),
+                                token,
+                                generation,
+                            }))
+                        }
+                        Some(b"BUSY") => {
+                            let Some(owner) = bulk(items.next()) else {
+                                return Err(corrupt(BackendOperation::Acquire));
+                            };
+                            let Some(ttl) = integer(items.next()) else {
+                                return Err(corrupt(BackendOperation::Acquire));
+                            };
+                            if items.next().is_some() {
+                                return Err(corrupt(BackendOperation::Acquire));
+                            }
+                            let (token, generation) = parse_owner(owner)
+                                .ok_or_else(|| corrupt(BackendOperation::Acquire))?;
+                            check_owner_ttl(BackendOperation::Acquire, ttl)?;
+                            Ok(AcquireOutcome::Busy(HolderAdvertisement {
+                                token,
+                                generation,
+                                expires_in: remaining(started, ttl),
+                            }))
+                        }
+                        Some(b"EXHAUSTED") if items.next().is_none() => Err(error(
+                            BackendOperation::Acquire,
+                            OperationCertainty::NotApplied,
+                            BackendErrorKind::GenerationExhausted,
+                        )),
+                        Some(b"CORRUPT") if items.next().is_none() => {
+                            Err(corrupt(BackendOperation::Acquire))
+                        }
+                        _ => Err(unknown_corrupt(BackendOperation::Acquire)),
+                    },
+                    _ => Err(unknown_corrupt(BackendOperation::Acquire)),
+                },
+            )
+            .await
+        })
+    }
+
+    fn renew<'a>(&'a self, lease: &'a Lease, ttl: Duration) -> BackendFuture<'a, MutationOutcome> {
+        Box::pin(async move {
+            let ttl = ttl_arg(BackendOperation::Renew, ttl)?;
+            let (owner, generation, _) = Self::keys(&lease.key).map_err(|mut err| {
+                err.operation = BackendOperation::Renew;
+                err
+            })?;
+            let current = owner_value(lease);
+            let generation_arg = lease.generation.to_string();
+            self.eval(
+                BackendOperation::Renew,
+                RENEW,
+                &[&owner, &generation],
+                &[
+                    current.as_bytes(),
+                    generation_arg.as_bytes(),
+                    ttl.as_slice(),
+                ],
+                true,
+                |frame| mutation(frame, BackendOperation::Renew),
+            )
+            .await
+        })
+    }
+
+    fn publish<'a>(
+        &'a self,
+        lease: &'a Lease,
+        outcome: PublishedOutcome,
+        ttl: Duration,
+    ) -> BackendFuture<'a, MutationOutcome> {
+        Box::pin(async move {
+            let ttl = ttl_arg(BackendOperation::Publish, ttl)?;
+            let (owner, generation, result) = Self::keys(&lease.key).map_err(|mut err| {
+                err.operation = BackendOperation::Publish;
+                err
+            })?;
+            let current = owner_value(lease);
+            let generation_arg = lease.generation.to_string();
+            let (kind, value) = outcome_parts(outcome);
+            if value.len() > MAX_VALUE_BYTES {
+                return Err(error(
+                    BackendOperation::Publish,
+                    OperationCertainty::NotApplied,
+                    BackendErrorKind::OversizedValue,
+                ));
+            }
+            self.eval(
+                BackendOperation::Publish,
+                PUBLISH,
+                &[&owner, &generation, &result],
+                &[
+                    current.as_bytes(),
+                    generation_arg.as_bytes(),
+                    kind,
+                    value.as_ref(),
+                    ttl.as_slice(),
+                ],
+                true,
+                |frame| mutation(frame, BackendOperation::Publish),
+            )
+            .await
+        })
+    }
+
+    fn holder_advertisement<'a>(
+        &'a self,
+        key: &'a LeaseKey,
+    ) -> BackendFuture<'a, Option<HolderAdvertisement>> {
+        Box::pin(async move {
+            let (owner, generation, _) = Self::keys(key).map_err(|mut err| {
+                err.operation = BackendOperation::ReadHolder;
+                err
+            })?;
+            let started = Instant::now();
+            self.eval(
+                BackendOperation::ReadHolder,
+                HOLDER,
+                &[&owner, &generation],
+                &[],
+                false,
+                |frame| match frame {
+                    Frame::Bulk(None) => Ok(None),
+                    Frame::Array(mut items) => {
+                        let Some(record) = bulk(items.next()) else {
+                            return Err(corrupt(BackendOperation::ReadHolder));
+                        };
+                        let Some(ttl) = integer(items.next()) else {
+                            return Err(corrupt(BackendOperation::ReadHolder));
+                        };
+                        if items.next().is_some() {
+                            return Err(corrupt(BackendOperation::ReadHolder));
+                        }
+                        let (token, generation) = parse_owner(record)
+                            .ok_or_else(|| corrupt(BackendOperation::ReadHolder))?;
+                        check_owner_ttl(BackendOperation::ReadHolder, ttl)?;
+                        Ok(Some(HolderAdvertisement {
+                            token,
+                            generation,
+                            expires_in: remaining(started, ttl),
+                        }))
+                    }
+                    _ => Err(corrupt(BackendOperation::ReadHolder)),
+                },
+            )
+            .await
+        })
+    }
+
+    fn read_published<'a>(
+        &'a self,
+        key: &'a LeaseKey,
+    ) -> BackendFuture<'a, Option<PublishedValue>> {
+        Box::pin(async move {
+            let (_, _, result) = Self::keys(key).map_err(|mut err| {
+                err.operation = BackendOperation::ReadPublished;
+                err
+            })?;
+            let started = Instant::now();
+            self.eval(
+                BackendOperation::ReadPublished,
+                READ_PUBLISHED,
+                &[&result],
+                &[],
+                false,
+                |frame| match frame {
+                    Frame::Bulk(None) => Ok(None),
+                    Frame::Integer(-1) => Err(corrupt(BackendOperation::ReadPublished)),
+                    Frame::Array(mut items) => {
+                        let Some(record) = bulk(items.next()) else {
+                            return Err(corrupt(BackendOperation::ReadPublished));
+                        };
+                        let Some(ttl) = integer(items.next()) else {
+                            return Err(corrupt(BackendOperation::ReadPublished));
+                        };
+                        if items.next().is_some() || ttl <= 0 || ttl as u64 > MAX_TTL_MS {
+                            return Err(corrupt(BackendOperation::ReadPublished));
+                        }
+                        let Some((token, generation, outcome)) = parse_published(record) else {
+                            return Err(corrupt(BackendOperation::ReadPublished));
+                        };
+                        Ok(Some(PublishedValue {
+                            token,
+                            generation,
+                            outcome,
+                            expires_in: remaining(started, ttl),
+                        }))
+                    }
+                    _ => Err(corrupt(BackendOperation::ReadPublished)),
+                },
+            )
+            .await
+        })
+    }
+
+    fn release<'a>(&'a self, lease: &'a Lease) -> BackendFuture<'a, MutationOutcome> {
+        Box::pin(async move {
+            let (owner, generation, _) = Self::keys(&lease.key).map_err(|mut err| {
+                err.operation = BackendOperation::Release;
+                err
+            })?;
+            let current = owner_value(lease);
+            let generation_arg = lease.generation.to_string();
+            self.eval(
+                BackendOperation::Release,
+                RELEASE,
+                &[&owner, &generation],
+                &[current.as_bytes(), generation_arg.as_bytes()],
+                true,
+                |frame| mutation(frame, BackendOperation::Release),
+            )
+            .await
+        })
+    }
+
+    fn complete<'a>(
+        &'a self,
+        lease: &'a Lease,
+        outcome: PublishedOutcome,
+        ttl: Duration,
+    ) -> BackendFuture<'a, MutationOutcome> {
+        Box::pin(async move {
+            let ttl = ttl_arg(BackendOperation::Complete, ttl)?;
+            let (owner, generation, result) = Self::keys(&lease.key).map_err(|mut err| {
+                err.operation = BackendOperation::Complete;
+                err
+            })?;
+            let current = owner_value(lease);
+            let generation_arg = lease.generation.to_string();
+            let (kind, value) = outcome_parts(outcome);
+            if value.len() > MAX_VALUE_BYTES {
+                return Err(error(
+                    BackendOperation::Complete,
+                    OperationCertainty::NotApplied,
+                    BackendErrorKind::OversizedValue,
+                ));
+            }
+            self.eval(
+                BackendOperation::Complete,
+                COMPLETE,
+                &[&owner, &generation, &result],
+                &[
+                    current.as_bytes(),
+                    generation_arg.as_bytes(),
+                    kind,
+                    value.as_ref(),
+                    ttl.as_slice(),
+                ],
+                true,
+                |frame| mutation(frame, BackendOperation::Complete),
+            )
+            .await
+        })
+    }
+}
+
+fn ttl_arg(operation: BackendOperation, ttl: Duration) -> Result<Vec<u8>, BackendError> {
+    let millis = ttl.as_millis();
+    if ttl < MIN_TTL || ttl > MAX_TTL || !(1..=u128::from(MAX_TTL_MS)).contains(&millis) {
+        return Err(error(
+            operation,
+            OperationCertainty::NotApplied,
+            BackendErrorKind::InvalidTtl,
+        ));
+    }
+    Ok((millis as u64).to_string().into_bytes())
+}
+
+fn owner_value(lease: &Lease) -> String {
+    format!("{}:{}", lease.token.as_uuid(), lease.generation)
+}
+
+fn outcome_parts(outcome: PublishedOutcome) -> (&'static [u8], Bytes) {
+    match outcome {
+        PublishedOutcome::Success(value) => (b"S", value),
+        PublishedOutcome::Failure(value) => (b"F", value),
+    }
+}
+
+fn mutation(
+    frame: Frame<'_>,
+    operation: BackendOperation,
+) -> Result<MutationOutcome, BackendError> {
+    match frame {
+        Frame::Simple(b"APPLIED") | Frame::Bulk(Some(b"APPLIED")) => Ok(MutationOutcome::Applied),
+        Frame::Simple(b"NOT_OWNER") | Frame::Bulk(Some(b"NOT_OWNER")) => {
+            Ok(MutationOutcome::NotOwner)
+        }
+        Frame::Simple(b"CORRUPT") | Frame::Bulk(Some(b"CORRUPT")) => Err(corrupt(operation)),
+        _ => Err(unknown_corrupt(operation)),
+    }
+}
+
+fn bulk(frame: Option<Frame<'_>>) -> Option<&[u8]> {
+    match frame? {
+        Frame::Bulk(Some(value)) | Frame::Simple(value) => Some(value),
+        _ => None,
+    }
+}
+
+fn integer(frame: Option<Frame<'_>>) -> Option<i64> {
+    match frame? {
+        Frame::Integer(value) => Some(value),
+        _ => None,
+    }
+}
+
+fn parse_generation(bytes: &[u8]) -> Option<u64> {
+    let generation = std::str::from_utf8(bytes).ok()?.parse::<u64>().ok()?;
+    (generation > 0 && generation <= i64::MAX as u64).then_some(generation)
+}
+
+fn parse_owner(value: &[u8]) -> Option<(LeaseToken, u64)> {
+    let separator = value.iter().position(|byte| *byte == b':')?;
+    let token = &value[..separator];
+    let generation = &value[separator + 1..];
+    let token_text = std::str::from_utf8(token).ok()?;
+    let uuid = Uuid::parse_str(token_text).ok()?;
+    if uuid.to_string().as_bytes() != token {
+        return None;
+    }
+    Some((LeaseToken::from_uuid(uuid), parse_generation(generation)?))
+}
+
+fn parse_published(value: &[u8]) -> Option<(LeaseToken, u64, PublishedOutcome)> {
+    if value.len() > MAX_RECORD_BYTES {
+        return None;
+    }
+    let first = value.iter().position(|byte| *byte == b':')?;
+    let second_rel = value[first + 1..].iter().position(|byte| *byte == b':')?;
+    let second = first + 1 + second_rel;
+    let third_rel = value[second + 1..].iter().position(|byte| *byte == b':')?;
+    let third = second + 1 + third_rel;
+    let (token, generation) = parse_owner(&value[..second])?;
+    let payload = Bytes::copy_from_slice(&value[third + 1..]);
+    if payload.len() > MAX_VALUE_BYTES {
+        return None;
+    }
+    let outcome = match &value[second + 1..third] {
+        b"S" => PublishedOutcome::Success(payload),
+        b"F" => PublishedOutcome::Failure(payload),
+        _ => return None,
+    };
+    Some((token, generation, outcome))
+}
+
+fn check_owner_ttl(operation: BackendOperation, ttl: i64) -> Result<(), BackendError> {
+    if ttl < 0 || ttl as u64 > MAX_TTL_MS {
+        return Err(corrupt(operation));
+    }
+    Ok(())
+}
+
+fn remaining(started: Instant, ttl: i64) -> Duration {
+    let expiry = started + Duration::from_millis(ttl as u64);
+    expiry.saturating_duration_since(Instant::now())
+}
+
+fn corrupt(operation: BackendOperation) -> BackendError {
+    error(
+        operation,
+        OperationCertainty::NotApplied,
+        BackendErrorKind::CorruptRecord,
+    )
+}
+
+fn unknown_corrupt(operation: BackendOperation) -> BackendError {
+    error(
+        operation,
+        OperationCertainty::Unknown,
+        BackendErrorKind::CorruptRecord,
+    )
+}
+
+fn error(
+    operation: BackendOperation,
+    certainty: OperationCertainty,
+    kind: BackendErrorKind,
+) -> BackendError {
+    BackendError::new(operation, certainty, kind)
+}
+
+fn redis_error(operation: BackendOperation, cause: RedisError, write: bool) -> BackendError {
+    let certainty = match cause {
+        RedisError::OutcomeUnknown if write => OperationCertainty::Unknown,
+        RedisError::Server(_) if write => OperationCertainty::Unknown,
+        RedisError::OutcomeUnknown | RedisError::Server(_) | RedisError::NotDispatched => {
+            OperationCertainty::NotApplied
+        }
+    };
+    error(operation, certainty, BackendErrorKind::Unavailable)
+}

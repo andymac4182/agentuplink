@@ -1,0 +1,555 @@
+use bytes::Bytes;
+use mesh_cache::memory::MemoryError;
+use mesh_cache_distributed::{
+    Hit, MemoryStore, Store,
+    engine::{
+        Acquire, CoordinatorError, Engine, EngineConfig, EngineError, FailureCertainty,
+        FillCoordinator, LeaseStatus, PeerBackend, PublishStatus,
+    },
+    peers::{Placement, SchedulerConfig},
+};
+use std::{
+    collections::BTreeMap,
+    future::pending,
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::time::Instant;
+
+fn memory() -> MemoryStore {
+    MemoryStore::new(8, 8, 16 * 1024).unwrap()
+}
+
+async fn put(store: &impl Store<Error = MemoryError>, key: &[u8], value: &[u8]) {
+    store
+        .put(key, value, Duration::from_secs(30))
+        .await
+        .unwrap();
+}
+
+#[derive(Clone)]
+struct CountingStore {
+    inner: Arc<MemoryStore>,
+    reads: Arc<AtomicUsize>,
+    delay: Duration,
+}
+
+impl CountingStore {
+    fn new(inner: MemoryStore) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            reads: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+        }
+    }
+
+    fn with_delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
+    }
+}
+
+impl Store for CountingStore {
+    type Error = MemoryError;
+
+    async fn get(&self, key: &[u8]) -> Result<Option<Hit>, Self::Error> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+        self.inner.get(key).await
+    }
+
+    async fn put(&self, key: &[u8], value: &[u8], ttl: Duration) -> Result<(), Self::Error> {
+        self.inner.put(key, value, ttl).await
+    }
+
+    async fn invalidate(&self, key: &[u8]) -> Result<(), Self::Error> {
+        self.inner.invalidate(key).await
+    }
+}
+
+struct CancelOnDrop {
+    count: Arc<AtomicUsize>,
+    armed: bool,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+struct PeerState {
+    candidates: Vec<String>,
+    values: BTreeMap<String, Hit>,
+    stall_get: bool,
+    slow_peer: Option<String>,
+    stall_put: bool,
+    gets: AtomicUsize,
+    get_started: AtomicBool,
+    get_cancelled: Arc<AtomicUsize>,
+    put_started: AtomicBool,
+    puts: AtomicUsize,
+    put_cancelled: Arc<AtomicUsize>,
+    adverts: AtomicUsize,
+}
+
+impl PeerState {
+    fn new(candidates: Vec<String>, values: BTreeMap<String, Hit>) -> Self {
+        Self {
+            candidates,
+            values,
+            stall_get: false,
+            slow_peer: None,
+            stall_put: false,
+            gets: AtomicUsize::new(0),
+            get_started: AtomicBool::new(false),
+            get_cancelled: Arc::new(AtomicUsize::new(0)),
+            put_started: AtomicBool::new(false),
+            puts: AtomicUsize::new(0),
+            put_cancelled: Arc::new(AtomicUsize::new(0)),
+            adverts: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TestPeers(Arc<PeerState>);
+
+impl PeerBackend for TestPeers {
+    type Peer = String;
+    type Error = io::Error;
+
+    async fn candidates(&self, _key: &[u8]) -> Result<Vec<Self::Peer>, Self::Error> {
+        Ok(self.0.candidates.clone())
+    }
+
+    async fn get(&self, peer: Self::Peer, _key: Bytes) -> Result<Option<Hit>, Self::Error> {
+        self.0.gets.fetch_add(1, Ordering::Relaxed);
+        self.0.get_started.store(true, Ordering::Release);
+        let stalled = self.0.stall_get || self.0.slow_peer.as_ref() == Some(&peer);
+        let mut guard = CancelOnDrop {
+            count: Arc::clone(&self.0.get_cancelled),
+            armed: stalled,
+        };
+        if stalled {
+            pending::<()>().await;
+        }
+        guard.armed = false;
+        Ok(self.0.values.get(&peer).cloned())
+    }
+
+    async fn put(&self, _peer: &Self::Peer, _key: &[u8], _hit: Hit) -> Result<(), Self::Error> {
+        self.0.puts.fetch_add(1, Ordering::Relaxed);
+        self.0.put_started.store(true, Ordering::Release);
+        let mut guard = CancelOnDrop {
+            count: Arc::clone(&self.0.put_cancelled),
+            armed: self.0.stall_put,
+        };
+        if self.0.stall_put {
+            pending::<()>().await;
+        }
+        guard.armed = false;
+        Ok(())
+    }
+
+    async fn advertise(
+        &self,
+        _peer: &Self::Peer,
+        _key: &[u8],
+        _expires_at: Instant,
+    ) -> Result<(), Self::Error> {
+        self.0.adverts.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+struct TestCoordinator {
+    publish_unknown: bool,
+    lose_lease: bool,
+    publishes: Arc<AtomicUsize>,
+    renewals: Arc<AtomicUsize>,
+}
+
+impl TestCoordinator {
+    fn new(publish_unknown: bool) -> Self {
+        Self {
+            publish_unknown,
+            lose_lease: false,
+            publishes: Arc::new(AtomicUsize::new(0)),
+            renewals: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn losing(mut self) -> Self {
+        self.lose_lease = true;
+        self
+    }
+}
+
+impl FillCoordinator for TestCoordinator {
+    type Lease = ();
+
+    async fn acquire(
+        &self,
+        _key: &[u8],
+        _ttl: Duration,
+        _deadline: Instant,
+    ) -> Result<Acquire<Self::Lease>, CoordinatorError> {
+        Ok(Acquire::Leader(()))
+    }
+
+    async fn renew(
+        &self,
+        _lease: &Self::Lease,
+        _deadline: Instant,
+    ) -> Result<LeaseStatus, CoordinatorError> {
+        self.renewals.fetch_add(1, Ordering::Relaxed);
+        Ok(if self.lose_lease {
+            LeaseStatus::Lost
+        } else {
+            LeaseStatus::Owned
+        })
+    }
+
+    async fn publish(
+        &self,
+        _lease: &Self::Lease,
+        _key: &[u8],
+        _hit: Hit,
+        _deadline: Instant,
+    ) -> Result<PublishStatus, CoordinatorError> {
+        self.publishes.fetch_add(1, Ordering::Relaxed);
+        if self.renewals.load(Ordering::Relaxed) == 0 {
+            return Err(CoordinatorError::new(
+                FailureCertainty::NotApplied,
+                io::Error::other("test coordinator requires an ownership check before publish"),
+            ));
+        }
+        if self.publish_unknown {
+            Err(CoordinatorError::new(
+                FailureCertainty::Unknown,
+                io::Error::other("reply lost after dispatch"),
+            ))
+        } else {
+            Ok(PublishStatus::Published)
+        }
+    }
+
+    async fn wait(&self, _key: &[u8], _deadline: Instant) -> Result<Option<Hit>, CoordinatorError> {
+        Ok(None)
+    }
+
+    async fn release(
+        &self,
+        _lease: &Self::Lease,
+        _deadline: Instant,
+    ) -> Result<(), CoordinatorError> {
+        Ok(())
+    }
+}
+
+fn config() -> EngineConfig {
+    EngineConfig {
+        scheduler: SchedulerConfig {
+            max_attempts: 2,
+            max_concurrency: 2,
+            max_candidates: 4,
+            hedge_min: Duration::from_millis(1),
+            hedge_max: Duration::from_millis(5),
+            ..SchedulerConfig::default()
+        },
+        peer_timeout: Duration::from_millis(100),
+        ..EngineConfig::default()
+    }
+}
+
+fn hit(value: &[u8]) -> Hit {
+    Hit {
+        value: Bytes::copy_from_slice(value),
+        expires_at: Instant::now() + Duration::from_secs(10),
+    }
+}
+
+#[tokio::test]
+async fn rejects_corrupt_replica_and_tries_beyond_write_replication_factor() {
+    let key = b"object/key";
+    let names = vec![
+        "peer-a".to_owned(),
+        "peer-b".to_owned(),
+        "peer-c".to_owned(),
+    ];
+    let placement = Placement::new(1, config().placement_seed).unwrap();
+    let read_order = placement.select_count(key, names.clone(), 2);
+    let values = BTreeMap::from([
+        (read_order[0].clone(), hit(b"corrupt")),
+        (read_order[1].clone(), hit(b"verified payload")),
+    ]);
+    let peers = TestPeers(Arc::new(PeerState::new(names, values)));
+    let (engine, _maintenance) =
+        Engine::new(config(), memory(), memory(), memory(), peers.clone()).unwrap();
+
+    let found = engine
+        .get_verified(key, |value| value == b"verified payload")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.value, b"verified payload".as_slice());
+    assert!(peers.0.gets.load(Ordering::Relaxed) >= 2);
+}
+
+#[tokio::test]
+async fn slow_replica_is_hedged_and_cancelled_after_a_valid_hit() {
+    let key = b"slow/key";
+    let names = vec![
+        "peer-a".to_owned(),
+        "peer-b".to_owned(),
+        "peer-c".to_owned(),
+    ];
+    let placement = Placement::new(1, config().placement_seed).unwrap();
+    let read_order = placement.select_count(key, names.clone(), 2);
+    let mut state = PeerState::new(
+        names,
+        BTreeMap::from([(read_order[1].clone(), hit(b"verified payload"))]),
+    );
+    state.slow_peer = Some(read_order[0].clone());
+    let peers = TestPeers(Arc::new(state));
+    let (engine, _maintenance) =
+        Engine::new(config(), memory(), memory(), memory(), peers.clone()).unwrap();
+
+    let found = tokio::time::timeout(
+        Duration::from_millis(100),
+        engine.get_verified(key, |value| value == b"verified payload"),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert_eq!(found.value, b"verified payload".as_slice());
+    tokio::time::timeout(Duration::from_millis(100), async {
+        while peers.0.get_cancelled.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn uncertain_publish_is_reported_without_an_origin_retry() {
+    let origin = CountingStore::new(memory());
+    put(&origin, b"key", b"source bytes").await;
+    let peers = TestPeers(Arc::new(PeerState::new(Vec::new(), BTreeMap::new())));
+    let coordinator = TestCoordinator::new(true);
+    let publishes = Arc::clone(&coordinator.publishes);
+    let (engine, _maintenance) =
+        Engine::new(config(), memory(), memory(), origin.clone(), peers).unwrap();
+    let engine = engine.with_coordinator(coordinator);
+
+    let error = engine.get(b"key").await.unwrap_err();
+    match error {
+        EngineError::Coordination(error) => {
+            assert_eq!(error.certainty(), FailureCertainty::Unknown);
+        }
+        other => panic!("expected uncertain coordination failure, got {other:?}"),
+    }
+    assert_eq!(origin.reads.load(Ordering::Relaxed), 1);
+    assert_eq!(publishes.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn renews_a_fill_lease_while_origin_read_is_pending() {
+    let origin = CountingStore::new(memory()).with_delay(Duration::from_millis(20));
+    put(&origin, b"key", b"source bytes").await;
+    let peers = TestPeers(Arc::new(PeerState::new(Vec::new(), BTreeMap::new())));
+    let coordinator = TestCoordinator::new(false);
+    let renewals = Arc::clone(&coordinator.renewals);
+    let mut engine_config = config();
+    engine_config.lease_ttl = Duration::from_millis(50);
+    engine_config.renew_every = Duration::from_millis(2);
+    let (engine, _maintenance) =
+        Engine::new(engine_config, memory(), memory(), origin, peers).unwrap();
+    let engine = engine.with_coordinator(coordinator);
+
+    assert!(engine.get(b"key").await.unwrap().is_some());
+    assert!(renewals.load(Ordering::Relaxed) >= 2);
+}
+
+#[tokio::test]
+async fn lost_lease_prevents_fenced_publication() {
+    let origin = CountingStore::new(memory()).with_delay(Duration::from_millis(5));
+    put(&origin, b"key", b"source bytes").await;
+    let peers = TestPeers(Arc::new(PeerState::new(Vec::new(), BTreeMap::new())));
+    let coordinator = TestCoordinator::new(false).losing();
+    let publishes = Arc::clone(&coordinator.publishes);
+    let (engine, _maintenance) = Engine::new(config(), memory(), memory(), origin, peers).unwrap();
+    let engine = engine.with_coordinator(coordinator);
+
+    assert!(matches!(
+        engine.get(b"key").await,
+        Err(EngineError::LostOwnership)
+    ));
+    assert_eq!(publishes.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_maintenance_does_not_block_reads_and_cancellation_releases_put() {
+    let origin = CountingStore::new(memory());
+    put(&origin, b"key", b"source bytes").await;
+    let mut state = PeerState::new(vec!["peer-a".to_owned()], BTreeMap::new());
+    state.stall_put = true;
+    let peers = TestPeers(Arc::new(state));
+    let (engine, maintenance) =
+        Engine::new(config(), memory(), memory(), origin, peers.clone()).unwrap();
+    let task = tokio::spawn(maintenance.run());
+
+    assert_eq!(
+        engine.get(b"key").await.unwrap().unwrap().value,
+        b"source bytes".as_slice()
+    );
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !peers.0.put_started.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let cached = tokio::time::timeout(Duration::from_millis(50), engine.get(b"key"))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached.value, b"source bytes".as_slice());
+
+    task.abort();
+    let _ = task.await;
+    assert_eq!(peers.0.put_cancelled.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn maintenance_refreshes_advertisements_until_replica_expiry() {
+    let origin = memory();
+    origin
+        .put(b"key", b"source bytes", Duration::from_secs(5))
+        .await
+        .unwrap();
+    let peers = TestPeers(Arc::new(PeerState::new(
+        vec!["peer-a".to_owned()],
+        BTreeMap::new(),
+    )));
+    let mut engine_config = config();
+    engine_config.advertisement_period = Duration::from_millis(2);
+    let (engine, maintenance) =
+        Engine::new(engine_config, memory(), memory(), origin, peers.clone()).unwrap();
+    let task = tokio::spawn(maintenance.run());
+
+    assert!(engine.get(b"key").await.unwrap().is_some());
+    tokio::time::timeout(Duration::from_millis(100), async {
+        while peers.0.adverts.load(Ordering::Relaxed) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn origin_fill_queues_only_the_configured_replica_count() {
+    let origin = memory();
+    origin
+        .put(b"key", b"source bytes", Duration::from_secs(5))
+        .await
+        .unwrap();
+    let peers = TestPeers(Arc::new(PeerState::new(
+        vec![
+            "peer-a".to_owned(),
+            "peer-b".to_owned(),
+            "peer-c".to_owned(),
+        ],
+        BTreeMap::new(),
+    )));
+    let mut engine_config = config();
+    engine_config.replication_factor = 1;
+    engine_config.scheduler.max_candidates = 3;
+    let (engine, maintenance) =
+        Engine::new(engine_config, memory(), memory(), origin, peers.clone()).unwrap();
+    let task = tokio::spawn(maintenance.run());
+
+    assert!(engine.get(b"key").await.unwrap().is_some());
+    tokio::time::timeout(Duration::from_millis(100), async {
+        while peers.0.puts.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(peers.0.puts.load(Ordering::Relaxed), 1);
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn prefetch_is_key_aware_and_stops_at_its_limit() {
+    let origin = CountingStore::new(memory());
+    put(&origin, b"first", b"one").await;
+    put(&origin, b"second", b"two").await;
+    put(&origin, b"third", b"three").await;
+    let peers = TestPeers(Arc::new(PeerState::new(Vec::new(), BTreeMap::new())));
+    let mut engine_config = config();
+    engine_config.prefetch_limit = 2;
+    let (engine, _maintenance) =
+        Engine::new(engine_config, memory(), memory(), origin.clone(), peers).unwrap();
+
+    let count = engine
+        .prefetch_verified(
+            [
+                Bytes::from_static(b"first"),
+                Bytes::from_static(b"second"),
+                Bytes::from_static(b"third"),
+            ],
+            |key, value| match key {
+                b"first" => value == b"one",
+                b"second" => value == b"two",
+                _ => false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(origin.reads.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn cancelling_peer_read_aborts_the_pending_transport() {
+    let mut state = PeerState::new(vec!["peer-a".to_owned()], BTreeMap::new());
+    state.stall_get = true;
+    let peers = TestPeers(Arc::new(state));
+    let (engine, _maintenance) =
+        Engine::new(config(), memory(), memory(), memory(), peers.clone()).unwrap();
+    let engine = Arc::new(engine);
+    let lookup = {
+        let engine = Arc::clone(&engine);
+        tokio::spawn(async move { engine.get(b"missing").await })
+    };
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !peers.0.get_started.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    lookup.abort();
+    let _ = lookup.await;
+    assert_eq!(peers.0.get_cancelled.load(Ordering::Relaxed), 1);
+}

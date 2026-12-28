@@ -9,6 +9,7 @@ publish = false
 
 [features]
 default = ["store"]
+disk = ["store", "tokio/rt", "tokio/sync", "dep:sha2", "dep:rustix"]
 tables = ["dep:arc-swap"]
 store = ["tables", "dep:bytes", "dep:tokio"]
 pending = ["dep:crossbeam-queue"]
@@ -19,8 +20,13 @@ arc-swap = { version = "1.9", optional = true }
 bytes = { version = "1", optional = true }
 crossbeam-queue = { version = "0.3", optional = true }
 tokio = { version = "1.47", default-features = false, features = ["time"], optional = true }
+sha2 = { version = "0.11", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"], optional = true }
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "time", "test-util"] }
 
 [lints.rust]

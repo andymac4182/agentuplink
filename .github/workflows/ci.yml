@@ -371,6 +371,12 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends redis-server
           cargo +1.100.1 test -p tunnel-relay --test public --locked -- --ignored
+      - name: Test optional cache tiers and coordinated fills
+        env:
+          REDIS_TWIN_TEST_ADDRESS: 127.0.0.1:6379
+        run: >-
+          cargo +1.100.1 test --locked -p mesh-cache -p mesh-coordination
+          -p mesh-cache-distributed --all-features -- --include-ignored --test-threads=1
       - name: Verify concurrent credential replacement and the shipped CLI handoff
         shell: bash
         env:
