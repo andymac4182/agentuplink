@@ -119,6 +119,8 @@ member and sticky placement before closing M7-C269.
 Run the focused tests first, including the active forwarded read beside
 an idle exit (request FIN acknowledged before release, then an exact 200
 response on that stream, no retry and all admission permits recovered),
+a client disconnect after OPENED with a silent exit (prompt global permit
+return, bounded exit slot retention, HTTP_CANCELLED and eventual cleanup),
 changed peer counts, a queued release at and below 110% of
 the live average, failures and recoveries between ticks with zero and one
 tolerated peer, the 29/30-second settling boundary, stale health headers,
@@ -126,8 +128,9 @@ a withdrawal before a queued release, real HTTP/3 observation, late owner
 release, token checks and the shared wait budget. Exercise both
 store modes, including default rejection of an equal-version restart and
 the opt-in immediate reopen, interrupted first link with a matching
-publication record, unwitnessed UUID aliases, mismatched records,
-sidecar repair and retirement cases.
+publication record, unwitnessed UUID aliases, mismatched records, changed
+Unix device numbers across volume attachments, sidecar repair and retirement
+cases.
 
 ```sh
 cargo fmt --all -- --check

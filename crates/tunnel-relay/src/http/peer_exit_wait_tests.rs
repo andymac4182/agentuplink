@@ -99,6 +99,17 @@ impl ProxyIngress {
         owner_limits: crate::RelayLimits,
         readiness: Option<Arc<PeerReadiness>>,
     ) -> Self {
+        Self::with_exports(label, wait, slots, owner_limits, readiness, proxy_exports()).await
+    }
+
+    async fn with_exports(
+        label: &str,
+        wait: Duration,
+        slots: usize,
+        owner_limits: crate::RelayLimits,
+        readiness: Option<Arc<PeerReadiness>>,
+        exports: crate::HttpForwardExports,
+    ) -> Self {
         let http_body_zstd = owner_limits.http_body_zstd;
         let exit_groups = owner_limits.exit_groups;
         let exit_group_list = owner_limits.exit_group_list;
@@ -169,7 +180,7 @@ impl ProxyIngress {
             consumer_upgrade_barrier: None,
             peer_admission_barrier: None,
             control_attach_barrier: None,
-            http_forward: Some(Arc::new(proxy_exports())),
+            http_forward: Some(Arc::new(exports)),
             device_key_proof: None,
         });
         let router = axum::Router::new()
@@ -466,12 +477,16 @@ async fn hold_slots(
     held
 }
 
-pub(super) fn proxy_exports() -> crate::http::forward::HttpForwardExports {
+pub(super) fn proxy_exports() -> crate::HttpForwardExports {
+    proxy_exports_with_deadline(60)
+}
+
+fn proxy_exports_with_deadline(seconds: u64) -> crate::HttpForwardExports {
     crate::HttpForwardServeConfig {
         profiles: vec![tunnel_http_forward::proxy::PROFILE_ID.to_owned()],
         request_body_bytes: None,
         response_body_bytes: None,
-        deadline_seconds: Some(60),
+        deadline_seconds: Some(seconds),
         public_url: None,
     }
     .exports()
@@ -828,6 +843,71 @@ async fn even_out_keeps_an_active_forwarded_call() {
         "the request was never retried"
     );
     ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}
+
+/// LOSS-08 / M7-C269. The exit sends OPENED and stays silent. A dead
+/// client frees its relay permit promptly. The exit slot can still be in
+/// use until the peer terminates or the bounded discard interval ends.
+#[tokio::test]
+async fn even_out_cancels_a_dropped_call_to_a_silent_exit() {
+    let limits = crate::RelayLimits {
+        http_open_reservations: true,
+        ..crate::RelayLimits::default()
+    };
+    // Fit the ingress deadline plus its discard grace (3 + 3 seconds)
+    // inside the same ten-second cleanup budget. The owner stays silent.
+    let mut ingress = ProxyIngress::with_exports(
+        "peer-even-out-cancel",
+        Duration::from_secs(5),
+        2,
+        limits,
+        None,
+        proxy_exports_with_deadline(3),
+    )
+    .await;
+    ingress.slots.clear();
+    let owner = ingress.relays.fixture.handle.clone();
+    let idle = ingress.second_exit(Uuid::new_v4(), Uuid::new_v4()).await;
+    owner.age_exit_for_test(ingress.relays.key.clone()).await;
+    owner.age_exit_for_test(idle.key.clone()).await;
+    let abandoned = ingress.scoped.abandoned();
+    let places = abandoned.available_permits();
+    let call = ingress.send(&selector(), 0).await;
+    ingress.offer("silent-offer").await;
+    assert_eq!(
+        owner.let_some_go(2, 0, Box::new(|| true)).await,
+        Some((1, 1))
+    );
+    assert_eq!(
+        owner.let_some_go(1, 0, Box::new(|| true)).await,
+        Some((1, 0))
+    );
+    assert_eq!(ingress.admission.available_permits(), PERMITS - 1);
+    drop(call);
+
+    timeout(BUDGET, async {
+        timeout(
+            Duration::from_secs(2),
+            until(|| async { ingress.admission.available_permits() == PERMITS }),
+        )
+        .await
+        .expect("caller cancellation returns the relay permit before the deadline");
+        let scope = OwnerScope::new(tenant_id(), device_id());
+        assert_eq!(abandoned.available_permits(), places - 1);
+        assert_eq!(ingress.scoped.in_flight(scope).await, 1);
+        let record = ingress.relays.recorded().await;
+        assert_eq!(record.error_code, Some("HTTP_CANCELLED"), "{record:?}");
+        assert_eq!(record.progress_expired, None, "{record:?}");
+        assert_eq!(
+            ingress.relays.more_opens(),
+            0,
+            "no replay after cancellation"
+        );
+        ingress.finish_all(WaitOutcome::Admitted, 0).await;
+        assert_eq!(abandoned.available_permits(), places);
+    })
+    .await
+    .expect("all permits and scopes recovered after bounded discard");
 }
 
 /// A forwarded read opens on the exit's offer, as a call to the owner itself
