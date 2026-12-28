@@ -123,17 +123,17 @@ export function watchOpen() {
   };
 }
 
-function socketHost(raw, relay) {
+function deviceSocket(raw, relay) {
   try {
     const url = new URL(raw);
     if (url.protocol === "wss:" && url.port === relay.port && deviceName.test(url.hostname)
-        && !url.username && !url.password && url.pathname === "/ws") return url.host;
+        && !url.username && !url.password) return { host: url.host, eligible: url.pathname === "/ws" };
   } catch { /* An invalid advertised address cannot identify the device. */ }
 }
 
 function linkedHost(endpoint, relay) {
   if (!endpoint?.wsBaseUrl) return;
-  const host = socketHost(endpoint.wsBaseUrl, relay);
+  const host = deviceSocket(endpoint.wsBaseUrl, relay)?.host;
   if (host && endpoint.wsBaseUrl === "wss://" + host + "/ws" && endpoint.httpBaseUrl === "https://" + host + "/") return host;
 }
 
@@ -215,9 +215,36 @@ function report(attempt, started, host) {
   };
 }
 
+function deviceOperation(method, path) {
+  if (method === "POST" && path === "/oauth/token") return "token";
+  if (method === "POST" && path === "/api/auth/websocket-ticket") return "ticket";
+  return "other";
+}
+
+// Each bootstrap exchange is independently retryable. Keep response
+// content out of the observer and compare unrounded request/body times.
+function bootstrapReport(requests, started, replies, socket) {
+  const stage = (operation) => requests.filter((entry) => entry.operation === operation);
+  const summarize = (entries) => ({
+    count: entries.length, results: entries.slice(0, 4).map((entry) => report(entry, started)),
+  });
+  const tokens = stage("token");
+  const tickets = stage("ticket");
+  const [token] = tokens;
+  const [ticket] = tickets;
+  return {
+    token: summarize(tokens), ticket: summarize(tickets), other: summarize(stage("other")),
+    retries: Math.max(0, tokens.length - 1) + Math.max(0, tickets.length - 1),
+    ordered: Boolean(replies.length === 1 && tokens.length === 1 && tickets.length === 1
+      && completedHttp(token.result) && completedHttp(ticket.result)
+      && replies[0].answered <= token.sent && token.sent <= token.answered
+      && token.answered <= ticket.sent && ticket.sent <= ticket.answered && ticket.answered <= socket.at),
+  };
+}
+
 // Match the new machine to its running row and to that row's environment.
 // The list, changes and link JSON can finish decoding in any order.
-export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000, connector } = {}) {
+export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000, connector, account } = {}) {
   const watcher = await page.evaluateHandle(watchOpen);
   const created = [];
   const updates = [];
@@ -248,14 +275,29 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       return { selection: "missing_or_ambiguous_click" };
     }
     if (pending) return { selection: "pending_update" };
-    const ids = new Set(created.filter((item) => started <= item.at && item.at <= opened).map((item) => item.id));
-    if (ids.size !== 1) return { selection: "missing_or_ambiguous_machine" };
-    const [id] = ids;
+    const creation = created[0];
+    if (created.length !== 1 || !creation.id || !(started <= creation.sent && creation.sent <= creation.at && creation.at <= opened)) {
+      return { selection: "missing_or_ambiguous_machine" };
+    }
+    const { id } = creation;
     // A full list replaces the previous observation, a delta only replaces
     // the rows it names. Neither can lend a stale ID to the clicked row.
     const rows = updates.filter((item) => item.at >= started).sort(chronological)
       .map((item) => ({ ...item, rows: item.rows.filter((row) => row.id === id) }))
       .filter((item) => item.full || item.rows.length);
+    // A later HTTP response can carry an older version. Never let it
+    // turn a paused or foreign machine back into the clicked running row.
+    let previous;
+    for (const item of rows) {
+      if (!item.rows.length) continue;
+      const [row] = item.rows;
+      if (item.rows.length !== 1 || !row.owned || !Number.isSafeInteger(row.version) || row.version <= 0
+          || row.version < previous?.version || (row.version === previous?.version &&
+            (row.state !== previous.state || row.environment !== previous.environment))) {
+        return { selection: "missing_or_ambiguous_environment" };
+      }
+      previous = row;
+    }
     const current = rows.findLastIndex((item) => item.at <= opened);
     const environment = rows[current]?.rows[0]?.environment;
     if (!environment || rows.slice(current).some((item) =>
@@ -267,16 +309,18 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     // binding must remain unique through the request and socket. Retain
     // withdrawals, including an empty list followed by a reappearance.
     const missing = { selection: "missing_or_ambiguous_link" };
-    let host, linked;
+    let host, linked, generation;
     for (const list of links.filter((item) => item.at >= started).sort(chronological)) {
       const matches = list.rows.filter((row) => row.id === id || row.environment === environment);
       if (!matches.length && !host) continue;
       const row = matches[0];
       if (matches.length !== 1 || row.id !== id || row.environment !== environment || !row.host
+          || !row.generation || (generation && row.generation !== generation)
           || (host && row.host !== host) || list.rows.some((other) => other !== row && other.host === row.host)) {
         return missing;
       }
       host = row.host;
+      generation = row.generation;
       linked ??= list.at;
     }
     return host ? { selection: "matched", environment, host, linked } : missing;
@@ -298,7 +342,16 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     // Show temporal order only. Never guess which credential the app used.
     const matched = after.filter((entry) => entry.host === host && Number.isFinite(entry.answered));
     const replies = socket ? matched.filter((entry) => entry.answered <= socket.at) : [];
+    const bootstrap = bootstrapReport(requests, started, replies, socket);
     const credentialBeforeHttp = Boolean(firstHttp && matched.filter((entry) => entry.answered <= firstHttp.sent).length === 1);
+    const connectRetries = Math.max(after.length - 1, 0);
+    const socketRetries = Math.max(device.length - 1, 0);
+    const socketError = device.some((entry) => entry.failed);
+    const socketClosed = device.some((entry) => entry.closed);
+    const oneSocket = device.length === 1 && socket.eligible && !socketError && !socketClosed;
+    // Even an identical message after a retry cannot identify the
+    // original failure. Preserve the UI and eventual recovery separately.
+    const interveningAttempts = Number.isFinite(flashedAt) ? after.slice(1).filter((entry) => entry.sent <= flashedAt).length : null;
     const gate = connector?.evidence();
     const uiOrdered = Boolean(opened <= connectingAt && connectingAt <= connectedAt && socket?.frame <= connectedAt);
     const trafficAfterRelease = gate && [...requests, ...status, ...after.slice(1)].every((item) => item.sent >= gate.released)
@@ -317,18 +370,22 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
         + device.filter((item) => item.at < opened).length,
       statusRequests: status.length, statusMs: ms(status[0]?.sent),
       firstStatus: status.length ? report(status[0], started) : null,
-      deviceRequests: requests.length, firstHttp: firstHttp ? report(firstHttp, started) : null,
+      deviceRequests: requests.length, firstHttp: firstHttp ? report(firstHttp, started) : null, bootstrap,
       credentialBeforeHttp,
       httpBeforeSocket: Boolean(firstHttp && socket && firstHttp.answered <= socket.at),
       linkBeforePost: Boolean(first && linked <= first.sent),
       ...(first ? report(first, started, host) : { status: 0, code: "no_matching_post" }),
-      retries: Math.max(after.length - 1, 0),
+      retries: connectRetries + bootstrap.retries + socketRetries, connectRetries, socketRetries,
       retryResults: after.slice(1, 5).map((entry) => report(entry, started, host)),
       sockets: device.length, otherSockets: sockets.length - device.length, socketMs: ms(socket?.at),
       repliesBeforeSocket: replies.length,
       soleReplyAttempt: replies.length === 1 ? after.indexOf(replies[0]) + 1 : null,
       socketToFrameMs: elapsed(socket?.at, socket?.frame),
-      firstFrameMs: ms(socket?.frame), socketError: Boolean(socket?.failed), socketClosed: Boolean(socket?.closed),
+      firstFrameMs: ms(socket?.frame), socketError, socketClosed, oneSocket,
+      socketResults: device.slice(0, 4).map((entry) => ({
+        eligible: entry.eligible, socketMs: ms(entry.at), frameMs: ms(entry.frame),
+        failed: Boolean(entry.failed), closed: Boolean(entry.closed),
+      })),
       connecting: Number.isFinite(connectingAt), connectingMs: ms(connectingAt),
       flashed: Number.isFinite(flashedAt), flashedMs: ms(flashedAt),
       firstUi: firstUi ?? null, connectedMs: ms(connectedAt),
@@ -338,11 +395,12 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       } }),
       // Keep the selected error separate from both release and recovery.
       // A typed relay failure does not prove that the UI displayed it.
-      symptomObserved: Boolean(first?.result?.typedTunnelDown && firstUi === "endpoint_error"
+      interveningAttempts,
+      symptomObserved: Boolean(!overflow && interveningAttempts === 0 && first?.result?.typedTunnelDown && firstUi === "endpoint_error"
         && first.answered <= flashedAt && (connectedAt === undefined || flashedAt <= connectedAt)),
-      recovered: Boolean(ordered && gate.cause === "typed_502" && credentialBeforeHttp && replies.length === 1
+      recovered: Boolean(ordered && gate.cause === "typed_502" && credentialBeforeHttp && bootstrap.ordered && oneSocket
         && replies[0] !== first && (!status.length || completedHttp(status[0].result)) && completedHttp(firstHttp.result)
-        && firstHttp.answered <= socket.at && !socket.failed && !socket.closed && uiOrdered),
+        && firstHttp.answered <= socket.at && uiOrdered),
     };
   }
 
@@ -384,12 +442,17 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     } else if (linked) {
       add(links, { at, order: sequence, rows: rows.map((item) => ({
         id: item?.cloudMachineId, environment: item?.environmentId, host: linkedHost(item?.endpoint, relay),
+        generation: typeof item?.linkedAt === "string" && Number.isFinite(Date.parse(item.linkedAt)) ? item.linkedAt : undefined,
       })) });
     } else {
-      if (start && body?.repository === fixture && body.id) add(created, { at, id: body.id });
+      if (start && body?.repository === fixture && body.id) add(created, { sent: request.timing().startTime, at, id: body.id });
       const full = (url.pathname === "/v1/machines" && list) || body?.reset === true;
+      // User-scoped lists omit user. The admin's everyone=1 view includes it.
+      const everyone = url.searchParams.get("everyone") === "1";
       add(updates, { at, order: sequence, full, rows: rows.map((item) => ({
-        id: item?.id,
+        id: item?.id, version: item?.version, state: item?.state,
+        owned: item?.repository === fixture && (item.user === undefined ? !everyone : item.user === account)
+          && (item.owner === undefined || item.owner === account),
         environment: item?.repository === fixture && item.state === "running" ? item.environmentId : undefined,
       })) });
     }
@@ -406,7 +469,8 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     const { startTime } = request.timing();
     const sent = startTime > 0 ? startTime : clock();
     const list = device ? http : target.operation === "status" ? statuses : attempts;
-    const attempt = device ? { sent, host: url.host } : { sent, environment: target.environment };
+    const attempt = device ? { sent, host: url.host, operation: deviceOperation(request.method(), url.pathname) }
+      : { sent, environment: target.environment };
     if (add(list, attempt)) {
       const reading = list === attempts ? readAttempt(request, relay, attempt, clock, changed) : readHttp(request, attempt, clock);
       reading.catch(() => { attempt.result = { status: 0, code: "no_response" }; }).then(changed);
@@ -414,9 +478,9 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     changed();
   };
   const onSocket = (ws) => {
-    const host = socketHost(ws.url(), relay);
-    if (!host) return;
-    const socket = { host, at: clock() };
+    const target = deviceSocket(ws.url(), relay);
+    if (!target) return;
+    const socket = { ...target, at: clock() };
     const added = add(sockets, socket);
     changed();
     if (!added) return;

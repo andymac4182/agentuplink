@@ -12,9 +12,10 @@ const relay = new URL("https://home.t3-connect.test:47001");
 const device = "001122334455abcd--home.t3-connect.test:47001";
 const other = "998877665544abcd--home.t3-connect.test:47001";
 const endpoint = (host) => ({ httpBaseUrl: "https://" + host + "/", wsBaseUrl: "wss://" + host + "/ws" });
-const machine = { id: "private-machine", repository: "github.com/example/app" };
-const running = { ...machine, state: "running", environmentId: "private env" };
-const link = { cloudMachineId: machine.id, environmentId: running.environmentId, endpoint: endpoint(device) };
+const account = "private-account";
+const machine = { version: 1, id: "private-machine", repository: "github.com/example/app" };
+const running = { ...machine, version: 2, state: "running", environmentId: "private env" };
+const link = { linkedAt: "2026-01-01T00:00:00.000Z", cloudMachineId: machine.id, environmentId: running.environmentId, endpoint: endpoint(device) };
 const success = { environmentId: running.environmentId, endpoint: endpoint(device), credential: "private-credential" };
 const down = {
   _tag: "RelayEnvironmentEndpointUnavailableError", code: "environment_endpoint_unavailable",
@@ -114,23 +115,23 @@ async function fixture({ marks = click, timeoutMs = 50, ui = {}, hold } = {}) {
   const clock = () => time;
   const counts = { down: 0, prepared: 0, verified: 0 };
   const connector = hold && connectorGate({ waitForReady: hold === "positive", counters: () => counts, clock });
-  const trace = await observeOpen(page, relay, { clock, timeoutMs, connector });
+  const trace = await observeOpen(page, relay, { clock, timeoutMs, connector, account });
   function block(at) {
     time = at;
     const stream = new EventEmitter();
     return { stream, waiting: connector.wait(stream) };
   }
   const release = () => trace.releaseControl((report) => verifyFirst(report, { hold: true }));
-  function list(at, path, body, method = "GET") {
+  function list(at, path, body, method = "GET", sent = at - 1) {
     time = at;
     page.emit("response", {
       url: () => relay.origin + path, ok: () => true,
-      request: () => ({ method: () => method, timing: () => ({ startTime: at - 1, responseEnd: 1 }) }),
+      request: () => ({ method: () => method, timing: () => ({ startTime: sent, responseEnd: at - sent }) }),
       json: async () => body,
     });
   }
-  function select({ rows = [running], links = [link], linkedAt = 135 } = {}) {
-    list(110, "/v1/machines", machine, "POST");
+  function select({ rows = [running], links = [link], linkedAt = 135, sent = 109 } = {}) {
+    list(110, "/v1/machines", machine, "POST", sent);
     list(120, "/v1/machines/changes?after=1", { machines: rows });
     list(linkedAt, "/v1/environments", { environments: links });
   }
@@ -155,16 +156,17 @@ async function fixture({ marks = click, timeoutMs = 50, ui = {}, hold } = {}) {
       },
     });
   }
-  function http(at, code = 200, { host = device, method = "POST", start = at, end = 1, finish, failure } = {}) {
+  function http(at, code = 200, { host = device, path = "/oauth/token", method = "POST", start = at, end = 1, finish, failure } = {}) {
     time = at;
     page.emit("request", {
       method: () => method,
-      url: () => "https://" + host + "/oauth/token?private-query",
+      url: () => "https://" + host + path + "?private-query",
       timing: () => ({ startTime: start, responseEnd: end }),
       failure: () => failure,
       response: async () => code === null ? null : { status: () => code, finished: async () => finish },
     });
   }
+  const ticket = (at, code = 200, options = {}) => http(at, code, { path: "/api/auth/websocket-ticket", ...options });
   function socket(at, host = device, path = "/ws") {
     time = at;
     const ws = new EventEmitter();
@@ -184,7 +186,7 @@ async function fixture({ marks = click, timeoutMs = 50, ui = {}, hold } = {}) {
     return result;
   }
   return {
-    first: trace.firstAnswer, list, select, post, status, http, socket, stop, at: (at) => { time = at; },
+    first: trace.firstAnswer, list, select, post, status, http, ticket, socket, stop, at: (at) => { time = at; },
     block, release, connector, counts,
   };
 }
@@ -201,7 +203,6 @@ test("only the started machine's link, connect reply and actual device socket co
   trial.http(127, 502, { method: "OPTIONS" });
   trial.post(136, answer(502, down), unrelated.environmentId);
   trial.socket(137, other).emit("framereceived", "private-frame");
-  trial.socket(138, device, "/elsewhere");
   trial.post(140, answer(200, success));
   // The request is already in flight when the Playwright click returns.
   trial.at(160);
@@ -209,6 +210,7 @@ test("only the started machine's link, connect reply and actual device socket co
   verifyFirst(first, {});
   assert.deepEqual([first.openedMs, first.linkedMs, first.requestMs, first.responseMs], [30, 35, 40, 60]);
   trial.http(165);
+  trial.ticket(168);
   const ws = trial.socket(175);
   trial.at(180);
   ws.emit("framereceived", "private-frame");
@@ -229,6 +231,7 @@ test("late JSON decoding cannot move a matching link past the POST or a reply pa
   const first = trial.first();
   await drain();
   trial.http(165);
+  trial.ticket(168);
   trial.socket(175).emit("framereceived");
   pendingBody.resolve(success);
   pendingLink.resolve({ environments: [link] });
@@ -280,6 +283,7 @@ test("a wrong reply, early or unrelated socket, or failed handshake cannot estab
     trial.post(140, answer(200, reply), running.environmentId, 140, mode === "during body" ? 20 : 5);
     await trial.first();
     trial.http(148);
+    trial.ticket(151);
     const ws = trial.socket(155, mode === "unrelated" ? other : device);
     if (mode === "failed") ws.emit("socketerror", "private-error");
     if (mode !== "silent") ws.emit("framereceived", "private-frame");
@@ -392,14 +396,18 @@ test("headers alone never qualify an early socket when browser body timing is ab
 
 // Only one observation changes from the passing sequence in each case.
 // Every later reply, frame and UI transition remains successful.
-async function sequence({ before, deviceStep, ui, socketStep, after } = {}) {
+async function sequence({ selection, before, deviceStep, exchange, ui, socketStep, after } = {}) {
   const trial = await fixture({ timeoutMs: 0, ui });
-  trial.select();
+  trial.select(selection);
   before?.(trial);
   trial.post(140, answer(200, success), running.environmentId, 140, 10);
   await trial.first();
   deviceStep?.(trial);
-  trial.http(170);
+  if (exchange) exchange(trial);
+  else {
+    trial.http(170);
+    trial.ticket(173);
+  }
   socketStep?.(trial);
   trial.socket(180).emit("framereceived");
   after?.(trial);
@@ -468,7 +476,7 @@ for (const [name, code, options, expected] of [
 ]) {
   test("a later 200 cannot hide a " + name + " first device request", bounded, async () => {
     const report = await sequence({ deviceStep: (trial) => trial.http(160, code, options) });
-    assert.equal(report.deviceRequests, 2);
+    assert.equal(report.deviceRequests, 3);
     assert.equal(report.firstHttp.code ?? report.firstHttp.status, expected);
     assert.throws(() => verifyStartup(report, {}), /first selected device HTTP/u);
   });
@@ -615,6 +623,7 @@ for (const streamFirst of [true, false]) {
     reply.resolve(answer(200, success));
     assert.equal((await first).status, 200);
     trial.http(165);
+    trial.ticket(168);
     trial.socket(180).emit("framereceived");
     const report = await trial.stop();
     assert.deepEqual(report.connector, {
@@ -719,6 +728,7 @@ for (const flashed of [true, false]) {
     trial.post(170, answer(200, success), running.environmentId, 170, 5);
     await drain();
     trial.http(180);
+    trial.ticket(183);
     trial.socket(190).emit("framereceived");
     const report = await trial.stop();
     assert.deepEqual(report.connector, { cause: "typed_502", blockedMs: 36, armedMs: null, releasedMs: 60, ordered: true });
@@ -779,6 +789,7 @@ test("late delivery of a pre-release retry never counts as recovery", bounded, a
   trial.post(170, answer(200, success), running.environmentId, 159, 10);
   await drain();
   trial.http(180);
+  trial.ticket(183);
   trial.socket(190).emit("framereceived");
   const report = await trial.stop();
   assert.equal(report.connector.ordered, false);
@@ -790,8 +801,140 @@ test("device HTTP before the successful retry reply cannot establish recovery", 
   assert.equal(await trial.release(), true);
   trial.post(170, answer(200, success), running.environmentId, 170, 10);
   trial.http(175);
+  trial.ticket(178);
   trial.socket(190).emit("framereceived");
   const report = await trial.stop();
   assert.equal(report.connector.ordered, true);
   assert.equal(report.recovered, false);
+});
+
+test("the selected bootstrap needs exactly one successful token, ticket and framed socket", bounded, async () => {
+  const report = await sequence({ deviceStep(trial) {
+    trial.ticket(161, 502, { host: other });
+    trial.ticket(162, 502, { method: "OPTIONS" });
+  } });
+  verifyStartup(report, {});
+  assert.equal(report.bootstrap.ordered, true);
+  assert.deepEqual([report.bootstrap.token.count, report.bootstrap.ticket.count, report.retries], [1, 1, 0]);
+  assert.deepEqual(report.socketResults, [{ eligible: true, socketMs: 80, frameMs: 80, failed: false, closed: false }]);
+});
+
+for (const [name, exchange] of [
+  ["an unrelated GET alone", (trial) => trial.http(170, 200, { method: "GET", path: "/private-unrelated" })],
+  ["a token GET", (trial) => { trial.http(170, 200, { method: "GET" }); trial.ticket(173); }],
+  ["a ticket GET", (trial) => { trial.http(170); trial.ticket(173, 200, { method: "GET" }); }],
+  ["a token alone", (trial) => trial.http(170)],
+  ["a ticket alone", (trial) => trial.ticket(170)],
+  ["a ticket before the token", (trial) => { trial.ticket(170); trial.http(173); }],
+  ["an unfinished token", (trial) => { trial.http(170, 200, { end: 4 }); trial.ticket(173); }],
+  ["a ticket finishing after the socket", (trial) => { trial.http(170); trial.ticket(173, 200, { end: 10 }); }],
+  ["a cancelled ticket", (trial) => { trial.http(170); trial.ticket(173, 200, { failure: { errorText: "private" } }); }],
+  ["a ticket for a different device", (trial) => { trial.http(170); trial.ticket(173, 200, { host: other }); }],
+]) {
+  test("reject " + name + " despite later Connected", bounded, async () => {
+    const report = await sequence({ exchange });
+    assert.equal(report.bootstrap.ordered, false);
+    assert.throws(() => verifyStartup(report, {}), /token exchange/u);
+  });
+}
+
+for (const stage of ["token", "ticket"]) {
+  for (const code of [502, 200]) {
+    test(stage + " " + code + " followed by 200 is recorded as a failed trial", bounded, async () => {
+      const report = await sequence({ exchange(trial) {
+        if (stage === "token") trial.http(160, code);
+        trial.http(165);
+        if (stage === "ticket") trial.ticket(170, code);
+        trial.ticket(175);
+      } });
+      assert.deepEqual(report.bootstrap[stage].results.map((entry) => entry.status), [code, 200]);
+      assert.deepEqual([report.retries, report.connectRetries, report.bootstrap.retries], [1, 0, 1]);
+      assert.throws(() => verifyStartup(report, {}), /first selected device HTTP|token exchange/u);
+    });
+  }
+}
+
+for (const kind of ["framed", "failed", "closed", "silent", "different path"]) {
+  test("a second selected socket is ambiguous even when " + kind, bounded, async () => {
+    const report = await sequence({ after(trial) {
+      const next = trial.socket(195, device, kind === "different path" ? "/private-path" : "/ws");
+      if (kind === "framed") next.emit("framereceived", "private-frame");
+      if (kind === "failed") next.emit("socketerror", "private-error");
+      if (kind === "closed") next.emit("close");
+    } });
+    assert.deepEqual([report.sockets, report.socketRetries, report.retries], [2, 1, 1]);
+    assert.equal(report.socketResults[1].failed, kind === "failed");
+    assert.equal(report.socketResults[1].closed, kind === "closed");
+    assert.equal(report.socketResults[1].eligible, kind !== "different path");
+    assert.equal(report.socketResults[1].frameMs, kind === "framed" ? 95 : null);
+    assert.throws(() => verifyStartup(report, {}), /WebSocket/u);
+  });
+}
+
+test("all selected attempts affect the verdict even beyond the bounded report", bounded, async () => {
+  const report = await sequence({ after(trial) {
+    for (let at = 190; at < 200; at++) {
+      trial.ticket(at);
+      trial.socket(at).emit(at === 199 ? "socketerror" : "framereceived", "private");
+    }
+  } });
+  assert.equal(report.socketError, true);
+  assert.deepEqual([report.retries, report.sockets, report.bootstrap.ticket.count], [20, 11, 11]);
+  assert.deepEqual([report.socketResults.length, report.bootstrap.ticket.results.length], [4, 4]);
+  assert.throws(() => verifyStartup(report, {}), /WebSocket/u);
+});
+
+for (const [name, selection] of [
+  ["a creation sent before Start", { sent: 99 }],
+  ["an unknown creation time", { sent: -1 }],
+  ["a foreign machine owner", { rows: [{ ...running, user: "private-other" }] }],
+  ["a missing version", { rows: [{ ...running, version: undefined }] }],
+  ["a missing link generation", { links: [{ ...link, linkedAt: undefined }] }],
+]) {
+  test(name + " cannot qualify", bounded, async () => {
+    const report = await sequence({ selection });
+    assert.throws(() => verifyFirst(report, {}), /selection/u);
+  });
+}
+
+for (const [name, before] of [
+  ["paused v3 followed by stale running v2", (trial) => trial.list(115, "/v1/machines/changes",
+    { machines: [{ ...running, state: "paused", version: 3 }] })],
+  ["conflicting rows at one version", (trial) => trial.list(115, "/v1/machines",
+    { machines: [{ ...running, state: "paused" }] })],
+  ["a foreign owner on an earlier version", (trial) => trial.list(116, "/v1/machines/changes?everyone=1",
+    { machines: [{ ...running, user: "private-other" }] })],
+  ["missing owner in the admin list", (trial) => trial.list(126, "/v1/machines?everyone=1", { machines: [running] })],
+  ["new linkedAt on an unchanged endpoint", (trial) => trial.list(137, "/v1/environments",
+    { environments: [{ ...link, linkedAt: "2026-01-01T00:00:00.001Z" }] })],
+]) {
+  test(name + " invalidates selection despite a good socket", bounded, async () => {
+    const report = await sequence({ before });
+    assert.throws(() => verifyStartup(report, {}), /selection/u);
+  });
+}
+
+test("the signed-in owner and newer running version keep the same link", bounded, async () => {
+  const report = await sequence({ before(trial) {
+    trial.list(127, "/v1/machines?everyone=1", { machines: [{ ...running, version: 3, user: account }] });
+    trial.list(138, "/v1/environments", { environments: [link] });
+  } });
+  verifyStartup(report, {});
+});
+
+test("an intervening origin failure leaves the selected error unattributed through recovery", bounded, async () => {
+  const { trial } = await negativeControl({ ui: { flashedAt: 178, firstUi: "endpoint_error" } });
+  assert.equal(await trial.release(), true);
+  trial.post(170, answer(502, { ...down, endpointFailure: "origin_unreachable" }), running.environmentId, 170, 4);
+  trial.post(185, answer(200, success), running.environmentId, 185, 5);
+  trial.http(195);
+  trial.ticket(200);
+  trial.socket(210).emit("framereceived");
+  const report = await trial.stop();
+  assert.equal(report.interveningAttempts, 1);
+  assert.equal(report.failure, "tunnel_down");
+  assert.equal(report.retryResults[0].failure, "origin_unreachable");
+  assert.deepEqual([report.flashed, report.symptomObserved, report.recovered], [true, false, true]);
+  assert.equal(report.retries, 2);
+  assert.throws(() => verifyStartup(report, { hold: true }), /first connect/u);
 });

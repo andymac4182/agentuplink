@@ -61,11 +61,14 @@ export function verifyStartup(evidence, options) {
   assert.ok(!evidence.socketError && !evidence.socketClosed, "the selected WebSocket failed or closed");
   assert.ok(Number.isFinite(firstFrameMs) && socketMs <= firstFrameMs && firstFrameMs <= connectedMs,
     "no server frame on the selected WebSocket");
+  assert.ok(evidence.oneSocket && evidence.sockets === 1, "expected exactly one eligible selected WebSocket");
   assert.ok(evidence.uiOrdered, "Connected appeared out of order on the selected row");
   assert.ok(!evidence.statusRequests || completedHttp(evidence.firstStatus), "the first selected status request must succeed");
   assert.ok(completedHttp(evidence.firstHttp), "the first selected device HTTP request must succeed");
   assert.ok(evidence.credentialBeforeHttp, "the credential must arrive before the first device HTTP request");
   assert.ok(evidence.httpBeforeSocket, "the first device HTTP request must finish before the WebSocket");
+  assert.ok(evidence.bootstrap?.ordered && evidence.retries === 0,
+    "expected one successful token exchange then one successful ticket before the WebSocket, without retries");
   if (options.waitForReady) {
     assert.equal(evidence.otherRequests, 0, "other connects make the relay-wide mint counts ambiguous");
     assert.ok(!machine.unreadable && !machine.partial, "the relay trace was incomplete");
@@ -142,7 +145,7 @@ async function configure(page, { image, clientId, privateKey }) {
   }
 }
 
-async function startAndOpen(page, relay, { connector, counters, relayStarted, options }) {
+async function startAndOpen(page, relay, { connector, counters, relayStarted, options, saved }) {
   step(5, "start synthetic machine");
   const dialog = page.getByRole("dialog");
   await button(page, "New machine").click();
@@ -154,7 +157,7 @@ async function startAndOpen(page, relay, { connector, counters, relayStarted, op
 
   const actions = button(page, "Actions for example/app");
   const controls = actions.locator("..");
-  const trace = await observeOpen(page, relay, { connector });
+  const trace = await observeOpen(page, relay, { connector, account: saved.account.subject });
   const relayAgeMs = Math.floor(performance.now() - relayStarted);
   let evidence;
   try {
