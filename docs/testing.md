@@ -1269,7 +1269,8 @@ receive during an unbounded send without suspending a worker inside Tokio.
   the parcel wakes the caller with `Closed / Queue / No` before dispatch
   and `Closed / Reply / Unknown` after dispatch, even before a write.
 - [Leased commands](../crates/redis-transport/src/line.rs) run inline.
-  Only lease acquisition uses the [owner inbox](../crates/redis-transport/src/inbox.rs).
+  At `6c128114` only lease acquisition used the
+  [owner inbox](../crates/redis-transport/src/inbox.rs).
   Shutdown releases ready requests and stops at the first pending poll.
   The last active sender releases late requests. The permit test checks
   both releases with two guards. A synchronous wake checks guard lifetime
@@ -1283,6 +1284,119 @@ There were no doctests. Client and workspace formatting, the default
 library check and strict library and all-target client Clippy passed.
 The real Redis fixtures were excluded pending isolation work. No
 workspace build, performance measurement, formal run or hosted CI.
+
+### Redis lease lifetime checks
+
+The [lease schedules](../crates/redis-transport/src/lease/schedules.rs)
+use the production mailbox and pool owner, paused Tokio time and in-memory
+streams. Use a private `CARGO_TARGET_DIR` with the pinned toolchain.
+
+```sh
+export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 RUST_TEST_THREADS=1
+cargo --locked fmt -p redis-transport -- --check
+cargo --locked fmt --all -- --check
+cargo check --offline --locked -j 1 -p redis-transport --lib
+cargo clippy --offline --locked -j 1 -p redis-transport --lib -- -D warnings
+cargo clippy --offline --locked -j 1 -p redis-transport --all-targets -- -D warnings
+cargo test --offline --locked -j 1 -p redis-transport --lib --test lease --no-fail-fast -- lease::schedules:: inbox::tests:: waiting_is_bounded losing_the_lease_owner a_caller_that_leaves
+cargo test --offline --locked -j 1 -p redis-transport --lib --test connect --test lease --test shared --no-fail-fast
+cargo test --offline --locked -j 1 -p redis-transport --doc
+```
+
+**AU-REDIS-DRIVER-09** parks the owner with one waiting slot. At
+`6c128114`, polling and cancelling 1,024 acquisitions left zero live
+waiters and 1,024 queued messages. The bounded mailbox retains one.
+Cancellation releases the caller's place immediately. A replacement
+can wait for mailbox space and a connection under one absolute deadline.
+Excess live callers still get an immediate refusal.
+
+An initial bounded implementation let two replacements publish in reverse
+order when two slots reopened together. Only the head now waits for space.
+The tests reverse the polling order, cancel the head before and after space
+is assigned, and check expiry at equality with or without a free slot.
+Dropping the owner wakes both the head and the next caller independently
+with `Closed / Lease / No`. Zero and maximum waiting limits are covered.
+
+On macOS 27.0 arm64 with Rust 1.100.1, client tree
+`eb3edea6f955a4956436e9d3d84c3576c7f0b7d1` passed 12 focused checks
+and all 98 selected tests (51 unit, 4 connect, 13 lease, 30 shared).
+There were no doctests. Formatting, the library check and strict client
+Clippy passed. These offline checks exclude live and ignored tests,
+workspace builds, performance measurements, formal runs and hosted CI.
+
+**AU-REDIS-DRIVER-10** checks the lifetime of clean returns. At
+`fcc9334d` the return channel was unguarded. To expose the publication
+gap deterministically, the regression used a bounded Tokio permit in
+place of the unbounded sender's internal reservation. A test hook in
+`Leased::drop` dropped the owner after A reserved a return slot and
+before A published its connection. With the raw receiver, A's in-memory
+peer saw EOF only after lease B released its sender.
+
+The return channel now uses the guarded inbox with one slot per effective
+pool connection. Each lease stays counted until the owner receives its
+return, including a vacancy for a discarded connection. Returning a lease
+never waits for space. Shutdown drains ready entries immediately and the
+last active publisher releases late ones. A's peer now sees EOF as soon
+as A returns, while B can still complete a `PING` before its own release.
+
+Other cases check two simultaneous late returns alongside a held lease,
+a ready return ahead of a late one, and clean and discarded connections
+returned in either order to a full two-slot pool. The next two checkouts
+reuse the clean connection and replace the interrupted one. Zero and
+maximum connection limits are covered.
+
+On macOS 27.0 arm64 with Rust 1.100.1, client tree
+`02d1e52f8db330cf477c82ce7b0b8906a88bfcc0` passed the commands above,
+including 17 focused checks and 103 selected tests (56 unit, 4 connect,
+13 lease, 30 shared). There were no doctests. The same offline limits
+apply.
+
+### Redis lease lifecycle correspondence
+
+Use the [offline lease commands](#redis-lease-lifetime-checks) above.
+The filters here select the regression cases within the same client.
+The correspondence below describes production decisions and observable
+results. Formal verification and live Redis behavior remain separate.
+
+**AU-REDIS-DRIVER-11** checks [transaction reuse](../crates/redis-transport/src/lease/schedules/transactions.rs).
+
+```sh
+cargo test --offline --locked -j 1 -p redis-transport --lib --test lease --no-fail-fast -- transactions:: only_a_connection_with_nothing an_exec_that_failed a_request_given_up
+```
+
+At `a83fe18a`, a one-connection pool gave the next caller connection 1
+after `MULTI`, `DISCARD extra`, `UNWATCH` received `+OK`, `-ERR`,
+`+QUEUED`. The regression now sees all three replies unchanged, EOF on
+the first stream and connection 2 on the next checkout.
+
+In [line.rs](../crates/redis-transport/src/line.rs), `Line::run` keeps
+one `Control` tag per leased command position before the request buffer
+becomes the reply buffer. It skips this scan for ordinary shared commands.
+Up to 16 tags stay inline. Longer groups use temporary one-byte tags
+bounded by the reply byte budget. No arguments are copied. After all
+replies arrive, `Open::after` pairs each tag with its top-level value.
+
+| Event | State after the reply |
+| --- | --- |
+| Attempted `MULTI` | `Multi`, including a previously watched connection |
+| Attempted `WATCH` | `Watch` unless already in `Multi` |
+| `UNWATCH` with `+OK` | `None` unless in `Multi` |
+| `DISCARD` with `+OK` | `None` |
+| `EXEC` with an array, null array or exact `EXECABORT` error code | `None`, including arrays with nested errors |
+| Other replies, including a queued terminator or failed discard | Unchanged |
+
+`Leased::drop` returns a connection only when `Line::is_clean` sees
+both an idle line and `Open::None`. Interruption keeps the line busy.
+The existing lease test server gives `EXEC` a generic status that cannot
+confirm termination. The tests now require replacement in those cases
+and check reuse with array replies for the corresponding sequences.
+
+On macOS 27.0 arm64 with Rust 1.100.1, client tree
+`22a03062784da85b19c055dd160858d2445c654a` passed seven focused checks
+and 107 selected tests (60 unit, 4 connect, 13 lease, 30 shared).
+Formatting, the default library check and strict library and all-target
+client Clippy passed. There were no doctests.
 
 ## Frame parsing and transport conformance
 

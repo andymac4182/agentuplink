@@ -25,17 +25,67 @@ use crate::{
 
 /// Least room for one look at the stream.
 const LOOK: usize = 512;
+/// Short transaction pipelines keep one command tag per position on the stack.
+const INLINE: usize = 16;
 
-/// What a transaction has open on the connection.
+/// A transaction subsumes any preceding watch. Only its own terminal
+/// reply can end both, even if commands in the meantime failed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Open {
-    watch: bool,
-    multi: bool,
+enum Open {
+    #[default]
+    None,
+    Watch,
+    Multi,
+}
+
+#[derive(Clone, Copy)]
+enum Control {
+    Other,
+    Watch,
+    Multi,
+    Unwatch,
+    Discard,
+    Exec,
+}
+
+impl Control {
+    fn of(command: Value<'_>) -> Self {
+        let Value::Array(mut words) = command else {
+            return Self::Other;
+        };
+        let Some(Value::Bulk(name)) = words.next() else {
+            return Self::Other;
+        };
+        if name.eq_ignore_ascii_case(b"WATCH") {
+            Self::Watch
+        } else if name.eq_ignore_ascii_case(b"MULTI") {
+            Self::Multi
+        } else if name.eq_ignore_ascii_case(b"UNWATCH") {
+            Self::Unwatch
+        } else if name.eq_ignore_ascii_case(b"DISCARD") {
+            Self::Discard
+        } else if name.eq_ignore_ascii_case(b"EXEC") {
+            Self::Exec
+        } else {
+            Self::Other
+        }
+    }
 }
 
 impl Open {
-    fn any(self) -> bool {
-        self.watch || self.multi
+    fn after(self, command: Control, reply: Value<'_>) -> Self {
+        match (command, reply) {
+            // Keep the conservative treatment of an attempted start. An
+            // unexpected reply must not make an open connection reusable.
+            (Control::Multi, _) => Self::Multi,
+            (Control::Watch, _) if self != Self::Multi => Self::Watch,
+            (Control::Unwatch, Value::Status(b"OK")) if self != Self::Multi => Self::None,
+            (Control::Discard, Value::Status(b"OK")) => Self::None,
+            (Control::Exec, Value::Array(_) | Value::NullArray) => Self::None,
+            (Control::Exec, Value::Error(line)) if line.code() == Some("EXECABORT") => Self::None,
+            // An error or QUEUED is no evidence that anything ended.
+            _ => self,
+        }
     }
 }
 
@@ -67,7 +117,7 @@ impl<S> Line<S> {
 
     /// Whether the next caller can have it as if it were new.
     pub(crate) fn is_clean(&self) -> bool {
-        !self.busy && !self.open.any()
+        !self.busy && self.open == Open::None
     }
 }
 
@@ -88,7 +138,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
         deadline: Instant,
         stage: Stage,
     ) -> Result<Reply, Error> {
-        if request.place() > most {
+        let place = request.place();
+        if place > most {
             let why = "the command does not belong on this connection";
             return Err(Error::unsent(Kind::Refused(why), Stage::Check));
         }
@@ -103,7 +154,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
         let mut caller = request.close().ok_or_else(gone)?;
         let parcel = caller.parcel_mut().ok_or_else(gone)?;
         let commands = parcel.commands;
-        let (open, ends) = self.open_after(parcel);
+        // The request buffer becomes the reply buffer. Keep only typed
+        // commands, never arguments. Ordinary shared commands on a leased
+        // line need no transaction work. Short groups need no allocation.
+        let mut short;
+        let mut long;
+        let controls = if place == Place::Leased {
+            let slots = if commands <= INLINE {
+                short = [Control::Other; INLINE];
+                &mut short[..commands]
+            } else {
+                // One byte per command, never more than the reply budget.
+                // The scanner cannot accept more replies than that.
+                long = vec![Control::Other; commands.min(self.scanner.limit())];
+                long.as_mut_slice()
+            };
+            for (slot, command) in slots.iter_mut().zip(Values::new(&parcel.bytes, commands)) {
+                *slot = Control::of(command);
+            }
+            slots
+        } else {
+            &mut [][..]
+        };
         self.busy = true;
         self.scanner.renew();
         let mut turn = Turn {
@@ -128,15 +200,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
             return Err(Error::new(kind, stage, sent));
         }
         self.busy = false;
-        self.open = open;
-        if let Some(at) = ends
-            && let Some(Value::Error(line)) = Values::new(&parcel.bytes, commands).nth(at)
-            && line.code() != Some("EXECABORT")
-        {
-            // It is not known to have ended, so it counts as open.
-            self.open.multi = true;
+        for (&control, reply) in controls.iter().zip(Values::new(&parcel.bytes, commands)) {
+            self.open = self.open.after(control, reply);
         }
         if commands == 1
+            && parcel.bytes.first() == Some(&b'-')
             && let Some(Value::Error(line)) = Values::new(&parcel.bytes, 1).next()
         {
             let error = Error::answered(line).at(stage);
@@ -144,31 +212,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
             return Err(error);
         }
         Ok(Reply::new(caller))
-    }
-
-    /// What is open after these commands, and which of them ends the last
-    /// transaction or watch, if one does.
-    fn open_after(&self, parcel: &Parcel) -> (Open, Option<usize>) {
-        let mut open = self.open;
-        let mut ends = None;
-        for (at, command) in Values::new(&parcel.bytes, parcel.commands).enumerate() {
-            let Value::Array(mut words) = command else {
-                continue;
-            };
-            let Some(Value::Bulk(name)) = words.next() else {
-                continue;
-            };
-            let is = |word: &str| name.eq_ignore_ascii_case(word.as_bytes());
-            if is("WATCH") {
-                open.watch = true;
-            } else if is("MULTI") {
-                open.multi = true;
-            } else if is("EXEC") || is("DISCARD") || is("UNWATCH") && !open.multi {
-                open = Open::default();
-                ends = Some(at);
-            }
-        }
-        (open, ends.filter(|_| !open.any()))
     }
 }
 
