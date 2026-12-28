@@ -311,8 +311,12 @@ impl Relays {
 async fn a_remote_control_owner_does_not_wake_a_returning_device() {
     use crate::links::{App, WEB_SCOPES};
     use crate::support::proxy_connection;
-    use tokio::{net::TcpListener, time::timeout};
+    use tokio::{
+        net::TcpListener,
+        time::{Instant, timeout, timeout_at},
+    };
 
+    const RETURN_SECONDS: u64 = 10;
     let mut deployment = Deployment::direct(OWN_LISTENERS).await;
     deployment
         .config
@@ -320,7 +324,7 @@ async fn a_remote_control_owner_does_not_wake_a_returning_device() {
         .as_mut()
         .unwrap()
         .http_forward
-        .device_return_seconds = 10;
+        .device_return_seconds = RETURN_SECONDS;
     deployment.add("home", "").await;
     let pair = Relays::start(&mut deployment, 2).await;
     deployment.until_status("home", StatusCode::OK).await;
@@ -332,6 +336,9 @@ async fn a_remote_control_owner_does_not_wake_a_returning_device() {
     let linked = link(&home, &session, &host).await;
     let here = connector(&home, &linked);
     here.ready().await;
+    // Use lower bounds for both fallback deadlines. Starting the clock
+    // after data attachment would let an expired wait masquerade as a wake.
+    let departure_limit = Instant::now() + Duration::from_secs(RETURN_SECONDS);
     here.stop().await;
     timeout(Duration::from_secs(3), async {
         while !pair.relays[0]
@@ -403,6 +410,10 @@ async fn a_remote_control_owner_does_not_wake_a_returning_device() {
     let mut reads = deployment.watch_redis(&key).await;
     let path = format!("/v1/environments/{ENVIRONMENT_ID}/connect");
     {
+        host.hold_mint.send_replace(true);
+        let mut calls = host.calls.clone();
+        // This ordinary link has a five-second return budget from API entry.
+        let fallback = departure_limit.min(Instant::now() + Duration::from_secs(5));
         let answer = app.call(&home, "POST", &path, json!({}));
         tokio::pin!(answer);
         // The second read proves that the first routing hint and the stale
@@ -423,23 +434,31 @@ async fn a_remote_control_owner_does_not_wake_a_returning_device() {
             1
         );
         tokio::spawn(proxy_connection(data, port));
-        running.ready().await;
-        let response = timeout(Duration::from_secs(3), answer)
-            .await
-            .expect("ready before the return deadline");
-        assert_eq!(response.ok()["credential"], "minted");
-        // A successful call at the fallback deadline is insufficient. The
-        // running owner must publish this session and ingress must read it.
+        // Keep the reply at the host until this exact session has been
+        // advertised and read and the credential was issued before fallback.
         let published = format!(
             r#""SET" "{key}" "{}:{}" "PX""#,
             session.epoch, session.session_id
         );
-        timeout(Duration::from_secs(2), async {
+        let issued = async {
+            running.ready().await;
             while !reads.recv().await.unwrap().contains(&published) {}
             while !reads.recv().await.unwrap().contains("\"GET\"") {}
-        })
-        .await
-        .expect("current data session reported and looked up under the running boot");
+            calls.changed().await.expect("host observed the request");
+            assert_eq!(*calls.borrow(), (0, 1));
+        };
+        tokio::select! {
+            biased;
+            _ = &mut answer => panic!("answered while the host held the reply"),
+            ready = timeout_at(fallback, issued) => ready.expect("data report woke the waiting request"),
+        }
+        // timeout_at polls the inner future first, including on a late wake.
+        assert!(Instant::now() < fallback, "mint could have followed expiry");
+        host.hold_mint.send_replace(false);
+        let response = timeout(Duration::from_secs(3), answer)
+            .await
+            .expect("released the sole mint reply");
+        assert_eq!(response.ok()["credential"], "minted");
     }
     assert_eq!(*host.calls.borrow(), (0, 1));
     running.stop().await;

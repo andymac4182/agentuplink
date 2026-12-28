@@ -70,7 +70,10 @@ reuse a trace, so a second Open ID makes the observation ambiguous. Only
 release a live, already blocked connector after the selected POST is in
 flight and a new matching wait event arrives. Exclude other requests and
 old log entries. Do not record request bodies, credentials or account names.
-The browser harness at `b259c3f1` still needs this filter.
+The browser harness at `2ad931f9` still counts events across the whole
+relay. It checks for a live stream but ignores the trace and Open IDs.
+Its positive release cannot yet establish that the selected POST caused it.
+The relay IDs are available from `d594885c`. Keep them in memory only.
 
 Separate tests hold the health reply until the test has transferred the link,
 signed out the account or removed the calling device. Each requires zero
@@ -119,13 +122,22 @@ T3_CONNECT_TEST_DEVICE_RETURN=1 T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --lock
 cargo clippy --locked -p tunnel-public -p t3-connect -p tunnel-relay --all-targets -- -D warnings
 ```
 
-The two-relay case holds data attachment after control ownership. The
-public service receives an empty configured boot ID, as it does in production.
-Check that the running peer announces its own capabilities, then publishes
-the attached session and that ingress reads it. A stale record or success
-only at the return deadline fails this check. Also measure a healthy remote
-machine whose readiness report is missing. With
-a ten-second return setting and signed health enabled, time the credential
+The [two-relay test](../crates/tunnel-relay/tests/public/cluster.rs) starts
+two live relay instances in **one test process**. It supplies test boot IDs to
+their peer runtimes and clears the configured ID before public startup.
+It holds data attachment after control ownership, checks the capability key
+and requires two ingress reads of a stale session. After attachment, the
+owner must publish this session and ingress must read the key again. The
+host holds its reply until the test observes issuance before both the
+ten-second departure window and the five-second API return cutoff.
+
+A separate check must start two relay processes with generated boot IDs
+and repeat the delayed attachment and successful Open across them. The
+`accept.mjs --cluster` fixture also shares one test process. Neither it nor
+the single-relay browser trial covers independent process startup.
+
+Also measure a healthy remote machine whose readiness report is missing.
+With a ten-second return setting and signed health enabled, time the credential
 request and subsequent WebSocket separately. The former can spend four
 seconds waiting before probing and the latter can wait until the original
 return window ends. Record those timings separately from cold first Open.
@@ -141,12 +153,19 @@ The Node tests cover a temporary synthetic Git repository, read-only fixture
 checks, isolated connections, a held connector and label-scoped disposal
 against a simulated inventory. Synthetic page events exercise the
 [step 6 observer](../scripts/t3-connect/browser-trial.md#reading-step-6),
-including selected-machine identity, trusted click order, both 504 codes,
-retries, transient error detection, mint counts and device socket ordering.
-Run the pinned controls on a combined relay with both mint events to
-establish actual browser behavior. Point `TRIAL_INPUTS` at the
-[four staged inputs](../scripts/t3-connect/browser-trial.md#inputs-for-the-execution-pass).
-The preflight exits 2 for missing inputs and performs no installs.
+including trusted click order, both 504 codes, connect retries and selected
+UI transitions. At `2ad931f9` a passing result can still hide a failed
+ticket request followed by a retry or a second socket. Check machine
+ownership against the signed-in subject, reject stale machine versions and
+changed link generations, and recheck the UI before positive release.
+
+Run the pinned controls on a combined relay after correcting the observer.
+Point `TRIAL_INPUTS` at the [four staged inputs](../scripts/t3-connect/browser-trial.md#inputs-for-the-execution-pass).
+A hosted web build and connector alone cannot exercise a machine. The guest
+also needs the executable `t3/t3` and its Linux ARM64 runtime. The host
+resolves Playwright Core 1.64.1 from `work/browser-driver` in the integrated
+checkout, independently of the input directory. The preflight exits 2 for
+missing inputs and performs no installs.
 
 ```sh
 node --test --test-timeout=5000 scripts/t3-connect/trial-*.test.mjs

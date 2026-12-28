@@ -476,11 +476,12 @@ request until the device is there.
   that is off the answer is as fast as ever.
 - **How long:** until 5 seconds after the device left or the relay started,
   whenever the request came. After that it goes on as it would have.
-- **How many:** 16 for a device, 512 for a tenant and 1,024 for the relay. One
-  more is refused as without the setting. A request that waits holds its
-  connection and none of the places under [Shares](#shares).
+- **How many:** 16 for a device, 512 for a tenant and 1,024 for the relay.
+  Overflow skips the return wait and continues through ordinary routing.
+  A request that waits holds its connection and none of the places under
+  [Shares](#shares). The separate cloud readiness option can still apply.
 
-Only a WebSocket opening with no request body is eligible. The relay wakes
+For WebSockets, only an opening with no request body is eligible. The relay wakes
 its waiters once it hands the active writer to a socket task. If that handoff
 fails, an activated recovery socket can still wake them. Failed joins and
 replacing an active socket do not restart the clock.
