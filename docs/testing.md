@@ -49,6 +49,48 @@ Configuration tests must preserve these defaults and reject invalid values:
 
 Every arm now builds its future through `boxed` in `src/main.rs`: the future is created in that helper's frame and `main` holds a pointer. After the change `main`'s frame is 19 KiB and `verify-m2-faults` needs between 2048 and 2304 KiB, so about 5.8 MiB of the default stack is free at its deepest point. **A new command arm must go through `boxed`.** `tests/main_stack_frame.rs` runs the built binary's `--help` with the main-thread stack limited to 1024 KiB (`ulimit -s`); the frame is allocated on the first poll whichever command is asked for, so an arm added without `boxed` that brings the frame back over that limit aborts the test (red against the previous `main`: SIGABRT). The stack a gate needs is measured the same way: `( ulimit -s <KiB> && tunnel-test-harness <gate> )`.
 
+## HTTP/2 device router lifetime
+
+AU-IDLE-H2-01 adds the optional `h2-release-router` feature to
+`tunnel-transport` and forwards it from `tunnel-relay`. A listener that makes
+room for new connections layers `ConnectionStanding` onto a private copy of
+the routes. After device authentication and selection of the HTTP/2 callback,
+that connection bypasses Axum. The trial drops its private router before
+invoking the callback. The listener still owns the standing guard.
+
+The [listener test](../crates/tunnel-transport/tests/m6_listener_room.rs)
+uses two synthetic loopback dials, one listener slot and two refusal slots.
+It checks that layering cloned services. With the default build the copies
+stay live through pending callbacks. With the feature the count must return
+to the shared router's baseline before each callback starts. Admission
+returns the first slot while the connection stays open. Cancellation must
+return the same slot from the second callback and leave no extra routes.
+
+After build authorization, run both modes serially in the isolated worktree.
+
+```bash
+(
+  set -eu
+  export CARGO_TARGET_DIR="$PWD/target"
+  check_h2_router_lifetime() {
+    cargo +1.100.1 test --offline --locked -j 1 -p tunnel-transport \
+      --test m6_listener_room "$@" -- --test-threads=1
+    cargo +1.100.1 clippy --offline --locked -j 1 -p tunnel-transport \
+      --lib --test m6_listener_room "$@" -- -D warnings
+  }
+  check_h2_router_lifetime
+  check_h2_router_lifetime --features h2-release-router
+)
+```
+
+Only direct `rustfmt +1.100.1 --edition 2024 --check --config skip_children=true crates/tunnel-transport/src/server.rs crates/tunnel-transport/tests/m6_listener_room.rs`
+and static review ran during preparation. The lifetime check measures no
+bytes. Compare fresh relay processes at 500 and 2,000 idle HTTP/2 exits,
+two sockets each, with identical listener capacity, TLS mode and allocator.
+Alternate default and opt-in in both orders. Report empty and total relay
+RSS and bytes per additional ready exit. Keep the
+[device acceptance checks](#direct-device-transport-checks) open until rerun.
+
 ## Direct device transport checks
 
 Use a disposable Redis instance with `TEST_REDIS_URL` set as below.

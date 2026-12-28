@@ -1444,6 +1444,12 @@ async fn serve_connection(
                     );
                     return Ok(());
                 };
+                // The callback bypasses Axum. Release the private route table
+                // created for ConnectionStanding. serve_with_standing owns Placed.
+                #[cfg(feature = "h2-release-router")]
+                if standing.is_some() {
+                    drop(router);
+                }
                 let callback = async move {
                     match (handler, tls_stream) {
                         (H2Handler::Buffered(serve), TlsStream::Usual(stream)) => {

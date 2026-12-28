@@ -69,6 +69,8 @@ tls-refusal-diagnostics = ["tunnel-transport/tls-refusal-diagnostics"]
 compact-quic-events = ["tunnel-masque/compact-quic-events"]
 # Keep one-use data tickets on the owner. Redis still decides admission.
 relay-local-tickets = []
+# Trial for authenticated HTTP/2 device connections on a listener that makes room.
+h2-release-router = ["tunnel-transport/h2-release-router"]
 default = ["public", "t3-connect"]
 # The `[public]` table and `tunnel-relay public` (docs/public-services.md).
 # The addon does without: an embedded relay cannot serve it.

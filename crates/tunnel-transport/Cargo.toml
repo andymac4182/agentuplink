@@ -10,6 +10,8 @@ publish = false
 [features]
 # DEP-25. Off unless the embedding application requests it.
 tls-refusal-diagnostics = []
+# Release the connection's private Axum routes at the device H2 handoff.
+h2-release-router = []
 
 [dependencies]
 mesh-transport = { path = "../mesh-transport", features = ["pinned-origin"] }
