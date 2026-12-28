@@ -451,14 +451,27 @@ readings. For an end-of-interval estimate, subtract the first row's final
 RSS from the second row's final RSS and divide by 384 additional exits.
 The difference includes allocator and other process-wide effects.
 
-The driver selects a private loopback `metrics_bind` only for this check.
-It reads fresh actor snapshots from `/metrics` around the interval.
-`actor_before` and `actor_after` must agree on N sessions, 2N sockets,
-2N slots, zero streams, zero rotating sessions and the application dispatch
-total. The driver also checks readiness and unchanged rotation fence and
-commit counters. A missing, duplicate or truncated required sample fails
-the run. These scrapes add work, so keep strict trials separate from idle
-CPU comparisons.
+Use one of `--ws`, `--h2` or `--h3` for a single-transport comparison.
+With `--steps 0.25,1`, set the final count to 256 for 64 then 256 exits,
+or 512 for 128 then 512. The stock device limits cover both pairs. The
+driver selects a private loopback `metrics_bind` for `--strict-idle`.
+Leave it out of `--settings`. No extra relay setting enables the gauges.
+
+At each level, both `actor_before` and `actor_after` must show N sessions,
+2N sockets, 2N slots, zero streams and zero rotating sessions. Both
+`ingress_permits_in_use` and `ingress_permits_high_water` must equal 2N.
+For 128 then 512 exits the expected values are 256 then 1,024. A short
+overlap during rotation can raise the peak even if the third socket has
+closed and the freeze counters have yet to update. The peak belongs to
+the relay handle and can grow between levels. It cannot identify when an
+overlap occurred or exclude an overlap hidden by later growth.
+
+The private `/metrics` scrapes must show a ready relay, ready Redis
+authority, no unknown owner writes and an advancing authority check count
+across the interval. Application dispatch, rotation fence and commit totals
+must remain unchanged. A missing, duplicate or truncated required sample
+fails the run. These scrapes add work, so keep strict trials separate
+from idle CPU comparisons.
 
 Each generator must stay alive with exactly its own expected ready and
 connection counts. The driver polls every 250 ms, reads each complete

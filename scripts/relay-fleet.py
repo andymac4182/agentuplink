@@ -591,11 +591,16 @@ def idle_actor(port):
 
     names = {
         b"tunnel_relay_ready": "ready",
+        b"tunnel_relay_authority_ready": "authority_ready",
+        b"tunnel_relay_authority_checks_total": "authority_checks",
         b"tunnel_relay_device_sessions": "sessions",
         b"tunnel_relay_device_sockets": "sockets",
         b"tunnel_relay_device_socket_slots": "slots",
+        b"tunnel_relay_device_ingress_permits_in_use": "ingress_permits_in_use",
+        b"tunnel_relay_device_ingress_permits_high_water": "ingress_permits_high_water",
         b"tunnel_relay_streams": "streams",
         b"tunnel_relay_sessions_rotating": "rotating",
+        b"tunnel_relay_sessions_owner_write_unknown": "owner_unknown",
         b"tunnel_relay_application_dispatches_total": "dispatches",
         # A whole rotation could fit between two zero rotating gauges.
         b'tunnel_relay_rotation_freeze_parts_total{part="fence"}': "fences",
@@ -615,7 +620,8 @@ def idle_actor(port):
                 or int(fields[1]) >= 1 << 64):
             raise SystemExit("Duplicate or invalid idle relay metric")
         actor[name] = int(fields[1])
-    if len(actor) != len(names) or actor.pop("ready") != 1:
+    if (len(actor) != len(names) or actor.pop("ready") != 1 or actor.pop("authority_ready") != 1
+            or actor.pop("owner_unknown") != 0):
         raise SystemExit("Missing idle relay metrics or relay not ready")
     return actor
 
@@ -627,6 +633,7 @@ class StrictIdle:
         self.generators = []
         self.target = 0
         self.activity = None
+        self.authority_checks = None
 
     def live(self, fleet):
         if fleet.relay.poll() is not None:
@@ -663,15 +670,27 @@ class StrictIdle:
             raise SystemExit("Incomplete fleet for strict idle measurement")
         return counts
 
-    def actor(self):
+    def actor(self, *, after=False):
         actor = idle_actor(self.port)
         n = self.target
         if (actor["sessions"] != n or actor["sockets"] != 2 * n or actor["slots"] != 2 * n
                 or actor["streams"] or actor["rotating"]):
             raise SystemExit("Relay actor disagrees with the idle fleet")
+        # Freeze counters can settle two seconds after the old socket closes.
+        # The handle's ingress high-water mark records even a short overlap.
+        # Each increasing level must reach its own exact two-per-exit peak.
+        if actor["ingress_permits_in_use"] != 2 * n or actor["ingress_permits_high_water"] != 2 * n:
+            raise SystemExit("Unexpected idle relay ingress permit count or high-water mark")
         activity = actor["dispatches"], actor.pop("fences"), actor.pop("commits")
         if self.activity is not None and self.activity != activity:
             raise SystemExit("Application dispatch or rotation activity changed during strict idle")
+        # The single-relay authority probe runs once a second. Require a new
+        # check across each idle interval even when every gauge looks steady.
+        checks = actor.pop("authority_checks")
+        previous = self.authority_checks
+        if previous is not None and (checks < previous or (after and checks == previous)):
+            raise SystemExit("Stale idle relay metrics or regressed authority checks")
+        self.authority_checks = checks
         self.activity = activity
         return actor
 
@@ -706,7 +725,7 @@ class StrictIdle:
         actor_before = self.actor()
         before = self.observe(fleet, fleet.options.idle)
         after = self.observe(fleet, 0)
-        actor_after = self.actor()
+        actor_after = self.actor(after=True)
         comparison = fleet.compare(before, after)
         exits = self.full(fleet)
         if any(worker.partial for worker in self.generators):

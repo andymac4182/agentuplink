@@ -273,6 +273,9 @@ use temporary heartbeat files, simulated process exits, an injected clock
 and synthetic metrics responses. They exercise both RSS readings, a frozen
 first group while the next joins, lost and repeated records, delayed
 observation, conflicting actor counts and dispatch or rotation activity.
+They require exact live and peak device ingress permits at each level,
+including when a rotation ends between scrapes before its freeze counters
+are published. Replayed or regressing authority checks fail the sample.
 They establish the driver's rejection behavior only. Rerun with the matching
 native workers before reporting any memory figure.
 

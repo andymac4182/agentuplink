@@ -111,11 +111,16 @@ class ActorMeasurements(unittest.TestCase):
     body = b"""# HELP tunnel_relay_device_sessions Live device sessions.
 # TYPE tunnel_relay_device_sessions gauge
 tunnel_relay_ready 1
+tunnel_relay_authority_ready 1
+tunnel_relay_authority_checks_total 280
 tunnel_relay_device_sessions 128
 tunnel_relay_device_sockets 256
 tunnel_relay_device_socket_slots 256
+tunnel_relay_device_ingress_permits_in_use 256
+tunnel_relay_device_ingress_permits_high_water 256
 tunnel_relay_streams 0
 tunnel_relay_sessions_rotating 0
+tunnel_relay_sessions_owner_write_unknown 0
 tunnel_relay_sessions_by_rotation_phase{phase="active"} 128
 tunnel_relay_application_dispatches_total 7
 tunnel_relay_rotation_freeze_parts_total{part="fence"} 2
@@ -135,11 +140,29 @@ tunnel_relay_rotation_freeze_parts_total{part="commit"} 1
 
     def test_bounded_read_contacts_only_the_generated_loopback_port(self):
         self.assertEqual(driver["idle_actor"](2345), dict(sessions=128, sockets=256, slots=256, streams=0,
+                                                          ingress_permits_in_use=256, ingress_permits_high_water=256,
+                                                          authority_checks=280,
                                                           rotating=0, dispatches=7, fences=2, commits=1))
         self.connect.assert_called_once_with("127.0.0.1", 2345, timeout=2)
         self.client.request.assert_called_once_with("GET", "/metrics", headers={"Connection": "close"})
         self.response.read.assert_called_once_with((1 << 20) + 1)
         self.client.close.assert_called_once()
+
+    def test_permits_and_readiness_are_required_once_and_unlabelled(self):
+        for line in (b"tunnel_relay_device_ingress_permits_in_use 256\n",
+                     b"tunnel_relay_device_ingress_permits_high_water 256\n",
+                     b"tunnel_relay_ready 1\n", b"tunnel_relay_authority_ready 1\n",
+                     b"tunnel_relay_authority_checks_total 280\n", b"tunnel_relay_sessions_owner_write_unknown 0\n"):
+            for replacement in (b"", line * 2, line.replace(b" ", b'{kind="other"} ')):
+                with self.subTest(line=line, replacement=replacement), self.assertRaises(SystemExit):
+                    self.response.read.return_value = self.body.replace(line, replacement)
+                    driver["idle_actor"](2345)
+        for field, bad in ((b"tunnel_relay_ready", b"0"), (b"tunnel_relay_authority_ready", b"0"),
+                           (b"tunnel_relay_sessions_owner_write_unknown", b"1")):
+            with self.subTest(field=field), self.assertRaisesRegex(SystemExit, "relay not ready"):
+                good = b"1" if bad == b"0" else b"0"
+                self.response.read.return_value = self.body.replace(field + b" " + good, field + b" " + bad)
+                driver["idle_actor"](2345)
 
     def test_missing_malformed_duplicate_or_truncated_metrics_fail_closed(self):
         for data in (self.body[:-1], self.body.replace(b"tunnel_relay_streams 0\n", b""),
@@ -258,6 +281,8 @@ class IdleFleet(unittest.TestCase):
         self.assertEqual(port, 1234)
         n = sum(job.total for job in self.jobs)
         return dict(sessions=n, sockets=2 * n, slots=2 * n, streams=0, rotating=0,
+                    ingress_permits_in_use=2 * n, ingress_permits_high_water=2 * n,
+                    authority_checks=self.now // SECOND,
                     dispatches=7, fences=0, commits=0)
 
     def usage(self, pid):
@@ -269,8 +294,8 @@ class IdleFleet(unittest.TestCase):
             self.readings.append((self.now, rss))
         return dict(rss_kib=rss, mib=rss / 1024, peak_mib=2, cpu=0, files=2, threads=1)
 
-    def grow(self, count):
-        wanted = dict(self.held, ws=count)
+    def grow(self, count, kind="ws"):
+        wanted = {**self.held, kind: count}
         self.assertTrue(self.fleet.grow(wanted, self.held))
         self.held = wanted
         self.fleet.report.reset_mock()
@@ -293,6 +318,8 @@ class IdleFleet(unittest.TestCase):
             self.assertEqual(row.kwargs["lost"], 0)
             self.assertEqual(row.kwargs["actor_before"], row.kwargs["actor_after"])
             self.assertEqual(row.kwargs["actor_before"], dict(sessions=count, sockets=2 * count, slots=2 * count,
+                                                             ingress_permits_in_use=2 * count,
+                                                             ingress_permits_high_water=2 * count,
                                                              streams=0, rotating=0, dispatches=7))
             (start, before), (end, after) = self.readings
             self.assertGreaterEqual(end - start, 15 * SECOND)
@@ -303,6 +330,62 @@ class IdleFleet(unittest.TestCase):
                 self.assertGreater(worker.earliest, end)
         self.assertEqual(self.actor.call_count, 4)
         self.assertEqual([job.total for job in self.jobs], [128, 384])
+
+    def check_private_levels(self, kind, levels):
+        self.fleet.options = options("--strict-idle", f"--{kind}", str(levels[-1]), "--steps", "0.25,1")
+        for count in levels:
+            self.grow(count, kind)
+            self.fleet.idle()
+            row = self.fleet.report.call_args.kwargs
+            self.assertEqual(row["exits"][kind], count)
+            for key in ("actor_before", "actor_after"):
+                self.assertEqual(row[key]["ingress_permits_in_use"], 2 * count)
+                self.assertEqual(row[key]["ingress_permits_high_water"], 2 * count)
+
+    def test_h2_growth_raises_both_gauges_at_the_smaller_levels(self):
+        self.check_private_levels("h2", (64, 256))
+
+    def test_h3_growth_raises_both_gauges_at_the_larger_levels(self):
+        self.check_private_levels("h3", (128, 512))
+
+    def test_rotation_completed_before_the_final_scrape_with_unpublished_freeze_counts(self):
+        self.now = 285 * SECOND
+        self.grow(128)
+        # Both scrapes see 256 permits in use and no rotation. The overlap
+        # at 300.62–300.94 s remains visible only in the handle's peak.
+        def metrics(port):
+            actor = self.metrics(port)
+            if self.now >= 300_620_000_000:
+                actor["ingress_permits_high_water"] += 1
+            return actor
+
+        self.actor.side_effect = metrics
+        self.reject("high-water")
+        self.assertEqual(self.readings[-1][0], 300_750_000_000)
+        self.assertEqual(self.now, 301_250_000_000)
+
+    def test_reject_stale_low_and_excess_permit_gauges_at_either_boundary(self):
+        self.grow(128)
+        self.fleet.idle()
+        self.grow(512)
+        self.fleet.options.idle = 1
+        for field in ("ingress_permits_in_use", "ingress_permits_high_water"):
+            for value in (256, 1023, 1025):
+                for index in (0, 1):
+                    with self.subTest(field=field, value=value, index=index):
+                        pair = [self.metrics(1234), self.metrics(1234)]
+                        pair[1]["authority_checks"] += 1
+                        pair[index][field] = value
+                        self.actor.side_effect = pair
+                        self.reject("ingress permit")
+
+    def test_replayed_or_regressed_scrape_with_correct_socket_counts_is_stale(self):
+        self.grow(128)
+        for delta in (0, -1):
+            with self.subTest(delta=delta):
+                before = self.metrics(1234)
+                self.actor.side_effect = [before, before | {"authority_checks": before["authority_checks"] + delta}]
+                self.reject("Stale idle relay")
 
     def test_clean_exit_just_after_readiness(self):
         self.grow(128)
