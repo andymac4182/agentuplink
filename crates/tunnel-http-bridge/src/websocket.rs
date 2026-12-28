@@ -286,11 +286,21 @@ where
             }
         }
     };
+    let mut linger_until = None;
     let result = {
         let (mut outbound, mut inbound) = (std::pin::pin!(outbound), std::pin::pin!(inbound));
         tokio::select! {
             first = &mut outbound => match first {
-                Ok(()) => return tokio::time::timeout(LINGER, inbound).await.map_err(late)?,
+                Ok(()) => {
+                    // The consumer may still be reading. A cut during this
+                    // half-close uses only what remains of the same linger.
+                    let until = tokio::time::Instant::now() + LINGER;
+                    linger_until = Some(until);
+                    match tokio::time::timeout_at(until, inbound).await.map_err(late)? {
+                        Ok(()) => return Ok(()),
+                        broken => broken,
+                    }
+                }
                 broken => broken,
             },
             first = &mut inbound => match first {
@@ -315,7 +325,11 @@ where
                 writer.write_all(&CUT).await?;
                 writer.shutdown().await
             };
-            let _ = tokio::time::timeout(LAST_WORD, close).await;
+            let until = tokio::time::Instant::now() + LAST_WORD;
+            let until = linger_until.map_or(until, |linger| linger.min(until));
+            if tokio::time::Instant::now() < until {
+                let _ = tokio::time::timeout_at(until, close).await;
+            }
         }
         return Err(error);
     }
@@ -644,6 +658,85 @@ mod tests {
             far.read_to_end(&mut got).await.expect("read");
             let expected = [&sent[..], if told { &CUT } else { &[] }].concat();
             assert_eq!(got, expected);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_half_closed_consumer_gets_a_restart_only_between_frames() {
+        for (frame, may_close) in [
+            (&[0x81, 1, b'x'][..], true),
+            (&[0x81][..], false),
+            (&[0x81, 2, b'x'][..], false),
+            (&[0x88, 2, 0x03, 0xe8][..], false),
+        ] {
+            for (notify, cancel) in [(true, false), (true, true), (false, false)] {
+                let (near, mut far) = tokio::io::duplex(64);
+                let (to_tunnel, mut sent) = ChannelBody::channel(4, None, None);
+                let (arrives, from_tunnel) = ChannelBody::channel(4, None, None);
+                let ended = CancellationToken::new();
+                far.shutdown().await.expect("half-close");
+                let spliced = if notify {
+                    tokio::spawn(splice_consumer_with_restart(
+                        near,
+                        to_tunnel,
+                        from_tunnel,
+                        (),
+                        ended.clone(),
+                    ))
+                } else {
+                    tokio::spawn(splice_consumer(near, to_tunnel, from_tunnel, ()))
+                };
+                // The outbound future has finished before the cut.
+                let end = std::future::poll_fn(|cx| Pin::new(&mut sent).poll_frame(cx)).await;
+                assert!(end.is_none());
+                arrives
+                    .send(Bytes::copy_from_slice(frame))
+                    .await
+                    .expect("send");
+                let mut got = vec![0; frame.len()];
+                far.read_exact(&mut got).await.expect("read service bytes");
+                if cancel {
+                    ended.cancel();
+                } else {
+                    arrives.fail(crate::HttpErrorCode::StreamInterrupted);
+                }
+                let error = spliced.await.expect("join").expect_err("cut");
+                assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+                far.read_to_end(&mut got).await.expect("read to close");
+                let expected = [frame, if notify && may_close { &CUT } else { &[] }].concat();
+                assert_eq!(got, expected, "notify={notify} cancel={cancel}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_half_closed_consumer_cannot_extend_linger_for_a_restart() {
+        for delay in [Duration::ZERO, LINGER - Duration::from_millis(250)] {
+            let (near, mut far) = tokio::io::duplex(64);
+            let (to_tunnel, mut sent) = ChannelBody::channel(4, None, None);
+            let (arrives, from_tunnel) = ChannelBody::channel(4, None, None);
+            let (place, free) = tokio::sync::oneshot::channel::<()>();
+            far.shutdown().await.expect("half-close");
+            let began = tokio::time::Instant::now();
+            let spliced = tokio::spawn(splice_consumer_with_restart(
+                NoEnd(near),
+                to_tunnel,
+                from_tunnel,
+                place,
+                CancellationToken::new(),
+            ));
+            let end = std::future::poll_fn(|cx| Pin::new(&mut sent).poll_frame(cx)).await;
+            assert!(end.is_none());
+            tokio::time::advance(delay).await;
+            arrives.fail(crate::HttpErrorCode::StreamInterrupted);
+            assert!(free.await.is_err(), "released before the stalled shutdown");
+            assert_eq!(began.elapsed(), delay);
+            let error = spliced.await.expect("join").expect_err("cut");
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+            assert_eq!(began.elapsed(), LINGER.min(delay + LAST_WORD));
+            let mut got = Vec::new();
+            far.read_to_end(&mut got).await.expect("read close");
+            assert_eq!(got, CUT);
         }
     }
 

@@ -143,6 +143,11 @@ socket cut fails the traffic check without adding another handshake.
 Run the `rolling_forward_receipts` and `rolling_users_cannot_substitute`
 example tests for rejected missing, repeated and unrelated paths.
 Inspect the close code separately, including 1012 between complete frames.
+Run the bridge's `a_half_closed_consumer_` tests. After the consumer
+half-closes its write side, a relay cancellation or failed response can
+still send 1012. A partial frame, a service close or default forwarding
+suppresses it. A stalled close must free admission before the attempt and
+take at most one second within the original ten-second linger.
 Never replay ambiguous operations. The rolling example does not sample
 survivor readiness. Use the graceful-departure gate below.
 
