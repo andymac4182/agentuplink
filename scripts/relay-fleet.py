@@ -245,6 +245,7 @@ class SwitchTraffic:
         self.stream = stream
         self.total = total
         self.launched = switch_time_ns()
+        self.until_ns = None
         self.answers = {}
 
     def record(self, line):
@@ -255,24 +256,16 @@ class SwitchTraffic:
         if (index >= self.total or index in self.answers
                 or not self.launched <= start < end <= switch_time_ns()):
             raise SystemExit("Duplicate or invalid switch call evidence")
+        if self.until_ns is not None and end >= self.until_ns:
+            raise SystemExit("Switch call outside the observation window")
         self.answers[index] = (start, end)
         return start
 
-    def wait_for_call(self, calls, after, deadline, *, final=False):
-        # An answer from a request already in flight at the last confirmation
-        # cannot demonstrate that a new request ran on the resulting setting.
-        while True:
-            status = calls.poll()
-            if status is not None:
-                # Only after the last confirmation can a finished caller
-                # suffice. Its on-time reply may have arrived between polls.
-                if final and status == 0:
-                    self.drain()
-                    if any(start > after for start, _ in self.answers.values()):
-                        return
+    def wait_for_call(self, calls, after, deadline):
+        """Require a fresh dispatch and checked reply before sending another signal."""
+        while time.monotonic() < deadline:
+            if calls.poll() is not None:
                 raise SystemExit("Calls ended before fresh switch traffic")
-            if time.monotonic() >= deadline:
-                raise SystemExit("Timeout waiting for a fresh successful switch call")
             line = self.stream.readline(128)
             if line.endswith(b"\n"):
                 if self.record(line) > after:
@@ -282,17 +275,14 @@ class SwitchTraffic:
             else:
                 self.stream.seek(-len(line), os.SEEK_CUR)
                 time.sleep(max(0, min(SWITCH_POLL, deadline - time.monotonic())))
-
-    def drain(self):
-        """Consume the completed worker's records, leaving the summary unread."""
-        while (line := self.stream.readline(128)).startswith(b"call "):
-            self.record(line)
-        self.stream.seek(-len(line), os.SEEK_CUR)
+        raise SystemExit("Timeout waiting for a fresh successful switch call")
 
     def finish(self, windows):
         # Workers can finish out of order. Include all completed observations
         # before checking for a distinct call intersecting each measured switch.
-        self.drain()
+        while (line := self.stream.readline(128)).startswith(b"call "):
+            self.record(line)
+        self.stream.seek(-len(line), os.SEEK_CUR)
         summary = self.stream.readline(1 << 20)
         if not summary.endswith(b"\n") or self.stream.read(1):
             raise SystemExit("Incomplete or oversized switch call summary")
@@ -316,6 +306,8 @@ class SwitchTraffic:
             else:
                 raise SystemExit(f"No successful call overlapped Redis switch {len(overlap) + 1}")
             previous = confirmed
+        if windows and not any(start > previous for start, _ in self.answers.values()):
+            raise SystemExit("No fresh successful switch call after the final confirmation")
         return result, overlap
 
 
@@ -724,6 +716,9 @@ class Fleet:
         traffic.wait_for_call(calls, traffic.launched, time.monotonic() + 1 + TRANSPORT_TIMEOUT)
         first = time.monotonic()
         until = first + self.options.call_seconds
+        # The caller enforces its own offer cutoff. Do not admit replies from
+        # the extra drain time even if the driver reads them after a long pause.
+        traffic.until_ns = switch_time_ns() + self.options.call_seconds * 1_000_000_000
         windows = []
         for index, mode in enumerate(requested, 1):
             due = first + index * self.options.call_seconds / 25
@@ -735,13 +730,17 @@ class Fleet:
             self.transport.expect([mode], self.relay, calls=calls, until=until)
             confirmed = switch_time_ns()
             windows.append((sent, confirmed))
-            traffic.wait_for_call(calls, confirmed, min(until, time.monotonic() + TRANSPORT_TIMEOUT),
-                                  final=index == len(requested))
+            if index < len(requested):
+                traffic.wait_for_call(calls, confirmed, min(until, time.monotonic() + TRANSPORT_TIMEOUT))
+        # No further signal needs pacing. An on-time reply can be buffered
+        # while the caller drains, so finish() checks it after a clean exit.
+        deadline = until + 30
         try:
-            # Permit the last requests to drain under the caller's 30 s timeout.
-            status = calls.wait(timeout=max(0, until - time.monotonic()) + 30)
+            status = calls.wait(timeout=max(0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             raise SystemExit("Timed out waiting for switch calls to finish") from None
+        if time.monotonic() > deadline:
+            raise SystemExit("Timed out waiting for switch calls to finish")
         if status:
             raise SystemExit("Switch caller failed")
         return windows

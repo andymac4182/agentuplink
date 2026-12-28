@@ -196,8 +196,10 @@ on a temporary 503 listener, duplicate activations, fresh listener records,
 through shutdown, missing or malformed counters, and reuse of a log on restart.
 They simulate the caller's one-second lead time, a one-second offer of 500
 calls, missing overlap at each switch, old or late replies, stalls, worker
-exit and cleanup. They distinguish a successful exit with a buffered fresh
-reply after confirmation 21 from an early exit or a stale reply. The
+exit and cleanup. After confirmation 21, a fresh reply can be buffered when
+the driver resumes past the polling deadline. Tests cover both an exited
+caller and one still draining. A stalled caller must be killed and reaped
+within bounded waits. The drain time cannot supply new traffic evidence. The
 [native caller](../crates/tunnel-test-harness/examples/relay_fleet/call.rs)
 tests use paused time to check dispatch, failure, timeout and the load cutoff.
 

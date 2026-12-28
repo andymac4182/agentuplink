@@ -94,10 +94,13 @@ and driver together. The `redis-transport:maintenance` and
 waits for the first whole, checked response before pacing the changes. It
 requires a distinct successful call overlapping each interval from sending
 `SIGHUP` to observing its confirmation. A new request must also be dispatched
-and succeed after each confirmation. After the last confirmation only, a
-clean caller exit lets the driver read that final proof from buffered records.
-Earlier exits, failed exits and responses at or after the end of the scheduled
-load cannot supply proof.
+and succeed after each confirmation. Before sending another change, the driver
+waits for that reply while the caller is running. After confirmation 21 it
+waits for a clean caller exit and checks the completed records. An on-time
+reply still counts if the driver resumes after polling would have ended.
+The caller has up to 30 seconds beyond the driver's measurement window to
+drain. Only replies completed during the scheduled load can supply proof.
+Earlier exits and failed exits invalidate the run.
 
 The `transport` report's `overlap` entries give the zero-based call index and
 four monotonic times in nanoseconds relative to caller launch. `start_ns` is
