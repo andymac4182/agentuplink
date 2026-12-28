@@ -12,6 +12,7 @@ mod call;
 mod exits;
 mod hostile;
 mod origin;
+mod post;
 mod prepare;
 
 use std::{collections::HashMap, path::PathBuf, str::FromStr};
@@ -94,10 +95,18 @@ pub enum Exit {
 pub struct Arguments {
     pub directory: PathBuf,
     values: HashMap<String, String>,
+    verify_posts: bool,
 }
 
 impl Arguments {
-    fn parse(mut words: impl Iterator<Item = String>) -> Result<Self, Failure> {
+    fn parse(words: impl Iterator<Item = String>) -> Result<Self, Failure> {
+        Self::parse_with_mode(words, std::env::var_os("RELAY_FLEET_VERIFY_POSTS"))
+    }
+
+    fn parse_with_mode(
+        mut words: impl Iterator<Item = String>,
+        inherited: Option<std::ffi::OsString>,
+    ) -> Result<Self, Failure> {
         let mut values = HashMap::new();
         while let Some(word) = words.next() {
             let name = word
@@ -107,7 +116,26 @@ impl Arguments {
             values.insert(name.to_owned(), value);
         }
         let directory = values.remove("dir").ok_or("--dir is required")?.into();
-        Ok(Self { directory, values })
+        // The driver passes its environment to the origin, exits and callers.
+        let verify_posts = match values.remove("verify-posts") {
+            Some(value) => value.parse()?,
+            None => match inherited {
+                None => false,
+                Some(value) if value == "0" => false,
+                Some(value) if value == "1" => true,
+                _ => return Err("RELAY_FLEET_VERIFY_POSTS must be 0 or 1".into()),
+            },
+        };
+        let arguments = Self {
+            directory,
+            values,
+            verify_posts,
+        };
+        if verify_posts {
+            // Reject oversized offers before the caller allocates its upload.
+            post::check_sizes(arguments.get("up", 256)?, arguments.get("down", 256)?)?;
+        }
+        Ok(arguments)
     }
 
     pub fn get<T>(&self, name: &str, default: T) -> Result<T, Failure>

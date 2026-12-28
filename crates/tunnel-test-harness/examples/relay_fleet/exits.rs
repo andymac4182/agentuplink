@@ -138,6 +138,7 @@ fn own(
     ca: &[u8],
     (device, service): (Uuid, Uuid),
     (certificate, key): (&str, &str),
+    verify_posts: bool,
 ) -> Result<SupervisorOptions, Failure> {
     let pinned = PinnedCredentials::from_pem(certificate.as_bytes(), key.as_bytes(), ca)
         .map_err(|error| error.to_string())?;
@@ -162,6 +163,7 @@ fn own(
                 kind: LocalExportKind::HttpForward,
                 proxy: Some(HttpProxyConfig {
                     upstream: format!("http://127.0.0.1:{}", fleet.origin_port),
+                    host_header: verify_posts.then(|| crate::post::private_host(device, service)),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -183,7 +185,13 @@ fn own(
     })
 }
 
-async fn hold(kind: Kind, exit: Exit, place: Arc<(Fleet, Vec<u8>, PathBuf)>, mut seen: Seen) {
+async fn hold(
+    kind: Kind,
+    exit: Exit,
+    place: Arc<(Fleet, Vec<u8>, PathBuf)>,
+    mut seen: Seen,
+    verify_posts: bool,
+) {
     let (fleet, ca, directory) = &*place;
     let ended = match exit {
         Exit::Own {
@@ -191,7 +199,14 @@ async fn hold(kind: Kind, exit: Exit, place: Arc<(Fleet, Vec<u8>, PathBuf)>, mut
             service,
             certificate,
             key,
-        } => match own(kind, fleet, ca, (device, service), (&certificate, &key)) {
+        } => match own(
+            kind,
+            fleet,
+            ca,
+            (device, service),
+            (&certificate, &key),
+            verify_posts,
+        ) {
             Ok(options) => {
                 let (_running, mut stop) = StopChannel::new();
                 supervisor::run(options, &mut stop, &mut seen)
@@ -228,6 +243,7 @@ async fn hold(kind: Kind, exit: Exit, place: Arc<(Fleet, Vec<u8>, PathBuf)>, mut
 }
 
 pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
+    let verify_posts = arguments.verify_posts;
     let kind: Kind = arguments.get("kind", Kind::WebSocket)?;
     let (from, count) = (arguments.get("from", 0)?, arguments.get("count", 100)?);
     let rate: u32 = arguments.get("rate", 100)?;
@@ -245,7 +261,7 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
             counts: counts.clone(),
             ready: false,
         };
-        tokio::spawn(hold(kind, exit, place.clone(), seen));
+        tokio::spawn(hold(kind, exit, place.clone(), seen, verify_posts));
     }
     std::future::pending().await
 }

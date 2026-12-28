@@ -42,6 +42,17 @@ enum Target {
     Public(String),
 }
 
+impl Target {
+    fn origin_host(&self, public_port: u16) -> String {
+        match self {
+            Self::Own(device, service) => crate::post::private_host(*device, *service),
+            // The public connector uses the routed name, omitting the default TLS port.
+            Self::Public(host) if public_port == 443 => host.clone(),
+            Self::Public(host) => format!("{host}:{public_port}"),
+        }
+    }
+}
+
 struct Load {
     fleet: Fleet,
     targets: Vec<Target>,
@@ -104,30 +115,40 @@ struct Caller {
 
 impl Caller {
     async fn ask(&mut self, load: &Load, target: &Target) -> Result<(), Failure> {
-        self.ask_with_dispatch(load, target, || {}).await
+        self.ask_with_dispatch(load, target, None, || {}).await
     }
 
     async fn ask_with_dispatch(
         &mut self,
         load: &Load,
         target: &Target,
+        post: Option<(crate::post::Run, u64)>,
         dispatched: impl FnOnce(),
     ) -> Result<(), Failure> {
         // Dialling, handshakes and waiting for sender capacity can span a
         // whole switch. Mark dispatch beside send_request in each branch.
         // A call with nothing to send is a read, as most are. Those alone can
         // use an exit's offers in the standard profile.
-        let request = if load.up.is_empty() {
-            Request::get(format!("/{}", load.down))
+        let (path, upload, expected) = if let Some((run, index)) = post {
+            let host = target.origin_host(load.fleet.public_port);
+            let (path, upload, expected) = run.request(index, &host);
+            (path, upload, Some(expected))
         } else {
-            Request::post(format!("/{}", load.down))
+            (format!("/{}", load.down), load.up.clone(), None)
         };
-        let body = Full::new(load.up.clone());
+        let uri = match target {
+            Target::Own(..) => format!("https://localhost:{}{path}", load.fleet.consumer_port),
+            Target::Public(_) => path,
+        };
+        let request = if upload.is_empty() {
+            Request::get(uri)
+        } else {
+            Request::post(uri)
+        };
+        let body = Full::new(upload);
         let response = match target {
             Target::Own(device, service) => {
-                let port = load.fleet.consumer_port;
                 let request = request
-                    .uri(format!("https://localhost:{port}/{}", load.down))
                     .header(EXIT_NODE_ID, device.to_string())
                     .header(SERVICE_ID, service.to_string())
                     .header(
@@ -163,6 +184,9 @@ impl Caller {
                 sender.send_request(request).await?
             }
         };
+        if let Some(expected) = expected {
+            return expected.check(response).await;
+        }
         let status = response.status();
         let body = response.into_body().collect().await?.to_bytes();
         if status != StatusCode::OK {
@@ -271,7 +295,12 @@ async fn switch_progress_excludes_the_wait_for_sender_capacity() {
     assert_eq!(span.unwrap().0, dispatch.unwrap());
 }
 
-async fn caller(load: Arc<Load>, mut caller: Caller, progress_until: Option<Instant>) -> Results {
+async fn caller(
+    load: Arc<Load>,
+    mut caller: Caller,
+    progress_until: Option<Instant>,
+    run: Option<crate::post::Run>,
+) -> Results {
     let mut results = Results::default();
     loop {
         let index = load.next.fetch_add(1, Ordering::Relaxed);
@@ -283,9 +312,13 @@ async fn caller(load: Arc<Load>, mut caller: Caller, progress_until: Option<Inst
         tokio::time::sleep_until(due).await;
         let target = &load.targets[usize::try_from(index).unwrap_or(0) % load.targets.len()];
         let request = async |sent: &mut Option<u64>| {
-            if progress_until.is_some() {
+            if progress_until.is_some() || run.is_some() {
                 caller
-                    .ask_with_dispatch(&load, target, || *sent = Some(switch_time_ns()))
+                    .ask_with_dispatch(&load, target, run.map(|run| (run, index)), || {
+                        if progress_until.is_some() {
+                            *sent = Some(switch_time_ns());
+                        }
+                    })
                     .await
             } else {
                 caller.ask(&load, target).await
@@ -313,6 +346,7 @@ async fn caller(load: Arc<Load>, mut caller: Caller, progress_until: Option<Inst
                 }
                 continue;
             }
+            Ok(Err(_)) if run.is_some() => "unverified POST".to_owned(),
             Ok(Err(error)) => error.to_string(),
             Err(_) => "timed out".to_owned(),
         };
@@ -380,6 +414,11 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
     if load.targets.is_empty() {
         return Err("no exits to call".into());
     }
+    use crate::post::FleetSummary as _;
+    let run = arguments
+        .verify_posts
+        .then(|| crate::post::Run::start(up, load.down, load.total, callers))
+        .transpose()?;
     let progress_until = arguments
         .get("switch-progress", false)?
         .then(|| load.started + Duration::from_secs(u64::from(seconds)));
@@ -395,7 +434,7 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
             public: None,
             own: shared.clone(),
         };
-        running.push(tokio::spawn(caller(load.clone(), one, progress_until)));
+        running.push(tokio::spawn(caller(load.clone(), one, progress_until, run)));
     }
     let mut results = Results::default();
     for one in running {
@@ -433,6 +472,7 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
                 .map(|(_, count)| count)
                 .min(),
         })
+        .for_run(run.map(|_| load.total))?
     );
     Ok(())
 }
