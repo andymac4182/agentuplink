@@ -152,6 +152,7 @@ async fn drop_blocked_lease() {
         "XREAD BLOCK 0 STREAMS missing 0",
     ] {
         let mut lease = transaction::Exclusive::new(&server).await;
+        let pool = lease.pool.clone();
         #[cfg(not(feature = "transport"))]
         assert_eq!(
             lease.send("BLPOP missing 0").await,
@@ -168,6 +169,9 @@ async fn drop_blocked_lease() {
         }
         observe(&mut control, 1, 0).await;
         assert!(start.elapsed() < Duration::from_secs(2));
+        transaction::after_discard(&pool).await;
+        drop(pool);
+        observe(&mut control, 1, 0).await;
     }
 }
 
@@ -208,6 +212,33 @@ async fn abandoned_watchdog() {
     expect_eof(&mut peer, TICK).await;
     assert!(start.elapsed() >= Duration::from_secs(2));
     assert_eq!(command(&lane, "PING").await, Err(Error::NotDispatched));
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_handle_watchdog() {
+    for partial in [false, true] {
+        let (io, mut peer) = duplex(4);
+        let start = Instant::now();
+        abandon(open(io), &mut peer).await;
+        if partial {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // More than the duplex capacity, so the driver must read.
+            timeout(TICK, peer.write_all(b"$5\r\nlater\r"))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        // No additional handle, reply completion or peer EOF. Partial input
+        // must not restart the watchdog measured from the initial dispatch.
+        let before = start + Duration::from_millis(1990);
+        assert!(
+            tokio::time::timeout_at(before, peer.read_u8())
+                .await
+                .is_err()
+        );
+        expect_eof(&mut peer, TICK).await;
+        assert!((Duration::from_secs(2)..=Duration::from_millis(2010)).contains(&start.elapsed()));
+    }
 }
 
 #[tokio::test(start_paused = true)]

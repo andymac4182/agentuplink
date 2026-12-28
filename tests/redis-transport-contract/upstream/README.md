@@ -238,7 +238,17 @@ For blocking commands the shared lanes reject dispatch. An independent
 CLIENT LIST observer verifies that a leased read blocks before its owner
 drops and the connection closes. Transport uses BLPOP and XREAD, Twin
 uses XREAD. The upstream multiplexed and cluster BLPOP shutdown cases
-stay excluded. Silent abandoned shared requests have a separate watchdog.
+stay excluded. The offline test keeps a waiting borrower on the same
+one-slot pool during cancellation. Transport's interrupted lease stays
+dirty until drop and its replacement must pass verification on a fresh
+socket. Twin closes the socket on cancellation, retires the slot on
+lease drop and wakes the waiter with no dispatch. The live checks have
+also been changed to keep the pool. They await combined verification.
+
+An abandoned GET owned by the last handle drains a late complete reply
+before closing. With permanent silence or only a partial reply the
+two-second watchdog closes the socket. The partial input does not reset
+the timer. A separate check keeps a handle alive through expiry.
 
 The Search vector matrix issues each distinct schema once (108 FLAT,
 216 HNSW and 420 SVS-VAMANA). Four further targeted positive examples

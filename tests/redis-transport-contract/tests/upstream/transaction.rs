@@ -14,7 +14,15 @@ impl transport::Verify for Ping {
     }
 }
 
+mod cancellation;
+
+#[cfg(feature = "transport")]
+pub(super) type LivePool = transport::Leases<transport::Stream, ()>;
+#[cfg(not(feature = "transport"))]
+pub(super) type LivePool = fixture::Pool;
+
 pub struct Exclusive {
+    pub(super) pool: LivePool,
     #[cfg(feature = "transport")]
     pub(super) lease: transport::Leased<transport::Stream, ()>,
     #[cfg(not(feature = "transport"))]
@@ -28,12 +36,19 @@ impl Exclusive {
             let dial = transport::Endpoint::new("127.0.0.1", server.addr.port(), None).unwrap();
             let factory =
                 transport::Factory::new(dial, Default::default(), Ping, Default::default());
-            transport::Leases::new(std::sync::Arc::new(factory), Default::default())
+            transport::Leases::new(
+                std::sync::Arc::new(factory),
+                transport::LeaseConfig {
+                    connections: 1,
+                    ..Default::default()
+                },
+            )
         };
         #[cfg(not(feature = "transport"))]
         let pool = fixture::Pool::new(vec![fixture::Session::new(server.stream().await)]).unwrap();
         Self {
             lease: pool.lease(end()).await.unwrap(),
+            pool,
         }
     }
 
@@ -67,6 +82,25 @@ impl Exclusive {
     }
 }
 
+// The caller keeps this exact one-slot pool alive during cancellation.
+// A new Transport checkout must reconnect. Twin has no connection factory.
+pub(super) async fn after_discard(pool: &LivePool) {
+    #[cfg(feature = "transport")]
+    {
+        let mut next = pool.lease(end()).await.unwrap();
+        let reply = next
+            .run(transport::Request::new("PING"), end())
+            .await
+            .unwrap();
+        assert!(matches!(reply.value(), transport::Value::Status(b"PONG")));
+    }
+    #[cfg(not(feature = "transport"))]
+    {
+        assert_eq!((pool.capacity(), pool.available()), (0, 0));
+        assert!(matches!(pool.lease(end()).await, Err(Error::NotDispatched)));
+    }
+}
+
 #[tokio::test]
 async fn blocked_timeout() {
     let server = Redis::start().await;
@@ -94,10 +128,9 @@ async fn blocked_timeout() {
     );
     assert!(Instant::now() >= deadline);
     assert_eq!(owner.send("PING").await, Err(Error::NotDispatched));
-    assert_eq!(
-        run(&server.lane().await, "PING").await,
-        Simple(b"PONG".to_vec())
-    );
+    let Exclusive { pool, lease } = owner;
+    drop(lease);
+    after_discard(&pool).await;
 }
 
 #[tokio::test]

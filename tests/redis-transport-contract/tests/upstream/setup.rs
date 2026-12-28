@@ -286,7 +286,7 @@ fn urls() {
 }
 
 #[cfg(feature = "transport")]
-struct TestDial(tokio::sync::mpsc::Sender<tokio::io::DuplexStream>);
+pub(super) struct TestDial(pub(super) tokio::sync::mpsc::Sender<tokio::io::DuplexStream>);
 #[cfg(feature = "transport")]
 impl transport::Dial for TestDial {
     type Stream = tokio::io::DuplexStream;

@@ -128,7 +128,7 @@
 3392 3430 3717 3750 3778 3847 | - | = | Neither transport automatically repairs or redirects an IO failure or retains replacement nodes.
 3623 | wire::error_codes_are_answers | = | Completed server error is never issued twice.
 3693 | runtime::closed | = | Repeated failed requests after server loss with no panic.
-3903 | - runtime::dropped_handles runtime::real_dropped_handles runtime::drop_blocked_lease runtime::drop_during_drain runtime::abandoned_watchdog runtime::unsupported_modes | = | No cluster actor. Guard prompt drop of a blocked single-node lease and idle shared lane separately from late GET drainage and silence expiry.
+3903 | - runtime::dropped_handles runtime::real_dropped_handles runtime::drop_blocked_lease runtime::drop_during_drain runtime::abandoned_watchdog runtime::final_handle_watchdog transaction::cancellation::retained_pool runtime::unsupported_modes | = | No cluster actor. Guard cancellation on a one-slot pool, last-handle shutdown, late GET drainage and silence expiry. No multi-node cancellation claim.
 3956 | runtime::cancelled_rejection probe/abandon_middle | = | After a dropped caller and TRYAGAIN, observe one dispatch, no further request for 100 ms and an intact following PING. No cluster retry engine.
 4007 | - | = | No lazy cluster connection constructor.
 4017 | - | runtime::empty | Twin refuses zero-field requests. No zero-command transport Request exists.

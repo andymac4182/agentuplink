@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T11:44:00+10:00
+Last updated: 2026-12-28T11:46:32+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5883,3 +5883,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T11:37:51+10:00 | REDIS-RS-06 | new scope | Review reported an incomplete integer that exhausted a 21-byte Transport frame budget without ending the read. Verify the timing at the incremental scanner and the shared driver with the peer held open. |
 | 2026-12-28T11:39:46+10:00 | REDIS-RS-06 | first completion | At 37dc79dd an unfinished integer of a colon plus twenty zeroes returned More at the full 21-byte cap. Transport waited two virtual seconds with the peer open while Twin returned immediately. The scanner now fails at that byte unless the value completed. Eight scanner tests, four contract checks per client with zero elapsed time at the cap, 14 Python tests and strict Transport Clippy passed offline. No remote, live or ignored tests. |
 | 2026-12-28T11:44:00+10:00 | REDIS-RS-01 | parser boundaries | At 80082a5d plus edits, 16 exact offline parser tests per client and strict Clippy on both standalone configurations passed. Checked empty-array depth, nested LOADING with another reply and EOF, two separate dispatched callers with a malformed frame and trailing sentinel, and Twin decode_ref consumption for every prefix of 512 generated trees. [Limits](../tests/redis-transport-contract/upstream/README.md#opt-in-local-checks) record the 19 vs 20 digit length and 4,096 vs 4,097 digit integer differences. Both static inventories still have 1,498 and 1,500 rows. No upstream equivalence or live credit. |
+| 2026-12-28T11:46:32+10:00 | REDIS-RS-01 | cancellation and retained pools | At a962d4ad with these changes five scripted checks per client and both strict standalone Clippy configurations passed. After last-handle cancellation the watchdog closed at two virtual seconds with or without a partial reply. A queued borrower on the same pool obtained a newly verified Transport socket or an immediate Twin refusal after slot retirement. The [live lease and timeout checks](../tests/redis-transport-contract/tests/upstream/transaction.rs) now retain their one-slot pool too. They compiled only and await combined fixture verification. The cluster and multiplexed shutdown rows remain exclusions. |
