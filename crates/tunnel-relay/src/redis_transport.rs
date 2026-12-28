@@ -5,7 +5,7 @@ use std::path::Path;
 
 use tunnel_catalog::{RedisCatalog, RedisTransport};
 
-use crate::ServeConfig;
+use crate::ServeFile;
 
 /// Have the lanes go where the configuration says, and return the line for
 /// the log.  A lane that can't change stays where it is and goes on serving,
@@ -25,9 +25,9 @@ pub async fn use_configured(catalog: &RedisCatalog, which: RedisTransport) -> St
 pub async fn read_again(catalog: &RedisCatalog, path: &Path) -> String {
     let config = std::fs::read_to_string(path)
         .map_err(|error| error.kind().to_string())
-        .and_then(|text| ServeConfig::parse(&text).map_err(|error| error.to_string()));
+        .and_then(|text| ServeFile::parse(&text).map_err(|error| error.to_string()));
     match config {
-        Ok(config) => use_configured(catalog, config.redis_transport()).await,
+        Ok(file) => use_configured(catalog, file.config.redis_transport()).await,
         Err(error) => {
             format!("tunnel-relay: Redis transport unchanged; the configuration has: {error}")
         }

@@ -14,7 +14,7 @@ use tokio::{
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use tokio_util::sync::CancellationToken;
 use tunnel_transport::{
-    AcceptedSocketOptions, SpkiSha256, TlsIdentity, VerifiedOrigin,
+    AcceptedSocketOptions, DeviceTlsAcceptor, SpkiSha256, TlsIdentity, VerifiedOrigin,
     load_server_config_from_pem_with_alpn, require_root_certificates, serve_with_pinned_origin,
     spki_sha256_from_der,
 };
@@ -132,7 +132,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn start(pki: &Pki, pins: Arc<[SpkiSha256]>) -> TestResult<Self> {
+    async fn start(pki: &Pki, pins: Arc<[SpkiSha256]>, quiet: bool) -> TestResult<Self> {
         let config = load_server_config_from_pem_with_alpn(
             pki.server_pem.as_bytes(),
             pki.server_key_pem.as_bytes(),
@@ -142,14 +142,27 @@ impl Fixture {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let address = listener.local_addr()?;
         let cancel = CancellationToken::new();
-        let server = tokio::spawn(serve_with_pinned_origin(
-            listener,
-            origin_router(),
-            config,
-            cancel.clone(),
-            AcceptedSocketOptions::default(),
-            pins,
-        ));
+        let options = AcceptedSocketOptions::default();
+        let server = if quiet {
+            tokio::spawn(
+                DeviceTlsAcceptor::new(config, true).serve_with_pinned_origin(
+                    listener,
+                    origin_router(),
+                    cancel.clone(),
+                    options,
+                    pins,
+                ),
+            )
+        } else {
+            tokio::spawn(serve_with_pinned_origin(
+                listener,
+                origin_router(),
+                config,
+                cancel.clone(),
+                options,
+                pins,
+            ))
+        };
         Ok(Self {
             address,
             cancel,
@@ -205,23 +218,28 @@ async fn assert_not_routed(address: SocketAddr, config: Arc<rustls::ClientConfig
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn generic_pinned_origin_gets_marker_without_tls_identity() -> TestResult {
     let pki = pki()?;
-    let fixture = Fixture::start(
-        &pki,
-        Arc::<[SpkiSha256]>::from(vec![pki.client_pin, pki.wrong_client_pin]),
-    )
-    .await?;
-    let response = request(fixture.address, client_config(&pki, false, true)?).await?;
-    let response = String::from_utf8_lossy(&response);
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    assert!(response.contains("origin-ok"), "{response}");
-    assert!(!response.contains("identity-present"), "{response}");
-    fixture.shutdown().await
+    for quiet in [false, true] {
+        let fixture = Fixture::start(
+            &pki,
+            Arc::<[SpkiSha256]>::from(vec![pki.client_pin, pki.wrong_client_pin]),
+            quiet,
+        )
+        .await?;
+        let response = request(fixture.address, client_config(&pki, false, true)?).await?;
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("origin-ok"), "{response}");
+        assert!(!response.contains("identity-present"), "{response}");
+        fixture.shutdown().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mismatched_or_missing_origin_certificates_never_reach_router() -> TestResult {
     let pki = pki()?;
-    let fixture = Fixture::start(&pki, Arc::<[SpkiSha256]>::from(vec![pki.client_pin])).await?;
+    let fixture =
+        Fixture::start(&pki, Arc::<[SpkiSha256]>::from(vec![pki.client_pin]), false).await?;
 
     assert_not_routed(fixture.address, client_config(&pki, true, true)?).await?;
 
