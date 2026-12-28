@@ -17,7 +17,7 @@ use super::{
     hold::{Holder, Plan},
     load::{self, Caller, Sample},
     machines,
-    script::{self, Witness},
+    script::{self, WitnessLog},
     streams::{self, Front, Users},
 };
 
@@ -661,10 +661,11 @@ pub async fn run() -> Outcome {
     }
 
     let served = Arc::default();
-    let mut witness = Witness::to(&options.witness)?;
-    if options.stop == "roll" || options.users > 0 {
-        witness.track_service();
-    }
+    let log = WitnessLog::to(
+        &options.witness,
+        options.stop == "roll" || options.users > 0,
+    )?;
+    let witness = log.witness.clone();
     let origin = if options.users > 0 {
         streams::origin(witness.clone()).await?
     } else {
@@ -1058,7 +1059,8 @@ pub async fn run() -> Outcome {
     drop(sender);
     let deadline = drain_deadline();
     let drained = exit_tasks.drain(running, deadline).await;
-    if let Err(error) = witness.finish(deadline).await {
+    let (receipts, result) = log.finish(deadline).await;
+    if let Err(error) = result {
         if options.stop != "roll" {
             return Err(error);
         }
@@ -1153,7 +1155,7 @@ pub async fn run() -> Outcome {
         }
     }
     let service = streams::service_receipts(
-        witness.take_receipts(),
+        receipts,
         &samples,
         &done,
         (options.stop == "roll").then_some(&mut failures),
@@ -1228,7 +1230,8 @@ mod tests {
     async fn rolling_witness_marks_withdrawal_between_service_receipts() {
         let folder = tempfile::tempdir().expect("private witness folder");
         let path = folder.path().join("mixed.witness");
-        let witness = Witness::to(path.to_str().expect("test path")).expect("open witness");
+        let log = WitnessLog::to(path.to_str().expect("test path"), true).expect("open witness");
+        let witness = log.witness.clone();
         let mut front = Balancers {
             exits: Targets::new(vec![([127, 0, 0, 1], 1).into()], vec![1], witness.clone()),
             public: None,
@@ -1239,7 +1242,7 @@ mod tests {
         assert!(!front.exits.is_up(0));
         witness.served("/after", 0);
         front.set(0, true).await.expect("restore");
-        witness.finish(drain_deadline()).await.expect("finish");
+        log.finish(drain_deadline()).await.1.expect("finish");
         let lines = fs::read_to_string(path).expect("complete file");
         let events: Vec<_> = lines
             .lines()

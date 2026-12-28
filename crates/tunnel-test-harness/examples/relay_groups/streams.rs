@@ -537,18 +537,20 @@ mod tests {
         }
     }
 
-    fn delivered(paths: &[&str]) -> HashMap<String, usize> {
-        let mut witness = Witness::default();
-        witness.track_service();
-        let origin = witness.clone();
+    async fn delivered(paths: &[&str]) -> HashMap<String, usize> {
+        let log = super::super::script::WitnessLog::to("", true).expect("start collector");
         for path in paths {
-            origin.served(path, 0);
+            log.witness.served(path, 0);
         }
-        witness.take_receipts()
+        let (counts, result) = log
+            .finish(tokio::time::Instant::now() + Duration::from_secs(1))
+            .await;
+        result.expect("collect receipts");
+        counts
     }
 
-    #[test]
-    fn rolling_forward_receipts_match_every_path_once_without_users() {
+    #[tokio::test]
+    async fn rolling_forward_receipts_match_every_path_once_without_users() {
         let a = "/abcd/1/0/1";
         let b = "/abcd/2/0/1";
         let calls = [call(a), call(b)];
@@ -560,7 +562,8 @@ mod tests {
             (vec![], 2, 0, 0),
         ] {
             let mut failures = Vec::new();
-            let service = service_receipts(delivered(&paths), &calls, &[], Some(&mut failures));
+            let service =
+                service_receipts(delivered(&paths).await, &calls, &[], Some(&mut failures));
             assert_eq!(service["missing"], missing);
             assert_eq!(service["unexpected"], unexpected);
             assert_eq!(
@@ -571,7 +574,7 @@ mod tests {
         }
         let mut failures = Vec::new();
         let service = service_receipts(
-            delivered(&[a]),
+            delivered(&[a]).await,
             &[call(a), call(a)],
             &[],
             Some(&mut failures),
@@ -580,8 +583,8 @@ mod tests {
         assert!(!failures.is_empty());
     }
 
-    #[test]
-    fn rolling_users_cannot_substitute_unrelated_receipts_for_successes() {
+    #[tokio::test]
+    async fn rolling_users_cannot_substitute_unrelated_receipts_for_successes() {
         let paths = ["/call/1", "/download/2", "/upload/3", "/socket/4"];
         let mut done: Vec<_> = paths
             .iter()
@@ -604,7 +607,7 @@ mod tests {
         let mut failures = Vec::new();
         let calls = [call("/abcd/1/0/1")];
         let report = service_receipts(
-            delivered(&["/call/unrelated"]),
+            delivered(&["/call/unrelated"]).await,
             &calls,
             &done,
             Some(&mut failures),
@@ -615,11 +618,21 @@ mod tests {
         failures.clear();
         let mut observed = paths.to_vec();
         observed.push(&calls[0].path);
-        let report = service_receipts(delivered(&observed), &calls, &done, Some(&mut failures));
+        let report = service_receipts(
+            delivered(&observed).await,
+            &calls,
+            &done,
+            Some(&mut failures),
+        );
         assert_eq!(report["successful_requests"], 5);
         assert!(failures.is_empty());
         observed.push(paths[2]);
-        let report = service_receipts(delivered(&observed), &calls, &done, Some(&mut failures));
+        let report = service_receipts(
+            delivered(&observed).await,
+            &calls,
+            &done,
+            Some(&mut failures),
+        );
         assert_eq!(report["seen_twice"]["upload"], 1);
         assert!(!failures.is_empty());
     }

@@ -4,7 +4,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -16,6 +19,7 @@ use tokio::{
     task::JoinHandle,
     time::{MissedTickBehavior, interval},
 };
+use tokio_util::sync::CancellationToken;
 use tunnel_catalog::Catalog;
 
 use super::{
@@ -33,105 +37,166 @@ const LOOK: Duration = Duration::from_millis(40);
 // or holding an unbounded number of records in memory.
 const QUEUED_LINES: usize = 8192;
 
-struct WitnessWriter {
-    sender: mpsc::Sender<Value>,
-    task: JoinHandle<std::io::Result<()>>,
-    lost: bool,
+struct Record {
+    path: Option<String>,
+    line: Option<Value>,
 }
 
-/// Writes lines `[seconds, kind, ...]` to a file, or nothing.
+type Report = (HashMap<String, usize>, Outcome);
+
+/// The only owner of the receipt map and the optional file is the collector.
+/// Keep its join handle out of the senders held by listeners and callers.
+pub struct WitnessLog {
+    pub witness: Witness,
+    stop: CancellationToken,
+    task: Option<JoinHandle<Report>>,
+}
+
+impl WitnessLog {
+    pub fn to(path: &str, count: bool) -> Outcome<Self> {
+        let file = if path.is_empty() {
+            None
+        } else {
+            let file = std::fs::File::create(path).map_err(|error| error.to_string())?;
+            Some(tokio::fs::File::from_std(file))
+        };
+        Ok(Self::collect(file, count))
+    }
+
+    fn collect(mut file: Option<impl AsyncWrite + Unpin + Send + 'static>, count: bool) -> Self {
+        let stop = CancellationToken::new();
+        let write = file.is_some();
+        if !count && !write {
+            return Self {
+                witness: Witness::default(),
+                stop,
+                task: None,
+            };
+        }
+        let (sender, mut records) = mpsc::channel::<Record>(QUEUED_LINES);
+        let seal = stop.clone();
+        let task = tokio::spawn(async move {
+            let mut counts = HashMap::new();
+            let mut result = Ok(());
+            let mut closed = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = seal.cancelled(), if !closed => {
+                        closed = true;
+                        records.close();
+                    }
+                    item = records.recv() => {
+                        let Some(record) = item else { break };
+                        if let Some(path) = record.path {
+                            *counts.entry(path).or_default() += 1;
+                        }
+                        // Keep counting receipts after a file error for diagnosis.
+                        if result.is_ok()
+                            && let (Some(file), Some(line)) = (&mut file, record.line)
+                            && let Err(error) = file.write_all(format!("{line}\n").as_bytes()).await
+                        {
+                            result = Err(format!("witness write failed: {error}"));
+                        }
+                    }
+                }
+            }
+            if result.is_ok()
+                && let Some(mut file) = file
+            {
+                result = file
+                    .flush()
+                    .await
+                    .map_err(|error| format!("witness write failed: {error}"));
+            }
+            (counts, result)
+        });
+        Self {
+            witness: Witness {
+                sender: Some(sender),
+                count,
+                write,
+                ..Witness::default()
+            },
+            stop,
+            task: Some(task),
+        }
+    }
+
+    /// Seal after receipt producers have joined. Live, idle clones do not
+    /// prevent draining every queued record before the existing deadline.
+    pub async fn finish(mut self, deadline: tokio::time::Instant) -> Report {
+        let Some(task) = self.task.as_mut() else {
+            return (HashMap::new(), Ok(()));
+        };
+        self.stop.cancel();
+        match tokio::time::timeout_at(deadline, &mut *task).await {
+            Ok(Ok((counts, Ok(())))) if self.witness.lost.load(Ordering::Acquire) => {
+                (counts, Err("witness queue lost records".to_owned()))
+            }
+            Ok(Ok(report)) => report,
+            Ok(Err(error)) => (HashMap::new(), Err(format!("witness task failed: {error}"))),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                (
+                    HashMap::new(),
+                    Err("witness timed out during drain".to_owned()),
+                )
+            }
+        }
+    }
+}
+
+impl Drop for WitnessLog {
+    fn drop(&mut self) {
+        // Setup failure or cancellation before normal drain.
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Witness {
-    lines: Option<Arc<Mutex<Option<WitnessWriter>>>>,
-    receipts: Option<Arc<Mutex<HashMap<String, usize>>>>,
+    sender: Option<mpsc::Sender<Record>>,
+    count: bool,
+    write: bool,
+    lost: Arc<AtomicBool>,
 }
 
 impl Witness {
-    pub fn to(path: &str) -> Outcome<Self> {
-        if path.is_empty() {
-            return Ok(Self::default());
-        }
-        let file = std::fs::File::create(path).map_err(|error| error.to_string())?;
-        Ok(Self::writing(tokio::fs::File::from_std(file)))
-    }
-
-    fn writing(mut file: impl AsyncWrite + Unpin + Send + 'static) -> Self {
-        let (sender, mut lines) = mpsc::channel::<Value>(QUEUED_LINES);
-        let task = tokio::spawn(async move {
-            while let Some(line) = lines.recv().await {
-                file.write_all(format!("{line}\n").as_bytes()).await?;
-            }
-            file.flush().await
-        });
-        Self {
-            lines: Some(Arc::new(Mutex::new(Some(WitnessWriter {
-                sender,
-                task,
-                lost: false,
-            })))),
-            ..Self::default()
-        }
-    }
-
-    /// Listener tasks can keep a Witness clone after traffic stops. Close
-    /// the single sender under their lock, then wait for the last record.
-    pub async fn finish(&self, deadline: tokio::time::Instant) -> Outcome {
-        let Some(lines) = &self.lines else {
-            return Ok(());
-        };
-        let mut writer = lines
-            .lock()
-            .expect("witness")
-            .take()
-            .ok_or("witness already closed")?;
-        drop(writer.sender);
-        match tokio::time::timeout_at(deadline, &mut writer.task).await {
-            Ok(Ok(Ok(()))) if writer.lost => Err("witness queue lost records".to_owned()),
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(error))) => Err(format!("witness write failed: {error}")),
-            Ok(Err(error)) => Err(format!("witness task failed: {error}")),
-            Err(_) => {
-                writer.task.abort();
-                let _ = writer.task.await;
-                Err("witness timed out during drain".to_owned())
-            }
-        }
-    }
-
-    /// Count deliveries in memory even when no witness file was requested.
-    pub fn track_service(&mut self) {
-        self.receipts = Some(Arc::default());
-    }
-
-    /// Both origins record the request before answering it. A successful
-    /// response therefore cannot race ahead of its receipt.
+    /// Queue the receipt and its optional witness line together before
+    /// answering the request, even if there is no witness file.
     pub fn served(&self, path: &str, name: u64) {
-        if let Some(receipts) = &self.receipts {
-            let mut counts = receipts.lock().expect("service receipts");
-            *counts.entry(path.to_owned()).or_default() += 1;
-        }
-        self.say(|| json!(["served", path, name]));
+        self.record(self.count.then_some(path), || json!(["served", path, name]));
     }
 
-    pub fn take_receipts(&self) -> HashMap<String, usize> {
-        self.receipts
-            .as_ref()
-            .map_or_else(HashMap::new, |receipts| {
-                std::mem::take(&mut *receipts.lock().expect("service receipts"))
-            })
-    }
-
-    /// Say what `line` answers, with the time in front.
     pub fn say(&self, line: impl FnOnce() -> Value) {
-        if let Some(lines) = &self.lines
-            && let Value::Array(mut line) = line()
-            && let Some(writer) = lines.lock().expect("witness").as_mut()
+        self.record(None, line);
+    }
+
+    fn record(&self, path: Option<&str>, line: impl FnOnce() -> Value) {
+        let Some(sender) = &self.sender else { return };
+        let line = if self.write {
+            let Value::Array(mut fields) = line() else {
+                self.lost.store(true, Ordering::Release);
+                return;
+            };
+            fields.insert(0, json!(Utc::now().timestamp_micros() as f64 / 1e6));
+            Some(Value::Array(fields))
+        } else {
+            None
+        };
+        if (line.is_some() || path.is_some())
+            && sender
+                .try_send(Record {
+                    path: path.map(str::to_owned),
+                    line,
+                })
+                .is_err()
         {
-            let now = Utc::now().timestamp_micros() as f64 / 1e6;
-            line.insert(0, json!(now));
-            if writer.sender.try_send(Value::Array(line)).is_err() {
-                writer.lost = true;
-            }
+            self.lost.store(true, Ordering::Release);
         }
     }
 }
@@ -269,14 +334,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn witness_waits_for_the_last_receipt_even_with_live_clones() {
         let (file, mut reader) = duplex(1);
-        let witness = Witness::writing(file);
-        let listener = witness.clone();
+        let log = WitnessLog::collect(Some(file), true);
+        let listener = log.witness.clone();
         listener.served("/final", 7);
-        let finish = witness.finish(Instant::now() + Duration::from_secs(1));
+        let finish = log.finish(Instant::now() + Duration::from_secs(1));
         tokio::pin!(finish);
         let mut bytes = vec![reader.read_u8().await.expect("first byte")];
         assert!(futures_util::poll!(&mut finish).is_pending());
-        let (result, read) = tokio::join!(finish, reader.read_to_end(&mut bytes));
+        let ((counts, result), read) = tokio::join!(finish, reader.read_to_end(&mut bytes));
+        assert_eq!(counts["/final"], 1);
         result.expect("witness joined");
         read.expect("last receipt");
         assert_eq!(bytes.last(), Some(&b'\n'));
@@ -292,37 +358,35 @@ mod tests {
         drop(reader);
         let (buffered, reader) = duplex(1);
         drop(reader);
-        for witness in [
-            Witness::writing(file),
-            Witness::writing(BufWriter::new(buffered)),
+        for log in [
+            WitnessLog::collect(Some(file), true),
+            WitnessLog::collect(Some(BufWriter::new(buffered)), true),
         ] {
-            witness.served("/final", 7);
-            let error = witness
-                .finish(Instant::now() + Duration::from_secs(1))
-                .await
-                .expect_err("broken writer");
+            log.witness.served("/final", 7);
+            let (counts, result) = log.finish(Instant::now() + Duration::from_secs(1)).await;
+            assert_eq!(counts["/final"], 1);
+            let error = result.expect_err("broken writer");
             assert!(error.contains("witness write failed"), "{error}");
         }
         // No yield to the writer on this current-thread runtime.
-        let witness = Witness::writing(tokio::io::sink());
+        let log = WitnessLog::collect(Some(tokio::io::sink()), true);
         for _ in 0..=QUEUED_LINES {
-            witness.served("/line", 7);
+            log.witness.served("/line", 7);
         }
-        let error = witness
-            .finish(Instant::now() + Duration::from_secs(1))
-            .await
-            .expect_err("overflow");
+        let (counts, result) = log.finish(Instant::now() + Duration::from_secs(1)).await;
+        assert_eq!(counts["/line"], QUEUED_LINES);
+        let error = result.expect_err("overflow");
         assert!(error.contains("queue lost records"), "{error}");
     }
 
     #[tokio::test(start_paused = true)]
     async fn witness_stops_a_blocked_final_receipt_at_the_existing_deadline() {
         let (file, mut reader) = duplex(1);
-        let witness = Witness::writing(file);
-        witness.served("/final", 7);
+        let log = WitnessLog::collect(Some(file), true);
+        log.witness.served("/final", 7);
         reader.read_u8().await.expect("writer started");
         let deadline = Instant::now() + Duration::from_millis(40);
-        let error = witness.finish(deadline).await.expect_err("blocked writer");
+        let error = log.finish(deadline).await.1.expect_err("blocked writer");
         assert!(error.contains("timed out"), "{error}");
         assert!((deadline..deadline + Duration::from_millis(2)).contains(&Instant::now()));
         let mut tail = Vec::new();

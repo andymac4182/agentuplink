@@ -124,8 +124,9 @@ service records before that row and a successful sample completed before
 its wall time. The TERM offset is on the harness's elapsed clock and follows
 the withdrawal. Run `rolling_witness_marks_withdrawal` to check file order.
 The harness must finish the witness file inside the same 20-second
-drain as the traffic and connectors. Failed writes or flushes, lost records
-and a blocked writer fail verification. Run the `witness_` example tests.
+drain as the traffic and connectors. One collector counts deliveries even
+without a witness file. Failed writes or flushes, a full record queue and
+a blocked collector fail verification. Run the `witness_` example tests.
 
 With `--samples`, sort the rows by completion time (second field) and check
 the last `all` rows. Their fifth fields must reproduce the counts of 200
