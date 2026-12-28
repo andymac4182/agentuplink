@@ -125,7 +125,7 @@ impl From<Failed> for Answer {
 
 enum Ask {
     Call(Call, oneshot::Sender<Reply>),
-    /// Only the owner may replace a working gateway or answer a pending link.
+    /// Only the owner may replace a working gateway or answer a pending open.
     Finished(String, broadcast::Sender<Answer>, Result<Address, Failed>),
 }
 
@@ -256,20 +256,20 @@ impl Owner {
                 Answer::Done
             }
             Call::Away => {
-                for opened in self.machines.values() {
-                    opened.gateway.away().await;
+                for gateway in self.gateways() {
+                    gateway.away().await;
                 }
                 Answer::Done
             }
             Call::Back => {
-                for opened in self.machines.values() {
-                    opened.gateway.back().await;
+                for gateway in self.gateways() {
+                    gateway.back().await;
                 }
                 Answer::Done
             }
             Call::Redial => {
-                for opened in self.machines.values() {
-                    opened.gateway.redial().await;
+                for gateway in self.gateways() {
+                    gateway.redial().await;
                 }
                 Answer::Done
             }
@@ -277,11 +277,12 @@ impl Owner {
         let _ = tell.send(Reply::Now(answer));
     }
 
-    fn keep(&mut self, id: String, opened: Opened) {
-        let replaced = self.machines.insert(id, opened);
-        if let Some(replaced) = replaced {
-            replaced.gateway.close();
-        }
+    /// An opening already owns a listener and may be dialing.
+    fn gateways(&self) -> impl Iterator<Item = &Gateway> {
+        self.machines
+            .values()
+            .chain(self.opening.values().map(|opening| &opening.candidate))
+            .map(|opened| &opened.gateway)
     }
 
     fn finish(
@@ -290,7 +291,7 @@ impl Owner {
         answer: &broadcast::Sender<Answer>,
         result: Result<Address, Failed>,
     ) {
-        // Close or a different link may have taken its turn while this opened.
+        // Close or another replacement may have taken its turn while this opened.
         let Entry::Occupied(entry) = self.opening.entry(id) else {
             return;
         };
@@ -302,7 +303,9 @@ impl Owner {
         let reply = match result {
             Ok(address) => {
                 let reply = candidate.answer(&address);
-                self.keep(id, candidate);
+                if let Some(previous) = self.machines.insert(id, candidate) {
+                    previous.gateway.close();
+                }
                 reply
             }
             Err(failed) => {
@@ -322,53 +325,54 @@ impl Owner {
                 return;
             }
         };
-        let matches = |it: &Opened| it.matches(&app_key, open.invite_secret.as_deref());
         if let Some(secret) = &open.invite_secret {
-            self.keys_of_links.insert(secret.clone(), app_key.clone());
-            if let Some(opening) = self.opening.get(&id)
-                && matches(&opening.candidate)
-            {
-                let _ = tell.send(Reply::Opening(opening.answer.subscribe()));
+            // The machine can have accepted the first key before we hear its
+            // welcome. A conflicting call must leave that key and waiter alone.
+            let bound = self
+                .keys_of_links
+                .entry(secret.clone())
+                .or_insert_with(|| app_key.clone());
+            if *bound != app_key {
+                let failed =
+                    Failed::new(Failure::LinkInvalid, "this link belongs to another app key");
+                let _ = tell.send(Reply::Now(failed.into()));
                 return;
             }
         }
-        let current = self.machines.get(&id).filter(|it| matches(it)).cloned();
-        let opened = if let Some(opened) = current {
-            opened
-        } else {
-            let gateway = match Gateway::start(options, &self.stop).await {
-                Ok(gateway) => gateway,
-                Err(error) => {
-                    let failed = Failed::new(Failure::Unreachable, error);
-                    let _ = tell.send(Reply::Now(failed.into()));
-                    return;
-                }
-            };
-            let opened = Opened {
-                app_key,
-                invite: open.invite_secret,
-                gateway,
-            };
-            if opened.invite.is_some() {
-                self.try_link(id, opened, tell);
+        let matches = |it: &Opened| it.matches(&app_key, open.invite_secret.as_deref());
+        if let Some(opening) = self.opening.get(&id)
+            && matches(&opening.candidate)
+        {
+            let _ = tell.send(Reply::Opening(opening.answer.subscribe()));
+            return;
+        }
+        if let Some(opened) = self.machines.get(&id).filter(|it| matches(it)).cloned() {
+            tokio::spawn(async move {
+                let answer = match opened.gateway.open().await {
+                    Ok(address) => opened.answer(&address),
+                    Err(failed) => failed.into(),
+                };
+                let _ = tell.send(Reply::Now(answer));
+            });
+            return;
+        }
+
+        // A saved key can be refused too. Keep the current address working
+        // until the owner sees this particular replacement succeed.
+        let gateway = match Gateway::start(options, &self.stop).await {
+            Ok(gateway) => gateway,
+            Err(error) => {
+                let failed = Failed::new(Failure::Unreachable, error);
+                let _ = tell.send(Reply::Now(failed.into()));
                 return;
             }
-            self.keep(id, opened.clone());
-            opened
         };
-        tokio::spawn(async move {
-            let answer = match opened.gateway.open().await {
-                Ok(address) => opened.answer(&address),
-                Err(failed) => failed.into(),
-            };
-            let _ = tell.send(Reply::Now(answer));
-        });
-    }
-
-    /// Only a link that lets this app in can displace its working gateway.
-    fn try_link(&mut self, id: String, candidate: Opened, tell: oneshot::Sender<Reply>) {
+        let candidate = Opened {
+            app_key,
+            invite: open.invite_secret,
+            gateway: gateway.clone(),
+        };
         let (answer, waiting) = broadcast::channel(1);
-        let gateway = candidate.gateway.clone();
         let opening = Opening {
             candidate,
             answer: answer.clone(),

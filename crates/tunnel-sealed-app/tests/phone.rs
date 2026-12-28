@@ -151,19 +151,22 @@ struct Relay {
     machine: watch::Sender<Arc<MachinesEnd>>,
     /// Cuts what is open.
     cut: watch::Sender<CancellationToken>,
-    /// Lets bytes through while it is true.
-    flows: watch::Sender<bool>,
+    /// Stall the first N connections while letting later dials through.
+    hold_first: watch::Sender<usize>,
 }
 
-/// Carries bytes while `flows`, and otherwise holds them without a word.
+/// Hold both directions without closing the connection.
 async fn carry(
     mut from: impl tokio::io::AsyncRead + Unpin,
     mut to: impl tokio::io::AsyncWrite + Unpin,
-    mut flows: watch::Receiver<bool>,
+    number: usize,
+    mut hold_first: watch::Receiver<usize>,
 ) {
     let mut piece = vec![0; 16 << 10];
     while let Ok(read @ 1..) = from.read(&mut piece).await {
-        if flows.wait_for(|it| *it).await.is_err() || to.write_all(&piece[..read]).await.is_err() {
+        if hold_first.wait_for(|held| number >= *held).await.is_err()
+            || to.write_all(&piece[..read]).await.is_err()
+        {
             break;
         }
         let _ = to.flush().await;
@@ -177,12 +180,12 @@ impl Relay {
     }
 
     async fn on_approval(
-        approved: impl Fn(&watch::Sender<bool>) + Send + Sync + 'static,
+        approved: impl Fn(&watch::Sender<usize>) + Send + Sync + 'static,
     ) -> (Self, Home) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let hostname = format!("localhost:{}", listener.local_addr().unwrap().port());
-        let flows = watch::Sender::new(true);
-        let gate = flows.clone();
+        let hold_first = watch::Sender::new(0);
+        let gate = hold_first.clone();
         let home = Home::new(&hostname, move || approved(&gate)).await;
         let key = rcgen::KeyPair::generate().unwrap();
         let certificate = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
@@ -203,17 +206,17 @@ impl Relay {
             mood: Arc::default(),
             machine: watch::Sender::new(home.machine.clone()),
             cut: watch::Sender::new(CancellationToken::new()),
-            flows,
+            hold_first,
         };
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
         let (hostname, mood) = (relay.hostname.clone(), relay.mood.clone());
         let (machine, cut) = (relay.machine.subscribe(), relay.cut.subscribe());
-        let flows = relay.flows.subscribe();
+        let hold_first = relay.hold_first.subscribe();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let (acceptor, hostname, mood) = (acceptor.clone(), hostname.clone(), mood.clone());
                 let (machine, cut) = (machine.borrow().clone(), cut.borrow().clone());
-                let flows = flows.clone();
+                let hold_first = hold_first.clone();
                 tokio::spawn(async move {
                     let Ok(mut tls) = acceptor.accept(stream).await else {
                         return;
@@ -242,8 +245,8 @@ impl Relay {
                         () = cut.cancelled() => {}
                         () = end.cancelled() => {}
                         _ = machine.serve_websocket(near, &hostname) => {}
-                        _ = carry(from_app, to_machine, flows.clone()) => {}
-                        _ = carry(from_machine, to_app, flows) => {}
+                        _ = carry(from_app, to_machine, number, hold_first.clone()) => {}
+                        _ = carry(from_machine, to_app, number, hold_first) => {}
                     }
                 });
             }
@@ -634,8 +637,8 @@ async fn a_new_invitation_works_with_the_removed_apps_saved_key() {
 async fn before_welcome() -> (Relay, Home, App, Call, impl Future<Output = Answer>) {
     let waiting = Arc::new(Notify::new());
     let approved = waiting.clone();
-    let (relay, home) = Relay::on_approval(move |flows| {
-        flows.send_replace(false);
+    let (relay, home) = Relay::on_approval(move |hold_first| {
+        hold_first.send_replace(1);
         approved.notify_one();
     })
     .await;
@@ -649,12 +652,133 @@ async fn before_welcome() -> (Relay, Home, App, Call, impl Future<Output = Answe
 }
 
 #[tokio::test]
+async fn a_refused_saved_key_preserves_the_working_http_and_websocket_gateway() {
+    let (relay, home) = Relay::new().await;
+    let machine = home.at(&relay.hostname);
+    let removed = removed_key(&relay, &home).await;
+    let app = relay.app();
+    let live = opened(by_link(&app, &machine, &home.link()).await);
+    let mut socket = live.socket(&format!("{}ws", live.inside)).await.unwrap();
+    socket.next().await.unwrap().unwrap();
+
+    assert_eq!(
+        failure(by_key(&app, &machine, &removed).await),
+        Failure::NotApproved
+    );
+    live.works().await;
+    socket.send(Message::text("still here")).await.unwrap();
+    assert_eq!(
+        socket.next().await.unwrap().unwrap(),
+        Message::text("still here")
+    );
+    let same = opened(by_key(&app, &machine, &live.key).await);
+    assert!(same.authority == live.authority && same.inside == live.inside);
+}
+
+/// Obtain another phone's saved key through an ordinary open, then remove
+/// just that approval while leaving other phones alone.
+async fn removed_key(relay: &Relay, home: &Home) -> String {
+    let previous = home.store.approved().unwrap();
+    let other = opened(by_link(&relay.app(), &home.at(&relay.hostname), &home.link()).await);
+    let id = home
+        .store
+        .approved()
+        .unwrap()
+        .into_iter()
+        .find(|app| !previous.iter().any(|known| known.id == app.id))
+        .unwrap()
+        .id
+        .unwrap();
+    assert!(home.store.remove(id).unwrap());
+    other.key
+}
+
+#[tokio::test]
+async fn a_late_invitation_cannot_replace_a_newer_saved_key() {
+    let (relay, home, app, _call, first) = before_welcome().await;
+    let machine = home.at(&relay.hostname);
+    let other = opened(by_link(&relay.app(), &machine, &home.link()).await);
+    let latest = opened(by_key(&app, &machine, &other.key).await);
+    latest.works().await;
+
+    relay.hold_first.send_replace(0);
+    assert_eq!(failure(first.await), Failure::Unreachable);
+    latest.works().await;
+    let same = opened(by_key(&app, &machine, &other.key).await);
+    assert!(same.inside == latest.inside && same.authority == latest.authority);
+}
+
+#[tokio::test]
+async fn a_conflicting_saved_key_cannot_displace_an_invitations_first_key() {
+    let (relay, home, app, call, first) = before_welcome().await;
+    let mut conflicting = call.clone();
+    let Call::Open(open) = &mut conflicting else {
+        unreachable!()
+    };
+    open.app_key = Some(removed_key(&relay, &home).await);
+    assert_eq!(
+        failure(app.call(conflicting.clone()).await),
+        Failure::LinkInvalid
+    );
+    relay.hold_first.send_replace(0);
+    let accepted = opened(first.await);
+    accepted.works().await;
+
+    assert_eq!(failure(app.call(conflicting).await), Failure::LinkInvalid);
+    let again = opened(app.call(call).await);
+    assert!(accepted.key == again.key && accepted.inside == again.inside);
+    again.works().await;
+}
+
+#[tokio::test]
+async fn a_pending_gateway_observes_away_and_back() {
+    for back_while_opening in [false, true] {
+        let (relay, home, app, _call, first) = before_welcome().await;
+        assert!(matches!(app.call(Call::Away).await, Answer::Done));
+        if back_while_opening {
+            assert!(matches!(app.call(Call::Back).await, Answer::Done));
+        }
+        relay.hold_first.send_replace(0);
+        let address = opened(first.await);
+        // Cross the quiet interval without letting the phone sleep for real.
+        tokio::time::pause();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::resume();
+        if !back_while_opening {
+            let closed = TcpStream::connect(&address.authority)
+                .await
+                .expect_err("the idle listener stayed open");
+            assert_eq!(closed.kind(), io::ErrorKind::ConnectionRefused);
+            assert!(matches!(app.call(Call::Back).await, Answer::Done));
+        }
+        let same = opened(by_key(&app, &home.at(&relay.hostname), &address.key).await);
+        assert!(same.authority == address.authority && same.inside == address.inside);
+        address.works().await;
+    }
+}
+
+#[tokio::test]
+async fn a_pending_gateway_observes_redial() {
+    let (relay, _home, app, _call, first) = before_welcome().await;
+    assert!(matches!(app.call(Call::Redial).await, Answer::Done));
+    relay.hold_first.send_replace(0);
+    let address = opened(first.await);
+    let mut socket = address
+        .socket(&format!("{}ws", address.inside))
+        .await
+        .unwrap();
+    socket.next().await.unwrap().unwrap();
+    address.works().await;
+    assert_eq!(relay.came(), 3, "the next request reused the old network");
+}
+
+#[tokio::test]
 async fn two_opens_of_the_same_invitation_share_one_gateway() {
     let (relay, home, app, call, first) = before_welcome().await;
     let second = app.ask(call).await;
     // Let both calls have their turn while neither can have an answer.
     assert!(matches!(app.call(Call::Back).await, Answer::Done));
-    relay.flows.send_replace(true);
+    relay.hold_first.send_replace(0);
     let (first, second) = tokio::join!(first, second);
     let (first, second) = (opened(first), opened(second));
     assert!(first.key == second.key);
@@ -680,7 +804,7 @@ async fn an_unanswered_welcome_expires_and_the_same_invitation_can_retry() {
     tokio::time::resume();
     assert_eq!(failure(answer), Failure::Unreachable);
     let before = relay.came();
-    relay.flows.send_replace(true);
+    relay.hold_first.send_replace(0);
     opened(app.call(call).await).works().await;
     assert!(relay.came() > before);
     assert_eq!(home.store.approved().unwrap().len(), 1);
@@ -701,7 +825,7 @@ async fn closing_during_open_cancels_it_before_the_welcome() {
         .expect("Close left an opener waiting for a welcome");
     assert_eq!(failure(first), Failure::Unreachable);
     assert_eq!(failure(second), Failure::Unreachable);
-    relay.flows.send_replace(true);
+    relay.hold_first.send_replace(0);
     opened(app.call(call).await).works().await;
     assert_eq!(home.store.approved().unwrap().len(), 1);
 }
@@ -812,10 +936,10 @@ async fn a_long_absence_gives_a_new_address_and_new_connections() {
     app.call(Call::Away).await;
     tokio::time::sleep(Duration::from_secs(11)).await;
     // What was open is dead by now, and nobody says so.
-    relay.flows.send_replace(false);
+    relay.hold_first.send_replace(relay.came());
     let before = relay.came();
     app.call(Call::Back).await;
-    relay.flows.send_replace(true);
+    relay.hold_first.send_replace(0);
     let began = Instant::now();
     let new = opened(by_key(&app, &machine, &open.key).await);
     assert!(began.elapsed() < Duration::from_secs(2));
