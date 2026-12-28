@@ -9,17 +9,22 @@ publish = false
 
 [features]
 default = []
-redis = ["dep:redis-transport", "dep:bytes"]
+disk = ["mesh-cache/disk"]
+coordination = ["dep:mesh-coordination", "dep:sha2"]
+redis = ["dep:redis-transport", "mesh-coordination?/redis"]
 
 [dependencies]
 mesh-cache = { path = "../mesh-cache", features = ["store", "turn"] }
 redis-transport = { path = "../redis-transport", optional = true }
-bytes = { version = "1", optional = true }
-tokio = { version = "1.47", default-features = false, features = ["macros", "rt", "sync", "time"] }
+mesh-coordination = { path = "../mesh-coordination", optional = true }
+bytes = "1"
+sha2 = { version = "0.11", optional = true }
+tokio = { version = "1.47", default-features = false, features = ["io-util", "macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
-bytes = "1"
 redis-transport = { path = "../redis-transport" }
+tempfile = "3"
+sha2 = "0.11"
 tokio = { version = "1.47", features = ["io-util", "net", "rt-multi-thread", "test-util"] }
 
 [[test]]

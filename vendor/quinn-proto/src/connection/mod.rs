@@ -1131,53 +1131,7 @@ impl Connection {
     pub fn handle_event(&mut self, event: ConnectionEvent) {
         use ConnectionEventInner::*;
         match event.0 {
-            Datagram(DatagramConnectionEvent {
-                now,
-                remote,
-                ecn,
-                first_decode,
-                remaining,
-            }) => {
-                // If this packet could initiate a migration and we're a client or a server that
-                // forbids migration, drop the datagram. This could be relaxed to heuristically
-                // permit NAT-rebinding-like migration.
-                if remote != self.path.remote && !self.side.remote_may_migrate() {
-                    trace!("discarding packet from unrecognized peer {}", remote);
-                    return;
-                }
-
-                let was_anti_amplification_blocked = self.path.anti_amplification_blocked(1);
-
-                self.stats.udp_rx.datagrams += 1;
-                self.stats.udp_rx.bytes += first_decode.len() as u64;
-                let data_len = first_decode.len();
-
-                self.handle_decode(now, remote, ecn, first_decode);
-                // The current `path` might have changed inside `handle_decode`,
-                // since the packet could have triggered a migration. Make sure
-                // the data received is accounted for the most recent path by accessing
-                // `path` after `handle_decode`.
-                self.path.total_recvd = self.path.total_recvd.saturating_add(data_len as u64);
-
-                if let Some(data) = remaining {
-                    self.stats.udp_rx.bytes += data.len() as u64;
-                    self.handle_coalesced(now, remote, ecn, data);
-                }
-
-                self.config.qlog_sink.emit_recovery_metrics(
-                    self.pto_count,
-                    &mut self.path,
-                    now,
-                    self.orig_rem_cid,
-                );
-
-                if was_anti_amplification_blocked {
-                    // A prior attempt to set the loss detection timer may have failed due to
-                    // anti-amplification, so ensure it's set now. Prevents a handshake deadlock if
-                    // the server's first flight is lost.
-                    self.set_loss_detection_timer(now);
-                }
-            }
+            Datagram(event) => self.handle_datagram(event.unpack()),
             NewIdentifiers(ids, now) => {
                 self.local_cid_state.new_cids(&ids, now);
                 ids.into_iter().rev().for_each(|frame| {
@@ -1188,6 +1142,55 @@ impl Connection {
                     self.reset_cid_retirement();
                 }
             }
+        }
+    }
+
+    pub(crate) fn handle_datagram(&mut self, event: DatagramConnectionEvent) {
+        let DatagramConnectionEvent {
+            now,
+            remote,
+            ecn,
+            first_decode,
+            remaining,
+        } = event;
+        // If this packet could initiate a migration and we're a client or a server that
+        // forbids migration, drop the datagram. This could be relaxed to heuristically
+        // permit NAT-rebinding-like migration.
+        if remote != self.path.remote && !self.side.remote_may_migrate() {
+            trace!("discarding packet from unrecognized peer {}", remote);
+            return;
+        }
+
+        let was_anti_amplification_blocked = self.path.anti_amplification_blocked(1);
+
+        self.stats.udp_rx.datagrams += 1;
+        self.stats.udp_rx.bytes += first_decode.len() as u64;
+        let data_len = first_decode.len();
+
+        self.handle_decode(now, remote, ecn, first_decode);
+        // The current `path` might have changed inside `handle_decode`,
+        // since the packet could have triggered a migration. Make sure
+        // the data received is accounted for the most recent path by accessing
+        // `path` after `handle_decode`.
+        self.path.total_recvd = self.path.total_recvd.saturating_add(data_len as u64);
+
+        if let Some(data) = remaining {
+            self.stats.udp_rx.bytes += data.len() as u64;
+            self.handle_coalesced(now, remote, ecn, data);
+        }
+
+        self.config.qlog_sink.emit_recovery_metrics(
+            self.pto_count,
+            &mut self.path,
+            now,
+            self.orig_rem_cid,
+        );
+
+        if was_anti_amplification_blocked {
+            // A prior attempt to set the loss detection timer may have failed due to
+            // anti-amplification, so ensure it's set now. Prevents a handshake deadlock if
+            // the server's first flight is lost.
+            self.set_loss_detection_timer(now);
         }
     }
 
@@ -3679,21 +3682,21 @@ impl Connection {
     /// Decodes a packet, returning its decrypted payload, so it can be inspected in tests
     #[cfg(test)]
     pub(crate) fn decode_packet(&self, event: &ConnectionEvent) -> Option<Vec<u8>> {
-        let (first_decode, remaining) = match &event.0 {
-            ConnectionEventInner::Datagram(DatagramConnectionEvent {
-                first_decode,
-                remaining,
-                ..
-            }) => (first_decode, remaining),
-            _ => return None,
+        let ConnectionEventInner::Datagram(event) = &event.0 else {
+            return None;
         };
+        let DatagramConnectionEvent {
+            first_decode,
+            remaining,
+            ..
+        } = event.clone().unpack();
 
         if remaining.is_some() {
             panic!("Packets should never be coalesced in tests");
         }
 
         let decrypted_header = packet_crypto::unprotect_header(
-            first_decode.clone(),
+            first_decode,
             &self.spaces,
             self.zero_rtt_crypto.as_ref(),
             self.peer_params.stateless_reset_token,
@@ -4179,6 +4182,52 @@ fn negotiate_max_idle_timeout(x: Option<VarInt>, y: Option<VarInt>) -> Option<Du
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn layout<T>() {
+        let name = std::any::type_name::<T>();
+        let size = std::mem::size_of::<T>();
+        let align = std::mem::align_of::<T>();
+        println!("layout {name} size_bytes={size} align_bytes={align}");
+    }
+
+    pub(super) fn slots(name: &str, len: usize, capacity: usize) {
+        println!("fixture {name} len={len} capacity={capacity}");
+    }
+
+    #[test]
+    #[ignore = "manual QUIC layout report"]
+    fn idle_quic_layout() {
+        println!(
+            "quinn-proto {}-{} debug_assertions={} compact={}",
+            std::env::consts::ARCH,
+            std::env::consts::OS,
+            cfg!(debug_assertions),
+            cfg!(feature = "compact-quic-events"),
+        );
+        layout::<Connection>();
+        layout::<State>();
+        layout::<ConnectionSide>();
+        layout::<ConnectionStats>();
+        layout::<TransportParameters>();
+        layout::<TimerTable>();
+        layout::<CidState>();
+        layout::<CidQueue>();
+        layout::<PathData>();
+        layout::<Option<(ConnectionId, PathData)>>();
+        layout::<PacketSpace>();
+        layout::<[PacketSpace; 3]>();
+        layout::<spaces::PendingAcks>();
+        layout::<Retransmits>();
+        layout::<SentPacket>();
+        layout::<ThinRetransmits>();
+        layout::<frame::Crypto>();
+        layout::<frame::StreamMeta>();
+        layout::<StreamMetaVec>();
+        layout::<ConnectionEvent>();
+        layout::<DatagramConnectionEvent>();
+        let bytes = std::mem::size_of::<[ConnectionEvent; 32]>();
+        println!("event_data_only slots=32 bytes={bytes}");
+    }
 
     #[cfg(feature = "rustls-ring")]
     #[test]

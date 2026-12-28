@@ -2071,6 +2071,9 @@ dependencies = [
  "arc-swap",
  "bytes",
  "crossbeam-queue",
+ "rustix",
+ "sha2",
+ "tempfile",
  "tokio",
 ]
 
@@ -2080,8 +2083,21 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "mesh-cache",
+ "mesh-coordination",
+ "redis-transport",
+ "sha2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "mesh-coordination"
+version = "0.1.0"
+dependencies = [
+ "bytes",
  "redis-transport",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

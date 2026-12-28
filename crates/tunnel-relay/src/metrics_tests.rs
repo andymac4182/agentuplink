@@ -210,6 +210,12 @@ fn rendered_with(snapshot: &ActorMetrics) -> String {
             (("echo", "grant"), 1),
             (("stream", "rotation_freeze"), 8),
         ]),
+        #[cfg(feature = "tls-refusal-diagnostics")]
+        tls_refusals: vec![
+            ("device", "no_common_key_exchange", 4),
+            ("consumer", "peer_handshake_alert", 7),
+            ("a-fixture-name-canary", "client_certificate_missing", 999),
+        ],
         managed_devices: vec![("enrolled", 3), ("token_used", 1)],
         late_resets: 3,
         public_edge: vec![("service_unreachable", 2), ("sent_again", 9)],
@@ -327,6 +333,28 @@ fn m6c193_listener_pressure_and_turnover_are_scraped() {
         assert!(text.lines().any(|l| l == line), "missing {line}:\n{text}");
     }
     assert!(!text.contains("a-fixture-name-canary"), "{text}");
+}
+
+#[test]
+fn tls_refusal_metrics_are_opt_in_and_only_name_public_listeners() {
+    let text = rendered();
+    let family = "tunnel_relay_tls_handshakes_refused_total";
+    if cfg!(feature = "tls-refusal-diagnostics") {
+        assert!(text.contains(&format!("# TYPE {family} counter")));
+        let samples: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with(family))
+            .collect();
+        assert_eq!(
+            samples,
+            [
+                r#"tunnel_relay_tls_handshakes_refused_total{listener="device",reason="no_common_key_exchange"} 4"#,
+                r#"tunnel_relay_tls_handshakes_refused_total{listener="consumer",reason="peer_handshake_alert"} 7"#,
+            ]
+        );
+    } else {
+        assert!(!text.contains(family));
+    }
 }
 
 #[test]
@@ -633,6 +661,8 @@ fn m0_03_a_relay_without_membership_renders_no_membership_series() {
         body_zstd: Default::default(),
         body_zstd_outcomes: Default::default(),
         consumer_refusals: BTreeMap::new(),
+        #[cfg(feature = "tls-refusal-diagnostics")]
+        tls_refusals: Vec::new(),
         managed_devices: Vec::new(),
         late_resets: 0,
         public_edge: Vec::new(),

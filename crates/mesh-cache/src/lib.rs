@@ -5,7 +5,10 @@
 )]
 #![forbid(unsafe_code)]
 
+pub mod admission;
 pub mod budget;
+#[cfg(feature = "disk")]
+pub mod disk;
 pub mod expiry;
 #[cfg(feature = "tables")]
 pub mod flights;

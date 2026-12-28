@@ -1,0 +1,25 @@
+[package]
+name = "mesh-coordination"
+description = "Fenced leases, singleflight and expiring holder advertisements"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+redis = ["dep:redis-transport"]
+
+[dependencies]
+bytes = "1"
+redis-transport = { path = "../redis-transport", optional = true }
+tokio = { version = "1.47", default-features = false, features = ["macros", "rt", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+redis-transport = { path = "../redis-transport" }
+tokio = { version = "1.47", features = ["io-util", "net", "rt-multi-thread", "test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"

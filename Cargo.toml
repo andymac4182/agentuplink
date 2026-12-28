@@ -4,6 +4,7 @@ exclude = ["vendor/quinn-proto"]
 members = [
     "crates/mesh-cache",
     "crates/mesh-cache-distributed",
+    "crates/mesh-coordination",
     "crates/mesh-http",
     "crates/mesh-redis",
     "crates/mesh-transport",

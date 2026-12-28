@@ -1,20 +1,13 @@
 //! Task row M6-C154: the consumer listener's over-capacity refusals reach
-//! `/metrics` from a real over-limit connection.
+//! `/metrics` from a real over-limit connection. DEP-25 also checks that
+//! TLS refusals on both listeners reach only the opt-in series.
 //!
-//! The render of `tunnel_relay_listener_capacity_refusals_total{listener}` is
-//! tested from a synthetic snapshot in `src/metrics_tests.rs`.  This test
-//! closes the other half: a relay started the way `serve` starts it
-//! ([`ServeConfig::start`], so the listener limit comes from
-//! `listener_max_connections` in a parsed configuration), real TCP sockets and
-//! TLS 1.3 handshakes on its public consumer listener, and a scrape of the
-//! private metrics listener ([`RunningRelay::serve_metrics`]) over plain HTTP.
+//! Start through the same ServeFile path as the CLI, once with the setting
+//! omitted and once with quiet device TLS enabled. Consumer TLS stays buffered.
+//! Both listeners use real loopback sockets and a private HTTP scrape.
 //!
-//! The counter behind the series is process-wide and keyed by listener name.
-//! Isolation: this file is its own test binary, so its own process, and it
-//! holds exactly one test, so nothing else in the process serves a listener
-//! named `consumer` or `device`.  The assertion is still a before/after
-//! delta, not an absolute value, so a second test added here later would have
-//! to share the listener to disturb it.
+//! The counters are process-wide. Keep both runs in this one test binary's
+//! only test and carry the expected counts across relay shutdown.
 //!
 //! Every certificate and key is generated at test time; no Redis is used.
 
@@ -28,7 +21,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use tunnel_catalog::{ApprovedJwk, MemoryCatalog, OidcConfig, OidcVerifier};
-use tunnel_relay::{RelayOptions, ServeConfig};
+use tunnel_relay::{RelayOptions, ServeFile};
 
 const SERVER_NAME: &str = "localhost";
 const BUDGET: Duration = Duration::from_secs(10);
@@ -40,12 +33,12 @@ const REFUSALS: &str = "tunnel_relay_listener_capacity_refusals_total";
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// The serving configuration: only the listener limit differs from the
-/// defaults.  The paths are never opened; the test supplies the listeners and
-/// TLS configurations `serve` would have built from them.
-fn serve_config() -> ServeConfig {
-    ServeConfig::parse(&format!(
+/// The paths are never opened. The fixture supplies the sockets and TLS configs.
+fn serve_file(quiet: bool) -> ServeFile {
+    let setting = if quiet { "device_quiet_tls = true" } else { "" };
+    ServeFile::parse(&format!(
         r#"
+{setting}
 listener_max_connections = {LIMIT}
 oidc_issuer = "https://issuer.example.test/"
 oidc_audience = ["agent-tunnel"]
@@ -159,6 +152,14 @@ fn refusals(metrics: &str, listener: &str) -> TestResult<u64> {
 /// `tunnel_transport::fairness::ListenerPressure::record_refusal`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn over_limit_consumer_connections_are_counted_in_the_scraped_series() -> TestResult {
+    let mut expected = TlsCounts::default();
+    for quiet in [false, true] {
+        check_listener_mode(quiet, &mut expected).await?;
+    }
+    Ok(())
+}
+
+async fn check_listener_mode(quiet: bool, expected: &mut TlsCounts) -> TestResult {
     let (consumer_cert, consumer_key) = server_identity("M6-C154 consumer listener")?;
     let (device_cert, device_key) = server_identity("M6-C154 device listener")?;
     let device_ca = device_client_ca()?;
@@ -168,10 +169,10 @@ async fn over_limit_consumer_connections_are_counted_in_the_scraped_series() -> 
         consumer_key.as_bytes(),
         None,
     )?;
-    let device_tls = tunnel_transport::load_server_config_from_pem(
+    let device_tls = tunnel_transport::load_direct_device_server_config_from_pem(
         device_cert.as_bytes(),
         device_key.as_bytes(),
-        Some(device_ca.as_bytes()),
+        device_ca.as_bytes(),
     )?;
     let mut client_config = rustls::ClientConfig::builder_with_provider(
         rustls::crypto::aws_lc_rs::default_provider().into(),
@@ -187,16 +188,22 @@ async fn over_limit_consumer_connections_are_counted_in_the_scraped_series() -> 
     let consumer_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let consumer = consumer_listener.local_addr()?;
     let device_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let device = device_listener.local_addr()?;
     let metrics_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let metrics = metrics_listener.local_addr()?;
 
     let (verifier, token) = oidc();
-    let config = serve_config();
+    let file = serve_file(quiet);
+    assert_eq!(file.device_quiet_tls(), quiet);
     assert_eq!(
-        config.listener_options()?.consumer.capacity.max_connections,
+        file.config
+            .listener_options()?
+            .consumer
+            .capacity
+            .max_connections,
         LIMIT
     );
-    let running = config
+    let running = file
         .start(
             RelayOptions::new(verifier),
             Arc::new(MemoryCatalog::new()),
@@ -216,6 +223,7 @@ async fn over_limit_consumer_connections_are_counted_in_the_scraped_series() -> 
             if let (Ok(consumer), Ok(device)) =
                 (refusals(&before, "consumer"), refusals(&before, "device"))
             {
+                assert!(expected.matches(&before));
                 return TestResult::Ok((consumer, device));
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -223,6 +231,14 @@ async fn over_limit_consumer_connections_are_counted_in_the_scraped_series() -> 
     })
     .await
     .map_err(|_| "the listeners' series never appeared")??;
+
+    // With permits available the certificate alert adds only a TLS refusal.
+    let rejected = incompatible_client(&device_cert)?;
+    let normal = expected
+        .reject_consumer(consumer, rejected.clone(), metrics)
+        .await?;
+    assert_eq!(refusals(&normal, "consumer")?, consumer_before);
+    assert_eq!(refusals(&normal, "device")?, device_before);
 
     // A connection whose request carried a good token keeps its permit for
     // `listener_turnover_max_age_seconds` (10 s by default) without another
@@ -273,7 +289,35 @@ async fn over_limit_consumer_connections_are_counted_in_the_scraped_series() -> 
         "consumer refusals must not be counted against the device listener"
     );
 
+    // All three 503 responses followed successful TLS handshakes.
+    assert!(expected.matches(&after));
+
+    // Hold the permits until the failed handshake has been observed. The
+    // capacity counter advances on admission to the refusal path, before TLS.
+    let full = expected
+        .reject_consumer(consumer, rejected.clone(), metrics)
+        .await?;
+    assert_eq!(
+        refusals(&full, "consumer")?,
+        consumer_before + OVER_LIMIT + 1
+    );
+    assert_eq!(refusals(&full, "device")?, device_before);
     drop(held);
+
+    // Cross the log burst on the direct device listener in each mode.
+    let attempts = tunnel_transport::log_limit::DEFAULT_REFUSAL_LOG_BURST + 2;
+    timeout(BUDGET, async {
+        for _ in 0..attempts {
+            assert!(handshake(device, rejected.clone()).await.is_err());
+        }
+    })
+    .await?;
+    expected.device += attempts;
+    let final_scrape = expected.wait_for_scrape(metrics).await?;
+    assert_eq!(
+        refusals(&final_scrape, "consumer")?,
+        consumer_before + OVER_LIMIT + 1
+    );
     timeout(BUDGET, running.shutdown())
         .await
         .map_err(|_| "the relay did not shut down")??;
@@ -281,4 +325,94 @@ async fn over_limit_consumer_connections_are_counted_in_the_scraped_series() -> 
         .await
         .map_err(|_| "the metrics listener did not stop with the relay")???;
     Ok(())
+}
+
+const TLS_REFUSALS: &str = "tunnel_relay_tls_handshakes_refused_total";
+
+/// This client trusts only the device certificate. It sends the consumer
+/// an unknown-CA alert, but cannot negotiate a group with the device listener.
+fn incompatible_client(certificate: &str) -> TestResult<Arc<rustls::ClientConfig>> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+    Ok(Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider.into())
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_root_certificates(tunnel_transport::require_root_certificates(
+                certificate.as_bytes(),
+            )?)
+            .with_no_client_auth(),
+    ))
+}
+
+#[derive(Debug, Default)]
+struct TlsCounts {
+    consumer: u32,
+    device: u32,
+}
+
+impl TlsCounts {
+    fn matches(&self, text: &str) -> bool {
+        if !cfg!(feature = "tls-refusal-diagnostics") {
+            assert!(!text.contains(TLS_REFUSALS));
+            return true;
+        }
+        assert!(text.contains(&format!("# TYPE {TLS_REFUSALS} counter")));
+        let mut expected = Vec::new();
+        if self.consumer > 0 {
+            expected.push(format!(
+                r#"{TLS_REFUSALS}{{listener="consumer",reason="peer_refused_server_certificate_unknown_ca"}} {}"#,
+                self.consumer
+            ));
+        }
+        if self.device > 0 {
+            expected.push(format!(
+                r#"{TLS_REFUSALS}{{listener="device",reason="no_common_key_exchange"}} {}"#,
+                self.device
+            ));
+        }
+        let mut samples: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with(TLS_REFUSALS))
+            .collect();
+        samples.sort_unstable();
+        samples.into_iter().eq(expected.iter().map(String::as_str))
+    }
+
+    async fn reject_consumer(
+        &mut self,
+        consumer: SocketAddr,
+        client: Arc<rustls::ClientConfig>,
+        metrics: SocketAddr,
+    ) -> TestResult<String> {
+        let Err(error) = timeout(BUDGET, handshake(consumer, client)).await? else {
+            return Err("client trusted the unrelated consumer certificate".into());
+        };
+        // A TCP reset must not stand in for a certificate rejection when
+        // the default build has no TLS series to check.
+        assert!(matches!(
+            error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer
+            ))
+        ));
+        self.consumer += 1;
+        self.wait_for_scrape(metrics).await
+    }
+
+    async fn wait_for_scrape(&self, metrics: SocketAddr) -> TestResult<String> {
+        // A peer can finish before the relay has processed its alert.
+        timeout(Duration::from_secs(4), async {
+            loop {
+                let text = scrape(metrics).await?;
+                if self.matches(&text) {
+                    return TestResult::Ok(text);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| format!("private scrape did not reach {self:?}"))?
+    }
 }

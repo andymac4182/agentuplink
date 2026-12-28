@@ -3,6 +3,7 @@
 //! Choose a modest number of entries per bucket. Reads search one bucket,
 //! most recent insert first. A write only copies pointers in its bucket.
 //! Eviction is FIFO within the bucket. Hits never reorder the table.
+use crate::admission::{Reservation, TierBudget};
 use crate::store::{Hit, Store};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -12,26 +13,76 @@ use std::{
 };
 use tokio::time::Instant;
 
-struct Row {
+struct Row<C> {
     key: crate::key::ByteKey,
     hit: Hit,
+    // This is zero-sized for the default store, keeping its row layout and
+    // allocation cost unchanged. Admitted stores retain the owned charge for
+    // as long as any snapshot still references the row.
+    _charge: C,
 }
 
-impl Row {
+impl<C> Row<C> {
     fn len(&self) -> usize {
         self.key.len() + self.hit.value.len()
     }
 }
 
-type Rows = Vec<Arc<Row>>;
-#[derive(Default)]
-struct Snapshot {
+type Rows<C> = Vec<Arc<Row<C>>>;
+struct Snapshot<C> {
     // Explicit mutations and removal of a row fence previous fills.
     // Promotions that only add rows can merge with other pending reads.
     version: u64,
-    rows: Rows,
+    rows: Rows<C>,
 }
-type Bucket = ArcSwap<Snapshot>;
+impl<C> Default for Snapshot<C> {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            rows: Vec::new(),
+        }
+    }
+}
+type Bucket<C> = ArcSwap<Snapshot<C>>;
+
+/// Controls whether a memory store reserves shared tier capacity for rows.
+///
+/// This trait is public so the generic store type remains nameable, but it is
+/// intended for the built-in [`NoAdmission`] and [`BudgetAdmission`] modes.
+#[doc(hidden)]
+pub trait AdmissionMode: Send + Sync {
+    type Held: Send + Sync;
+    type Error: std::error::Error + From<MemoryError> + Send + Sync + 'static;
+
+    fn try_charge(&self, bytes: usize) -> Result<Self::Held, Self::Error>;
+}
+
+/// The default mode. Its row charge is zero-sized and performs no accounting.
+#[derive(Clone, Copy, Debug, Default)]
+#[doc(hidden)]
+pub struct NoAdmission;
+
+impl AdmissionMode for NoAdmission {
+    type Held = ();
+    type Error = MemoryError;
+
+    fn try_charge(&self, _bytes: usize) -> Result<Self::Held, Self::Error> {
+        Ok(())
+    }
+}
+
+/// Opt-in shared tier accounting for [`MemoryStore`].
+#[derive(Clone, Debug)]
+pub struct BudgetAdmission(Arc<TierBudget>);
+
+impl AdmissionMode for BudgetAdmission {
+    type Held = Reservation;
+    type Error = AdmittedMemoryError;
+
+    fn try_charge(&self, bytes: usize) -> Result<Self::Held, Self::Error> {
+        self.0.try_admit(bytes).ok_or(AdmittedMemoryError::Full)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryError {
@@ -50,24 +101,87 @@ impl fmt::Display for MemoryError {
 }
 impl std::error::Error for MemoryError {}
 
+/// A store using shared admission can reject a write even when its bucket
+/// would have room. Keep this distinction out of the original store API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmittedMemoryError {
+    Store(MemoryError),
+    Full,
+}
+
+impl From<MemoryError> for AdmittedMemoryError {
+    fn from(error: MemoryError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl fmt::Display for AdmittedMemoryError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store(error) => fmt::Display::fmt(error, out),
+            Self::Full => out.write_str("shared cache admission capacity is exhausted"),
+        }
+    }
+}
+
+impl std::error::Error for AdmittedMemoryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Store(error) => Some(error),
+            Self::Full => None,
+        }
+    }
+}
+
 /// Limits apply to published keys and values, independently of the entry
 /// limit. Caller-held values, overlapping writes and metadata are additional.
 /// Expired rows never match. They are reclaimed at the next write in that
 /// bucket, with no background task or per-hit expiry queue.
-pub struct MemoryStore {
-    buckets: Box<[Bucket]>,
+pub struct MemoryStore<A: AdmissionMode = NoAdmission> {
+    buckets: Box<[Bucket<A::Held>]>,
     hash: RandomState,
     entries: usize,
     bytes: usize,
+    admission: A,
 }
 
-impl MemoryStore {
+impl MemoryStore<NoAdmission> {
     /// The total payload limit is buckets times bytes_per_bucket.
     /// A key competes only with other keys hashing to the same bucket.
     pub fn new(
         buckets: usize,
         entries_per_bucket: usize,
         bytes_per_bucket: usize,
+    ) -> Result<Self, MemoryError> {
+        Self::with_mode(buckets, entries_per_bucket, bytes_per_bucket, NoAdmission)
+    }
+}
+
+impl MemoryStore<BudgetAdmission> {
+    /// Construct a memory store that shares global byte and entry admission
+    /// with other stores using the same budget. Rows keep their reservation
+    /// until the last immutable snapshot reference is dropped.
+    pub fn with_admission(
+        buckets: usize,
+        entries_per_bucket: usize,
+        bytes_per_bucket: usize,
+        budget: Arc<TierBudget>,
+    ) -> Result<Self, MemoryError> {
+        Self::with_mode(
+            buckets,
+            entries_per_bucket,
+            bytes_per_bucket,
+            BudgetAdmission(budget),
+        )
+    }
+}
+
+impl<A: AdmissionMode> MemoryStore<A> {
+    fn with_mode(
+        buckets: usize,
+        entries_per_bucket: usize,
+        bytes_per_bucket: usize,
+        admission: A,
     ) -> Result<Self, MemoryError> {
         if buckets == 0
             || entries_per_bucket == 0
@@ -88,15 +202,16 @@ impl MemoryStore {
             hash: RandomState::new(),
             entries: entries_per_bucket,
             bytes: bytes_per_bucket,
+            admission,
         })
     }
 
     #[inline]
-    fn bucket(&self, key: &[u8]) -> &Bucket {
+    fn bucket(&self, key: &[u8]) -> &Bucket<A::Held> {
         &self.buckets[self.hash.hash_one(key) as usize % self.buckets.len()]
     }
 
-    fn find(rows: &Rows, key: &[u8]) -> Option<Hit> {
+    fn find(rows: &Rows<A::Held>, key: &[u8]) -> Option<Hit> {
         let row = rows.iter().rev().find(|row| &*row.key == key)?;
         (row.hit.expires_at > Instant::now()).then(|| row.hit.clone())
     }
@@ -119,13 +234,46 @@ impl MemoryStore {
             .is_some_and(|n| n <= self.bytes)
     }
 
+    fn reserve_row(&self, key: &[u8], value_bytes: usize) -> Result<A::Held, A::Error> {
+        let bytes = key
+            .len()
+            .checked_add(value_bytes)
+            .ok_or(MemoryError::TooLarge)?;
+        if let Ok(charge) = self.admission.try_charge(bytes) {
+            return Ok(charge);
+        }
+        // Expired rows are lazily reclaimed on a write. Under a shared budget,
+        // reclaim them before giving up so one stale row cannot permanently
+        // block a later fill in this bucket.
+        self.reclaim_expired(key);
+        self.admission.try_charge(bytes)
+    }
+
+    fn reclaim_expired(&self, key: &[u8]) {
+        self.bucket(key).rcu(|old| {
+            let now = Instant::now();
+            if old.rows.iter().all(|row| row.hit.expires_at > now) {
+                return Arc::clone(old);
+            }
+            Arc::new(Snapshot {
+                version: old.version.saturating_add(1),
+                rows: old
+                    .rows
+                    .iter()
+                    .filter(|row| row.hit.expires_at > now)
+                    .cloned()
+                    .collect(),
+            })
+        });
+    }
+
     fn next(
         &self,
-        old: &Snapshot,
+        old: &Snapshot<A::Held>,
         key: &[u8],
-        add: Option<&Arc<Row>>,
+        add: Option<&Arc<Row<A::Held>>>,
         version: u64,
-    ) -> Arc<Snapshot> {
+    ) -> Arc<Snapshot<A::Held>> {
         let prior_version = old.version;
         let old = &old.rows;
         // Select the newest suffix that fits. Share existing records across
@@ -239,10 +387,15 @@ impl MemoryStore {
         // On counter exhaustion keep serving reads without repopulating.
         // No snapshot or byte buffer survives the await on behalf of a miss.
         if expires_at > now && version != u64::MAX && self.fits(key, &hit.value) {
+            // A miss still returns its observation when optional caching is
+            // full. Admission is attempted before allocating the cached row.
+            let Ok(charge) = self.reserve_row(key, hit.value.len()) else {
+                return Ok(Some(hit));
+            };
             // A row added during the wait supersedes the old observation,
             // even if its own TTL elapsed. A previously expired row may be
             // replaced here since removing or replacing it changes version.
-            let superseded = |snapshot: &Snapshot| {
+            let superseded = |snapshot: &Snapshot<A::Held>| {
                 snapshot.version != version
                     || (!expired_row_present
                         && snapshot.rows.iter().rev().any(|row| &*row.key == key))
@@ -261,6 +414,7 @@ impl MemoryStore {
                     },
                     expires_at,
                 },
+                _charge: charge,
             });
             // A new value for this key takes precedence. If the bucket stays
             // busy, return the observation without spending unbounded CPU on
@@ -278,36 +432,38 @@ impl MemoryStore {
     }
 }
 
-impl Store for MemoryStore {
-    type Error = MemoryError;
+impl<A: AdmissionMode> Store for MemoryStore<A> {
+    type Error = A::Error;
     const COMPACT_HITS: bool = true;
 
-    async fn get(&self, key: &[u8]) -> Result<Option<Hit>, MemoryError> {
+    async fn get(&self, key: &[u8]) -> Result<Option<Hit>, Self::Error> {
         Ok(self.lookup(key))
     }
-    async fn put(&self, key: &[u8], value: &[u8], ttl: Duration) -> Result<(), MemoryError> {
+    async fn put(&self, key: &[u8], value: &[u8], ttl: Duration) -> Result<(), Self::Error> {
         if ttl < Duration::from_millis(1) {
             self.remove(key);
             return Ok(());
         }
         if !self.fits(key, value) {
-            return Err(MemoryError::TooLarge);
+            return Err(MemoryError::TooLarge.into());
         }
         let expires_at = Instant::now()
             .checked_add(ttl)
             .ok_or(MemoryError::InvalidExpiry)?;
+        let charge = self.reserve_row(key, value.len())?;
         let row = Arc::new(Row {
             key: key.into(),
             hit: Hit {
                 value: Bytes::copy_from_slice(value),
                 expires_at,
             },
+            _charge: charge,
         });
         self.bucket(key)
             .rcu(|old| self.next(old, key, Some(&row), old.version.saturating_add(1)));
         Ok(())
     }
-    async fn invalidate(&self, key: &[u8]) -> Result<(), MemoryError> {
+    async fn invalidate(&self, key: &[u8]) -> Result<(), Self::Error> {
         self.remove(key);
         Ok(())
     }
@@ -319,6 +475,20 @@ mod tests {
     use tokio::time::advance;
 
     const AGE: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn default_row_charge_does_not_change_row_size() {
+        #[allow(dead_code)]
+        struct BeforeAdmission {
+            key: crate::key::ByteKey,
+            hit: Hit,
+        }
+
+        assert_eq!(
+            std::mem::size_of::<Row<()>>(),
+            std::mem::size_of::<BeforeAdmission>()
+        );
+    }
 
     fn observation(value: &'static [u8]) -> Result<Option<Hit>, ()> {
         Ok(Some(Hit {

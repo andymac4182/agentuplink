@@ -1427,6 +1427,84 @@ pub struct ServeConfig {
     pub listener_turnover_max_requests: u64,
 }
 
+/// A validated relay file, including the opt-in device listener setting.
+/// Keeping that setting separate preserves complete [`ServeConfig`] literals.
+#[derive(Debug)]
+pub struct ServeFile {
+    /// Base configuration for catalog, credential and other administrative use.
+    pub config: ServeConfig,
+    device_quiet_tls: bool,
+}
+
+impl ServeFile {
+    /// Parse the same file for validation, startup and administrative commands.
+    pub fn parse(input: &str) -> Result<Self, ConfigError> {
+        // Keep the original deserializer and error locations for existing files.
+        // On failure, extract only the extra top-level key from a parsed table.
+        let (config, device_quiet_tls) = match toml::from_str::<ServeConfig>(input) {
+            Ok(config) => (config, false),
+            Err(error) => {
+                let original = ConfigError::Toml(toml_error_summary(&error, input));
+                let Ok(mut fields) = toml::from_str::<toml::Table>(input) else {
+                    return Err(original);
+                };
+                let Some(value) = fields.remove("device_quiet_tls") else {
+                    return Err(original);
+                };
+                let quiet = value
+                    .as_bool()
+                    .ok_or(ConfigError::Invalid("device_quiet_tls must be a boolean"))?;
+                // Deserialize every other key through the original strict schema.
+                let config: ServeConfig = toml::Value::Table(fields)
+                    .try_into()
+                    .map_err(|error| ConfigError::Toml(toml_error_summary(&error, input)))?;
+                (config, quiet)
+            }
+        };
+        config.validate()?;
+        if device_quiet_tls && (config.embedded.is_some() || !config.has_own_listeners()) {
+            return Err(ConfigError::Invalid(
+                "device_quiet_tls requires the relay's own device listener",
+            ));
+        }
+        Ok(Self {
+            config,
+            device_quiet_tls,
+        })
+    }
+
+    /// Whether this file explicitly selects unbuffered TLS for the device listener.
+    #[must_use]
+    pub fn device_quiet_tls(&self) -> bool {
+        self.device_quiet_tls
+    }
+
+    /// Start the standalone relay with the file's device listener setting.
+    pub async fn start(
+        &self,
+        options: RelayOptions,
+        catalog: tunnel_catalog::SharedCatalog,
+        consumer_listener: TcpListener,
+        device_listener: TcpListener,
+        consumer_tls: Arc<rustls::ServerConfig>,
+        device_tls: Arc<rustls::ServerConfig>,
+    ) -> Result<crate::RunningRelay, crate::RelayError> {
+        self.config
+            .start_on(
+                options,
+                catalog,
+                crate::actor::PublicListeners::Sockets {
+                    consumer_listener,
+                    device_listener,
+                    consumer_tls,
+                    device_tls,
+                    device_quiet_tls: self.device_quiet_tls,
+                },
+            )
+            .await
+    }
+}
+
 /// The `[embedded]` table (task row E1-05).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -1945,11 +2023,16 @@ impl ServeConfig {
         Ok(zeroize::Zeroizing::new(url.to_owned()))
     }
 
+    /// Parse a configuration for the original buffered listener APIs. Use
+    /// [`ServeFile::parse`] for a file selecting the unbuffered device path.
     pub fn parse(input: &str) -> Result<Self, ConfigError> {
-        let config: Self = toml::from_str(input)
-            .map_err(|error| ConfigError::Toml(toml_error_summary(&error, input)))?;
-        config.validate()?;
-        Ok(config)
+        let file = ServeFile::parse(input)?;
+        if file.device_quiet_tls {
+            return Err(ConfigError::Invalid(
+                "device_quiet_tls requires ServeFile::parse and its listener startup methods",
+            ));
+        }
+        Ok(file.config)
     }
 
     /// Whether this relay serves consumers and devices on listeners of its
@@ -2446,6 +2529,26 @@ impl ServeConfig {
         consumer_tls: Arc<rustls::ServerConfig>,
         device_tls: Arc<rustls::ServerConfig>,
     ) -> Result<crate::RunningRelay, crate::RelayError> {
+        self.start_on(
+            options,
+            catalog,
+            crate::actor::PublicListeners::Sockets {
+                consumer_listener,
+                device_listener,
+                consumer_tls,
+                device_tls,
+                device_quiet_tls: false,
+            },
+        )
+        .await
+    }
+
+    async fn start_on(
+        &self,
+        options: RelayOptions,
+        catalog: tunnel_catalog::SharedCatalog,
+        listeners: crate::actor::PublicListeners,
+    ) -> Result<crate::RunningRelay, crate::RelayError> {
         if self.cluster.is_some() {
             return Err(crate::RelayError::Config(
                 "cluster configuration requires ServeConfig::start_with_peer after membership bootstrap"
@@ -2468,16 +2571,7 @@ impl ServeConfig {
         let listener_options = self
             .listener_options()
             .map_err(|error| crate::RelayError::Config(error.to_string()))?;
-        crate::Relay::start_with_listener_options(
-            options,
-            catalog,
-            consumer_listener,
-            device_listener,
-            consumer_tls,
-            device_tls,
-            listener_options,
-        )
-        .await
+        crate::Relay::start_inner(options, catalog, listeners, None, listener_options).await
     }
 
     /// Start a cluster-configured relay after the caller has completed the
@@ -2527,7 +2621,38 @@ impl ServeConfig {
         peer_runtime: Arc<crate::PeerRuntime>,
         listener_options: crate::ListenerSocketOptions,
     ) -> Result<crate::RunningRelay, crate::RelayError> {
-        let mut listener_options = listener_options;
+        self.start_on_with_peer(
+            options,
+            catalog,
+            crate::actor::PublicListeners::Sockets {
+                consumer_listener,
+                device_listener,
+                consumer_tls,
+                device_tls,
+                device_quiet_tls: false,
+            },
+            peer,
+            peer_runtime,
+            Some(listener_options),
+        )
+        .await
+    }
+
+    pub(crate) async fn start_on_with_peer(
+        &self,
+        options: RelayOptions,
+        catalog: tunnel_catalog::SharedCatalog,
+        listeners: crate::actor::PublicListeners,
+        peer: crate::PeerListenerConfig,
+        peer_runtime: Arc<crate::PeerRuntime>,
+        listener_options: Option<crate::ListenerSocketOptions>,
+    ) -> Result<crate::RunningRelay, crate::RelayError> {
+        let mut listener_options = match listener_options {
+            Some(options) => options,
+            None => self
+                .base_listener_options()
+                .map_err(|error| crate::RelayError::Config(error.to_string()))?,
+        };
         // The explicit-options path is used by cluster callers too. Only
         // the serving configuration chooses which proxy to trust.
         if self.cloudfront.is_none() && listener_options.cloudfront.is_some() {
@@ -2558,15 +2683,11 @@ impl ServeConfig {
         options.rotation = self.rotation.clone();
         options.device_follow_network = self.device_follow_network;
         options.cluster = self.cluster.clone();
-        crate::Relay::start_with_peer_and_listener_options(
+        crate::Relay::start_inner(
             options,
             catalog,
-            consumer_listener,
-            device_listener,
-            consumer_tls,
-            device_tls,
-            peer,
-            peer_runtime,
+            listeners,
+            Some((peer, peer_runtime)),
             listener_options,
         )
         .await
@@ -3249,6 +3370,67 @@ consumer_tls_private_key = "consumer-key.pem"
         ] {
             assert!(cluster(refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn device_quiet_tls_is_opt_in_and_only_for_the_device_listener() {
+        for (setting, enabled) in [
+            ("", false),
+            ("device_quiet_tls = false", false),
+            ("device_quiet_tls = true", true),
+        ] {
+            let input = format!("{setting}\n{}", valid_toml());
+            let file = ServeFile::parse(&input).unwrap();
+            assert_eq!(file.device_quiet_tls(), enabled);
+            // The legacy parse-and-start API cannot silently discard an opt-in.
+            assert_eq!(ServeConfig::parse(&input).is_err(), enabled);
+        }
+        for settings in [
+            "device_quiet_tls = 1",
+            "device_quiet_tls = true\ndevice_quiet_tls = false",
+            "device_quiet_tls = true\nunknown_option = true",
+        ] {
+            let input = format!("{settings}\n{}", valid_toml());
+            assert!(ServeFile::parse(&input).is_err());
+        }
+        let embedded = embedded_toml("relay_hostnames = [\"relay.example.test\"]");
+        let error = ServeFile::parse(&format!("device_quiet_tls = true\n{embedded}")).unwrap_err();
+        assert!(error.to_string().contains("device_quiet_tls"), "{error}");
+    }
+
+    #[cfg(feature = "public")]
+    #[test]
+    fn device_quiet_tls_requires_more_than_a_public_only_listener() {
+        let public = include_str!("../../../examples/public-relay.toml");
+        for setting in ["", "device_quiet_tls = false"] {
+            let input = format!("{setting}\n{public}");
+            let file = ServeFile::parse(&input).expect("public addresses only");
+            assert!(!file.config.has_own_listeners());
+            assert!(!file.device_quiet_tls());
+            ServeConfig::parse(&input).expect("buffered configuration");
+        }
+        let input = format!("device_quiet_tls = true\n{public}");
+        let error = ServeFile::parse(&input).unwrap_err();
+        assert!(
+            error.to_string().contains("device_quiet_tls requires"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn device_quiet_tls_keeps_cluster_settings_and_strict_validation() {
+        let input = format!("device_quiet_tls = true\n{}", valid_cluster_toml());
+        let file = ServeFile::parse(&input).expect("cluster with device listeners");
+        assert!(file.device_quiet_tls());
+        assert_eq!(file.config.node_id, "relay-a");
+        assert_eq!(file.config.cluster.unwrap().deployment_id, "deployment-a");
+
+        let limits = format!("max_devices = 0\n{input}");
+        assert!(ServeFile::parse(&limits).is_err());
+        let unknown = format!("{input}\nunknown_option = \"fixture-value\"");
+        let error = ServeFile::parse(&unknown).unwrap_err().to_string();
+        assert!(error.contains("unknown field"), "{error}");
+        assert!(!error.contains("fixture-value"));
     }
 
     #[test]

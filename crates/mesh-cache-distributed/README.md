@@ -42,6 +42,84 @@ Reads use one EVAL round trip for the remaining expiry and a bounded range in th
 
 `maintenance::run` consumes bounded queues owned by the application. It drains ready hints in FIFO batches without waiting to fill a batch. Placement concurrency is capped. A separate heartbeat can proceed while placements or advertisements wait. Place a byte reservation in the work item to bound memory until the transfer ends. A handler should advertise a replica only after its own write succeeds.
 
+## Read-through engine
+
+`Engine::new` takes a memory store, a disk or shared store, an origin and
+a `PeerBackend` supplied by the application. A verified lookup checks memory,
+disk, eligible peers and finally the origin. The optional `disk` feature
+re-exports [`DiskStore`](../mesh-cache/README.md#filesystem-store).
+A missing or corrupt disk entry can be filled from another tier. Use
+immutable, versioned keys and validate every returned value against trusted
+metadata. Plain `get` omits that check.
+
+The peer scheduler rotates eligible readers, backs off failed peers and
+uses observed latencies to decide when to hedge. It may read beyond the
+preferred replicas. Writes target at most the configured replication factor
+in stable rendezvous order. Discovery must return a bounded list of
+authorized peers with stable IDs. A separate peer deadline leaves time for
+the origin.
+
+Start the returned maintenance worker on the Tokio runtime. It writes a
+replica before advertising it and refreshes the hint until expiry. Queue
+capacity, per-value bytes, placement concurrency and renewals are bounded.
+A full queue drops best-effort work. `prefetch_verified` reads at most
+`prefetch_limit` keys sequentially with a key-aware verifier.
+
+### Coordinated fills
+
+Enable `coordination` for the [lease adapter](src/coordination.rs). Use a
+dedicated namespace per tenant and object format. The example uses separate
+in-memory stores so it runs without a filesystem or network. To coordinate
+across processes, also enable `redis` and pass a
+[`RedisBackend`](../mesh-coordination/README.md) built on a Redis lane.
+
+```rust
+# #[cfg(feature = "coordination")]
+# mod example {
+use mesh_cache_distributed::{
+    MemoryStore, Store, coordination::CacheCoordinator,
+    engine::{Engine, EngineConfig, PeerBackend},
+};
+use mesh_coordination::InMemoryBackend;
+use std::{sync::Arc, time::Duration};
+
+async fn read<P: PeerBackend>(peers: P) -> Result<(), Box<dyn std::error::Error>> {
+    let tier = || MemoryStore::new(16, 16, 64 * 1024);
+    let origin = tier()?;
+    origin.put(b"image/v3", b"thumbnail", Duration::from_secs(10)).await?;
+    let backend = Arc::new(InMemoryBackend::new(1024)?);
+    let (engine, maintenance) =
+        Engine::new(EngineConfig::default(), tier()?, tier()?, origin, peers)?;
+    let engine = engine.with_coordinator(CacheCoordinator::new(backend, "project-a"));
+    let worker = tokio::spawn(maintenance.run());
+    let hit = engine.get_verified(b"image/v3", |v| v == b"thumbnail").await?;
+    assert!(hit.is_some());
+    drop(engine);
+    worker.await?;
+    Ok(())
+}
+# }
+```
+
+The owner renews during the origin read. It atomically publishes the
+verified bytes and releases the lease before replicating them. Followers
+can reuse a publication for its remaining lifetime. The adapter caps
+publication lifetime at 30 seconds and accepts values up to 64 KiB.
+An unknown mutation outcome may have committed. The engine surfaces it
+without retrying the origin. A cancelled owner stops renewing and the
+lease expires.
+
+### Large objects
+
+Use [`stream::verify_to_stage`](src/stream.rs) with an object-delimited
+reader, a private staging writer and an incremental integrity check. This
+path uses a transfer buffer of at most 32 KiB. It checks the maximum size,
+declared length, EOF, digest and flush under one deadline. Each speculative
+read must have its own stage that discards its contents on drop. Promote
+only the verified winner. The [peer race tests](tests/stream.rs) show the
+cancellation and rejection paths. For larger coordinated transfers, publish
+a small application-owned manifest and validate the staged object against it.
+
 ## Checks
 
 ```sh

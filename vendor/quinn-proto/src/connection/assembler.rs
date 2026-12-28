@@ -385,6 +385,38 @@ mod test {
     use assert_matches::assert_matches;
 
     #[test]
+    #[ignore = "manual QUIC layout report"]
+    fn idle_quic_layout() {
+        use crate::connection::PacketSpace;
+        use crate::connection::tests::{layout, slots};
+
+        layout::<Assembler>();
+        layout::<Buffer>();
+        for count in [1, 64] {
+            println!("fixture packet_space fragments={count}");
+            let mut space = PacketSpace::new(crate::Instant::now());
+            let rx = &mut space.crypto_stream;
+            let tx = &mut space.pending.crypto;
+            for offset in 0..count {
+                let data = Bytes::from_static(b"x");
+                rx.insert(offset, data.clone(), 1).unwrap();
+                tx.push_back(crate::frame::Crypto { offset, data });
+            }
+            slots("crypto_rx_filled", rx.data.len(), rx.data.capacity());
+            slots("crypto_tx_filled", tx.len(), tx.capacity());
+            for offset in 0..count {
+                assert_eq!(rx.read(1, true).unwrap().offset, offset);
+                assert_eq!(tx.pop_front().unwrap().offset, offset);
+            }
+            assert!(rx.data.is_empty() && tx.is_empty());
+            slots("crypto_rx_drained", rx.data.len(), rx.data.capacity());
+            slots("crypto_tx_drained", tx.len(), tx.capacity());
+            rx.reinit();
+            slots("rx_reinitialized", rx.data.len(), rx.data.capacity());
+        }
+    }
+
+    #[test]
     fn assemble_ordered() {
         let mut x = Assembler::new();
         assert_matches!(next(&mut x, 32), None);

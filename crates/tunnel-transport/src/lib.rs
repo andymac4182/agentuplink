@@ -14,6 +14,8 @@ mod peer;
 mod peer_identity;
 mod peer_probe;
 mod peer_silence;
+mod quiet_tls;
+pub use quiet_tls::{QuietTlsStream, TlsAcceptor as DeviceTlsAcceptor, TlsStream};
 pub use tunnel_identity::pem;
 mod room;
 mod server;
@@ -46,12 +48,14 @@ pub use peer_probe::{
 };
 pub use peer_silence::PeerSilence;
 pub use room::{ConnectionStanding, MAX_WAITING};
+#[cfg(feature = "tls-refusal-diagnostics")]
+pub use server::refusals::tls_refusals;
 pub use server::{
     ACCEPT_ERROR_BACKOFF, AcceptedSocketDiagnostics, AcceptedSocketOptions, AuthenticatedH2,
     CONNECTION_LIMIT_BODY, CONNECTION_LIMIT_RETRY_AFTER_MS, DEFAULT_HANDSHAKE_TIMEOUT,
     DEFAULT_HTTP1_HEADER_READ_TIMEOUT, DEFAULT_MAX_CONCURRENT_HANDSHAKES,
     DEFAULT_MAX_HTTP1_HEADERS, DEFAULT_MAX_HTTP2_HEADER_LIST_BYTES, DEFAULT_MAX_HTTP2_STREAMS,
-    DEFAULT_PRE_REQUEST_TIMEOUT, DEFAULT_REFUSAL_MARGIN, DEFAULT_REFUSAL_TIMEOUT,
+    DEFAULT_PRE_REQUEST_TIMEOUT, DEFAULT_REFUSAL_MARGIN, DEFAULT_REFUSAL_TIMEOUT, DeviceH2,
     Http2RequestWindow, ListenerCapacity, ListenerTimeouts, MAX_LISTENER_CONNECTIONS,
     MAX_REFUSAL_BODY_BYTES, MAX_REFUSAL_MARGIN, ServeIoOptions, TransportError, VerifiedOrigin,
     accept_error_backoff, listen, log_tls_refusal, serve, serve_io, serve_io_with_options,

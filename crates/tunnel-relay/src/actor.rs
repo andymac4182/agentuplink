@@ -26432,6 +26432,7 @@ pub(crate) enum PublicListeners {
         device_listener: TcpListener,
         consumer_tls: Arc<rustls::ServerConfig>,
         device_tls: Arc<rustls::ServerConfig>,
+        device_quiet_tls: bool,
     },
     /// No listener: the host serves [`EmbeddedIngress`].
     Embedded(EmbeddedOptions),
@@ -26851,6 +26852,7 @@ impl Relay {
                 device_listener,
                 consumer_tls,
                 device_tls,
+                device_quiet_tls: false,
             },
             None,
             ListenerSocketOptions::default(),
@@ -26877,6 +26879,7 @@ impl Relay {
                 device_listener,
                 consumer_tls,
                 device_tls,
+                device_quiet_tls: false,
             },
             None,
             listener_options,
@@ -26940,6 +26943,7 @@ impl Relay {
                 device_listener,
                 consumer_tls,
                 device_tls,
+                device_quiet_tls: false,
             },
             Some((peer, peer_runtime)),
             listener_options,
@@ -26968,7 +26972,7 @@ impl Relay {
         .await
     }
 
-    async fn start_inner(
+    pub(crate) async fn start_inner(
         options: RelayOptions,
         catalog: SharedCatalog,
         listeners: PublicListeners,
@@ -27313,6 +27317,7 @@ impl Relay {
                 device_listener,
                 consumer_tls,
                 device_tls,
+                device_quiet_tls,
             } => {
                 let consumer_cancel = cancel.child_token();
                 let device_cancel = cancel.child_token();
@@ -27344,23 +27349,25 @@ impl Relay {
                 let stop_masque = stop_devices.clone();
                 let device_task =
                     spawn_transport_listener(cancel.clone(), handle.fault.clone(), async move {
+                        let acceptor =
+                            tunnel_transport::DeviceTlsAcceptor::new(device_tls, device_quiet_tls);
                         if let Some(origin) = listener_options.cloudfront {
-                            return tunnel_transport::serve_with_pinned_origin(
-                                device_listener,
-                                http::cloudfront::with_cloudfront_viewer(
-                                    device_router,
-                                    origin.viewer,
-                                ),
-                                device_tls,
-                                device_cancel,
-                                device_socket_options,
-                                origin.pins,
-                            )
-                            .await;
+                            return acceptor
+                                .serve_with_pinned_origin(
+                                    device_listener,
+                                    http::cloudfront::with_cloudfront_viewer(
+                                        device_router,
+                                        origin.viewer,
+                                    ),
+                                    device_cancel,
+                                    device_socket_options,
+                                    origin.pins,
+                                )
+                                .await;
                         }
                         let h2 = masque_server.as_ref().map(|_| {
                             let handler = masque_handler.clone();
-                            let serve: tunnel_transport::AuthenticatedH2 =
+                            let serve: tunnel_transport::DeviceH2 =
                                 Arc::new(move |io, identity, place| {
                                     let handler = handler.clone();
                                     Box::pin(async move {
@@ -27376,10 +27383,9 @@ impl Relay {
                                 });
                             serve
                         });
-                        let tcp = tunnel_transport::serve_with_authenticated_h2(
+                        let tcp = acceptor.serve_with_authenticated_h2(
                             device_listener,
                             device_router,
-                            device_tls,
                             device_cancel.clone(),
                             device_socket_options,
                             h2,

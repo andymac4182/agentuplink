@@ -9,6 +9,13 @@ use crate::{
     crypto,
 };
 
+#[cfg(feature = "compact-quic-events")]
+mod queued;
+#[cfg(feature = "compact-quic-events")]
+pub(crate) use queued::QueuedDatagram;
+#[cfg(test)]
+mod queue_tests;
+
 /// Decodes a QUIC packet's invariant header
 ///
 /// Due to packet number encryption, it is impossible to fully decode a header
@@ -21,7 +28,7 @@ use crate::{
 /// across QUIC versions), which gives us the destination CID and allows us
 /// to inspect the version and packet type (which depends on the version).
 /// This information allows us to fully decode and decrypt the packet.
-#[cfg_attr(test, derive(Clone))]
+#[cfg_attr(test, derive(Clone, Eq, PartialEq))]
 #[derive(Debug)]
 pub struct PartialDecode {
     plain_header: ProtectedHeader,
@@ -502,6 +509,7 @@ impl PartialEncode {
 }
 
 /// Plain packet header
+#[cfg_attr(test, derive(Eq, PartialEq))]
 #[derive(Clone, Debug)]
 pub enum ProtectedHeader {
     /// An Initial packet header
@@ -654,6 +662,7 @@ impl ProtectedHeader {
 }
 
 /// Header of an Initial packet, before decryption
+#[cfg_attr(test, derive(Eq, PartialEq))]
 #[derive(Clone, Debug)]
 pub struct ProtectedInitialHeader {
     /// Destination Connection ID

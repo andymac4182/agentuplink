@@ -576,6 +576,35 @@ mod tests {
     use crate::udp::tests::{Breaking, End, breaking};
 
     #[test]
+    #[ignore = "manual QUIC layout report"]
+    fn idle_quic_layout() {
+        use crate::tests::{layout, output_layout};
+
+        println!(
+            "tunnel-masque {}-{} debug_assertions={} compact={}",
+            std::env::consts::ARCH,
+            std::env::consts::OS,
+            cfg!(debug_assertions),
+            cfg!(feature = "compact-quic-events"),
+        );
+        layout::<quinn_proto::Connection>();
+        layout::<quinn_proto::ConnectionEvent>();
+        layout::<quinn::Connection>();
+        layout::<h3_quinn::Connection>();
+        layout::<h3::quic::StreamId>();
+        layout::<h3::SharedState>();
+        layout::<h3::connection::ConnectionInner<h3_quinn::Connection, Bytes>>();
+        layout::<Driver>();
+        // The inner connection future, excluding the outer cancellation task.
+        output_layout(
+            |(incoming, came, second, local, profile, occupied, handler)| {
+                let setup = Box::pin(set_up(incoming, came, second, local, profile, occupied));
+                connection(setup, handler)
+            },
+        );
+    }
+
+    #[test]
     fn one_sender_leaves_places_to_others() {
         let mut room = Room::new(8);
         let sender = |last: u16| IpAddr::from([0x2001, 0xdb8, 0, last, 0, 0, 0, last]);

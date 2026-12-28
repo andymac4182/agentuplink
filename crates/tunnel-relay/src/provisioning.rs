@@ -469,7 +469,7 @@ fn validated_exit_node_group_id(profile: &str, value: &str) -> Result<String, Pr
 /// so the dry run refuses what the write could not serve.
 ///
 /// `served_profiles` is the relay configuration's `[http_forward] profiles`,
-/// which `ServeConfig::parse` has already restricted to pinned profiles.
+/// which `ServeFile::parse` has already restricted to pinned profiles.
 pub(crate) fn service_capabilities(
     service: &ServiceSection,
     service_operations: &BTreeSet<String>,
@@ -1015,7 +1015,7 @@ fn plan_provisioning_inner(
 }
 
 pub(crate) fn load_config(path: &Path) -> Result<ServeConfig, Box<dyn Error>> {
-    Ok(ServeConfig::parse(&fs::read_to_string(path)?)?)
+    Ok(crate::ServeFile::parse(&fs::read_to_string(path)?)?.config)
 }
 
 pub(crate) fn tls_material(config: &ServeConfig) -> RedisTlsMaterialPaths {

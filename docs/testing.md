@@ -299,7 +299,7 @@ cargo run --locked -p tunnel-exit-node -- config check --config examples/m1-clie
 cargo run --locked -p tunnel-relay -- check-serve-config --config examples/m1-relay.toml
 ```
 
-Each checked-in example must be validated by the parser that actually loads it, not by a parser that merely accepts a similar shape. `examples/m1-relay.toml` is the relay's serving document, so only `check-serve-config --config PATH` — which constructs the same `ServeConfig` as `serve --config PATH` — is evidence for it. The executable/package is `tunnel-exit-node` and its Rust library import is `tunnel_exit_node`; `tunnel_core` holds the shared rotation settings and is not an alias for another executable. The CI workflow expands `examples/*-relay.toml` and dry-runs every match, and `crates/tunnel-relay/tests/example_configs.rs` plus `crates/tunnel-exit-node/tests/example_configs.rs` walk the examples directory and fail on any file not classified with its parser, so a newly added example cannot escape coverage. Keep a serving example's filename matching that glob.
+Each checked-in example must be validated by the parser that actually loads it, not by a parser that merely accepts a similar shape. `examples/m1-relay.toml` is the relay's serving document, so only `check-serve-config --config PATH` — which parses the same `ServeFile` as `serve --config PATH` — is evidence for it. The executable/package is `tunnel-exit-node` and its Rust library import is `tunnel_exit_node`; `tunnel_core` holds the shared rotation settings and is not an alias for another executable. The CI workflow expands `examples/*-relay.toml` and dry-runs every match, and `crates/tunnel-relay/tests/example_configs.rs` plus `crates/tunnel-exit-node/tests/example_configs.rs` walk the examples directory and fail on any file not classified with its parser, so a newly added example cannot escape coverage. Keep a serving example's filename matching that glob.
 
 Both validation commands are read-only: they open no socket, contact no Redis authority, and read no credential, key or JWKS material. `check-serve-config` exits 0 when the configuration is valid and 1 with a redacted field-level reason on stderr when it is not; validating the referenced credential material stays in `serve`'s own startup.
 
@@ -636,6 +636,49 @@ fixture_trial true
 cargo clean --offline --locked
 test ! -e "$CARGO_TARGET_DIR"
 ```
+## HTTP/2 device router lifetime
+
+AU-IDLE-H2-01 adds the optional `h2-release-router` feature to
+`tunnel-transport` and forwards it from `tunnel-relay`. A listener that makes
+room for new connections layers `ConnectionStanding` onto a private copy of
+the routes. After device authentication and selection of the HTTP/2 callback,
+that connection bypasses Axum. The trial drops its private router before
+invoking the callback. The listener still owns the standing guard.
+
+The [listener tests](../crates/tunnel-transport/tests/m6_listener_room.rs)
+cover the original typed callback and the relay's device callback with both
+buffered and quiet TLS. Each test uses two loopback dials, one listener slot
+and two refusal slots. Each callback checks the verified device role,
+negotiated protocol and route copies. With the default build the copies
+stay live through pending callbacks. With the feature the count must return
+to the shared router's baseline before each callback starts. Admission
+returns the first slot while the connection stays open. Cancellation must
+return the same slot from the second callback and leave no extra routes.
+
+Run both modes serially using the same worktree target.
+
+```bash
+(
+  set -eu
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+  check_h2_router_lifetime() {
+    cargo +1.100.1 test --offline --locked -j 1 -p tunnel-transport \
+      --test m6_listener_room "$@" -- --test-threads=1
+    cargo +1.100.1 clippy --offline --locked -j 1 -p tunnel-transport \
+      --lib --test m6_listener_room "$@" -- -D warnings
+  }
+  check_h2_router_lifetime
+  check_h2_router_lifetime --features h2-release-router
+)
+```
+
+At merge `bde2f2ee` on macOS arm64, `m6_listener_room` passed 4 of 4 tests
+and strict Clippy in both the default and `h2-release-router` builds. The
+lifetime check measures no bytes. Compare fresh relay processes at 500 and 2,000 idle HTTP/2 exits,
+two sockets each, with identical listener capacity, TLS mode and allocator.
+For each TLS mode alternate default and opt-in in both orders. Report empty and total relay
+RSS and bytes per additional ready exit. Keep the
+[device acceptance checks](#direct-device-transport-checks) open until rerun.
 
 ## Direct device transport checks
 
@@ -671,6 +714,250 @@ must receive only its own responses. The fault gate runs seven injections
 through HTTP/2 over TCP. The last gate requires three real five-minute
 rotations on each of the two MASQUE carriers while checking echo responses
 and socket counts. Run the WebSocket M2 suite separately.
+
+### Opt-in idle TLS on device TCP sockets (AU-IDLE-01)
+
+The top-level relay setting `device_quiet_tls = true` selects rustls's
+unbuffered interface on the device TCP listener. Omission and `false` use
+`tokio_rustls`. Consumer HTTPS, QUIC and private peers keep their existing
+paths. A relay without its own device listener rejects the opt-in.
+
+The [send tests](../crates/tunnel-transport/src/quiet_tls_send_tests.rs)
+use an in-memory handshake, then explicit polls of a transport with one write
+waker. Exercise both poll orders, cancellation and replacement, reader-driven
+completion, a blocked flush, and a cancelled shutdown. Compare the exact
+bytes after every short send and the message received by the peer. A zero
+write or error after a prefix must persist through the next writer poll.
+A successful buffered write alone says nothing about delivery.
+
+Park the reader before writing the first two bytes. Drop the writer with
+or without a pending flush. Restore capacity and wake the transport once.
+The reader must be woken before any further poll and finish the same record
+exactly once. Separately, put one valid record before a one-shot socket
+reset. The caller must receive all plaintext, including any buffered tail,
+then the reset exactly once.
+
+For AU-IDLE-05, interrupt a write after two bytes. A flush or a surviving
+reader must send only the remaining ciphertext. The scripts also interrupt
+the underlying read, flush, shutdown and handshake. Require one wake per
+waiting task and a return to the executor between interrupted attempts.
+After eight scheduled retries in one direction without progress, the ninth
+interruption must reach the caller. Retrying the established stream must
+still use the same cursor. A real socket wait or progress resets the count.
+A synchronous source of one-byte fragments must yield after 32 reads in a
+single poll and eventually deliver one intact record.
+
+Run the two original regressions first, then all [quiet TLS unit tests](../crates/tunnel-transport/src/quiet_tls_tests.rs).
+The transport tests need neither Redis nor a relay process. Record results in
+[the idle tracker](tasks.md#idle-connections-on-the-relay).
+
+```sh
+cargo test --locked -j 1 -p tunnel-transport --lib -- --test-threads=1 parked_reader_drains plaintext_precedes
+cargo test --locked -j 1 -p tunnel-transport --lib quiet_tls::tests::send:: -- --test-threads=1
+cargo test --locked -j 1 -p tunnel-transport --lib quiet_tls:: -- --test-threads=1
+```
+
+The [HTTP/2 handoff fixture](../crates/tunnel-transport/tests/quiet_tls_listener.rs)
+uses a complete `AcceptedSocketOptions` literal and the original
+`AuthenticatedH2` parameter type, `tokio_rustls::server::TlsStream<StartStream>`.
+On loopback it checks the device identity and negotiated `h2` ALPN. The
+separate `DeviceTlsAcceptor` entry point hands `DeviceH2` a buffered stream
+for `false` and an unbuffered stream for `true`. The [pinned origin
+fixture](../crates/tunnel-transport/tests/origin_pinning.rs) also checks the
+HTTP/1.1 response and origin marker with each TLS implementation.
+
+```sh
+cargo test --locked -j 1 -p tunnel-transport --test quiet_tls_listener -- --test-threads=1
+cargo test --locked -j 1 -p tunnel-transport --test quiet_tls_listener --test origin_pinning -- --test-threads=1
+cargo clippy --locked -j 1 -p tunnel-transport --all-targets -- -D warnings
+```
+
+Use the [combined listener checks](quiet-tls-refusals.md) for AU-IDLE-08
+and DEP-25. Run the buffered and quiet cases with diagnostics enabled and
+repeat the default listener and metrics checks without the feature.
+
+The `serve` and `check-serve-config` commands both use
+[`ServeFile::parse`](../crates/tunnel-relay/src/config.rs). Library callers
+opting in must keep the returned file through `.start()` or `.start_cluster()`.
+Its `.config` is the original `ServeConfig` for administrative use. Existing
+`ServeConfig` starts use buffered TLS. Its parser accepts an omitted or false
+key and rejects true with guidance to use `ServeFile`. Reloading Redis
+transport settings does not switch the device listener.
+
+When relay checks resume, verify both valid modes, strict parsing, redacted
+errors and rejection on a listenerless relay. Compile the complete
+[cluster literal](../crates/tunnel-test-harness/src/production_cluster.rs)
+and fleet preparation with the `fleet` feature. The typed cluster harness
+uses buffered TLS, so run opt-in acceptance through `serve` with an explicit
+file for both standalone and cluster startup.
+
+```sh
+cargo test --locked -j 1 -p tunnel-relay --lib -- --test-threads=1 device_quiet_tls_ serve_toml_errors
+cargo test --locked -j 1 -p tunnel-relay --test example_configs check_serve_config -- --test-threads=1
+cargo check --locked -j 1 -p tunnel-test-harness --all-targets --features fleet
+cargo clippy --locked -j 1 -p tunnel-relay -p tunnel-test-harness --all-targets --features tunnel-test-harness/fleet -- -D warnings
+```
+
+The handoff covers TLS negotiation through the callback. Full relay sessions,
+HTTP/2 frames and rotation still need separate acceptance. Repeat the
+locked workspace checks, M1, M2, MASQUE and M7 acceptance with dedicated
+loopback Redis. Record which runs actually enable the setting. Include
+WebSocket and HTTP/2 device traffic, refusal, close, rotation and stalled
+writes on both settings. Keep resident memory measurements separate.
+
+### Compact QUIC events
+
+[AU-QUIC-EVENTS-01](tasks.md#switchyard-connection-and-adapter-checks) is an
+off-by-default [local Quinn patch](../vendor/quinn-proto/UPSTREAM_PATCH.md#compact-connection-events-au-quic-events-01).
+The relay flag affects all uses of this Quinn in the build. Keep the load
+generator fixed and compile the two relay binaries in separate invocations.
+
+**Standalone evidence.** On macOS 27.0 arm64 with Rust 1.100.1, a small
+fixture compiled the invariant decoder, event types and queue conversions
+with both locked `bytes` versions (vendor 1.12.1, workspace 1.12.2). The
+vendor source at `d7223d51` matched the parent of `65ce20bb`. The same
+inputs gave these sizes and additional allocations. Each allocation column
+shows count and requested bytes beyond decoding the same packet on main.
+
+| Storage | Event size / alignment (B) | PartialDecode (B) | 32 event slots (B) | Short | Single long | Coalesced |
+|---|---:|---:|---:|---:|---:|---:|
+| Default | 208 / 8 | 120 | 6,656 | 0 / 0 | 0 / 0 | 0 / 0 |
+| Source change `65ce20bb` | 128 / 8 | 64 | 4,096 | 0 / 0 | 1 / 80 | 2 / 112 |
+| `compact-quic-events` | 112 / 8 | 120 | 3,584 | 0 / 0 | 1 / 80 | 1 / 112 |
+
+The coalesced input already needed one 40-byte allocation to split a fresh
+buffer in all three builds. The source change also allocated 80 bytes
+before rejecting a truncated long packet. Both current builds rejected
+it without allocating. All [four layout and round-trip tests](../vendor/quinn-proto/src/packet/queue_tests.rs)
+and the isolated allocator test passed in the fixture for each flag and
+`bytes` version (vendor tree `50ab994b6231`). They check cursor position,
+buffer identity, all header forms, coalescing, metadata, release on delivery
+and discard. Replacing the compact layout with a 120-byte version, flipping
+the spin bit, copying a buffer, losing the tail and adding a temporary
+allocation each failed its intended check. Full Quinn tests, workspace
+lint and tests, networking acceptance and RSS measurements remain open.
+
+Quinn 0.11.12 wraps the event with close and rebind alternatives. A model
+of that wrapper had the same stride. Tokio 1.54.2 uses 32 slots per block
+on 64-bit targets, plus four words of bookkeeping. At the modelled stride,
+32 slots save **3,072 bytes of event storage**. Empty blocks can be reused
+or reclaimed. A live coalesced event with its box costs 224 bytes before allocator
+overhead, 16 more than the inline event. Neither number predicts RSS.
+The public `DatagramEvent` is a separate return value. Its `Incoming`
+variant still dominated at 376 bytes in the fixture. Compact 64-bit
+builds expect Clippy's variant-size warning here to keep that public
+variant unchanged.
+
+**Bounded follow-up.** Run from a clean checkout on a disposable local
+Linux host with cached dependencies and TLS-enabled Redis. Use one private
+target for all commands. The vendor crate is excluded from workspace tests.
+The [queue checks](../scripts/check-quic-event-allocations.sh) run layout
+and round-trip tests first so Cargo creates the target and its cache tag.
+They link the existing System allocator counters only into the isolated
+allocation test processes.
+The two dependency trees should differ only by `compact-quic-events`.
+
+```bash
+set -euo pipefail
+mkdir -p work
+trial=$(mktemp -d "$PWD/work/quic-$(date -u +%Y%m%dT%H%M%SZ)-$$-XXXXXXXX")
+export TMPDIR="$trial" CARGO_TARGET_DIR="$trial/target" CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true
+stamp="run=${trial##*/} head=$(git rev-parse HEAD)"
+rustc +1.100.1 -vV
+cargo +1.100.1 fmt --all -- --check
+cargo +1.100.1 tree --locked -p tunnel-relay -e features -i quinn-proto --depth 1
+cargo +1.100.1 tree --locked -p tunnel-relay -e features -i quinn-proto --depth 1 --features compact-quic-events
+bash scripts/check-quic-event-allocations.sh
+for f in rustls-aws-lc-rs rustls-aws-lc-rs,compact-quic-events; do
+  opts=(--locked --manifest-path vendor/quinn-proto/Cargo.toml --no-default-features --features "$f")
+  cargo +1.100.1 test "${opts[@]}" --lib -- --test-threads=1 --nocapture \
+    packet::tests::header_encoding tests::lifecycle \
+    tests::version_negotiate_client tests::token::stateless_retry \
+    tests::pending_incoming_survives_server_config_change tests::zero_rtt_incoming_buffer_size
+  cargo +1.100.1 clippy "${opts[@]}" --all-targets -- -D warnings
+done
+```
+
+**Idle RSS trial, still pending.** Use the same shell and host. Each
+[fixture](../scripts/relay-fleet.py) starts fresh local processes, including
+a disposable Redis. Use only H3 over loopback, without fault injection,
+rotation overlap or application calls. Keep host load and allocator fixed.
+
+```bash
+cargo +1.100.1 build --release --locked -p tunnel-test-harness --features fleet --example relay_fleet
+cargo +1.100.1 build --release --locked -p tunnel-relay
+cp "$CARGO_TARGET_DIR/release/tunnel-relay" "$trial/A"
+cargo +1.100.1 build --release --locked -p tunnel-relay --features compact-quic-events
+cp "$CARGO_TARGET_DIR/release/tunnel-relay" "$trial/B"
+for sample in A1 B1 B2 A2; do
+  {
+    echo "$stamp sample=$sample"
+    timeout -k 10s 150s python3 -I -B scripts/relay-fleet.py \
+      --relay "$trial/${sample%?}" --program "$CARGO_TARGET_DIR/release/examples/relay_fleet" \
+      --h3 512 --steps 0.25,1 --rate 32 --relay-cores 2 --idle 15
+    echo "$stamp sample=$sample"
+  } > "$trial/$sample.log"
+done
+```
+
+Require both stamps. In the two `idle` records, `exits.h3`, `exits.ready` and
+`exits.connects` must agree at 128 then 512, with zero `lost`, `exits.losses`
+and `exits.ended`. These count sessions. Each uses the standard control and
+data pair. Compare each run's `relay_mib` samples as `1024 × (MiB at 512 − MiB at 128) / 384` KiB per exit. Report both
+paired differences, idle CPU and join time. The script rounds RSS to MiB,
+so small or inconsistent differences are inconclusive. Keep peak RSS
+separate. After reviewing the samples and finishing all checks, run
+`cargo +1.100.1 clean --locked --target-dir "$CARGO_TARGET_DIR"` and remove
+only this trial's directory. The [workspace](#current-bootstrap-checks),
+[device](#direct-device-transport-checks), M1, M2 and [M7](#repeatable-m7-harness-commands)
+gates still apply before integration.
+
+#### Idle QUIC layout reports
+
+Run from the workspace root with cached dependencies and
+`CARGO_TARGET_DIR` set to the absolute path of this worktree's private target.
+Expect **four Quinn protocol tests and two MASQUE tests per mode**. A zero
+match is inconclusive. No listener, Redis or allocator hook is needed.
+At merge `bde2f2ee` those twelve tests passed on macOS arm64. MASQUE strict
+Clippy passed in both modes. Vendor `quinn-proto` Clippy with `-D warnings`
+failed on the workspace `Mutex` disallow.
+
+```bash
+(
+  set -eu
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:?set the private worktree target}"
+  export CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true
+  git rev-parse HEAD
+  run_idle_quic_layout() {
+    cargo +1.100.1 test --locked --lib "$@" -- \
+      idle_quic_layout --ignored --nocapture --test-threads=1
+    cargo +1.100.1 clippy --locked --lib --tests "$@" -- -D warnings
+  }
+  proto=(--manifest-path vendor/quinn-proto/Cargo.toml --no-default-features)
+  run_idle_quic_layout "${proto[@]}" --features rustls-aws-lc-rs
+  run_idle_quic_layout -p tunnel-masque
+  run_idle_quic_layout "${proto[@]}" --features rustls-aws-lc-rs,compact-quic-events
+  run_idle_quic_layout -p tunnel-masque --features compact-quic-events
+)
+```
+
+- `layout` reports inline size and alignment in bytes. Nested rows overlap.
+  Cross-check `Connection` and `ConnectionEvent` in quinn-proto 0.11.19's
+  own tests (`bytes` 1.12.1) and as a workspace dependency (`bytes` 1.12.2).
+  Compare Linux and macOS separately. Adding `--release` to both Cargo lines
+  still builds a test harness and can change future layouts.
+- `fixture` reports lengths and capacities before stream opening and for
+  one or 64 synthetic one-byte fragments before and after drain. The
+  assembler reset is a separate reuse case. These slot counts describe
+  synthetic collections. The fixture never performs a handshake.
+  `event_data_only` covers just 32 protocol events. Quinn 0.11.12's outer
+  event stride remains modelled. No live Tokio block count follows from it.
+- H3's `ConnectionInner` is visible. Quinn's `Connection` is a handle to
+  private runtime state. The MASQUE connection, read and write futures
+  exclude the enclosing task and scheduler. The reports cover the reader
+  adapter and omit the anonymous writer adapter. Heap allocations, block
+  reuse and two-socket relay RSS including fixed overhead require separate
+  observations.
 
 ## TCP slow-start checks
 

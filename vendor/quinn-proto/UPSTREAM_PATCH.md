@@ -156,3 +156,32 @@ overlap, a gap below the count, and retry after an invalid switch.
 `poll_transmit` frees the caller's send buffer when it finds nothing to send
 and nothing is in flight. quinn keeps that buffer for the life of a connection
 at ten datagrams, 13 KB, so an idle one held it for nothing.
+
+## Compact connection events (AU-QUIC-EVENTS-01)
+
+This local experiment is **off by default**. The upstream crate, revision
+and archive digest are recorded above. Inspect the separate Agent Uplink
+change with
+`git diff 1dc99ff4178880b47cb7b457557877eda4c07b0c 65ce20bb736d8b00cef2a6083595a7243aa97ea2 -- vendor/quinn-proto`.
+It boxed non-short headers during partial decoding and boxed any datagram
+remainder separately. This implementation takes only the storage idea.
+
+`tunnel-relay/compact-quic-events` forwards through `tunnel-masque` to
+`quinn-proto/compact-quic-events`. Cargo unifies this feature for the patched
+Quinn used by both device and private HTTP/3 in the same build. Compile the
+control and experimental relays separately. No wire setting or matching
+remote build is needed.
+
+Only a datagram routed to an existing connection is packed. Short headers
+keep the spin bit and destination ID inline. A single long header gets one
+box. A coalesced datagram puts its first header and remaining `BytesMut`
+handle together in one box. The cursor and bytes move intact. Unpacking
+restores the original input to the same receive logic. Pending admissions
+drain directly to that logic. Initial admission, rejected packets before
+routing and subsequent packet decoding do not pay for queue storage.
+`PartialDecode`, `ProtectedHeader`, `Incoming` and all public signatures
+stay as before. The public `DatagramEvent::NewConnection` stays inline.
+
+When updating Quinn, check the wrapper and channel block size again. Run
+the [layout, allocation and delivery tests](../../docs/testing.md#compact-quic-events)
+in both builds. Measure idle relay RSS independently.
