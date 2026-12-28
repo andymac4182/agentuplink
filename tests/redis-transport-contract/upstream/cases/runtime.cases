@@ -1,0 +1,97 @@
+[redis/src/aio/connection.rs]
+103 | transaction::conflict | = | Explicit compare and commit, including stale-read abort.
+190 203 | runtime::settings | = | Compile a Send and Sync assertion for the shareable connection. No monitor, push or manager type.
+
+[redis/src/aio/connection_manager.rs]
+172 178 700 736 | - runtime::unsupported_modes | = | No connection manager, subscription sink or callback for push messages.
+253 | - | = | No token-refreshing managed connection or external credential provider.
+796 802 808 814 820 826 | - runtime::settings | = | No forwarding of optional buffers, concurrency or backpressure through a reconnect manager. Direct lane limits checked separately.
+836 848 860 | - runtime::settings | = | No lazy constructor, deferred socket establishment or manager config validation.
+
+[redis/src/aio/multiplexed_connection.rs]
+1090 1108 1130 1763 | - runtime::unsupported_modes | = | No subscription registration, removal or tracked pattern set.
+1206 1211 1226 1233 | runtime::settings | = | Check each client's concrete defaults and custom bounds. Twin rejects zero, transport normalizes zero counts to one. No unlimited mode.
+1216 | - runtime::oversized_group | = | No partial-permit vector. Verify refusal before dispatch above the configured group bound.
+1292 | runtime::batch_bound | = | With two one-command batches in flight, no third request before one response.
+1330 | - runtime::batch_bound | = | Neither accepts a per-call skip-concurrency flag.
+1364 1446 | runtime::group_bound | = | A batch of three occupies the only flight until all replies. A cancelled waiter cannot consume the next slot.
+1406 | - runtime::oversized_group | = | No partial permit allocation. Oversize groups must fail without committing a prefix.
+1525 | runtime::big_duplex probe/duplex | = | Three simultaneous 4 KiB requests and replies in a 256-byte pipe while each peer write blocks further reads. Also exercise the original smaller pipes.
+1616 | runtime::unanswered runtime::split_timeout | = | Successive unanswered requests reach the peer and time out. The physical slot stays charged until the late reply, then is reusable.
+1711 1729 1745 | - | = | No reauthentication actor retrying refreshed credentials after timeout or refusal.
+1839 | - wire::refuses_resp3 | = | Cannot consume subscription pushes. Unexpected RESP3 in a reply retires the lane.
+
+[redis/src/client.rs]
+294 300 | - runtime::unsupported_modes | = | No async push handler or push queue.
+435 | - | = | No Entra ID provider builder.
+746 753 760 767 774 781 | runtime::settings runtime::batch_bound | = | Actual default and custom queue depth, batch concurrency and byte boundary. No unbounded sentinel or FramedWrite setting.
+
+[redis/src/connection.rs]
+2285 | - runtime::unsupported_modes | = | No conversion to a PubSub connection.
+2530 | transaction::conflict | = | Caller-managed watched update and retry only after null EXEC.
+
+[redis/tests/test_basic.rs]
+256 | - runtime::unsupported_modes | = | RESP3 tracking invalidations cannot be interleaved with replies. Check rejection and subsequent PING only.
+1958 2020 2043 2109 | - runtime::unsupported_modes | = | No subscribed receive mode, message timeout, subscribed PING or multi-channel delivery.
+2126 2178 2236 2251 2267 2284 2313 | - runtime::unsupported_modes | = | No unsubscribe bookkeeping, concurrent delivery, unread-message draining or scoped subscription.
+2699 | runtime::closed probe/idle_eof | = | Confirm loss after stopping the disposable server, then fail repeat operations on the same lane.
+4170 4201 | runtime::split_timeout probe/abandon_middle | = | Three caller timeouts at different byte offsets, then successful reads after the late response. No blocking call on shared lanes.
+4267 | runtime::cut_write probe/request_cut probe/failed_flush probe/silent_after_slow_write | = | Nonempty prefix, silence deadline and retired connection. The next SET cannot become the missing tail. Neither emits disconnect pushes.
+4330 4362 | - runtime::split_timeout runtime::unsupported_modes | = | No RESP3 push after timeout or subscription refusal. Check normal timed-out slot drainage separately.
+4560 4565 4600 4605 4643 4648 4705 4710 4717 | - runtime::unsupported_modes | = | No RESP3 channel or pattern acknowledgement counting, partial unsubscribe or early rejection path.
+4733 | - runtime::byte_status wire::malformed_element_is_terminal | = | The upstream parse failure is invalid UTF-8 in a status, which is bytes here. Real framing errors close the lane.
+5716 5761 5783 | - runtime::unsupported_modes runtime::closed | = | No push manager, disconnect event or raw subscription delivery.
+5984 | - runtime::empty | runtime::empty | Twin refuses empty command lists and zero fields locally. A transport request always has a name field, even for a server-rejected empty string.
+
+[redis/tests/test_async.rs]
+35 | - | = | redis-rs test-runner panic forwarding for spawned runtimes is outside either client.
+80 | - runtime::cancelled_rejection group::middle_failure | = | No no-response switch. An abandoned request still consumes its own error and leaves the next response usable.
+105 | - runtime::split_timeout | = | Neither client disables all timeouts. Finite per-request deadlines also work under paused Tokio time.
+159 | runtime::settings | = | A 16 MiB grouping threshold allows a normal SET and GET. No FramedWrite API.
+390 849 | runtime::closed | = | Observe socket loss and repeat calls on a clone. Also kill a specific fixture connection on transport. Twin cannot send CLIENT KILL.
+442 | - runtime::unsupported_modes | = | No tracking push stream. Test refusal and continued lane use.
+779 | runtime::split_timeout runtime::unanswered | = | A response deadline bounds the wait even when the peer stays open. No BLPOP on the shared lane.
+925 | scan::options | - | A 20-key prefix match completes and returns all keys. No Twin scan.
+968 990 1071 1092 1112 1155 1176 1199 1209 1239 | - runtime::unsupported_modes | = | No split PubSub sink or stream, subscribed PING, drop-triggered unsubscribe or concurrent delivery semantics.
+1303 1354 1418 | - runtime::unsupported_modes | = | No multiplexed PubSub API or RESP3 negotiation.
+1434 1456 | - runtime::closed runtime::unsupported_modes | = | No disconnect push sender or resubscription manager.
+1593 1598 1624 1629 1670 1675 1710 1715 1722 | - runtime::unsupported_modes | = | No dedicated PubSub acknowledgement loop for multi, partial, empty or refused operations.
+1759 1764 1769 1774 1779 1785 1791 1797 1806 | - runtime::unsupported_modes | = | No multiplexed subscription acknowledgements or message demultiplexer.
+1849 1857 1865 1873 1881 1892 1904 1916 | - runtime::unsupported_modes | = | No managed subscription state to remove or restore.
+1957 2005 2033 2074 | - runtime::dropped_handles runtime::closed | = | No eager reconnect after delay, manager shutdown or push callback on replacement.
+2117 | runtime::dropped_handles | = | With no receivers and a stalled reply the underlying socket must close within the watchdog bound.
+2154 | - runtime::unsupported_modes | = | Neither client supports a MONITOR event stream.
+2248 2311 | - runtime::closed wire::refuses_resp3 | = | No RESP3 manager notifications or exactly-once disconnect push.
+2334 | - runtime::empty | runtime::empty | Twin rejects zero fields or commands. Transport requires a verb, with an empty verb distinct from a missing field.
+2505 2521 2554 2591 2645 2664 | - runtime::closed runtime::settings | = | No clonable deferred reconnect manager, error retry policy or lazy push registration.
+
+[redis/src/aio/pubsub.rs]
+383 400 417 434 | - runtime::unsupported_modes | = | No split-sink subscribe or unsubscribe by channel or pattern.
+504 521 538 554 | - runtime::unsupported_modes | = | No dedicated subscription connection.
+[redis/src/subscription_tracker.rs]
+355 385 422 442 460 604 | - | = | No subscription sets, owner grouping, shard resubscribe or implicit unsubscribe targets.
+523 582 | - wire::refuses_resp3 | = | No parsing subscription confirmations from push values.
+[redis/src/commands/mod.rs]
+3547 | - runtime::unsupported_modes | = | No subscribe callback loop or callback-driven break.
+[redis/src/lib.rs]
+254 276 416 432 | - runtime::unsupported_modes | = | No RESP3 push sender, RESP2 subscription or split PubSub API.
+[redis/examples/async-resp2-pub-sub.rs]
+main | - runtime::unsupported_modes | = | No RESP2 subscription connection or message stream.
+[redis/examples/async-resp3-pub-sub.rs]
+main | - runtime::unsupported_modes | = | No RESP3 push sender or subscribed multiplexing.
+[redis/examples/async-connection-loss.rs]
+main | runtime::closed | = | Connection failure on a shared handle. Reconnection is the caller's job.
+[redis/examples/latency-aware-routing.rs]
+main | - | = | No per-node latency map or cluster replica preference.
+[redis/examples/async-await.rs]
+main | strings::ordered_keys binary_round_trip | = | Ordered async MGET of two values written as bytes.
+[redis/examples/async-multiplexed.rs]
+main | group::concurrent_pairs | = | Verify 100 independent result pairs.
+[redis/examples/async-scan.rs]
+main | scan::custom_decoding collections::object_details | - | Flush in an owned process and check sorted complete SCAN results on fresh data. Neither command is available to Twin.
+[redis/examples/async-typed.rs]
+main | runtime::simple_commands | = | Read a string, increment by 1 and 3 and delete another key. Only transport supports TYPE and list reversal.
+[redis/examples/typed.rs]
+main | runtime::simple_commands | = | Scalar reads, increment and delete counts. Only transport also checks string type and LPUSH order.
+[redis/examples/basic.rs]
+main | transaction::conflict runtime::simple_commands scan::values | transaction::conflict | Watched increment. Only transport can inspect collection limits and scan 1,000 set members. No insecure TLS switch.

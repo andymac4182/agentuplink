@@ -6,11 +6,17 @@ rust-version = "1.95"
 publish = false
 
 [features]
+upstream = ["tokio/net"]
 transport = ["dep:transport"]
 
 [dependencies]
 transport = { package = "redis-transport", path = "../../crates/redis-transport", optional = true }
 fixture = { package = "redis-twin", path = "../../crates/redis-twin" }
 tokio = { version = "=1.54.2", features = ["io-util", "time", "macros", "rt", "sync", "test-util"] }
+
+[[test]]
+name = "upstream"
+path = "tests/upstream/main.rs"
+required-features = ["upstream"]
 
 [workspace]
