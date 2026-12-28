@@ -2081,6 +2081,84 @@ async fn confirm_forwarded_admission(fixture: &mut HttpFixture, sent: tunnel_pro
 
 #[tokio::test(flavor = "current_thread")]
 async fn failed_forwarded_admission_delivery_attributes_expiry_before_opened() {
+    check_failed_forwarded_delivery(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failed_forwarded_delivery_after_a_rotation_hold_preserves_expiry() {
+    check_failed_forwarded_delivery(true).await;
+}
+
+/// Drive the scheduled freeze and both candidate close proofs without
+/// sending unrelated rotation controls to the OPEN observer below.
+async fn admit_after_rotation_hold(fixture: &mut HttpFixture, command: super::Command) {
+    use tunnel_protocol::{
+        rotation::{ClosureEvidence, RecoveryReason, RotationPhase, RotationSide},
+        rotation_control::{RotationAttemptIdentity, StreamRoster},
+    };
+
+    let scope = fixture.key.scope();
+    let attempt = RotationAttemptIdentity::new(
+        fixture.key.session_id.clone(),
+        fixture.key.epoch,
+        fixture.actor.sessions[&scope].owner_id(),
+        "admission-hold",
+        GENERATION,
+        GENERATION + 1,
+        fixture.carrier.connection_id.clone(),
+        "admission-candidate",
+    );
+    let mut rotation = super::stream_identity_tests::test_rotation_runtime(0, attempt.clone(), 100);
+    rotation.state.prepare(attempt.clone(), 0).unwrap();
+    rotation.state.candidate_ready(&attempt, 1).unwrap();
+    rotation
+        .state
+        .quiesce(&attempt, StreamRoster::new("empty", vec![]), 2)
+        .unwrap();
+    let previous = fixture
+        .actor
+        .sessions
+        .get_mut(&scope)
+        .unwrap()
+        .rotation
+        .replace(rotation);
+    fixture.actor.handle(command).await;
+    assert_eq!(fixture.actor.freeze_hold.snapshot().currently_held, 1);
+    assert!(fixture.control_rx.is_empty());
+    assert!(fixture.actor.sessions[&scope].streams.is_empty());
+
+    let slot = &mut fixture.actor.sessions.get_mut(&scope).unwrap().rotation;
+    let state = &mut slot.as_mut().unwrap().state;
+    state
+        .abort(&attempt, 3, RecoveryReason::CandidateTransportLost)
+        .unwrap();
+    for side in [RotationSide::Owner, RotationSide::Connector] {
+        state
+            .aborted(
+                &attempt,
+                side,
+                ClosureEvidence::closed(attempt.new_connection_id.clone()),
+                4,
+            )
+            .unwrap();
+    }
+    assert_eq!(state.phase(), RotationPhase::Active);
+    *slot = previous;
+    fixture
+        .actor
+        .service_held_scope(&scope, tokio::time::Instant::now());
+    let hold = fixture.actor.freeze_hold.snapshot();
+    assert_eq!(
+        (
+            hold.currently_held,
+            hold.released_on_abort,
+            hold.admitted_after_hold
+        ),
+        (0, 1, 1)
+    );
+}
+
+async fn check_failed_forwarded_delivery(held: bool) {
     use crate::membership_runtime::PeerInvalidationReason::{MembershipRevoked, TrustExpired};
     use std::task::{Context, Wake, Waker};
 
@@ -2131,7 +2209,11 @@ async fn failed_forwarded_admission_delivery_attributes_expiry_before_opened() {
                     .poll_recv(&mut Context::from_waker(&waker))
                     .is_pending()
             );
-            fixture.actor.handle(command).await;
+            if held {
+                admit_after_rotation_hold(&mut fixture, command).await;
+            } else {
+                fixture.actor.handle(command).await;
+            }
             assert!(
                 CANCEL.take().is_none(),
                 "OPEN did not wake the control receiver"
