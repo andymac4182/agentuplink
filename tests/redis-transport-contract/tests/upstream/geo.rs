@@ -15,6 +15,7 @@ fn coordinate(value: &Value, lon: f64, lat: f64) {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn locations() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -40,9 +41,11 @@ async fn locations() {
     assert_eq!(multiple.len(), 2);
     assert_eq!(multiple[0], single[0]);
     coordinate(&multiple[1], 153.4, -28.);
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn radius() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -109,4 +112,5 @@ async fn radius() {
         assert_eq!(row[2], Int(hash));
         coordinate(&row[3], lon, lat);
     }
+    server.close().unwrap();
 }

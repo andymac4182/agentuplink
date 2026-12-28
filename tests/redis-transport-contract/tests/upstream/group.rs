@@ -1,6 +1,7 @@
 use super::*;
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn ordered_updates() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -54,6 +55,7 @@ async fn ordered_updates() {
     let values: Vec<_> = (0..100).map(|i| bulk(format!("v{i}"))).collect();
     assert_eq!(pipeline(&lane, &reads).await.unwrap(), values);
     assert_eq!(run(&lane, "GET k99").await, bulk("v99"));
+    server.close().unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -110,6 +112,7 @@ async fn hundred_reads() {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn reuse() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -137,9 +140,11 @@ async fn reuse() {
         pipeline(&lane, &requests).await.unwrap(),
         [ok(), Array(vec![Bulk(None), bulk("45")])]
     );
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn middle_failure() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -185,6 +190,7 @@ async fn middle_failure() {
         );
         assert_eq!(run(&lane, "SMEMBERS members").await, Array(vec![bulk("x")]));
     }
+    server.close().unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -203,6 +209,7 @@ async fn crossslot_error() {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn concurrent_pairs() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -223,11 +230,13 @@ async fn concurrent_pairs() {
         });
     }
     assert_eq!(callers.join_all().await.len(), 100);
+    server.close().unwrap();
 }
 
 // A single primary still enforces the slot boundary. Observe both server
 // errors exactly where they occurred. Neither client splits or resubmits.
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn direct_slots() {
     let server = Redis::single_node().await;
     let lane = server.lane().await;
@@ -259,4 +268,5 @@ async fn direct_slots() {
     }
     assert_eq!(run(&lane, "GET {red}one").await, bulk("first"));
     assert_eq!(run(&lane, "GET {red}two").await, bulk("second"));
+    server.close().unwrap();
 }

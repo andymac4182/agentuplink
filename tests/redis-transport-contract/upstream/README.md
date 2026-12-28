@@ -15,10 +15,11 @@ tree delta. Both manifests and notices are unchanged.
 The [source record](../../../docs/sources.md#redis-client-test-reference-2026-12-27)
 includes the manifest and both notice checksums.
 
-**Verification hold.** The last complete run was at `5513f5d9`. Run
-only static inventory checks and focused offline tests on this branch
-until the companion fixture changes are combined. The live commands
-below include ignored tests that require that integration.
+**Verification hold.** The last complete run was at `5513f5d9`. The
+supervised fixture and contract tests are now combined. Wait for a new
+independent review before running any live or ignored test or either
+`--run` audit. Use the [bounded offline checks and live plan](../../../docs/testing.md#redis-contract-fixture-review)
+for this integration.
 
 ### Repeat the focused offline checks
 
@@ -28,25 +29,40 @@ during the hold. Cargo's `--offline` option alone only controls dependency
 access. It does not prevent a test from starting a server.
 
 ```sh
-export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0
+export RUSTUP_TOOLCHAIN=1.100.1 CARGO_NET_OFFLINE=true
+export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=1
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-M=tests/redis-transport-contract
-cargo test --offline --locked -p redis-transport --lib -- request::tests reply::tests --test-threads=1
-cargo test --offline --locked -p redis-twin --lib -- wire::tests pool::tests --test-threads=1
+M=tests/redis-transport-contract/Cargo.toml
+timeout -k 5s 60s cargo test --offline --locked -j 1 -p redis-transport --lib -- --test-threads=1 request::tests reply::tests
+timeout -k 5s 60s cargo test --offline --locked -j 1 -p redis-twin --lib -- --test-threads=1 wire::tests pool::tests
 for features in upstream upstream,transport; do
-  cargo test --offline --locked --manifest-path "$M/Cargo.toml" --features "$features" --test upstream -- \
-    --test-threads=1 --exact runtime::unsupported_modes runtime::configured_batches \
-    runtime::batch_bound runtime::batch_byte_boundary runtime::dropped_handles \
-    runtime::drop_during_drain runtime::abandoned_watchdog runtime::final_handle_watchdog \
-    runtime::cancelled_rejection transaction::cancellation::retained_pool types::retained \
-    wire::incomplete_at_cap wire::pipeline_at_cap wire::numeric_line_limit wire::length_forms \
-    wire::padded_lengths wire::alignment::empty_array_depth wire::alignment::nested_loading \
-    wire::alignment::nested_loading_at_eof wire::alignment::malformed_after_dispatch \
-    wire::generated_round_trips wire::completed_error_once commands::shared_expire_and_single_error \
-    group::hundred_reads
+  timeout -k 5s 60s cargo test --offline --locked -j 1 --manifest-path "$M" \
+    --features "$features" --test upstream -- --test-threads=1 --exact \
+    bloom::untyped commands::shared_expire_and_single_error group::crossslot_error \
+    group::hundred_reads runtime::abandoned_watchdog runtime::batch_bound \
+    runtime::batch_byte_boundary runtime::big_duplex runtime::byte_status \
+    runtime::cancelled_rejection runtime::configured_batches runtime::cut_write \
+    runtime::drop_during_drain runtime::dropped_handles runtime::excluded_verbs \
+    runtime::final_handle_watchdog runtime::group_bound runtime::oversized_group \
+    runtime::split_timeout runtime::unanswered runtime::unsupported_modes scripts::packed \
+    search::vector::distinct_schemas server::disposable::child_identity_is_unambiguous \
+    server::disposable::fixture_controls_its_own_addresses_and_storage \
+    server::disposable::identity_reply_has_a_byte_limit_and_one_deadline \
+    setup::auth_answers setup::guarded_login setup::stalled_setup setup::urls \
+    streams::claims::legacy streams::retention::status_shapes \
+    transaction::cancellation::retained_pool types::integer_projection types::retained \
+    wire::absent_codes wire::aggregate_boundaries wire::alignment::empty_array_depth \
+    wire::alignment::malformed_after_dispatch wire::alignment::nested_loading \
+    wire::alignment::nested_loading_at_eof wire::completed_error_once \
+    wire::drain::heterogeneous wire::drain::reuse wire::error_boundaries \
+    wire::error_codes_are_answers wire::every_chunk_and_mixed_errors \
+    wire::generated_round_trips wire::incomplete_at_cap wire::incomplete_bulk_at_eof \
+    wire::length_forms wire::long_line_limit wire::malformed_element_is_terminal \
+    wire::nested_error_and_nulls wire::numeric_line_limit wire::packed_arguments \
+    wire::padded_integer_budget wire::padded_lengths wire::pipeline_at_cap \
+    wire::refuses_resp3 wire::signed_integers wire::truncated_or_clean_end \
+    wire::wide_arrays
 done
-cargo test --offline --locked --manifest-path "$M/Cargo.toml" --features upstream,transport \
-  --test upstream -- --test-threads=1 --exact search::vector::distinct_schemas
 ```
 
 The full mapping audit deliberately rejects these filtered results.
@@ -170,7 +186,8 @@ copyright notice with copies or substantial portions of that subdirectory.
 
 ## Opt-in local checks
 
-The new integration target is disabled by default. Run it using a current
+**After independent review only.** The integration target is disabled by
+default and live cases also require opting into ignored tests. Use a current
 `redis-server` on PATH. The [fixture](../tests/upstream/server.rs) starts a
 fresh instance for each live test, bound to 127.0.0.1 with persistence off.
 It never takes a Redis URL. Scripted replies use in-memory duplex streams
@@ -183,6 +200,16 @@ Only tests that need a module load it. A missing required module fails
 that run. There are no downloads. For slot checks, a single isolated
 node binds a second loopback port for its bus. It has no peers.
 
+The [supervisor](../../../crates/redis-transport/tests/support/disposable.rs)
+checks the child before and after each TCP dial. Every control socket,
+lane and lease must prove the PID and pinned run ID on its own stream.
+The same rule applies to a fresh factory connection after a lost lease.
+If the default account is off, login precedes the identity check. The
+restricted worker keeps its `-info -select` rules and proves identity
+before switching users. TLS uses the already checked raw connection.
+A replica targets a reserved loopback bridge backed by verified primary
+connections. Tests check the result of closing each fixture.
+
 A separate control socket can set up data that a client cannot create,
 or observe the effects of an operation. For example, it can configure
 stream deduplication before Twin issues XADD, or subscribe before the
@@ -192,10 +219,13 @@ client count in the mapping. Neither client exposes a subscription API.
 ```sh
 M=tests/redis-transport-contract/Cargo.toml
 export REDIS_CONTRACT_MODULES=/opt/homebrew/lib/redis/modules
-export CARGO_BUILD_JOBS=1
-cargo test --locked --manifest-path "$M" --test upstream --features upstream -- --test-threads=1
-cargo test --locked --manifest-path "$M" --test upstream --features upstream,transport -- --test-threads=1
-cargo test --locked -p redis-transport -- --include-ignored --test-threads=1
+export RUSTUP_TOOLCHAIN=1.100.1 CARGO_NET_OFFLINE=true
+export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=1
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+for features in upstream upstream,transport; do
+  timeout -k 5s 180s cargo test --offline --locked -j 1 --manifest-path "$M" --test upstream --features "$features" -- --include-ignored --test-threads=1
+done
+timeout -k 5s 180s cargo test --offline --locked -j 1 -p redis-transport -- --include-ignored --test-threads=1
 ```
 
 These standalone commands omit the 24 raw inputs. The complete audit uses
@@ -285,8 +315,11 @@ five local parser checks and rejects linking them to a source row.
 The [batch checks](../tests/upstream/runtime.rs) separate queue depth,
 concurrent batches and batch bytes. They construct both lanes with a
 queue depth of 100 and a 16 MiB batching target. Transport accepts
-128 batches, while Twin accepts 16 and rejects 17 and 128. A GET proves
-dispatch for accepted configurations. These settings differ from
+128 batches, while Twin accepts 16 and rejects 17 and 128. For the
+`runtime::configured_batches` decisions a single GET proves configuration
+acceptance and dispatch only. It cannot establish simultaneous occupancy.
+Transport defaults to two batches. Twin starts at two and can grow to
+eight by default. These settings differ from
 redis-rs's optional per-command permits. With one batch in flight and
 a 40-byte target, two queued GETs totalling 40 bytes can leave together.
 At 41 bytes the second waits for the first answer.
@@ -326,6 +359,7 @@ does not establish server acceptance or measure elapsed time.
 
 Use the scratch directory from the inventory step and the module path
 from the local checks. Run these commands at the repository root.
+Both `--run` invocations remain on hold pending independent review.
 
 ```sh
 M=tests/redis-transport-contract
@@ -350,6 +384,15 @@ or explicit local-only registration for every opt-in test. Filtered,
 ignored, failed or ambiguous results fail the audit. Static audits also
 reject any link to a local-only check. Logs and totals go to stderr. An
 audit that fails does not write a results table.
+
+The audit also requires the exact supervisor tests for each integration
+binary. On Unix there are six under `server::disposable` for each client
+and six each under `disposable` and `tls_disposable` in Transport. The
+module names preserve the supervisor's exact re-entry test and keep the
+results unambiguous. The contract checks `setup::guarded_login` and
+`server::replacement` are required on both clients. These extra checks
+carry no redis-rs credit. Listing the tests cannot validate the mapping
+against either source tree or demonstrate a successful run.
 
 Each Cargo invocation has a 180-second deadline. On POSIX the audit
 starts it in a fresh session. If Cargo fails, its wait is interrupted
@@ -458,9 +501,9 @@ at the newer pin account for both increases in that column.
 The audits also ran all 95 Transport crate checks, including those
 normally ignored. Separately, 140 Twin crate checks passed, including
 doctests. The live Twin checks used a dedicated loopback child.
-To repeat the additional checks, use the [Twin fixture instructions](../../../crates/redis-twin/README.md)
-to set `REDIS_TWIN_TEST_ADDRESS` for that child only. Run serially from
-the repository root with the same Cargo target directory throughout.
+The [Twin fixture](../../../crates/redis-twin/README.md) now launches its
+own child. After independent review, repeat the additional checks from
+the repository root with the same private Cargo target throughout.
 
 ```sh
 export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0

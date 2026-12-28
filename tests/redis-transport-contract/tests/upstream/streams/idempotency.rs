@@ -14,6 +14,7 @@ async fn counters(l: &Lane, key: &str, pids: i64, tracked: i64, added: i64, dupl
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn deduplicate() {
     let redis = Redis::start().await;
     let l = redis.lane().await;
@@ -67,9 +68,11 @@ async fn deduplicate() {
         #[cfg(feature = "transport")]
         counters(&l, key, 2, 3, 3, if automatic { 1 } else { 2 }).await;
     }
+    redis.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn combined() {
     let redis = Redis::start().await;
     let l = redis.lane().await;
@@ -148,6 +151,7 @@ async fn combined() {
         "XADD s NOMKSTREAM DELREF IDMPAUTO b MINID = 10-3 * k data",
     )
     .await;
+    redis.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
@@ -159,6 +163,7 @@ async fn config(l: &Lane, duration: i64, cap: i64) {
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn settings() {
     let redis = Redis::start().await;
     let l = redis.lane().await;
@@ -208,6 +213,7 @@ async fn settings() {
         .await;
         config(&l, 1, 1).await;
     }
+    redis.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
@@ -215,6 +221,7 @@ const FIRST: &str = "XADD s IDMP x first * k data";
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn reset() {
     let redis = Redis::start().await;
     let l = redis.lane().await;
@@ -234,10 +241,12 @@ async fn reset() {
     assert_eq!(run(&l, "XCFGSET s IDMP-MAXSIZE 1000").await, ok());
     config(&l, 300, 1000).await;
     counters(&l, "s", 0, 0, 3, 2).await;
+    redis.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn eviction() {
     let redis = Redis::start().await;
     let l = redis.lane().await;
@@ -283,12 +292,14 @@ async fn eviction() {
     .unwrap();
     assert_ne!(added(&l, FIRST).await, fresh);
     counters(&l, "s", 1, 1, 2, 1).await;
+    redis.close().unwrap();
 }
 
 // Twin can observe a server policy change through XADD and XLEN. Only the
 // separate fixture socket may issue XCFGSET. It never performs the append.
 #[cfg(not(feature = "transport"))]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn configured_history() {
     let server = Redis::start().await;
     let mut fixture = server.control().await;
@@ -324,4 +335,5 @@ async fn configured_history() {
     .await
     .unwrap();
     assert_eq!(run(&lane, "XLEN s").await, Int(8));
+    server.close().unwrap();
 }

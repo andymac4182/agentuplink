@@ -4,6 +4,7 @@ use super::*;
 use tokio::io::{AsyncWriteExt, duplex};
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn forms() {
     let redis = Redis::start().await;
     let lane = redis.lane().await;
@@ -29,6 +30,7 @@ async fn forms() {
         &[("EXISTS value", Int(1)), ("EXISTS absent", Int(0))],
     )
     .await;
+    redis.close().unwrap();
 }
 
 // Compare the owned query with a retained reply after consuming another
@@ -176,6 +178,7 @@ async fn echo<A: AsRef<[u8]>>(lane: &Lane, fields: [A; 2], expected: &[u8]) {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn byte_containers() {
     use std::{borrow::Cow, rc::Rc, sync::Arc};
     let server = Redis::start().await;
@@ -191,10 +194,12 @@ async fn byte_containers() {
     echo(&lane, pair.map(Arc::<[u8]>::from), data).await;
     echo(&lane, ["ECHO", "redis 🦀"], "redis 🦀".as_bytes()).await;
     echo(&lane, ["ECHO", "line two"].map(String::from), b"line two").await;
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn integer_arguments() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -208,12 +213,14 @@ async fn integer_arguments() {
         let values: Vec<_> = response.values().map(adapter::owned).collect();
         assert_eq!(values, [ok(), Array(vec![bulk(n.to_string()), Bulk(None)])]);
     }
+    server.close().unwrap();
 }
 
 // Twin can construct a single field from two byte slices at submission.
 // Compare that public path with complete fields without invoking the adapter.
 #[cfg(not(feature = "transport"))]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn two_piece_argument() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -258,4 +265,5 @@ async fn two_piece_argument() {
         run(&lane, "MGET preid id").await,
         list(&["body", "prebody"])
     );
+    server.close().unwrap();
 }

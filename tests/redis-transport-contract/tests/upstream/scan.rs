@@ -37,6 +37,7 @@ async fn keys(lane: &Lane, prefix: &str, count: u32) -> Vec<Vec<u8>> {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn options() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -59,9 +60,11 @@ async fn options() {
     assert!(scan(&lane, "SCAN", "COUNT 1 MATCH never*").await.is_empty());
     expect_error(&lane, "SCAN invalid", "ERR").await;
     expect_error(&lane, "SSCAN record 0", "WRONGTYPE").await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn values() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -115,9 +118,11 @@ async fn values() {
     }
     assert!(expected.is_empty());
     assert_eq!(run(&lane, "DEL all").await, Int(1));
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn key_bytes() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -137,9 +142,11 @@ async fn key_bytes() {
     valid.sort();
     assert_eq!(valid, expected);
     assert_eq!(raw(&lane, &[b"GET", invalid]).await, Ok(bulk("v")));
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn custom_decoding() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -154,4 +161,5 @@ async fn custom_decoding() {
         .partition(|k| k.starts_with(b"case."));
     assert_eq!(valid.len(), 99);
     assert_eq!(rejected, [b"other"]);
+    server.close().unwrap();
 }

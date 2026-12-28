@@ -9,6 +9,7 @@ fn partial(first: Value) -> Value {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn arrays() {
     let server = Redis::modules(&["rejson"]).await;
     let l = server.lane().await;
@@ -52,9 +53,11 @@ async fn arrays() {
         ],
     )
     .await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn paths() {
     let server = Redis::modules(&["rejson"]).await;
     let l = server.lane().await;
@@ -113,9 +116,11 @@ async fn paths() {
         ],
     )
     .await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn mixed() {
     let server = Redis::modules(&["rejson"]).await;
     let l = server.lane().await;
@@ -167,9 +172,11 @@ async fn mixed() {
     for value in [bulk("invalid"), Simple(b"invalid".to_vec()), Bulk(None)] {
         types::compare(value).await;
     }
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn condition() {
     let server = Redis::modules(&["rejson"]).await;
     let l = server.lane().await;
@@ -193,9 +200,11 @@ async fn condition() {
         ],
     )
     .await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn precision() {
     let server = Redis::modules(&["rejson"]).await;
     let l = server.lane().await;
@@ -236,6 +245,7 @@ async fn precision() {
         );
         assert_eq!(run(&l, "JSON.GET s $").await, bulk(want));
     }
+    server.close().unwrap();
 }
 
 async fn refused(l: &Lane, line: &str, reason: &[u8]) {
@@ -251,6 +261,7 @@ async fn refused(l: &Lane, line: &str, reason: &[u8]) {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn overflow() {
     let server = Redis::modules(&["rejson"]).await;
     let l = server.lane().await;
@@ -267,9 +278,11 @@ async fn overflow() {
         )
         .await;
     }
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn replies() {
     let plain = Redis::start().await;
     let p = plain.lane().await;
@@ -325,4 +338,6 @@ async fn replies() {
     assert_eq!(message.code(), Some("ERR"));
     assert_eq!(adapter::owned(rows[6]), bulk("9"));
     c.expect("GET x", bulk("9")).await;
+    server.close().unwrap();
+    plain.close().unwrap();
 }

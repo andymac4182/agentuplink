@@ -1,6 +1,7 @@
 use super::*;
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn ordered_keys() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -41,9 +42,11 @@ async fn ordered_keys() {
         ],
     )
     .await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn conditional_set() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -105,10 +108,12 @@ async fn conditional_set() {
     }
     expect_error(&lane, "SET k bad NX XX", "ERR").await;
     assert_eq!(run(&lane, "GET k").await, bulk("updated"));
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn digest_and_conditional_delete() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -154,10 +159,12 @@ async fn digest_and_conditional_delete() {
         .await;
         assert_eq!(run(&lane, "HGET h a").await, bulk("b"));
     }
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn copy_and_type() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -194,10 +201,12 @@ async fn copy_and_type() {
         ],
     )
     .await;
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn expiration() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -224,10 +233,12 @@ async fn expiration() {
     assert!(matches!(run(&lane, "PTTL k").await, Int(1..=1000)));
     eventually(&lane, "GET k", Bulk(None)).await;
     assert_eq!(run(&lane, "GET e").await, bulk("420"));
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn atomic_mset() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -282,10 +293,12 @@ async fn atomic_mset() {
     )
     .await;
     eventually(&lane, "EXISTS a0 b0 a1 b1 a2 b2 a3 b3 a4 b4", Int(0)).await;
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn increments() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -380,4 +393,5 @@ async fn increments() {
         error_line(&lane, line, error).await;
     }
     assert_eq!(run(&lane, "GET word").await, bulk("blue"));
+    server.close().unwrap();
 }

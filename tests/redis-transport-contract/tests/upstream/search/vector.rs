@@ -113,6 +113,7 @@ fn flat_cases() -> Vec<String> {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn flat() {
     let server = Redis::modules(&["redisearch"]).await;
     let l = server.lane().await;
@@ -125,6 +126,7 @@ async fn flat() {
         "outside acceptable bounds",
     )
     .await;
+    server.close().unwrap();
 }
 
 fn hnsw_cases() -> Vec<String> {
@@ -151,11 +153,13 @@ fn hnsw_cases() -> Vec<String> {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn hnsw() {
     let server = Redis::modules(&["redisearch"]).await;
     let l = server.lane().await;
     let cases = hnsw_cases();
     schemas(&l, &cases).await;
+    server.close().unwrap();
 }
 
 fn vamana_cases() -> Vec<String> {
@@ -184,6 +188,7 @@ fn vamana_cases() -> Vec<String> {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn vamana() {
     let server = Redis::modules(&["redisearch"]).await;
     let l = server.lane().await;
@@ -207,4 +212,5 @@ async fn vamana() {
         );
         rejection(&l, args(&cmd), "SEARCH_PARSE_ARGS", detail).await;
     }
+    server.close().unwrap();
 }

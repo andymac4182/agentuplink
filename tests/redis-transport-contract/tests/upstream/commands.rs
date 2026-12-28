@@ -3,6 +3,7 @@
 use super::*;
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn set_removal() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -23,9 +24,11 @@ async fn set_removal() {
     .await;
     expect_error(&lane, "SREM colors string", "WRONGTYPE").await;
     assert_eq!(run(&lane, "GET colors").await, bulk("string"));
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn sorted_counts_and_removal() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -61,6 +64,7 @@ async fn sorted_counts_and_removal() {
     expect_error(&lane, "ZCOUNT rank 0 10", "WRONGTYPE").await;
     expect_error(&lane, "ZREM rank string", "WRONGTYPE").await;
     assert_eq!(run(&lane, "GET rank").await, bulk("string"));
+    server.close().unwrap();
 }
 
 async fn expire_and_reject(lane: &Lane) {
@@ -120,6 +124,7 @@ async fn shared_expire_and_single_error() {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn milliseconds() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -153,9 +158,11 @@ async fn milliseconds() {
         ],
     )
     .await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn server_time() {
     use std::time::{SystemTime, UNIX_EPOCH};
     let server = Redis::start().await;
@@ -181,9 +188,11 @@ async fn server_time() {
     assert!((start..=finish).contains(&server_now));
     expect_error(&lane, "TIME extra", "ERR").await;
     assert_eq!(run(&lane, "PING").await, Simple(b"PONG".to_vec()));
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn leased_wait() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -224,4 +233,5 @@ async fn leased_wait() {
     );
     lease.expect("CLIENT ID", id).await;
     assert_eq!(run(&lane, "GET k").await, bulk("written"));
+    server.close().unwrap();
 }

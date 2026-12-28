@@ -101,6 +101,15 @@ class Decisions(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unmapped transport checks"):
                 audit.audit([self.case], rows, True)
 
+    def test_supervisor_and_login_guards_never_earn_source_credit(self):
+        both = " ".join(sorted(audit.PROBE_NAMES))
+        for guard in (*audit.CONTRACT_GUARDS, "server::disposable::child_identity_is_unambiguous",
+                      "crate/disposable::forced_owner_exit_cleans_up_redis",
+                      "crate/tls_disposable::forced_owner_exit_cleans_up_redis"):
+            rows = self.parse(f"12 | {guard} {both} | {both} | Synthetic fixture guard.")
+            with self.subTest(guard=guard), self.assertRaisesRegex(ValueError, "fixture checks linked"):
+                audit.audit([self.case], rows, False)
+
 
 class AuditProcess(unittest.TestCase):
     def test_only_success_returns_output(self):
@@ -165,6 +174,41 @@ helper.wait()
 
 
 class Results(unittest.TestCase):
+    def test_fixture_roster_and_full_run_are_required_per_binary(self):
+        def output(names):
+            tests = "".join(f"test {name} ... ok\n" for name in sorted(names))
+            return tests + (f"test result: ok. {len(names)} passed; 0 failed; 0 ignored; "
+                            "0 measured; 0 filtered out;\n")
+
+        def fixture(module):
+            return {f"{module}::{name}" for name in audit.FIXTURE}
+
+        contract = fixture("server::disposable") | audit.CONTRACT_GUARDS | {"wire::check"}
+        real, tls = fixture("disposable"), fixture("tls_disposable")
+        existing = real | tls | {"certificate_user_and_fallback"}
+        for transport in (False, True):
+            with patch.object(audit, "probes", return_value=set()), redirect_stderr(StringIO()), \
+                    patch.object(audit, "cargo", side_effect=["", output(contract), output(existing)]) as cargo:
+                self.assertEqual(audit.execute(transport), (
+                    {"wire::check"}, {"crate/certificate_user_and_fallback"} if transport else set()
+                ))
+                self.assertEqual(len(cargo.call_args_list), 3 if transport else 2)
+                for call in cargo.call_args_list[1:]:
+                    self.assertIn("--include-ignored", call.args)
+                    self.assertIn("--test-threads=1", call.args)
+
+        for upstream, crate in [
+            (contract - audit.CONTRACT_GUARDS, existing),
+            (contract - fixture("server::disposable"), existing),
+            (contract | {"server::disposable::extra"}, existing),
+            (contract, existing - real),
+            (contract, existing - tls),
+        ]:
+            with patch.object(audit, "probes", return_value=set()), redirect_stderr(StringIO()), \
+                    patch.object(audit, "cargo", side_effect=["", output(upstream), output(crate)]):
+                with self.assertRaises(ValueError):
+                    audit.execute(True)
+
     def test_incomplete_or_ambiguous_test_run(self):
         test = "test wire::check ... ok\n"
         summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"

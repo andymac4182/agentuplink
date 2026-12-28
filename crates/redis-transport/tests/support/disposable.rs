@@ -67,6 +67,16 @@ enum Check {
 }
 
 impl Owner {
+    /// Only for scripted streams. No supervisor can ever approve a TCP dial.
+    pub(crate) fn disconnected(pid: u32) -> Self {
+        Self {
+            pid,
+            run: Arc::new(OnceLock::new()),
+            closed: Arc::new(AtomicBool::new(false)),
+            requests: mpsc::sync_channel(1).0,
+        }
+    }
+
     pub async fn live(&self, deadline: Instant) -> io::Result<()> {
         if Instant::now() >= deadline {
             return Err(io::ErrorKind::TimedOut.into());
@@ -86,6 +96,18 @@ impl Owner {
         let run = identity(info, self.pid)?;
         let pinned = self.run.get_or_init(|| run.to_owned());
         (pinned == run && !self.closed.load(Ordering::Acquire)).then(|| pinned.clone())
+    }
+
+    /// The default user can attest to a connection before AUTH switches to
+    /// an ACL user that cannot run INFO. Keep the same socket throughout.
+    pub async fn verify_stream(
+        &self,
+        socket: &mut (impl AsyncRead + AsyncWrite + Unpin),
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let info = request_info(socket, INFO, deadline).await?;
+        self.verify(&info).ok_or(io::ErrorKind::InvalidData)?;
+        Ok(())
     }
 }
 
@@ -162,8 +184,7 @@ impl Redis {
     /// probe on one connection and hand a second one to the client.
     pub async fn checked_stream(&self, deadline: Instant) -> io::Result<TcpStream> {
         let mut socket = self.login_stream(deadline).await?;
-        let info = request_info(&mut socket, INFO, deadline).await?;
-        self.owner.verify(&info).ok_or(io::ErrorKind::InvalidData)?;
+        self.owner.verify_stream(&mut socket, deadline).await?;
         Ok(socket)
     }
 
@@ -781,12 +802,7 @@ fn child_identity_is_unambiguous() {
     ] {
         assert!(identity(bad.as_bytes(), 123).is_none());
     }
-    let owner = Owner {
-        pid: 123,
-        run: Arc::new(OnceLock::new()),
-        closed: Arc::new(AtomicBool::new(false)),
-        requests: mpsc::sync_channel(1).0,
-    };
+    let owner = Owner::disconnected(123);
     let clone = owner.clone();
     assert_eq!(owner.verify(info.as_bytes()), Some(run.clone()));
     let changed = info.replace(&run, &"b".repeat(40));

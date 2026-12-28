@@ -25,11 +25,12 @@ pub(super) async fn ended(lane: &Lane) {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn closed() {
     let server = Redis::start().await;
     let lane = server.lane().await;
     assert_eq!(run(&lane, "PING").await, Simple(b"PONG".to_vec()));
-    drop(server);
+    server.close().unwrap();
     ended(&lane).await;
     for _ in 0..2 {
         assert_eq!(
@@ -49,6 +50,7 @@ async fn closed() {
         ended(&lane).await;
         assert_eq!(command(&lane, "GET k").await, Err(Error::NotDispatched));
         assert_eq!(run(&other, "PING").await, Simple(b"PONG".to_vec()));
+        server.close().unwrap();
     }
 }
 
@@ -90,7 +92,8 @@ async fn clients(control: &mut tokio::net::TcpStream) -> (usize, usize) {
         .unwrap();
     let mut input = BufReader::new(control);
     let mut header = String::new();
-    input.read_line(&mut header).await.unwrap();
+    // The largest accepted header is "$16383\r\n".
+    (&mut input).take(8).read_line(&mut header).await.unwrap();
     let length: usize = header
         .strip_prefix('$')
         .unwrap()
@@ -130,6 +133,7 @@ async fn observe(control: &mut tokio::net::TcpStream, connected: usize, blocked:
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn real_dropped_handles() {
     let server = Redis::start().await;
     let mut control = server.stream().await;
@@ -140,9 +144,11 @@ async fn real_dropped_handles() {
     observe(&mut control, 2, 0).await;
     drop(last);
     observe(&mut control, 1, 0).await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn drop_blocked_lease() {
     let server = Redis::start().await;
     let mut control = server.stream().await;
@@ -173,6 +179,7 @@ async fn drop_blocked_lease() {
         drop(pool);
         observe(&mut control, 1, 0).await;
     }
+    server.close().unwrap();
 }
 
 async fn abandon(lane: Lane, peer: &mut DuplexStream) {
@@ -368,6 +375,7 @@ async fn unsupported_modes() {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn empty() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -390,6 +398,7 @@ async fn empty() {
     #[cfg(feature = "transport")]
     assert_eq!(raw(&lane, &[b""]).await, Err(Error::Server("ERR".into())));
     assert_eq!(run(&lane, "PING").await, Simple(b"PONG".to_vec()));
+    server.close().unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -673,6 +682,7 @@ async fn configured_batches() {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn settings() {
     let server = Redis::start().await;
     let lane = configured(server.stream().await, 4).unwrap();
@@ -715,9 +725,11 @@ async fn settings() {
             Err(Error::NotDispatched)
         ));
     }
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn uncached() {
     let server = Redis::start().await;
     let reader = server.lane().await;
@@ -801,9 +813,11 @@ async fn uncached() {
             Array(vec![Bulk(None), Bulk(None)])
         );
     }
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn simple_commands() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -843,6 +857,7 @@ async fn simple_commands() {
                 .any(|[k, v]| *k == bulk("set-max-intset-entries") && matches!(v, Bulk(Some(_))))
         );
     }
+    server.close().unwrap();
 }
 
 // Pin the reason for excluding entire command families. If the fixture ever

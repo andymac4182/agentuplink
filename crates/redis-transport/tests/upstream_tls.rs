@@ -1,11 +1,19 @@
 //! Independent certificate-to-ACL cases from redis-rs. See
 //! tests/redis-transport-contract/upstream for the pin and notices.
+// The audit checks test names across Transport binaries. Keep the shared
+// helper's tests distinct from real.rs while running the same supervisor.
 #[path = "support/disposable.rs"]
-mod disposable;
+mod tls_disposable;
+use tls_disposable as disposable;
+#[path = "support/owned.rs"]
+mod owned;
+#[path = "support/tls.rs"]
+mod tls;
 
-use disposable::{Redis, TlsFiles};
+use disposable::{Owner, Redis, TlsFiles};
+use owned::{OwnedEndpoint, child_run};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
-use redis_transport::{Endpoint, Error, Factory, Fresh, Request, Shared, Value, Verify};
+use redis_transport::{self, Error, Factory, Fresh, Request, Shared, Value, Verify};
 use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tokio_rustls::rustls::{
@@ -16,10 +24,11 @@ fn end() -> Instant {
     Instant::now() + Duration::from_secs(3)
 }
 
-struct User;
+struct User(Owner);
 impl Verify for User {
     type Identity = Vec<u8>;
     async fn verify(&self, c: &mut Fresh<'_>) -> Result<Vec<u8>, Error> {
+        child_run(&self.0, c).await?;
         let reply = c.run(Request::new("ACL").arg("WHOAMI")).await?;
         match reply.value() {
             Value::Bulk(user) => Ok(user.to_vec()),
@@ -77,9 +86,15 @@ impl Fixture {
                 PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
             )
             .unwrap();
-        let addr = format!("rediss://{}", self.server.addr);
-        let (endpoint, login) = Endpoint::from_url(&addr, Some(Arc::new(config))).unwrap();
-        let verified = Factory::new(endpoint, login, User, Default::default())
+        let (endpoint, login) = self
+            .server
+            .tls_over(self.server.plain(), Arc::new(config), 0);
+        let owner = self.server.owner.clone();
+        let dial = OwnedEndpoint {
+            owner: owner.clone(),
+            endpoint,
+        };
+        let verified = Factory::new(dial, login, User(owner), Default::default())
             .connect(end())
             .await
             .unwrap();
@@ -151,6 +166,7 @@ async fn certificate_user_and_fallback() {
         "+get",
         "+set",
         "+ping",
+        "+info",
         "+acl|whoami",
     ]);
     assert!(matches!(
@@ -177,4 +193,6 @@ async fn certificate_user_and_fallback() {
             .value(),
         Value::Bulk(b"stone")
     ));
+    drop((member, admin));
+    fixture.server.close().unwrap();
 }

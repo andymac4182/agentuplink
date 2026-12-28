@@ -17,6 +17,7 @@ async fn rejection(l: &Lane, fields: Vec<Vec<u8>>, code: &str, detail: &str) {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn create() {
     let server = Redis::modules(&["rejson", "redisearch"]).await;
     let l = server.lane().await;
@@ -37,9 +38,11 @@ async fn create() {
     ].iter().enumerate() {
         assert_eq!(run(&l,&format!("FT.CREATE idx{i} {schema}")).await,ok());
     }
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn pipeline_create() {
     let server = Redis::modules(&["redisearch"]).await;
     let l = server.lane().await;
@@ -65,9 +68,11 @@ async fn pipeline_create() {
         run(&l, "FT.SEARCH packed * NOCONTENT").await,
         Array(vec![Int(0)])
     );
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn filter() {
     let server = Redis::modules(&["redisearch"]).await;
     let l = server.lane().await;
@@ -94,6 +99,7 @@ async fn filter() {
         run(&l, "FT.SEARCH selection story NOCONTENT").await,
         Array(vec![Int(0)])
     );
+    server.close().unwrap();
 }
 
 // Run each option alone, then the cumulative prefixes, then each alternative
@@ -135,6 +141,7 @@ fn options(index: &str, settings: &[&str]) -> Vec<Vec<u8>> {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn index_options() {
     let server = Redis::modules(&["rejson", "redisearch"]).await;
     let l = server.lane().await;
@@ -192,6 +199,7 @@ async fn index_options() {
         "MAXTEXTFIELDS cannot be used with NOFIELDS",
     )
     .await;
+    server.close().unwrap();
 }
 
 // Drop every index immediately. At most eight definitions per request,
@@ -256,9 +264,11 @@ async fn fields(kind: &str, flags: &[&str]) {
         "cannot be defined with both `NOINDEX` and `INDEXMISSING` `field`",
     )
     .await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn text() {
     fields(
         "TEXT",
@@ -276,6 +286,7 @@ async fn text() {
     .await;
 }
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn tag() {
     fields(
         "TAG",
@@ -292,6 +303,7 @@ async fn tag() {
     .await;
 }
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn numbers_and_geo() {
     for kind in ["NUMERIC", "GEO"] {
         fields(kind, &["alias", "SORTABLE", "SORTABLE UNF"]).await;

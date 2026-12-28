@@ -7,6 +7,7 @@ async fn only(l: &Lane, line: &str) -> Value {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn metadata() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -39,9 +40,11 @@ async fn metadata() {
         let consumer = only(&l, "XINFO CONSUMERS s g").await;
         assert_eq!(field(&consumer, "name"), &bulk("a"));
     }
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn deliver() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -132,9 +135,11 @@ async fn deliver() {
         ],
     )
     .await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn trimmed_pending() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -166,9 +171,11 @@ async fn trimmed_pending() {
         )
         .await;
     assert_eq!(run(&l, "XPENDING s g - + 10 b").await, Array(vec![]));
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn competing_readers() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -219,4 +226,5 @@ async fn competing_readers() {
             Int(0)
         );
     }
+    server.close().unwrap();
 }

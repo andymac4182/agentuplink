@@ -9,6 +9,7 @@ async fn clear_attributes(l: &Lane, key: &[u8]) {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn points() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -40,6 +41,7 @@ async fn points() {
     )
     .await;
     clear_attributes(&l, b"v").await;
+    server.close().unwrap();
 }
 
 fn binary(floats: &[f32]) -> Vec<u8> {
@@ -47,6 +49,7 @@ fn binary(floats: &[f32]) -> Vec<u8> {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn similarity() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -115,9 +118,11 @@ async fn similarity() {
         assert_eq!(pair[0], bulk(name));
         close(&pair[1], score, 0.001);
     }
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn projection_and_graph() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -191,9 +196,11 @@ async fn projection_and_graph() {
         Int(1)
     );
     assert_eq!(run(&l, "VDIM alt").await, Int(5));
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn missing() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -225,4 +232,5 @@ async fn missing() {
     expect_error(&l, "VADD v VALUES 3 1 1 1 wrong", "ERR").await;
     expect_error(&l, "VSIM v ELE absent", "ERR").await;
     assert_eq!(run(&l, "VCARD v").await, Int(1));
+    server.close().unwrap();
 }

@@ -23,6 +23,17 @@ LOCAL_ONLY = {
     "wire::incomplete_at_cap", "wire::pipeline_at_cap", "wire::numeric_line_limit",
     "wire::padded_lengths", "wire::alignment::malformed_after_dispatch",
 }
+# Each integration binary includes the supervisor's exact-name entry point.
+# Check its complete roster separately, with no credit against redis-rs.
+FIXTURE = {
+    "child_identity_is_unambiguous", "identity_reply_has_a_byte_limit_and_one_deadline",
+    "fixture_controls_its_own_addresses_and_storage", "forced_owner_exit_cleans_up_redis",
+    "primary_loss_cannot_redirect_raw_connections_or_replication",
+}
+if os.name == "posix":
+    FIXTURE.add("teardown_reports_a_deadline_and_a_missing_directory")
+CONTRACT_GUARDS = {"setup::guarded_login", "server::replacement"}
+FIXTURE_PREFIXES = ("server::disposable::", "crate/disposable::", "crate/tls_disposable::")
 PROBES = {
     "request_cut": range(29), "failed_flush": [29], "reply_cut": range(6),
     "fragmented": range(29), "abandon_middle": [3], "duplex": [1, 4, 8, 16, 32, 128],
@@ -150,6 +161,15 @@ def passed(output):
     return set(names)
 
 
+def separate_fixture(tests, binary, module):
+    expected = {module + "::" + name for name in FIXTURE}
+    actual = {name for name in tests if name.startswith(module + "::")}
+    require(expected == actual,
+            f"{binary} fixture checks: missing {sorted(expected-actual)}, extra {sorted(actual-expected)}")
+    print(f"{binary}: {len(actual)} fixture checks passed", file=sys.stderr)
+    return tests - actual
+
+
 def probes(output):
     lines = list(csv.DictReader(output.splitlines()))
     require(len(lines) == len(PROBE_ROWS) and {(r["case"], r["parameter"]) for r in lines
@@ -162,11 +182,17 @@ def execute(transport):
     if transport:
         options += ["--features", "transport"]
     baseline = probes(cargo("run", *options))
+    run_all = ["--", "--include-ignored", "--test-threads=1", "--format=pretty"]
     tests = passed(cargo("test", *options, "--features", "upstream-seeds", "--test", "upstream",
-                         "--", "--test-threads=1", "--format=pretty"))
+                         *run_all))
+    client = "transport" if transport else "twin"
+    tests = separate_fixture(tests, f"{client} upstream", "server::disposable")
+    require(not CONTRACT_GUARDS - tests, f"missing {client} guards: {sorted(CONTRACT_GUARDS-tests)}")
+    tests -= CONTRACT_GUARDS
     if transport:
-        existing = passed(cargo("test", "-p", "redis-transport", "--", "--include-ignored",
-                                "--test-threads=1", "--format=pretty"))
+        existing = passed(cargo("test", "-p", "redis-transport", *run_all))
+        existing = separate_fixture(existing, "real", "disposable")
+        existing = separate_fixture(existing, "upstream_tls", "tls_disposable")
         print(f"transport: {len(existing)} crate checks passed", file=sys.stderr)
         baseline.update("crate/" + test for test in existing)
     return tests, baseline
@@ -180,6 +206,8 @@ def audit(cases, rows, run, local_only=frozenset()):
         raise ValueError(f"{len(missing)} missing of {len(cases)}")
     for i, name in enumerate(("transport", "twin")):
         linked = {test for c in cases for test in rows[c][i].tests}
+        require(not (CONTRACT_GUARDS & linked or any(t.startswith(FIXTURE_PREFIXES) for t in linked)),
+                f"{name} fixture checks linked to upstream")
         require(not (PROBE_NAMES - linked), f"unmapped {name} probes: {sorted(PROBE_NAMES - linked)}")
         require(not (local_only & linked), f"{name} local-only checks linked to upstream")
         if run:

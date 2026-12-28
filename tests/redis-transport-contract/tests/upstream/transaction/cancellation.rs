@@ -11,6 +11,7 @@ async fn verify_dial(
     let mut peer = dials.recv().await.unwrap();
     wire::receive(&mut peer, wire::PING).await;
     peer.write_all(b"+PONG\r\n").await.unwrap();
+    setup::answer_info(&mut peer, 41, "a").await;
     peer
 }
 
@@ -35,7 +36,7 @@ async fn interrupt(op: &str) {
         let factory = transport::Factory::new(
             setup::TestDial(tx),
             Default::default(),
-            Ping,
+            server::LoggedIn(server::Owner::disconnected(41)),
             Default::default(),
         );
         let config = transport::LeaseConfig {
@@ -65,7 +66,25 @@ async fn interrupt(op: &str) {
     wire::encode(&Array(words.iter().map(bulk).collect()), &mut expected);
     // Drop only the request future once its entire command has arrived.
     // The lease and a waiter on the same pool both outlive that operation.
-    let mut next = std::pin::pin!(pool.lease(end()));
+    // Poll the borrower in a separate task. Its first Pending proves it
+    // was waiting. Polling its JoinHandle cannot wake the borrower.
+    let waiting = pool.clone();
+    let (pending, observed) = tokio::sync::oneshot::channel();
+    let mut next = tokio::spawn(async move {
+        let mut lease = std::pin::pin!(waiting.lease(end()));
+        let mut pending = Some(pending);
+        std::future::poll_fn(|cx| {
+            let result = lease.as_mut().poll(cx);
+            if result.is_pending()
+                && let Some(tx) = pending.take()
+            {
+                tx.send(()).unwrap();
+            }
+            result
+        })
+        .await
+    });
+    observed.await.unwrap();
     assert!(timeout(TICK, &mut next).await.is_err());
     #[cfg(feature = "transport")]
     let blocked = lease.run(request(&[words]), end());
@@ -106,7 +125,7 @@ async fn interrupt(op: &str) {
         use tokio::io::AsyncWriteExt;
         assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
         let (replacement, mut fresh) = tokio::join!(&mut next, verify_dial(&mut dials));
-        let mut replacement = replacement.unwrap();
+        let mut replacement = replacement.unwrap().unwrap();
         let (reply, ()) = tokio::join!(
             replacement.run(transport::Request::new("GET").arg("a"), end()),
             async {
@@ -122,7 +141,7 @@ async fn interrupt(op: &str) {
     }
     #[cfg(not(feature = "transport"))]
     {
-        assert!(matches!(next.await, Err(Error::NotDispatched)));
+        assert!(matches!(next.await.unwrap(), Err(Error::NotDispatched)));
         assert_eq!((pool.capacity(), pool.available()), (0, 0));
         assert!(matches!(pool.lease(end()).await, Err(Error::NotDispatched)));
     }

@@ -43,6 +43,7 @@ const BOTH: Program = Program(
 const KEYS: Program = Program("d3ed5fff0309732dcbcea78573fd99627f2feee9", "return KEYS");
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn write_and_read() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -93,9 +94,11 @@ async fn write_and_read() {
             list(&["k"])
         ]))
     );
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn cold_pipeline() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -137,9 +140,11 @@ async fn cold_pipeline() {
     assert_eq!(ADD.invoke(&lane, &[], &["1", "2"]).await, Ok(Int(3)));
     assert_eq!(pipeline(&lane, &calls).await.unwrap(), [Int(3), Int(5)]);
     assert_eq!(ADD.invoke(&lane, &[], &["2", "3"]).await, Ok(Int(5)));
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn no_replay() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -154,6 +159,7 @@ async fn no_replay() {
         );
         assert_eq!(run(&lane, "GET effect").await, bulk(expected));
     }
+    server.close().unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -172,6 +178,7 @@ async fn packed() {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn two_keys() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -204,4 +211,5 @@ async fn two_keys() {
         run(&lane, "MGET {pair}y {pair}x").await,
         list(&["down", "up"])
     );
+    server.close().unwrap();
 }

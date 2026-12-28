@@ -105,9 +105,11 @@ async fn policy(append: bool, which: &str) {
             assert_eq!(array(row)[0], bulk(id));
         }
     }
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn on_add() {
     for which in ["KEEPREF", "DELREF", "ACKED"] {
         policy(true, which).await;
@@ -116,6 +118,7 @@ async fn on_add() {
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn on_trim() {
     for which in ["KEEPREF", "DELREF", "ACKED"] {
         policy(false, which).await;
@@ -138,6 +141,7 @@ async fn state(l: &Lane, length: i64, pending: i64, other: Option<i64>) {
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn delete() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -210,10 +214,12 @@ async fn delete() {
         "ERR Invalid stream ID specified as stream command argument",
     )
     .await;
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn acknowledge_and_delete() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -299,4 +305,5 @@ async fn acknowledge_and_delete() {
         "ERR Invalid stream ID specified as stream command argument",
     )
     .await;
+    server.close().unwrap();
 }

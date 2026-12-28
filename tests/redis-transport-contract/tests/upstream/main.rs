@@ -83,6 +83,7 @@ async fn check(lane: &Lane, steps: &[(&str, Value)]) {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn binary_round_trip() {
     let redis = Redis::start().await;
     let lane = redis.lane().await;
@@ -99,6 +100,7 @@ async fn binary_round_trip() {
         ],
     )
     .await;
+    redis.close().unwrap();
 }
 
 #[cfg(not(feature = "transport"))]

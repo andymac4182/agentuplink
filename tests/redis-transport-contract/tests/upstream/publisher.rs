@@ -7,6 +7,7 @@ fn ack(event: &str, channel: &str, count: i64) -> Value {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn ordered() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -64,9 +65,11 @@ async fn ordered() {
     assert_eq!(run(&lane, "PUBLISH beta after-close").await, Int(0));
     expect_error(&lane, "PUBLISH alpha", "ERR").await;
     assert_eq!(run(&lane, "PING").await, Simple(b"PONG".to_vec()));
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn channel_and_pattern() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -110,9 +113,11 @@ async fn channel_and_pattern() {
     );
     // A round trip orders the absence check without a sleep.
     witness.check("PING", Simple(b"PONG".to_vec())).await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn shard() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -131,4 +136,5 @@ async fn shard() {
     assert_eq!(run(&lane, counts).await, Array(vec![bulk("solo"), Int(0)]));
     assert_eq!(run(&lane, "SPUBLISH solo blue").await, Int(0));
     witness.check("PING", Simple(b"PONG".to_vec())).await;
+    server.close().unwrap();
 }

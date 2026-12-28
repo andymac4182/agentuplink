@@ -2,6 +2,8 @@
 pub use fixture::{Error, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 
+// Scripted probes supply their own byte streams. Live callers promote a
+// checked control socket or share the verified factory connection below.
 #[cfg(not(feature = "transport"))]
 pub fn open(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> fixture::Lane {
     fixture::Session::new(io)
@@ -17,6 +19,14 @@ pub fn open(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Lane {
 #[cfg(feature = "transport")]
 #[derive(Clone)]
 pub struct Lane(pub(crate) transport::Shared);
+
+#[cfg(feature = "transport")]
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> From<transport::Verified<S, ()>> for Lane {
+    fn from(connection: transport::Verified<S, ()>) -> Self {
+        Self(connection.share(Default::default()).0)
+    }
+}
+
 #[cfg(feature = "transport")]
 impl Lane {
     pub async fn query_before(

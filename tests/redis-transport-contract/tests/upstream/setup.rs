@@ -4,11 +4,6 @@ use super::*;
 use transport::{Endpoint, Factory, Login, Stage};
 
 #[cfg(feature = "transport")]
-fn dial(server: &Redis) -> Endpoint {
-    Endpoint::new("127.0.0.1", server.addr.port(), None).unwrap()
-}
-
-#[cfg(feature = "transport")]
 pub(super) async fn connect(
     server: &Redis,
     name: &str,
@@ -20,9 +15,9 @@ pub(super) async fn connect(
         password: (!pw.is_empty()).then(|| pw.to_owned()),
         database,
     };
-    let factory = Factory::new(dial(server), login, transaction::Ping, Default::default());
+    let factory = server.factory(login);
     match factory.connect(end()).await {
-        Ok(verified) => Ok(Lane(verified.share(Default::default()).0)),
+        Ok(verified) => Ok(Lane::from(verified)),
         Err(err) => {
             if !pw.is_empty() {
                 assert!(!format!("{factory:?} {err:?} {err}").contains(pw));
@@ -56,27 +51,57 @@ pub(super) async fn connect(
     pw: &str,
     database: u32,
 ) -> Result<Lane, Error> {
-    let mut session = fixture::Session::new(server.stream().await);
+    // The default user may be disabled or require a password. Use one
+    // deadline from the first ownership check through the final INFO.
+    let deadline = end();
+    let socket = server
+        .login_stream(deadline)
+        .await
+        .map_err(|_| Error::NotDispatched)?;
+    initialize(
+        fixture::Session::new(socket),
+        &server.owner,
+        name,
+        pw,
+        database,
+        deadline,
+    )
+    .await
+}
+
+#[cfg(not(feature = "transport"))]
+async fn initialize(
+    mut session: fixture::Session,
+    owner: &server::Owner,
+    name: &str,
+    pw: &str,
+    database: u32,
+    deadline: Instant,
+) -> Result<Lane, Error> {
     if !pw.is_empty() {
         let mut fields = vec![b"AUTH".to_vec()];
         if !name.is_empty() {
             fields.push(name.as_bytes().to_vec());
         }
         fields.push(pw.as_bytes().to_vec());
-        assert_eq!(session.initialize(&fields, end()).await?, ok());
+        assert_eq!(session.initialize(&fields, deadline).await?, ok());
     }
     if database != 0 {
         assert_eq!(
             session
-                .initialize(&args(&format!("SELECT {database}")), end())
+                .initialize(&args(&format!("SELECT {database}")), deadline)
                 .await?,
             ok()
         );
     }
     assert_eq!(
-        session.initialize(&args("PING"), end()).await?,
+        session.initialize(&args("PING"), deadline).await?,
         Simple(b"PONG".to_vec())
     );
+    let Bulk(Some(info)) = session.initialize(&args("INFO server"), deadline).await? else {
+        return Err(Error::NotDispatched);
+    };
+    owner.verify(&info).ok_or(Error::NotDispatched)?;
     session.into_lane()
 }
 
@@ -102,6 +127,7 @@ pub(super) async fn login_error(server: &Redis, name: &str, pw: &str, database: 
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn acl_login() {
     let pw = synthetic();
     let pass_rule = format!(">{pw}");
@@ -118,6 +144,7 @@ async fn acl_login() {
         "+set",
         "+ping",
         "+select",
+        "+info",
         "+acl|whoami",
         "--user",
         "no-ping",
@@ -151,9 +178,12 @@ async fn acl_login() {
     let plain = connect(&password_only, "", &pw, 0).await.unwrap();
     assert_eq!(run(&plain, "PING").await, Simple(b"PONG".to_vec()));
     login_error(&password_only, "", &synthetic(), 0, "WRONGPASS").await;
+    password_only.close().unwrap();
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn database() {
     let server = Redis::start().await;
     let zero = connect(&server, "", "", 0).await.unwrap();
@@ -185,9 +215,11 @@ async fn database() {
         assert_eq!(command(&five, cmd).await, Err(Error::NotDispatched));
     }
     assert_eq!(run(&five, "GET k").await, bulk("five"));
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn server_info() {
     let server = Redis::start().await;
     #[cfg(feature = "transport")]
@@ -219,24 +251,29 @@ async fn server_info() {
         parts.len() >= 3 && parts[..2] >= [6, 0][..],
         "expected the upstream minimum server version"
     );
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn roles() {
     let primary = Redis::with(&["--repl-diskless-sync-delay", "60"]).await;
     let initial = array(run(&primary.lane().await, "ROLE").await);
     assert!(
         matches!(&initial[..],[v,Int(_),Array(replicas)] if *v==bulk("master") && replicas.is_empty())
     );
-    // Withhold the first full sync. The held endpoint is another disposable
-    // Redis, so replication can never connect to somebody else's listener.
-    let replica =
-        Redis::with(&["--replicaof", "127.0.0.1", &primary.addr.port().to_string()]).await;
+    // Withhold the first full sync. ROLE must identify the supervisor's
+    // reserved bridge to this primary, including during a reconnect.
+    let replica = primary.replica(&[]).await;
+    let bridge = replica.replication_port.unwrap();
+    assert_ne!(bridge, primary.addr.port());
     let reply = array(run(&replica.lane().await, "ROLE").await);
     assert!(matches!(&reply[..],[role,host,Int(port),state,Int(-1)]
         if *role==bulk("slave") && *host==bulk("127.0.0.1")
-         && *port==i64::from(primary.addr.port()) && *state!=bulk("connected")));
+         && *port==i64::from(bridge) && *state!=bulk("connected")));
+    replica.close().unwrap();
+    primary.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
@@ -294,6 +331,147 @@ impl transport::Dial for TestDial {
         let (client, peer) = tokio::io::duplex(256);
         self.0.try_send(peer).unwrap();
         Ok(client)
+    }
+}
+
+pub(super) async fn answer_info(stream: &mut tokio::io::DuplexStream, pid: u32, digit: &str) {
+    use tokio::io::AsyncWriteExt;
+    wire::receive(stream, b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n").await;
+    let info = format!(
+        "# Server\r\nprocess_id:{pid}\r\nrun_id:{}\r\n",
+        digit.repeat(40)
+    );
+    let mut response = Vec::new();
+    wire::encode(&bulk(info), &mut response);
+    stream.write_all(&response).await.unwrap();
+}
+
+// Local fixture check. No Redis or TCP listener is used. Login is allowed
+// to precede INFO, but only the correct child and pinned run get a query.
+#[tokio::test(start_paused = true)]
+async fn guarded_login() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    let owner = server::Owner::disconnected(41);
+    assert!(owner.live(end()).await.is_err());
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<DuplexStream>(1);
+    #[cfg(feature = "transport")]
+    let factory = Factory::new(
+        TestDial(tx.clone()),
+        Login {
+            user: Some("reader".into()),
+            password: Some("mock".into()),
+            database: 5,
+        },
+        server::LoggedIn(owner.clone()),
+        Default::default(),
+    );
+    let attempts = [
+        (42, "a", false),
+        (41, "a", true),
+        (41, "b", false),
+        (41, "a", true),
+    ];
+    for (pid, digit, allowed) in attempts {
+        let client = async {
+            #[cfg(feature = "transport")]
+            let result = factory
+                .connect(end())
+                .await
+                .map(Lane::from)
+                .map_err(failure);
+            #[cfg(not(feature = "transport"))]
+            let result = {
+                let (io, peer) = tokio::io::duplex(256);
+                tx.try_send(peer).unwrap();
+                initialize(
+                    fixture::Session::new(io),
+                    &owner,
+                    "reader",
+                    "mock",
+                    5,
+                    end(),
+                )
+                .await
+            };
+            if allowed {
+                assert_eq!(run(&result.unwrap(), "GET a").await, bulk("v"));
+            } else {
+                assert!(matches!(result, Err(Error::NotDispatched)));
+            }
+        };
+        let peer = async {
+            let mut stream = rx.recv().await.unwrap();
+            for (command, reply) in [
+                ("AUTH reader mock", "+OK\r\n"),
+                ("SELECT 5", "+OK\r\n"),
+                ("PING", "+PONG\r\n"),
+            ] {
+                let mut request = Vec::new();
+                wire::encode(
+                    &Array(args(command).iter().map(bulk).collect()),
+                    &mut request,
+                );
+                wire::receive(&mut stream, &request).await;
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+            answer_info(&mut stream, pid, digit).await;
+            if allowed {
+                wire::receive(&mut stream, wire::GET).await;
+                stream.write_all(b"$1\r\nv\r\n").await.unwrap();
+            }
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        };
+        tokio::time::timeout_at(end(), async { tokio::join!(client, peer) })
+            .await
+            .unwrap();
+    }
+
+    // The restricted worker cannot run INFO after switching accounts.
+    // On a mismatched redial the peer must see EOF before even AUTH.
+    #[cfg(feature = "transport")]
+    {
+        let factory = Factory::new(
+            server::BeforeAuth {
+                dial: TestDial(tx),
+                owner,
+            },
+            Login {
+                user: Some("worker".into()),
+                password: Some("mock".into()),
+                database: 0,
+            },
+            transaction::Ping,
+            Default::default(),
+        );
+        for (pid, digit, allowed) in attempts {
+            let client = async {
+                let result = factory.connect(end()).await;
+                if allowed {
+                    drop(result.unwrap());
+                } else {
+                    assert_eq!(failure(result.unwrap_err()), Error::NotDispatched);
+                }
+            };
+            let peer = async {
+                let mut stream = rx.recv().await.unwrap();
+                answer_info(&mut stream, pid, digit).await;
+                if allowed {
+                    wire::receive(
+                        &mut stream,
+                        b"*3\r\n$4\r\nAUTH\r\n$6\r\nworker\r\n$4\r\nmock\r\n",
+                    )
+                    .await;
+                    stream.write_all(b"+OK\r\n").await.unwrap();
+                    wire::receive(&mut stream, wire::PING).await;
+                    stream.write_all(b"+PONG\r\n").await.unwrap();
+                }
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            };
+            tokio::time::timeout_at(end(), async { tokio::join!(client, peer) })
+                .await
+                .unwrap();
+        }
     }
 }
 
@@ -389,8 +567,19 @@ async fn auth_answers() {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn removed_user() {
-    let server = Redis::with(&["--user", "temporary", "on", "nopass", "+get", "+ping", "~*"]).await;
+    let server = Redis::with(&[
+        "--user",
+        "temporary",
+        "on",
+        "nopass",
+        "+get",
+        "+ping",
+        "+info",
+        "~*",
+    ])
+    .await;
     let member = connect(&server, "temporary", &synthetic(), 0)
         .await
         .unwrap();
@@ -413,12 +602,14 @@ async fn removed_user() {
     super::runtime::ended(&member).await;
     assert_eq!(command(&member, "GET key").await, Err(Error::NotDispatched));
     login_error(&server, "temporary", &synthetic(), 0, "WRONGPASS").await;
+    server.close().unwrap();
 }
 
 // Metadata can already exist on an externally initialized stream. Exercise
 // both getters through the transport, whose public Login has no setters.
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn present_metadata() {
     let server = Redis::start().await;
     let mut control = server.control().await;
@@ -453,4 +644,5 @@ async fn present_metadata() {
         run(&lane, "CLIENT GETNAME").await,
         bulk("contract-connection")
     );
+    server.close().unwrap();
 }

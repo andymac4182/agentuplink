@@ -5,6 +5,7 @@ fn repeated(value: i64, count: usize) -> Value {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn deadlines() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -45,6 +46,7 @@ async fn deadlines() {
         ],
     )
     .await;
+    server.close().unwrap();
 }
 
 const INITIAL: &str = "HSET h a 1 b 2 c 3 d 4 e 5";
@@ -52,6 +54,7 @@ const ALL: &str = "HMGET h a b c d e";
 const TTLS: &str = "HTTL h FIELDS 5 a b c d e";
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn remove() {
     let server = Redis::start().await;
     check(
@@ -69,9 +72,11 @@ async fn remove() {
         ],
     )
     .await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn conditional_updates() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -105,9 +110,11 @@ async fn conditional_updates() {
     eventually(&lane, "HGETALL h", Array(vec![])).await;
     // Redis may filter the expired fields before reclaiming the key.
     eventually(&lane, "EXISTS h", Int(0)).await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn read_and_refresh() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -140,9 +147,11 @@ async fn read_and_refresh() {
     )
     .await;
     eventually(&lane, "HGETALL h", list(&["e", "5"])).await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn expiry_modes() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -186,4 +195,5 @@ async fn expiry_modes() {
     eventually(&lane, "EXISTS h", Int(0)).await;
     eventually(&lane, "HGETALL k", list(&["e", "5"])).await;
     assert_eq!(run(&lane, "DEL k").await, Int(1));
+    server.close().unwrap();
 }

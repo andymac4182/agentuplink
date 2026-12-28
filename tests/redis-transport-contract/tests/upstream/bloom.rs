@@ -5,6 +5,7 @@ fn bits(outcomes: &[i64]) -> Value {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn membership() {
     let server = Redis::modules(&["redisbloom"]).await;
     let l = server.lane().await;
@@ -63,9 +64,11 @@ async fn membership() {
         ],
     )
     .await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn insert() {
     let server = Redis::modules(&["redisbloom"]).await;
     let l = server.lane().await;
@@ -108,9 +111,11 @@ async fn insert() {
         run(&l, "BF.MEXISTS fixed red green blue").await,
         bits(&[1, 1, 0])
     );
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server and trusted local modules"]
 async fn dump() {
     let server = Redis::modules(&["redisbloom"]).await;
     let l = server.lane().await;
@@ -167,6 +172,7 @@ async fn dump() {
         );
         assert_eq!(run(&l, &format!("DEL {key}")).await, Int(1));
     }
+    server.close().unwrap();
 }
 
 #[tokio::test(start_paused = true)]

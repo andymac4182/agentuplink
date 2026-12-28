@@ -4,14 +4,21 @@
 
 #[path = "support/disposable.rs"]
 mod disposable;
+#[path = "support/owned.rs"]
+mod owned;
+#[path = "support/tls.rs"]
+mod tls;
+
+use owned::OwnedEndpoint;
+use tls::TlsDial;
 
 use std::{io::ErrorKind, net::TcpListener, sync::Arc, time::Duration};
 
 use disposable::{Owner, Redis, TlsFiles};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use redis_transport::{
-    ConnectConfig, Dial, Endpoint, Error, Factory, Fresh, Kind, LeaseConfig, Leases, Login, Place,
-    Request, Script, SharedConfig, Stage, Stream, TlsFailure, Value, Verify,
+    self, ConnectConfig, Dial, Endpoint, Error, Factory, Fresh, Kind, LeaseConfig, Leases, Login,
+    Place, Request, Script, SharedConfig, Stage, TlsFailure, Value, Verify,
 };
 use tokio::time::{Instant, sleep};
 use tokio_rustls::rustls::{
@@ -96,58 +103,6 @@ impl Authority {
     }
 }
 
-// Factory logs in before Verify. Confirm the original child is still alive
-// after this dial, before AUTH or SELECT can be sent on it.
-struct OwnedEndpoint<D = Endpoint> {
-    owner: Owner,
-    endpoint: D,
-}
-
-impl<D: Dial> Dial for OwnedEndpoint<D> {
-    type Stream = D::Stream;
-
-    async fn dial(&self, deadline: Instant) -> Result<Self::Stream, Error> {
-        let gone = |_| Error::refused("Redis child unavailable");
-        self.owner.live(deadline).await.map_err(gone)?;
-        let stream = self.endpoint.dial(deadline).await?;
-        self.owner.live(deadline).await.map_err(gone)?;
-        Ok(stream)
-    }
-}
-
-// Endpoint::dial starts TLS as soon as TCP connects. Let it talk to our
-// own listener only after *raw* passed both live-child checks. Forward
-// this one handshake and session over that exact socket, never redial.
-struct TlsDial<D = Endpoint> {
-    raw: OwnedEndpoint<D>,
-    listener: tokio::net::TcpListener,
-    endpoint: Endpoint,
-}
-
-impl<D: Dial> Dial for TlsDial<D> {
-    type Stream = Stream;
-
-    async fn dial(&self, deadline: Instant) -> Result<Stream, Error> {
-        let mut child = self.raw.dial(deadline).await?;
-        let mut handshake = std::pin::pin!(self.endpoint.dial(deadline));
-        let (mut client, _) = tokio::select! {
-            result = &mut handshake => return result,
-            accepted = self.listener.accept() => accepted.expect("TLS fixture listener"),
-        };
-        let relay = tokio::spawn(async move {
-            // Allow the one CLIENT INFO check after the handshake. Bound
-            // the copy even if the dial or either peer goes away midstream.
-            let forward = tokio::io::copy_bidirectional(&mut client, &mut child);
-            tokio::time::timeout_at(deadline + 5 * SECOND, forward).await
-        });
-        let result = handshake.await;
-        if result.is_err() {
-            relay.abort();
-        }
-        result
-    }
-}
-
 impl Redis {
     fn checked<D: Dial>(
         &self,
@@ -166,10 +121,6 @@ impl Redis {
         Factory::new(dial, login, check, ConnectConfig::default())
     }
 
-    fn plain(&self) -> Endpoint {
-        Endpoint::new("127.0.0.1", self.addr.port(), None).unwrap()
-    }
-
     fn factory(&self, login: Login) -> Factory<RunId, OwnedEndpoint> {
         self.checked(self.plain(), login, None)
     }
@@ -183,18 +134,7 @@ impl Redis {
         raw: D,
         tls: Arc<ClientConfig>,
     ) -> Factory<RunId, OwnedEndpoint<TlsDial<D>>> {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let url = format!("rediss://{}/2", listener.local_addr().unwrap());
-        let (endpoint, login) = Endpoint::from_url(&url, Some(tls)).unwrap();
-        let dial = TlsDial {
-            raw: OwnedEndpoint {
-                owner: self.owner.clone(),
-                endpoint: raw,
-            },
-            listener: tokio::net::TcpListener::from_std(listener).unwrap(),
-            endpoint,
-        };
+        let (dial, login) = self.tls_over(raw, tls, 2);
         self.checked(dial, login, None)
     }
 }
@@ -383,14 +323,7 @@ impl Verify for RunId {
     type Identity = String;
 
     async fn verify(&self, connection: &mut Fresh<'_>) -> Result<String, Error> {
-        let reply = connection.run(Request::new("INFO").arg("server")).await?;
-        let Value::Bulk(text) = reply.value() else {
-            return Err(Error::refused("no information"));
-        };
-        let run = self
-            .owner
-            .verify(text)
-            .ok_or(Error::refused("another Redis child"))?;
+        let run = owned::child_run(&self.owner, connection).await?;
         match &self.expected {
             Some(wanted) if *wanted != run => Err(Error::refused("another run")),
             _ => Ok(run),

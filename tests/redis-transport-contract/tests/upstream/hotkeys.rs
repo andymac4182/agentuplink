@@ -50,6 +50,7 @@ fn metrics(report: &Value, cpu: bool, net: bool) {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn lifecycle() {
     let redis = Redis::start().await;
     let l = redis.lane().await;
@@ -88,9 +89,11 @@ async fn lifecycle() {
         ],
     )
     .await;
+    redis.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn selection() {
     let redis = Redis::start().await;
     let l = redis.lane().await;
@@ -125,9 +128,11 @@ async fn selection() {
         assert_eq!(field(&saved, "tracking-active"), &Int(0));
         metrics(&saved, cpu, net);
     }
+    redis.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn options() {
     let redis = Redis::start().await;
     let l = redis.lane().await;
@@ -165,9 +170,11 @@ async fn options() {
         assert_eq!(field(&record, "sample-ratio"), &Int(sample));
         assert_eq!(run(&l, "HOTKEYS STOP").await, ok());
     }
+    redis.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn automatic_stop() {
     let redis = Redis::start().await;
     let l = redis.lane().await;
@@ -199,9 +206,11 @@ async fn automatic_stop() {
     })
     .await
     .unwrap();
+    redis.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn selected_slot() {
     let redis = Redis::single_node().await;
     let l = redis.lane().await;
@@ -232,4 +241,5 @@ async fn selected_slot() {
     }
     metrics(&record, true, true);
     assert_eq!(run(&l, "HOTKEYS STOP").await, ok());
+    redis.close().unwrap();
 }

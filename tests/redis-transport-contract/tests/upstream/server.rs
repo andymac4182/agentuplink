@@ -1,10 +1,94 @@
 //! One child per live test. No URL, existing database or shared directory.
-use super::{Lane, open};
+use super::{Lane, adapter, end};
 use tokio::net::TcpStream;
 
 #[path = "../../../../crates/redis-transport/tests/support/disposable.rs"]
 mod disposable;
+pub(super) use disposable::Owner;
 pub use disposable::Redis;
+#[cfg(feature = "transport")]
+pub(super) use factory::{BeforeAuth, LoggedIn};
+
+#[cfg(feature = "transport")]
+use transport as redis_transport;
+#[cfg(feature = "transport")]
+#[path = "../../../../crates/redis-transport/tests/support/owned.rs"]
+mod owned;
+
+#[cfg(feature = "transport")]
+mod factory {
+    use super::{
+        Redis,
+        disposable::Owner,
+        owned::{OwnedEndpoint, child_run},
+    };
+    use crate::transaction::Ping;
+    use tokio::time::Instant;
+    use transport::{Dial, Error, Factory, Fresh, Login, Stream, Verify};
+
+    pub(crate) struct LoggedIn(pub(crate) Owner);
+
+    impl Verify for LoggedIn {
+        type Identity = ();
+        async fn verify(&self, connection: &mut Fresh<'_>) -> Result<(), Error> {
+            // Keep the no-PING user's NOPERM at Verify(0). A successful
+            // login still has to prove which child answered on this socket.
+            Ping.verify(connection).await?;
+            child_run(&self.0, connection).await?;
+            Ok(())
+        }
+    }
+
+    // The ACL metadata case specifically denies INFO to its worker. The
+    // default account can verify this same stream before AUTH changes it.
+    pub(crate) struct BeforeAuth<D> {
+        pub(crate) dial: D,
+        pub(crate) owner: Owner,
+    }
+    impl<D: Dial> Dial for BeforeAuth<D> {
+        type Stream = D::Stream;
+        async fn dial(&self, deadline: Instant) -> Result<Self::Stream, Error> {
+            let mut socket = self.dial.dial(deadline).await?;
+            self.owner
+                .verify_stream(&mut socket, deadline)
+                .await
+                .map_err(|_| Error::refused("unverified Redis child"))?;
+            Ok(socket)
+        }
+    }
+
+    impl Redis {
+        fn guarded(&self) -> OwnedEndpoint {
+            OwnedEndpoint {
+                owner: self.owner.clone(),
+                endpoint: self.plain(),
+            }
+        }
+
+        pub(crate) fn factory(
+            &self,
+            login: Login,
+        ) -> Factory<LoggedIn, impl Dial<Stream = Stream>> {
+            Factory::new(
+                self.guarded(),
+                login,
+                LoggedIn(self.owner.clone()),
+                Default::default(),
+            )
+        }
+
+        pub(crate) fn before_auth(
+            &self,
+            login: Login,
+        ) -> Factory<Ping, impl Dial<Stream = Stream>> {
+            let dial = BeforeAuth {
+                dial: self.guarded(),
+                owner: self.owner.clone(),
+            };
+            Factory::new(dial, login, Ping, Default::default())
+        }
+    }
+}
 
 impl Redis {
     pub async fn start() -> Self {
@@ -44,17 +128,18 @@ impl Redis {
     }
 
     pub async fn stream(&self) -> TcpStream {
-        let stream = TcpStream::connect(self.addr).await.unwrap();
-        stream.set_nodelay(true).unwrap();
-        stream
+        self.checked_stream(end())
+            .await
+            .expect("unverified Redis fixture")
     }
 
     pub async fn lane(&self) -> Lane {
-        open(self.stream().await)
+        self.control().await.into_lane()
     }
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn occupied_port() {
     let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let conflict = Redis::launch_on(&[], None, held.try_clone().unwrap()).await;
@@ -70,6 +155,54 @@ async fn occupied_port() {
         super::run(&available.lane().await, "PING").await,
         super::Simple(b"PONG".to_vec())
     );
+    available.close().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable redis-server"]
+async fn replacement() {
+    use super::{Error, setup, transaction::Exclusive};
+    use std::net::TcpListener;
+
+    let server = Redis::start().await;
+    let mut original = Exclusive::new(&server).await;
+    original.expect("MULTI", super::ok()).await;
+    let pool = original.pool.clone();
+    drop(original);
+    server.kill_child().await;
+    let held = TcpListener::bind(server.addr).unwrap();
+    assert!(server.checked_stream(end()).await.is_err());
+    assert!(matches!(
+        setup::connect(&server, "reader", "synthetic", 5).await,
+        Err(Error::NotDispatched)
+    ));
+    // A retained Transport pool must guard the redial after MULTI. Twin
+    // has no factory and retires the only unusable session.
+    #[cfg(feature = "transport")]
+    assert_eq!(
+        pool.lease(end()).await.unwrap_err().kind(),
+        &transport::Kind::Refused("Redis child unavailable")
+    );
+    #[cfg(not(feature = "transport"))]
+    assert!(matches!(pool.lease(end()).await, Err(Error::NotDispatched)));
+    held.set_nonblocking(true).unwrap();
+    assert_eq!(
+        held.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let other = Redis::launch_on(&[], None, held).await.unwrap();
+    assert_eq!(other.addr, server.addr);
+    assert!(matches!(
+        setup::connect(&server, "", "", 0).await,
+        Err(Error::NotDispatched)
+    ));
+    assert_eq!(
+        super::run(&other.lane().await, "PING").await,
+        super::Simple(b"PONG".to_vec())
+    );
+    drop(pool);
+    other.close().unwrap();
+    server.close().unwrap();
 }
 
 // Control traffic establishes fixture state or observes the effect of a
@@ -111,9 +244,8 @@ impl Control {
         self.expect(value).await;
     }
 
-    #[cfg(feature = "transport")]
     pub(super) fn into_lane(self) -> Lane {
-        open(self.0)
+        adapter::open(self.0)
     }
 }
 

@@ -62,6 +62,120 @@ The TSV lists upstream feature and version guards separately from passing
 local adaptations. These checks cover client contracts only.
 They do not select a catalog client or verify relay recovery.
 
+### Redis contract fixture review
+
+**Hold all live runs pending new independent review.** The combined
+tests use the [supervised launcher](#disposable-redis-startup). The
+earlier results at `1e575559` and `5513f5d9` cover separate revisions.
+The combined clients still need the live trials and both source audits.
+Keep the separate pipeline and parser follow-up with the Redis driver
+and contract owners.
+
+Start at the repository root in a fresh worktree with cached dependencies,
+GNU `timeout` and no existing `target`. Run one command at a time.
+Use this setup once for each independent trial.
+
+```sh
+set -eu
+export RUSTUP_TOOLCHAIN=1.100.1 CARGO_NET_OFFLINE=true
+export CARGO_TARGET_DIR="$PWD/target" TMPDIR="$PWD/target"
+export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=1
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+unset TEST_REDIS_URL REDIS_URL TUNNEL_CATALOG_REDIS_URL REDIS_TWIN_TEST_ADDRESS
+unset REDIS_TEST_SUPERVISOR_ROLE REDIS_CONTRACT_MODULES REDIS_CONTRACT_SEEDS
+mkdir -m 700 "$CARGO_TARGET_DIR"
+M=tests/redis-transport-contract/Cargo.toml
+```
+
+#### Offline fixture checks
+
+Use the [exact scripted and library filters](../tests/redis-transport-contract/upstream/README.md#repeat-the-focused-offline-checks)
+in the same shell. The commands below compile the seeded targets without
+executing them. The probes use in-memory streams. Cargo's offline flag
+alone cannot prevent a test from starting Redis.
+
+```sh
+cargo --offline --locked fmt --all -- --check
+cargo --offline --locked fmt --manifest-path "$M" --all -- --check
+timeout -k 5s 180s cargo test --offline --locked -j 1 -p redis-transport -p redis-twin --no-run
+timeout -k 5s 180s cargo clippy --offline --locked -j 1 -p redis-transport -p redis-twin --all-targets -- -D warnings
+for features in upstream-seeds upstream-seeds,transport; do
+  timeout -k 5s 180s cargo test --offline --locked -j 1 --manifest-path "$M" --features "$features" --test upstream --no-run
+  timeout -k 5s 180s cargo clippy --offline --locked -j 1 --manifest-path "$M" --features "$features" --all-targets -- -D warnings
+done
+timeout -k 5s 60s cargo test --offline --locked -j 1 -p redis-transport --test real --test upstream_tls \
+  -p redis-twin --test redis -- --test-threads=1 --exact \
+  disposable::child_identity_is_unambiguous \
+  disposable::identity_reply_has_a_byte_limit_and_one_deadline \
+  disposable::fixture_controls_its_own_addresses_and_storage \
+  tls_disposable::child_identity_is_unambiguous \
+  tls_disposable::identity_reply_has_a_byte_limit_and_one_deadline \
+  tls_disposable::fixture_controls_its_own_addresses_and_storage \
+  coalesced_tail_is_processed_without_a_follow_up_read
+timeout -k 5s 60s cargo run --offline --locked -j 1 --manifest-path "$M"
+timeout -k 5s 60s cargo run --offline --locked -j 1 --manifest-path "$M" --features transport
+timeout -k 5s 30s python3 -I -B -m unittest discover -s tests/redis-transport-contract/upstream -p 'test_*.py'
+test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
+```
+
+#### Live plan after independent review
+
+**Do not run this section during the hold.** Use the same private target
+and settings above. Require a trusted TLS-capable Redis 8.10.3 on PATH.
+Leave all Redis address settings unset. Start with the short checks below.
+The worker ACL and ROLE cases apply only to Transport. A failing check,
+timeout or leftover directory stops the trial.
+
+```sh
+for features in upstream upstream,transport; do
+  timeout -k 5s 60s cargo test --offline --locked -j 1 --manifest-path "$M" \
+    --features "$features" --test upstream -- --ignored --test-threads=1 --exact \
+    server::occupied_port server::replacement setup::acl_login setup::database \
+    setup::removed_user acl::info setup::roles transaction::read_only \
+    runtime::closed runtime::drop_blocked_lease \
+    server::disposable::forced_owner_exit_cleans_up_redis
+  test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
+done
+timeout -k 5s 60s cargo test --offline --locked -j 1 -p redis-transport --test real \
+  --test upstream_tls -- --ignored --test-threads=1 --exact certificate_user_and_fallback \
+  occupied_plain_port_is_never_probed occupied_tls_port_is_never_probed \
+  replacement_before_login_or_reconnect_gets_no_connection \
+  tls_first_dial_and_reconnect_avoid_a_replacement_listener \
+  loss_during_dial_prevents_tls_and_login_bytes \
+  tls_disposable::forced_owner_exit_cleans_up_redis
+test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
+timeout -k 5s 180s cargo test --offline --locked -j 1 -p redis-twin -- --include-ignored --test-threads=1
+test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
+```
+
+For the full run, set `REDIS_RS_ARCHIVE` to the local Git archive already
+containing both pins and `REDIS_CONTRACT_MODULES` to the absolute trusted
+installation directory for RedisBloom, RedisJSON and Search. Each audit
+bounds each Cargo command to 180 seconds, runs the two seeded suites and
+the Transport crate serially with ignored tests included, and counts
+fixture checks separately. Inspect each TSV before cleanup. Each pin is
+an independent inventory.
+
+```sh
+test -d "$REDIS_RS_ARCHIVE"
+test -d "$REDIS_CONTRACT_MODULES"
+export REDIS_CONTRACT_MODULES
+for revision in beae89b8cf8880bb69520421cdba8a68344efda3 50ff1eb9bc9fa41ea6282022769bb3693f592d79; do
+  python3 -B tests/redis-transport-contract/upstream/audit.py "$REDIS_RS_ARCHIVE" \
+    --revision "$revision" --run > "$CARGO_TARGET_DIR/$revision.tsv"
+  test -s "$CARGO_TARGET_DIR/$revision.tsv"
+  test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
+done
+```
+
+At the end of a trial, after all commands and child processes finish,
+clean only the target created by the setup above.
+
+```sh
+cargo clean --offline --locked
+test ! -e "$CARGO_TARGET_DIR"
+```
+
 ## Direct device transport checks
 
 Use a disposable Redis instance with `TEST_REDIS_URL` set as below.
@@ -1146,7 +1260,10 @@ fail the test. The forced-exit case kills only its own test owner and
 checks that the previously occupied port and directory are released.
 This does not cover simultaneous loss of the supervisor or the host.
 
-Run in a fresh worktree with no existing `target`, the pinned toolchain,
+These are the earlier two-crate trial instructions. The
+[combined fixture review hold](#redis-contract-fixture-review) also
+applies to the live commands below. Run in a fresh worktree with no
+existing `target`, the pinned toolchain,
 cached dependencies, a TLS-capable `redis-server` on PATH and GNU
 `timeout`. The two crate suites run serially with live tests off, then on.
 The last loop repeats the collision, replacement, login, replication and

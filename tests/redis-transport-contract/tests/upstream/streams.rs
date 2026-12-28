@@ -47,6 +47,7 @@ async fn added(l: &Lane, line: &str) -> String {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn read() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -113,9 +114,11 @@ async fn read() {
     assert_eq!(run(&l, "XLEN full").await, Int(100));
     added(&l, "XADD full MAXLEN = 10 * k more").await;
     assert_eq!(run(&l, "XLEN full").await, Int(10));
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn add_options() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -173,10 +176,12 @@ async fn add_options() {
     .await;
     expect_error(&l, "XADD s MINID = 10-5 LIMIT 5 24-0 x t", "ERR").await;
     expect_error(&l, "XADD s 23-0 x duplicate", "ERR").await;
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn trim_and_delete() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -197,4 +202,5 @@ async fn trim_and_delete() {
         ],
     )
     .await;
+    server.close().unwrap();
 }

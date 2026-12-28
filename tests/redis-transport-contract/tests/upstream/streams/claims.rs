@@ -26,6 +26,7 @@ async fn idle() {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn auto() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -79,6 +80,7 @@ async fn auto() {
         ])
     );
     assert_eq!(array(run(&l, "XPENDING s g").await)[0], Int(6));
+    server.close().unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -124,6 +126,7 @@ async fn legacy() {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn transfer() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -159,9 +162,11 @@ async fn transfer() {
         run(&l, "XCLAIM s g f 0 10-0 RETRYCOUNT 2 FORCE").await,
         entries(&["10-0"])
     );
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn last_id() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -190,6 +195,7 @@ async fn last_id() {
         let groups = array(run(&l, "XINFO GROUPS s").await);
         assert_eq!(field(&groups[0], "last-delivered-id"), &bulk(last));
     }
+    server.close().unwrap();
 }
 
 fn claimed(key_and_rows: Value, key: &str, previous: usize, count: usize) {
@@ -236,6 +242,7 @@ async fn pending(l: &Lane, key: &str, a: usize, b: usize) {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn mixed() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -256,9 +263,11 @@ async fn mixed() {
     assert_eq!(rest.len(), 1);
     claimed(rest.pop().unwrap(), "s", 10, 22);
     pending(&l, "s", 22, 0).await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn several() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -278,4 +287,5 @@ async fn several() {
         claimed(pair, key, 5, 5);
         pending(&l, key, 0, 5).await;
     }
+    server.close().unwrap();
 }

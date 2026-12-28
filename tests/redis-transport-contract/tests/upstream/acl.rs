@@ -1,6 +1,7 @@
 use super::*;
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn catalogue() {
     let redis = Redis::start().await;
     let lane = redis.lane().await;
@@ -24,9 +25,11 @@ async fn catalogue() {
         assert_eq!(generated.len(), len);
         assert!(generated.iter().all(u8::is_ascii_hexdigit));
     }
+    redis.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn log() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -46,9 +49,11 @@ async fn log() {
         &[("ACL LOG RESET", ok()), ("ACL LOG 1", Array(vec![]))],
     )
     .await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn selector() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -110,9 +115,11 @@ async fn selector() {
         ],
     )
     .await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn info() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -156,9 +163,17 @@ async fn info() {
     );
     assert_eq!(field(&info, "channels"), &bulk("&jobs"));
     assert_eq!(field(&info, "selectors"), &Array(vec![]));
-    let worker = super::setup::connect(&server, "worker", &pw, 0)
-        .await
-        .unwrap();
+    // Keep -info and -select intact. The default user on this fixture
+    // proves the child on the socket before AUTH selects the worker.
+    let factory = server.before_auth(transport::Login {
+        user: Some("worker".into()),
+        password: Some(pw.clone()),
+        database: 0,
+    });
+    assert!(!format!("{factory:?}").contains(&pw));
+    let verified = factory.connect(end()).await.unwrap();
+    let worker = Lane::from(verified);
+    expect_error(&worker, "INFO server", "NOPERM").await;
     check(
         &worker,
         &[
@@ -210,4 +225,5 @@ async fn info() {
         ],
     )
     .await;
+    server.close().unwrap();
 }

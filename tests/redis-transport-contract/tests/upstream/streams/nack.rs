@@ -20,6 +20,7 @@ fn rows(reply: Value) -> Vec<Value> {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn modes() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -48,9 +49,11 @@ async fn modes() {
         }
         counter(&l, mode, "b", redelivered).await;
     }
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn absent_and_repeated() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -68,9 +71,11 @@ async fn absent_and_repeated() {
     )
     .await;
     counter(&l, "s", "", 1).await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn priority() {
     let server = Redis::start().await;
     let l = server.lane().await;
@@ -105,4 +110,5 @@ async fn priority() {
             assert_eq!(values[3], Int(i64::from(i < delivered)));
         }
     }
+    server.close().unwrap();
 }

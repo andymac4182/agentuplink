@@ -1,6 +1,7 @@
 use super::*;
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn hashes() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -64,9 +65,11 @@ async fn hashes() {
         expect_error(&lane, "HKEYS scalar", "WRONGTYPE").await;
         assert_eq!(run(&lane, "GET scalar").await, bulk("s"));
     }
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn sets() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -112,10 +115,12 @@ async fn sets() {
         ],
     )
     .await;
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn lists() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -155,10 +160,12 @@ async fn lists() {
     assert_eq!(remaining, list(&["4", "3", "4", "5", "6", "7", "8"]));
     assert_eq!(run(&lane, "LPOP l 10").await, remaining);
     expect_error(&lane, "LSET l 1 absent", "ERR").await;
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn blocking_lists() {
     let server = Redis::start().await;
     let mut lease = transaction::Exclusive::new(&server).await;
@@ -188,10 +195,12 @@ async fn blocking_lists() {
     ] {
         lease.expect(line, expected).await;
     }
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn bits() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -231,10 +240,12 @@ async fn bits() {
     for op in ["DIFF", "DIFF1", "ANDOR"] {
         expect_error(&lane, &format!("BITOP {op} dst a"), "ERR").await;
     }
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn object_details() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -278,4 +289,5 @@ async fn object_details() {
         ],
     )
     .await;
+    server.close().unwrap();
 }
