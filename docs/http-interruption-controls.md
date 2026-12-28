@@ -8,7 +8,7 @@ normal 256 slots or with the cap removed, all eight verified.
 This reproduces the fraction in the 8,000-call report. The direct failure
 was TCP `ECONNRESET`, recorded as `CONNECTION_RESET`. There was no HTTP
 response on those four sockets. The original `HTTP_STREAM_INTERRUPTED`
-results still need attribution. The comparison commit contains neither
+results still need attribution. The historical comparison commit contains neither
 the command nor the per-run receipts.
 
 ## Local evidence
@@ -99,6 +99,62 @@ revision is unconfirmed. At `4565a9eb`, the parent of the initial change,
 the fleet caller still used POST for an empty upload and discarded the
 connection after a fully read refusal. Pin method and reuse when comparing.
 
+## Staged relay smoke
+
+**The four-slot cap also produced four real HTTP 502 responses with code
+`HTTP_STREAM_INTERRUPTED`.** The origin counted four dropped connections.
+At the normal limit all eight POSTs verified. This establishes one way to
+produce the symptom without shared renewals. It does not identify the
+cause of the historical 8,000-call results.
+
+The [opt-in driver](../scripts/http-interruption-smoke.py) at `0967e697`
+extends the `387a9da2` controls. One 15.1 s run on macOS arm64 used the
+staged debug relay from `541b9080` and exit from `9dd7940a` (reported
+checked at `0a890a3e`). Both SHA-256 hashes matched the supplied manifest
+before and after. These are exploratory builds from different revisions.
+
+One disposable TLS Redis, one relay and two exits ran on loopback. The
+Node 26.15.1 caller targeted exit A using fresh HTTPS connections, the
+normal device WebSocket path and a local HTTP origin. Each POST uploaded
+64 KiB and requested 64 KiB plus a receipt. The origin delayed replies by
+1,900 ms. Both comparison waves peaked at eight, with no warm-up or replay.
+
+| Case | Attempts | Verified | Origin drops | Unique receipts | Finishes | 502 dispatched | 502 unknown | Uncertain POSTs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Cap 4 | 8 | 4 | 4 | 4 | 4 | 3 | 1 | 4 |
+| Default 256 | 8 | 8 | 0 | 8 | 8 | 0 | 0 | 0 |
+| Deliberate close after receipt, cap 256 | 1 | 0 | 0 | 1 | 0 | 1 | 0 | 1 |
+
+All 17 attempts reconcile to 12 verified bodies and five uncertain POSTs.
+No origin recorded duplicates, invalid requests, aborted uploads or
+rejections. The cap-four wave took 2,961 ms and the normal wave took
+2,097 ms. The caller classified the four cap failures as three
+`HTTP_INTERRUPTED_AFTER_DISPATCH` and one `HTTP_STREAM_INTERRUPTED`.
+The exit recorded handler dispatch for all four. Dispatch alone cannot
+prove an origin receipt. The caller lacked dispatch detail for one failure.
+
+The four short unfinished owner streams each reset with `4004`
+(`ADAPTER_FAILURE`) in under a second. Three had one confirmation and
+one had two. The exit logged one confirmation for each. The separate
+control closed the origin 1,500 ms after the upload ended, before the
+response head. That stream recorded three challenges and three confirmations
+at the owner, and three confirmations at the exit. Its one receipt and
+zero finishes show why an interrupted POST must retain an uncertain outcome.
+Across the five failures the owner recorded zero writer parks, zero response
+bytes delivered and no authorization failure. Sessions, epochs and
+rotation and recovery counts were unchanged. These are aggregate counts.
+The failure-only traces do not count renewals on every successful stream.
+
+To repeat in an authorized smoke slot, provide a directory with the two
+prebuilt binaries and `manifest.sha256` and the absolute path to Node.
+The driver generates credentials locally and passes the caller configuration
+over stdin. It records child PIDs at launch and removes the temporary stack.
+All 49 children were reaped and a separate PID check found none remaining.
+
+```sh
+python3 -I -B scripts/http-interruption-smoke.py "$BIN_DIR" "$NODE_BINARY"
+```
+
 ## What remains for a quiet relay run
 
 The [default exit proxy](../crates/tunnel-exit-node/src/http_proxy.rs)
@@ -127,6 +183,6 @@ own timer records `TIMEOUT`.
    only streams with a prior grant use grouped renewals. A failure before
    the first renewal cannot establish a failure in that grouped read.
 
-No matching relay binaries were present locally. The real relay comparison,
-strict Clippy and Rust suites remain deferred under the build hold. No
-production behavior or renewal default changed.
+The revision-matched comparison, strict Clippy and Rust suites remain
+deferred under the build hold. No production behavior or renewal default
+changed.
