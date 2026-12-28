@@ -80,7 +80,8 @@ async function fixture({ marks = click, timeoutMs = 50 } = {}) {
   function list(at, path, body, method = "GET") {
     time = at;
     page.emit("response", {
-      url: () => relay.origin + path, request: () => ({ method: () => method, timing: () => ({}) }), ok: () => true,
+      url: () => relay.origin + path, ok: () => true,
+      request: () => ({ method: () => method, timing: () => ({ startTime: at - 1, responseEnd: 1 }) }),
       json: async () => body,
     });
   }
@@ -149,7 +150,7 @@ test("late JSON decoding cannot move a matching link past the POST or a reply pa
   const pendingBody = Promise.withResolvers();
   trial.select({ links: [] });
   trial.list(136, "/v1/environments", pendingLink.promise);
-  trial.post(140, answer(200, pendingBody.promise));
+  trial.post(140, answer(200, pendingBody.promise), running.environmentId, 140, 10);
   const first = trial.first();
   await drain();
   trial.socket(175).emit("framereceived");
@@ -192,7 +193,7 @@ test("foreign, missing or ambiguous links and machines never select the POST by 
 });
 
 test("a wrong reply, early or unrelated socket, or failed handshake cannot establish success", bounded, async () => {
-  for (const mode of ["environment", "reply host", "empty", "early", "during body", "unrelated", "failed", "silent"]) {
+  for (const mode of ["environment", "reply host", "empty", "early", "during body", "unrelated", "failed", "closed", "silent"]) {
     const trial = await fixture();
     trial.select();
     const reply = { ...success };
@@ -205,6 +206,10 @@ test("a wrong reply, early or unrelated socket, or failed handshake cannot estab
     const ws = trial.socket(155, mode === "unrelated" ? other : device);
     if (mode === "failed") ws.emit("socketerror", "private-error");
     if (mode !== "silent") ws.emit("framereceived", "private-frame");
+    if (mode === "closed") {
+      ws.emit("close");
+      trial.socket(180).emit("framereceived");
+    }
     const result = await trial.stop();
     assert.throws(() => verifyStartup(result, {}), /reply|WebSocket/u);
   }
@@ -226,6 +231,7 @@ test("a successful retry that answers first cannot replace the selected first 50
   assert.equal(result.failure, "tunnel_down");
   const final = await trial.stop();
   assert.deepEqual([final.status, final.responseMs, final.requests, final.retries], [502, 80, 2, 1]);
+  assert.equal(final.soleReplyAttempt, 2);
   assert.deepEqual(final.retryResults, [{ requestMs: 45, responseMs: 45, postDurationMs: 0, status: 200, replyMatches: true }]);
   assert.throws(() => verifyStartup(final, {}), /first connect/u);
 });
@@ -244,6 +250,7 @@ test("both timeouts, a lost answer and unreadable JSON stay distinct through rec
   const result = await trial.stop();
   assert.equal(result.code, "environment_endpoint_timed_out");
   assert.equal(result.retries, 4);
+  assert.equal(result.soleReplyAttempt, 5);
   assert.deepEqual(result.retryResults.map(({ status, code }) => [status, code]), [
     [504, "relay_request_deadline_exceeded"], [0, "no_response"], [502, "unreadable_response"], [200, undefined],
   ]);
@@ -274,4 +281,34 @@ test("repeated retries are counted with a bounded report and overflow cannot pas
   assert.equal(result.requests, 32);
   assert.equal(result.retryResults.length, 4);
   assert.throws(() => verifyFirst(result, {}), /overflow/u);
+});
+
+test("two completed credentials before one socket leave its source ambiguous", bounded, async () => {
+  const trial = await fixture();
+  trial.select();
+  trial.post(140, answer(200, success));
+  await trial.first();
+  trial.post(150, answer(200, success));
+  await drain();
+  trial.socket(175).emit("framereceived");
+  const result = await trial.stop();
+  assert.equal(result.repliesBeforeSocket, 2);
+  assert.equal(result.soleReplyAttempt, null);
+  assert.throws(() => verifyStartup(result, {}), /only one/u);
+});
+
+test("headers alone never qualify an early socket when browser body timing is absent", bounded, async () => {
+  const trial = await fixture();
+  trial.select();
+  const body = Promise.withResolvers();
+  trial.post(140, answer(200, body.promise));
+  const first = trial.first();
+  await drain();
+  trial.socket(150).emit("framereceived");
+  trial.at(180);
+  body.resolve(success);
+  assert.equal((await first).responseMs, 80);
+  const result = await trial.stop();
+  assert.equal(result.repliesBeforeSocket, 0);
+  assert.throws(() => verifyStartup(result, {}), /WebSocket/u);
 });

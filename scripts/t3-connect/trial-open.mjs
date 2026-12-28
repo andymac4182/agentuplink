@@ -62,11 +62,12 @@ export function watchOpen() {
     || button.textContent.trim() === name;
   const click = (event) => {
     if (!event.isTrusted) return;
+    const at = now();
     const button = event.target.closest("button");
     if (!button) return;
     if (named(button, "Start machine")) {
       clicks.starts++;
-      clicks.started ??= now();
+      clicks.started ??= at;
     }
     if (!named(button, "Open")) return;
     // Use the same scope as the Playwright locator, even with a wrapper
@@ -75,7 +76,7 @@ export function watchOpen() {
       .find((item) => named(item, "Actions for example/app") && item.parentElement.contains(button));
     if (!actions) return;
     if (++clicks.opens !== 1) return;
-    clicks.opened = now();
+    clicks.opened = at;
     controls = actions.parentElement;
     observer.observe(document.body, { subtree: true, childList: true, characterData: true, characterDataOldValue: true });
   };
@@ -113,8 +114,8 @@ const fixture = "github.com/example/app";
 const maxRecords = 32;
 const elapsed = (from, to) => Number.isFinite(from) && Number.isFinite(to) ? Math.round(to - from) : null;
 
-// responseEnd is relative to startTime. Prefer the browser's measurement
-// of body completion when available, even when our JSON read finishes late.
+// responseEnd is relative to startTime. If Chromium can't supply it, use
+// the time we finished reading the body. Headers alone are insufficient.
 function responseTime(request, observed) {
   const { startTime, responseEnd } = request.timing();
   return startTime > 0 && responseEnd >= 0 ? startTime + responseEnd : observed;
@@ -122,16 +123,16 @@ function responseTime(request, observed) {
 
 async function readAttempt(request, relay, attempt, clock) {
   const response = await request.response();
-  attempt.answered = clock();
   const { startTime } = request.timing();
   if (startTime > 0) attempt.sent = startTime;
   if (!response) {
+    attempt.answered = clock();
     attempt.result = { status: 0, code: "no_response" };
     return;
   }
   const status = response.status();
   const body = await response.json().catch(() => null);
-  attempt.answered = responseTime(request, attempt.answered);
+  attempt.answered = responseTime(request, clock());
   if (!body) {
     attempt.result = { status, code: "unreadable_response" };
   } else if (status === 200) {
@@ -215,6 +216,9 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     const first = after[0];
     const device = sockets.filter((socket) => socket.host === host);
     const socket = device[0];
+    // A later 200 can precede a recovered socket after a 502 or lost reply.
+    // Show temporal order only. Never guess which credential the app used.
+    const replies = socket ? after.filter((entry) => entry.host === host && entry.answered <= socket.at) : [];
     return {
       selection, overflow, openedMs: ms(opened), linkedMs: ms(linked),
       requests: after.length, beforeOpen: selected.length - after.length, otherRequests: attempts.length - selected.length,
@@ -223,9 +227,10 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       retries: Math.max(after.length - 1, 0),
       retryResults: after.slice(1, 5).map((entry) => report(entry, started, host)),
       sockets: device.length, otherSockets: sockets.length - device.length, socketMs: ms(socket?.at),
-      socketAfterReply: Boolean(socket && first?.answered <= socket.at),
+      repliesBeforeSocket: replies.length,
+      soleReplyAttempt: replies.length === 1 ? after.indexOf(replies[0]) + 1 : null,
       socketToFrameMs: elapsed(socket?.at, socket?.frame),
-      firstFrameMs: ms(socket?.frame), socketError: Boolean(socket?.failed),
+      firstFrameMs: ms(socket?.frame), socketError: Boolean(socket?.failed), socketClosed: Boolean(socket?.closed),
     };
   }
 
@@ -245,10 +250,9 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     const list = method === "GET" && ["/v1/machines", "/v1/machines/changes"].includes(url.pathname);
     const linked = method === "GET" && url.pathname === "/v1/environments";
     if (!start && !list && !linked) return;
-    const observed = clock();
     const body = await response.json().catch(() => null);
     if (!body || stopped) return;
-    const at = responseTime(request, observed);
+    const at = responseTime(request, clock());
     if (linked && Array.isArray(body.environments)) {
       for (const item of body.environments) {
         if (!item?.cloudMachineId || !item.environmentId) continue;
@@ -285,11 +289,14 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     if (!add(sockets, socket)) return;
     const frame = () => { socket.frame = clock(); };
     const failed = () => { socket.failed = true; };
+    const closed = () => { socket.closed = true; };
     ws.once("framereceived", frame);
     ws.once("socketerror", failed);
+    ws.once("close", closed);
     detach.push(() => {
       ws.off("framereceived", frame);
       ws.off("socketerror", failed);
+      ws.off("close", closed);
     });
   };
   page.on("request", onRequest);

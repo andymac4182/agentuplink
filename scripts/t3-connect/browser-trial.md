@@ -138,20 +138,27 @@ connector.
 
 A 200 must name the same environment and endpoint and contain a credential.
 The first WebSocket to that device's exact `/ws` address must follow the
-response and receive a server frame by Connected. The harness records frame
-arrival without inspecting content. It checks for transient UI errors even
-when the message disappears in the same frame.
+completed response, receive a server frame and stay open through Connected.
+The harness records frame arrival without inspecting content. It checks for
+transient UI errors even when the message disappears in the same frame.
 
 Times are milliseconds from Start. Compare `postDurationMs` with
 `socketToFrameMs` to separate credential acquisition from socket startup.
-The observer uses browser request timing when available and Playwright
-delivery times otherwise. `connectedMs` marks observation of Connected on
-the selected row. The first result stays in request order. Observation
-waits up to 25 seconds for that result and up to 30 seconds for Connected.
+The observer uses browser request timing when available. Otherwise it uses
+Playwright event times and the end of the JSON read for a response.
+`connectedMs` marks observation of Connected on the selected row. The first
+result stays in request order. Observation waits up to 25 seconds for that
+result and up to 30 seconds for Connected.
 `retries` counts subsequent POSTs for the same environment through that
 window. `retryResults` shows the first four. A retry cannot turn the
 first failure into a pass. Exceeding 32 records per collection fails the
 trial. An absence of observed retries says nothing about later activity.
+
+`repliesBeforeSocket` counts matching credential replies completed before the
+first selected socket. Exactly one such reply yields a one-based
+`soleReplyAttempt`. A value of 2 after an initial 502 places the successful
+retry before the socket. Zero or several replies leave the attempt unknown.
+Timing alone cannot establish which credential the client used.
 
 | Redacted outcome | Interpretation |
 | --- | --- |
@@ -161,7 +168,8 @@ trial. An absence of observed retries says nothing about later activity.
 | `no_matching_post`, `pending`, `no_response`, `unreadable_response` | The observer could not establish a complete HTTP result. Check selection, ordering and retry counts |
 
 The dedicated relay counts mint preparation and verified replies across the
-run. A lost reply leaves issuance unknown. The synthetic host tests count
+run. An unrelated connect makes those counters ambiguous and fails the
+readiness trial. A lost reply leaves issuance unknown. The synthetic host tests count
 issuance directly. Keep only known codes, match flags, timings and counts.
 Never retain identifiers, URLs, tickets, credentials, frame data, screenshots,
 traces or raw responses with the evidence.

@@ -30,7 +30,7 @@ export function verifyFirst(first, options) {
   assert.equal(first.selection, "matched", "missing or ambiguous selection");
   assert.equal(first.beforeOpen, 0, "the selected environment was contacted before Open");
   assert.ok(first.linkBeforePost, "no selected link before the first POST");
-  assert.ok(first.openedMs <= first.requestMs, "the connector POST preceded the Open click");
+  assert.ok(first.openedMs <= first.requestMs, "the connect POST preceded the Open click");
   assert.notEqual(first.code, "pending", "the first response was still pending at the observation deadline");
   if (options.deviceReturn) {
     assert.ok(relayAgeMs >= 1000, "the relay was still within its startup grace");
@@ -47,11 +47,13 @@ export function verifyStartup(evidence, options) {
   verifyOpen(evidence);
   const { responseMs, socketMs, firstFrameMs, connectedMs, machine } = evidence;
   assert.equal(evidence.replyMatches, true, "the reply must identify the selected environment and endpoint");
-  assert.ok(evidence.socketAfterReply && Number.isFinite(socketMs) && responseMs <= socketMs && socketMs <= connectedMs,
+  assert.ok(evidence.soleReplyAttempt === 1 && Number.isFinite(socketMs) && responseMs <= socketMs && socketMs <= connectedMs,
     "expected the selected device WebSocket after the credential response and before Connected");
-  assert.ok(!evidence.socketError && Number.isFinite(firstFrameMs) && socketMs <= firstFrameMs && firstFrameMs <= connectedMs,
+  assert.ok(!evidence.socketError && !evidence.socketClosed, "the selected WebSocket failed or closed");
+  assert.ok(Number.isFinite(firstFrameMs) && socketMs <= firstFrameMs && firstFrameMs <= connectedMs,
     "no server frame on the selected WebSocket");
   if (options.waitForReady) {
+    assert.equal(evidence.otherRequests, 0, "other connects make the relay-wide mint counts ambiguous");
     assert.equal(machine.prepared, 1, "expected one prepared mint");
     assert.equal(machine.verified, 1, "expected one verified mint reply");
     if (options.hold) assert.ok(machine.down > 0, "the held machine was never probed offline");

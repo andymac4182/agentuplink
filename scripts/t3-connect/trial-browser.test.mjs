@@ -13,7 +13,7 @@ const selected = { selection: "matched", overflow: false, beforeOpen: 0, openedM
 test("Open requires a subsequent socket and one verified opted-in mint in both return modes", () => {
   const machine = { down: 1, unreachable: 0, prepared: 1, verified: 1 };
   const open = {
-    ...selected, replyMatches: true, socketAfterReply: true, firstFrameMs: 460,
+    ...selected, replyMatches: true, soleReplyAttempt: 1, firstFrameMs: 460, otherRequests: 0,
     requests: 1, status: 200, connecting: true, flashed: false,
     relayAgeMs: 1250, responseMs: 400, socketMs: 450, connectedMs: 500,
   };
@@ -27,7 +27,8 @@ test("Open requires a subsequent socket and one verified opted-in mint in both r
     check();
     assert.throws(() => check({ socketMs: null }), /WebSocket/u);
     assert.throws(() => check({ socketMs: 300 }), /WebSocket/u);
-    assert.throws(() => check({ socketAfterReply: false }), /WebSocket/u);
+    assert.throws(() => check({ soleReplyAttempt: 2 }), /WebSocket/u);
+    assert.throws(() => check({ otherRequests: 1 }), /ambiguous/u);
     assert.throws(() => check({ replyMatches: false }), /reply/u);
     assert.throws(() => check({ firstFrameMs: null }), /server frame/u);
     assert.throws(() => check({ requests: 2 }), /only one/u);
