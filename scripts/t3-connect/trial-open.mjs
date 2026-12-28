@@ -283,15 +283,13 @@ function bootstrapReport(requests, started, replies, socket) {
 function runningEnvironment(updates, id, started, opened) {
   let previous;
   let environment;
-  let cursor = 0;
-  let reset = false;
+  let cursor;
   let needsList = false;
   for (const item of updates.filter((entry) => entry.at >= started).sort(chronological)) {
     const known = Number.isSafeInteger(item.cursor) && item.cursor >= 0;
-    if (known) cursor = Math.max(cursor, item.cursor);
+    if (known) cursor = Math.max(cursor ?? 0, item.cursor);
     if (item.reset) {
       if (!known || item.at > opened) return;
-      reset = true;
       needsList = true;
       environment = undefined;
       continue;
@@ -304,9 +302,16 @@ function runningEnvironment(updates, id, started, opened) {
             (row.state !== previous.state || row.environment !== previous.environment))) return;
       previous = row;
     }
-    if (reset && (!known || item.cursor < cursor || (needsList && !item.full))) continue;
-    if (item.full) needsList = false;
-    else if (!row) continue;
+    if (!item.full && !row) continue;
+    const current = known && item.cursor === cursor;
+    if (needsList) {
+      if (!item.full || !current) continue;
+      needsList = false;
+    }
+    // The manager reads its cursor before reading the rows. An older
+    // snapshot cannot restore a missing selection, but it can still carry
+    // a newer pause. Fail on conflicting evidence in either direction.
+    if (cursor !== undefined && !current && row?.environment !== environment) return;
     if (item.at <= opened) environment = row?.environment;
     else if (!environment || row?.environment !== environment) return;
   }

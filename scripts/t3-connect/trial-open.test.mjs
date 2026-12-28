@@ -1528,3 +1528,129 @@ test("browser timing can disprove release order even if both header callbacks ar
   assert.equal(report.connector.ordered, false);
   assert.throws(() => verifyStartup(report, positive), /offline probe/u);
 });
+
+const machineList = "/v1/machines";
+const machineChanges = "/v1/machines/changes";
+const resetFeed = (cursor) => ({ machines: [], cursor, reset: true });
+const snapshot = (cursor, machines = [running]) => ({ cursor, machines });
+
+for (const cursor of [3, 4]) {
+  test("a full list at cursor " + cursor + " can replace reset 3 before Open", bounded, async () => {
+    const report = await sequence({ before(trial) {
+      trial.list(122, machineChanges, resetFeed(3));
+      trial.list(125, machineList, snapshot(2));
+      trial.list(129, machineList, snapshot(cursor));
+    } });
+    verifyStartup(report, {});
+  });
+}
+
+for (const [name, update] of [
+  ["a later delta alone", (trial) => trial.list(127, machineChanges, snapshot(4))],
+  ["a list without a cursor", (trial) => trial.list(127, machineList, snapshot(undefined))],
+  ["a fractional cursor", (trial) => trial.list(127, machineList, snapshot(3.5))],
+  ["a newer version on an older cursor", (trial) => trial.list(127, machineList, snapshot(2, [{ ...running, version: 4 }]))],
+  ["the first replacement after Open", (trial) => trial.list(131, machineList, snapshot(3))],
+  ["an intervening newer reset", (trial) => {
+    trial.list(126, machineChanges, resetFeed(4));
+    trial.list(127, machineList, snapshot(3));
+  }],
+  ["an intervening newer change", (trial) => {
+    trial.list(126, machineChanges, snapshot(4, []));
+    trial.list(127, machineList, snapshot(3));
+  }],
+  ["a delayed list after an empty replacement", (trial) => {
+    trial.list(126, machineList, snapshot(4, []));
+    trial.list(127, machineList, snapshot(3));
+  }],
+  ["a newer pause on a delayed snapshot", (trial) => {
+    trial.list(126, machineList, snapshot(4));
+    trial.list(127, machineList, snapshot(3, [{ ...running, state: "paused", version: 5 }]));
+  }],
+  ["a reset after Open", (trial) => {
+    trial.list(126, machineList, snapshot(3));
+    trial.list(131, machineChanges, resetFeed(4));
+    trial.list(132, machineList, snapshot(4));
+  }],
+]) {
+  test("a reset cannot be certified with " + name, bounded, async () => {
+    const report = await sequence({ before(trial) {
+      trial.list(123, machineChanges, resetFeed(3));
+      update(trial);
+    } });
+    assert.equal(report.selection, "missing_or_ambiguous_environment");
+    assert.throws(() => verifyStartup(report, {}), /selection/u);
+  });
+}
+
+test("a delayed running list cannot restore a newer empty snapshot without a reset", bounded, async () => {
+  const report = await sequence({ before(trial) {
+    trial.list(123, machineList, snapshot(3, []));
+    trial.list(128, machineList, snapshot(2), "GET", 121);
+  } });
+  assert.equal(report.selection, "missing_or_ambiguous_environment");
+});
+
+for (const cursor of [2, 3]) {
+  test("a reset decoded last still precedes a full list at cursor " + cursor, bounded, async () => {
+    const reset = Promise.withResolvers();
+    const report = await sequence({ before(trial) {
+      trial.list(123, machineChanges, reset.promise);
+      trial.list(128, machineList, snapshot(cursor));
+      queueMicrotask(() => reset.resolve(resetFeed(3)));
+    } });
+    if (cursor === 3) verifyStartup(report, {});
+    else assert.equal(report.selection, "missing_or_ambiguous_environment");
+  });
+}
+
+for (const [name, path, body] of [
+  ["a withdrawn link", "/v1/environments", { environments: [] }],
+  ["a changed machine", machineList, snapshot(3, [{ ...running, state: "paused", version: 3 }])],
+  ["a reset", machineChanges, resetFeed(3)],
+]) {
+  test(name + " decoding at shutdown invalidates the final selection", bounded, async () => {
+    const report = await sequence({ after(trial) {
+      trial.onStop(() => {
+        const late = Promise.withResolvers();
+        trial.list(299, path, late.promise);
+        setImmediate(() => late.resolve(body));
+      });
+    } });
+    assert.match(report.selection, /^missing_or_ambiguous_/u);
+    assert.throws(() => verifyStartup(report, {}), /selection/u);
+  });
+}
+
+test("a stalled metadata body at shutdown fails at the bounded deadline", bounded, async (t) => {
+  const trial = await fixture();
+  trial.select();
+  trial.post(140, answer(200, success));
+  await trial.first();
+  trial.http(165);
+  trial.ticket(168);
+  trial.socket(180).emit("framereceived");
+  const late = Promise.withResolvers();
+  trial.onStop(() => trial.list(299, machineList, late.promise));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stopping = trial.stop();
+  await drain();
+  t.mock.timers.tick(250);
+  const report = await stopping;
+  assert.equal(report.selection, "pending_update");
+  late.resolve(snapshot(3));
+  await drain();
+  assert.throws(() => verifyStartup(report, {}), /selection/u);
+});
+
+test("Connecting counts when the selected label becomes visible", bounded, async () => {
+  const row = openingRow();
+  row.hide();
+  row.show(134, "Connecting…");
+  assert.equal(row.current().connectingAt, undefined);
+  row.reveal();
+  assert.equal(row.current().connectingAt, 134);
+  row.show(210, "Connected");
+  const report = await sequence({ ui: { connectingAt: undefined, ...row.stop() } });
+  verifyStartup(report, {});
+});
