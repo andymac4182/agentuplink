@@ -17,8 +17,15 @@
 use super::*;
 use crate::even_out::STAYED;
 
-/// How often the actor looks for exits that may go.
+/// How often the actor updates its fleet-wide pacing and forced cuts.
+/// A scoped command can release a newly idle exit between these steps.
 const STEP: Duration = Duration::from_millis(100);
+
+/// Leave room for the ingress to retry a proven pre-dispatch refusal
+/// inside its existing 500 ms wait for an unchanged owner. A stuck stream
+/// must not keep the exit closed to new work through successive retries.
+const PAUSE: Duration = Duration::from_millis(crate::peer_runtime::OWNER_NOT_READY_RETRY_AFTER_MS);
+const RESUME: Duration = Duration::from_millis(500);
 
 /// The reason in the last message to an exit whose relay stops.
 pub(super) const RELAY_STOPS: &str = "SHUTDOWN";
@@ -39,6 +46,8 @@ pub(super) struct Leaving {
     late: Option<usize>,
     /// The first stream of each exit that was opened after the stop began.
     since: HashMap<DeviceScope, u64>,
+    /// At most one exit at a time. No request or payload is held here.
+    preparing: Option<(DeviceScope, tokio::time::Instant)>,
     done: oneshot::Sender<ExitsLetGo>,
 }
 
@@ -84,20 +93,33 @@ impl Leaving {
             cut: 0,
             late: None,
             since,
+            preparing: None,
             done,
+        }
+    }
+
+    pub(super) fn pauses(&self, scope: &DeviceScope, now: tokio::time::Instant) -> bool {
+        self.preparing
+            .as_ref()
+            .is_some_and(|(selected, until)| selected == scope && now < *until)
+            && self.idle_room(now, self.all) != 0
+    }
+
+    fn idle_room(&self, now: tokio::time::Instant, left: usize) -> usize {
+        let passed = now.saturating_duration_since(self.began);
+        let half = self.window / 2;
+        if passed >= half {
+            left
+        } else {
+            // One step ahead, so the first go at once.
+            share(self.all, passed + STEP, half).saturating_sub(self.idle)
         }
     }
 
     /// How many exits may go now: with nothing open, and with something open.
     fn room(&mut self, now: tokio::time::Instant, left: usize) -> (usize, usize) {
+        let idle = self.idle_room(now, left);
         let passed = now.saturating_duration_since(self.began);
-        let half = self.window / 2;
-        let idle = if passed >= half {
-            left
-        } else {
-            // One step ahead, so the first go at once.
-            share(self.all, passed + STEP, half).saturating_sub(self.idle)
-        };
         let late = self.window * 3 / 4;
         if passed < late {
             return (idle, 0);
@@ -177,6 +199,63 @@ impl RelayActor {
         gone
     }
 
+    /// Overlapping transfers can keep an exit busy even though each is
+    /// short. After the older one finishes, give newer ones a chance to
+    /// finish before more HTTP OPENs are sent. An unrelated long-lived
+    /// socket by itself must not trigger this on every short call.
+    pub(super) fn prepare_exit_after_transfer(&mut self, key: &SessionKey, finished: u64) {
+        let Some(leaving) = self.leaving.as_mut() else {
+            return;
+        };
+        let now = tokio::time::Instant::now();
+        if leaving
+            .preparing
+            .as_ref()
+            .is_some_and(|(_, until)| now < *until + RESUME)
+            || leaving.idle_room(now, self.sessions.len()) == 0
+        {
+            return;
+        }
+        let scope = key.scope();
+        if let Some(session) = self.sessions.get(&scope)
+            && session.key == *key
+            && !Self::rotation_frozen(session)
+            && !self.freeze_hold.has_held_opens(&scope)
+            && session.streams.iter().any(|(&id, stream)| {
+                id > finished
+                    && stream
+                        .http
+                        .as_ref()
+                        .is_some_and(|http| http.is_http_forward())
+            })
+        {
+            leaving.preparing = Some((scope, now + PAUSE));
+        }
+    }
+
+    /// The last FORGET or ACK can leave a gap shorter than STEP. Observe
+    /// it before the next command can admit another OPEN on this exit.
+    pub(super) async fn let_idle_exit_go(&mut self, scope: &DeviceScope) {
+        let Some(leaving) = self.leaving.as_mut() else {
+            return;
+        };
+        let Some(session) = self.sessions.get(scope) else {
+            return;
+        };
+        if !session.has_nothing_open()
+            || self.freeze_hold.has_held_opens(scope)
+            || leaving
+                .room(tokio::time::Instant::now(), self.sessions.len())
+                .0
+                == 0
+        {
+            return;
+        }
+        let key = session.key.clone();
+        self.close_session(&key, LETS_GO).await;
+        self.count_departures(1, 0);
+    }
+
     pub(super) async fn let_exits_go(&mut self, now: tokio::time::Instant) {
         let left = self.sessions.len();
         let Some(leaving) = self.leaving.as_mut() else {
@@ -186,7 +265,7 @@ impl RelayActor {
         leaving.next = now + STEP;
         let (mut going, mut busy) = (Vec::new(), Vec::new());
         for (scope, session) in &self.sessions {
-            if session.has_nothing_open() {
+            if session.has_nothing_open() && !self.freeze_hold.has_held_opens(scope) {
                 if going.len() < idle {
                     going.push(session.key.clone());
                 }
@@ -203,9 +282,18 @@ impl RelayActor {
         for key in going.iter().chain(&busy) {
             self.close_session(key, LETS_GO).await;
         }
+        self.count_departures(going.len(), busy.len());
+    }
+
+    fn count_departures(&mut self, idle: usize, cut: usize) {
         if let Some(leaving) = self.leaving.as_mut() {
-            leaving.idle += going.len();
-            leaving.cut += busy.len();
+            leaving.idle += idle;
+            leaving.cut += cut;
+            if let Some((scope, _)) = &leaving.preparing
+                && !self.sessions.contains_key(scope)
+            {
+                leaving.preparing = None;
+            }
         }
         if self.sessions.is_empty()
             && let Some(leaving) = self.leaving.as_mut()

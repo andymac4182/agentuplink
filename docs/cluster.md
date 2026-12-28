@@ -793,6 +793,16 @@ A departed boot never writes its beacon again: the process stops refreshing befo
 - **Third quarter:** an exit goes as soon as nothing is open on it.
 - **Last quarter:** the others go too, spread evenly. What is still open on them is cut, as it is without this setting. An exit on which only something from before the stop is open, a WebSocket as a rule, goes before one with a newer call.
 
+The actor checks for idle exits every 100 ms and after commands that affect
+an individual session. It counts an outstanding rotation hold as busy. When
+an older HTTP stream finishes and a newer one is still open, one exit at a
+time can pause new HTTP admission for up to 250 ms if it is eligible to go.
+A new request gets the existing owner-not-ready response before dispatch.
+The ingress can retry under its existing movement deadline. Admitted streams
+keep running, rotation holds retain their rules and the actor adds no queue.
+If the exit stays busy, admission resumes for at least 500 ms before another
+pause. The final quarter and the overall stop deadline remain unchanged.
+
 It ends early when no exit is left. A call that stays open does not make it longer. A second stop signal ends the process at once, as in any other step. The service manager has to allow for this time and about ten seconds more: `TimeoutStopSec` is 45 s for a cluster node in `deploy/aws` and `kill_timeout` 60 s on Fly.
 
 **The order of a graceful stop (task row E1-39; asserted by `verify-e1-33-graceful-departure` and by `actor_shutdown_order_tests.rs`).** The marker is readable before any peer can find the stopping relay's probe unanswered. This used to be a known gap: the private peer listener stopped on the relay's shared shutdown token, which the actor's `close_all` cancels before it closes sessions and releases owners, so the listener was gone for the whole owner release and a peer that probed in that interval read a live beacon beside an unanswered probe and was unready until its next pass. The peer listener now has its own stop signal, and the sequence is:

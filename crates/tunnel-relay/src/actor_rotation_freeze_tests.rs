@@ -7865,6 +7865,8 @@ async fn an_exit_with_only_old_streams_is_let_go_first() {
     }
 }
 
+#[path = "actor_leaving_stream_tests.rs"]
+mod leaving_stream_tests;
 #[path = "actor_rotation_queue_tests.rs"]
 mod queue_tests;
 #[path = "actor_freeze_timing_tests.rs"]

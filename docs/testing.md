@@ -71,6 +71,12 @@ rolling_control paced-users --cluster-settings 'leave_seconds = 20' --users 1
 rolling_control paced-sockets --cluster-settings 'leave_seconds = 20' --users 1 --websockets yes
 ```
 
+[The actor regressions](../crates/tunnel-relay/src/actor_leaving_stream_tests.rs)
+drive two overlapping HTTP streams through their FIN, ACK and FORGET proofs.
+Run `cargo test --locked -p tunnel-relay --lib leaving_stream_tests` in both
+feature modes. Also run `cargo test --locked -p tunnel-test-harness --features
+fleet --example relay_groups` for the harness shutdown tests.
+
 Zero is the default drain window. Check that the programs being stopped
 accept the setting. Every TERM must end in an orderly exit. Check each
 `updated` event for `restart_retries`, `ms_from_term_to_ready`, positive

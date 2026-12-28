@@ -494,7 +494,12 @@ impl RelayActor {
         let sessions = &self.sessions;
         self.freeze_hold.ready.retain(|scope, ready| {
             let waits = sessions.get(scope).is_some_and(|session| {
-                Self::owner_not_ready(session) || Self::rotation_frozen(session)
+                Self::owner_not_ready(session)
+                    || Self::rotation_frozen(session)
+                    || self
+                        .leaving
+                        .as_ref()
+                        .is_some_and(|leaving| leaving.pauses(scope, now))
             });
             if !waits {
                 ready.cancel();

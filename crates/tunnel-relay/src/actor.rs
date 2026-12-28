@@ -8337,6 +8337,12 @@ impl RelayActor {
                 {
                     self.refill_scheduled_rotations().await;
                 }
+                // A continuously nonempty command queue cannot starve the
+                // pacing step or the final cuts of an opted-in departure.
+                () = sleep_until_hold_deadline(leaving::next_step(&self.leaving)), if self.leaving.is_some() => {
+                    self.let_exits_go(tokio::time::Instant::now()).await;
+                    self.service_held_opens(tokio::time::Instant::now());
+                }
                 command = self.rx.recv() => {
                     let Some(command) = command else {
                         self.stop(StopCause::CommandChannelClosed);
@@ -8360,9 +8366,6 @@ impl RelayActor {
                     if shutdown || !self.lifecycle.is_running() {
                         break;
                     }
-                }
-                () = sleep_until_hold_deadline(leaving::next_step(&self.leaving)), if self.leaving.is_some() => {
-                    self.let_exits_go(tokio::time::Instant::now()).await;
                 }
                 () = sleep_until_hold_deadline(self.freeze_hold.next_deadline()),
                     if !self.freeze_hold.is_empty() =>
@@ -11084,6 +11087,19 @@ impl RelayActor {
                 fs_handshake,
             );
         }
+        // Only a new forward OPEN can use the movement retry. Already
+        // held requests keep their original rotation and admission rules.
+        if hold
+            && http
+            && !fs
+            && self
+                .leaving
+                .as_ref()
+                .is_some_and(|leaving| leaving.pauses(&scope, tokio::time::Instant::now()))
+        {
+            let _ = response.send(Err(RelayError::OwnerNotReady));
+            return freeze_hold::Admission::Refused;
+        }
         let large_http = http && !fs && session.http_windows.is_extended();
         let dedicated_http = request_id.is_none() && response.is_local_proxy();
         let stream_limit =
@@ -12332,6 +12348,7 @@ impl RelayActor {
 
             let mut owner_record = None;
             let mut forget_record = None;
+            let mut forward_finished = false;
             let removed = if let Some(session) = self.session_mut(key) {
                 let matches = session
                     .streams
@@ -12362,6 +12379,7 @@ impl RelayActor {
                             .is_some_and(|http| http.is_http_forward())
                     {
                         session.http_reclaim.retire(stream_id);
+                        forward_finished = true;
                     }
                     if !session.http_reclaim.full(session.streams.len()) {
                         session.wake_http_admission();
@@ -12405,6 +12423,9 @@ impl RelayActor {
             }
             if let Some(record) = forget_record {
                 self.http_owner_records.forget(record);
+            }
+            if forward_finished && self.is_leaving() {
+                self.prepare_exit_after_transfer(key, stream_id);
             }
             if !removed {
                 // A sent FORGET must never remove a different operation.
