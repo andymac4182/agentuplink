@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T13:34:01+10:00
+Last updated: 2026-12-28T13:36:03+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5900,3 +5900,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T13:19:19+10:00 | M7-C263 / M7-C266 | deadline and queue readiness collision, coordinator rerun pending | codex-heron found that the operation timer could poll a newly available OPEN first, and a sub-millisecond deadline could pass before the timer woke. Opt-in submission checks the earlier absolute deadline before each poll. The paused-clock regression includes the ordinary ready-first default and both timer orders. No builds in this worktree. |
 | 2026-12-28T13:24:48+10:00 | M7-C263 | transport timeout before envelope, awaiting validation | codex-heron distinguishes a peer stream checkout deadline from a timeout after submission even when the transport timer fires first. The original fault and the existing exit-group selection rules are retained. Added a three-case response regression, and the focused open_retry filter now also selects the actor queue tests. Coordinator reruns pending. |
 | 2026-12-28T13:34:01+10:00 | M7-C266 | rolling calls during the final metrics read, rerun pending | codex-heron found that calls offered during the last metrics read could fail outside the rolling verdict. Count every group outcome from steady state through caller drain, reject empty forward evidence with positive RPS, and emit the same counts on success and failure. Added a boundary regression covering warmup, late offers, another group and empty evidence. Traffic timing and deadlines are unchanged. Coordinator reruns pending. |
+| 2026-12-28T13:36:03+10:00 | M7-C266 | rolling user coverage, rerun pending | codex-heron now rejects empty call, upload or download evidence for the rolling group when users are enabled. Other groups can keep serving through a failed update. The service must see at least one request and no duplicates. Added a regression for missing outcomes and empty, unique and duplicate service receipts. No traffic or deadline changes. Coordinator reruns pending. |

@@ -276,6 +276,25 @@ fn rolling_forward_outcomes(
     json!({"all": answered + failed, "answered": answered, "failed": failed})
 }
 
+fn rolling_user_coverage(
+    first_group: &serde_json::Value,
+    service: &serde_json::Value,
+    failures: &mut Vec<String>,
+) {
+    // The other groups can keep serving even when the rolling group is silent.
+    for kind in ["exit call", "exit upload", "exit download"] {
+        if first_group[kind]["all"].as_u64().unwrap_or(0) == 0 {
+            failures.push(format!("missing {kind} outcomes in the rolling group"));
+        }
+    }
+    if service["requests_seen"].as_u64().unwrap_or(0) == 0 {
+        failures.push("no service receipts".to_owned());
+    }
+    if service["seen_twice"] != json!({}) {
+        failures.push("service received duplicate requests".to_owned());
+    }
+}
+
 /// What came of the requests that ended in a span, beside how many were due in
 /// it.  When answers come late the two differ, and what ended says little
 /// about what was asked.
@@ -1124,8 +1143,9 @@ pub async fn run() -> Outcome {
     }
     if options.users > 0 {
         let service = streams::twice(&mut all_seen);
-        if options.stop == "roll" && service["seen_twice"] != json!({}) {
-            failures.push("service received duplicate requests".to_owned());
+        if options.stop == "roll" {
+            let first_group = streams::summary(&done[..first_count], steady, u64::MAX);
+            rolling_user_coverage(&first_group, &service, &mut failures);
         }
         say(
             "users",
@@ -1169,41 +1189,6 @@ pub async fn run() -> Outcome {
 mod tests {
     use super::*;
 
-    #[test]
-    fn rolling_counts_forward_failures_during_the_final_metrics_read_and_drain() {
-        let sample = |group, offered_at, at, status| Sample {
-            group,
-            relay: 0,
-            exit: 0,
-            offered_at,
-            at,
-            micros: 0,
-            status,
-            refusal: String::new(),
-            path: String::new(),
-        };
-        let steady = 10;
-        let ended = 20;
-        let calls = [
-            sample(0, 1, steady - 1, 503),
-            sample(0, 2, steady, 200),
-            sample(0, ended - 1, ended + 3, 502),
-            sample(0, ended, ended + 1, 503),
-            sample(1, ended + 1, ended + 2, 0),
-        ];
-        let mut failures = Vec::new();
-        let counts = rolling_forward_outcomes(&calls[..2], steady, &mut failures);
-        assert_eq!(counts, json!({"all": 1, "answered": 1, "failed": 0}));
-        assert!(failures.is_empty());
-        let counts = rolling_forward_outcomes(&calls, steady, &mut failures);
-        assert_eq!(counts, json!({"all": 4, "answered": 1, "failed": 3}));
-        assert_eq!(failures, ["3 forward calls failed"]);
-        failures.clear();
-        let counts = rolling_forward_outcomes(&calls[..1], steady, &mut failures);
-        assert_eq!(counts["all"], 0);
-        assert_eq!(failures, ["missing forward calls"]);
-    }
-
     #[tokio::test(start_paused = true)]
     async fn rolling_keeps_exits_serving_through_the_final_traffic_outcome() {
         let stop = CancellationToken::new();
@@ -1241,5 +1226,71 @@ mod tests {
         let check = exits.stop.clone();
         assert!(!exits.drain(vec![failed]).await);
         assert!(check.is_cancelled());
+    }
+
+    #[test]
+    fn rolling_counts_forward_failures_during_the_final_metrics_read_and_drain() {
+        let sample = |group, offered_at, at, status| Sample {
+            group,
+            relay: 0,
+            exit: 0,
+            offered_at,
+            at,
+            micros: 0,
+            status,
+            refusal: String::new(),
+            path: String::new(),
+        };
+        let steady = 10;
+        let ended = 20;
+        let calls = [
+            sample(0, 1, steady - 1, 503),
+            sample(0, 2, steady, 200),
+            sample(0, ended - 1, ended + 3, 502),
+            sample(0, ended, ended + 1, 503),
+            sample(1, ended + 1, ended + 2, 0),
+        ];
+        let mut failures = Vec::new();
+        let counts = rolling_forward_outcomes(&calls[..2], steady, &mut failures);
+        assert_eq!(counts, json!({"all": 1, "answered": 1, "failed": 0}));
+        assert!(failures.is_empty());
+        let counts = rolling_forward_outcomes(&calls, steady, &mut failures);
+        assert_eq!(counts, json!({"all": 4, "answered": 1, "failed": 3}));
+        assert_eq!(failures, ["3 forward calls failed"]);
+        failures.clear();
+        let counts = rolling_forward_outcomes(&calls[..1], steady, &mut failures);
+        assert_eq!(counts["all"], 0);
+        assert_eq!(failures, ["missing forward calls"]);
+    }
+
+    #[test]
+    fn rolling_users_need_all_three_exit_kinds_and_unique_service_receipts() {
+        let (seen, mut received) = mpsc::unbounded_channel();
+        let mut failures = Vec::new();
+        let calls = json!({"exit call": {"all": 1}});
+        rolling_user_coverage(&calls, &streams::twice(&mut received), &mut failures);
+        assert_eq!(
+            failures,
+            [
+                "missing exit upload outcomes in the rolling group",
+                "missing exit download outcomes in the rolling group",
+                "no service receipts",
+            ]
+        );
+
+        failures.clear();
+        let complete = json!({
+            "exit call": {"all": 1},
+            "exit upload": {"all": 1},
+            "exit download": {"all": 1},
+        });
+        let record = || assert!(seen.send("/call/unique".to_owned()).is_ok());
+        record();
+        rolling_user_coverage(&complete, &streams::twice(&mut received), &mut failures);
+        assert!(failures.is_empty());
+        record();
+        record();
+        rolling_user_coverage(&complete, &streams::twice(&mut received), &mut failures);
+        assert_eq!(failures, ["service received duplicate requests"]);
     }
 }

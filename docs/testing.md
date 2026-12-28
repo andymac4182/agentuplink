@@ -110,8 +110,11 @@ In rolling runs, callers finish their last requests before the harness stops
 its in-process exits. Both steps share the original 20-second limit. A timeout,
 failed task or failed relay update fails verification even when all recorded
 requests succeeded. Check individual request joins during load and during
-the final drain, including tasks that ended without recording a sample. Require an empty `seen_twice` map and nonzero service
-receipts. A dropped socket still fails the strict traffic check.
+the final drain, including tasks that ended without recording a sample.
+With users, require call, upload and download outcomes in the rolling group
+from steady state through drain. Other groups cannot supply this coverage.
+Require an empty `seen_twice` map and nonzero service receipts. A dropped
+socket still fails the strict traffic check.
 Inspect the close code separately, including 1012 between complete frames.
 Never replay ambiguous operations. The rolling example does not sample
 survivor readiness. Use the graceful-departure gate below.
