@@ -1164,6 +1164,132 @@ mod tests {
         assert!(open().is_some());
     }
 
+    /// Exercise the real public HTTP upgrade, including its connection
+    /// guard and the WebSocket protocol selected by CONNECT.
+    async fn buffered_public_close(
+        protocol: tunnel_connector::Protocol,
+        capsules: bool,
+        device_first: bool,
+        ping: bool,
+    ) -> Vec<u8> {
+        use tokio::io::BufWriter;
+        use tunnel_connector::{Protocol, datagram};
+
+        let held = Arc::new(());
+        let (mut peer, server) = tokio::io::duplex(1024);
+        let guarded = Guarded {
+            stream: BufWriter::new(server),
+            _guard: held.clone(),
+        };
+        let (send, mut opened) = tokio::sync::mpsc::channel(1);
+        let accept = move |request: Request<Incoming>| {
+            let send = send.clone();
+            let (parts, _) = request.into_parts();
+            tunnel_connect::accept(
+                tunnel_connect::Form::WebSocket,
+                protocol,
+                parts,
+                move |client| async move {
+                    assert!(send.send(client).await.is_ok());
+                },
+            )
+        };
+        let serving = tokio::spawn(serve_http(guarded, accept, CancellationToken::new()));
+        let mut request = concat!(
+            "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n",
+            "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n",
+            "Sec-WebSocket-Key: AAECAwQFBgcICQoLDA0ODw==\r\n"
+        )
+        .to_owned();
+        if capsules {
+            request.push_str("Sec-WebSocket-Protocol: connect-tcp\r\n");
+        }
+        request.push_str("\r\n");
+        peer.write_all(request.as_bytes()).await.unwrap();
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            assert_ne!(peer.read_buf(&mut headers).await.unwrap(), 0);
+            assert!(headers.len() < 1024);
+        }
+        assert!(headers.starts_with(b"HTTP/1.1 101 "));
+        serving.await.unwrap();
+        let mut writer = opened.recv().await.unwrap();
+        assert_eq!(Arc::strong_count(&held), 2);
+
+        if capsules {
+            // An in-band FINAL_DATA half-closes only the client's stream.
+            peer.write_all(&[0x82, 0x82, 1, 2, 3, 4, 8, 2])
+                .await
+                .unwrap();
+            assert_eq!(writer.read(&mut [0]).await.unwrap(), 0);
+        }
+        if protocol == Protocol::Udp {
+            writer.write_all(&datagram(b"x")).await.unwrap();
+        } else {
+            writer.write_all(b"x").await.unwrap();
+        }
+        writer.flush().await.unwrap();
+        let expected = if capsules {
+            &[0x82, 3, 8, 1, b'x'][..]
+        } else {
+            &[0x82, 1, b'x'][..]
+        };
+        let mut reply = vec![0; expected.len()];
+        peer.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, expected);
+        if capsules {
+            writer.shutdown().await.unwrap();
+            let mut last = [0; 4];
+            peer.read_exact(&mut last).await.unwrap();
+            assert_eq!(last, [0x82, 2, 9, 0]);
+        }
+        if ping {
+            peer.write_all(&[0x89, 0x80, 1, 2, 3, 4]).await.unwrap();
+            let mut pong = [0; 2];
+            peer.read_exact(&mut pong).await.unwrap();
+            assert_eq!(pong, [0x8a, 0]);
+        }
+        if device_first {
+            writer.shutdown().await.unwrap();
+            let mut close = [0; 2];
+            peer.read_exact(&mut close).await.unwrap();
+            assert_eq!(close, [0x88, 0]);
+        }
+        peer.write_all(&[0x88, 0x82, 1, 2, 3, 4, 2, 0xea])
+            .await
+            .unwrap();
+        let mut tail = Vec::new();
+        peer.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(Arc::strong_count(&held), 1);
+        if !device_first && !capsules {
+            writer.shutdown().await.unwrap();
+        }
+        tail
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_buffered_public_upgrade_flushes_close_before_releasing_its_place() {
+        use tunnel_connector::Protocol::{Tcp, Udp};
+
+        let mut replies = Vec::new();
+        for ping in [false, true] {
+            for (protocol, capsules) in [(Tcp, false), (Udp, false), (Tcp, true)] {
+                let peer_first = buffered_public_close(protocol, capsules, false, ping);
+                replies.push(tokio::time::timeout(DRAIN, peer_first).await.unwrap());
+                if !capsules {
+                    let device_first = buffered_public_close(protocol, false, true, ping);
+                    assert!(
+                        tokio::time::timeout(DRAIN, device_first)
+                            .await
+                            .unwrap()
+                            .is_empty()
+                    );
+                }
+            }
+        }
+        assert_eq!(replies, vec![vec![0x88, 2, 3, 0xe8]; 6]);
+    }
+
     #[tokio::test]
     async fn an_upgraded_connection_keeps_its_places() {
         let held = Arc::new(());

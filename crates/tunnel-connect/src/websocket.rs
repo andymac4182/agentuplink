@@ -818,6 +818,14 @@ mod tests {
         server: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
         peer: &mut (impl AsyncRead + AsyncWrite + Unpin),
     ) -> WebSocket {
+        upgrade_with(server, peer, limits).await
+    }
+
+    async fn upgrade_with(
+        server: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+        peer: &mut (impl AsyncRead + AsyncWrite + Unpin),
+        configure: fn(WebSocketUpgrade) -> WebSocketUpgrade,
+    ) -> WebSocket {
         use axum::extract::FromRequestParts;
         use hyper::{body::Incoming, server::conn::http1, service::service_fn};
         use hyper_util::rt::TokioIo;
@@ -831,7 +839,7 @@ mod tests {
                 let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &())
                     .await
                     .unwrap();
-                Ok::<_, std::convert::Infallible>(limits(upgrade).on_upgrade(
+                Ok::<_, std::convert::Infallible>(configure(upgrade).on_upgrade(
                     move |socket| async move {
                         send.send(socket).await.unwrap();
                     },
@@ -1028,7 +1036,12 @@ mod tests {
         peer.read_to_end(&mut wire).await.unwrap();
         let reply = [0x82, 1, b'x', 0x8a, 0];
         let length = room.min(if ping { 5 } else { 3 });
-        assert_eq!(&wire[256..], &reply[..length]);
+        let mut expected = reply[..length].to_vec();
+        if room == 256 {
+            // The binary flush completed and the echo also fits.
+            expected.extend([0x88, 0]);
+        }
+        assert_eq!(&wire[256..], expected);
         (sent.completed.load(Ordering::Acquire), done)
     }
 
@@ -1100,11 +1113,16 @@ mod tests {
         room: Option<usize>,
         release: bool,
         heartbeat: bool,
+        buffered: bool,
     ) -> (bool, Vec<u8>, bool) {
         use tokio::io::AsyncReadExt as _;
 
         let (mut peer, server) = tokio::io::duplex(256);
-        let mut socket = upgraded(server, &mut peer).await;
+        let mut socket = if buffered {
+            upgraded(tokio::io::BufWriter::new(server), &mut peer).await
+        } else {
+            upgraded(server, &mut peer).await
+        };
         let binary = if reply { &[0x82, 1, b'x'][..] } else { &[] };
         let mut prefix = Vec::new();
         if let Some(room) = room {
@@ -1232,7 +1250,7 @@ mod tests {
         let mut observed = Vec::new();
         for udp in [false, true] {
             for reply in [false, true] {
-                observed.push(peer_first_close(udp, reply, None, false, false).await);
+                observed.push(peer_first_close(udp, reply, None, false, false, false).await);
             }
         }
         assert_eq!(observed, vec![(true, vec![0x88, 2, 3, 0xe8], true); 4]);
@@ -1246,7 +1264,8 @@ mod tests {
         for udp in [false, true] {
             for room in 0..close.len() {
                 for release in [true, false] {
-                    observed.push(peer_first_close(udp, true, Some(room), release, false).await);
+                    observed
+                        .push(peer_first_close(udp, true, Some(room), release, false, false).await);
                     let len = if release { close.len() } else { room };
                     expected.push((true, close[..len].to_vec(), true));
                 }
@@ -1256,10 +1275,95 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_deferred_close_wakes_the_reader_and_writer_without_replaying_a_prefix() {
+        use futures_util::Sink as _;
+        use tokio::io::{AsyncReadExt as _, BufWriter};
+
+        struct Woke(AtomicBool);
+        impl std::task::Wake for Woke {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        for read_first in [false, true] {
+            let (mut peer, server) = tokio::io::duplex(256);
+            let mut socket = upgrade_with(BufWriter::new(server), &mut peer, |upgrade| {
+                upgrade.write_buffer_size(3).max_write_buffer_size(4)
+            })
+            .await;
+            // The transport is full and the codec cannot fit both
+            // the preceding Ping and the automatic Close response.
+            for _ in 0..64 {
+                socket
+                    .send(Message::Binary(Buffer::from_static(b"ab")))
+                    .await
+                    .unwrap();
+            }
+            socket
+                .feed(Message::Ping(Buffer::from_static(b"k")))
+                .await
+                .unwrap();
+            peer.write_all(&[0x88, 0x82, 1, 2, 3, 4, 2, 0xea])
+                .await
+                .unwrap();
+            peer.shutdown().await.unwrap();
+            assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+
+            let woke = Arc::new(Woke(AtomicBool::new(false)));
+            let waker = std::task::Waker::from(woke.clone());
+            let mut cx = Context::from_waker(&waker);
+            let mut drive = |reading: bool| {
+                if reading {
+                    socket
+                        .poll_next_unpin(&mut cx)
+                        .map(|item| assert!(item.is_none()))
+                } else {
+                    Pin::new(&mut socket)
+                        .poll_close(&mut cx)
+                        .map(Result::unwrap)
+                }
+            };
+            let mut wire = vec![0; 7];
+            for (reading, bytes) in [(read_first, 0..3), (!read_first, 3..7)] {
+                assert!(drive(reading).is_pending());
+                woke.0.store(false, Ordering::Relaxed);
+                peer.read_exact(&mut wire[bytes]).await.unwrap();
+                assert!(woke.0.load(Ordering::Relaxed));
+            }
+            assert!(drive(read_first).is_ready());
+            drop(socket);
+            peer.read_to_end(&mut wire).await.unwrap();
+            assert_eq!(&wire[256..], &[0x89, 1, b'k', 0x88, 2, 3, 0xe8]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_buffered_close_resumes_the_flush_without_repeating_the_frame() {
+        for udp in [false, true] {
+            for heartbeat in [false, true] {
+                let mut frames = Vec::new();
+                if heartbeat {
+                    frames.extend([0x89, 0]);
+                }
+                frames.extend([0x88, 2, 3, 0xe8]);
+                for room in 0..frames.len() {
+                    let released =
+                        peer_first_close(udp, true, Some(room), true, heartbeat, true).await;
+                    assert_eq!(released, (true, frames.clone(), true));
+                    let stalled =
+                        peer_first_close(udp, true, Some(room), false, heartbeat, true).await;
+                    assert_eq!(stalled, (true, frames[..room].to_vec(), true));
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn peer_first_close_bounds_an_already_blocked_heartbeat() {
         for udp in [false, true] {
-            let stalled = peer_first_close(udp, true, Some(0), false, true).await;
-            let released = peer_first_close(udp, true, Some(0), true, true).await;
+            let stalled = peer_first_close(udp, true, Some(0), false, true, false).await;
+            let released = peer_first_close(udp, true, Some(0), true, true, false).await;
             assert_eq!(stalled, (true, Vec::new(), true));
             assert_eq!(released, (true, vec![0x89, 0, 0x88, 2, 3, 0xe8], true));
         }
