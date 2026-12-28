@@ -1256,7 +1256,8 @@ receive during an unbounded send without suspending a worker inside Tokio.
   the parcel wakes the caller with `Closed / Queue / No` before dispatch
   and `Closed / Reply / Unknown` after dispatch, even before a write.
 - [Leased commands](../crates/redis-transport/src/line.rs) run inline.
-  Only lease acquisition uses the [owner inbox](../crates/redis-transport/src/inbox.rs).
+  At `6c128114` only lease acquisition used the
+  [owner inbox](../crates/redis-transport/src/inbox.rs).
   Shutdown releases ready requests and stops at the first pending poll.
   The last active sender releases late requests. The permit test checks
   both releases with two guards. A synchronous wake checks guard lifetime
@@ -1310,6 +1311,33 @@ and all 98 selected tests (51 unit, 4 connect, 13 lease, 30 shared).
 There were no doctests. Formatting, the library check and strict client
 Clippy passed. These offline checks exclude live and ignored tests,
 workspace builds, performance measurements, formal runs and hosted CI.
+
+**AU-REDIS-DRIVER-10** checks the lifetime of clean returns. At
+`fcc9334d` the return channel was unguarded. To expose the publication
+gap deterministically, the regression used a bounded Tokio permit in
+place of the unbounded sender's internal reservation. A test hook in
+`Leased::drop` dropped the owner after A reserved a return slot and
+before A published its connection. With the raw receiver, A's in-memory
+peer saw EOF only after lease B released its sender.
+
+The return channel now uses the guarded inbox with one slot per effective
+pool connection. Each lease stays counted until the owner receives its
+return, including a vacancy for a discarded connection. Returning a lease
+never waits for space. Shutdown drains ready entries immediately and the
+last active publisher releases late ones. A's peer now sees EOF as soon
+as A returns, while B can still complete a `PING` before its own release.
+
+Other cases check two simultaneous late returns alongside a held lease,
+a ready return ahead of a late one, and clean and discarded connections
+returned in either order to a full two-slot pool. The next two checkouts
+reuse the clean connection and replace the interrupted one. Zero and
+maximum connection limits are covered.
+
+On macOS 27.0 arm64 with Rust 1.100.1, client tree
+`02d1e52f8db330cf477c82ce7b0b8906a88bfcc0` passed the commands above,
+including 17 focused checks and 103 selected tests (56 unit, 4 connect,
+13 lease, 30 shared). There were no doctests. The same offline limits
+apply.
 
 ## Frame parsing and transport conformance
 

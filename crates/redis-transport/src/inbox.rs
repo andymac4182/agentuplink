@@ -1,5 +1,5 @@
-//! Lease requests must release their answer senders even when the owner
-//! stops during publication. Only active senders can inherit cleanup.
+//! Lease requests and returned connections must be released even when the
+//! owner stops during publication. Only active senders can inherit cleanup.
 
 use std::{
     pin::pin,
@@ -95,7 +95,7 @@ impl<T> Drop for Inbox<T> {
             return;
         };
         receiver.close();
-        // Release ready waiters now, even with no task budget. A sender
+        // Release ready messages now, even with no task budget. A sender
         // paused between permission and publication keeps the receiver
         // alive until the last such send returns, then Tokio drains it.
         discard_ready(receiver, &self.active, |receiver, cx| {

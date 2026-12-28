@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T11:51:36+10:00
+Last updated: 2026-12-28T11:57:20+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1874,7 +1874,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | AU-REDIS-DRIVER-07 | [x] Preserve FIFO rejection and refund queue credit if the driver drops during mailbox cleanup. | verified local | codex-kookaburra | [Interrupted cleanup checks](testing.md#shared-redis-drain-schedules). Before the cutoff, queued work keeps the timeout. Later publications get Closed. The driver returns without waiting for publication and the last active sender releases remaining credit. | 2026-12-28T10:53:08+10:00 |
 | AU-REDIS-DRIVER-08 | [x] Bound inbox cleanup on shared cancellation and lease owner shutdown. | verified local | codex-kookaburra | [Inbox checks](testing.md#redis-inbox-cancellation-and-shutdown). Queued replies carry no sender. Lost parcels wake the caller with the dispatch result preserved. Lease shutdown releases ready waiters and hands late arrivals to the last active sender. | 2026-12-28T11:14:34+10:00 |
 | AU-REDIS-DRIVER-09 | [x] Bound physical lease acquisition work when callers cancel or expire. | verified local | codex-kookaburra | [Lease checks](testing.md#redis-lease-lifetime-checks). One slot held one message after 1,024 cancellations. Replacements observe FIFO order and one deadline for space and connection. Owner loss wakes every waiter. | 2026-12-28T11:51:36+10:00 |
-| AU-REDIS-DRIVER-10 | [ ] Collect a clean lease returned across owner shutdown while another lease remains live. | planned | codex-kookaburra | Reproduce with a connection lifetime witness. Verify bounded, nonblocking return cleanup and reuse. | — |
+| AU-REDIS-DRIVER-10 | [x] Collect a clean lease returned across owner shutdown while another lease remains live. | verified local | codex-kookaburra | [Lease checks](testing.md#redis-lease-lifetime-checks). A late return closed immediately while a second lease still completed a PING. Both return orders preserved full pool capacity and discarded an interrupted connection. | 2026-12-28T11:57:20+10:00 |
 
 On macOS arm64 at `f85eba7e`, Rust 1.100.1 and Node 26.15.1, 14 focused Rust tests and 21 AI SDK tests passed.
 Workspace formatting and strict all-targets Clippy for the eight named crates passed.
@@ -5844,3 +5844,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T11:46:43+10:00 | AU-REDIS-DRIVER-09 | new scope | Rhea identified a cancellation backlog at `6c128114`. With a parked owner and one waiting slot, 1,024 cancelled acquisitions left 1,024 physical entries despite a zero live waiter count. Bound both admission and mailbox work. |
 | 2026-12-28T11:46:43+10:00 | AU-REDIS-DRIVER-10 | new scope | Rhea identified the unguarded lease return channel at `6c128114`. Test a clean return published after owner shutdown with a second lease still live and verify prompt connection release. |
 | 2026-12-28T11:51:36+10:00 | AU-REDIS-DRIVER-09 | first completion | [Client tree `eb3edea6f955`](testing.md#redis-lease-lifetime-checks) bounded the parked acquisition backlog and preserved FIFO when two replacements were polled in reverse. Checked cancellation before and after assignment, deadline equality, independent closure wakes and extreme limits. On macOS 27.0 arm64 with Rust 1.100.1, formatting, the library check, strict client Clippy, 12 focused checks and all 98 selected offline tests passed. No live or ignored tests. |
+| 2026-12-28T11:57:20+10:00 | AU-REDIS-DRIVER-10 | first completion | An unguarded Tokio permit reproduced retention until the second lease dropped. [Client tree `02d1e52f8db3`](testing.md#redis-lease-lifetime-checks) released ready and late returns, including two active publishers alongside a held lease. On macOS 27.0 arm64 with Rust 1.100.1, formatting, library check, strict client Clippy, 17 focused checks and all 103 selected offline tests passed. No live or ignored tests. |

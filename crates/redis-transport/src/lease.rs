@@ -19,11 +19,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{
-        Semaphore,
-        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-        oneshot,
-    },
+    sync::{Semaphore, oneshot},
     task::JoinSet,
     time::{Instant, sleep_until, timeout_at},
 };
@@ -39,7 +35,8 @@ use crate::{
 /// How many leased connections there are and how long they stay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LeaseConfig {
-    /// Idle, in use and being made, all together.
+    /// Idle, in use and being made, all together. Clamped to one through
+    /// Tokio's maximum channel capacity.
     pub connections: usize,
     /// Callers that wait for one. The next is refused at once. Also
     /// bounds queued acquisition messages, including cancelled requests.
@@ -120,11 +117,11 @@ where
         D: Dial<Stream = S>,
     {
         let config = LeaseConfig {
-            connections: config.connections.max(1),
+            connections: config.connections.clamp(1, Semaphore::MAX_PERMITS),
             ..config
         };
         let (wants, incoming) = inbox::channel(config.waiting);
-        let (back, returned) = unbounded_channel();
+        let (back, returned) = inbox::channel(config.connections);
         let waiters = Arc::new(Waiters {
             count: AtomicUsize::new(0),
             turn: Semaphore::new(1),
@@ -206,7 +203,9 @@ where
 /// given up or a transaction is still open.
 pub struct Leased<S, I> {
     connection: Option<Verified<S, I>>,
-    back: UnboundedSender<Option<Verified<S, I>>>,
+    back: Outbox<Option<Verified<S, I>>>,
+    #[cfg(test)]
+    before_return: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin, I> Leased<S, I> {
@@ -235,10 +234,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I> Leased<S, I> {
 
 impl<S, I> Drop for Leased<S, I> {
     fn drop(&mut self) {
-        let connection = self.connection.take();
-        let _ = self
-            .back
-            .send(connection.filter(|connection| connection.line.is_clean()));
+        let connection = self
+            .connection
+            .take()
+            .filter(|connection| connection.line.is_clean());
+        // Each lease returns once and stays counted in in_use until the
+        // owner receives that return. Even a discarded connection has a
+        // slot for its None. Only owner shutdown can refuse the return.
+        if let Some(slot) = self.back.try_reserve() {
+            #[cfg(test)]
+            if let Some(hook) = self.before_return.take() {
+                hook();
+            }
+            slot.send(connection);
+        }
     }
 }
 
@@ -261,8 +270,8 @@ struct Owner<V: Verify, D: Dial> {
     waiters: Arc<Waiters>,
     incoming: Inbox<oneshot::Sender<Answer<D::Stream, V::Identity>>>,
     /// What callers had, or `None` for one that is closed.
-    returned: UnboundedReceiver<Option<Made<V, D>>>,
-    back: UnboundedSender<Option<Made<V, D>>>,
+    returned: Inbox<Option<Made<V, D>>>,
+    back: Outbox<Option<Made<V, D>>>,
     /// The one used last is at the back and goes first.
     idle: VecDeque<(Instant, Made<V, D>)>,
     line: VecDeque<oneshot::Sender<Answer<D::Stream, V::Identity>>>,
@@ -331,6 +340,8 @@ impl<V: Verify, D: Dial> Owner<V, D> {
                 let _ = want.send(Ok(Leased {
                     connection: Some(connection),
                     back: self.back.clone(),
+                    #[cfg(test)]
+                    before_return: None,
                 }));
             }
         }
