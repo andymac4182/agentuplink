@@ -4335,20 +4335,34 @@ mod tests {
         assert!(receiver.try_recv().is_err());
         actor.config.limits.max_queue_bytes = 5_417; // 4,063 data bytes
         actor.flush_pending_outputs().await.unwrap();
-        assert!(receiver.try_recv().is_err());
-        assert_eq!(actor.pending_output_bytes, 2_000);
+        let mut delivered = Vec::new();
+        let mut sequence = 0;
+        while let Ok(CarrierCommand::Frame(frame)) = receiver.try_recv() {
+            let frame = Frame::decode(&frame.bytes).expect("frame decodes");
+            assert_eq!(frame.kind, FrameKind::Data);
+            sequence += 1;
+            assert_eq!(frame.sequence, sequence);
+            assert_ne!(
+                frame.payload, data,
+                "the full parked write still needs room for replay and the encoded frame together"
+            );
+            delivered.extend_from_slice(&frame.payload);
+        }
         actor.config.limits.max_queue_bytes += 1;
         actor.flush_pending_outputs().await.unwrap();
+        while actor.pending_output_bytes > 0 {
+            actor.config.limits.max_queue_bytes += 1;
+            actor.flush_pending_outputs().await.unwrap();
+        }
+        while let Ok(CarrierCommand::Frame(frame)) = receiver.try_recv() {
+            let frame = Frame::decode(&frame.bytes).expect("frame decodes");
+            assert_eq!(frame.kind, FrameKind::Data);
+            sequence += 1;
+            assert_eq!(frame.sequence, sequence);
+            delivered.extend_from_slice(&frame.payload);
+        }
         assert_eq!(actor.pending_output_bytes, 0);
-        assert_eq!(actor.aggregate_retained_bytes(), 4_064);
-        let Ok(CarrierCommand::Frame(frame)) = receiver.try_recv() else {
-            panic!("the write is on the carrier");
-        };
-        let frame = Frame::decode(&frame.bytes).expect("frame decodes");
-        assert_eq!(
-            (frame.kind, frame.sequence, frame.payload),
-            (FrameKind::Data, 1, data)
-        );
+        assert_eq!(delivered, data);
     }
 
     #[tokio::test]

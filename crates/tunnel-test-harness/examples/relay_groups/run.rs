@@ -23,6 +23,9 @@ use super::{
 
 pub type Outcome<T = ()> = Result<T, String>;
 
+#[path = "shard.rs"]
+pub(super) mod shard;
+
 const USAGE: &str = "relay_groups [--groups 1] [--relays 3] [--exits 100 (in each group)] \
 [--rps 0 (in all)] [--seconds 60 (at least 2)] [--transport websocket|masque|masque-h2] \
 [--placement any|same|fixed|direct (with processes)] [--stop none|term|kill|roll|redis|pause:MILLISECONDS|script (steps on stdin)] [--connect-rate 100] \
@@ -33,7 +36,8 @@ const USAGE: &str = "relay_groups [--groups 1] [--relays 3] [--exits 100 (in eac
 [--t3 0 (machines in each group, held by a process)] [--users 0 (of uploads, downloads and calls each, and four times \
 as many WebSockets, to exits and to machines)] [--first-binaries DIRECTORY (what runs before `--stop roll`)] \
 [--holder PROGRAM (this one of another version, for the processes)] [--between 10 (seconds after each relay)] \
-[--websockets no|yes (through exits, which older versions refuse)]";
+[--websockets no|yes (through exits, which older versions refuse)] \
+[--shard-samples true --seconds N --target-exits-per-host 20000 --target-rps-per-host 1000]";
 
 pub struct Options {
     pub groups: usize,
@@ -67,16 +71,25 @@ pub struct Options {
     pub between: u64,
     pub websockets: bool,
     pub directory: Option<PathBuf>,
+    shard: Option<shard::Config>,
 }
 
 impl Options {
+    pub(super) fn shard_samples(&self) -> bool {
+        self.shard.is_some()
+    }
+
     fn read() -> Outcome<Self> {
+        Self::parse(std::env::args().skip(1))
+    }
+
+    fn parse(mut arguments: impl Iterator<Item = String>) -> Outcome<Self> {
         let mut given = BTreeMap::new();
-        let mut arguments = std::env::args().skip(1);
         while let Some(flag) = arguments.next() {
             let value = arguments.next().ok_or(USAGE)?;
             given.insert(flag, value);
         }
+        let shard = shard::Config::take(&mut given)?;
         let mut take =
             |flag: &str, usual: &str| given.remove(flag).unwrap_or_else(|| usual.to_owned());
         let number = |text: String| text.parse::<usize>().map_err(|_| USAGE.to_owned());
@@ -89,6 +102,7 @@ impl Options {
             .map(|it| it.parse().map_err(|_| USAGE));
         let binaries = take("--binaries", "target/release");
         let options = Self {
+            shard,
             groups: number(take("--groups", "1"))?,
             relays,
             processes: number(take("--processes", "0"))?,
@@ -147,6 +161,9 @@ impl Options {
             && options.seconds >= 2
             && (options.placement != Placement::Direct || options.processes > 0)
         {
+            if let Some(config) = &options.shard {
+                config.validate(&options)?;
+            }
             Ok(options)
         } else {
             Err(USAGE.to_owned())
@@ -671,11 +688,18 @@ pub async fn run() -> Outcome {
     )?;
     let witness = log.witness.clone();
     let rolling = options.stop == "roll";
-    let origin = log.observe(if options.users > 0 {
-        streams::origin(witness.clone(), rolling).await?
+    let (origin, recorder) = if let Some(config) = options.shard {
+        shard::require_observer(&groups[0]).await?;
+        let (port, listener) = shard::Origin::bind().await?;
+        (port, Some((config, listener)))
     } else {
-        load::origin(served, witness.clone(), 0, rolling).await?
-    });
+        let origin = log.observe(if options.users > 0 {
+            streams::origin(witness.clone(), rolling).await?
+        } else {
+            load::origin(served, witness.clone(), 0, rolling).await?
+        });
+        (origin, None)
+    };
     let mut all_targets = Vec::new();
     let mut all_exits = Vec::new();
     for group in &groups {
@@ -711,9 +735,14 @@ pub async fn run() -> Outcome {
     if options.processes > 0 {
         for (index, (group, exits)) in groups.iter().zip(&all_exits).enumerate() {
             let mut of_group = Vec::new();
-            for part in exits.chunks(options.exits.div_ceil(options.processes)) {
+            let size = options.exits.div_ceil(options.processes);
+            for (chunk, part) in exits.chunks(size).enumerate() {
+                let mut relays: Vec<_> = group.relays.iter().map(|relay| relay.device).collect();
+                if recorder.is_some() && options.placement == Placement::Fixed {
+                    shard::fixed_ports(&mut relays, chunk * size);
+                }
                 let plan = Plan {
-                    relays: group.relays.iter().map(|relay| relay.device).collect(),
+                    relays,
                     shares: options.shares.clone(),
                     transport: options.transport.clone(),
                     placement: options.placement,
@@ -835,7 +864,19 @@ pub async fn run() -> Outcome {
     } else {
         (options.rps / 10).max(options.groups * options.relays)
     };
-    let waiting: Arc<load::Waiting> = Arc::default();
+    let caller_exits: Vec<Arc<[Arc<Exit>]>> = all_exits
+        .iter()
+        .map(|exits| Arc::from(exits.as_slice()))
+        .collect();
+    let recorder =
+        recorder.map(|(config, origin)| (config.trial(&options, start, &all_exits[0]), origin));
+    let waiting = Arc::new(load::Waiting::new(
+        recorder.as_ref().map(|(trial, _)| trial.clone()),
+    ));
+    if let Some((trial, _)) = &recorder {
+        trial.begin(&options, callers, &all_exits[0])?;
+    }
+    let exits_running = running.len();
     for n in 0..callers {
         let index = n % options.groups;
         let group = &groups[index];
@@ -844,7 +885,7 @@ pub async fn run() -> Outcome {
             relay: (n / options.groups) % options.relays,
             consumers: group.relays.iter().map(|relay| relay.consumer).collect(),
             targets: all_targets[index].clone(),
-            exits: all_exits[index].clone(),
+            exits: caller_exits[index].clone(),
             service: group.service.to_string(),
             token: group.token.clone(),
             tls: tls.clone(),
@@ -857,6 +898,30 @@ pub async fn run() -> Outcome {
             waiting: waiting.clone(),
         };
         running.push(tokio::spawn(caller.run(stop.clone())));
+    }
+    if let Some((trial, origin)) = recorder {
+        drop(waiting);
+        let callers = running.split_off(exits_running);
+        // Stop the exits only after every caller has drained. No origin
+        // receipt writer may remain when the ledger is read.
+        let stop_exits = async move {
+            stop.cancel();
+            let limit = Duration::from_secs(20);
+            let local = shard::drain(running, limit).await;
+            let held = holders.into_iter().flatten().map(Holder::finish_joined);
+            let children = tokio::time::timeout(limit, futures_util::future::join_all(held)).await;
+            local && children.is_ok_and(|results| results.into_iter().all(|ok| ok))
+        };
+        return shard::measure(
+            &options,
+            &groups[0],
+            &all_exits[0],
+            trial,
+            callers,
+            origin,
+            stop_exits,
+        )
+        .await;
     }
     // Keep the rolling group's completions separate until coverage is checked.
     let (first, mut first_done) = mpsc::unbounded_channel();

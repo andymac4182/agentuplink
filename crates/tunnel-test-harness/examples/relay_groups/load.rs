@@ -18,13 +18,13 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc,
     task::{JoinError, JoinHandle, JoinSet},
-    time::{sleep, timeout},
+    time::{sleep, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 
 use super::{
     exits::{Exit, Targets},
-    run::Outcome,
+    run::{Outcome, shard::Trial},
     script::Witness,
 };
 
@@ -221,9 +221,17 @@ pub struct Waiting {
     now: AtomicUsize,
     pub most: AtomicUsize,
     failed_tasks: AtomicUsize,
+    trial: Option<Arc<Trial>>,
 }
 
 impl Waiting {
+    pub fn new(trial: Option<Arc<Trial>>) -> Self {
+        Self {
+            trial,
+            ..Self::default()
+        }
+    }
+
     // A caller can join cleanly even if one of its requests never produced
     // a sample. Count those failures separately from HTTP responses.
     fn joined(&self, result: Result<(), JoinError>) {
@@ -273,7 +281,7 @@ pub struct Caller {
     pub relay: usize,
     pub consumers: Vec<std::net::SocketAddr>,
     pub targets: Arc<Targets>,
-    pub exits: Vec<Arc<Exit>>,
+    pub exits: Arc<[Arc<Exit>]>,
     pub service: String,
     pub token: String,
     pub tls: Arc<rustls::ClientConfig>,
@@ -292,6 +300,14 @@ pub struct Caller {
 type Sender = hyper::client::conn::http1::SendRequest<Empty<Bytes>>;
 
 impl Caller {
+    fn record(&self, number: u64, sample: Sample) {
+        if let Some(trial) = &self.waiting.trial {
+            trial.finish(number, &sample);
+        } else {
+            let _ = self.samples.send(sample);
+        }
+    }
+
     async fn connect(&self, relay: usize) -> Option<Sender> {
         let open = async {
             let stream = TcpStream::connect(self.consumers[relay]).await.ok()?;
@@ -345,18 +361,35 @@ impl Caller {
                 .find(|(at, sender)| *at == relay && !sender.is_closed());
             number += 1;
             let offered_at = caller.now();
-            let Some(place) = caller.waiting.begin() else {
-                let _ = caller.samples.send(Sample {
-                    group: caller.group,
-                    relay,
-                    exit: usize::MAX,
-                    offered_at,
-                    at: offered_at,
-                    micros: 0,
-                    status: 0,
-                    refusal: "not sent, too many wait".to_owned(),
-                    path: String::new(),
-                });
+            // The queue decision and offer share a timestamp, even if full.
+            let place = caller.waiting.begin();
+            let number = match &caller.waiting.trial {
+                None => number,
+                Some(trial) => {
+                    let Some(id) = trial.offer(relay, seed, place.is_some()) else {
+                        break;
+                    };
+                    if place.is_none() {
+                        continue; // The ledger already recorded the rejection.
+                    }
+                    id
+                }
+            };
+            let Some(place) = place else {
+                caller.record(
+                    number,
+                    Sample {
+                        group: caller.group,
+                        relay,
+                        exit: usize::MAX,
+                        offered_at,
+                        at: offered_at,
+                        micros: 0,
+                        status: 0,
+                        refusal: "not sent, too many wait".to_owned(),
+                        path: String::new(),
+                    },
+                );
                 continue;
             };
             let (caller, idle) = (caller.clone(), idle.clone());
@@ -381,20 +414,36 @@ impl Caller {
         offered_at: u64,
     ) -> Option<Sender> {
         let began = Instant::now();
+        // Only the measured workload uses a single offer-to-completion
+        // deadline. Legacy trials still allow the separate five-second dial.
+        let deadline = self
+            .waiting
+            .trial
+            .as_ref()
+            .map(|trial| trial.expires(number));
         let mut connection = match connection {
             Some((_, sender)) => Some(sender),
-            None => self.connect(relay).await,
+            None => match deadline {
+                Some(until) => timeout_at(until, self.connect(relay)).await.ok().flatten(),
+                None => self.connect(relay).await,
+            },
         };
         let chosen = (seed ^ number.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 20;
         let place = usize::try_from(chosen).unwrap_or(0) % self.exits.len();
-        let exit = &self.exits[place];
         let path = format!("/{seed:x}/{number}/{relay}/{place}");
         let (status, refusal) = match &mut connection {
             None => (0, "not connected".to_owned()),
             Some(sender) => {
-                let asked = timeout(self.patience, self.ask(sender, exit, &path));
-                let answer = asked.await.ok().flatten();
-                answer.unwrap_or((0, "no answer".to_owned()))
+                let asked = self.ask(sender, place, number, &path);
+                let answer = match deadline {
+                    Some(until) => timeout_at(until, asked).await,
+                    None => timeout(self.patience, asked).await,
+                };
+                match answer {
+                    Ok(Some(answer)) => answer,
+                    Err(_) if deadline.is_some() => (0, "expired".to_owned()),
+                    _ => (0, "no answer".to_owned()),
+                }
             }
         };
         let at = self.now();
@@ -402,29 +451,43 @@ impl Caller {
         if self.record_answers && status == 200 {
             self.targets.witness.answered(&path, at);
         }
-        let _ = self.samples.send(Sample {
-            group: self.group,
-            relay,
-            exit: place,
-            offered_at,
-            at,
-            micros,
-            status,
-            refusal,
-            path,
-        });
+        self.record(
+            number,
+            Sample {
+                group: self.group,
+                relay,
+                exit: place,
+                offered_at,
+                at,
+                micros,
+                status,
+                refusal,
+                path,
+            },
+        );
         connection.filter(|_| status != 0)
     }
 
-    async fn ask(&self, sender: &mut Sender, exit: &Exit, path: &str) -> Option<(u16, String)> {
+    async fn ask(
+        &self,
+        sender: &mut Sender,
+        place: usize,
+        number: u64,
+        path: &str,
+    ) -> Option<(u16, String)> {
         sender.ready().await.ok()?;
         let request = Request::get(path)
             .header("host", "localhost")
             .header("authorization", format!("Bearer {}", self.token))
             .header("x-service-id", &self.service)
-            .header("x-exit-node-id", exit.device.to_string())
+            .header("x-exit-node-id", self.exits[place].device.to_string())
             .body(Empty::new())
             .ok()?;
+        if let Some(trial) = &self.waiting.trial
+            && !trial.submit(number, place)
+        {
+            return None;
+        }
         let answer = sender.send_request(request).await.ok()?;
         let status = answer.status().as_u16();
         let body = answer.into_body().collect().await.ok()?.to_bytes();

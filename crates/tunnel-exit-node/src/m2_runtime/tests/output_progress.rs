@@ -223,9 +223,11 @@ async fn progress_preserves_pending_bytes_on_refusal_and_charges_exactly_on_prog
     let limit = 256 * 1024;
     actor.config.limits.max_queue_bytes = limit;
     // Let a previously queued writer use one byte more than would fit
-    // alongside the new replay payload, encoded frame and critical reserve.
+    // alongside the new replay payload, encoded frame and the projected
+    // replay reserve (payload, header and feedback).
     let full_charge = 2 * payload.len() + tunnel_protocol::HEADER_LEN;
-    let busy = limit - critical_reserved_bytes(limit) - full_charge + 1;
+    let replay_reserve = payload.len() + tunnel_protocol::HEADER_LEN + M2_FEEDBACK_BYTES;
+    let busy = limit - replay_reserve - full_charge + 1;
     actor
         .reserve_carrier_budget(busy, true)
         .expect("prior write fits");
@@ -258,10 +260,7 @@ async fn progress_preserves_pending_bytes_on_refusal_and_charges_exactly_on_prog
         WriterWait::Idle
     );
     assert_eq!(actor.pending_output_bytes, 0);
-    assert_eq!(
-        actor.aggregate_retained_bytes(),
-        limit - critical_reserved_bytes(limit)
-    );
+    assert_eq!(actor.aggregate_retained_bytes(), limit - replay_reserve);
     actor.data_budget.release(busy - 1);
     assert_eq!(
         actor.data_budget.current(),

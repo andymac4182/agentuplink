@@ -1510,7 +1510,7 @@ enum OutputReservation {
 }
 
 #[derive(Debug)]
-struct PendingOutput {
+pub(super) struct PendingOutput {
     stream_id: u64,
     kind: FrameKind,
     payload: Vec<u8>,
@@ -12827,6 +12827,7 @@ impl M2Actor {
     /// exactly 64 KiB free. Shorten only the first sequencing of a DATA
     /// prefix. A retransmission always uses its original frame boundary.
     fn deferred_data_prefix(&self, prefix: usize) -> usize {
+        let mut prefix = prefix;
         if self.data_budget.current() == 0 && self.streams.totals().replay_bytes == 0 {
             let free = self
                 .config
@@ -12844,10 +12845,56 @@ impl M2Actor {
                 .saturating_sub(peer)
                 .saturating_sub(tunnel_protocol::HEADER_LEN + M2_FEEDBACK_BYTES);
             if room > 0 {
-                return prefix.min(room);
+                prefix = prefix.min(room);
+            }
+        }
+        // RESET reasons can leave a few bytes of replay after a DATA ACK.
+        // Shorten only in that leftover-reason case; a retained DATA copy
+        // must still wait for its ACK rather than spending the remainder.
+        let reset_reasons_only =
+            self.streams.totals().replay_bytes <= M2_CARRIER_RESERVED_FRAMES * size_of::<u16>();
+        if self.data_budget.current() == 0
+            && reset_reasons_only
+            && prefix > 0
+            && !self.deferred_data_fits(prefix)
+        {
+            let mut low = 0;
+            let mut high = prefix;
+            while low < high {
+                let mid = (low + high).div_ceil(2);
+                if self.deferred_data_fits(mid) {
+                    low = mid;
+                } else {
+                    high = mid - 1;
+                }
+            }
+            if low > 0 {
+                prefix = low;
             }
         }
         prefix
+    }
+
+    /// Whether sequencing `payload` deferred DATA bytes would fit after
+    /// the pending charge is lifted and the encoded copy is reserved.
+    fn deferred_data_fits(&self, payload: usize) -> bool {
+        if payload == 0 {
+            return false;
+        }
+        let encoded = payload.saturating_add(tunnel_protocol::HEADER_LEN);
+        let charge = encoded.saturating_add(payload);
+        let limit = self.config.limits.max_queue_bytes;
+        let drainable = charge <= limit.saturating_sub(critical_reserved_bytes(limit))
+            && self.streams.totals().replay_bytes == 0;
+        let reserved = if self.data_budget.current() == 0 && drainable {
+            M2_FEEDBACK_BYTES
+        } else {
+            self.fresh_bulk_reserve(payload)
+        };
+        self.retained_without_writer()
+            .saturating_sub(payload)
+            .saturating_add(charge)
+            <= limit.saturating_sub(reserved)
     }
 
     /// Remove the pending charge before checking the frame's replay and

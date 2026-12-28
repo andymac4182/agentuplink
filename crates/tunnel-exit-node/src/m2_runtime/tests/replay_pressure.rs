@@ -687,7 +687,9 @@ async fn further_reset_reasons_wait_without_consuming_the_last_replay_space() {
         .await
         .unwrap();
     let mut resets = 0;
-    for _ in 0..=sibling.len() {
+    // First sequencing can split a sibling DATA record, so drain until the
+    // deferred RESET and every remaining prefix have left the queue.
+    for _ in 0..=sibling.len() + actor.pending_outputs.len() + MAX_PAYLOAD_LEN {
         actor.progress_pending_outputs().await.unwrap();
         for frame in super::output_progress::drain_frames(&mut writer) {
             if frame.kind == FrameKind::Reset {
@@ -701,6 +703,9 @@ async fn further_reset_reasons_wait_without_consuming_the_last_replay_space() {
                 )
                 .await
                 .unwrap();
+        }
+        if actor.pending_outputs.is_empty() {
+            break;
         }
     }
     assert_eq!(resets, 1);
@@ -1817,7 +1822,7 @@ async fn replay_with_full_sibling(len: usize, terminal: FrameKind, fs: Option<Fs
     let mut fs_resets = 0;
     // First drain any reissued windows. Then allow a turn for each
     // retained record and the optional filesystem RESET.
-    for _ in 0..=sibling.len() + 1 {
+    for _ in 0..=sibling.len() + f.actor.pending_outputs.len() + 1 {
         assert!(f.actor.aggregate_retained_bytes() <= MIN_QUEUE);
         for frame in super::output_progress::drain_frames(&mut writer) {
             if matches!(frame.kind, FrameKind::WindowUpdate | FrameKind::Ack) {
@@ -1865,7 +1870,11 @@ async fn replay_with_full_sibling(len: usize, terminal: FrameKind, fs: Option<Fs
             .await
             .expect("writer drained");
     }
-    assert_eq!(delivered, sibling);
+    assert_eq!(
+        delivered.concat(),
+        sibling.concat(),
+        "sibling DATA is delivered in order even when the first prefix is shortened"
+    );
     assert_eq!(fs_resets, usize::from(fs.is_some()));
     if fs.is_some() {
         assert_eq!(
