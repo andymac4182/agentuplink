@@ -12,7 +12,7 @@ use rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::{
     io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, oneshot, watch},
-    time::timeout,
+    time::{Instant, timeout},
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_tungstenite::{
@@ -86,6 +86,31 @@ pub struct Asked {
     pub answer: oneshot::Sender<Vec<String>>,
 }
 
+/// The connector's temporary listener owner needs the outcome of the
+/// welcome, in addition to the address request. No part of this receipt
+/// is sent to the app.
+#[derive(Debug)]
+pub struct PortRequest {
+    pub asked: Asked,
+    /// The local flush time. Closure without a timestamp cancels the offer.
+    pub flushed: oneshot::Receiver<Instant>,
+    /// Bound the provisional socket even if the writer stops being polled.
+    pub deadline: Instant,
+}
+
+#[derive(Clone)]
+enum Opener {
+    Addresses(mpsc::Sender<Asked>),
+    Ports(mpsc::Sender<PortRequest>),
+}
+
+#[derive(Default)]
+struct Offer {
+    direct: Vec<String>,
+    passing: bool,
+    receipt: Option<oneshot::Sender<Instant>>,
+}
+
 /// Those that wait at once.
 const ASKED: usize = 16;
 /// For a port to open.
@@ -108,12 +133,18 @@ async fn send_answer(
     answer: &Answer,
     step: Duration,
     place: Option<&Place>,
+    receipt: Option<oneshot::Sender<Instant>>,
 ) -> io::Result<Option<Visit>> {
     let mut visit = match (answer, place) {
         (Answer::Welcome { .. }, Some(place)) => place.reserve()?,
         _ => None,
     };
     timeout(step, write_frame(io, answer)).await??;
+    // No suspension between local flush and confirmation. On every error,
+    // timeout or cancellation the sender drops without a timestamp.
+    if let Some(receipt) = receipt {
+        let _ = receipt.send(Instant::now());
+    }
     if let Some(visit) = &mut visit {
         visit.admit();
     }
@@ -146,7 +177,7 @@ pub struct Machine {
     pub(crate) room: Room,
     direct: watch::Sender<Vec<String>>,
     /// Who opens a port when an app asks for it.
-    opener: watch::Sender<Option<mpsc::Sender<Asked>>>,
+    opener: watch::Sender<Option<Opener>>,
     expected: Expected,
     bounds: Bounds,
     shares: Shares,
@@ -318,7 +349,15 @@ impl Machine {
     /// come to this machine itself.  Nobody else hears of the answers.
     pub fn asked(&self) -> mpsc::Receiver<Asked> {
         let (opener, asked) = mpsc::channel(ASKED);
-        self.opener.send_replace(Some(opener));
+        self.opener.send_replace(Some(Opener::Addresses(opener)));
+        asked
+    }
+
+    /// Like [`Self::asked`], with a receipt for each local welcome flush.
+    /// A temporary port must stay provisional until it has this receipt.
+    pub fn requested_ports(&self) -> mpsc::Receiver<PortRequest> {
+        let (opener, asked) = mpsc::channel(ASKED);
+        self.opener.send_replace(Some(Opener::Ports(opener)));
         asked
     }
 
@@ -329,25 +368,50 @@ impl Machine {
     }
 
     /// Where an app at `here` can come now, and whether only now.
-    async fn direct_for(&self, here: Option<Vec<String>>) -> (Vec<String>, bool) {
+    async fn direct_for(&self, here: Option<Vec<String>>) -> Offer {
         let kept = self.direct.borrow().clone();
         let opener = self.opener.borrow().clone();
         let (true, Some(here), Some(opener)) = (kept.is_empty(), here, opener) else {
-            return (kept, false);
+            return Offer {
+                direct: kept,
+                ..Offer::default()
+            };
         };
         let here = here.iter().take(MOST_HERE);
         let here: Vec<IpAddr> = here.filter_map(|ip| ip.parse().ok()).collect();
         if here.is_empty() {
-            return (kept, false);
+            return Offer::default();
         }
         let (answer, answered) = oneshot::channel();
         // The app waits for its welcome meanwhile, and does well without.
-        if opener.try_send(Asked { here, answer }).is_err() {
-            return (kept, false);
-        }
+        let asked = Asked { here, answer };
+        let receipt = match opener {
+            Opener::Addresses(sender) => {
+                if sender.try_send(asked).is_err() {
+                    return Offer::default();
+                }
+                None
+            }
+            Opener::Ports(sender) => {
+                let (receipt, flushed) = oneshot::channel();
+                let request = PortRequest {
+                    asked,
+                    flushed,
+                    deadline: Instant::now() + OPENS + STEP,
+                };
+                if sender.try_send(request).is_err() {
+                    return Offer::default();
+                }
+                Some(receipt)
+            }
+        };
         match timeout(OPENS, answered).await {
-            Ok(Ok(at)) => (at, true),
-            _ => (kept, false),
+            Ok(Ok(direct)) if !direct.is_empty() => Offer {
+                direct,
+                passing: true,
+                receipt,
+            },
+            _ => Offer::default(),
         }
     }
 
@@ -579,20 +643,25 @@ impl Machine {
             Ok(app) if place.is_some() => Some(self.bounds.inside(app).ok_or(Ended::Crowded)?),
             _ => None,
         };
-        let answer = match app {
+        let (answer, receipt) = match app {
             Ok(app) => {
-                let (tickets, (direct, passing)) =
-                    tokio::join!(self.tickets(app), self.direct_for(here));
-                Answer::Welcome {
-                    zstd: true,
-                    tickets,
-                    passing: passing && !direct.is_empty(),
-                    direct,
-                }
+                // Finish potentially slow storage work before asking the
+                // owner to bind a provisional listener.
+                let tickets = self.tickets(app).await;
+                let offer = self.direct_for(here).await;
+                (
+                    Answer::Welcome {
+                        zstd: true,
+                        tickets,
+                        passing: offer.passing,
+                        direct: offer.direct,
+                    },
+                    offer.receipt,
+                )
             }
-            Err(why) => Answer::Refused { why },
+            Err(why) => (Answer::Refused { why }, None),
         };
-        let visit = send_answer(&mut tls, &answer, step, place)
+        let visit = send_answer(&mut tls, &answer, step, place, receipt)
             .await
             .map_err(Ended::Failed)?;
         match app {
@@ -678,7 +747,6 @@ impl Machine {
 mod tests {
     use tokio::io::{BufWriter, copy_bidirectional, duplex};
     use tokio::sync::Barrier;
-    use tokio::time::Instant;
 
     use super::*;
     use crate::DirectActivity;
@@ -713,7 +781,7 @@ mod tests {
                     expired.wait().await;
                 }
                 let result =
-                    send_answer(&mut writer, &welcome(), STEP_DIRECTLY, Some(&place)).await;
+                    send_answer(&mut writer, &welcome(), STEP_DIRECTLY, Some(&place), None).await;
                 drop(writer);
                 result
             };
@@ -768,6 +836,7 @@ mod tests {
                 &answer,
                 STEP_DIRECTLY,
                 Some(&place),
+                None,
             ));
             assert!(futures_util::poll!(&mut write).is_pending());
             assert!(!port.used_since_last_check());
@@ -779,6 +848,83 @@ mod tests {
             }
             assert!(!port.used_since_last_check());
             assert!(port.close_if_idle());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_port_receipt_requires_a_successful_local_welcome_flush() {
+        enum Finish {
+            Cancel,
+            Disconnect,
+            Timeout,
+            Flush,
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let origin = LoopbackOrigin::new("127.0.0.1", 3000).unwrap();
+        let machine = Machine::open(Store::in_state(directory.path()), origin, |_| {}).unwrap();
+        let mut requests = machine.requested_ports();
+        for finish in [
+            Finish::Cancel,
+            Finish::Disconnect,
+            Finish::Timeout,
+            Finish::Flush,
+        ] {
+            let start = Instant::now();
+            let owner = async {
+                let request = timeout(STEP, requests.recv()).await.unwrap().unwrap();
+                assert_eq!(request.deadline, start + OPENS + STEP);
+                request
+                    .asked
+                    .answer
+                    .send(vec!["127.0.0.1:7443".into()])
+                    .unwrap();
+                request.flushed
+            };
+            let (offer, mut flushed) =
+                tokio::join!(machine.direct_for(Some(vec!["127.0.0.1".into()])), owner);
+            assert!(offer.passing);
+            let answer = Answer::Welcome {
+                zstd: true,
+                tickets: Vec::new(),
+                direct: offer.direct,
+                passing: offer.passing,
+            };
+            // The whole frame fits in the buffer. Only flush has to wait.
+            let (writer, mut reader) = duplex(1);
+            let mut writer = BufWriter::new(writer);
+            let mut write = Box::pin(send_answer(&mut writer, &answer, STEP, None, offer.receipt));
+            assert!(futures_util::poll!(&mut write).is_pending());
+            assert!(matches!(
+                flushed.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            match finish {
+                Finish::Cancel => drop(write),
+                Finish::Disconnect => {
+                    drop(reader);
+                    assert!(write.await.is_err());
+                }
+                Finish::Timeout => {
+                    assert!(matches!(write.await, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+                }
+                Finish::Flush => {
+                    tokio::time::advance(Duration::from_secs(1)).await;
+                    let (sent, received) = timeout(STEP, async {
+                        tokio::join!(write, read_frame::<Answer>(&mut reader))
+                    })
+                    .await
+                    .unwrap();
+                    assert!(sent.unwrap().is_none());
+                    assert_eq!(received.unwrap(), answer);
+                    assert_eq!(flushed.try_recv().unwrap(), Instant::now());
+                    continue;
+                }
+            }
+            assert!(matches!(
+                flushed.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
         }
     }
 

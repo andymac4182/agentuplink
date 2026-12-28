@@ -181,11 +181,17 @@ by the relay first and names its local addresses in its encrypted hello. Where t
 possible match, it lets the system choose a port and names it in the welcome. That costs no extra round trip.
 
 - It listens only at the machine's private, link-local and Tailscale addresses, and never at one that the internet knows.
-- Each listener has its own timer, checked once a second. An unused port expires 30 seconds after its last
-  offer. Once an app uses it, it stays open for five minutes after the last app leaves. A visit shorter
-  than one check counts too. A TCP connection alone does not renew it.
+- The machine binds a new port provisionally. It starts accepting after it flushes the relay welcome
+  locally. That flush starts the 30-second offer. It does not prove that the app received the welcome.
+  A failed or cancelled welcome adds no time. An existing port keeps its deadline during a renewal,
+  and a late result cannot reopen it. The machine waits up to 500 ms for addresses and 15 seconds to
+  write a relay welcome. At most 16 offers can await confirmation at once.
+- Each listener checks for expiry once a second. An app that wins admission holds the port before the
+  first byte of its direct welcome. If idle expiry wins, the machine sends no welcome on that connection.
+  A successful direct welcome keeps the port open through the visit and for five minutes after the
+  last app leaves. Even a visit between checks counts. TCP alone and a failed welcome earn no idle time.
 - The machine drops the listener when its address disappears and drops all temporary listeners on shutdown
-  or a detected sleep. A canceled request does not keep a port open if the reply can no longer be delivered.
+  or a detected sleep, including those still waiting for a welcome.
 - The fork keeps temporary addresses in memory. It compares local addresses when choosing a route.
   A change during an outstanding request or delayed retry is a separate client case.
 - The machine checks at most 32 hints. It compares the first half of a private IPv4 address or the `/64` of a
