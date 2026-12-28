@@ -32,6 +32,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tunnel_connector::TICKET_HEADER;
 use zeroize::Zeroizing;
 
@@ -373,6 +374,11 @@ pub async fn connect_websocket<S: Io + 'static>(
         |(invite, _)| PassKey::of(invite.secret().as_bytes()),
     );
     let (near, mut far) = tokio::io::duplex(1 << 16);
+    let gone = CancellationToken::new();
+    let near = CarrierEnd {
+        io: near,
+        _lifetime: gone.clone().drop_guard(),
+    };
     let carried = async {
         // Whole in one piece, as TLS writes it.
         let mut first = Vec::with_capacity(1 << 14);
@@ -398,10 +404,15 @@ pub async fn connect_websocket<S: Io + 'static>(
             socket.flush().await?;
         }
         // A whole record at a time, and more when there is more.
-        let copying = async move {
-            tokio::io::copy_bidirectional_with_sizes(&mut far, &mut socket, COPY, COPY).await
-        };
-        tokio::spawn(copying);
+        tokio::spawn(async move {
+            tokio::select! {
+                // Let an ordinary close finish if it can. A silent peer may
+                // otherwise keep the reverse copy alive after the app leaves.
+                biased;
+                _ = tokio::io::copy_bidirectional_with_sizes(&mut far, &mut socket, COPY, COPY) => {}
+                () = gone.cancelled() => {}
+            }
+        });
         Ok(())
     };
     let connecting = connect(near, machine, key, invite, None);
@@ -604,5 +615,52 @@ impl<S: Io> AsyncWrite for Welcomed<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.tls).poll_shutdown(cx)
+    }
+}
+
+/// Tie the copier to the actual I/O. Connect can be cancelled before a
+/// Connection exists, and an upgraded stream can outlive the last handle.
+struct CarrierEnd {
+    io: tokio::io::DuplexStream,
+    _lifetime: DropGuard,
+}
+
+impl AsyncRead for CarrierEnd {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CarrierEnd {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
