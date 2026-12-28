@@ -325,12 +325,22 @@ excluding frame parsing, real I/O and the bulk fast path.
 
 ### Report validation
 
-Run the [private synthetic fixtures](test_verify_kani.py) without Cargo,
-a verifier installation or any service.
+Run the [private synthetic fixtures](test_verify_kani.py) and
+[staging checks](test_staging.py) without Cargo, a verifier installation
+or any service. Use a temporary directory outside the checkout.
 
 ```sh
 python3 -I -B formal/redis/test_verify_kani.py
+python3 -I -B formal/redis/test_staging.py
 ```
+
+The staging tests compare the manifest, lockfile and both client source
+trees with their private copies, allowing only proof imports. They check
+the harness names and the production `owed.left` call. For each control
+they check the selected harness, mutation and copied excerpts, then
+interrupt the runner immediately before Kani and verify restoration.
+The tests cannot establish that the proof adapters type-check or that
+any cover or assertion is reachable.
 
 The [pinned Kani export](https://github.com/model-checking/kani/blob/64ba3483a3c3383f5d6d1b2fc3360fc9b2799567/kani-driver/src/frontend/schema_utils.rs)
 gives a success count and lists the other property IDs. The runner checks
@@ -493,6 +503,19 @@ all 30 mutation sites matched once and restaging restored the original
 excerpts. The scanner adapters and actual parser verification are separate
 from this comparison.
 
+At `f05213e57633e8a2021446ed5dbf02ccae4a07ff` the Transport and Twin
+source trees are `174c9ff8e03863dbd96349811f3eee79172db91e` and
+`443498979dbe24cad4f247fcba7a892fa3e35630`. The inventory requests
+27 Transport harnesses, 77 covers and 23 controls, plus 18 Twin harnesses,
+56 covers and seven controls. **Solver verification remains pending.**
+A private Rust type check at that revision reproduced four `E0061` errors
+in the Transport proofs. Three `Scanner::whole` calls still lack the debt
+argument and `Frames::scan` still accepts only the input slice. The count
+passed through both adapters must include the current frame and only the
+remaining top-level replies of that same request. Only the final frame
+can use the last byte. Recheck the adapters and the extra nonfinal cover
+before running the solver. Full parser behavior is separate.
+
 The [synthetic fixtures](test_verify_kani.py) exercise the report reader
 only. A private native fixture with concrete inputs exercised the two
 resumption paths and detected each of the three mutations. It supplies a
@@ -530,8 +553,32 @@ return on refusal. Each was detected. An earlier draft detected a retained
 sender only at the later signal check. Testing the return event first
 restored the named failure without dropping either check.
 
-A new solver run is pending. The results below predate both the new
-harness and the stricter checks on helpers and collateral diagnostics.
+**Client checks.** On the same sources, ordinary workspace formatting,
+standalone proof formatting, Transport library Clippy and Twin all-target
+Clippy passed with Rust 1.100.1 and warnings denied. Six focused Twin
+tests passed. The normal filtered Transport test build hit its 38 s cap
+compiling a development dependency before any test ran.
+
+A private test binary then ran 19 existing Transport tests. Its entry
+point used `src/lib.rs` plus the shared integration tests as a separate
+module, the unchanged client sources and the workspace lockfile.
+`cargo rustc --locked --offline` passed `--test` to that binary with
+Tokio's `test-util` and `rt-multi-thread` features, without the test-only
+TLS provider build. The final build used `clippy-driver` as workspace
+wrapper with `-D warnings -D clippy::all` and took 10.02 s under a 23 s
+cap. A single test thread passed the following cases in 0.04 s under
+an 8 s cap.
+
+- Eleven shared schedules covered withdrawal, loss before and after
+  dispatch, publication refusal, driver drop and interrupted cleanup.
+- Two shared integration tests covered silence and timeout classification.
+- One in-place reply test kept the budget with its request. Five budget
+  tests covered exact fills, splits, an expired owner, the input cap and
+  mandatory bulk trailers, using in-memory streams or a direct scanner.
+
+No live Redis or full workspace test ran. A new solver run is pending.
+The results below predate both the new harness and the stricter checks
+on helpers and collateral diagnostics.
 
 ### Driver at `6c128114`
 

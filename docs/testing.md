@@ -26,8 +26,10 @@ command and byte capacity separately after both cancellation and refused
 publication. The [new proof inputs](../formal/redis/README.md#pending-checks-on-c5e60ea9)
 add open-admission timeout and resumed cleanup after a pending receive.
 Run `python3 -I -B formal/redis/test_verify_kani.py` to test the report
-reader alone. Results for the earlier driver predate the stricter checks
-on helper reachability and collateral failures.
+reader and `python3 -I -B formal/redis/test_staging.py` to compare the
+client sources, proof imports and mutation targets. Both checks run
+without a solver. Results for the earlier driver predate the stricter
+checks on helper reachability and collateral failures.
 
 Lean connects terminal outcomes to FIFO dispatch, matches
 refunds to outstanding owners and ties slot reuse to the final physical
