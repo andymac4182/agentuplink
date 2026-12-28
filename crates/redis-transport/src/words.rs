@@ -114,24 +114,47 @@ impl Left {
     }
 }
 
-/// Whether a request was handed to the connection.
-pub(crate) struct Gone(AtomicBool);
+/// One decision per hand-off. Only the caller can withdraw, and only the
+/// driver can dispatch. Neither can reverse the other's decision.
+enum Dispatch {
+    Waiting,
+    Withdrawn,
+    Sent,
+}
+
+pub(crate) struct Gone(AtomicUsize);
 
 impl Gone {
     pub(crate) fn new() -> Self {
-        Self(AtomicBool::new(false))
+        Self(AtomicUsize::new(Dispatch::Waiting as usize))
     }
 
+    /// The caller has its parcel back and is about to hand it over again.
     pub(crate) fn reset(&self) {
-        self.0.store(false, Ordering::Relaxed);
+        self.0.store(Dispatch::Waiting as usize, Ordering::Relaxed);
     }
 
-    /// In the step that hands it over, before anything of it can leave.
-    pub(crate) fn set(&self) {
-        self.0.store(true, Ordering::Release);
+    fn decide(&self, decision: Dispatch) -> bool {
+        self.0
+            .compare_exchange(
+                Dispatch::Waiting as usize,
+                decision as usize,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub(crate) fn withdraw(&self) -> bool {
+        self.decide(Dispatch::Withdrawn)
+    }
+
+    /// Only a successful claim permits handing bytes to the connection.
+    pub(crate) fn set(&self) -> bool {
+        self.decide(Dispatch::Sent)
     }
 
     pub(crate) fn get(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.load(Ordering::Acquire) == Dispatch::Sent as usize
     }
 }
