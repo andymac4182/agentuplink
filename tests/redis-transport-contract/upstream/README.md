@@ -23,54 +23,23 @@ for this integration.
 
 ### Repeat the focused offline checks
 
-Use the existing private target directory for this worktree. These filters
-select the scripted review cases by exact name. Keep the filters in place
-during the hold. Cargo's `--offline` option alone only controls dependency
-access. It does not prevent a test from starting a server.
+After host clearance use the [private target setup](../../../docs/testing.md#redis-contract-fixture-review)
+and [offline checks](../../../docs/testing.md#offline-fixture-checks).
+In that shell the isolated selection is
 
 ```sh
-export RUSTUP_TOOLCHAIN=1.100.1 CARGO_NET_OFFLINE=true
-export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=1
-export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-M=tests/redis-transport-contract/Cargo.toml
-timeout -k 5s 60s cargo test --offline --locked -j 1 -p redis-transport --lib -- --test-threads=1 request::tests reply::tests
-timeout -k 5s 60s cargo test --offline --locked -j 1 -p redis-twin --lib -- --test-threads=1 wire::tests pool::tests
-for features in upstream upstream,transport; do
-  timeout -k 5s 60s cargo test --offline --locked -j 1 --manifest-path "$M" \
-    --features "$features" --test upstream -- --test-threads=1 --exact \
-    bloom::untyped commands::shared_expire_and_single_error group::crossslot_error \
-    group::hundred_reads runtime::abandoned_watchdog runtime::batch_bound \
-    runtime::batch_byte_boundary runtime::big_duplex runtime::byte_status \
-    runtime::cancelled_rejection runtime::configured_batches runtime::cut_write \
-    runtime::drop_during_drain runtime::dropped_handles runtime::excluded_verbs \
-    runtime::final_handle_watchdog runtime::group_bound runtime::oversized_group \
-    runtime::split_timeout runtime::unanswered runtime::unsupported_modes scripts::packed \
-    search::vector::distinct_schemas server::disposable::child_identity_is_unambiguous \
-    server::disposable::fixture_controls_its_own_addresses_and_storage \
-    server::disposable::identity_reply_has_a_byte_limit_and_one_deadline \
-    server::disposable::simulated_owner_exits_on_parent_eof \
-    server::disposable::stalled_close_defers_reaping \
-    setup::auth_answers setup::guarded_login setup::stalled_setup setup::urls \
-    streams::claims::legacy streams::retention::status_shapes \
-    transaction::cancellation::retained_pool types::integer_projection types::retained \
-    wire::absent_codes wire::aggregate_boundaries wire::alignment::empty_array_depth \
-    wire::alignment::malformed_after_dispatch wire::alignment::nested_loading \
-    wire::alignment::nested_loading_at_eof wire::completed_error_once \
-    wire::drain::heterogeneous wire::drain::reuse wire::error_boundaries \
-    wire::error_codes_are_answers wire::every_chunk_and_mixed_errors \
-    wire::generated_round_trips wire::incomplete_at_cap wire::incomplete_bulk_at_eof \
-    wire::length_forms wire::long_line_limit wire::malformed_element_is_terminal \
-    wire::nested_error_and_nulls wire::numeric_line_limit wire::packed_arguments \
-    wire::padded_integer_budget wire::padded_lengths wire::pipeline_at_cap \
-    wire::refuses_resp3 wire::signed_integers wire::truncated_or_clean_end \
-    wire::wide_arrays
-done
+fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" offline
 ```
 
-The full mapping audit deliberately rejects these filtered results.
-The two cleanup checks re-enter the test binary using a private directory
-and a held loopback port. The scripted roles launch no Redis and accept no
-traffic. These commands do not supply the raw seeds.
+[The allowlists](trial.py) cover all 65 Transport and 61 Twin scripted
+contract checks on Unix. Transport alone has the Bloom, vector schema,
+URL and two stream checks. Only Twin has `runtime::excluded_verbs`.
+Both clients run the library checks, including the request, reply, wire
+and pool tests. Every case has a separate invocation and residue check.
+The two scripted cleanup workers re-enter their test binary with a
+private directory and a held loopback port. They start no Redis and
+accept no traffic. No seeded input is supplied. The full audit requires
+a fresh run of every registered case.
 
 ### Pipeline reply budget (REDIS-RS-07)
 
@@ -86,14 +55,9 @@ Transport the test checks `Stage::Reply`, `Protocol(Limit)` and
 `Sent::Unknown` before the adapter maps the error to `OutcomeUnknown`.
 The next command must be `NotDispatched`. No source row earns credit.
 
-Run the contract filters above and these offline regressions with the
-same private target and environment.
-
-```sh
-cargo test --locked --offline -p redis-transport --lib -- \
-  reply::budget:: shared::tests::in_place_budget_is_for_one_request_even_with_a_neighbour \
-  --test-threads=1
-```
+The offline stage above also runs every `reply::budget::` case and
+`shared::tests::in_place_budget_is_for_one_request_even_with_a_neighbour`
+as separate Transport library checks.
 
 The [driver tests](../../../crates/redis-transport/src/reply/budget.rs)
 cover every positive byte limit through three replies with nested arrays,
@@ -262,16 +226,13 @@ stream deduplication before Twin issues XADD, or subscribe before the
 transport issues PUBLISH. Only commands exercised through the public
 client count in the mapping. Neither client exposes a subscription API.
 
+Use the [private target setup](../../../docs/testing.md#redis-contract-fixture-review)
+and complete the cleared short trial first. To run all unseeded contracts
+and the Transport crate independently of the two source audits, use
+
 ```sh
-M=tests/redis-transport-contract/Cargo.toml
 export REDIS_CONTRACT_MODULES=/opt/homebrew/lib/redis/modules
-export RUSTUP_TOOLCHAIN=1.100.1 CARGO_NET_OFFLINE=true
-export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=1
-export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-for features in upstream upstream,transport; do
-  timeout -k 5s 180s cargo test --offline --locked -j 1 --manifest-path "$M" --test upstream --features "$features" -- --include-ignored --test-threads=1
-done
-timeout -k 5s 180s cargo test --offline --locked -j 1 -p redis-transport -- --include-ignored --test-threads=1
+fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" unseeded-live
 ```
 
 These standalone commands omit the 24 raw inputs. The complete audit uses
@@ -397,14 +358,16 @@ does not establish server acceptance or measure elapsed time.
 Use the scratch directory from the inventory step and the module path
 from the local checks. Run these commands at the repository root.
 Both `--run` invocations remain on hold pending independent review.
+Use the [private target and wrapper](../../../docs/testing.md#redis-contract-fixture-review)
+with both the archive and module settings in the same shell.
 
 ```sh
 M=tests/redis-transport-contract
-python3 -B -m unittest discover -s "$M/upstream" -p 'test_*.py'
+python3 -B -m unittest discover -f -s "$M/upstream" -p 'test_*.py'
 python3 -B "$M/upstream/audit.py" "$D/redis-rs" > "$D/mapping.tsv"
-python3 -B "$M/upstream/audit.py" "$D/redis-rs" --run > "$D/results.tsv"
+fixture_trial timeout -k 10s 180s python3 -B "$U/audit.py" "$D/redis-rs" --run > "$D/results.tsv"
 # After fetching the newer pin above
-python3 -B "$M/upstream/audit.py" "$D/redis-rs" --revision "$REV" --run > "$D/new-results.tsv"
+fixture_trial timeout -k 10s 180s python3 -B "$U/audit.py" "$D/redis-rs" --revision "$REV" --run > "$D/new-results.tsv"
 ```
 
 The first audit resolves every source location, rejects omissions and
@@ -417,14 +380,16 @@ whether checks ran, even for an excluded assertion. The
 It runs both original probes, both opt-in integration targets and the
 transport crate checks above, all locked. It requires the exact probe
 parameter sets, every named check (even on excluded rows) and a mapping
-or explicit local-only registration for every opt-in test. Filtered,
-ignored, failed or ambiguous results fail the audit. Static audits also
+or explicit local-only registration for every opt-in test. The audit lists
+the fresh build, requires exactly one named success per invocation and
+checks the union against the mapping. Missing, skipped, failed or
+ambiguous results fail the audit. Static audits also
 reject any link to a local-only check. Logs and totals go to stderr. An
 audit that fails does not write a results table.
 
 The audit also requires the exact supervisor tests for each integration
-binary. On Unix there are eight under `server::disposable` for each client
-and eight each under `disposable` and `tls_disposable` in Transport. The
+binary. On Unix there are nine under `server::disposable` for each client
+and nine each under `disposable` and `tls_disposable` in Transport. The
 module names preserve the supervisor's exact re-entry test and keep the
 results unambiguous. The contract checks `setup::guarded_login` and
 `server::replacement` are required on both clients. Transport also requires
@@ -432,9 +397,12 @@ results unambiguous. The contract checks `setup::guarded_login` and
 carry no redis-rs credit. Listing the tests cannot validate the mapping
 against either source tree or demonstrate a successful run.
 
-Each Cargo invocation has a 180-second deadline. On POSIX the audit
-starts it in a fresh session. If Cargo fails, its wait is interrupted
-or the deadline expires, the audit kills that process group and allows
+Each build or probe has a 180-second deadline. Listing has 30 seconds
+and one exact case has 60 seconds. The runner checks the private
+directory before each case and in a `finally` block. Seed files have
+a separate prefix. A timeout, failure or leftover fixture stops all
+later cases. On POSIX each command has a fresh session. If it fails, its
+wait is interrupted or the deadline expires, the audit kills that group and allows
 five seconds to reap the direct child. A temporary log file lets it
 report partial output without waiting for pipe EOF. The [offline cleanup
 test](test_audit.py) uses a simulated interruption, a timeout and a killed
@@ -564,18 +532,7 @@ The audits also ran all 95 Transport crate checks, including those
 normally ignored. Separately, 140 Twin crate checks passed, including
 doctests. The live Twin checks used a dedicated loopback child.
 The [Twin fixture](../../../crates/redis-twin/README.md) now launches its
-own child. After independent review, repeat the additional checks from
-the repository root with the same private Cargo target throughout.
-
-```sh
-export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0
-export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-M=tests/redis-transport-contract/Cargo.toml
-cargo test --locked -p redis-twin -- --include-ignored --test-threads=1
-cargo fmt --all -- --check
-cargo fmt --manifest-path "$M" --all -- --check
-cargo clippy --locked -p redis-transport --all-targets -- -D warnings
-cargo clippy --locked -p redis-twin --all-targets -- -D warnings
-cargo clippy --locked --manifest-path "$M" --features upstream-seeds --all-targets -- -D warnings
-cargo clippy --locked --manifest-path "$M" --features upstream-seeds,transport --all-targets -- -D warnings
-```
+own child. The [combined plan](../../../docs/testing.md#redis-contract-fixture-review)
+now runs Twin's two doctests and all crate cases in separate processes,
+with formatting and strict Clippy for both clients and both feature sets.
+The ignored cases remain on hold.

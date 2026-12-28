@@ -2,6 +2,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 import csv
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import select
@@ -174,42 +175,134 @@ helper.wait()
                     self.assertEqual(ready.read(1), b"")
 
 
+class CaseIsolation(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        env = patch.dict(os.environ, CARGO_TARGET_DIR=folder.name, TMPDIR=folder.name)
+        env.start()
+        self.addCleanup(env.stop)
+        self.log = StringIO()
+
+    @staticmethod
+    def ok(name):
+        return (f"test {name} ... ok\n"
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out;\n")
+
+    def test_one_invocation_and_result_for_each_selected_name(self):
+        path = str(self.root / "shared-current")
+        artifact = json.dumps({"reason": "compiler-artifact", "profile": {"test": True},
+                               "target": {"name": "shared"}, "executable": path})
+        for mode, flags, names in [("offline", [], ["a"]), ("live", ["--ignored"], ["b"]),
+                                   ("full", ["--include-ignored"], ["a", "b"])]:
+            outputs = [artifact, "a: test\nb: test\n", "b: test\n", *map(self.ok, names)]
+            with redirect_stderr(self.log), patch.object(audit, "checked_command", side_effect=outputs) as run:
+                result = audit.suite(["--test", "shared"], {"shared"}, mode=mode)
+            self.assertEqual(result, {"shared": set(names)})
+            commands = [c.args[0] for c in run.call_args_list]
+            self.assertEqual(commands[0], ["cargo", "test", "--locked", "--offline", "-j", "1",
+                                           "--test", "shared", "--no-run", "--message-format=json"])
+            self.assertEqual(commands[3:], [[path, "--test-threads=1", "--format=pretty",
+                                             *flags, "--exact", name] for name in names])
+
+    def test_wrong_mode_or_malformed_inventory_never_reaches_a_case(self):
+        for all_tests, ignored in [("a: test\n", "a: test\n"), ("", ""), ("b: test\n", ""),
+                                   ("a: test\na: test\n", ""), ("a: test\nb: test\n", ""),
+                                   ("a: test\n", "b: test\n"), ("a: bench\n", "")]:
+            with patch.object(audit, "binaries", return_value={"shared": "executable"}), \
+                    patch.object(audit, "checked_command", side_effect=[all_tests, ignored]), \
+                    patch.object(audit, "run_cases") as run, self.assertRaises(ValueError):
+                audit.suite([], {"shared"}, mode="offline", selected={"shared": {"a"}})
+            run.assert_not_called()
+
+    def test_misclassified_fixture_stops_before_the_first_case(self):
+        for binary, module in audit.FIXTURE_MODULES.items():
+            names = {f"{module}::{name}" for name in audit.FIXTURE}
+            live = {f"{module}::{name}" for name in audit.LIVE_FIXTURE}
+            for wrong in (live - {min(live)}, live | {min(names - live)}):
+                with patch.object(audit, "binaries", return_value={binary: "executable"}), \
+                        patch.object(audit, "listed", side_effect=[names, wrong]), \
+                        patch.object(audit, "run_cases") as run, self.assertRaisesRegex(ValueError, "fixture"):
+                    audit.suite([], {binary}, mode="full")
+                run.assert_not_called()
+
+    def test_doctest_names_and_listing_totals(self):
+        name = "crates/redis-twin/src/lib.rs - (line 11)"
+        listing = name + ": test\n\n1 test, 0 benchmarks\n"
+        with patch.object(audit, "checked_command", return_value=listing):
+            self.assertEqual(audit.listed(["docs"]), {name})
+        self.assertEqual(audit.passed(self.ok(name), exact=name), {name})
+        with patch.object(audit, "checked_command", return_value=listing.replace("1 test,", "2 tests,")):
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                audit.listed(["docs"])
+
+    def test_bad_result_failure_or_timeout_stops_before_the_next_case(self):
+        for result in ["", self.ok("other"), self.ok("a") + self.ok("b"),
+                       self.ok("a").replace("0 ignored", "1 ignored"),
+                       subprocess.CalledProcessError(17, ["a"]), subprocess.TimeoutExpired(["a"], 1)]:
+            expected = type(result) if isinstance(result, Exception) else ValueError
+            with redirect_stderr(self.log), patch.object(audit, "checked_command", side_effect=[result]) as run, \
+                    self.assertRaises(expected):
+                audit.run_cases(["binary"], {"a", "b"})
+            self.assertEqual(run.call_count, 1)
+
+    def test_residue_stops_on_success_failure_timeout_and_before_entry(self):
+        leftover = self.root / "redis-contract-123.moved"
+        for result in [self.ok("a"), subprocess.CalledProcessError(17, ["a"]),
+                       subprocess.TimeoutExpired(["a"], 1)]:
+            def leave_residue(*args, **kwargs):
+                leftover.mkdir()
+                if isinstance(result, Exception):
+                    raise result
+                return result
+
+            with redirect_stderr(self.log), patch.object(audit, "checked_command", side_effect=leave_residue) as run:
+                with self.assertRaisesRegex(ValueError, "fixture residue"):
+                    audit.run_cases(["binary"], {"a", "b"})
+                with self.assertRaisesRegex(ValueError, "fixture residue"):
+                    audit.run_cases(["binary"], {"b"})
+                self.assertEqual(run.call_count, 1)
+            leftover.rmdir()
+
+
 class Results(unittest.TestCase):
     def test_fixture_roster_and_full_run_are_required_per_binary(self):
-        def output(names):
-            tests = "".join(f"test {name} ... ok\n" for name in sorted(names))
-            return tests + (f"test result: ok. {len(names)} passed; 0 failed; 0 ignored; "
-                            "0 measured; 0 filtered out;\n")
-
         def fixture(module):
             return {f"{module}::{name}" for name in audit.FIXTURE}
 
         contract = fixture("server::disposable") | audit.CONTRACT_GUARDS | {"wire::check"}
-        real, tls = fixture("disposable"), fixture("tls_disposable")
-        existing = real | tls | {audit.TLS_GUARD, "certificate_user_and_fallback"}
+        real = fixture("disposable") | {audit.TLS_GUARD}
+        tls = fixture("tls_disposable") | {"certificate_user_and_fallback"}
+
+        def outputs(upstream, plain, certificate):
+            return [{"upstream": upstream}, {"real": plain, "upstream_tls": certificate}]
+
         for transport in (False, True):
             with patch.object(audit, "probes", return_value=set()), redirect_stderr(StringIO()), \
-                    patch.object(audit, "cargo", side_effect=["", output(contract), output(existing)]) as cargo:
+                    patch.object(audit, "cargo", return_value=""), \
+                    patch.object(audit, "suite", side_effect=outputs(contract, real, tls)) as suite:
                 self.assertEqual(audit.execute(transport), (
                     {"wire::check"}, {"crate/certificate_user_and_fallback"} if transport else set()
                 ))
-                self.assertEqual(len(cargo.call_args_list), 3 if transport else 2)
-                for call in cargo.call_args_list[1:]:
-                    self.assertIn("--include-ignored", call.args)
-                    self.assertIn("--test-threads=1", call.args)
+                self.assertEqual(len(suite.call_args_list), 2 if transport else 1)
+                for call in suite.call_args_list:
+                    self.assertEqual(call.kwargs, {"mode": "full"})
 
-        for upstream, crate in [
-            (contract - audit.CONTRACT_GUARDS, existing),
-            (contract - fixture("server::disposable"), existing),
-            (contract | {"server::disposable::extra"}, existing),
-            (contract, existing - real),
-            (contract, existing - tls),
-            (contract, existing - {audit.TLS_GUARD}),
-            (contract, existing - {"disposable::stalled_close_defers_reaping"}),
-            (contract - {"server::disposable::simulated_owner_exits_on_parent_eof"}, existing),
+        for upstream, plain, certificate in [
+            (contract - audit.CONTRACT_GUARDS, real, tls),
+            (contract - fixture("server::disposable"), real, tls),
+            (contract | {"server::disposable::extra"}, real, tls),
+            (contract, set(), tls),
+            (contract, real, set()),
+            (contract, real - {audit.TLS_GUARD}, tls),
+            (contract, real - {audit.TLS_GUARD}, tls | {audit.TLS_GUARD}),
+            (contract, real - {"disposable::stalled_close_defers_reaping"}, tls),
+            (contract - {"server::disposable::simulated_owner_exits_on_parent_eof"}, real, tls),
         ]:
             with patch.object(audit, "probes", return_value=set()), redirect_stderr(StringIO()), \
-                    patch.object(audit, "cargo", side_effect=["", output(upstream), output(crate)]):
+                    patch.object(audit, "cargo", return_value=""), \
+                    patch.object(audit, "suite", side_effect=outputs(upstream, plain, certificate)):
                 with self.assertRaises(ValueError):
                     audit.execute(True)
 

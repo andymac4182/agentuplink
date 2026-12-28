@@ -857,6 +857,29 @@ enum OwnerExit {
     PipeClosed,
 }
 
+impl OwnerExit {
+    fn finish(self, stopped: io::Result<ExitStatus>, started: io::Result<()>) -> io::Result<()> {
+        // Only the original wait can prove the requested exit. In particular,
+        // a fallback kill must never qualify as a response to pipe EOF.
+        let status = stopped?;
+        let expected = match self {
+            Self::PipeClosed => status.code() == Some(PARENT_GONE),
+            #[cfg(unix)]
+            Self::Kill => {
+                use std::os::unix::process::ExitStatusExt;
+                const SIGKILL: i32 = 9;
+                status.signal() == Some(SIGKILL)
+            }
+            #[cfg(not(unix))]
+            Self::Kill => !status.success() && status.code() != Some(PARENT_GONE),
+        };
+        if !expected {
+            return Err(io::Error::other(format!("unexpected owner exit: {status}")));
+        }
+        started
+    }
+}
+
 fn exercise_owner(mut owner: Child, exit: OwnerExit) -> io::Result<()> {
     let mut input = owner.stdin.take().unwrap();
     let (report, mut output) = match Report::read(&mut owner) {
@@ -864,13 +887,17 @@ fn exercise_owner(mut owner: Child, exit: OwnerExit) -> io::Result<()> {
         Err(error) => {
             drop(input);
             terminate(&mut owner)?;
-            return Err(error);
+            // A bad registration cannot satisfy the later bad-ack test.
+            return Err(io::Error::other(format!(
+                "owner registration failed: {error}"
+            )));
         }
     };
-    let started = input
+    let ack = input
         .write_all(&[1])
-        .and_then(|()| bounded_read(move || read_ack(&mut output)))
-        .and_then(|()| report.occupied());
+        .and_then(|()| bounded_read(move || read_ack(&mut output)));
+    // Even a malformed acknowledgement must come from an occupied fixture.
+    let started = report.occupied().and(ack);
     let kill = match exit {
         OwnerExit::Kill => owner.kill(),
         OwnerExit::PipeClosed => Ok(()),
@@ -889,13 +916,31 @@ fn exercise_owner(mut owner: Child, exit: OwnerExit) -> io::Result<()> {
     // Check both resources even when startup, the kill or the wait failed.
     report.released()?;
     fallback?;
-    started?;
     kill?;
-    let status = stopped?;
-    match exit {
-        OwnerExit::Kill if !status.success() && status.code() != Some(PARENT_GONE) => Ok(()),
-        OwnerExit::PipeClosed if status.code() == Some(PARENT_GONE) => Ok(()),
-        _ => Err(io::Error::other(format!("unexpected owner exit: {status}"))),
+    exit.finish(stopped, started)
+}
+
+#[cfg(unix)]
+#[test]
+fn owner_exit_precedes_readiness_error() {
+    use OwnerExit::{Kill, PipeClosed};
+    use std::io::ErrorKind::{InvalidData, Other, TimedOut};
+    use std::os::unix::process::ExitStatusExt;
+
+    // Model a bad acknowledgement followed by each wait outcome without
+    // stalling a worker. A normal exit encodes its code in the high byte.
+    let status = |raw| Ok(ExitStatus::from_raw(raw));
+    for (exit, stopped, expected) in [
+        (PipeClosed, Err(TimedOut.into()), TimedOut),
+        (PipeClosed, status(9), Other),
+        (PipeClosed, status(205 << 8), Other),
+        (PipeClosed, status(PARENT_GONE << 8), InvalidData),
+        (Kill, status(1 << 8), Other),
+        (Kill, status(15), Other),
+        (Kill, status(9), InvalidData),
+    ] {
+        let error = exit.finish(stopped, Err(InvalidData.into())).unwrap_err();
+        assert_eq!(error.kind(), expected);
     }
 }
 
@@ -1018,8 +1063,8 @@ fn simulated_owner_exits_on_parent_eof() {
     }
     exercise_owner(worker("scripted-owner"), OwnerExit::Kill).unwrap();
     exercise_owner(worker("scripted-owner"), OwnerExit::PipeClosed).unwrap();
-    // A malformed readiness report still owes the same cleanup. Residue
-    // would mask InvalidData with an error from Report::released.
+    // A malformed readiness report still owes both cleanup and the
+    // parent-pipe exit code before returning the acknowledgement error.
     let error = exercise_owner(worker("failed-owner"), OwnerExit::PipeClosed).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }

@@ -64,18 +64,22 @@ They do not select a catalog client or verify relay recovery.
 
 ### Redis contract fixture review
 
-**Hold all live runs pending follow-up review of the cleanup changes.** The combined
-tests use the [supervised launcher](#disposable-redis-startup). The
-earlier results at `1e575559` and `5513f5d9` cover separate revisions.
-The combined clients still need the live trials and both source audits.
-Keep the separate pipeline and parser follow-up with the Redis driver
-and contract owners.
+**Wait for the coordinator to release the host before building. Live
+runs also require independent review and explicit clearance.** The
+[fixture](#disposable-redis-startup), driver through `72d9d269` and client
+tests through `7279fcc9` are joined at `14840ac1` with main `4eaec5c4`.
+Previous results apply to the revisions named below. Both clients still
+need verification together, including the two source audits.
 
 Start at the repository root in a fresh worktree with cached dependencies,
-GNU `timeout` and no existing `target`. Run one command at a time.
-Use this setup once for each independent trial. The wrapper checks
-for residue on success, failure and timeout. Stop on the first failure
-and preserve any remaining fixture for diagnosis.
+GNU `timeout`, Python 3.10+ and no existing `target`. Use the same shell
+and private target throughout one trial. The [review runner](../tests/redis-transport-contract/upstream/trial.py)
+selects binaries from Cargo's current JSON output. It checks the test
+and ignored lists, then runs each exact name in a separate process.
+A missing name, wrong mode, timeout, failure or anything other than one
+matching pass stops the trial. It checks for leftover fixtures before
+each case and again on every exit path, including failure. The shell
+wrapper also checks after a stage exits. Preserve any residue for diagnosis.
 
 ```sh
 set -eu
@@ -87,10 +91,12 @@ unset TEST_REDIS_URL REDIS_URL TUNNEL_CATALOG_REDIS_URL REDIS_TWIN_TEST_ADDRESS
 unset REDIS_TEST_SUPERVISOR_ROLE REDIS_CONTRACT_MODULES REDIS_CONTRACT_SEEDS
 mkdir -m 700 "$CARGO_TARGET_DIR"
 M=tests/redis-transport-contract/Cargo.toml
+U=tests/redis-transport-contract/upstream
 fixture_trial() {
   result=0
   "$@" || result=$?
-  if test -n "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"; then
+  leftover=$(find "$CARGO_TARGET_DIR" -maxdepth 1 \( -name 'redis-contract-*' -o -name 'redis-audit-seeds-*' \) -print -quit) || return 1
+  if test -n "$leftover"; then
     printf 'Fixture residue detected\n' >&2
     return 1
   fi
@@ -100,16 +106,20 @@ fixture_trial() {
 
 #### Offline fixture checks
 
-Use the [exact scripted and library filters](../tests/redis-transport-contract/upstream/README.md#repeat-the-focused-offline-checks)
-in the same shell. The commands below compile the seeded targets without
-executing them. The probes use in-memory streams. Cargo's offline flag
-alone cannot prevent a test from starting Redis.
+Run this stage only when builds and local subprocesses are allowed.
+The [exact scripted selections](../tests/redis-transport-contract/upstream/trial.py)
+must match each fixture binary's non-ignored roster. Neither live nor
+seeded cases run. The library, stream and Twin documentation tests run
+one case at a time. Each client also has a separate in-memory probe with
+78 required rows. Cargo's offline flag alone does not stop a server launch.
 
 The two supervisor regressions re-enter only non-ignored tests in the
 same binary. They hold a loopback listener without accepting traffic,
 create a blank private log and exercise pipe closure, forced exit and
 a malformed readiness report. A gated child stays alive past a 20 ms
 test budget so `close()` must report a timeout before it can be reaped.
+The Unix status test covers a bad acknowledgement with a timeout,
+a wrong exit code, the wrong signal and both expected exits.
 The TLS regression uses one-shot loopback listeners and a scripted
 in-memory peer. It cancels before accept and during the handshake, then
 checks the identity on a successful reconnect with the same factory.
@@ -123,36 +133,18 @@ for features in upstream-seeds upstream-seeds,transport; do
   timeout -k 5s 180s cargo test --offline --locked -j 1 --manifest-path "$M" --features "$features" --test upstream --no-run
   timeout -k 5s 180s cargo clippy --offline --locked -j 1 --manifest-path "$M" --features "$features" --all-targets -- -D warnings
 done
-timeout -k 5s 60s cargo test --offline --locked -j 1 -p redis-transport -p redis-twin --lib --test connect --test lease --test shared -- --test-threads=1
-timeout -k 5s 60s cargo test --offline --locked -j 1 -p redis-transport -p redis-twin --doc -- --test-threads=1
-fixture_trial timeout -k 5s 60s cargo test --offline --locked -j 1 -p redis-transport --test real --test upstream_tls \
-  -p redis-twin --test redis -- --test-threads=1 --exact \
-    cancelled_tls_dial_cannot_redirect_a_reconnect \
-    disposable::stalled_close_defers_reaping \
-    disposable::simulated_owner_exits_on_parent_eof \
-    disposable::child_identity_is_unambiguous \
-    disposable::identity_reply_has_a_byte_limit_and_one_deadline \
-    disposable::fixture_controls_its_own_addresses_and_storage \
-    tls_disposable::stalled_close_defers_reaping \
-    tls_disposable::simulated_owner_exits_on_parent_eof \
-    tls_disposable::child_identity_is_unambiguous \
-    tls_disposable::identity_reply_has_a_byte_limit_and_one_deadline \
-    tls_disposable::fixture_controls_its_own_addresses_and_storage \
-    coalesced_tail_is_processed_without_a_follow_up_read
-for trial in 1 2 3; do
-  fixture_trial timeout -k 5s 30s cargo test --offline --locked -j 1 -p redis-transport --test real -- --test-threads=1 --exact \
-    cancelled_tls_dial_cannot_redirect_a_reconnect disposable::stalled_close_defers_reaping disposable::simulated_owner_exits_on_parent_eof
-done
-timeout -k 5s 60s cargo run --offline --locked -j 1 --manifest-path "$M"
-timeout -k 5s 60s cargo run --offline --locked -j 1 --manifest-path "$M" --features transport
-timeout -k 5s 30s python3 -I -B -m unittest discover -s tests/redis-transport-contract/upstream -p 'test_*.py'
-test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
+fixture_trial timeout -k 5s 30s python3 -I -B -m unittest discover -f -s "$U" -p 'test_*.py'
+fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" offline
 ```
+
+The runner repeats the four Transport checks for close, parent loss,
+exit attribution and TLS cancellation three times each. The Python
+suite includes two process tests, so it also needs subprocess clearance.
 
 #### Offline cleanup results
 
 At `84404c2a0060eb92fe5aa54ed78a6a868211c072` on macOS 27.0 arm64 with Rust
-1.100.1, the offline commands above and exact contract filters passed.
+1.100.1, the offline commands and filters at that revision passed.
 The counts below include each test once per binary. The three focused
 repeats also passed. Both format checks, strict all-target Clippy, locked
 offline compilation and 18 Python tests passed. The first development
@@ -229,25 +221,15 @@ worker must prove identity before `AUTH` and still receive `NOPERM` for
 no connection from the old factory, and ROLE must report the bridge port.
 
 ```sh
-for features in upstream upstream,transport; do
-  fixture_trial timeout -k 5s 60s cargo test --offline --locked -j 1 --manifest-path "$M" \
-    --features "$features" --test upstream -- --ignored --test-threads=1 --exact \
-    server::occupied_port server::replacement setup::acl_login setup::database \
-    setup::removed_user acl::info setup::roles transaction::read_only \
-    runtime::closed runtime::drop_blocked_lease \
-    server::disposable::forced_owner_exit_cleans_up_redis \
-    server::disposable::teardown_reports_a_deadline_and_a_missing_directory
-done
-fixture_trial timeout -k 5s 60s cargo test --offline --locked -j 1 -p redis-transport --test real \
-  --test upstream_tls -- --ignored --test-threads=1 --exact certificate_user_and_fallback \
-  occupied_plain_port_is_never_probed occupied_tls_port_is_never_probed \
-  replacement_before_login_or_reconnect_gets_no_connection \
-  tls_first_dial_and_reconnect_avoid_a_replacement_listener \
-  loss_during_dial_prevents_tls_and_login_bytes \
-  tls_disposable::forced_owner_exit_cleans_up_redis \
-  disposable::teardown_reports_a_deadline_and_a_missing_directory
-fixture_trial timeout -k 5s 180s cargo test --offline --locked -j 1 -p redis-twin -- --include-ignored --test-threads=1
+fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" live
 ```
+
+This short stage selects 35 ignored cases. It covers 12 Transport and
+10 Twin contracts, six Transport `real` tests, two `upstream_tls` tests
+and all five live Twin crate tests. The non-ignored Twin suite runs in
+the offline stage. Stop here for a short trial. The separate
+[repeated faults](#disposable-redis-startup) and the two full audits
+require their own clearance.
 
 For the full run, set `REDIS_RS_ARCHIVE` to the local Git archive already
 containing both pins and `REDIS_CONTRACT_MODULES` to the absolute trusted
@@ -262,16 +244,21 @@ test -d "$REDIS_RS_ARCHIVE"
 test -d "$REDIS_CONTRACT_MODULES"
 export REDIS_CONTRACT_MODULES
 for revision in beae89b8cf8880bb69520421cdba8a68344efda3 50ff1eb9bc9fa41ea6282022769bb3693f592d79; do
-  fixture_trial python3 -B tests/redis-transport-contract/upstream/audit.py "$REDIS_RS_ARCHIVE" \
+  fixture_trial timeout -k 10s 180s python3 -B "$U/audit.py" "$REDIS_RS_ARCHIVE" \
     --revision "$revision" --run > "$CARGO_TARGET_DIR/$revision.tsv"
   test -s "$CARGO_TARGET_DIR/$revision.tsv"
 done
 ```
 
-At the end of a trial, after all commands and child processes finish,
-clean only the target created by the setup above.
+#### Finish the fixture trial
+
+After all commands and child processes finish and any residue has been
+investigated, clean only the private target created above.
 
 ```sh
+test "$CARGO_TARGET_DIR" = "$PWD/target"
+test ! -L "$CARGO_TARGET_DIR"
+fixture_trial true
 cargo clean --offline --locked
 test ! -e "$CARGO_TARGET_DIR"
 ```
@@ -1365,45 +1352,23 @@ The simulated owner stays in the runner's process group. Before starting
 Redis, it reports the supervisor PID and reserved port and waits for
 acknowledgement. The runner tests both killing that owner and closing
 its input pipe. The latter models runner loss without relying on the
-eight-second fallback. Both schedules check directory removal and port
+eight-second fallback. On Unix the kill must produce SIGKILL. For EOF,
+the original wait must report exit code 204. A fallback kill, another
+signal or a failed registration cannot satisfy the bad-acknowledgement
+test. Both schedules check directory removal and port
 release even when the readiness check fails. This does not cover a
 permanently suspended supervisor, loss of the supervisor itself or loss
 of the host.
 
-These are the earlier two-crate trial instructions. The
-[combined fixture review hold](#redis-contract-fixture-review) also
-applies to the live commands below. Run in a fresh worktree with no
-existing `target`, the pinned toolchain,
-cached dependencies, a TLS-capable `redis-server` on PATH and GNU
-`timeout`. The two crate suites run serially with live tests off, then on.
-The last loop repeats the collision, replacement, login, replication and
-cleanup checks. Run the cleanup lines only after all commands finish and
-only for the private target created by this trial.
+After the [short trial](#live-plan-after-independent-review), the
+coordinator can repeat the earlier two-crate fault checks if cleared.
+Use the same shell setup. Each of three passes runs 11 Transport cases
+and three Twin cases individually, including collisions, replacement,
+login, replication and owner loss. Follow the
+[cleanup steps](#finish-the-fixture-trial) when the trial is complete.
 
 ```sh
-(
-set -eu
-export RUSTUP_TOOLCHAIN=1.100.1 CARGO_NET_OFFLINE=true
-export CARGO_TARGET_DIR="$PWD/target" TMPDIR="$PWD/target"
-export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=1
-export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-unset TEST_REDIS_URL REDIS_URL TUNNEL_CATALOG_REDIS_URL REDIS_TWIN_TEST_ADDRESS
-unset REDIS_TEST_SUPERVISOR_ROLE
-mkdir -m 700 "$CARGO_TARGET_DIR"
-cargo --locked fmt -p redis-transport -p redis-twin -- --check
-cargo --locked fmt --all -- --check
-timeout -k 5s 180s cargo clippy --locked -j 1 -p redis-transport -p redis-twin --all-targets -- -D warnings
-timeout -k 5s 180s cargo test --locked -j 1 -p redis-transport -p redis-twin -- --test-threads=1
-test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
-timeout -k 5s 180s cargo test --locked -j 1 -p redis-transport -p redis-twin -- --include-ignored --test-threads=1
-test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
-for trial in 1 2 3; do
-  timeout -k 5s 60s cargo test --locked -j 1 -p redis-transport --test real -p redis-twin --test redis -- --ignored --test-threads=1 occupied_ replacement_ another_live_redis loss_during_dial primary_loss transactions_blocking a_user_a_password forced_owner_exit teardown_reports
-  test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
-done
-cargo clean --locked
-test ! -e "$CARGO_TARGET_DIR"
-)
+fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" repeat-live
 ```
 
 #### Fixture lifetime results

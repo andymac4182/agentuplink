@@ -4,6 +4,7 @@ from collections import Counter
 from contextlib import suppress
 import csv
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import re
@@ -25,14 +26,22 @@ LOCAL_ONLY = {
 }
 # Each integration binary includes the supervisor's exact-name entry point.
 # Check its complete roster separately, with no credit against redis-rs.
-FIXTURE = {
+OFFLINE_FIXTURE = {
     "child_identity_is_unambiguous", "identity_reply_has_a_byte_limit_and_one_deadline",
-    "fixture_controls_its_own_addresses_and_storage", "forced_owner_exit_cleans_up_redis",
-    "primary_loss_cannot_redirect_raw_connections_or_replication",
+    "fixture_controls_its_own_addresses_and_storage",
     "stalled_close_defers_reaping", "simulated_owner_exits_on_parent_eof",
 }
+LIVE_FIXTURE = {
+    "forced_owner_exit_cleans_up_redis", "primary_loss_cannot_redirect_raw_connections_or_replication",
+}
 if os.name == "posix":
-    FIXTURE.add("teardown_reports_a_deadline_and_a_missing_directory")
+    OFFLINE_FIXTURE.add("owner_exit_precedes_readiness_error")
+    LIVE_FIXTURE.add("teardown_reports_a_deadline_and_a_missing_directory")
+FIXTURE = OFFLINE_FIXTURE | LIVE_FIXTURE
+FIXTURE_MODULES = {"upstream": "server::disposable", "real": "disposable",
+                   "upstream_tls": "tls_disposable", "redis": "disposable"}
+TRANSPORT = {"redis_transport", "connect", "lease", "shared", "real", "upstream_tls"}
+TWIN = {"redis_twin", "redis"}
 CONTRACT_GUARDS = {"setup::guarded_login", "server::replacement"}
 TLS_GUARD = "cancelled_tls_dial_cannot_redirect_a_reconnect"
 FIXTURE_PREFIXES = ("server::disposable::", "crate/disposable::", "crate/tls_disposable::")
@@ -115,7 +124,7 @@ def mapping(cases, directory=HERE / "cases"):
     return rows
 
 
-def checked_command(invocation, timeout=180):
+def checked_command(invocation, timeout=180, *, echo=True):
     # A crashed test can leave a child holding stdout. A regular file lets
     # us wait for Cargo alone and read its log without waiting for pipe EOF.
     grouped = os.name == "posix"
@@ -135,7 +144,8 @@ def checked_command(invocation, timeout=180):
                 child.wait(timeout=5)
             log.seek(0)
             output = log.read()
-            print(output, file=sys.stderr, end="")
+            if echo or child.returncode != 0:
+                print(output, file=sys.stderr, end="")
         if code:
             raise subprocess.CalledProcessError(code, invocation, output)
         return output
@@ -147,27 +157,119 @@ def interrupted(signum, _frame):
 
 
 def cargo(*args):
-    invocation = ["cargo", args[0], "--locked", *args[1:]]
+    invocation = ["cargo", args[0], "--locked", "--offline", "-j", "1", *args[1:]]
     print(" ".join(invocation), file=sys.stderr, flush=True)
-    return checked_command(invocation)
+    return checked_command(invocation, echo="--message-format=json" not in args)
 
 
-def passed(output):
-    names = re.findall(r"^test (\S+) \.\.\. ok$", output, re.MULTILINE)
+def passed(output, *, exact=None):
+    names = re.findall(r"^test (.+) \.\.\. ok$", output, re.MULTILINE)
     summaries = re.findall(r"^test result: .*", output, re.MULTILINE)
+    filtered = "0" if exact is None else r"\d+"
     totals = re.findall(r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; "
-                        r"0 measured; 0 filtered out;", output, re.MULTILINE)
+                        rf"0 measured; {filtered} filtered out;", output, re.MULTILINE)
     require(names and len(summaries) == len(totals) and len(names) == sum(map(int, totals)),
             "missing, ignored, filtered or unreported Rust tests")
     require(len(names) == len(set(names)), "ambiguous Rust test names")
+    if exact is not None:
+        require(names == [exact] and totals == ["1"], f"expected only {exact}, observed {names}")
     return set(names)
 
 
-def separate_fixture(tests, binary, module):
-    expected = {module + "::" + name for name in FIXTURE}
+def clean_target():
+    require("REDIS_TEST_SUPERVISOR_ROLE" not in os.environ, "unexpected inherited fixture role")
+    target = Path(os.environ["CARGO_TARGET_DIR"])
+    require(target.is_absolute() and target.is_dir() and not target.is_symlink()
+            and Path(os.environ["TMPDIR"]) == target,
+            "set TMPDIR and CARGO_TARGET_DIR to the same private absolute directory")
+    residue = sorted(p.name for p in target.iterdir() if p.name.startswith("redis-contract-"))
+    require(not residue, f"fixture residue in private target: {residue}")
+    return target
+
+
+def binaries(options, targets):
+    # Only executables emitted by this exact build. A shared target can
+    # hold both versions of upstream, and old binaries after a source edit.
+    root = clean_target()
+    output = cargo("test", *options, "--no-run", "--message-format=json")
+    found = {}
+    for line in output.splitlines():
+        entry = json.loads(line)
+        if (entry["reason"] != "compiler-artifact" or not entry["profile"]["test"]
+                or not entry["executable"]):
+            continue
+        name = entry["target"]["name"]
+        path = Path(entry["executable"])
+        require(name not in found and path.is_absolute() and path.resolve().is_relative_to(root.resolve())
+                and str(path) not in found.values(),
+                f"ambiguous or non-private executable for {name}")
+        found[name] = str(path)
+    require(found.keys() == set(targets), f"expected binaries {sorted(targets)}, got {sorted(found)}")
+    return found
+
+
+def listed(command, *flags):
+    output = checked_command([*command, "--list", "--format=terse", *flags], timeout=30, echo=False)
+    lines = [line for line in output.splitlines() if line]
+    if lines and (summary := re.fullmatch(r"(\d+) tests?, 0 benchmarks", lines[-1])):
+        lines.pop()
+        require(len(lines) == int(summary[1]), "incomplete libtest listing")
+    names = [line.removesuffix(": test") for line in lines if line.endswith(": test")]
+    require(len(names) == len(set(names)) == len(lines) and all(names), "ambiguous libtest listing")
+    return set(names)
+
+
+def run_cases(command, names, *flags):
+    # One process per case. Serial libtest alone keeps going after failure.
+    require(names, "empty case selection")
+    for name in sorted(names):
+        clean_target()
+        print(f"Checking {name}", file=sys.stderr, flush=True)
+        try:
+            output = checked_command([*command, "--test-threads=1", "--format=pretty",
+                                      *flags, "--exact", name], timeout=60)
+            passed(output, exact=name)
+        finally:
+            clean_target()
+
+
+def suite(options, targets, *, mode, selected=None):
+    """Run one explicit slice of a fresh build, retaining the binary identity."""
+    flags = {"offline": (), "live": ("--ignored",), "full": ("--include-ignored",)}[mode]
+    paths = binaries(options, targets)
+    if selected is not None:
+        require(selected.keys() == paths.keys() and mode != "full", "incomplete binary selection")
+    results = {}
+    for target, path in sorted(paths.items()):
+        names = listed([path])
+        ignored = listed([path], "--ignored")
+        require(ignored <= names, f"{target}: inconsistent ignored listing")
+        if target in FIXTURE_MODULES:
+            module = FIXTURE_MODULES[target]
+            check_fixture(names, target, module, FIXTURE)
+            check_fixture(ignored, target, module, LIVE_FIXTURE)
+        available = {"offline": names - ignored, "live": ignored, "full": names}[mode]
+        wanted = available if selected is None or selected[target] is None else selected[target]
+        require(wanted <= available, f"{target}: missing or wrong mode: {sorted(wanted-available)}")
+        if mode == "offline":
+            require(available == wanted, f"{target}: unreviewed offline checks: {sorted(available-wanted)}")
+        print(f"Checking {target} ({mode})", file=sys.stderr, flush=True)
+        run_cases([path], wanted, *flags)
+        results[target] = wanted
+        print(f"{target}: {len(wanted)} {mode} checks passed", file=sys.stderr)
+    return results
+
+
+def check_fixture(tests, binary, module, required):
+    expected = {module + "::" + name for name in required}
     actual = {name for name in tests if name.startswith(module + "::")}
     require(expected == actual,
             f"{binary} fixture checks: missing {sorted(expected-actual)}, extra {sorted(actual-expected)}")
+    return actual
+
+
+def separate_fixture(tests, binary):
+    actual = check_fixture(tests, binary, FIXTURE_MODULES[binary], FIXTURE)
     print(f"{binary}: {len(actual)} fixture checks passed", file=sys.stderr)
     return tests - actual
 
@@ -184,18 +286,19 @@ def execute(transport):
     if transport:
         options += ["--features", "transport"]
     baseline = probes(cargo("run", *options))
-    run_all = ["--", "--include-ignored", "--test-threads=1", "--format=pretty"]
-    tests = passed(cargo("test", *options, "--features", "upstream-seeds", "--test", "upstream",
-                         *run_all))
+    tests = suite([*options, "--features", "upstream-seeds", "--test", "upstream"],
+                  {"upstream"}, mode="full")["upstream"]
     client = "transport" if transport else "twin"
-    tests = separate_fixture(tests, f"{client} upstream", "server::disposable")
+    tests = separate_fixture(tests, "upstream")
     require(not CONTRACT_GUARDS - tests, f"missing {client} guards: {sorted(CONTRACT_GUARDS-tests)}")
     tests -= CONTRACT_GUARDS
     if transport:
-        existing = passed(cargo("test", "-p", "redis-transport", *run_all))
-        existing = separate_fixture(existing, "real", "disposable")
-        existing = separate_fixture(existing, "upstream_tls", "tls_disposable")
-        require(TLS_GUARD in existing, "missing Transport TLS cancellation check")
+        crate = suite(["-p", "redis-transport"], TRANSPORT, mode="full")
+        require(TLS_GUARD in crate["real"], "missing Transport TLS cancellation check")
+        for binary in ("real", "upstream_tls"):
+            crate[binary] = separate_fixture(crate[binary], binary)
+        existing = set().union(*crate.values())
+        require(len(existing) == sum(map(len, crate.values())), "ambiguous Transport test names")
         existing.remove(TLS_GUARD)
         print(f"transport: {len(existing)} crate checks passed", file=sys.stderr)
         baseline.update("crate/" + test for test in existing)
@@ -267,7 +370,7 @@ if __name__ == "__main__":
             signal.signal(signal.SIGHUP, interrupted)
         # Reuse the pinned bytes from the inventory, even for a bare repo.
         # No input from the caller's working tree or a prior audit.
-        with TemporaryDirectory(prefix="redis-contract-seeds-") as tmp:
+        with TemporaryDirectory(prefix="redis-audit-seeds-", dir=clean_target()) as tmp:
             for case in items:
                 if case.kind == "seed":
                     (Path(tmp) / case.name).write_bytes(files[case.path])
