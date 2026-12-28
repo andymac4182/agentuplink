@@ -231,7 +231,9 @@ fails without writing. Restart the authority to publish a fresh round before
 it can serve checkpoints again. A standalone group relay started with
 `--allow-group-redis-restart` must see a fresh publication before it
 moves the binding. Use fenced recovery if Redis restarts again before
-that happens. The authority command itself changes only local state.
+that happens. A relay that missed the previous commit reply can still
+refuse the next approved run. Use the [cold-start decision](operator.md#a-group-after-a-redis-restart)
+before restarting it. The authority command itself changes only local state.
 
 For publisher-key rotation, add the new public key alongside the current key
 and roll each relay process so it loads that trust before signing with the new

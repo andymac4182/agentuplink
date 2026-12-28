@@ -317,17 +317,64 @@ impl Group {
 
     /// While the relays own the checkpoint permits, observe only the
     /// independent state file. Approval cleared its previous confirmation.
-    async fn wait_for_fresh_publication(&self) -> GateResult {
+    async fn wait_for_fresh_publication(&self) -> GateResult<u64> {
         timeout(PUBLISH_BOUND, async {
             loop {
-                if self.fixture.publication(None)?.confirmed.is_some() {
-                    return Ok(());
+                if let Some(confirmed) = self.fixture.publication(None)?.confirmed {
+                    return Ok(confirmed.membership_version);
                 }
                 sleep(Duration::from_millis(100)).await;
             }
         })
         .await
         .map_err(|_| "no fresh authority confirmation on the new run")?
+    }
+
+    /// A running listener alone says nothing about whether the authority
+    /// published a round eligible to move this exact transition.
+    async fn confirmed_but_pending(
+        &self,
+        admin: &mut redis::aio::MultiplexedConnection,
+        previous: &str,
+    ) -> GateResult<(String, Option<String>)> {
+        let version = self.wait_for_fresh_publication().await?;
+        let pending = self.transition(admin).await?;
+        let prefix = format!("group:{previous}:{}:", self.fixture.redis_run);
+        let floor = pending
+            .1
+            .as_deref()
+            .and_then(|record| record.strip_prefix(&prefix))
+            .and_then(|floor| floor.parse::<u64>().ok())
+            .ok_or("missing or unexpected pending transition")?;
+        require(
+            version > floor,
+            "authority confirmation did not clear the staged floor",
+        )?;
+        require(
+            pending.0 == previous,
+            "a relay committed an ineligible transition",
+        )?;
+        Ok(pending)
+    }
+
+    async fn wait_for_commit(
+        &self,
+        admin: &mut redis::aio::MultiplexedConnection,
+        before: &(String, Option<String>),
+    ) -> GateResult {
+        timeout(PUBLISH_BOUND, async {
+            loop {
+                let (run, marker) = self.transition(admin).await?;
+                require(marker == before.1, "approval replaced a staged transition")?;
+                if run == self.fixture.redis_run {
+                    return Ok::<(), &'static str>(());
+                }
+                require(run == before.0, "unexpected intermediate run binding")?;
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .map_err(|_| "upgraded members did not commit the transition")?
     }
 
     async fn transition(
@@ -480,13 +527,12 @@ scenario!(
         group.redis.kill();
         let mut admin = group.redis.start().await?;
         group.bring_back(&mut admin).await?;
-        group.wait_for_fresh_publication().await?;
+        let pending = group.confirmed_but_pending(&mut admin, &old).await?;
         group.stays_out("default-stays-pinned", WATCHED).await?;
         group.all_unready().await?;
-        let (run, staged) = group.transition(&mut admin).await?;
         require(
-            run == old && staged.is_some(),
-            "a default relay promoted the staged run",
+            group.transition(&mut admin).await? == pending,
+            "a default relay changed the staged transition",
         )
     }
 );
@@ -693,6 +739,87 @@ scenario!(
     }
 );
 
+scenario!(
+    losing_the_commit_reply_before_another_restart_requires_a_cold_participant,
+    StartMode::Pinned,
+    |group| {
+        // Only the third member opts in. Route its Redis traffic through
+        // the fault proxy so every concurrent lane misses the A to B commit.
+        let binary = group.fixture.relay_binary.clone();
+        let path = group.fixture.relays[2].config.clone();
+        let original = fs::read(&path).map_err(|_| "read third relay configuration")?;
+        group.stop_third().await?;
+        let fault = FaultProxy::start(group.redis.address).await?;
+        let tls = group.route_third_redis(fault.address()).await?;
+        group.start_third(&binary, true).await?;
+        group.call(2, "before-missed-commit").await?;
+
+        group.fixture.stop_authority().await?;
+        let initial = group.fixture.redis_run.clone();
+        group.redis.kill();
+        let mut admin = group.redis.start().await?;
+        let middle = redis_run(&mut admin).await?;
+        fault.lose_restart_replies(&initial, &middle)?;
+        group.bring_back(&mut admin).await?;
+        group.wait_for_fresh_publication().await?;
+        fault.wait_committed_cut().await?;
+        let (bound, record) = group.transition(&mut admin).await?;
+        require(
+            bound == middle
+                && record.as_deref().is_some_and(|marker| {
+                    marker.starts_with(&format!("group:{initial}:{middle}:"))
+                }),
+            "the dropped reply did not follow a committed A to B transition",
+        )?;
+
+        // Redis and the authority agree on B. The only participant still
+        // knows A and cannot use a fresh B to C publication to skip a run.
+        group.fixture.stop_authority().await?;
+        group.redis.kill();
+        let mut admin = group.redis.start().await?;
+        group.bring_back(&mut admin).await?;
+        let pending = group.confirmed_but_pending(&mut admin, &middle).await?;
+        fault
+            .wait_for_stale_source_refusal(&group.fixture.redis_run)
+            .await?;
+        let (done, advice) = group.rebind(&DECLARED)?;
+        require(
+            done && advice.contains("cold start") && advice.contains("fenced recovery"),
+            "the pending command omitted the cold-start decision",
+        )?;
+        group
+            .stays_out("missed-commit", Duration::from_secs(5))
+            .await?;
+        group.all_unready().await?;
+        require(
+            group.transition(&mut admin).await? == pending,
+            "a relay skipped the missed binding",
+        )?;
+
+        // Both restarts used the same intact AOF and each previous Redis
+        // child was reaped. Stop the old processes, keep their version files
+        // and start one participant cold before starting either pinned peer.
+        end_relays(&mut group.fixture).await?;
+        tls.shutdown()
+            .await
+            .map_err(|_| "stop third relay TLS proxy")?;
+        fault.shutdown().await?;
+        fs::write(path, original).map_err(|_| "restore third relay configuration")?;
+        let participant = group.spawn_member(2, &binary, true).await?;
+        group.wait_for_commit(&mut admin, &pending).await?;
+        for index in 0..2 {
+            let pinned = group.spawn_member(index, &binary, false).await?;
+            group.fixture.relay_processes.push(pinned);
+        }
+        group.fixture.relay_processes.push(participant);
+        group.all_ready().await?;
+        group
+            .serves_within("cold-recovery", Duration::from_secs(60))
+            .await?;
+        group.call(2, "through-cold-participant").await
+    }
+);
+
 scenario!(a_single_relay_rebind_cannot_move_a_serving_group, |group| {
     group.fixture.stop_authority().await?;
     group.redis.kill();
@@ -745,23 +872,37 @@ scenario!(
 scenario!(
     serving_relays_refuse_an_older_copy_whatever_the_operator_says,
     |group| {
+        let old_run = group.fixture.redis_run.clone();
+        let revoked = recovery::Revocations::new(&group.fixture)?;
+        revoked.credential_probe(false).await?;
         let older = group.redis.directory.path().join("older");
         OwnRedis::copy(&group.redis.data(), &older)?;
-        let revoked = recovery::Revocations::new(&group.fixture)?;
         let config = group.fixture.relays[2].config.clone();
         revoked.revoke(&group.fixture, &config).await?;
-        // The relays read the change within half a second.
+        revoked.denied(&group.fixture).await?;
+        // Allow idle relays to observe the new generation as well.
         sleep(Duration::from_secs(2)).await;
         group.redis.kill();
         OwnRedis::copy(&older, &group.redis.data())?;
         let mut admin = group.redis.start().await?;
+        let namespace = group.fixture.inventory["redis_namespace"]
+            .as_str()
+            .ok_or("namespace")?;
+        revoked
+            .raw_flags(&group.fixture, &mut admin, namespace, true)
+            .await?;
         group.authority_ends().await?;
         group.bring_back(&mut admin).await?;
+        let pending = group.confirmed_but_pending(&mut admin, &old_run).await?;
         group.stays_out("older-copy", WATCHED).await?;
         // A refusal at the former owner alone leaves two other possible
         // entry points. Check the relays that were idle at revocation too.
         group.all_unready().await?;
-        revoked.credential_probe_fails().await
+        revoked.credential_probe_fails().await?;
+        require(
+            group.transition(&mut admin).await? == pending,
+            "a relay moved the binding or replaced the older copy's pending transition",
+        )
     }
 );
 
@@ -837,19 +978,7 @@ scenario!(
         group.wait_for_fresh_publication().await?;
         // Observe the commit before trying the old binary again. A
         // supervisor retry must not be what finishes this transition.
-        timeout(PUBLISH_BOUND, async {
-            loop {
-                let (run, marker) = group.transition(&mut admin).await?;
-                require(marker == before.1, "approval replaced a staged transition")?;
-                if run == group.fixture.redis_run {
-                    return Ok::<(), &'static str>(());
-                }
-                require(run == before.0, "unexpected intermediate run binding")?;
-                sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .map_err(|_| "upgraded members did not commit the transition")??;
+        group.wait_for_commit(&mut admin, &before).await?;
         group.start_third(&older, false).await?;
         group.check_rejoined_third().await?;
         let after = group.transition(&mut admin).await?;
@@ -939,6 +1068,23 @@ impl Group {
         self.start_third(binary, false).await
     }
 
+    async fn spawn_member(
+        &self,
+        index: usize,
+        binary: &Path,
+        opt_in: bool,
+    ) -> GateResult<ManagedProcess> {
+        let mut spec = common::relay_serve_process_spec(binary)
+            .arg("--config")
+            .arg(self.fixture.relays[index].config.display().to_string());
+        if opt_in {
+            spec = spec.arg(ALLOW_RESTART);
+        }
+        ManagedProcess::spawn("group-restart-replacement-relay", spec)
+            .await
+            .map_err(|_| "start replacement relay")
+    }
+
     async fn start_third(&mut self, binary: &Path, opt_in: bool) -> GateResult {
         require(
             self.fixture.relay_processes.len() == 2,
@@ -949,15 +1095,7 @@ impl Group {
         let started = Instant::now();
         loop {
             let relay = &self.fixture.relays[2];
-            let mut spec = common::relay_serve_process_spec(binary)
-                .arg("--config")
-                .arg(relay.config.display().to_string());
-            if opt_in {
-                spec = spec.arg(ALLOW_RESTART);
-            }
-            let mut process = ManagedProcess::spawn("group-restart-replacement-relay", spec)
-                .await
-                .map_err(|_| "start the older relay")?;
+            let mut process = self.spawn_member(2, binary, opt_in).await?;
             let ready = wait_for_ready(
                 &mut process,
                 relay.consumer,
@@ -966,7 +1104,7 @@ impl Group {
             .await;
             if ready.is_ok() || started.elapsed() > Duration::from_secs(60) {
                 self.fixture.relay_processes.push(process);
-                return ready.map_err(|_| "the older relay did not become ready");
+                return ready.map_err(|_| "the replacement relay did not become ready");
             }
             let _ = process.shutdown(PROCESS_BOUND).await;
             sleep(Duration::from_secs(1)).await;
@@ -994,9 +1132,9 @@ fn control_url(relay: &Relay) -> String {
 }
 
 impl Group {
-    /// Move the third relay to the second address of Redis, and the device to
-    /// that relay.
-    async fn third_relay_takes_the_other_way(&mut self) -> GateResult<RedisTlsProxy> {
+    /// Change only the third member's Redis route, leaving the authority,
+    /// operator commands and the other members on their original route.
+    async fn route_third_redis(&self, upstream: SocketAddr) -> GateResult<RedisTlsProxy> {
         let identity = self.fixture.pki.issue_server("other-way-redis");
         let identity = identity.map_err(|_| "second Redis TLS identity")?;
         let tls = load_server_config_from_pem(
@@ -1005,7 +1143,7 @@ impl Group {
             None,
         )
         .map_err(|_| "second Redis TLS")?;
-        let proxy = RedisTlsProxy::bind(self.redis.second_address()?, tls)
+        let proxy = RedisTlsProxy::bind(upstream, tls)
             .await
             .map_err(|_| "second Redis proxy")?;
         let serving = self.fixture.proxy.as_ref().ok_or("Redis proxy")?.url();
@@ -1017,6 +1155,13 @@ impl Group {
         )?;
         fs::write(&path, config.replace(&serving, &proxy.url()))
             .map_err(|_| "write the third relay's config")?;
+        Ok(proxy)
+    }
+
+    /// Move the third relay to the second address of Redis, and the device to
+    /// that relay.
+    async fn third_relay_takes_the_other_way(&mut self) -> GateResult<RedisTlsProxy> {
+        let proxy = self.route_third_redis(self.redis.second_address()?).await?;
         self.fixture.stop_device().await?;
         let binary = self.fixture.relay_binary.clone();
         self.stop_third().await?;

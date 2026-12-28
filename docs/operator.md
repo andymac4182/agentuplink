@@ -2277,15 +2277,37 @@ pinned members, including older binaries. Their startup clears only the
 single-relay witness. Check `/readyz` on every member and verify a new call
 through the recovered group. Devices configured to reconnect can rejoin.
 
-**If interrupted**, a lost reply may mean the command committed. Check the
-binding and staged transition. Repeat the relay command on the same run
-to see the outcome. It preserves both IDs and the version. Check `expected_redis_run_id` in the stopped
-authority's state before retrying approval. If it already names NEW, skip
-approval. If it still names OLD, issue the command above. If Redis restarts
-again before the binding commits, a record is damaged or any IDs disagree,
-stop and use fenced recovery. A new approved incarnation retires the old
-group record, including a truncated one. The recovery user needs permission
-to run `MSET` and `DEL` for this step.
+**If interrupted on the same run**, check `meta:redis_run_id` and
+`meta:group_restart`. A command can commit even when its reply is lost.
+Repeat the relay command on that run to see the outcome. It preserves both
+IDs and the version. Check `expected_redis_run_id` in the stopped authority's
+state before retrying approval. If it names NEW, skip approval. If it still
+names OLD, issue the command above.
+
+**If Redis restarts again**, distinguish two cases.
+
+- If the first binding never moved from A to B, stop and use fenced recovery.
+  This applies even if the authority already approved B.
+- If Redis committed B but a relay lost that reply, the relay can still
+  remember A. It will refuse a B to C transition even after the authority
+  approves C and publishes a fresh round. If no participating relay observed
+  B, the binding stays on B. Pinned members cannot finish the transition.
+
+In the second case, independently verify that the first binding committed,
+both restarts preserved every acknowledged write in the same incarnation,
+and neither A nor B is reachable. For the next restart, use the two commands
+above with B as OLD and C as NEW. If already staged or approved, follow the
+same-run checks above. Confirm the B to C record, the authority's approval
+of C and a fresh publication on C. Only then stop the stale relay and start
+it cold with `--allow-group-redis-restart`, keeping its membership version
+state. Wait for the binding to reach C before restarting pinned members.
+Check every member's readiness and a new call through the group.
+
+If these checks fail, the record is damaged or the history is uncertain,
+stop and use fenced recovery. Never edit a run ID or delete a record to
+force adoption. Approved activation of a new incarnation retires the group
+record, including an empty or truncated value. The recovery user needs
+`MSET` and `DEL` for this step.
 
 A relay that could not give a device free while Redis was away ends with exit
 status 1 when it is stopped later, and logs `left an owner release unsettled`:

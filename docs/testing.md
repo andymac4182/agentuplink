@@ -988,7 +988,7 @@ paths to verify the guide's argument vocabulary, including malformed group
 commands. They also compare the relay help and check the explicit serve flag.
 They exercise no deployment or release archive.
 
-Expect 15 group cases and seven single-relay cases, with none ignored
+Expect 16 group cases and seven single-relay cases, with none ignored
 within either filter. The group tests use three real relays and the
 membership authority. They check the default processes stay pinned after
 both commands. Participating relays use `--allow-group-redis-restart`. One
@@ -997,13 +997,20 @@ process to confirm the selection. The other cases cover partial and
 repeated commands, early legacy startup, mixed versions before and after
 restart, a second interruption before and after offline approval, consecutive
 completed restarts, revocation, older copies, an authority restart and a
-split between two Redis processes. The split checks sample new calls. They
+split between two Redis processes. One loopback proxy drops all successful
+A to B adoption replies to the sole participating relay. After a confirmed
+publication on C the test requires a refusal from the relay still on A,
+then a cold start that commits C before pinned peers restart. The older-copy
+test also requires a confirmation above the staged version and an unchanged
+binding and transition through the refusal probes.
+
+The split checks sample new calls. They
 cannot establish external fencing or continuity of already open streams.
 
 For the catalog cases, export `TUNNEL_CATALOG_REDIS_URL` for a **disposable**
 local Redis primary. These checks include interrupted transitions, exact
 u64 comparisons, cold starts and both ordinary and fleet recovery from
-truncated records. The [operator procedure](operator.md#a-group-after-a-redis-restart)
+empty and truncated group records. The [operator procedure](operator.md#a-group-after-a-redis-restart)
 requires both declarations on both commands.
 
 ```sh

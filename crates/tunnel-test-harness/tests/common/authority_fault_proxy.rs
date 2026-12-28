@@ -1,6 +1,6 @@
-//! Bounded loopback-only RESP proxy: discard exactly one acknowledged
-//! membership EVAL reply, then sever unforwarded siblings at that same version.
-//! The test reads Redis independently to prove the committed partial round.
+//! Bounded loopback-only RESP proxy. Cut a committed membership publication
+//! and its same-version siblings, or withhold all successful adoption replies
+//! for one relay and one Redis restart. Tests check the commit independently.
 //! No credentials, scripts or signed payloads are retained in diagnostics.
 use std::{
     future::Future,
@@ -8,7 +8,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -38,6 +38,7 @@ struct Control {
     ever_armed: Arc<AtomicBool>,
     cuts: Arc<AtomicUsize>,
     cut: Arc<Notify>,
+    restart: Arc<OnceLock<MissedRestart>>,
     /// Slots left in the attempt record. A connection takes one before it
     /// reports an attempt, so `attempts` (sized to the same bound) is never
     /// full when it sends.
@@ -47,6 +48,59 @@ struct Control {
     /// outstanding and the proxy serves `MAX_CONNECTIONS` connections, so a
     /// queue of that size never makes a connection wait to enqueue.
     publications: mpsc::Sender<Publication>,
+}
+
+/// Keep the sole participant on A after Redis commits A to B. Every lane
+/// must lose the success reply, including a retry on a new connection.
+struct MissedRestart {
+    initial: String,
+    missed: String,
+    observe_next: OnceLock<String>,
+    refused: Notify,
+}
+
+enum RestartProbe<'a> {
+    LoseSuccess,
+    ObserveRefusal(&'a Notify),
+}
+
+impl MissedRestart {
+    /// Select the probe before forwarding the request. A reply from an
+    /// earlier attempt still in flight when C publishes must not count.
+    fn probe(&self, request: &[u8]) -> Option<RestartProbe<'_>> {
+        // SCRIPT_GROUP_RESTART uses EVAL, six keys and five arguments.
+        // ARGV[2] is the verified destination and ARGV[3] the source.
+        let args = bulk_array(request, 14)?;
+        if args[0] != b"EVAL"
+            || args[2] != b"6"
+            || !args[5].ends_with(b":meta:group_restart")
+            || args[11] != self.initial.as_bytes()
+        {
+            return None;
+        }
+        if args[10] == self.missed.as_bytes() {
+            return Some(RestartProbe::LoseSuccess);
+        }
+        (args[10] == self.observe_next.get()?.as_bytes())
+            .then_some(RestartProbe::ObserveRefusal(&self.refused))
+    }
+}
+
+impl RestartProbe<'_> {
+    fn cut_reply(self, response: &[u8]) -> bool {
+        let Some(reply) = bulk_array(response, 2) else {
+            return false;
+        };
+        match self {
+            Self::LoseSuccess => reply[0] == b"ok",
+            Self::ObserveRefusal(event) => {
+                if reply[0] == b"run" {
+                    event.notify_one();
+                }
+                false
+            }
+        }
+    }
 }
 
 /// One membership publication handed to the lane, with both of its sockets.
@@ -87,6 +141,7 @@ impl FaultProxy {
             ever_armed: Arc::new(AtomicBool::new(false)),
             cuts: Arc::new(AtomicUsize::new(0)),
             cut: Arc::new(Notify::new()),
+            restart: Arc::new(OnceLock::new()),
             attempt_slots: Arc::new(AtomicUsize::new(MAX_ATTEMPTS)),
             attempts: record_attempt,
             publications,
@@ -118,6 +173,34 @@ impl FaultProxy {
         self.control.armed.store(true, Ordering::SeqCst);
         Ok(())
     }
+    pub fn lose_restart_replies(&self, initial: &str, missed: &str) -> Result {
+        if self.control.ever_armed.swap(true, Ordering::SeqCst) {
+            return Err("fault proxy already armed");
+        }
+        self.control
+            .restart
+            .set(MissedRestart {
+                initial: initial.to_owned(),
+                missed: missed.to_owned(),
+                observe_next: OnceLock::new(),
+                refused: Notify::new(),
+            })
+            .map_err(|_| "restart fault already armed")
+    }
+
+    /// Start observing only after the test confirms publication on C.
+    /// A refusal while C was still waiting for approval cannot satisfy it.
+    pub async fn wait_for_stale_source_refusal(&self, next: &str) -> Result {
+        let restart = self.control.restart.get().ok_or("restart fault missing")?;
+        restart
+            .observe_next
+            .set(next.to_owned())
+            .map_err(|_| "already observing restart")?;
+        timeout(Duration::from_secs(10), restart.refused.notified())
+            .await
+            .map_err(|_| "no fresh refusal for the relay still bound to its initial run")
+    }
+
     pub fn cut_count(&self) -> usize {
         self.control.cuts.load(Ordering::SeqCst)
     }
@@ -138,7 +221,7 @@ impl FaultProxy {
             }
         })
         .await
-        .map_err(|_| "no committed publication reply was cut")
+        .map_err(|_| "no committed Redis reply was cut")
     }
     pub async fn shutdown(mut self) -> Result {
         if let Some(stop) = self.stop.take() {
@@ -246,6 +329,10 @@ async fn connection(mut client: TcpStream, upstream: SocketAddr, control: Contro
             (client, server) = sockets;
             continue;
         }
+        let probe = control
+            .restart
+            .get()
+            .and_then(|fault| fault.probe(&request));
         if !matches!(
             timeout(IO_BOUND, server.write_all(&request)).await,
             Ok(Ok(()))
@@ -255,6 +342,11 @@ async fn connection(mut client: TcpStream, upstream: SocketAddr, control: Contro
         let Ok(Ok(response)) = timeout(IO_BOUND, read_resp_frame(&mut server, 0)).await else {
             return;
         };
+        if probe.is_some_and(|probe| probe.cut_reply(&response)) {
+            control.cuts.fetch_add(1, Ordering::SeqCst);
+            control.cut.notify_one();
+            return;
+        }
         if !matches!(
             timeout(IO_BOUND, client.write_all(&response)).await,
             Ok(Ok(()))
@@ -317,13 +409,13 @@ async fn publication_lane(mut publications: mpsc::Receiver<Publication>, control
     }
 }
 
-fn publication(request: &[u8]) -> Option<(String, u64)> {
+fn bulk_array(request: &[u8], expected: usize) -> Option<Vec<&[u8]>> {
     if request.first() != Some(&b'*') {
         return None;
     }
     let (count, mut cursor) = raw_line(request, 1)?;
     let count = std::str::from_utf8(count).ok()?.parse::<usize>().ok()?;
-    if count != 9 {
+    if count != expected {
         return None;
     }
     let mut args = Vec::new();
@@ -340,6 +432,11 @@ fn publication(request: &[u8]) -> Option<(String, u64)> {
         args.push(request.get(next..end)?);
         cursor = end + 2;
     }
+    (cursor == request.len()).then_some(args)
+}
+
+fn publication(request: &[u8]) -> Option<(String, u64)> {
+    let args = bulk_array(request, 9)?;
     if args[0] != b"EVAL"
         || args[2] != b"1"
         || !args[3].ends_with(b":membership:operator:directory")
@@ -524,4 +621,42 @@ fn parse_resp_integer(line: &[u8]) -> io::Result<i64> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "RESP integer encoding"))?
         .parse::<i64>()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "RESP integer"))
+}
+
+#[tokio::test]
+async fn restart_fault_drops_only_the_selected_success_and_watches_later_attempts() {
+    let fault = MissedRestart {
+        initial: "a".into(),
+        missed: "b".into(),
+        observe_next: OnceLock::new(),
+        refused: Notify::new(),
+    };
+    let attempt = |from: &str, to: &str| {
+        redis::cmd("EVAL")
+            .arg("restart")
+            .arg(6)
+            .arg("active")
+            .arg("binding")
+            .arg("test:meta:group_restart")
+            .arg("generation")
+            .arg("directory")
+            .arg("witness")
+            .arg("incarnation")
+            .arg(to)
+            .arg(from)
+            .arg("node")
+            .arg(9)
+            .get_packed_command()
+    };
+    let success = b"*2\r\n$2\r\nok\r\n$1\r\n9\r\n";
+    let refusal = b"*2\r\n$3\r\nrun\r\n$1\r\n9\r\n";
+    assert!(fault.probe(&attempt("a", "b")).unwrap().cut_reply(success));
+    assert!(!fault.probe(&attempt("a", "b")).unwrap().cut_reply(refusal));
+    assert!(fault.probe(&attempt("", "b")).is_none());
+    let early = fault.probe(&attempt("a", "c"));
+    fault.observe_next.set("c".into()).unwrap();
+    assert!(early.is_none());
+    assert!(fault.probe(&attempt("b", "c")).is_none());
+    assert!(!fault.probe(&attempt("a", "c")).unwrap().cut_reply(refusal));
+    timeout(IO_BOUND, fault.refused.notified()).await.unwrap();
 }

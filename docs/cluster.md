@@ -187,7 +187,7 @@ every acknowledged write intact and the same incarnation.
    highest version in the bounded directory, including a partial round.
    The binding stays on OLD, so an older process starting early refuses NEW.
    Repeating the command cannot raise the floor or replace an unfinished
-   transition. A further interruption requires fenced recovery.
+   transition. Another Redis restart before commit requires fenced recovery.
 2. With the authority stopped, approval compares OLD against its locked
    state, preserves the inventory and both counters and clears the previous
    confirmation. Only a new confirmed round can restore checkpoints.
@@ -201,8 +201,14 @@ every acknowledged write intact and the same incarnation.
 4. The binding owner checks its source run and highest observed generation
    again before local adoption. A superseded reply cannot authorize work.
    A dispatched write with an unusable reply retains an unknown outcome.
+   Redis may commit B while a relay still remembers A. That process cannot
+   skip to C on a B to C transition. If no participant observed B, the
+   [operator procedure](operator.md#a-group-after-a-redis-restart) requires
+   independent verification of both restarts before a cold start with the
+   saved membership state. Any uncertainty requires fenced recovery.
 5. Approved recovery into another incarnation retires the group record
-   and obsolete witness, including a bounded truncated group value. A
+   and obsolete witness. An empty or truncated group record may be observed
+   for this purpose and cannot authorize adoption. A
    refused approval leaves the records intact. Use an upgraded recovery
    tool for namespaces with group metadata.
 

@@ -277,14 +277,32 @@ fn assert_catalog_schema_error(error: tunnel_catalog::CatalogError, expected: &s
 
 #[tokio::test]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
-async fn m6c950_fenced_recovery_retires_truncated_restart_records_only_on_commit() {
+async fn m6c950_fenced_recovery_retires_damaged_restart_records_only_on_commit() {
     for fleet in [false, true] {
-        for suffix in ["group_restart", "continuity"] {
+        for (suffix, damaged) in [
+            ("group_restart", ""),
+            ("group_restart", "group:truncated"),
+            ("continuity", "group:truncated"),
+        ] {
             let fixture = fixture().await;
             let key = format!("tunnel-catalog:{}:meta:{suffix}", fixture.namespace);
             let mut admin = raw_connection(&fixture.url).await;
-            let _: () = admin.set(&key, "group:truncated").await.unwrap();
-            let observation = fixture.catalog.observe_durable_catalog().await.unwrap();
+            let _: () = admin.set(&key, damaged).await.unwrap();
+            assert!(
+                fixture
+                    .catalog
+                    .enable_operator_rebinding("relay-a")
+                    .await
+                    .is_err()
+            );
+            assert!(!fixture.catalog.tracks_group_restart());
+            assert!(
+                fixture
+                    .catalog
+                    .rebind_restarted_redis_run_for_group()
+                    .await
+                    .is_err()
+            );
             let next = "restart-recovery-incarnation";
             let recovered =
                 RedisCatalog::connect_for_recovery(&fixture.url, &fixture.namespace, next)
@@ -295,6 +313,7 @@ async fn m6c950_fenced_recovery_retires_truncated_restart_records_only_on_commit
             } else {
                 recovered
             };
+            let observation = recovered.observe_durable_catalog().await.unwrap();
             let rejected = signed_approval(
                 &fixture,
                 &"0".repeat(64),
@@ -311,10 +330,7 @@ async fn m6c950_fenced_recovery_retires_truncated_restart_records_only_on_commit
                     "recovery approval catalog digest"
                 ))
             ));
-            assert_eq!(
-                admin.get::<_, String>(&key).await.unwrap(),
-                "group:truncated"
-            );
+            assert_eq!(admin.get::<_, String>(&key).await.unwrap(), damaged);
             assert_eq!(
                 active_incarnation(&fixture.url, &fixture.namespace).await,
                 INITIAL_INCARC

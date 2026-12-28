@@ -1146,7 +1146,13 @@ pub async fn rebind_redis_run(args: &[OsString]) -> Result<String, Box<dyn Error
                     "Restart already staged, nothing changed"
                 };
                 format!(
-                    "{status}. Namespace {} (deployment incarnation {}) is waiting to move from Redis run {previous_run_id} to {run_id}. The binding has not moved.\nStop the membership authority. If expected_redis_run_id is still {previous_run_id}, run\n  tunnel-authority approve-redis-restart --config AUTHORITY.toml --previous-redis-run-id {previous_run_id} --expected-redis-run-id {run_id} {REDIS_RESTARTED_IN_PLACE_FLAG} {OLD_REDIS_UNREACHABLE_FLAG}\nIf it already names {run_id}, skip approval. For any other run use fenced recovery. Start the authority. A relay started with --allow-group-redis-restart must see a fresh publication to move the binding. Restart pinned relays after that.",
+                    "{status}. Namespace {} (deployment incarnation {}) is waiting to move from Redis run {previous_run_id} to {run_id}. The binding has not moved.\n\
+                     Stop the membership authority. If expected_redis_run_id is still {previous_run_id}, run\n  \
+                     tunnel-authority approve-redis-restart --config AUTHORITY.toml --previous-redis-run-id {previous_run_id} --expected-redis-run-id {run_id} {REDIS_RESTARTED_IN_PLACE_FLAG} {OLD_REDIS_UNREACHABLE_FLAG}\n\
+                     If it already names {run_id}, skip approval. For any other run use fenced recovery.\n\
+                     Start the authority. A relay started with --allow-group-redis-restart must see a fresh publication to move the binding.\n\
+                     If it missed the previous commit, verify both in-place restarts and isolation of both old runs before a cold start with the saved membership state. If uncertain, stop and use fenced recovery.\n\
+                     Restart pinned relays only after the binding moves.",
                     config.redis_namespace, config.deployment_incarnation
                 )
             }

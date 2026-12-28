@@ -777,7 +777,7 @@ impl Revocations {
         command(&fixture.relay_binary, &grant).await
     }
 
-    async fn raw_flags(
+    pub(super) async fn raw_flags(
         &self,
         fixture: &Fixture,
         admin: &mut redis::aio::MultiplexedConnection,
