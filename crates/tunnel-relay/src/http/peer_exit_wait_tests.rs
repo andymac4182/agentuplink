@@ -837,6 +837,12 @@ async fn even_out_keeps_an_active_forwarded_call() {
     ingress.answer_read(&open, ack).await;
     let reply = timeout(BUDGET, read(call)).await.expect("forwarded answer");
     assert_eq!(reply, (200, serde_json::json!({"survived": true})));
+    // Content-Length can be satisfied before the response FIN. Wait for
+    // the exchange itself to finish in both directions.
+    let record = ingress.relays.recorded().await;
+    assert_eq!(record.request_outcome, "complete", "{record:?}");
+    assert_eq!(record.response_outcome, "complete", "{record:?}");
+    assert_eq!(record.error_code, None, "{record:?}");
     assert_eq!(
         ingress.relays.more_opens(),
         0,

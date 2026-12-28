@@ -118,7 +118,8 @@ member and sticky placement before closing M7-C269.
 
 Run the focused tests first, including the active forwarded read beside
 an idle exit (request FIN acknowledged before release, then an exact 200
-response on that stream, no retry and all admission permits recovered),
+response on that stream, both exchange directions complete without error,
+no retry and all admission permits recovered),
 a client disconnect after OPENED with a silent exit (prompt global permit
 return, bounded exit slot retention, HTTP_CANCELLED and eventual cleanup),
 changed peer counts, a queued release at and below 110% of
