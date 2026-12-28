@@ -545,13 +545,20 @@ impl ExitTasks {
         }
     }
 
-    async fn drain(mut self, mut traffic: Vec<JoinHandle<()>>) -> bool {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    async fn drain(
+        mut self,
+        mut traffic: Vec<JoinHandle<()>>,
+        deadline: tokio::time::Instant,
+    ) -> bool {
         let callers = join_until(deadline, &mut traffic).await;
         self.stop.cancel();
         let exits = join_until(deadline, &mut self.tasks).await;
         callers && exits
     }
+}
+
+fn drain_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_secs(20)
 }
 
 async fn join_until(deadline: tokio::time::Instant, tasks: &mut [JoinHandle<()>]) -> bool {
@@ -1044,7 +1051,14 @@ pub async fn run() -> Outcome {
     let last = spread(&groups[0]).await;
     stop.cancel();
     drop(sender);
-    let drained = exit_tasks.drain(running).await;
+    let deadline = drain_deadline();
+    let drained = exit_tasks.drain(running, deadline).await;
+    if let Err(error) = witness.finish(deadline).await {
+        if options.stop != "roll" {
+            return Err(error);
+        }
+        failures.push(error);
+    }
     let mut samples = Vec::new();
     while let Ok(sample) = receiver.try_recv() {
         samples.push(sample);
@@ -1201,7 +1215,7 @@ mod tests {
             assert!(!check.is_cancelled());
         });
         stop.cancel();
-        assert!(exits.drain(vec![last]).await);
+        assert!(exits.drain(vec![last], drain_deadline()).await);
         assert!(ExitTasks::new(&stop, false).stop.is_cancelled());
     }
 
@@ -1217,14 +1231,14 @@ mod tests {
         let last = tokio::spawn(sleep(Duration::from_secs(19)));
         stop.cancel();
         let began = tokio::time::Instant::now();
-        assert!(!exits.drain(vec![last]).await);
+        assert!(!exits.drain(vec![last], drain_deadline()).await);
         assert!((Duration::from_secs(20)..Duration::from_secs(21)).contains(&began.elapsed()));
 
         let failed = tokio::spawn(std::future::pending::<()>());
         failed.abort();
         let exits = ExitTasks::new(&stop, true);
         let check = exits.stop.clone();
-        assert!(!exits.drain(vec![failed]).await);
+        assert!(!exits.drain(vec![failed], drain_deadline()).await);
         assert!(check.is_cancelled());
     }
 

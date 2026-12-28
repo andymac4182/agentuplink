@@ -110,6 +110,18 @@ With positive `--rps`, check `forward_outcomes_including_drain` for positive
 `all`, matching `answered` and zero `failed`. This includes calls offered
 during the final metrics read after the timed measurement ends. The same
 outcomes determine the rolling verdict.
+For each mixed-version control set `RELAY_LOG=info` on the harness and pass
+`--directory "$work/$label-fleet" --witness "$work/$label.witness" --samples
+"$work/$label.samples"` with a fresh label under a private temporary
+directory. Keep the directory until you have checked relay zero's
+`fields.phase == "exits_let_go"` counters in `g0/g0r0.log`. The default
+warning filter omits them. Protect the fixture keys and remove the private
+fixture after verification. A `session` line records a connection attempt.
+Require the matching `served` path and verified response for each sampled
+delivery. The harness must finish the witness file inside the same 20-second
+drain as the traffic and connectors. Failed writes or flushes, lost records
+and a blocked writer fail verification. Run the `witness_` example tests.
+
 With `--samples`, sort the rows by completion time (second field) and check
 the last `all` rows. Their fifth fields must reproduce the counts of 200
 and other statuses. Earlier rows belong to warmup. The value of `all`
