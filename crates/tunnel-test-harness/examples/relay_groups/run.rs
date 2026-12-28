@@ -13,7 +13,7 @@ use tunnel_test_harness::{FixturePki, OidcFixture};
 
 use super::{
     exits::{self, Exit, Placement, Targets},
-    group::{BootstrapReport, Group, Shared, metrics, private_directory, value},
+    group::{Group, Shared, metrics, private_directory, value},
     hold::{Holder, Plan},
     load::{self, Caller, Sample},
     machines,
@@ -401,15 +401,48 @@ struct Mark {
     missing_digest_passes: Option<u32>,
 }
 
-fn restart_failure(relay: usize, cause: &'static str, report: BootstrapReport) -> String {
-    say(
+fn restart_failure(
+    relay: usize,
+    cause: &'static str,
+    missing_digest_passes: Option<u32>,
+    report: impl FnOnce(&str, serde_json::Value),
+) -> String {
+    report(
         "restart_failure",
         json!({
             "relay": relay, "cause": cause, "count": 1,
-            "missing_digest_passes": report.missing_digest_passes,
+            "missing_digest_passes": missing_digest_passes,
         }),
     );
     format!("relay {relay} failed replacement ({cause})")
+}
+
+/// The rolling path launches each child once and never replaces it again.
+/// A dead child stays observable even if every request went to its siblings.
+fn rolling_verdict(
+    marks: &[Mark],
+    mut failures: Vec<String>,
+    mut running: impl FnMut(usize) -> bool,
+    mut report: impl FnMut(&str, serde_json::Value),
+) -> Outcome {
+    for mark in marks {
+        if !running(mark.relay) {
+            failures.push(restart_failure(
+                mark.relay,
+                "exited_after_ready",
+                mark.missing_digest_passes,
+                &mut report,
+            ));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "rolling verification failed: {}",
+            failures.join(", ")
+        ))
+    }
 }
 
 /// As a deploy does it: out of the load balancer, asked to stop, started from
@@ -442,29 +475,19 @@ async fn update(
     group.relays[relay].binaries.clone_from(&options.binaries);
     group
         .start_relay(relay)
-        .map_err(|cause| restart_failure(relay, cause, BootstrapReport::default()))?;
-    let limit = now() + options.ready_seconds * 1_000;
-    loop {
-        let answer = metrics(&group.relays[relay]).await;
-        // A replacement must do its own bounded reconciliation. No exited
-        // child, even one reporting a membership failure, gets another try.
-        if !group.is_running(relay) {
-            group.relay_exit(relay)?;
-            let report = group.bootstrap_report(relay);
-            return Err(restart_failure(relay, report.exit_cause(), report));
-        }
-        if now() > limit {
-            return Err(restart_failure(
+        .map_err(|cause| restart_failure(relay, cause, None, say))?;
+    let until = tokio::time::Instant::now() + Duration::from_secs(options.ready_seconds);
+    group
+        .await_replacement(relay, until)
+        .await
+        .map_err(|cause| {
+            restart_failure(
                 relay,
-                "ready_timeout",
-                group.bootstrap_report(relay),
-            ));
-        }
-        if answer.is_some_and(|it| value(&it, "tunnel_relay_ready") >= 1.0) {
-            break;
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
+                cause,
+                group.bootstrap_report(relay).missing_digest_passes,
+                say,
+            )
+        })?;
     let ready = now();
     front.set(relay, true).await?;
     Ok(Mark {
@@ -956,6 +979,11 @@ pub async fn run() -> Outcome {
                 }
             }
             sleep(Duration::from_secs(options.between)).await;
+            // Stop removing healthy relays if any earlier replacement died.
+            // Report every exit once at the verdict, after the final drain.
+            if marks.iter().any(|mark| !group.is_running(mark.relay)) {
+                break;
+            }
         }
     } else if options.stop != "none" {
         match options.stop.as_str() {
@@ -1162,18 +1190,77 @@ pub async fn run() -> Outcome {
         "spread": last,
     });
     say("result", result);
-    if !failures.is_empty() {
-        return Err(format!(
-            "rolling verification failed: {}",
-            failures.join(", ")
-        ));
-    }
-    Ok(())
+    rolling_verdict(&marks, failures, |relay| groups[0].is_running(relay), say)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_exit_after_ready_fails_even_with_successful_sibling_traffic() {
+        let marks = [0, 1, 2].map(|relay| {
+            let out = relay as u64 * 5_000;
+            Mark {
+                relay,
+                out,
+                signaled: out + 1_000,
+                ended: out + 2_000,
+                ready: out + 3_000,
+                missing_digest_passes: Some(2),
+            }
+        });
+        let samples = marks.each_ref().map(|mark| Sample {
+            group: 0,
+            relay: if mark.relay == 1 { 2 } else { 1 },
+            exit: 0,
+            offered_at: mark.signaled + 1,
+            at: mark.ready + 3_000,
+            micros: 4_999_000,
+            status: 200,
+            refusal: String::new(),
+            path: String::new(),
+        });
+        let traffic = summary(&samples, 0, 16_001, Some(0));
+        assert_eq!(traffic["answered"], json!(3));
+        assert_eq!(traffic["failed"], json!({}));
+        assert!(
+            rolling_verdict(
+                &marks,
+                Vec::new(),
+                |_| true,
+                |_, _| panic!("unexpected report")
+            )
+            .is_ok()
+        );
+        for died in [0, 2] {
+            // The final --between ends at 15 s. The last call completes
+            // during drain at 16 s. A child can exit on either side.
+            for exit_at in [14_000, 15_500] {
+                let running_at = |relay, now| relay != died || now < exit_at;
+                assert!(marks.iter().all(|mark| running_at(mark.relay, mark.ready)));
+                let mut events = Vec::new();
+                let error = rolling_verdict(
+                    &marks,
+                    Vec::new(),
+                    |relay| running_at(relay, 16_001),
+                    |event, facts| events.push((event.to_owned(), facts)),
+                )
+                .unwrap_err();
+                assert!(error.contains("exited_after_ready"));
+                assert_eq!(
+                    events,
+                    vec![(
+                        "restart_failure".to_owned(),
+                        json!({
+                            "relay": died, "cause": "exited_after_ready", "count": 1,
+                            "missing_digest_passes": 2,
+                        })
+                    )]
+                );
+            }
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn rolling_keeps_exits_serving_through_the_final_traffic_outcome() {

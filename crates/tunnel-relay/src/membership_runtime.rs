@@ -1293,6 +1293,7 @@ enum Admitted {
     Again,
 }
 
+#[derive(Clone)]
 struct ActivePeer {
     admission: PeerAdmission,
     record_version: u64,
@@ -1367,6 +1368,7 @@ impl VerifiedEvidence {
 }
 
 /// The membership state, owned by the one membership task.
+#[derive(Clone)]
 struct RuntimeState {
     /// Shared with the published snapshots; replaced, never mutated in
     /// place, while a snapshot still holds it.
@@ -1730,13 +1732,23 @@ enum SwitchAnswer {
     Installed,
 }
 
-type ReconcileReply = oneshot::Sender<Result<MembershipSnapshot, MembershipRuntimeError>>;
+type PassResult = Result<MembershipSnapshot, MembershipRuntimeError>;
+
+/// Only a cold startup retry has an overall deadline. Its expiry ends that
+/// wait, without cancelling the runtime or discarding a writer's fences.
+enum ReconcileAnswer {
+    Complete(PassResult),
+    ColdTimeout,
+}
+
+struct ReconcileRequest {
+    until: Option<tokio::time::Instant>,
+    reply: oneshot::Sender<ReconcileAnswer>,
+}
 
 /// One request to the membership owner task.
 enum Command {
-    Reconcile {
-        reply: ReconcileReply,
-    },
+    Reconcile(ReconcileRequest),
     SwitchLocalServingSpki {
         spki: String,
         install: InstallIdentity,
@@ -1770,9 +1782,7 @@ enum Command {
 /// A command that must not overlap a reconciliation pass, held until the
 /// pass in flight completes.
 enum GatedCommand {
-    Reconcile {
-        reply: ReconcileReply,
-    },
+    Reconcile(ReconcileRequest),
     SwitchLocalServingSpki {
         spki: String,
         install: InstallIdentity,
@@ -2106,43 +2116,25 @@ impl MembershipRuntime {
     // One default publication interval plus one reconcile interval. A mixed
     // publication must keep the same verifier, including every verified advance
     // from an unready pass. No supervisor or admission runs during this wait.
-    async fn bootstrap_for_start(
-        &self,
-    ) -> (Result<MembershipSnapshot, MembershipRuntimeError>, u32) {
-        let mut result = self.bootstrap().await;
+    async fn bootstrap_for_start(&self) -> (ReconcileAnswer, u32) {
+        let mut result = self.reconcile_until(None).await;
         let mut missing_digest_passes = 0;
         if crate::relay_beacon::ROLLING_UPDATE {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
-            while let Err(MembershipRuntimeError::Membership(error)) = &result
+            while let ReconcileAnswer::Complete(Err(MembershipRuntimeError::Membership(error))) =
+                &result
                 && self.shared.cold_conflict(&self.published().verifier, error)
             {
                 missing_digest_passes += 1;
                 let next = tokio::time::Instant::now() + Duration::from_secs(2);
                 if next >= deadline {
-                    break;
+                    return (ReconcileAnswer::ColdTimeout, missing_digest_passes);
                 }
                 tokio::time::sleep_until(next).await;
                 if tokio::time::Instant::now() >= deadline {
-                    break;
+                    return (ReconcileAnswer::ColdTimeout, missing_digest_passes);
                 }
-                let pass = self.bootstrap();
-                tokio::pin!(pass);
-                match tokio::time::timeout_at(deadline, &mut pass).await {
-                    Ok(outcome) if tokio::time::Instant::now() < deadline => result = outcome,
-                    late => {
-                        // The owner may already be joining a durable write.
-                        // Withdraw readiness and join that pass before returning.
-                        self.shared.cancellation.cancel();
-                        let _ = self.request(|reply| Command::Cancel { reply }).await;
-                        if late.is_err() {
-                            let _ = pass.await;
-                        }
-                        return (
-                            Err(MembershipRuntimeError::Cancelled),
-                            missing_digest_passes,
-                        );
-                    }
-                }
+                result = self.reconcile_until(Some(deadline)).await;
             }
         }
         (result, missing_digest_passes)
@@ -2165,15 +2157,14 @@ impl MembershipRuntime {
         // signed-membership evidence only.
         let (result, missing_digest_passes) = self.bootstrap_for_start().await;
         let mut bootstrap_failure = None;
-        if let Err(error) = result {
+        if let ReconcileAnswer::ColdTimeout = result {
+            let cause = "missing_digest_timeout";
+            bootstrap_failure = Some(cause);
+            tracing::warn!(cause, missing_digest_passes, "membership bootstrap failed");
+        } else if let ReconcileAnswer::Complete(Err(error)) = result {
             if crate::relay_beacon::ROLLING_UPDATE {
                 // Never print the envelope, endpoint or local credentials.
                 let cause = match &error {
-                    MembershipRuntimeError::Membership(error)
-                        if self.shared.cold_conflict(&self.published().verifier, error) =>
-                    {
-                        "missing_digest_timeout"
-                    }
                     MembershipRuntimeError::Membership(MembershipError::EqualVersionConflict {
                         ..
                     }) => "equal_version_conflict",
@@ -2466,9 +2457,18 @@ impl MembershipRuntime {
     /// flight and starts the next request only when it has concluded, so a
     /// slower persistence result cannot be overtaken by a later pass.
     pub async fn reconcile_once(&self) -> Result<MembershipSnapshot, MembershipRuntimeError> {
-        self.request(|reply| Command::Reconcile { reply })
+        match self.reconcile_until(None).await {
+            ReconcileAnswer::Complete(result) => result,
+            ReconcileAnswer::ColdTimeout => Err(MembershipRuntimeError::NotReady),
+        }
+    }
+
+    async fn reconcile_until(&self, until: Option<tokio::time::Instant>) -> ReconcileAnswer {
+        self.request(|reply| Command::Reconcile(ReconcileRequest { until, reply }))
             .await
-            .unwrap_or(Err(MembershipRuntimeError::Cancelled))
+            .unwrap_or(ReconcileAnswer::Complete(Err(
+                MembershipRuntimeError::Cancelled,
+            )))
     }
 
     /// Why this relay must surrender the device ownership it holds now, if
@@ -2680,6 +2680,8 @@ struct ReadyInstall {
 /// How one reconciliation pass concluded.  The pass itself changes no
 /// membership state: the owning task installs its conclusion in one step.
 enum PassConclusion {
+    /// A cold retry ran out of time waiting for the authority or catalog.
+    ColdTimeout,
     /// The pass failed before it had a candidate to install.
     Failed(MembershipRuntimeError),
     /// The candidate is installed as unready and the pass reports `error`.
@@ -2704,6 +2706,19 @@ struct PassNotes {
 struct PassOutput {
     conclusion: PassConclusion,
     notes: PassNotes,
+}
+
+/// Only read-only work may be dropped at the cold-start deadline. The owner
+/// always joins persistence, even when it must refuse the resulting candidate.
+async fn bounded_read<T>(
+    until: Option<tokio::time::Instant>,
+    read: impl Future<Output = T>,
+) -> Option<T> {
+    match until {
+        None => Some(read.await),
+        Some(deadline) if tokio::time::Instant::now() >= deadline => None,
+        Some(deadline) => tokio::time::timeout_at(deadline, read).await.ok(),
+    }
 }
 
 impl Shared {
@@ -2751,6 +2766,7 @@ impl Shared {
         fetched: FetchedCheckpoint,
         candidate_verifier: MembershipVerifier,
         last_persisted: Option<MembershipVersionState>,
+        until: Option<tokio::time::Instant>,
     ) -> PassOutput {
         let mut notes = PassNotes {
             last_persisted,
@@ -2758,7 +2774,7 @@ impl Shared {
             publisher_outage: false,
         };
         let conclusion = self
-            .conclude(fetched, candidate_verifier, &mut notes)
+            .conclude(fetched, candidate_verifier, &mut notes, until)
             .await
             .unwrap_or_else(PassConclusion::Failed);
         PassOutput { conclusion, notes }
@@ -2787,6 +2803,7 @@ impl Shared {
         fetched: FetchedCheckpoint,
         mut candidate_verifier: MembershipVerifier,
         notes: &mut PassNotes,
+        until: Option<tokio::time::Instant>,
     ) -> Result<PassConclusion, MembershipRuntimeError> {
         let FetchedCheckpoint {
             nonce,
@@ -2807,7 +2824,10 @@ impl Shared {
         self.persist_if_changed(notes, checkpoint_version_state)
             .await?;
 
-        let records = self.read_memberships().await?;
+        let Some(records) = bounded_read(until, self.read_memberships()).await else {
+            return Ok(PassConclusion::ColdTimeout);
+        };
+        let records = records?;
         // Record and key windows are evaluated at the instant the records
         // were read, not at checkpoint receipt. A same-key re-sign published
         // between the two carries a signing instant later than checkpoint
@@ -3164,11 +3184,6 @@ impl Shared {
                 MembershipRuntimeError::Membership(error),
             ));
         }
-        if crate::relay_beacon::ROLLING_UPDATE
-            && let Some(store) = self.version_store.as_ref()
-        {
-            store.save_record_digests(candidate_verifier.record_digests());
-        }
         Ok(PassConclusion::Ready(Box::new(ReadyInstall {
             verifier: candidate_verifier,
             checkpoint: verified_checkpoint,
@@ -3319,6 +3334,7 @@ type FetchStageOutput = (
 
 /// What a completed stage hands back to the owning task.
 enum StageOutput {
+    ColdTimeout,
     Fetched(
         Arc<Shared>,
         Result<FetchedCheckpoint, MembershipRuntimeError>,
@@ -3329,19 +3345,24 @@ enum StageOutput {
 /// The one reconciliation pass in flight and the caller waiting for it.
 struct InFlightPass {
     stage: PassStage,
-    reply: ReconcileReply,
+    request: ReconcileRequest,
 }
 
 /// Drive the pass in flight to the end of its current stage.  Pending for
 /// ever while there is none.
 async fn drive_pass(pass: &mut Option<InFlightPass>) -> StageOutput {
-    match pass.as_mut().map(|pass| &mut pass.stage) {
-        Some(PassStage::Fetching(stage)) => {
-            let (shared, fetched) = stage.as_mut().await;
+    let Some(pass) = pass.as_mut() else {
+        return std::future::pending().await;
+    };
+    match &mut pass.stage {
+        PassStage::Fetching(stage) => {
+            let Some((shared, fetched)) = bounded_read(pass.request.until, stage.as_mut()).await
+            else {
+                return StageOutput::ColdTimeout;
+            };
             StageOutput::Fetched(shared, fetched)
         }
-        Some(PassStage::Verifying(stage)) => StageOutput::Concluded(stage.as_mut().await),
-        None => std::future::pending().await,
+        PassStage::Verifying(stage) => StageOutput::Concluded(stage.as_mut().await),
     }
 }
 
@@ -3478,7 +3499,7 @@ impl MembershipOwner {
 
     fn on_command(&mut self, command: Command) {
         match command {
-            Command::Reconcile { reply } => self.gate(GatedCommand::Reconcile { reply }),
+            Command::Reconcile(request) => self.gate(GatedCommand::Reconcile(request)),
             Command::SwitchLocalServingSpki {
                 spki,
                 install,
@@ -3569,17 +3590,31 @@ impl MembershipOwner {
                 self.publish();
                 let _ = reply.send(result);
             }
-            GatedCommand::Reconcile { reply } if self.cancelled => {
+            GatedCommand::Reconcile(request) if self.cancelled => {
                 // Cancellation is final: no pass starts after it.
-                let _ = reply.send(Err(MembershipRuntimeError::Cancelled));
+                let _ = request.reply.send(ReconcileAnswer::Complete(Err(
+                    MembershipRuntimeError::Cancelled,
+                )));
             }
-            GatedCommand::Reconcile { reply } => {
+            GatedCommand::Reconcile(request)
+                if request.until.is_some() && self.state.generation != 0 =>
+            {
+                // An explicit reconcile completed startup while the retry
+                // waited. Never run a cold pass over an admitted directory.
+                let result = if self.state.readiness == MembershipReadiness::Ready {
+                    Ok(self.state.snapshot())
+                } else {
+                    Err(MembershipRuntimeError::NotReady)
+                };
+                let _ = request.reply.send(ReconcileAnswer::Complete(result));
+            }
+            GatedCommand::Reconcile(request) => {
                 // With no runtime handle left nobody waits for a pass; the
                 // dropped reply reads as cancelled.
                 if let Some(shared) = self.shared.upgrade() {
                     self.pass = Some(InFlightPass {
                         stage: PassStage::Fetching(Box::pin(shared.fetch_stage())),
-                        reply,
+                        request,
                     });
                 }
             }
@@ -3635,6 +3670,7 @@ impl MembershipOwner {
 
     fn on_stage(&mut self, output: StageOutput) {
         match output {
+            StageOutput::ColdTimeout => self.finish_without_candidate(PassConclusion::ColdTimeout),
             StageOutput::Fetched(shared, Ok(fetched)) => match self.candidate_verifier() {
                 Ok(candidate) => {
                     let last_persisted = self.state.last_persisted_version_state.clone();
@@ -3643,6 +3679,7 @@ impl MembershipOwner {
                             fetched,
                             candidate,
                             last_persisted,
+                            pass.request.until,
                         )));
                     }
                 }
@@ -3678,8 +3715,12 @@ impl MembershipOwner {
 
     /// Conclude the pass in flight as failed before it had a candidate.
     fn fail_pass(&mut self, error: MembershipRuntimeError) {
+        self.finish_without_candidate(PassConclusion::Failed(error));
+    }
+
+    fn finish_without_candidate(&mut self, conclusion: PassConclusion) {
         self.conclude_pass(PassOutput {
-            conclusion: PassConclusion::Failed(error),
+            conclusion,
             notes: PassNotes {
                 last_persisted: self.state.last_persisted_version_state.clone(),
                 local_gap: None,
@@ -3688,12 +3729,56 @@ impl MembershipOwner {
         });
     }
 
+    /// A retry starts only before the first successful admission. Prepare
+    /// the directory off the watch lock, then decide at the publication
+    /// boundary. An overdue write still raises the verifier's fences, but
+    /// never installs a trust window or increments the ready generation.
+    fn publish_cold_ready(
+        &mut self,
+        install: ReadyInstall,
+        until: tokio::time::Instant,
+    ) -> Option<MembershipSnapshot> {
+        debug_assert_eq!(self.state.generation, 0);
+        debug_assert!(self.state.active_peers.is_empty());
+        let checkpoint = install.checkpoint;
+        let mut candidate = self.state.clone();
+        let (snapshot, invalidations) = candidate.install_ready(install);
+        debug_assert!(invalidations.is_empty());
+        let result = Ok(snapshot);
+        candidate.count_own_key_missing_pass(&result);
+        candidate.count_surrender_evidence(&result, None, false, Instant::now());
+        if let Some(shared) = self.shared.upgrade() {
+            let next = Arc::new(candidate.published(self.liveness));
+            let settling = shared.settling.get().and_then(Weak::upgrade);
+            if shared.published.send_if_modified(|current| {
+                // The previous publication was unready, so settling cannot
+                // have been continuous across this change.
+                if let Some(readiness) = settling {
+                    readiness.interrupt_settling();
+                }
+                if tokio::time::Instant::now() >= until {
+                    return false;
+                }
+                *current = next;
+                true
+            }) {
+                self.state = candidate;
+                return result.ok();
+            }
+        }
+        self.state.verifier = candidate.verifier;
+        self.state.evidence = self.state.evidence.checkpoint_verified(checkpoint);
+        None
+    }
+
     /// Install what the pass concluded, count it, publish, dispatch its
     /// invalidations, answer its caller, and start whatever waited for it.
     fn conclude_pass(&mut self, output: PassOutput) {
         let PassOutput { conclusion, notes } = output;
         self.state.last_persisted_version_state = notes.last_persisted;
         let mut invalidations = Vec::new();
+        let until = self.pass.as_ref().and_then(|pass| pass.request.until);
+        let mut cold_timeout = false;
         let result = match conclusion {
             // Cancelled while this pass was in flight: it installs
             // `Cancelled` (through `mark_error` below), never the readiness
@@ -3708,34 +3793,60 @@ impl MembershipOwner {
                 self.state.verifier = Arc::new(install.verifier);
                 Err(MembershipRuntimeError::Cancelled)
             }
-            PassConclusion::Failed(_) if self.cancelled => Err(MembershipRuntimeError::Cancelled),
+            PassConclusion::Failed(_) | PassConclusion::ColdTimeout if self.cancelled => {
+                Err(MembershipRuntimeError::Cancelled)
+            }
+            PassConclusion::ColdTimeout => {
+                cold_timeout = true;
+                Err(MembershipRuntimeError::NotReady)
+            }
             PassConclusion::Failed(error) => Err(error),
             PassConclusion::Unready(install, error) => {
                 invalidations.extend(self.state.install_unready(*install));
                 Err(error)
             }
             PassConclusion::Ready(install) => {
-                let (snapshot, revalidated) = self.state.install_ready(*install);
-                invalidations.extend(revalidated);
-                Ok(snapshot)
+                if let Some(deadline) = until {
+                    self.publish_cold_ready(*install, deadline).ok_or_else(|| {
+                        cold_timeout = true;
+                        MembershipRuntimeError::NotReady
+                    })
+                } else {
+                    let (snapshot, revalidated) = self.state.install_ready(*install);
+                    invalidations.extend(revalidated);
+                    Ok(snapshot)
+                }
             }
         };
         if let Err(error) = &result {
             invalidations.extend(self.state.mark_error(error));
         }
-        // Passes are counted in the order they completed, each as one step
-        // with the readiness it installed.
-        self.state.count_own_key_missing_pass(&result);
-        self.state.count_surrender_evidence(
-            &result,
-            notes.local_gap,
-            notes.publisher_outage,
-            Instant::now(),
-        );
-        self.publish();
+        // A successful cold retry already counted and published its state.
+        if until.is_none() || result.is_err() {
+            self.state.count_own_key_missing_pass(&result);
+            self.state.count_surrender_evidence(
+                &result,
+                notes.local_gap,
+                notes.publisher_outage,
+                Instant::now(),
+            );
+            self.publish();
+        }
+        if result.is_ok()
+            && crate::relay_beacon::ROLLING_UPDATE
+            && let Some(shared) = self.shared.upgrade()
+            && let Some(store) = shared.version_store.as_ref()
+        {
+            store.save_record_digests(self.state.verifier.record_digests());
+        }
         dispatch_invalidations(invalidations);
         if let Some(pass) = self.pass.take() {
-            let _ = pass.reply.send(result);
+            let answer = if cold_timeout {
+                ReconcileAnswer::ColdTimeout
+            } else {
+                ReconcileAnswer::Complete(result)
+            };
+            let _ = pass.request.reply.send(answer);
         }
         while self.pass.is_none() {
             let Some(command) = self.gated.pop_front() else {
@@ -5838,6 +5949,104 @@ mod tests {
         );
     }
 
+    /// Hold a verified retry as if its last durable save were completing.
+    /// Leave the caller unpolled until after the deadline in every case.
+    #[tokio::test(start_paused = true)]
+    async fn cold_retry_deadline_is_decided_by_the_publishing_owner() {
+        for seconds in [24, 25, 26] {
+            let (runtime, verifier) = evidence_runtime();
+            let mut owner = MembershipOwner::new(&runtime.shared);
+            let refused = MembershipReadiness::Unready(MembershipUnreadyReason::MembershipRejected);
+            owner.state.readiness = refused.clone();
+            owner.publish();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+            let (reply, mut answer) = oneshot::channel();
+            owner.on_command(Command::Reconcile(ReconcileRequest {
+                until: Some(deadline),
+                reply,
+            }));
+            let mut output = ready_over(&verifier, Instant::now() + Duration::from_secs(60));
+            let persisted = verifier.version_state();
+            output.notes.last_persisted = Some(persisted.clone());
+            let (release, held) = oneshot::channel();
+            owner.pass.as_mut().unwrap().stage = PassStage::Verifying(Box::pin(async move {
+                held.await.unwrap();
+                output
+            }));
+            assert!(futures_util::poll!(Box::pin(drive_pass(&mut owner.pass))).is_pending());
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            assert_eq!(latched(&runtime), refused);
+            release.send(()).unwrap();
+            let output = drive_pass(&mut owner.pass).await;
+            owner.on_stage(output);
+            tokio::time::advance(Duration::from_secs(3)).await;
+            assert_eq!(runtime.version_state(), persisted);
+            assert!(
+                owner
+                    .state
+                    .verifier
+                    .retained_membership(EVIDENCE_NODE)
+                    .is_some()
+            );
+            assert_eq!(
+                owner.candidate_verifier().unwrap().version_state(),
+                persisted
+            );
+            assert!(!owner.cancelled);
+            assert!(!runtime.shared.cancellation.is_cancelled());
+            if seconds < 25 {
+                assert_eq!(latched(&runtime), MembershipReadiness::Ready);
+                assert_eq!(runtime.snapshot().generation, 1);
+                assert!(matches!(
+                    answer.try_recv(),
+                    Ok(ReconcileAnswer::Complete(Ok(_)))
+                ));
+            } else {
+                assert_eq!(latched(&runtime), refused);
+                assert_eq!(runtime.snapshot().generation, 0);
+                assert!(runtime.snapshot().trust_expires_at.is_none());
+                assert!(runtime.verified_peer_route_targets().is_empty());
+                assert!(matches!(
+                    answer.try_recv(),
+                    Ok(ReconcileAnswer::ColdTimeout)
+                ));
+                // A fresh, independent supervisor pass still works.
+                owner.conclude_pass(ready_over(
+                    &verifier,
+                    Instant::now() + Duration::from_secs(60),
+                ));
+                assert_eq!(latched(&runtime), MembershipReadiness::Ready);
+                assert_eq!(runtime.snapshot().generation, 1);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_retry_cannot_start_a_fetch_after_its_deadline() {
+        let runtime = dispatcher_test_runtime();
+        let mut owner = MembershipOwner::new(&runtime.shared);
+        let refused = MembershipReadiness::Unready(MembershipUnreadyReason::MembershipRejected);
+        owner.state.readiness = refused.clone();
+        owner.publish();
+        let (reply, mut answer) = oneshot::channel();
+        owner.on_command(Command::Reconcile(ReconcileRequest {
+            until: Some(tokio::time::Instant::now()),
+            reply,
+        }));
+        owner.pass.as_mut().unwrap().stage = PassStage::Fetching(Box::pin(async {
+            panic!("expired bootstrap fetch was polled")
+        }));
+        let output = drive_pass(&mut owner.pass).await;
+        owner.on_stage(output);
+        assert!(matches!(
+            answer.try_recv(),
+            Ok(ReconcileAnswer::ColdTimeout)
+        ));
+        assert_eq!(latched(&runtime), refused);
+        assert_eq!(runtime.snapshot().generation, 0);
+        assert!(!owner.cancelled);
+    }
+
     /// `Cancel` that arrives while a pass is in flight is final: the pass
     /// concludes `Ready` afterwards and the runtime stays cancelled.
     #[tokio::test]
@@ -5847,7 +6056,7 @@ mod tests {
         let (reply, mut answer) = oneshot::channel();
         owner.pass = Some(InFlightPass {
             stage: PassStage::Fetching(Box::pin(std::future::pending())),
-            reply,
+            request: ReconcileRequest { until: None, reply },
         });
         let conclusion = ready_conclusion(&owner);
 
@@ -5857,7 +6066,9 @@ mod tests {
 
         assert!(matches!(
             answer.try_recv(),
-            Ok(Err(MembershipRuntimeError::Cancelled))
+            Ok(ReconcileAnswer::Complete(Err(
+                MembershipRuntimeError::Cancelled
+            )))
         ));
         assert_eq!(
             latched(&runtime),
@@ -5867,11 +6078,13 @@ mod tests {
 
         // No later pass starts either.
         let (reply, mut answer) = oneshot::channel();
-        owner.on_command(Command::Reconcile { reply });
+        owner.on_command(Command::Reconcile(ReconcileRequest { until: None, reply }));
         assert!(owner.pass.is_none());
         assert!(matches!(
             answer.try_recv(),
-            Ok(Err(MembershipRuntimeError::Cancelled))
+            Ok(ReconcileAnswer::Complete(Err(
+                MembershipRuntimeError::Cancelled
+            )))
         ));
 
         // Control: the same conclusion without a cancel installs Ready.
@@ -6013,7 +6226,7 @@ mod tests {
         let (reply, _answer) = oneshot::channel();
         owner.pass = Some(InFlightPass {
             stage: PassStage::Fetching(Box::pin(std::future::pending())),
-            reply,
+            request: ReconcileRequest { until: None, reply },
         });
         // The pass verifies against the verifier as it is before the restore.
         let conclusion = ready_conclusion(&owner);

@@ -581,6 +581,80 @@ async fn cold_start_has_one_budget_and_stops_on_other_failures() {
     }
 }
 
+#[cfg(feature = "rolling-update")]
+#[tokio::test(start_paused = true)]
+async fn cold_start_expires_during_catalog_read_and_the_supervisor_recovers() {
+    struct StalledRead {
+        source: TestMembershipSource,
+        reads: AtomicU64,
+    }
+
+    impl MembershipRecordSource for StalledRead {
+        fn read_signed_memberships<'a>(
+            &'a self,
+        ) -> MembershipFuture<'a, Result<Vec<CatalogMembershipRecord>, MembershipSourceError>>
+        {
+            // The thirteenth read starts at 24 seconds. Its ordinary
+            // two-second timeout would outlive the cold startup budget.
+            if self.reads.fetch_add(1, Ordering::AcqRel) == 12 {
+                return Box::pin(std::future::pending());
+            }
+            self.source.read_signed_memberships()
+        }
+    }
+
+    let directory = TestDirectory::new();
+    let store = open_store(&directory);
+    let (issuer, trusted) = issuer_and_trusted_key();
+    let authority = Arc::new(TestCheckpointAuthority::new(Arc::clone(&issuer)));
+    let source = TestMembershipSource::new(directory.state_path());
+    let mut fences = store.load().unwrap();
+    fences.node_versions.insert(NODE_ID.to_owned(), 2);
+    store.save(&fences).unwrap();
+    source.replace(vec![record(&issuer, 2)]).await;
+    let mut config = runtime_config(BOOT_ID);
+    config.checkpoint_timeout = Duration::from_secs(2);
+    let runtime = MembershipRuntime::with_source_and_store(
+        Arc::new(StalledRead {
+            source: source.clone(),
+            reads: AtomicU64::new(0),
+        }),
+        authority,
+        config,
+        [trusted],
+        Arc::clone(&store),
+    )
+    .unwrap();
+    let began = tokio::time::Instant::now();
+    let handle = runtime.start().await.unwrap();
+    assert!((Duration::from_secs(25)..Duration::from_millis(25_100)).contains(&began.elapsed()));
+    assert_eq!(
+        runtime.readiness(),
+        MembershipReadiness::Unready(MembershipUnreadyReason::MembershipRejected)
+    );
+    assert_eq!(runtime.snapshot().generation, 0);
+    assert!(runtime.verified_peer_route_targets().is_empty());
+    let durable = store.load().unwrap();
+    assert_eq!(durable.checkpoint_version, Some(13));
+    assert_eq!(durable.node_versions, fences.node_versions);
+    assert_eq!(runtime.version_state(), durable);
+    assert!(store.load_record_digests().records.is_empty());
+
+    let mut changes = runtime.changes();
+    source.replace(vec![record(&issuer, 3)]).await;
+    runtime.notify_membership_changed();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), changes.changed())
+            .await
+            .unwrap()
+    );
+    assert!(!handle.is_finished());
+    assert_eq!(runtime.readiness(), MembershipReadiness::Ready);
+    assert_eq!(runtime.snapshot().generation, 1);
+    assert_eq!(store.load().unwrap().node_versions[NODE_ID], 3);
+    handle.shutdown().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn cold_start_does_not_hide_an_unapproved_local_key() {
     let directory = TestDirectory::new();

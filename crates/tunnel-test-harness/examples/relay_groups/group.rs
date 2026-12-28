@@ -14,7 +14,7 @@ use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    time::{sleep, timeout},
+    time::{Instant as Clock, sleep, timeout, timeout_at},
 };
 use tunnel_catalog::{
     CatalogFixture, MembershipRecord, MembershipRole, PrincipalIdentity, RedisCatalog,
@@ -59,14 +59,19 @@ pub struct BootstrapReport {
     clean_initial_refusal: bool,
 }
 
+fn launch_output(path: &Path, offset: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = fs::File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.take(64 * 1024).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 impl BootstrapReport {
     fn read(path: &Path, offset: u64) -> std::io::Result<Self> {
-        use std::io::{Read, Seek, SeekFrom};
-
-        let mut file = fs::File::open(path)?;
-        file.seek(SeekFrom::Start(offset))?;
-        let mut bytes = Vec::new();
-        file.take(64 * 1024).read_to_end(&mut bytes)?;
+        let bytes = launch_output(path, offset)?;
         let mut report = Self::default();
         for line in bytes.split_inclusive(|byte| *byte == b'\n') {
             let Some(line) = line
@@ -135,6 +140,31 @@ fn require_fence(state: &Path) -> Result<(), &'static str> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err("missing_fence"),
         _ => Err("invalid_fence"),
     }
+}
+
+/// Bound the entire wait, including a scrape that is still in flight.
+/// A child exit is final even if its last response said it was ready.
+async fn wait_for_sample(
+    until: Clock,
+    mut sample: impl AsyncFnMut() -> Result<bool, &'static str>,
+) -> Result<(), &'static str> {
+    while Clock::now() < until {
+        let ready = timeout_at(until, sample())
+            .await
+            .map_err(|_| "ready_timeout")??;
+        if ready && Clock::now() < until {
+            return Ok(());
+        }
+        tokio::time::sleep_until(until.min(Clock::now() + Duration::from_millis(100))).await;
+    }
+    Err("ready_timeout")
+}
+
+fn publication_confirmed(path: &Path, offset: u64) -> Result<bool, &'static str> {
+    let bytes = launch_output(path, offset).map_err(|_| "log_unavailable")?;
+    Ok(bytes
+        .split_inclusive(|byte| *byte == b'\n')
+        .any(|line| line == b"authority_publication_confirmed\n"))
 }
 
 pub struct Group {
@@ -614,17 +644,24 @@ allowed_ports = [{ports}]
                 &run_id,
             ],
         )?;
+        // Keep the scripted step's original 80 s budget. Only this new
+        // authority can confirm the changed inventory. Start the relay once.
+        let path = self.directory.join("authority.log");
+        let offset = fs::metadata(&path).map_err(said)?.len();
         self.start_authority()?;
-        // It is refused until the authority has published once.
-        for _ in 0..40 {
-            self.start_relay(index)?;
-            sleep(Duration::from_secs(2)).await;
-            if self.is_running(index) {
-                return Ok(());
+        let until = Clock::now() + Duration::from_secs(80);
+        wait_for_sample(until, async || {
+            if !matches!(self.authority.try_wait(), Ok(None)) {
+                return Err("authority_exited");
             }
-            self.wait_relay(index);
-        }
-        Err(format!("{name} did not start again"))
+            publication_confirmed(&path, offset)
+        })
+        .await
+        .map_err(|cause| format!("{name} authority publication failed ({cause})"))?;
+        self.start_relay(index)?;
+        self.await_replacement(index, until)
+            .await
+            .map_err(|cause| format!("{name} failed replacement ({cause})"))
     }
 
     fn start_authority(&mut self) -> Outcome {
@@ -701,6 +738,21 @@ allowed_ports = [{ports}]
         BootstrapReport::read(&path, relay.log_start).unwrap_or_default()
     }
 
+    pub async fn await_replacement(
+        &mut self,
+        index: usize,
+        until: Clock,
+    ) -> Result<(), &'static str> {
+        wait_for_sample(until, async || {
+            let answer = metrics(&self.relays[index]).await;
+            if !self.is_running(index) {
+                return Err(self.bootstrap_report(index).exit_cause());
+            }
+            Ok(answer.is_some_and(|it| value(&it, "tunnel_relay_ready") >= 1.0))
+        })
+        .await
+    }
+
     /// `SIGTERM`, or `SIGKILL` when `hard`.  Does not wait.
     /// `signal` is a name as `kill` takes it.
     pub fn signal_relay(&mut self, index: usize, signal: &str) -> Outcome {
@@ -771,9 +823,12 @@ allowed_ports = [{ports}]
     }
 
     pub fn stop(&mut self) {
-        for index in 0..self.relays.len() {
-            let _ = self.signal_relay(index, "KILL");
-            self.wait_relay(index);
+        // A liveness check may already have reaped this child.
+        for relay in &mut self.relays {
+            if let Some(mut child) = relay.process.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
         let _ = self.authority.kill();
         let _ = self.authority.wait();
@@ -916,6 +971,54 @@ fn cpu_seconds(process: u32) -> f64 {
 #[cfg(test)]
 mod bootstrap_tests {
     use super::*;
+
+    #[test]
+    fn scripted_replacement_waits_for_its_own_confirmed_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("authority.log");
+        let old = "authority_publication_confirmed\n";
+        let offset = old.len() as u64;
+        fs::write(&log, format!("{old}authority_publication_confirmed")).unwrap();
+        assert_eq!(publication_confirmed(&log, offset), Ok(false));
+        fs::write(
+            &log,
+            format!("{old}authority_started: readiness=pending_publication\n"),
+        )
+        .unwrap();
+        assert_eq!(publication_confirmed(&log, offset), Ok(false));
+        fs::write(&log, format!("{old}{old}")).unwrap();
+        assert_eq!(publication_confirmed(&log, offset), Ok(true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_surviving_replacement_needs_a_positive_sample_before_the_deadline() {
+        let began = Clock::now();
+        let ready = wait_for_sample(began + Duration::from_secs(30), async || {
+            Ok(began.elapsed() >= Duration::from_secs(12))
+        })
+        .await;
+        assert_eq!(ready, Ok(()));
+        assert!(began.elapsed() >= Duration::from_secs(12));
+        let until = Clock::now() + Duration::from_secs(3);
+        assert_eq!(
+            wait_for_sample(until, async || Ok(false)).await,
+            Err("ready_timeout")
+        );
+        let until = Clock::now() + Duration::from_secs(1);
+        assert_eq!(
+            wait_for_sample(until, async || {
+                tokio::time::sleep_until(until).await;
+                Ok(true)
+            })
+            .await,
+            Err("ready_timeout")
+        );
+        let until = Clock::now() + Duration::from_secs(5);
+        assert_eq!(
+            wait_for_sample(until, async || Err("unexpected_exit")).await,
+            Err("unexpected_exit")
+        );
+    }
 
     #[test]
     fn established_fences_are_never_reprovisioned() {

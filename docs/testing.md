@@ -66,19 +66,26 @@ new binaries.
 M7-C261 keeps the default single bootstrap pass. With `rolling-update`, a
 signed equal-version record at a restored fence without matching digest
 evidence can trigger a fresh pass every two seconds for up to 25 seconds.
-The budget starts at the first such refusal. A write in progress must still
-be joined on timeout. No admission opens during the wait. A verified advance
+The budget starts at the first such refusal. The owner bounds the authority
+and catalog reads and joins a durable write already in flight. At or after
+the deadline it must withhold `Ready` even when the caller has yet to poll
+the reply. A timed-out retry keeps the verified fences and leaves the
+supervisor available for a new pass. Public startup still requires a ready
+bootstrap. No admission opens during the wait. A verified advance
 on either side of a cold record must survive until the next pass. A different
 record at a known version, a rollback or another error ends the wait.
 
-Run the [persistence regressions](../crates/tunnel-relay/tests/m7_membership_persistence.rs)
-and [harness regressions](../crates/tunnel-test-harness/examples/relay_groups/group.rs)
-before the short controls.
+Run the [owner timing tests](../crates/tunnel-relay/src/membership_runtime.rs),
+[persistence regressions](../crates/tunnel-relay/tests/m7_membership_persistence.rs)
+and [harness regressions](../crates/tunnel-test-harness/examples/relay_groups/run.rs)
+before the short controls. Check publication at 24, 25 and 26 seconds with
+the caller delayed. Only the first case may advance the ready generation.
 
 ```sh
+cargo test --locked -p tunnel-relay --features rolling-update --lib cold_retry_
 cargo test --locked -p tunnel-relay --test m7_membership_persistence
 cargo test --locked -p tunnel-relay --features rolling-update --test m7_membership_persistence
-cargo test --locked -p tunnel-test-harness --features fleet --example relay_groups bootstrap_tests
+cargo test --locked -p tunnel-test-harness --features fleet --example relay_groups
 ```
 
 In `relays`, check `initial_bootstrap_failures` separately. Only a clean
@@ -89,7 +96,13 @@ zero, and `null` means the count was unavailable. A fresh publication
 before the first read can also produce zero on upgrade. A missing established
 fence, unrelated failure or exited replacement must produce `restart_failure`
 and fail the roll. Check that the cause and count contain no raw log text.
-The first static pass covered targeted rustfmt and whitespace only.
+An exit after readiness must report `exited_after_ready` even when all the
+calls succeeded through siblings. Check earlier and final replacements,
+both during `--between` and while traffic drains. For `--stop script`, the
+`replace` step waits for the new authority's confirmed publication, starts
+the replacement once and requires a live `tunnel_relay_ready` sample within
+the same 80-second budget. Two seconds of survival cannot complete a step.
+Only targeted rustfmt and whitespace checks have run on the repair.
 Execution of these tests and both process controls is pending.
 
 ### Drain and route recovery
