@@ -25,6 +25,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 fleet = runpy.run_path(str(ROOT / "scripts/relay-fleet.py"))
 SECOND = 1_000_000_000
+POLL_NS = SECOND // 20
 RATE = 100
 SETTLE = SAMPLES = 30
 LOOPBACK = "127.0.0.1"
@@ -159,8 +160,38 @@ def metrics(port, target):
 
 
 def clock_ns():
-    # This is the clock used by the fleet's strict reader, including on Darwin.
+    # On Darwin, Python uptime pauses during sleep. CLOCK_MONOTONIC keeps
+    # advancing and is also the clock used by the strict fleet reader.
     return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+
+
+class FleetTime:
+    """Use the same clock in the inherited startup waits and preparation report."""
+
+    @staticmethod
+    def monotonic():
+        return clock_ns() / SECOND
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+# Only this private runpy instance sees the adapter. Leave Python's time
+# module and the standalone driver untouched.
+fleet["Fleet"].prepare.__globals__["time"] = FleetTime()
+
+
+def remaining(deadline):
+    return max(0, deadline - clock_ns()) / SECOND
+
+
+def wait_tick(start, tick):
+    due = start + tick * SECOND
+    delay = remaining(due)
+    if delay:
+        time.sleep(delay)
+    require(due <= clock_ns() < due + SECOND, "missed idle check interval")
+    return due + SECOND
 
 
 def unique_fields(pairs):
@@ -176,6 +207,8 @@ class LocalProgress:
         self.entry, self.count, self.launched, self.identity = entry, count, launched, identity
         self.offset = self.ready = self.connects = 0
         self.earliest = None
+        self.received = launched
+        self.partial = b""
 
     def read(self):
         with self.entry[2].open("rb") as stream:
@@ -184,7 +217,9 @@ class LocalProgress:
             stream.seek(self.offset)
             data = stream.read(8193)
         require(len(data) <= 8192, "oversize generator report")
+        require(data.startswith(self.partial), "truncated partial generator report")
         now = clock_ns()
+        require(0 <= now - self.received <= 2 * SECOND, "delayed generator observation")
         *lines, self.partial = data.split(b"\n")
         for line in lines:
             row = json.loads(line, object_pairs_hook=unique_fields)
@@ -192,7 +227,8 @@ class LocalProgress:
             require(type(seconds) in (int, float) and 0 <= seconds <= (now - self.launched) / SECOND,
                     "invalid generator time")
             earliest = self.launched + max(0, int(seconds * SECOND) - 1)
-            require((self.earliest is None or earliest > self.earliest) and now - earliest <= 2 * SECOND,
+            require((self.earliest is None or 0 < earliest - self.earliest <= 2 * SECOND)
+                    and now - earliest <= 2 * SECOND,
                     "stale generator report")
             for key in ("ready", "connects", "losses", "ended"):
                 require(type(row[key]) is int, "invalid generator counter")
@@ -202,6 +238,7 @@ class LocalProgress:
             require(self.ready <= row["ready"] <= self.count and self.connects <= row["connects"] <= self.count,
                     "generator counts decreased or exceeded the assigned group")
             self.ready, self.connects, self.earliest = row["ready"], row["connects"], earliest
+            self.received = now
             self.last = line
             self.offset += len(line) + 1
 
@@ -220,6 +257,7 @@ class Trial(fleet["Fleet"]):
         self.interrupted = None
         self.protected = False
         self.authority_checks = 0
+        self.deadline = clock_ns() + 360 * SECOND
 
     def interrupt(self, reason):
         self.interrupted = reason
@@ -228,6 +266,7 @@ class Trial(fleet["Fleet"]):
 
     def alive(self):
         require(not self.interrupted, self.interrupted)
+        require(clock_ns() < self.deadline, "360 second trial deadline")
         for child, pid in self.children.items():
             require(child.pid == pid and child.poll() is None, f"child PID {pid} exited or changed")
             require(os.getpgid(pid) == self.group, "child left the trial process group")
@@ -337,7 +376,7 @@ class Trial(fleet["Fleet"]):
     def stop(self):
         # A still-owned, live member must vouch for the group before we signal
         # it. Never use an old PGID after the last member has been reaped.
-        deadline = time.monotonic() + 3
+        deadline = clock_ns() + 3 * SECOND
         members = set()
         for child, pid in self.children.items():
             try:
@@ -365,10 +404,10 @@ class Trial(fleet["Fleet"]):
         for child in self.children:
             try:
                 try:
-                    status = child.wait(timeout=max(0, deadline - time.monotonic()))
+                    status = child.wait(timeout=remaining(deadline))
                 except (InterruptedError, KeyboardInterrupt):
                     clean = False
-                    status = child.wait(timeout=max(0, deadline - time.monotonic()))
+                    status = child.wait(timeout=remaining(deadline))
                 if status != -signal.SIGKILL:
                     clean = False
             except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt):
@@ -376,21 +415,39 @@ class Trial(fleet["Fleet"]):
         require(not unreaped, f"could not stop all owned children {unreaped}")
         return clean
 
-    def check(self, target, joining=False, cutoff=None):
-        self.alive()
+    def progress(self, deadline, cutoff):
+        # Keep the cursor at tick entry as the reference. One generator can
+        # confirm a read while another still has a pre-ps heartbeat buffered.
+        previous = [g.earliest for g in self.generators]
+        while True:
+            self.alive()
+            try:
+                for group in self.generators:
+                    group.read()
+            except SystemExit:
+                raise InvalidTrial("fleet rejected generator progress") from None
+            advanced = all(g.earliest != before for g, before in zip(self.generators, previous, strict=True))
+            complete = not any(g.partial for g in self.generators)
+            if advanced and complete and (cutoff is None or all(g.earliest > cutoff for g in self.generators)):
+                require(clock_ns() < deadline, "missed generator check interval")
+                return
+            left = deadline - clock_ns()
+            if left <= 0:
+                require(complete, "incomplete final generator report")
+                require(advanced, "generator stopped reporting")
+                raise InvalidTrial("no heartbeat produced after RSS")
+            time.sleep(min(POLL_NS, left) / SECOND)
+
+    def check(self, target, *, deadline, joining=False, cutoff=None):
         counts = []
         require(sum(g.count for g in self.generators) == target, "missing generator group")
         expected = [self.redis, self.origin, self.relay, *(g.entry[0] for g in self.generators)]
         require(set(self.children) == set(expected) and len(set(self.children.values())) == len(expected),
                 "missing, replaced or duplicate child PID")
+        if cutoff is not None:
+            deadline = min(deadline, cutoff + 2 * SECOND)
+        self.progress(deadline, cutoff)
         for group in self.generators:
-            previous = group.earliest
-            try:
-                group.read()
-            except SystemExit:
-                raise InvalidTrial("fleet rejected generator progress") from None
-            require(group.earliest != previous, "generator stopped reporting")
-            require(cutoff is None or group.earliest > cutoff, "no heartbeat produced after RSS")
             full = group.ready == group.connects == group.count
             if joining and group is self.generators[-1] and not full:
                 return None
@@ -411,8 +468,8 @@ class Trial(fleet["Fleet"]):
                     "stale Redis authority counter")
         require(now - started <= 2 * SECOND and all(now - g.earliest <= 2 * SECOND for g in self.generators),
                 "late relay metrics")
-        require(cutoff is None or now - cutoff <= 2 * SECOND, "late post-RSS check")
         self.alive()
+        require(clock_ns() < deadline, "missed relay check interval")
         return dict(generators=counts, relay=observed)
 
     def grow_to(self, target):
@@ -426,28 +483,26 @@ class Trial(fleet["Fleet"]):
             started = clock_ns()
             child = self.spawn(f"exits-{held}", command, stdout=output)
         self.generators.append(Progress((child, kind, path), count, started, (stat.st_dev, stat.st_ino)))
-        for _ in range(45):
-            time.sleep(1)
-            if self.check(target, joining=True):
+        for tick in range(1, 46):
+            if self.check(target, joining=True, deadline=wait_tick(started, tick)):
                 return
         raise InvalidTrial("join timeout")
 
     def plateau(self, target):
-        start = time.monotonic()
+        start = clock_ns()
         samples, cutoff = [], None
         for tick in range(1, SETTLE + SAMPLES + 1):
-            time.sleep(max(0, start + tick - time.monotonic()))
-            status = self.check(target, cutoff=cutoff)
+            deadline = wait_tick(start, tick)
+            status = self.check(target, deadline=deadline, cutoff=cutoff)
             # One last fresh report after the final sample, before adding or stopping exits.
             if SETTLE <= tick < SETTLE + SAMPLES:
                 rss = rss_kib(self.relay.pid, self.group)
                 cutoff = clock_ns()
                 self.alive()
-                elapsed = time.monotonic() - start
-                require(elapsed < tick + 1, "missed RSS sample interval")
+                require(clock_ns() < deadline, "missed RSS sample interval")
+                elapsed = (cutoff - start) / SECOND
                 samples.append(rss)
                 self.report("sample", ready=target, elapsed_s=elapsed, after_ps_ns=cutoff, rss_kib=rss, **status)
-        require(not any(g.partial for g in self.generators), "incomplete final generator report")
         median = statistics.median(samples)
         self.report("plateau", ready=target, median_rss_kib=median, rss_kib=samples, final_check=status)
         return median

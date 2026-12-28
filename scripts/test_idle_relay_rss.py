@@ -186,6 +186,9 @@ class LocalTrial(unittest.TestCase):
             binary.write_text(role)
             self.args.extend(["--" + role, str(binary)])
         self.now = 0
+        self.suspended = 0
+        self.slow_reads = set()
+        self.next_report = {}
         self.children = {}
         self.groups = []
         self.population = 0
@@ -203,13 +206,14 @@ class LocalTrial(unittest.TestCase):
                                       access=lambda path, mode: path.is_file(), X_OK=1, environ={})
         self.http = Mock()
         self.http.return_value.getresponse.side_effect = self.scrape
-        self.clock = SimpleNamespace(monotonic=lambda: self.now, sleep=self.advance, CLOCK_MONOTONIC=1,
-                                     clock_gettime_ns=lambda _: round(self.now * 1e9))
+        # Simulated Darwin uptime stops during sleep. CLOCK_MONOTONIC advances.
+        self.clock = SimpleNamespace(monotonic=Mock(side_effect=lambda: self.now), sleep=self.advance,
+                                     CLOCK_MONOTONIC=1, clock_gettime_ns=self.clock_ns)
         self.enterContext(patch.dict(main.__globals__, time=self.clock, Path=MemoryPath, os=self.system,
                                      http=SimpleNamespace(client=SimpleNamespace(HTTPConnection=self.http)),
                                      preflight=lambda: {}, tempfile=SimpleNamespace(mkdtemp=self.temporary),
                                      shutil=SimpleNamespace(rmtree=self.remove)))
-        self.enterContext(patch.dict(Trial.prepare.__globals__, time=self.clock, os=self.system))
+        self.enterContext(patch.dict(Trial.prepare.__globals__, os=self.system))
         self.enterContext(patch("subprocess.Popen", side_effect=self.spawn))
         self.enterContext(patch("subprocess.check_output", return_value="a" * 40 + "\n"))
         self.enterContext(patch("subprocess.run", side_effect=self.ps))
@@ -220,6 +224,10 @@ class LocalTrial(unittest.TestCase):
     def temporary(self, *, dir, prefix):
         self.assertEqual(dir, "/private/tmp")
         return str(self.directory)
+
+    def clock_ns(self, name):
+        self.assertEqual(name, self.clock.CLOCK_MONOTONIC)
+        return round((self.now + self.suspended) * 1_000_000_000)
 
     def remove(self, directory):
         self.assertEqual(directory, self.directory)
@@ -291,6 +299,8 @@ class LocalTrial(unittest.TestCase):
                     self.files(flags["--settings"])
                     if self.fault == "files failed":
                         child.wait.return_value = 1
+                    if self.fault == "suspended deadline":
+                        self.suspended = 360
                 else:
                     self.assertEqual(name, "private-catalog")
                     self.assertNotIn("quiet_tls", (cwd / "relay.toml").read_text())
@@ -327,7 +337,11 @@ class LocalTrial(unittest.TestCase):
                 self.assertEqual(flags["--rate"], "100")
                 self.assertEqual(int(flags["--from"]), self.population)
                 count = int(flags["--count"])
-                self.groups.append((MemoryPath(stdout.name), count, self.now))
+                path = MemoryPath(stdout.name)
+                # Independent half-second producers. A short poll can yield no
+                # new line, or a line from only one of the retained processes.
+                self.next_report[path] = 0.25 if self.groups and self.slow_reads else 0.375
+                self.groups.append((path, count, self.now))
                 self.population += count
         self.children[name] = child
         if name == "exits64" and self.fault in ("launch deadline", "launch signal"):
@@ -338,7 +352,13 @@ class LocalTrial(unittest.TestCase):
         return child
 
     def advance(self, seconds):
-        self.now += seconds
+        self.now = round(self.now + seconds, 9)
+        if self.fault == "settle gap" and self.now == 1:
+            self.now += 28
+        if self.fault == "sleep before check" and self.ps_calls == 1:
+            self.suspended = 20
+        if self.fault == "late final" and self.ps_calls == 30 and not self.population:
+            self.now += 1
         if self.fault == "deadline" and self.population:
             self.handlers[signal.SIGALRM]()
         if self.fault == "signal" and self.population:
@@ -351,29 +371,55 @@ class LocalTrial(unittest.TestCase):
                     self.children["exits0"].poll.return_value = 0
                 if self.fault == "late" and self.ps_calls == 90:
                     count -= 1
+                if self.fault == "frozen final" and self.ps_calls == 90:
+                    continue
+                if self.fault == "exit waiting" and self.ps_calls == 90 and self.now > 184:
+                    self.children["exits0"].poll.return_value = 0
+                if self.fault == "deadline delivery" and self.ps_calls == 90 and self.now < 185:
+                    continue
             if self.fault == "pending":
                 count -= 1
+            if self.fault == "truncated partial" and self.ps_calls == 90 and i == 0 and self.now > 184:
+                path.write_bytes(path.read_bytes().removesuffix(b'{"ready":'))
+                continue
             with path.open("ab") as stream:
                 elapsed = self.now - start
-                if self.fault == "buffered" and self.ps_calls == 90:
-                    stream.write(heartbeat(elapsed - 1, count))
+                if self.fault == "buffered" and self.ps_calls == 90 and i == 0:
+                    if self.now == 184:
+                        stream.write(heartbeat(elapsed - 1, count))
+                    continue
+                if self.fault == "producer gap" and self.ps_calls == 90 and i == 0:
+                    # The last producer timestamp was 182.875. A new timestamp
+                    # at 184.95 meets the tick deadline but hides a long stall.
+                    if self.now == 184.95:
+                        stream.write(heartbeat(elapsed, count))
+                    continue
+                if self.fault == "partial" and self.ps_calls == 90 and self.now > 184:
                     continue
                 # Older generators omit these. A successful join can take nonzero time.
                 activity = dict(attempts=0, waited=0, failed=0, answered=0, joined=8) if self.kind == "h2" else {}
                 extra = {}
+                if self.fault == "poll loss" and self.ps_calls == 90 and i == 0 and self.now > 184:
+                    extra["losses"] = 1
                 if i == 0 and self.population == 256 and self.fault in (
                         "attempts", "failed", "waited", "answered", "ended", "losses", "connects"):
                     extra[self.fault] = count + 1 if self.fault == "connects" else 1
-                for lag, counters in ((0.625, extra), (0.125, {})):
-                    seconds = elapsed - lag
-                    stream.write(heartbeat(seconds, min(count, int(100 * seconds)), **(activity | counters)))
-                if self.fault == "partial" and self.ps_calls == 90:
+                while self.next_report[path] <= elapsed:
+                    produced = self.next_report[path]
+                    self.next_report[path] += 0.5
+                    stream.write(heartbeat(produced, min(count, int(100 * produced)), **(activity | extra)))
+                    extra = {}
+                if self.fault in ("partial", "truncated partial") and self.ps_calls == 90 and i == 0:
                     stream.write(b'{"ready":')
 
     def scrape(self):
         self.http.assert_called_with("127.0.0.1", 9123, timeout=2)
         if self.fault == "delayed metrics":
             self.now += 2.1
+        if self.fault == "settle scrape" and self.now == 1:
+            self.now += 1
+        if self.fault == "final scrape" and self.ps_calls == 30 and not self.population:
+            self.now += 1
         values = gauges(self.population)
         if self.fault != "frozen authority":
             values["authority_checks_total"] = 1 + int(self.now)
@@ -393,6 +439,14 @@ class LocalTrial(unittest.TestCase):
         self.assertEqual(command[2], str(pid))
         self.assertEqual(process_group, self.children["redis"].pid)
         self.ps_calls += 1
+        if self.ps_calls in self.slow_reads:
+            self.now = round(self.now + 0.910, 9)
+        if self.fault == "sleep in ps" and self.ps_calls == 1:
+            self.suspended = 20
+        if self.fault == "sleep between" and self.ps_calls == 2:
+            self.suspended = 20
+        if self.fault == "slow overrun" and self.ps_calls == 31:
+            self.now += 1
         if self.fault == "relay ended" and self.ps_calls == 90:
             self.children["relay"].poll.return_value = 0
         if self.fault == "changed binary" and self.ps_calls == 90:
@@ -415,9 +469,12 @@ class LocalTrial(unittest.TestCase):
         return SimpleNamespace(returncode=0, stdout=f"{pid} 11 {process_group} {rss}\n".encode())
 
     def simulate(self, *args):
+        if self.fault in ("exit waiting", "poll loss"):
+            self.slow_reads = {90}
         with contextlib.redirect_stdout(io.StringIO()) as out:
             code = main([*self.args, *args])
         self.assertEqual([args.args for args in self.alarm.call_args_list], [(360,), (0,)])
+        self.clock.monotonic.assert_not_called()
         self.assertNotIn(CANARY, out.getvalue())
         self.assertNotIn(str(self.root), out.getvalue())
         self.assertEqual(self.removed, self.fault != "cleanup timeout")
@@ -443,7 +500,43 @@ class LocalTrial(unittest.TestCase):
         self.assertEqual(rows[0]["nonce"], rows[-1]["nonce"])
         self.assertEqual(rows[0]["head"], rows[-1]["head"])
         self.assertEqual(code, int(self.fault is not None), rows[-1])
+        if code == 0:
+            self.check_transcript(rows)
         return rows
+
+    def check_transcript(self, rows):
+        self.assertEqual(self.ps_calls, 90)
+        self.assertEqual([r["step"] for r in rows], ["start", "private_catalog", "prepared", "listening"]
+                         + (["sample"] * 30 + ["plateau"]) * 3 + ["summary"])
+        for index, level in enumerate((0, self.high // 4, self.high)):
+            first = 4 + index * 31
+            samples, plateau = rows[first:first + 30], rows[first + 30]
+            self.assertEqual(tuple(plateau), ("step", "ready", "median_rss_kib", "rss_kib", "final_check"))
+            self.assertEqual(plateau["ready"], level)
+            self.assertEqual(plateau["rss_kib"], [row["rss_kib"] for row in samples])
+            origins = set()
+            for tick, (row, following) in enumerate(zip(samples, samples[1:] + [plateau["final_check"]]), 30):
+                self.assertEqual(tuple(row), ("step", "ready", "elapsed_s", "after_ps_ns", "rss_kib",
+                                              "generators", "relay"))
+                self.assertEqual(row["ready"], level)
+                self.assertTrue(tick <= row["elapsed_s"] < tick + 1)
+                origins.add(row["after_ps_ns"] - round(row["elapsed_s"] * 1_000_000_000))
+                self.assertEqual(len(following["generators"]), index)
+                for group in following["generators"]:
+                    self.assertGreater(group["earliest_ns"], row["after_ps_ns"])
+            self.assertEqual(len(origins), 1)
+
+    def test_slow_ps_waits_for_strictly_newer_heartbeats_in_the_same_tick(self):
+        self.slow_reads = {31, 61, 90}
+        rows = self.simulate()
+        samples = [r for r in rows if r["step"] == "sample"]
+        self.assertEqual(samples[30]["after_ps_ns"], 91_910_000_000)
+        self.assertEqual(samples[31]["generators"][0]["earliest_ns"], 92_374_999_999)
+        self.assertLess(samples[31]["after_ps_ns"], 93_000_000_000)
+        final = rows[-2]["final_check"]["generators"]
+        self.assertEqual(len(final), 2)
+        self.assertTrue(all(g["earliest_ns"] > samples[-1]["after_ps_ns"] for g in final))
+        self.assertLess(self.now, 185)
 
     def test_same_generator_two_groups_and_empty_baseline(self):
         rows = self.simulate("--device-quiet-tls", "true")
@@ -516,6 +609,12 @@ def failed_case(fault, reason):
 
 
 for failure, why in {
+    "settle gap": "interval", "settle scrape": "interval", "sleep between": "interval",
+    "late final": "interval", "final scrape": "interval", "sleep in ps": "interval",
+    "sleep before check": "interval",
+    "slow overrun": "interval", "frozen final": "heartbeat|reporting", "exit waiting": "PID .* exited",
+    "producer gap": "generator", "poll loss": "generator", "deadline delivery": "interval",
+    "truncated partial": "generator", "suspended deadline": "360 second",
     "pid": "wrong disposable Redis PID", "wildcard": "unexpected fleet endpoint", "timeout": "TimeoutExpired",
     "listener": "relay listeners", "silent": "stopped reporting", "exit": "PID .* exited", "late": "generator",
     "pending": "join timeout", "stale relay": "device_sessions", "catalog error": "preparation lines",

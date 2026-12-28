@@ -1,6 +1,6 @@
 # Small macOS idle relay RSS trial
 
-AU-IDLE-TRIAL-01 through AU-IDLE-TRIAL-03 are open. Only synthetic Python checks
+AU-IDLE-TRIAL-01 through AU-IDLE-TRIAL-05 are open. Only synthetic Python checks
 have run. This trial estimates the resident memory of **one relay process**
 on loopback. It gives no fleet capacity, CPU, swap, application response,
 rotation or acceptance result.
@@ -94,14 +94,21 @@ a control. The only larger pair is `--levels 128,512`.
   strictly after each RSS read, including the last one. The lower bound
   uses monotonic time before launch plus the producer's elapsed time.
   A slow startup can fail this conservative check.
-* `start.reader` identifies the reader. With Pipit's `96f72f28` joined,
-  `IdleGenerator` also checks the preceding record and partial bytes for
-  truncation and regrowth, report size and gaps between observations.
+* If the latest line predates a slow RSS read, the wrapper polls all
+  retained generators at up to 50 ms intervals. Each must advance past the
+  same cutoff before the next scheduled second and within two seconds of
+  the read. It rejects gaps over two seconds, lost partial bytes and
+  unfinished lines at the deadline. Polls never add samples or extend a
+  window.
+* `start.reader` identifies the reader. With Pipit's `265ea6eb` joined,
+  `IdleGenerator` also checks the preceding complete record against
+  truncation and regrowth and caps individual report size.
   Earlier drivers use `LocalProgress`. The wrapper owns the macOS sampler,
   per-second relay checks, timing and arithmetic on both paths. No sibling
   checkout is loaded at runtime.
-* Each preparation command has 60 seconds, each join has 45 polls and the
-  trial has a 360-second alarm. File preparation runs in its own process
+* Each preparation command has 60 seconds, each join has 45 scheduled
+  checks and the trial has a 360-second alarm and clock deadline.
+  File preparation runs in its own process
   group. Redis leads a fresh group for the remaining fixture and samplers.
   The wrapper defers interruptions during child registration and shutdown.
   It checks the original child handles and process group around each read.
@@ -121,7 +128,17 @@ and matching `nonce` and `head` on the first
 30 seconds and take 30 one-second samples with
 `/bin/ps -p PID -o pid=,ppid=,pgid=,rss=`. The relay PID, wrapper PID
 and group must all match. Each `plateau` keeps the integer KiB
-readings, median and final check. For median RSS M in KiB at N exits,
+readings, median and final check.
+
+The wrapper uses Darwin `CLOCK_MONOTONIC` for scheduling, heartbeat
+observations and `after_ps_ns`. This clock advances through system sleep.
+In each plateau, check every scheduled second from 1 through 60. Take one
+sample in each second from 30 through 59. Second 60 confirms the last
+read before growth or shutdown. A check or read reaching the next second
+invalidates the trial, including at zero exits and during settling.
+Expect 90 `sample` rows and three `plateau` rows.
+
+For median RSS M in KiB at N exits,
 `total_bytes_per_exit` is 1024 × M / N and `above_empty_bytes_per_exit`
 subtracts the empty median before dividing. `slope_bytes_per_exit` is
 1024 × (high median − low median) / (high N − low N). Keep negative
