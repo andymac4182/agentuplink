@@ -218,6 +218,16 @@ impl StreamAuthority {
     }
 }
 
+impl tunnel_exit_core::StreamAuthorityHandle for StreamAuthority {
+    fn confirm(&self, revision: u64) {
+        StreamAuthority::confirm(self, revision, self.current_grant());
+    }
+
+    fn invalidate(&self) {
+        StreamAuthority::invalidate(self);
+    }
+}
+
 /// The provider's view of a `StreamAuthority` the connector also holds.
 ///
 /// A named wrapper rather than an implementation on `Arc<StreamAuthority>`,
@@ -288,6 +298,89 @@ pub struct FsExchangeReport {
     /// because part of a reply was already on the carrier or the close record
     /// itself could not be sent (M4-21).
     pub stall_reset: bool,
+}
+
+impl From<FsExchangeReport> for tunnel_exit_core::StreamExchangeReport {
+    fn from(report: FsExchangeReport) -> Self {
+        Self {
+            stats: tunnel_exit_core::StreamExchangeStats {
+                mutations_refused: report.stats.mutations_refused,
+                mutations_dispatched: report.stats.mutations_dispatched,
+                mutations_applied: report.stats.mutations_applied,
+                mutations_acknowledged: report.stats.mutations_acknowledged,
+                mutation_failed: report.stats.mutation_failed,
+                mutation_partial: report.stats.mutation_partial,
+                mutation_unknown: report.stats.mutation_unknown,
+                bytes_written: report.stats.bytes_written,
+            },
+            closed_code: report.closed_with.map(SessionErrorCode::as_str),
+            framing_violation: report.framing_violation,
+            root_unavailable: report.root_unavailable,
+            empty_grant: report.empty_grant,
+            idle_timeout: report.idle_timeout,
+            reply_stalled: report.reply_stalled,
+            stall_reset: report.stall_reset,
+        }
+    }
+}
+
+/// Concrete `fs_9p` [`tunnel_exit_core::StreamExporter`] built from an
+/// operator's [`crate::FsExportSettings`].
+#[derive(Clone, Debug)]
+pub(crate) struct FsStreamExporter {
+    export: FsExport,
+}
+
+impl FsStreamExporter {
+    pub(crate) fn from_settings(settings: &crate::FsExportSettings) -> Self {
+        let allowed = CapabilitySet::from_slice(
+            &settings
+                .capabilities
+                .iter()
+                .filter_map(|name| Capability::parse(name))
+                .collect::<Vec<_>>(),
+        );
+        Self {
+            export: FsExport {
+                root: settings.root.clone(),
+                allowed,
+                features: parse_features(&settings.features),
+                limits: default_limits(),
+            },
+        }
+    }
+}
+
+impl tunnel_exit_core::StreamExporter for FsStreamExporter {
+    fn operation(&self) -> &str {
+        "fs_9p"
+    }
+
+    fn prepare(
+        &self,
+        open: &tunnel_protocol::Open,
+        grant_revision: u64,
+    ) -> Option<tunnel_exit_core::PreparedStreamExchange> {
+        let granted = intersect(
+            parse_capabilities(
+                open.metadata
+                    .get("fs_capabilities")
+                    .map_or("", String::as_str),
+            ),
+            self.export.allowed,
+        );
+        let authority = Arc::new(StreamAuthority::new(grant_revision, granted));
+        let export = self.export.clone();
+        let serve_authority = Arc::clone(&authority);
+        let run: tunnel_exit_core::StreamExchangeRunner = Box::new(move |inbound, outbound| {
+            Box::pin(async move {
+                serve(export, granted, serve_authority, inbound, outbound)
+                    .await
+                    .into()
+            })
+        });
+        Some(tunnel_exit_core::PreparedStreamExchange { authority, run })
+    }
 }
 
 /// Serve one filesystem stream to completion.

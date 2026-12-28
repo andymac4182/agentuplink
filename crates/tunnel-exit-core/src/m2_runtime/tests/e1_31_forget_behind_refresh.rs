@@ -81,18 +81,17 @@ impl Fixture {
     }
 
     /// A filesystem stream: the raw-stream state of an HTTP exchange plus
-    /// the authority its provider reads before every host call.  Returns
-    /// that authority as the provider holds it.
-    fn filesystem() -> (Self, crate::fs_export::SharedAuthority) {
+    /// the authority its exporter reads before every host call. Returns
+    /// that authority as the exporter holds it.
+    fn filesystem() -> (Self, TestStreamAuthorityHandle) {
         let mut fixture = Self::new(true);
-        let authority = std::sync::Arc::new(crate::fs_export::StreamAuthority::new(
-            1,
-            tunnel_fs_core::CapabilitySet::DENY,
-        ));
+        let authority = std::sync::Arc::new(TestStreamAuthority::new(1));
         let stream = fixture.actor.streams.get_mut(&STREAM).expect("stream");
         stream.operation = FS_STREAM_OPERATION.to_owned();
-        stream.fs_authority = Some(std::sync::Arc::clone(&authority));
-        (fixture, crate::fs_export::SharedAuthority::new(authority))
+        stream.stream_authority =
+            Some(std::sync::Arc::clone(&authority)
+                as std::sync::Arc<dyn crate::StreamAuthorityHandle>);
+        (fixture, TestStreamAuthorityHandle(authority))
     }
 
     /// Control messages the connector queued since the last look.
@@ -1100,10 +1099,51 @@ async fn forget_before_the_owners_final_ack() -> Fixture {
 /// ended.  The ends this change added or relies on are driven here, each
 /// with a refresh challenge outstanding and in both arrival orders of the
 /// relay's answer and the owner's FORGET.
+#[derive(Debug)]
+struct TestStreamAuthority {
+    revision: std::sync::atomic::AtomicU64,
+    fresh: std::sync::atomic::AtomicBool,
+}
+
+impl TestStreamAuthority {
+    fn new(revision: u64) -> Self {
+        Self {
+            revision: std::sync::atomic::AtomicU64::new(revision),
+            fresh: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+}
+
+impl crate::StreamAuthorityHandle for TestStreamAuthority {
+    fn confirm(&self, revision: u64) {
+        self.revision
+            .store(revision, std::sync::atomic::Ordering::Release);
+        self.fresh.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn invalidate(&self) {
+        self.fresh
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TestStreamAuthorityHandle(std::sync::Arc<TestStreamAuthority>);
+
+struct TestAuthoritySnapshot {
+    fresh: bool,
+}
+
+impl TestStreamAuthorityHandle {
+    fn current(&self) -> TestAuthoritySnapshot {
+        TestAuthoritySnapshot {
+            fresh: self.0.fresh.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+}
+
 #[tokio::test]
 async fn e1_31_a_filesystem_stream_whose_authorization_ends_stops_its_provider() {
-    use tunnel_fs_provider::Authority as _;
-
     #[derive(Clone, Copy, Debug)]
     enum End {
         /// The exchange fails and the connector resets the stream itself.
@@ -1232,8 +1272,6 @@ async fn e1_31_a_filesystem_stream_whose_authorization_ends_stops_its_provider()
 /// stream's provider authorized and dispatches what was withheld.
 #[tokio::test]
 async fn e1_31_a_confirmed_refresh_keeps_a_filesystem_provider_authorized() {
-    use tunnel_fs_provider::Authority as _;
-
     let (mut fixture, provider) = Fixture::filesystem();
     let challenge = fixture.outstanding_challenge().await;
     fixture.owner_data(b"request bytes".to_vec()).await;
@@ -1259,8 +1297,6 @@ async fn e1_31_a_confirmed_refresh_keeps_a_filesystem_provider_authorized() {
 /// combined tree).
 #[tokio::test]
 async fn e1_31_a_cancel_of_an_ended_unsettled_exchange_counts_no_lapse_in_either_order() {
-    use tunnel_fs_provider::Authority as _;
-
     #[derive(Clone, Copy, Debug)]
     enum Order {
         AnswerThenForget,

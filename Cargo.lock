@@ -4523,6 +4523,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunnel-exit-core"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body",
+ "http-body-util",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tunnel-connector",
+ "tunnel-core",
+ "tunnel-http-bridge",
+ "tunnel-http-forward",
+ "tunnel-identity",
+ "tunnel-masque",
+ "tunnel-protocol",
+ "tunnel-tcp-start",
+ "tunnel-transport",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "tunnel-exit-node"
 version = "0.1.0"
 dependencies = [
@@ -4557,6 +4590,7 @@ dependencies = [
  "tunnel-cua-fixture",
  "tunnel-deadman",
  "tunnel-device-key",
+ "tunnel-exit-core",
  "tunnel-fs-core",
  "tunnel-fs-host",
  "tunnel-fs-ninep",

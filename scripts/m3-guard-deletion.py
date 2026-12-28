@@ -95,6 +95,7 @@ EXPORT = REPO / "crates" / "tunnel-mcp-export"
 FIXTURE = REPO / "crates" / "tunnel-mcp-fixture"
 
 CLIENT = REPO / "crates" / "tunnel-exit-node"
+EXIT_CORE = REPO / "crates" / "tunnel-exit-core"
 
 DEADMAN_LIB = DEADMAN / "src" / "lib.rs"
 CHILD_PROCESS = REPO / "crates" / "tunnel-child-process" / "src" / "process.rs"
@@ -1088,7 +1089,7 @@ RETIRING_ADMISSION_CASES: list[Case] = [
         "an OPEN the owner admits while retiring is not refused as draining",
         [
             (
-                CLIENT / "src" / "m2_runtime.rs",
+                EXIT_CORE / "src" / "m2_runtime" / "rotation.rs",
                 # Admission and the writer are one `Admission` state since the
                 # lock-removal refactor (56c5e6a6), so "admission closed, writer
                 # running" -- what gating on `Active` produced -- is the
@@ -1122,7 +1123,7 @@ RETIRING_ADMISSION_CASES: list[Case] = [
         "admission closes when the active carrier is lost, whatever the phase",
         [
             (
-                CLIENT / "src" / "m2_runtime.rs",
+                EXIT_CORE / "src" / "m2_runtime" / "rotation.rs",
                 # One `Admission` state now carries both halves (56c5e6a6), so
                 # the unconditional freeze is one event.
                 #
@@ -1159,7 +1160,7 @@ RETIRING_ADMISSION_CASES: list[Case] = [
         "the writer freezes when the active carrier is lost while retiring",
         [
             (
-                CLIENT / "src" / "m2_runtime.rs",
+                EXIT_CORE / "src" / "m2_runtime" / "rotation.rs",
                 "            self.apply_admission(AdmissionEvent::Freeze);\n"
                 "            self.report_active_loss()?;",
                 "            self.apply_admission(if self.rotation.phase() == RotationPhase::Active {\n"
@@ -1920,7 +1921,7 @@ HTTP_FORWARD_REPLY_CASES: list[Case] = [
         "a device http-forward reply wait ends when the actor's receiver is gone",
         [
             (
-                CLIENT / "src" / "http_forward.rs",
+                EXIT_CORE / "src" / "http_forward.rs",
                 "        () = sink.closed() => receiver.try_recv().ok(),\n",
                 "        () = std::future::pending::<()>() => receiver.try_recv().ok(),\n",
             )
@@ -1941,7 +1942,7 @@ HTTP_FORWARD_REPLY_CASES: list[Case] = [
         "a device http-forward reply sent before the actor's receiver closed is still returned",
         [
             (
-                CLIENT / "src" / "http_forward.rs",
+                EXIT_CORE / "src" / "http_forward.rs",
                 "        () = sink.closed() => receiver.try_recv().ok(),\n",
                 "        () = sink.closed() => None,\n",
             )
@@ -1960,7 +1961,7 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         "a carrier close does not wait for a reply from a writer that has exited",
         [
             (
-                CLIENT / "src" / "m2_runtime.rs",
+                EXIT_CORE / "src" / "m2_runtime" / "session_loop.rs",
                 "                    _joined = writer => {\n"
                 "                        #[cfg(test)]\n"
                 "                        tests::c240_actor_loop::carrier_task_joined(_joined.is_ok());\n"
@@ -1985,7 +1986,7 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         "the retention give-up clock is paused while control reads are stopped",
         [
             (
-                CLIENT / "src" / "m2_runtime.rs",
+                EXIT_CORE / "src" / "m2_runtime" / "streams.rs",
                 "        if self.open_retention_paused_at.is_some() {\n"
                 "            return Ok(());\n"
                 "        }\n",
@@ -2004,7 +2005,7 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         "resumed control reads credit the paused time rather than restart the grace",
         [
             (
-                CLIENT / "src" / "m2_runtime.rs",
+                EXIT_CORE / "src" / "m2_runtime" / "streams.rs",
                 "            self.open_retention_exhausted_since = "
                 "Some(since.checked_add(paused).unwrap_or(now));\n",
                 "            let _ = (since, paused);\n"
@@ -2022,7 +2023,7 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         "paused control reads are credited back to the retention give-up clock",
         [
             (
-                CLIENT / "src" / "m2_runtime.rs",
+                EXIT_CORE / "src" / "m2_runtime" / "streams.rs",
                 "            self.open_retention_exhausted_since = "
                 "Some(since.checked_add(paused).unwrap_or(now));\n",
                 "            let _ = paused;\n",
@@ -2039,7 +2040,7 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         "a busy session at its live limit is never given up for retention",
         [
             (
-                CLIENT / "src" / "m2_runtime.rs",
+                EXIT_CORE / "src" / "m2_runtime" / "streams.rs",
                 "        if self.active_stream_count() >= self.stream_limit()\n"
                 "            && self.open_retention_exhausted_since.is_some()\n"
                 "        {\n"
@@ -2062,7 +2063,7 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         "a busy session's retention give-up clock restarts rather than disarms",
         [
             (
-                CLIENT / "src" / "m2_runtime.rs",
+                EXIT_CORE / "src" / "m2_runtime" / "streams.rs",
                 "            && self.open_retention_exhausted_since.is_some()\n"
                 "        {\n"
                 "            self.open_retention_exhausted_since = Some(now);\n",
@@ -2088,7 +2089,7 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         "a full retained stream table arms the give-up clock even at the live limit",
         [
             (
-                CLIENT / "src" / "m2_runtime.rs",
+                EXIT_CORE / "src" / "m2_runtime" / "streams.rs",
                 "            if self.streams.len() >= "
                 "retained_stream_limit(self.stream_limit()) {\n"
                 "                self.note_open_retention_exhausted();\n",
@@ -2108,7 +2109,7 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         "a full OPEN journal arms the give-up clock even at the live limit",
         [
             (
-                CLIENT / "src" / "m2_runtime.rs",
+                EXIT_CORE / "src" / "m2_runtime" / "streams.rs",
                 "                self.note_open_retention_exhausted();\n"
                 "                return self.send_rejected(&open, "
                 "open_refusal::OPEN_IDEMPOTENCY_FULL);\n",
@@ -2131,7 +2132,7 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         "an orderly stop that lands inside a tick is reported as stopped",
         [
             (
-                CLIENT / "src" / "m2_runtime.rs",
+                EXIT_CORE / "src" / "m2_runtime" / "session_loop.rs",
                 "        Err(error) => super::session_failure_result(cancellation_requested, error),",
                 "        Err(error) => Err(error),",
             )
@@ -2162,7 +2163,7 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
             # HTTP freeze signal in `m2_http.rs` reads the same state and is
             # not touched; it is not the sequenced writer.
             (
-                CLIENT / "src" / "m2_runtime.rs",
+                EXIT_CORE / "src" / "m2_runtime" / "data_io.rs",
                 "        if self.admission.writes_frozen() {\n"
                 "            return self.defer_pending_output_with(output, reserved_terminal);\n"
                 "        }\n",
@@ -2173,7 +2174,7 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
                 "        }\n",
             ),
             (
-                CLIENT / "src" / "m2_runtime.rs",
+                EXIT_CORE / "src" / "m2_runtime" / "data_io.rs",
                 "        while !self.admission.writes_frozen() {\n"
                 "            if self.flush_one_pending_output()?.is_none() {\n"
                 "                break;\n"
@@ -2197,7 +2198,7 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         "a session whose OPEN retention stays exhausted gives up with a typed cause",
         [
             (
-                CLIENT / "src" / "m2_runtime.rs",
+                EXIT_CORE / "src" / "m2_runtime" / "session_loop.rs",
                 "                if let Err(error) = actor.check_open_retention_exhaustion() {\n"
                 "                    break Err(error);\n"
                 "                }\n",

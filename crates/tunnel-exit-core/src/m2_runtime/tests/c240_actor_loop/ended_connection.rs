@@ -4,7 +4,7 @@
 //! although nobody could read its answer any more.
 use super::e1_34_candidate_redial::stop;
 use super::*;
-use crate::http_forward::{HttpExport, HttpHandlerFuture, HttpHandlers};
+use crate::http_forward::{HttpExport, HttpHandlerFuture, ServiceHandlers};
 use http_body_util::{BodyExt as _, Full};
 use tokio::net::TcpSocket;
 use tunnel_http_bridge::{BridgeConfig, ChannelBody, Profile};
@@ -77,7 +77,7 @@ struct Service {
     accepts: Arc<Notify>,
 }
 
-fn service() -> (HttpHandlers, Service) {
+fn service() -> (ServiceHandlers, Service) {
     let (sender, order) = watch::channel(Order::default());
     let accepts = Arc::new(Notify::new());
     let accept = accepts.clone();
@@ -103,7 +103,7 @@ fn service() -> (HttpHandlers, Service) {
         config: BridgeConfig::default(),
         handler: Arc::new(handler),
     };
-    let handlers = HttpHandlers::new().with_export(SERVICE, export);
+    let handlers = ServiceHandlers::new().with_http_export(SERVICE, export);
     (handlers, Service { order, accepts })
 }
 
@@ -137,16 +137,12 @@ async fn websocket() -> Proof<(ClientWebSocket, Peer)> {
 /// connection then ends while the data carrier can't be closed quickly.
 async fn case((near, far): (ClientWebSocket, Peer)) -> Proof {
     let (handlers, mut service) = service();
-    let adjust = |config: &mut RuntimeConfig, _: &mut tunnel_protocol::Welcome| {
+    let adjust = |config: &mut SessionConfig, _: &mut tunnel_protocol::Welcome| {
         config.limits.max_queue_bytes = crate::config::DEFAULT_QUEUE_BYTES;
         config.limits.max_streams = 32;
-        config.exports.insert(
-            SERVICE.to_owned(),
-            crate::ExportConfig {
-                kind: crate::ExportKind::HttpForward,
-                ..crate::ExportConfig::default()
-            },
-        );
+        config
+            .services
+            .insert(SERVICE.to_owned(), LocalServiceDescriptor::http_forward());
     };
     let mut fixture = Fixture::assemble_on((near, far), None, false, adjust, handlers).await?;
     let scenario = timeout(WITHIN, async {

@@ -5,25 +5,26 @@
 //! physical carrier is chosen independently by `[connection] transport`:
 //!
 //! * `mtls` (default): the TLS handshake presents the device certificate, as
-//!   the relay's own device listener requires.  Nothing here runs after the
+//!   the relay's own device listener requires. Nothing here runs after the
 //!   WebSocket upgrade.
 //! * `key-proof`: the relay sits behind a TLS terminator that forwards no
-//!   client certificate.  The TLS handshake presents none; after the upgrade
+//!   client certificate. The TLS handshake presents none; after the upgrade
 //!   the device answers the relay's single-use challenge with its certificate
 //!   chain and a signature (`tunnel_protocol::device_proof`), on the control
 //!   socket and on every data socket.
 //!
-//! Either profile may dial through an HTTP proxy with `CONNECT`.  The proxy
-//! is used only when the profile names it; no environment variable is read.
-//! TLS to the relay runs inside the tunnel, so the proxy sees the relay's
-//! host name and port and nothing else.
+//! Either profile may dial through an HTTP proxy with `CONNECT`. The proxy is
+//! used only when the profile names it; no environment variable is read. TLS
+//! to the relay runs inside the tunnel, so the proxy sees the relay's host
+//! name and port and nothing else.
 //!
-//! MASQUE is a separate, opt-in carrier.  It always uses device mTLS and a
+//! MASQUE is a separate, opt-in carrier. It always uses device mTLS and a
 //! direct UDP path; key proof and HTTP proxies are rejected by configuration.
 
 use std::sync::{Arc, OnceLock};
 
 use futures_util::{SinkExt, StreamExt};
+use rustls::pki_types::CertificateDer;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -44,16 +45,12 @@ use url::Url;
 
 use crate::{
     CONTROL_SUBPROTOCOL, ClientError, ClientWebSocket, DATA_SUBPROTOCOL, PROTOCOL_MAJOR,
-    config::{ConnectionTransport, DeviceAuth, RuntimeConfig, RuntimeConfigError},
-    credentials::{
-        CredentialError, load_client_config_for_profile, load_embedded_key_proof_client_config,
-        pinned_or_read,
-    },
+    config::{ConnectionTransport, DeviceAuth, SessionConfig, SessionConfigError},
     sanitize_error,
 };
 
 /// A key-proof exchange in which the other end sent something that is not
-/// the exchange's.  Retryable: see [`crate::DEVICE_KEY_PROOF_UNEXPECTED_SCOPE`].
+/// the exchange's. Retryable: see [`crate::DEVICE_KEY_PROOF_UNEXPECTED_SCOPE`].
 fn unexpected(detail: &'static str) -> ClientError {
     ClientError::Transport {
         scope: crate::DEVICE_KEY_PROOF_UNEXPECTED_SCOPE,
@@ -68,10 +65,16 @@ const PROXY_AUTHENTICATION_REQUIRED: &str =
 /// Largest `CONNECT` response head accepted from a proxy.
 const MAX_PROXY_RESPONSE_BYTES: usize = 8 * 1024;
 
+/// Protocol-level key-proof material for a device behind a TLS terminator.
+pub struct KeyProofMaterial {
+    pub chain: Vec<CertificateDer<'static>>,
+    pub signer: tunnel_identity::KeyProofSigner,
+}
+
 /// Everything `open_socket` needs besides the URL: the TLS configuration,
 /// the key-proof identity when that profile is in use, and the proxy.
 #[derive(Clone)]
-pub(crate) struct DeviceTransport {
+pub struct DeviceTransport {
     tls: Arc<rustls::ClientConfig>,
     key_proof: Option<Arc<KeyProofIdentity>>,
     proxy: Option<(String, u16)>,
@@ -88,6 +91,17 @@ pub(crate) struct DeviceTransport {
     pub(crate) masque_congestion: tunnel_protocol::congestion::MasqueCongestion,
 }
 
+impl std::fmt::Debug for DeviceTransport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DeviceTransport")
+            .field("transport", &self.transport)
+            .field("has_key_proof", &self.key_proof.is_some())
+            .field("has_proxy", &self.proxy.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// What the device signs with and names itself as in a key proof.
 struct KeyProofIdentity {
     connector_id: String,
@@ -98,8 +112,7 @@ struct KeyProofIdentity {
     signer: tunnel_identity::KeyProofSigner,
 }
 
-/// The mTLS profile over a direct connection.  Used by tests that build
-/// their own TLS configuration.
+/// The mTLS profile over a direct connection.
 impl From<Arc<rustls::ClientConfig>> for DeviceTransport {
     fn from(tls: Arc<rustls::ClientConfig>) -> Self {
         Self {
@@ -121,23 +134,27 @@ impl From<Arc<rustls::ClientConfig>> for DeviceTransport {
 }
 
 impl DeviceTransport {
-    /// Build the transport a profile asks for.  Credentials are read once
-    /// here (or taken from the pinned copy), so a socket opened later in the
-    /// same session uses the same pair.
-    pub(crate) fn from_config(config: &RuntimeConfig) -> Result<Self, ClientError> {
+    /// Build a transport from a validated [`SessionConfig`], a pre-built
+    /// `rustls::ClientConfig`, and (for [`DeviceAuth::KeyProof`]) the device's
+    /// key-proof signing material.
+    pub fn from_session_config(
+        config: &SessionConfig,
+        tls: Arc<rustls::ClientConfig>,
+        key_proof: Option<KeyProofMaterial>,
+    ) -> Result<Self, ClientError> {
         if config.connection.transport != ConnectionTransport::WebSocket {
             if config.connection.device_auth != DeviceAuth::Mtls {
-                return Err(ClientError::Config(RuntimeConfigError::Invalid(
+                return Err(ClientError::Config(SessionConfigError::Invalid(
                     "non-WebSocket connection.transport requires device_auth = \"mtls\"",
                 )));
             }
             if config.connection.proxy.is_some() {
-                return Err(ClientError::Config(RuntimeConfigError::Invalid(
+                return Err(ClientError::Config(SessionConfigError::Invalid(
                     "non-WebSocket connection.transport does not support connection.proxy",
                 )));
             }
             #[cfg(not(feature = "masque"))]
-            return Err(ClientError::Config(RuntimeConfigError::Invalid(
+            return Err(ClientError::Config(SessionConfigError::Invalid(
                 "connection.transport requires the non-default masque feature",
             )));
         }
@@ -147,7 +164,7 @@ impl DeviceTransport {
             .map_err(ClientError::Config)?;
         match config.connection.device_auth {
             DeviceAuth::Mtls => Ok(Self {
-                tls: load_client_config_for_profile(config).map_err(ClientError::Credential)?,
+                tls,
                 key_proof: None,
                 proxy,
                 transport: config.connection.transport,
@@ -166,38 +183,33 @@ impl DeviceTransport {
                 tcp_start: config.connection.tcp_start(),
             }),
             DeviceAuth::KeyProof => {
-                let credentials =
-                    pinned_or_read(&config.credentials).map_err(ClientError::Credential)?;
-                let chain = credentials
-                    .certificate_chain()
-                    .map_err(ClientError::Credential)?;
-                if chain.is_empty() || chain.len() > MAX_DEVICE_PROOF_CHAIN {
+                let material = key_proof.ok_or(ClientError::Invalid(
+                    "key-proof transport requires key-proof signing material",
+                ))?;
+                if material.chain.is_empty() || material.chain.len() > MAX_DEVICE_PROOF_CHAIN {
                     return Err(ClientError::Invalid(
                         "a key proof carries the device certificate and at most three intermediates",
                     ));
                 }
-                tunnel_identity::validate_ml_dsa_65_certificate_chain(&chain)
+                tunnel_identity::validate_ml_dsa_65_certificate_chain(&material.chain)
                     .map_err(|_| ClientError::Invalid("key proof requires an ML-DSA-65 chain"))?;
-                // Reject an unusable signing key before the first challenge.
-                let signer = credentials
-                    .direct_key_proof_signer()
-                    .map_err(ClientError::Credential)?;
                 let relay_hostname = Url::parse(&config.relay_url)
                     .ok()
                     .and_then(|url| url.host_str().and_then(normalize_relay_hostname))
                     .ok_or(ClientError::Invalid(
                         "relay_url has no host name a key proof can be bound to",
                     ))?;
-                let mut pinned = config.credentials.clone();
-                pinned.pinned = Some(credentials);
                 Ok(Self {
-                    tls: load_embedded_key_proof_client_config(&pinned)
-                        .map_err(ClientError::Credential)?,
+                    tls,
                     key_proof: Some(Arc::new(KeyProofIdentity {
                         connector_id: config.device_id.clone(),
                         relay_hostname,
-                        chain: chain.iter().map(|der| der.as_ref().to_vec()).collect(),
-                        signer,
+                        chain: material
+                            .chain
+                            .iter()
+                            .map(|der| der.as_ref().to_vec())
+                            .collect(),
+                        signer: material.signer,
                     })),
                     proxy,
                     transport: config.connection.transport,
@@ -224,11 +236,12 @@ impl DeviceTransport {
         Self { transport, ..self }
     }
 
-    pub(crate) fn transport(&self) -> ConnectionTransport {
+    #[must_use]
+    pub fn transport(&self) -> ConnectionTransport {
         self.auto_selected.get().copied().unwrap_or(self.transport)
     }
 
-    /// Pin the successful carrier for an `auto` connection.  Control, data
+    /// Pin the successful carrier for an `auto` connection. Control and data
     /// share the decision. The session passes it on to rotation candidates.
     #[cfg(feature = "masque")]
     pub(crate) fn pin_auto_transport(&self, transport: ConnectionTransport) {
@@ -310,7 +323,7 @@ impl DeviceTransport {
             Some(status) if (200..300).contains(&status) => Ok(Some(stream)),
             // Terminal: this client sends no proxy credentials, so a retry
             // gets the same answer and only hammers the proxy.
-            Some(407) => Err(ClientError::Config(RuntimeConfigError::Invalid(
+            Some(407) => Err(ClientError::Config(SessionConfigError::Invalid(
                 PROXY_AUTHENTICATION_REQUIRED,
             ))),
             Some(status) => Err(failed(format!("the proxy refused CONNECT with {status}"))),
@@ -318,11 +331,11 @@ impl DeviceTransport {
         }
     }
 
-    /// Run the key proof on a freshly upgraded socket.  A no-op under mTLS.
+    /// Run the key proof on a freshly upgraded socket. A no-op under mTLS.
     ///
-    /// Returns once the relay has answered `DEVICE_PROOF_ACCEPTED`.  A proof
+    /// Returns once the relay has answered `DEVICE_PROOF_ACCEPTED`. A proof
     /// the relay refuses is a credential error: no retry with the same
-    /// credentials and relay URL can succeed.  Anything else the other end
+    /// credentials and relay URL can succeed. Anything else the other end
     /// sends in place of the exchange's messages is a retryable transport
     /// error: it is not this relay's answer about this device.
     pub(crate) async fn prove(
@@ -357,9 +370,10 @@ impl DeviceTransport {
                 attachment_ticket: ticket,
             }
             .to_bytes();
-            let (scheme, signature) = identity.signer.sign(&transcript).map_err(|error| {
-                ClientError::Credential(CredentialError::Tls(error.to_string()))
-            })?;
+            let (scheme, signature) = identity
+                .signer
+                .sign(&transcript)
+                .map_err(|error| ClientError::KeyProofSigning(error.to_string()))?;
             let proof_id = crate::message_id();
             let proof = DeviceProofMessage::DeviceProof(DeviceProof::new(
                 proof_id.clone(),
@@ -406,7 +420,7 @@ impl DeviceTransport {
     }
 }
 
-/// The next key-proof message, skipping WebSocket pings.  The relay's
+/// The next key-proof message, skipping WebSocket pings. The relay's
 /// `DEVICE_PROOF_REJECTED` close, and only that close, becomes the terminal
 /// credential error; a frame that is not a key-proof message is retryable.
 async fn next_proof_message(
@@ -423,9 +437,7 @@ async fn next_proof_message(
                 if frame.code == CloseCode::from(DEVICE_PROOF_REJECTED_CLOSE_CODE)
                     && &*frame.reason == DEVICE_PROOF_REJECTED_CLOSE_REASON =>
             {
-                return Err(ClientError::Credential(
-                    CredentialError::RelayRefusedKeyProof,
-                ));
+                return Err(ClientError::RelayRefusedKeyProof);
             }
             // The key-proof form of the mTLS listener's `certificate_expired`
             // alert: the same transport scope, so the supervisor's rule for

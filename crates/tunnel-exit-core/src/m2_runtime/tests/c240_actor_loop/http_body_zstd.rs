@@ -51,7 +51,7 @@ enum Seen {
 type Received = watch::Receiver<Seen>;
 
 /// Echoes a body that ended cleanly.
-fn echo() -> (HttpHandlers, Received) {
+fn echo() -> (ServiceHandlers, Received) {
     let (seen, received) = watch::channel(Seen::Nothing);
     let handler = move |request: http::Request<tunnel_http_bridge::ChannelBody>|
           -> crate::http_forward::HttpHandlerFuture {
@@ -74,7 +74,10 @@ fn echo() -> (HttpHandlers, Received) {
         config: BridgeConfig::default(),
         handler: Arc::new(handler),
     };
-    (HttpHandlers::new().with_export(SERVICE, export), received)
+    (
+        ServiceHandlers::new().with_http_export(SERVICE, export),
+        received,
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -125,16 +128,12 @@ impl Call {
     async fn open(case: Case) -> Proof<Self> {
         let (handlers, received) = echo();
         let diagnostics = handlers.diagnostics();
-        let adjust = move |config: &mut RuntimeConfig, welcome: &mut tunnel_protocol::Welcome| {
+        let adjust = move |config: &mut SessionConfig, welcome: &mut tunnel_protocol::Welcome| {
             config.limits.max_queue_bytes = crate::config::DEFAULT_QUEUE_BYTES;
             config.limits.http_body_zstd = case.offered;
-            config.exports.insert(
-                SERVICE.to_owned(),
-                crate::ExportConfig {
-                    kind: crate::ExportKind::HttpForward,
-                    ..crate::ExportConfig::default()
-                },
-            );
+            config
+                .services
+                .insert(SERVICE.to_owned(), LocalServiceDescriptor::http_forward());
             if case.selected {
                 let features = &mut welcome.supported_features;
                 features.push(HTTP_BODY_ZSTD_FEATURE.to_owned());
@@ -497,11 +496,12 @@ async fn connect_checks_the_selection_before_it_dials_the_data_socket() {
             }],
             ..Script::default()
         };
-        let mut config = RuntimeConfig::default();
+        let mut config = SessionConfig::default();
         config.limits.http_body_zstd = offered;
-        let (listener, router, tls, candidate) = Candidate::prepare(&mut config, Arc::new(script))
-            .await
-            .expect("listener");
+        let (listener, router, tls, transport, candidate) =
+            Candidate::prepare(&mut config, Arc::new(script))
+                .await
+                .expect("listener");
         let (hello_tx, hello) = watch::channel(None);
         let control = move |ws: axum::extract::ws::WebSocketUpgrade| {
             let hello_tx = hello_tx.clone();
@@ -512,10 +512,15 @@ async fn connect_checks_the_selection_before_it_dials_the_data_socket() {
         };
         let router = router.route("/v1/device/control", axum::routing::get(control));
         let mut candidate = candidate.serve(listener, router, tls);
-        let options = crate::ConnectOptions::new(config);
+        let options = crate::SessionConnectOptions::new(config, transport);
         let error = timeout(
             WITHIN,
-            connect_m2(options, HttpHandlers::default(), &AtomicBool::new(false)),
+            connect_m2(
+                options,
+                Box::new(ServiceHandlers::default()),
+                Box::new(DefaultStatusProjection::default()),
+                &AtomicBool::new(false),
+            ),
         )
         .await
         .expect("connect is bounded")

@@ -32,6 +32,7 @@ use super::*;
 mod state;
 use crate::http_forward::{
     DeviceHttpExchangeRecord, DeviceRead, DeviceReader, DeviceWriter, HttpActorRequest, HttpExport,
+    StreamExchangeReport, StreamExchangeRunner,
 };
 use state::{RequestEvent, RequestState, WriterEffect, WriterEvent, WriterState};
 
@@ -172,7 +173,7 @@ async fn check_reserved_dispatch(
 /// it for connection reuse, but it is not a public request header or an
 /// authorization primitive.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct HttpPoolScope([u8; 32]);
+pub struct HttpPoolScope([u8; 32]);
 
 impl HttpPoolScope {
     fn parse(value: &str) -> Option<Self> {
@@ -192,8 +193,9 @@ impl HttpPoolScope {
         Some(Self(bytes))
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test(value: u8) -> Self {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn for_test(value: u8) -> Self {
         Self([value; 32])
     }
 }
@@ -313,7 +315,7 @@ pub(super) struct DeviceHttpState {
 /// Both delivery paths own this bounded claim, including a Done queued on
 /// another worker after retirement checked an empty slot but before task abort.
 struct CompletedFsReport {
-    report: crate::fs_export::FsExchangeReport,
+    report: StreamExchangeReport,
     accounted: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -934,21 +936,17 @@ impl M2Actor {
         state
     }
 
-    /// Build the state for an admitted filesystem stream and start its 9P
-    /// exchange task.
+    /// Build the state for an admitted raw bidirectional stream (such as a
+    /// filesystem 9P session) and start its exchange task.
     ///
     /// Deliberately the **same** carrier state as an HTTP exchange: the
     /// connector's buffering, credit release, parked writes, independent
     /// half-closes and terminal handling are properties of a raw bidirectional
-    /// logical stream, not of HTTP, and duplicating them for 9P would mean two
-    /// implementations of the rules `docs/protocol.md` states once. What differs
-    /// is only the task: `tunnel_fs_provider` replaces the HTTP bridge.
-    pub(super) fn start_fs_exchange(
+    /// logical stream, not of HTTP.
+    pub(super) fn start_stream_exchange(
         &self,
         stream_id: u64,
-        export: crate::fs_export::FsExport,
-        grant: tunnel_fs_core::CapabilitySet,
-        authority: std::sync::Arc<crate::fs_export::StreamAuthority>,
+        run: StreamExchangeRunner,
         receive_window: u64,
     ) -> DeviceHttpState {
         let (notifier, signal) = reset_signal_pair();
@@ -973,9 +971,7 @@ impl M2Actor {
         let task = tokio::spawn(async move {
             let (report, _, _) = tokio::join!(
                 async move {
-                    let report =
-                        crate::fs_export::serve(export, grant, authority, request_rx, response_tx)
-                            .await;
+                    let report = run(request_rx, response_tx).await;
                     // Publication is synchronous: the same task cannot poll
                     // its outbound pump's provider FIN/RESET before this slot
                     // owns the completed report. A peer RESET can still retire
@@ -990,7 +986,7 @@ impl M2Actor {
                 pump_inbound(reader, request_tx),
             );
             // The exchange record is shaped for HTTP heads and has nothing to
-            // hold for a 9P stream except its diagnostic report. Accounting is
+            // hold for a raw stream except its diagnostic report. Accounting is
             // claimed exactly once through the slot or this Done, including
             // when valid STREAM_FORGET races with report publication.
             let record = DeviceHttpExchangeRecord {
@@ -1010,7 +1006,7 @@ impl M2Actor {
         state
     }
 
-    /// Retain actual completed FS accounting before Done or normal stream
+    /// Retain actual completed stream accounting before Done or normal stream
     /// retirement consumes its owner. This never waits on the exchange task or
     /// changes any transport/authorization/STREAM_FORGET predicate.
     pub(super) fn collect_completed_fs_report(&mut self, stream_id: u64) -> bool {
@@ -1022,7 +1018,7 @@ impl M2Actor {
         if let Some(report) = report
             && claim_completed_fs_report(&report.accounted)
         {
-            self.fs_counters.absorb(&report.report.stats);
+            self.status_projection.record_exchange(&report.report);
             true
         } else {
             false
@@ -1112,10 +1108,10 @@ impl M2Actor {
                     // cannot count an already collected report twice. If the
                     // provider completed after retirement's empty-slot read,
                     // the actual late Done still retains its original ledger.
-                    self.fs_counters.absorb(&fs.stats);
+                    self.status_projection.record_exchange(fs);
                     self.publish_status();
                 }
-                self.http_handlers.diagnostics().record(record);
+                self.service_registry.diagnostics().record(record);
                 Ok(())
             }
         }
@@ -2185,7 +2181,7 @@ mod tests {
 
     fn accounting_envelope(accounted: &Arc<std::sync::atomic::AtomicBool>) -> CompletedFsReport {
         CompletedFsReport {
-            report: crate::fs_export::FsExchangeReport::default(),
+            report: StreamExchangeReport::default(),
             accounted: Arc::clone(accounted),
         }
     }
@@ -2562,7 +2558,7 @@ mod tests {
         let deadline = DualDeadline::new(started, SystemTime::now(), Duration::from_secs(1))
             .expect("test deadline");
         M2Stream {
-            export: crate::ExportConfig::default(),
+            export: crate::LocalServiceDescriptor::default(),
             operation_id: "operation".to_owned(),
             service_id: "service".to_owned(),
             operation: HTTP_FORWARD_OPERATION.to_owned(),
@@ -2590,7 +2586,7 @@ mod tests {
             input: InputState::Open,
             output: OutputState::Open,
             http: state,
-            fs_authority: None,
+            stream_authority: None,
             peer_close_awaited: false,
             peer_reset_discarded_record: false,
         }

@@ -7,7 +7,7 @@ use tunnel_tcp_start::Mode;
 const WITHIN: Duration = Duration::from_secs(30);
 
 /// How many sockets got a decision.
-fn decided(config: &RuntimeConfig) -> Option<u64> {
+fn decided(config: &SessionConfig) -> Option<u64> {
     config.connection.tcp_start_counts().map(|counts| {
         // With `--nocapture` this shows which decision it was.
         println!("{counts:?}");
@@ -43,11 +43,12 @@ async fn connect_with(mode: Mode) {
         }],
         ..Script::default()
     };
-    let mut config = RuntimeConfig::default();
+    let mut config = SessionConfig::default();
     config.connection.tcp_slow_start = mode;
-    let (listener, router, tls, candidate) = Candidate::prepare(&mut config, Arc::new(script))
-        .await
-        .expect("listener");
+    let (listener, router, tls, transport, candidate) =
+        Candidate::prepare(&mut config, Arc::new(script))
+            .await
+            .expect("listener");
     let (offered, _) = watch::channel(None);
     let control = move |ws: axum::extract::ws::WebSocketUpgrade| {
         let offered = offered.clone();
@@ -58,10 +59,15 @@ async fn connect_with(mode: Mode) {
     };
     let router = router.route("/v1/device/control", axum::routing::get(control));
     let mut candidate = candidate.serve(listener, router, tls);
-    let options = crate::ConnectOptions::new(config.clone());
+    let options = crate::SessionConnectOptions::new(config.clone(), transport);
     timeout(
         WITHIN,
-        connect_m2(options, HttpHandlers::default(), &AtomicBool::new(false)),
+        connect_m2(
+            options,
+            Box::new(ServiceHandlers::default()),
+            Box::new(DefaultStatusProjection::default()),
+            &AtomicBool::new(false),
+        ),
     )
     .await
     .expect("connect is bounded")
@@ -89,10 +95,10 @@ async fn tcp_start_opt_in_reaches_the_http2_masque_socket() {
 #[cfg(feature = "masque")]
 async fn masque_h2_with(mode: Mode) {
     use tunnel_protocol::MAX_CONTROL_MESSAGE_BYTES;
-    let mut config = RuntimeConfig::default();
+    let mut config = SessionConfig::default();
     config.connection.tcp_slow_start = mode;
     config.connection.transport = crate::ConnectionTransport::MasqueH2;
-    let (listener, _, tls, _candidate) =
+    let (listener, _, tls, transport, _candidate) =
         Candidate::prepare(&mut config, Arc::new(Script::default()))
             .await
             .expect("listener");
@@ -120,13 +126,12 @@ async fn masque_h2_with(mode: Mode) {
         });
         let _ = tunnel_masque::serve_h2(stream, identity, address, echo, Box::new(())).await;
     });
-    let transport = crate::device_transport::DeviceTransport::from_config(&config);
     let url = Url::parse(&config.relay_url).expect("url");
     let mut socket = timeout(
         WITHIN,
         crate::open_socket(
             &url,
-            transport.expect("transport"),
+            transport,
             None,
             crate::CONTROL_SUBPROTOCOL,
             MAX_CONTROL_MESSAGE_BYTES,

@@ -4,7 +4,7 @@
 //! The codec and its limits are in `tunnel_http_bridge`. This file only
 //! decides whether a stream's bridge gets `with_body_zstd(true)`.
 
-use super::{ClientError, RuntimeConfig};
+use super::{ClientError, SessionConfig};
 use crate::{HttpBodyZstdCounts, http_forward::StreamBodyZstd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -71,7 +71,7 @@ fn refused_line(
 /// Whether WELCOME selected compressed HTTP bodies. An older relay omits the
 /// feature, and the session then runs without it.
 pub(super) fn accepted_http_body_zstd(
-    config: &RuntimeConfig,
+    config: &SessionConfig,
     welcome: &tunnel_protocol::Welcome,
 ) -> Result<bool, ClientError> {
     let listed = welcome
@@ -278,7 +278,7 @@ mod tests {
             (false, 1, Err("did not offer")),
             (false, 2, Err("did not offer")),
         ] {
-            let mut config = RuntimeConfig::default();
+            let mut config = SessionConfig::default();
             config.limits.http_body_zstd = offered;
             let mut welcome =
                 tunnel_protocol::Welcome::new("w", "h", "s", 1, 1, "c", "ticket", "reconnect");

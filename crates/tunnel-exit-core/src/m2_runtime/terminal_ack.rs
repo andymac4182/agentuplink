@@ -34,7 +34,7 @@ impl M2Actor {
             || !stream.is_http()
             || stream.operation != HTTP_FORWARD_OPERATION
             || stream.operation_id != forget.operation_id
-            || !self.config.exports.contains_key(&stream.service_id)
+            || !self.config.services.contains_key(&stream.service_id)
             || forget.final_state.send_terminal != Some(TerminalState::Fin)
             || sender.send_terminal() != Some(Terminal::Fin)
             || sender.send_terminal_sequence() != Some(ack.sequence)

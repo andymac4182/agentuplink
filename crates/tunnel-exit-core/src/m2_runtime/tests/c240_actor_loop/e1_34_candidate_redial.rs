@@ -520,8 +520,9 @@ impl Recovering {
         }));
         let (events_tx, events) = mpsc::channel(M2_EVENT_CAPACITY);
         actor.events = events_tx;
-        let (listener, router, tls, candidate) =
+        let (listener, router, tls, transport, candidate) =
             Candidate::prepare(&mut actor.config, Arc::new(script(steps))).await?;
+        actor.transport = Some(transport);
         let candidate = candidate.serve_after(lost, listener, router, tls);
         actor.remember_recovery_trigger(RecoveryTriggerClass::WriterFailed, &active_key);
         Ok(Self {

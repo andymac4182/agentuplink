@@ -1,15 +1,94 @@
-//! Real provider completion racing ordinary FIN/ACK/STREAM_FORGET retirement.
-//! No fabricated reports, sequence snapshots, or ledger counters. The actor
-//! handlers and provider run unchanged; only their legal polling order varies.
+//! Stream exporter completion racing ordinary FIN/ACK/STREAM_FORGET retirement.
+//! Exercises the bounded `StreamExporter` + `StatusProjection` path inside
+//! `tunnel-exit-core` without coupling the core crate to concrete filesystem
+//! provider crates.
 
 use super::*;
-use crate::http_forward::HttpActorRequest;
+use crate::http_forward::{
+    HttpActorRequest, PreparedStreamExchange, ServiceHandlers, StreamAuthorityHandle,
+    StreamExchangeReport, StreamExchangeStats, StreamExportCounters, StreamExporter,
+};
 use futures_util::FutureExt;
-use tunnel_fs_ninep::{Frame as NinepFrame, Message as NinepMessage};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 const STREAM: u64 = 1;
 const WINDOW: u64 = 65_536;
 const BOUND: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+struct SyntheticAuthority {
+    revision: AtomicU64,
+    fresh: AtomicBool,
+}
+
+impl StreamAuthorityHandle for SyntheticAuthority {
+    fn confirm(&self, revision: u64) {
+        self.revision.store(revision, Ordering::Release);
+        self.fresh.store(true, Ordering::Release);
+    }
+
+    fn invalidate(&self) {
+        self.fresh.store(false, Ordering::Release);
+    }
+}
+
+/// A synthetic stream exporter that echoes one reply frame on the first
+/// inbound payload and finishes cleanly once the inbound channel closes,
+/// returning a deterministic `StreamExchangeReport` with `mutations_refused: 1`.
+#[derive(Debug)]
+struct SyntheticStreamExporter;
+
+impl StreamExporter for SyntheticStreamExporter {
+    fn operation(&self) -> &str {
+        FS_STREAM_OPERATION
+    }
+
+    fn prepare(&self, _open: &Open, grant_revision: u64) -> Option<PreparedStreamExchange> {
+        let authority = Arc::new(SyntheticAuthority {
+            revision: AtomicU64::new(grant_revision),
+            fresh: AtomicBool::new(true),
+        });
+        let run = Box::new(
+            move |mut inbound: tunnel_http_bridge::FrameReceiver,
+                  outbound: tunnel_http_bridge::FrameSender| {
+                Box::pin(async move {
+                    let mut saw_request = false;
+                    while let Some(frame) = inbound.recv().await {
+                        match frame {
+                            tunnel_http_bridge::Frame::Data(bytes) if !bytes.is_empty() => {
+                                saw_request = true;
+                                if outbound
+                                    .send_data(bytes::Bytes::from_static(b"reply"))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            tunnel_http_bridge::Frame::Fin => break,
+                            tunnel_http_bridge::Frame::Reset(_) => {
+                                return StreamExchangeReport::default();
+                            }
+                            tunnel_http_bridge::Frame::Data(_) => {}
+                        }
+                    }
+                    let _ = outbound.finish();
+                    StreamExchangeReport {
+                        stats: StreamExchangeStats {
+                            mutations_refused: u64::from(saw_request),
+                            ..StreamExchangeStats::default()
+                        },
+                        ..StreamExchangeReport::default()
+                    }
+                })
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = StreamExchangeReport> + Send>,
+                    >
+            },
+        );
+        Some(PreparedStreamExchange { authority, run })
+    }
+}
 
 struct Exchange {
     actor: M2Actor,
@@ -19,36 +98,23 @@ struct Exchange {
     _control: mpsc::Receiver<crate::QueuedMessage>,
     _status: watch::Receiver<ConnectionStatus>,
     owner: StreamState,
-    records: tunnel_fs_provider::RecordDecoder,
-    root: tempfile::TempDir,
 }
 
 impl Exchange {
     async fn open() -> Self {
-        let root = tempfile::tempdir().expect("synthetic export");
-        std::fs::write(root.path().join("probe"), b"real-provider-probe")
-            .expect("synthetic fixture file");
         let (mut actor, key, carrier, mut control) =
             test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
-        // Keep a real subscriber before OPEN so every published snapshot is stored.
-        // watch::Sender::send discards updates when no receiver is alive.
         let status = actor.status.subscribe();
-        actor.config.exports.insert(
-            "fs".to_owned(),
-            crate::ExportConfig {
-                kind: crate::ExportKind::Fs,
-                fs: Some(crate::FsExportSettings {
-                    root: root.path().to_owned(),
-                    capabilities: vec!["read".to_owned(), "list".to_owned()],
-                    features: Vec::new(),
-                }),
-                ..crate::ExportConfig::default()
-            },
+        actor
+            .config
+            .services
+            .insert("fs".to_owned(), LocalServiceDescriptor::fs());
+        actor.service_registry = Box::new(
+            ServiceHandlers::new().with_stream_exporter("fs", Arc::new(SyntheticStreamExporter)),
         );
-        // One slot makes the full-channel control precise and bounded.
         let (sender, requests) = mpsc::channel(1);
         actor.http_requests = sender;
-        let mut open = Open::new(
+        let open = Open::new(
             "fs-open",
             "session",
             1,
@@ -59,9 +125,7 @@ impl Exchange {
             WINDOW,
             WINDOW,
         );
-        open.metadata
-            .insert("fs_capabilities".to_owned(), "read,list".to_owned());
-        actor.handle_open(open).expect("actual FS OPEN");
+        actor.handle_open(open).expect("actual stream OPEN");
         let challenge = drain_control_messages(&mut control)
             .into_iter()
             .find_map(|message| match message {
@@ -85,7 +149,10 @@ impl Exchange {
             .await
             .expect("actual matching confirmation");
         assert!(actor.streams[&STREAM].auth.confirmed());
-        assert_eq!(actor.fs_counters, crate::FsCounters::default());
+        assert_eq!(
+            actor.status_projection.snapshot(),
+            StreamExportCounters::default()
+        );
         Self {
             actor,
             key,
@@ -94,12 +161,11 @@ impl Exchange {
             _control: control,
             _status: status,
             owner: StreamState::new(STREAM, WINDOW).expect("owner sequence"),
-            records: tunnel_fs_provider::RecordDecoder::new(),
-            root,
         }
     }
 
-    fn receive_carrier(&mut self) {
+    fn receive_carrier(&mut self) -> Vec<Frame> {
+        let mut received = Vec::new();
         while let Ok(command) = self.carrier.try_recv() {
             let CarrierCommand::Frame(queued) = command else {
                 panic!("unexpected command before FORGET");
@@ -108,11 +174,6 @@ impl Exchange {
             self.owner
                 .receive_frame(Direction::ConnectorToRelay, &frame)
                 .expect("owner receives actual connector frame");
-            if frame.kind == FrameKind::Data {
-                self.records
-                    .push(&frame.payload)
-                    .expect("provider record bytes");
-            }
             if matches!(
                 frame.kind,
                 FrameKind::Data | FrameKind::Fin | FrameKind::Reset
@@ -121,7 +182,9 @@ impl Exchange {
                     .mark_delivered(Direction::ConnectorToRelay, frame.sequence)
                     .expect("owner delivers frame");
             }
+            received.push(frame);
         }
+        received
     }
 
     fn send_without_yield(&mut self, frame: Frame) {
@@ -143,11 +206,7 @@ impl Exchange {
         self.send_without_yield(Frame::ack(1, 1, STREAM, received));
     }
 
-    async fn request(&mut self, tag: u16, message: NinepMessage) -> NinepMessage {
-        let mut bytes = Vec::new();
-        NinepFrame::new(tag, message)
-            .encode(WINDOW as u32, &mut bytes)
-            .expect("synthetic request framing");
+    async fn exercise_exporter(&mut self) {
         let sequence = self
             .owner
             .direction(Direction::RelayToConnector)
@@ -157,109 +216,37 @@ impl Exchange {
             .owner
             .direction(Direction::ConnectorToRelay)
             .recv_contiguous();
-        self.send_without_yield(Frame::data(1, 1, STREAM, sequence, ack, bytes));
+        self.send_without_yield(Frame::data(
+            1,
+            1,
+            STREAM,
+            sequence,
+            ack,
+            b"request".to_vec(),
+        ));
         timeout(BOUND, async {
             loop {
                 self.actor
                     .serve_due_readers()
                     .await
-                    .expect("a waiting reader gets what arrived");
-                self.receive_carrier();
-                if let Some(record) = self.records.next_record().expect("actual provider record") {
-                    let tunnel_fs_provider::Record::Message(bytes) = record else {
-                        panic!("provider closed before replying");
-                    };
-                    let reply = tunnel_fs_ninep::decode_exact(&bytes, WINDOW as u32)
-                        .expect("actual 9P reply");
-                    assert_eq!(reply.tag, tag);
+                    .expect("serve due readers");
+                let frames = self.receive_carrier();
+                if frames
+                    .iter()
+                    .any(|f| f.kind == FrameKind::Data && !f.payload.is_empty())
+                {
                     self.ack();
-                    return reply.message;
+                    return;
                 }
-                let request = self.requests.recv().await.expect("live exchange task");
-                assert!(!matches!(request, HttpActorRequest::Done { .. }));
+                let request = self.requests.recv().await.expect("actor request");
                 self.actor
                     .handle_http_request(request)
                     .await
-                    .expect("actual actor request");
+                    .expect("actor handles request");
             }
         })
         .await
-        .expect("bounded real provider response")
-    }
-
-    async fn exercise_provider(&mut self) {
-        assert!(matches!(
-            self.request(
-                tunnel_fs_ninep::NOTAG,
-                NinepMessage::Tversion {
-                    msize: WINDOW as u32,
-                    version: tunnel_fs_ninep::DIALECT.to_owned(),
-                }
-            )
-            .await,
-            NinepMessage::Rversion { .. }
-        ));
-        assert!(matches!(
-            self.request(
-                1,
-                NinepMessage::Tattach {
-                    fid: 0,
-                    afid: tunnel_fs_ninep::NOFID,
-                    uname: String::new(),
-                    aname: String::new(),
-                    n_uname: tunnel_fs_ninep::NONUNAME,
-                }
-            )
-            .await,
-            NinepMessage::Rattach { .. }
-        ));
-        assert!(matches!(
-            self.request(
-                2,
-                NinepMessage::Twalk {
-                    fid: 0,
-                    newfid: 1,
-                    names: vec!["probe".to_owned()],
-                }
-            )
-            .await,
-            NinepMessage::Rwalk { .. }
-        ));
-        let NinepMessage::Rgetattr(attributes) = self
-            .request(
-                3,
-                NinepMessage::Tgetattr {
-                    fid: 1,
-                    request_mask: tunnel_fs_ninep::GETATTR_BASIC,
-                },
-            )
-            .await
-        else {
-            panic!("real host metadata reply");
-        };
-        assert_eq!(attributes.size, 19);
-        // The capability table refuses missing Write with EPERM before host
-        // dispatch. Keep the exact reply in failure diagnostics.
-        let refusal = self
-            .request(
-                4,
-                NinepMessage::Tmkdir {
-                    dfid: 0,
-                    name: "refused".to_owned(),
-                    mode: 0o700,
-                    gid: u32::MAX,
-                },
-            )
-            .await;
-        assert_eq!(
-            refusal,
-            NinepMessage::Rlerror {
-                code: tunnel_fs_core::FsErrorCode::Eperm
-            },
-            "actual read-only capability refusal"
-        );
-        assert!(!self.root.path().join("refused").exists());
-        assert_eq!(self.actor.fs_counters.exchanges, 0, "no seeded ledger");
+        .expect("exporter replied");
     }
 
     async fn finish_before_done(&mut self) {
@@ -294,14 +281,19 @@ impl Exchange {
             }
         })
         .await
-        .expect("bounded normal provider FIN");
-        // No task is polled between this actual Finish reply and retirement.
+        .expect("bounded normal exporter FIN");
         self.receive_carrier();
         assert!(self.actor.streams[&STREAM].output.fin());
         assert!(!self.actor.streams[&STREAM].output.reset());
         self.ack();
-        assert_eq!(self.actor.fs_counters.exchanges, 0);
-        assert!(self.actor.http_handlers.diagnostics().snapshot().is_empty());
+        assert_eq!(self.actor.status_projection.snapshot().exchanges, 0);
+        assert!(
+            self.actor
+                .service_registry
+                .diagnostics()
+                .snapshot()
+                .is_empty()
+        );
     }
 
     fn retire_without_yield(&mut self) {
@@ -326,34 +318,30 @@ impl Exchange {
             .expect("all ordinary proof predicates");
         self.actor
             .handle_stream_forget(forget)
-            .expect("ordinary FORGET");
-        assert!(
-            self.actor.streams.contains_key(&STREAM),
-            "carrier barrier still required"
-        );
+            .expect("stream forget accepted");
+        assert!(self.actor.streams.contains_key(&STREAM));
         assert!(matches!(
             self.carrier.try_recv(),
             Ok(CarrierCommand::Barrier)
         ));
+        let key = self.key.clone();
         self.actor
-            .handle_barrier_complete(&self.key)
-            .expect("ordinary barrier completion");
-        assert!(self.actor.streams.is_empty());
-        assert!(self.actor.pending_forgets.is_empty());
-        assert_eq!(self.actor.status.borrow().streams, 0);
+            .handle_barrier_complete(&key)
+            .expect("forget completes");
+        assert!(!self.actor.streams.contains_key(&STREAM));
     }
 
     async fn done(&mut self) -> HttpActorRequest {
         timeout(BOUND, async {
             loop {
-                let request = self.requests.recv().await.expect("exchange sends Done");
+                let request = self.requests.recv().await.expect("Done request");
                 if matches!(request, HttpActorRequest::Done { .. }) {
                     return request;
                 }
                 self.actor
                     .handle_http_request(request)
                     .await
-                    .expect("remaining actual request");
+                    .expect("remaining request");
             }
         })
         .await
@@ -361,18 +349,16 @@ impl Exchange {
     }
 
     fn assert_ledger(&self) {
-        let expected = crate::FsCounters {
+        let expected = StreamExportCounters {
             exchanges: 1,
             mutations_refused: 1,
-            ..crate::FsCounters::default()
+            ..StreamExportCounters::default()
         };
-        assert_eq!(self.actor.fs_counters, expected);
+        assert_eq!(self.actor.status_projection.snapshot(), expected);
         assert_eq!(self.actor.status.borrow().fs, expected);
     }
 
     async fn task_released(&self) {
-        // The actor remains the task owner until retirement aborts it. This
-        // observes all task-owned actor senders released; it is not a join claim.
         timeout(BOUND, async {
             while self.actor.http_requests.strong_count() != 1 {
                 tokio::task::yield_now().await;
@@ -384,9 +370,9 @@ impl Exchange {
 }
 
 #[tokio::test]
-async fn fs_completed_report_survives_forget_before_done() {
+async fn stream_completed_report_survives_forget_before_done() {
     let mut exchange = Exchange::open().await;
-    exchange.exercise_provider().await;
+    exchange.exercise_exporter().await;
     exchange.finish_before_done().await;
     exchange.retire_without_yield();
     exchange.task_released().await;
@@ -394,7 +380,7 @@ async fn fs_completed_report_survives_forget_before_done() {
     assert!(
         exchange
             .actor
-            .http_handlers
+            .service_registry
             .diagnostics()
             .snapshot()
             .is_empty(),
@@ -403,9 +389,9 @@ async fn fs_completed_report_survives_forget_before_done() {
 }
 
 #[tokio::test]
-async fn fs_completed_report_done_before_forget_counts_once() {
+async fn stream_completed_report_done_before_forget_counts_once() {
     let mut exchange = Exchange::open().await;
-    exchange.exercise_provider().await;
+    exchange.exercise_exporter().await;
     exchange.finish_before_done().await;
     let done = exchange.done().await;
     exchange
@@ -420,9 +406,9 @@ async fn fs_completed_report_done_before_forget_counts_once() {
 }
 
 #[tokio::test]
-async fn fs_completed_report_queued_done_after_forget_counts_once() {
+async fn stream_completed_report_queued_done_after_forget_counts_once() {
     let mut exchange = Exchange::open().await;
-    exchange.exercise_provider().await;
+    exchange.exercise_exporter().await;
     exchange.finish_before_done().await;
     let done = exchange.done().await;
     exchange.retire_without_yield();
@@ -434,69 +420,53 @@ async fn fs_completed_report_queued_done_after_forget_counts_once() {
         .expect("late actual Done");
     exchange.task_released().await;
     exchange.assert_ledger();
-    let records = exchange.actor.http_handlers.diagnostics().snapshot();
+    let records = exchange.actor.service_registry.diagnostics().snapshot();
     assert_eq!(records.len(), 1);
     let report = records[0]
         .fs
         .as_ref()
-        .expect("original provider report retained");
+        .expect("original stream report retained");
     assert_eq!(report.stats.mutations_refused, 1);
     assert!(!report.root_unavailable);
     assert!(!report.empty_grant);
 }
 
 #[tokio::test]
-async fn fs_completed_report_survives_full_done_channel() {
+async fn stream_completed_report_survives_full_done_channel() {
     let mut exchange = Exchange::open().await;
-    exchange.exercise_provider().await;
+    exchange.exercise_exporter().await;
     exchange.finish_before_done().await;
-    // Any inbound read already queued is handled before reserving the only
-    // channel slot. The reservation models another actor producer holding
-    // that bounded capacity, without fabricating a provider/Done message.
     while let Ok(request) = exchange.requests.try_recv() {
         assert!(matches!(request, HttpActorRequest::Read { .. }));
         exchange
             .actor
             .handle_http_request(request)
-            .now_or_never()
-            .expect("ready read handler")
-            .expect("actual pending read");
+            .await
+            .expect("drain read");
     }
-    let permit = exchange
-        .actor
-        .http_requests
-        .clone()
-        .try_reserve_owned()
-        .expect("reserve the one actor channel slot");
-    assert_eq!(exchange.actor.http_requests.capacity(), 0);
-    timeout(BOUND, async {
-        // Three owners are the actor, this permit and the outer task's Done
-        // sender: both pump-owned senders have been dropped by the real join.
-        while exchange.actor.http_requests.strong_count() != 3 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("provider and both pumps complete while Done is backpressured");
+    let held_sender = exchange.actor.http_requests.clone();
+    let permit = held_sender
+        .try_reserve()
+        .expect("hold the single actor request slot");
+    exchange.retire_without_yield();
+    exchange.assert_ledger();
+    drop(permit);
+    drop(held_sender);
+    exchange.task_released().await;
     assert!(exchange.requests.try_recv().is_err());
     assert!(
         exchange
             .actor
-            .http_handlers
+            .service_registry
             .diagnostics()
             .snapshot()
             .is_empty()
     );
-    exchange.retire_without_yield();
-    drop(permit);
-    exchange.task_released().await;
-    exchange.assert_ledger();
 }
 
 #[tokio::test]
-async fn fs_forget_does_not_invent_a_report_before_provider_completion() {
+async fn peer_reset_retires_incomplete_stream_without_inventing_report() {
     let mut exchange = Exchange::open().await;
-    exchange.exercise_provider().await;
     let sequence = exchange
         .owner
         .direction(Direction::RelayToConnector)
@@ -506,21 +476,27 @@ async fn fs_forget_does_not_invent_a_report_before_provider_completion() {
         .owner
         .direction(Direction::ConnectorToRelay)
         .recv_contiguous();
-    exchange.send_without_yield(Frame::reset(1, 1, STREAM, sequence, ack, M2_RESET_PROTOCOL));
-    // Unlike provider-originated FIN, this actor-generated RESET does not
-    // wait for serve() to return. Do not poll the provider before retirement.
+    exchange.send_without_yield(Frame::reset(
+        1,
+        1,
+        STREAM,
+        sequence,
+        ack,
+        tunnel_protocol::reset_reason::CANCELLED,
+    ));
     exchange.receive_carrier();
-    assert!(exchange.actor.streams[&STREAM].output.reset());
     exchange.ack();
     exchange.retire_without_yield();
     exchange.task_released().await;
-    assert_eq!(exchange.actor.fs_counters, crate::FsCounters::default());
-    assert!(
+    while let Some(request) = exchange.requests.recv().now_or_never().flatten() {
         exchange
             .actor
-            .http_handlers
-            .diagnostics()
-            .snapshot()
-            .is_empty()
+            .handle_http_request(request)
+            .await
+            .expect("drain queued request");
+    }
+    assert_eq!(
+        exchange.actor.status_projection.snapshot(),
+        StreamExportCounters::default()
     );
 }

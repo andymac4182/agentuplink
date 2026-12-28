@@ -111,6 +111,7 @@ from guard_outcomes import unusable as unusable_outcomes  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 CLIENT = REPO / "crates" / "tunnel-exit-node"
+EXIT_CORE_LIB = REPO / "crates" / "tunnel-exit-core" / "src" / "lib.rs"
 
 MAIN = CLIENT / "src" / "main.rs"
 #: The supervisor loop, with `Cause`, its exit-code table and the reconnect
@@ -347,12 +348,12 @@ CASES: list[Case] = [
         "a transport failure does not print the underlying backend error",
         [
             (
-                LIB,
+                EXIT_CORE_LIB,
                 '    let _ = error;\n    "transport failure".to_owned()',
                 "    error.to_owned()",
             ),
             (
-                LIB,
+                CLIENT_LIB,
                 '            Self::Transport { scope, .. } => format!("{scope} failed"),',
                 '            Self::Transport { scope, detail } => format!("{scope} failed: {detail}"),',
             ),
@@ -664,7 +665,7 @@ CASES: list[Case] = [
         "the relay's identity refusal is a terminal credential error",
         [
             (
-                CLIENT_LIB,
+                EXIT_CORE_LIB,
                 "        && &*frame.reason == CONTROL_IDENTITY_REJECTED_CLOSE_REASON)",
                 '        && &*frame.reason == "defeated")',
             )
@@ -726,7 +727,7 @@ CASES: list[Case] = [
         "a certificate refusal is classified before it is sanitized",
         [
             (
-                LIB,
+                EXIT_CORE_LIB,
                 "    classify_rustls_refusal(rustls_error)\n}",
                 "    let _ = classify_rustls_refusal(rustls_error);\n    None\n}",
             )
@@ -745,7 +746,7 @@ CASES: list[Case] = [
         "only certificate refusals are terminal, not every handshake I/O error",
         [
             (
-                LIB,
+                EXIT_CORE_LIB,
                 "        WsError::Io(error) => error.get_ref()?.downcast_ref::<rustls::Error>()?,",
                 "        WsError::Io(_) => return Some(TlsFailure::Refused(\"over-broad\")),",
             )
@@ -966,7 +967,7 @@ CASES: list[Case] = [
         "a certificate_expired alert is not terminal by itself",
         [
             (
-                LIB,
+                EXIT_CORE_LIB,
                 "            Alert::CertificateExpired => Some(TlsFailure::NotCurrent {\n                scope: DEVICE_CERTIFICATE_NOT_CURRENT_SCOPE,\n                detail:",
                 "            Alert::CertificateExpired => Some(TlsFailure::Refused(\"defeated\")), Alert::Unknown(u8::MAX) => Some(TlsFailure::NotCurrent {\n                scope: DEVICE_CERTIFICATE_NOT_CURRENT_SCOPE,\n                detail:",
             )
@@ -985,7 +986,7 @@ CASES: list[Case] = [
         "a relay certificate that is only out of date is retried",
         [
             (
-                LIB,
+                EXIT_CORE_LIB,
                 "            Cert::Expired | Cert::ExpiredContext { .. } => relay_not_current(",
                 "            Cert::Expired | Cert::ExpiredContext { .. } => refused(",
             )

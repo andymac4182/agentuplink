@@ -11,43 +11,24 @@ use std::{
     error::Error,
     fmt, fs,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
 };
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
-use tunnel_protocol::{
-    HttpWindow,
-    congestion::{MasqueCongestion, TcpCongestion},
+pub use tunnel_exit_core::config::{
+    ConnectionConfig, ConnectionTransport, DeviceAuth, ExportKind, HttpOpenEligibility,
+    LimitsConfig, LocalServiceDescriptor, SessionConfig, SessionConfigError, TcpStartState,
 };
-use tunnel_tcp_start::{Mode, TcpStart};
+#[cfg(test)]
+use tunnel_exit_core::config::{HTTP_OPEN_SMALL_256_STREAMS, HttpOpenProfile};
+use tunnel_protocol::congestion::{MasqueCongestion, TcpCongestion};
+use tunnel_tcp_start::Mode;
 use url::Url;
 
 const MAX_DEVICE_ID_LEN: usize = 128;
 const MAX_EXPORT_NAME_LEN: usize = 128;
-pub(super) const DEFAULT_MAX_STREAMS: usize = 64;
-pub(super) const DEFAULT_QUEUE_FRAMES: usize = 128;
-pub(super) const DEFAULT_QUEUE_BYTES: usize = 8 * 1024 * 1024;
-const DEFAULT_GRANT_TIMEOUT_MS: u64 = 5_000;
 /// Why an fs export is refused off Unix; the same words
 /// `tunnel_fs_host::unsupported_host_reason` uses.
 pub const FS_EXPORT_UNSUPPORTED_ON_THIS_HOST: &str =
     "filesystem exports are unsupported on this host";
-const MAX_GRANT_TIMEOUT_MS: u64 = 5_000;
-
-/// The exit-side HTTP opening profile. `small-256` is deliberately explicit:
-/// an exit configured for it still runs at the ordinary 64-stream ceiling
-/// unless the relay also selects `http-open-256-v1` in WELCOME.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum HttpOpenProfile {
-    #[default]
-    Standard,
-    #[serde(rename = "small-256")]
-    Small256,
-}
-
-pub const HTTP_OPEN_SMALL_256_STREAMS: usize = 256;
-pub const HTTP_OPEN_SMALL_256_QUEUE_FRAMES: usize = 512;
-pub const HTTP_OPEN_SMALL_256_OPEN_ENTRIES: usize = 512;
 
 /// The only edge suffix accepted by the explicit CloudFront compatibility
 /// profile.  A direct profile never infers a classical credential from a
@@ -442,6 +423,46 @@ impl RuntimeConfig {
         resolved
     }
 
+    /// Translate this operator profile into a validated core [`SessionConfig`]
+    /// carrying only protocol-level local service descriptors.
+    #[must_use]
+    pub fn to_session_config(&self) -> SessionConfig {
+        let services = self
+            .exports
+            .iter()
+            .map(|(name, export)| {
+                let http_open_eligibility = if export.kind != ExportKind::HttpForward
+                    || export.mcp.is_some()
+                    || export.acp.is_some()
+                    || export.cua.is_some()
+                    || export.fs.is_some()
+                {
+                    HttpOpenEligibility::Disabled
+                } else if export.proxy.is_some() {
+                    HttpOpenEligibility::FixedPostEnabled
+                } else {
+                    HttpOpenEligibility::General
+                };
+                (
+                    name.clone(),
+                    LocalServiceDescriptor {
+                        kind: export.kind,
+                        device_canary: export.device_canary.clone(),
+                        http_open_eligibility,
+                    },
+                )
+            })
+            .collect();
+        SessionConfig {
+            device_id: self.device_id.clone(),
+            relay_url: self.relay_url.clone(),
+            services,
+            limits: self.limits.clone(),
+            rotation: self.rotation.clone(),
+            connection: self.connection.clone(),
+        }
+    }
+
     /// The local supervisor socket `connect` listens on and `status` and
     /// `doctor` read (M6-06).
     ///
@@ -514,173 +535,6 @@ impl Default for RuntimeConfig {
             supervisor: SupervisorConfig::default(),
             connection: ConnectionConfig::default(),
         }
-    }
-}
-
-/// Where the device proves possession of its private key.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum DeviceAuth {
-    /// In the TLS handshake, as a client certificate.  The relay's own device
-    /// listener requires this.
-    #[default]
-    #[serde(rename = "mtls")]
-    Mtls,
-    /// In the protocol, after the WebSocket upgrade: the device signs the
-    /// relay's single-use challenge.  For a relay behind a TLS-terminating
-    /// proxy, which a client certificate cannot reach.  The TLS handshake
-    /// then presents no client certificate.
-    #[serde(rename = "key-proof")]
-    KeyProof,
-}
-
-/// The physical device-to-relay transport selected by `[connection]`.
-///
-/// WebSockets remain the default and preserve the existing control/data
-/// behavior.  MASQUE is deliberately opt-in so a profile cannot silently
-/// change its socket protocol when a binary is rebuilt with another feature
-/// set.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum ConnectionTransport {
-    /// HTTP/1.1 WebSocket control and data sockets (the default profile).
-    #[default]
-    #[serde(rename = "websocket")]
-    WebSocket,
-    /// MASQUE CONNECT-UDP control and data sockets.
-    #[serde(rename = "masque")]
-    Masque,
-    /// MASQUE over HTTP/2/TCP, also opt-in.
-    #[serde(rename = "masque-h2")]
-    MasqueH2,
-    /// Try MASQUE over HTTP/3/UDP, then HTTP/2/TCP, then WebSockets when a
-    /// MASQUE implementation explicitly reports it is unavailable before
-    /// CONNECT-UDP admission.
-    #[serde(rename = "auto")]
-    Auto,
-}
-
-/// `[connection]`: the device's authentication profile and optional proxy.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ConnectionConfig {
-    /// `"websocket"` (default), `"masque"`, `"masque-h2"`, or `"auto"`
-    /// (the latter three require the non-default `masque` Cargo feature).
-    pub transport: ConnectionTransport,
-    /// How this exit paces HTTP/3 MASQUE uploads to the relay: `"cubic"`
-    /// (default) or the opt-in `"bbr"`.
-    #[serde(skip_serializing_if = "is_cubic")]
-    pub masque_congestion: MasqueCongestion,
-    /// How this exit's operating system paces WebSocket and HTTP/2 uploads to
-    /// the relay: `"system"` (default, whatever the host uses), `"cubic"` or
-    /// the opt-in `"bbr"`. Linux only. A host that does not offer the choice
-    /// keeps its own, and the exit logs that once.
-    #[serde(skip_serializing_if = "is_system_congestion")]
-    pub tcp_congestion: TcpCongestion,
-    /// Act as soon as this host reaches the relay from another address, as
-    /// after a change of Wi-Fi network, instead of waiting for silence.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub follow_network: bool,
-    /// How this exit's TCP sockets to the relay start: `"system"` (default)
-    /// or the opt-in `"until-loss"`, which keeps a socket of a long link on
-    /// Reno until its first confirmed loss. Linux only
-    /// (docs/long-distance-links.md).
-    #[serde(skip_serializing_if = "is_system")]
-    pub tcp_slow_start: Mode,
-    /// The state behind [`Self::tcp_start`]. Never part of a profile document.
-    #[serde(skip)]
-    pub tcp_start_state: TcpStartState,
-    /// `"mtls"` (default) or `"key-proof"`.
-    pub device_auth: DeviceAuth,
-    /// An HTTP proxy to reach the relay through, `http://host:port`.  The
-    /// client sends `CONNECT` and runs TLS to the relay inside the tunnel, so
-    /// the proxy sees only the relay's host name and port.  Proxy
-    /// authentication is not supported, and no environment variable is read:
-    /// the proxy is used only when it is named here.
-    pub proxy: Option<String>,
-}
-
-fn is_cubic(value: &MasqueCongestion) -> bool {
-    *value == MasqueCongestion::Cubic
-}
-
-fn is_system_congestion(value: &TcpCongestion) -> bool {
-    *value == TcpCongestion::System
-}
-
-fn is_system(value: &Mode) -> bool {
-    *value == Mode::System
-}
-
-/// Lets the clones of one profile share one set of counters, so they last
-/// longer than a session. It is not a setting: any two values are equal.
-#[derive(Clone, Debug, Default)]
-pub struct TcpStartState(Arc<OnceLock<TcpStart>>);
-
-impl PartialEq for TcpStartState {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-impl Eq for TcpStartState {}
-
-impl ConnectionConfig {
-    fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-
-    /// What wraps this exit's TCP sockets to the relay. With `"until-loss"`
-    /// the first call checks the system, and later calls on this value and
-    /// its clones return the same [`TcpStart`].
-    #[must_use]
-    pub fn tcp_start(&self) -> TcpStart {
-        match self.tcp_slow_start {
-            Mode::System => TcpStart::default(),
-            mode => {
-                let start = self.tcp_start_state.0.get_or_init(|| TcpStart::new(mode));
-                start.clone()
-            }
-        }
-    }
-
-    /// The counters of [`Self::tcp_start`], or `None` with `"system"`.
-    #[must_use]
-    pub fn tcp_start_counts(&self) -> Option<crate::TcpStartCounts> {
-        let start = self.tcp_start();
-        start.is_configured().then(|| start.snapshot().into())
-    }
-
-    /// The proxy's host and port, when one is configured.
-    ///
-    /// # Errors
-    /// A proxy URL that is not `http://host:port` with nothing else.
-    pub fn proxy_address(&self) -> Result<Option<(String, u16)>, RuntimeConfigError> {
-        let Some(proxy) = &self.proxy else {
-            return Ok(None);
-        };
-        let invalid = || {
-            RuntimeConfigError::Invalid(
-                "connection.proxy must be http://host:port with no credentials, path, query or fragment",
-            )
-        };
-        let url = Url::parse(proxy).map_err(|_| invalid())?;
-        if url.scheme() != "http"
-            || url.username() != ""
-            || url.password().is_some()
-            || !matches!(url.path(), "" | "/")
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err(invalid());
-        }
-        let host = url.host_str().ok_or_else(invalid)?;
-        // `Url` brackets an IPv6 literal; a socket address wants it bare.
-        let host = host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_owned();
-        // `http://host` has an implied port 80, which `port()` hides.
-        let port = url.port_or_known_default().ok_or_else(invalid)?;
-        Ok(Some((host, port)))
     }
 }
 
@@ -1008,149 +862,6 @@ impl Default for ExportConfig {
     }
 }
 
-/// Kind of a local export.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ExportKind {
-    Echo,
-    /// An `http-forward/1` export.  It is admitted only when an in-process
-    /// handler is registered for the same service identifier.
-    #[serde(rename = "http-forward")]
-    HttpForward,
-    /// A filesystem export serving 9P2000.L over one logical stream (M4 gate
-    /// 4).  It is admitted only when an `[exports.<service>.fs]` table names a
-    /// root this connector can open.
-    #[serde(rename = "fs")]
-    Fs,
-}
-
-/// Resource limits enforced before work enters a client queue.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct LimitsConfig {
-    pub max_streams: usize,
-    pub max_queue_frames: usize,
-    pub max_queue_bytes: usize,
-    /// Ceiling offered in HELLO. Both peers must opt in to a larger window.
-    #[serde(skip_serializing_if = "HttpWindow::is_standard")]
-    pub http_window_kib: HttpWindow,
-    /// Opt in to the separately negotiated 32 MiB aggregate HTTP pool.
-    /// Without the peer capability, the existing 20 MiB pool remains active.
-    #[serde(default)]
-    pub http_window_large_pool: bool,
-    /// Explicit owner-local one-RTT HTTP opening profile.
-    #[serde(default)]
-    pub http_open_profile: HttpOpenProfile,
-    /// Offer compressed HTTP body records. On by default, because nothing is
-    /// compressed until the relay and the service also turn it on. Set it to
-    /// false to keep the decompressor out of use on this exit.
-    pub http_body_zstd: bool,
-    /// Offer to keep a permission offer fresh for 30 seconds after a call,
-    /// with one small message a second. On by default, because nothing is
-    /// sent until the relay also turns it on and asks. Set it to false on a
-    /// machine that should not send anything of its own.
-    pub http_open_renew: bool,
-    pub grant_timeout_ms: u64,
-    pub operation_timeout_ms: u64,
-}
-
-impl Default for LimitsConfig {
-    fn default() -> Self {
-        Self {
-            max_streams: DEFAULT_MAX_STREAMS,
-            max_queue_frames: DEFAULT_QUEUE_FRAMES,
-            max_queue_bytes: DEFAULT_QUEUE_BYTES,
-            http_window_kib: HttpWindow::default(),
-            http_window_large_pool: false,
-            http_open_profile: HttpOpenProfile::Standard,
-            http_body_zstd: true,
-            http_open_renew: true,
-            grant_timeout_ms: DEFAULT_GRANT_TIMEOUT_MS,
-            operation_timeout_ms: 30_000,
-        }
-    }
-}
-
-impl LimitsConfig {
-    /// The complete `small-256` profile: the widest windows a relay can
-    /// select.  They are offers, so a relay that keeps the standard ones, or
-    /// is from before them, gets the session it always had.
-    pub(crate) fn distant() -> Self {
-        Self {
-            max_streams: HTTP_OPEN_SMALL_256_STREAMS,
-            max_queue_frames: HTTP_OPEN_SMALL_256_QUEUE_FRAMES,
-            max_queue_bytes: HttpWindow::EXIT_QUEUE_BYTES,
-            http_window_kib: HttpWindow::MiB1,
-            http_window_large_pool: true,
-            http_open_profile: HttpOpenProfile::Small256,
-            ..Self::default()
-        }
-    }
-
-    fn validate(&self) -> Result<(), RuntimeConfigError> {
-        match self.http_open_profile {
-            HttpOpenProfile::Standard => {
-                if self.max_streams == 0 || self.max_streams > DEFAULT_MAX_STREAMS {
-                    return Err(RuntimeConfigError::Invalid(
-                        "limits.max_streams must be between 1 and 64",
-                    ));
-                }
-            }
-            HttpOpenProfile::Small256 => {
-                if self.max_streams != HTTP_OPEN_SMALL_256_STREAMS
-                    || self.max_queue_frames < HTTP_OPEN_SMALL_256_QUEUE_FRAMES
-                {
-                    return Err(RuntimeConfigError::Invalid(
-                        "limits.http_open_profile = small-256 requires limits.max_streams = 256 and limits.max_queue_frames >= 512",
-                    ));
-                }
-                if self.http_window_kib != HttpWindow::MiB1
-                    || !self.http_window_large_pool
-                    || self.max_queue_bytes != HttpWindow::EXIT_QUEUE_BYTES
-                {
-                    return Err(RuntimeConfigError::Invalid(
-                        "limits.http_open_profile = small-256 requires limits.http_window_kib = 1024, limits.http_window_large_pool = true, and limits.max_queue_bytes = 134217728",
-                    ));
-                }
-            }
-        }
-        if self.max_queue_frames == 0 || self.max_queue_frames > 1_024 {
-            return Err(RuntimeConfigError::Invalid(
-                "limits.max_queue_frames must be between 1 and 1024",
-            ));
-        }
-        if self.http_window_kib.is_standard() {
-            if !(256 * 1024..=DEFAULT_QUEUE_BYTES).contains(&self.max_queue_bytes) {
-                return Err(RuntimeConfigError::Invalid(
-                    "limits.max_queue_bytes must be between 262144 and 8388608",
-                ));
-            }
-        } else if self.max_queue_bytes != HttpWindow::EXIT_QUEUE_BYTES
-            || self.max_queue_frames < 128
-        {
-            return Err(RuntimeConfigError::Invalid(
-                "limits.http_window_kib above 128 requires limits.max_queue_bytes = 134217728 and limits.max_queue_frames >= 128",
-            ));
-        }
-        if self.http_window_large_pool && self.http_window_kib.is_standard() {
-            return Err(RuntimeConfigError::Invalid(
-                "limits.http_window_large_pool requires limits.http_window_kib = 512 or 1024",
-            ));
-        }
-        if self.grant_timeout_ms == 0 || self.grant_timeout_ms > MAX_GRANT_TIMEOUT_MS {
-            return Err(RuntimeConfigError::Invalid(
-                "limits.grant_timeout_ms must be between 1 and 5000",
-            ));
-        }
-        if self.operation_timeout_ms == 0 || self.operation_timeout_ms > 300_000 {
-            return Err(RuntimeConfigError::Invalid(
-                "limits.operation_timeout_ms must be between 1 and 300000",
-            ));
-        }
-        Ok(())
-    }
-}
-
 /// Smallest `reconnect.initial_delay_ms`: below this a retry loop against a
 /// relay that refuses at once is a busy loop in all but name.
 pub const MIN_RECONNECT_DELAY_MS: u64 = 100;
@@ -1331,6 +1042,15 @@ pub enum RuntimeConfigError {
     Invalid(&'static str),
 }
 
+impl From<SessionConfigError> for RuntimeConfigError {
+    fn from(error: SessionConfigError) -> Self {
+        match error {
+            SessionConfigError::Rotation(error) => Self::Rotation(error),
+            SessionConfigError::Invalid(message) => Self::Invalid(message),
+        }
+    }
+}
+
 /// A redacted TOML failure suitable for client and embedding diagnostics.
 ///
 /// `toml::de::Error` retains the complete input and its `Display` output can
@@ -1424,6 +1144,7 @@ impl From<std::io::Error> for RuntimeConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tunnel_protocol::HttpWindow;
 
     /// An fs export is valid configuration on a Unix host and a named refusal
     /// everywhere else. Both halves run somewhere in CI: the Unix half on the
@@ -1634,7 +1355,7 @@ device_canary = "fixture-one"
             let connection = parse(connection).expect("the default").connection;
             assert_eq!(connection, ConnectionConfig::default());
             assert!(!connection.tcp_start().is_configured());
-            assert!(connection.tcp_start_state.0.get().is_none());
+            assert!(!connection.tcp_start_state.is_initialized());
             assert_eq!(connection.tcp_start_counts(), None);
             assert_eq!(
                 toml::to_string(&connection).unwrap().find("slow_start"),
@@ -1691,13 +1412,13 @@ device_canary = "fixture-one"
         };
         let clone = connection.clone();
         assert_eq!(connection.tcp_start_counts(), Some(Default::default()));
-        assert!(clone.tcp_start_state.0.get().is_some());
+        assert!(clone.tcp_start_state.is_initialized());
         // Another profile starts from zero.
         let other = ConnectionConfig {
             tcp_start_state: TcpStartState::default(),
             ..connection
         };
-        assert!(other.tcp_start_state.0.get().is_none());
+        assert!(!other.tcp_start_state.is_initialized());
     }
 
     #[test]

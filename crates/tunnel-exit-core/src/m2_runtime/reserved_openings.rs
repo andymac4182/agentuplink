@@ -100,22 +100,20 @@ impl M2Actor {
         if open.operation != HTTP_FORWARD_OPERATION || !self.is_registered_http_open(open) {
             return false;
         }
-        let Some(export) = self.config.exports.get(&open.service_id) else {
+        let Some(export) = self.config.services.get(&open.service_id) else {
             return false;
         };
         // HTTP framing is also used by typed adapters. A proxy hint must
         // never enable this path on an MCP, ACP or computer-control export.
-        if export.mcp.is_some()
-            || export.acp.is_some()
-            || export.cua.is_some()
-            || export.fs.is_some()
-        {
+        if export.http_open_eligibility == crate::HttpOpenEligibility::Disabled {
             return false;
         }
         use tunnel_protocol::http_open::InitialRequest;
         match InitialRequest::from_open(open, self.http_open_profile()) {
             Some(InitialRequest::BodylessRead) => true,
-            Some(InitialRequest::FixedPost(_)) => export.proxy.is_some(),
+            Some(InitialRequest::FixedPost(_)) => {
+                export.http_open_eligibility == crate::HttpOpenEligibility::FixedPostEnabled
+            }
             // An upload streams under a live grant, exactly as it does
             // without an offer, so an in-process handler can also serve it.
             Some(InitialRequest::Upload { .. }) => true,

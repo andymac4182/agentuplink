@@ -1,204 +1,22 @@
-//! Device-side `http-forward/1` exports (implementation gate 3 of
-//! docs/http-forwarding.md).
+//! Device-side `http-forward/1` exports and built-in exporter registry
+//! (implementation gate 3 of docs/http-forwarding.md).
 //!
-//! A connector serves an HTTP export by calling an in-process
-//! [`HttpHandler`]: no local listener, address or socket is involved.  The
-//! export must be both allowlisted in the runtime configuration (`type =
-//! "http-forward"`) and registered with a handler through
-//! [`crate::connect_with_http_handlers`]; the relay's OPEN cannot select
-//! anything else.
-//!
-//! Each admitted stream runs the gate-2 bridge [`tunnel_http_bridge::serve`]
-//! over two handoffs.  `DeviceWriter` and `DeviceReader` carry the
-//! handoff frames to the connector actor, which keeps the logical stream's
-//! sequence, credit and authorization state authoritative: received DATA is
-//! released to the reader (and its WINDOW_UPDATE issued) only when the
-//! handler side takes it, and a write waits in the actor for send credit.
-//! A local RESET sends bounded `RESULT_STATUS` detail on the control socket
-//! before the RESET is queued on the data socket.
+//! Core handler traits, bodies, and bounded diagnostics live in
+//! [`tunnel_exit_core::http_forward`] and are re-exported here for full source
+//! compatibility. This module owns the concrete built-in exporter registry
+//! ([`HttpHandlers`]) for fixed-destination HTTP proxies, MCP, ACP, and
+//! opt-in CUA backends.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::future::Future;
-use std::pin::Pin;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use bytes::Bytes;
-use http::{Request, Response};
-use http_body_util::combinators::BoxBody;
-use tokio::sync::{mpsc, oneshot};
-use tunnel_http_bridge::{
-    BridgeConfig, CarrierClosed, CarrierEvent, CarrierReader, CarrierWriter, ChannelBody,
-    ExchangeReport, Profile, ResetDetail, ResetSignal, reset_reason_for, result_outcome,
+use http::Request;
+use tunnel_http_bridge::{BridgeConfig, ChannelBody};
+
+pub use tunnel_exit_core::http_forward::{
+    DeviceHttpDiagnostics, DeviceHttpExchangeRecord, HttpBody, HttpExport, HttpHandler,
+    HttpHandlerError, HttpHandlerFuture, MAX_DEVICE_HTTP_RECORDS, StreamBodyZstd,
 };
-
-/// A handler response body.
-pub type HttpBody = BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
-/// A handler's future.
-pub type HttpHandlerFuture =
-    Pin<Box<dyn Future<Output = Result<Response<HttpBody>, HttpHandlerError>> + Send>>;
-
-/// A handler failure.  It carries no message: the peer only ever learns a
-/// sanitized code.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub struct HttpHandlerError;
-
-impl std::fmt::Display for HttpHandlerError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("http handler failed")
-    }
-}
-
-impl std::error::Error for HttpHandlerError {}
-
-/// An in-process HTTP handler for one export.
-pub trait HttpHandler: Send + Sync + 'static {
-    fn call(&self, request: Request<ChannelBody>) -> HttpHandlerFuture;
-}
-
-impl<F> HttpHandler for F
-where
-    F: Fn(Request<ChannelBody>) -> HttpHandlerFuture + Send + Sync + 'static,
-{
-    fn call(&self, request: Request<ChannelBody>) -> HttpHandlerFuture {
-        self(request)
-    }
-}
-
-/// One registered export: its profile, bridge limits and handler.
-#[derive(Clone)]
-pub struct HttpExport {
-    pub profile: Arc<Profile>,
-    pub config: BridgeConfig,
-    pub handler: Arc<dyn HttpHandler>,
-}
-
-impl std::fmt::Debug for HttpExport {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("HttpExport")
-            .field("config", &self.config)
-            .finish_non_exhaustive()
-    }
-}
-
-/// The most recent device exchange records retained.
-pub const MAX_DEVICE_HTTP_RECORDS: usize = 64;
-
-/// Payload-free queue high-water marks for one device-side exchange.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct DeviceHttpExchangeRecord {
-    pub stream_id: u64,
-    pub service_id: String,
-    /// Owner→device bytes buffered in the connector actor for the reader.
-    pub receive_buffer_high_water: usize,
-    /// The stream's advertised receive window.
-    pub receive_window: u64,
-    /// Device→owner bytes parked in the actor for send credit.
-    pub parked_bytes_high_water: usize,
-    /// Carrier→bridge request handoff.
-    pub request_handoff_high_water: usize,
-    /// Bridge→carrier response handoff.
-    pub response_handoff_high_water: usize,
-    /// The handler's request body queue.
-    pub request_body_high_water: usize,
-    pub report: Option<ExchangeReport>,
-    /// The filesystem exchange's own payload-free report, for a `fs_9p` stream.
-    ///
-    /// `None` for every HTTP exchange. A filesystem report also reaches the
-    /// actor through its stream-owned completion slot; the two paths share a
-    /// private accounting claim so retirement and late Done count it once.
-    /// This diagnostic copy holds counters and closed labels only.
-    /// Boxed, because it is present on one exchange kind in two and the
-    /// record travels inside `HttpActorRequest::Done`: carrying the counters
-    /// inline widened every variant of that enum by the size of a ledger no
-    /// HTTP exchange has.
-    pub fs: Option<Box<crate::fs_export::FsExchangeReport>>,
-    /// The device record log: request record headers the connector actor
-    /// received in order (after sequence deduplication), BODY octets, and
-    /// whether the ordered request FIN arrived.  Payload-free.
-    pub request_heads: u32,
-    pub request_bodies: u64,
-    pub request_ends: u32,
-    pub request_body_bytes: u64,
-    pub request_fin_received: bool,
-    pub request_framing_invalid: bool,
-    /// The owner sent a control `CANCEL` for this stream.
-    pub cancel_received: bool,
-    /// Whether this stream could carry compressed body records.
-    pub body_zstd: StreamBodyZstd,
-}
-
-/// Whether an HTTP stream may carry compressed body records. Fixed at OPEN.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum StreamBodyZstd {
-    /// The relay did not mark the stream.
-    #[default]
-    Off,
-    /// The session selected the feature and the relay marked the stream.
-    On,
-    /// Marked, but the session never selected the feature.
-    NotSelected,
-    /// Marked with a version this exit does not know.
-    UnknownMarker,
-}
-
-impl StreamBodyZstd {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::On => "on",
-            Self::NotSelected => "marker_not_selected",
-            Self::UnknownMarker => "marker_unknown",
-        }
-    }
-}
-
-/// Shared bounded device diagnostics.
-///
-/// Every clone writes to and samples the same ring.  The session actor
-/// serving these handlers is the only writer there is, but nothing here
-/// depends on that.
-#[derive(Clone, Debug)]
-pub struct DeviceHttpDiagnostics {
-    records: tokio::sync::watch::Sender<VecDeque<Arc<DeviceHttpExchangeRecord>>>,
-}
-
-impl Default for DeviceHttpDiagnostics {
-    fn default() -> Self {
-        Self {
-            records: tokio::sync::watch::Sender::new(VecDeque::new()),
-        }
-    }
-}
-
-impl DeviceHttpDiagnostics {
-    /// Append one record, dropping the oldest past the bound.
-    ///
-    /// The ring changes in place, by a pointer in and at most one out, and a
-    /// reader copies pointers alone while it looks: neither holds the other
-    /// up for a record's length. Rebuilding the ring for every call cost each
-    /// call a clone of all the records before it.
-    pub(crate) fn record(&self, record: DeviceHttpExchangeRecord) {
-        let record = Arc::new(record);
-        let mut dropped = None;
-        // Nobody waits for a change: readers take snapshots.
-        self.records.send_if_modified(|ring| {
-            if ring.len() >= MAX_DEVICE_HTTP_RECORDS {
-                dropped = ring.pop_front();
-            }
-            ring.push_back(record);
-            false
-        });
-        drop(dropped);
-    }
-
-    #[must_use]
-    pub fn snapshot(&self) -> Vec<DeviceHttpExchangeRecord> {
-        let ring = self.records.borrow().clone();
-        ring.iter().map(|record| (**record).clone()).collect()
-    }
-}
 
 /// Read access to the payload-free counters of registered ACP exports.
 #[derive(Clone, Debug, Default)]
@@ -256,13 +74,12 @@ impl McpExportDiagnostics {
 
 /// The handler registry passed to [`crate::connect_with_http_handlers`].
 ///
-/// Deliberately **not** `Clone`.  Its `Drop` ends the protocol sessions its
+/// Deliberately **not** `Clone`. Its `Drop` ends the protocol sessions its
 /// MCP exports still hold, which is a process-wide effect; a second copy
-/// would end every live session as soon as the first one went away.  A
-/// caller that needs the registry's observations after handing it over takes
-/// [`HttpHandlers::diagnostics`] or
-/// [`HttpHandlers::mcp_diagnostics_source`], which are cheap read-only
-/// handles and carry no teardown.
+/// would end every live session as soon as the first one went away. A caller
+/// that needs the registry's observations after handing it over takes
+/// [`HttpHandlers::diagnostics`] or [`HttpHandlers::mcp_diagnostics_source`],
+/// which are cheap read-only handles and carry no teardown.
 #[derive(Debug, Default)]
 pub struct HttpHandlers {
     exports: BTreeMap<String, HttpExport>,
@@ -295,13 +112,6 @@ impl std::fmt::Display for CuaRegistrationError {
 impl std::error::Error for CuaRegistrationError {}
 
 /// Ending the registry ends the protocol sessions it served.
-///
-/// A registered MCP export is also held by [`McpExportDiagnostics`], so the
-/// export's own `Drop` cannot be relied on to run when the connector stops.
-/// This is the connector's explicit teardown: every MCP export ends its open
-/// protocol sessions and kills each session child's process group, so a
-/// session nobody ended cannot outlive the device session it was served on
-/// (M3-04).
 impl Drop for HttpHandlers {
     fn drop(&mut self) {
         for export in self.mcp.values() {
@@ -322,7 +132,7 @@ impl HttpHandlers {
     /// Task row M3-16: end every MCP protocol session held on the export
     /// `service_id` for the consumer whose opaque principal binding is
     /// `binding`, because the relay reported that consumer's authorization
-    /// ended.  Returns how many sessions ended; `0` for an unknown service or
+    /// ended. Returns how many sessions ended; `0` for an unknown service or
     /// a service that is not an MCP export.
     #[must_use]
     pub fn end_principal_sessions(&self, service_id: &str, binding: &str) -> u64 {
@@ -339,9 +149,7 @@ impl HttpHandlers {
         self
     }
 
-    /// Register every configured fixed-destination HTTP proxy export. The
-    /// proxy backend owns the upstream handler; this registry only binds it
-    /// to the configured service identifier in the same way as MCP/ACP/CUA.
+    /// Register every configured fixed-destination HTTP proxy export.
     pub fn with_proxy_exports(
         mut self,
         config: &crate::RuntimeConfig,
@@ -375,14 +183,7 @@ impl HttpHandlers {
     }
 
     /// Register every `[exports.<service>.mcp]` export of a validated
-    /// runtime configuration (M3-02).  Each export carries its selected MCP
-    /// profile's `http-forward/1` policies, so the device validates heads
-    /// against exactly the allowlist the relay enforces, and every request is
-    /// buffered and validated before the stdio child or fixed local server is
-    /// invoked.  A Streamable HTTP export reads its bearer token file here.
-    ///
-    /// # Errors
-    /// The first export configuration rule violated.
+    /// runtime configuration (M3-02).
     pub fn with_mcp_exports(
         mut self,
         config: &crate::RuntimeConfig,
@@ -418,20 +219,6 @@ impl HttpHandlers {
 
     /// Register every `[exports.<service>.acp]` export of a validated runtime
     /// configuration (M8 chunk 3, the bridge half of M8-02).
-    ///
-    /// Each export carries its selected ACP profile's `http-forward/1`
-    /// policies, so the device validates heads against exactly the allowlist
-    /// the relay enforces, and every POST body is buffered and validated
-    /// before the supervised agent is spoken to.  It is the sibling of
-    /// [`HttpHandlers::with_mcp_exports`] and is deliberately shaped the same.
-    ///
-    /// **A handler is registered per service identifier, and an export carries
-    /// either an `mcp` table or an `acp` table.** Configuration validation
-    /// refuses both on one export, so the order the two `with_*_exports` calls
-    /// run in cannot decide which handler a service gets.
-    ///
-    /// # Errors
-    /// The first export configuration rule violated.
     pub fn with_acp_exports(
         mut self,
         config: &crate::RuntimeConfig,
@@ -467,16 +254,6 @@ impl HttpHandlers {
 
     /// Register every `[exports.<service>.cua]` export of a validated runtime
     /// configuration (M5 Lane B).
-    ///
-    /// **Three gates.** A build without the non-default `cua` feature refuses
-    /// any CUA table; a build with it refuses unless `opted_in` is true, which
-    /// the CLI sets only when [`crate::CUA_OPT_IN_ENV`] is `1`. A
-    /// configuration with no CUA table is unaffected either way. The backend
-    /// is not started here: it is started, probed and negotiated on the
-    /// export's first request, and stopped with the registry.
-    ///
-    /// # Errors
-    /// The first gate or configuration rule refused.
     pub fn with_cua_exports(
         mut self,
         config: &crate::RuntimeConfig,
@@ -527,7 +304,7 @@ impl HttpHandlers {
     }
 
     /// A shareable view of every registered ACP export's payload-free
-    /// counters.  It stays valid after the handlers move into
+    /// counters. It stays valid after the handlers move into
     /// [`crate::connect_with_http_handlers`].
     #[must_use]
     pub fn acp_diagnostics_source(&self) -> AcpExportDiagnostics {
@@ -537,9 +314,7 @@ impl HttpHandlers {
     }
 
     /// A shareable view of every registered MCP export's payload-free
-    /// counters (children, sessions, interruptions, cancellation
-    /// notifications; never arguments, environment or bodies).  It stays
-    /// valid after the handlers move into
+    /// counters. It stays valid after the handlers move into
     /// [`crate::connect_with_http_handlers`].
     #[must_use]
     pub fn mcp_diagnostics_source(&self) -> McpExportDiagnostics {
@@ -555,392 +330,83 @@ impl HttpHandlers {
     }
 }
 
-/// One ordered read from the connector actor.
+impl tunnel_exit_core::ServiceRegistry for HttpHandlers {
+    fn http_export(&self, service_id: &str) -> Option<HttpExport> {
+        self.exports.get(service_id).cloned()
+    }
+
+    fn end_principal_sessions(&self, service_id: &str, binding: &str) -> u64 {
+        HttpHandlers::end_principal_sessions(self, service_id, binding)
+    }
+
+    fn diagnostics(&self) -> DeviceHttpDiagnostics {
+        HttpHandlers::diagnostics(self)
+    }
+}
+
+/// Combines caller-supplied [`HttpHandlers`] with any filesystem stream
+/// exporters configured in [`crate::RuntimeConfig`], keeping `HttpHandlers` as
+/// the single teardown owner when the session actor drops this value.
 #[derive(Debug)]
-pub(crate) enum DeviceRead {
-    Data(Vec<u8>),
-    /// The last DATA, with the FIN that was already received behind it.
-    Last(Vec<u8>),
-    Fin,
-    Reset(u16),
-    Closed,
+pub(crate) struct SessionServiceRegistry {
+    http: HttpHandlers,
+    streams: BTreeMap<String, Arc<dyn tunnel_exit_core::StreamExporter>>,
 }
 
-/// Requests an exchange task sends to the connector actor.
-#[derive(Debug)]
-pub(crate) enum HttpActorRequest {
-    Read {
-        stream_id: u64,
-        reply: oneshot::Sender<DeviceRead>,
-    },
-    Write {
-        stream_id: u64,
-        data: Vec<u8>,
-        /// FIN follows these bytes.
-        fin: bool,
-        reply: oneshot::Sender<bool>,
-    },
-    Finish {
-        stream_id: u64,
-        reply: oneshot::Sender<bool>,
-    },
-    Reset {
-        stream_id: u64,
-        reason: u16,
-        outcome: &'static str,
-        code: &'static str,
-        execution: &'static str,
-        reply: oneshot::Sender<bool>,
-    },
-    Done {
-        record: DeviceHttpExchangeRecord,
-        /// FS retirement and late completion share one bounded accounting
-        /// claim. This is private actor state, never public diagnostics.
-        fs_accounted: Option<Arc<std::sync::atomic::AtomicBool>>,
-    },
-}
-
-/// A sink for actor requests (the actor's bounded event channel).
-pub(crate) trait ActorSink: Clone + Send + Sync + 'static {
-    fn send(&self, request: HttpActorRequest) -> impl Future<Output = bool> + Send;
-
-    /// Resolves once the actor's receiving end is gone: no request sent from
-    /// now on, or still queued, will be answered.
-    fn closed(&self) -> impl Future<Output = ()> + Send;
-}
-
-impl ActorSink for mpsc::Sender<HttpActorRequest> {
-    fn send(&self, request: HttpActorRequest) -> impl Future<Output = bool> + Send {
-        let sender = self.clone();
-        async move { sender.send(request).await.is_ok() }
-    }
-
-    fn closed(&self) -> impl Future<Output = ()> + Send {
-        let sender = self.clone();
-        async move { sender.closed().await }
+impl SessionServiceRegistry {
+    pub(crate) fn from_config(config: &crate::RuntimeConfig, http: HttpHandlers) -> Self {
+        let mut streams: BTreeMap<String, Arc<dyn tunnel_exit_core::StreamExporter>> =
+            BTreeMap::new();
+        for (service_id, export) in &config.exports {
+            if export.kind == crate::ExportKind::Fs
+                && let Some(settings) = &export.fs
+            {
+                streams.insert(
+                    service_id.clone(),
+                    Arc::new(crate::fs_export::FsStreamExporter::from_settings(settings)),
+                );
+            }
+        }
+        Self { http, streams }
     }
 }
 
-/// Wait for the actor's reply to one request, or for the actor's receiver to
-/// be gone, whichever comes first (task row M6-C162).
-///
-/// Dropping a tokio mpsc receiver drains its queue, but a `send` that
-/// reserved its slot before the drop and stores its value after the drain
-/// leaves the request -- and the reply sender inside it -- in the channel
-/// until the last sender is dropped. The exchange task's own sink is such a
-/// sender, so an unbounded wait could only end by aborting the task. A reply
-/// sent before the receiver went away is still returned; `None` means none.
-/// The closed signal is polled first so such a reply is taken by the
-/// `try_recv` arm deterministically.
-async fn actor_reply<S: ActorSink, T>(sink: &S, receiver: &mut oneshot::Receiver<T>) -> Option<T> {
-    tokio::select! {
-        biased;
-        () = sink.closed() => receiver.try_recv().ok(),
-        reply = &mut *receiver => reply.ok(),
+impl tunnel_exit_core::ServiceRegistry for SessionServiceRegistry {
+    fn http_export(&self, service_id: &str) -> Option<HttpExport> {
+        self.http.export(service_id).cloned()
     }
-}
 
-/// Writes the bridge's response direction to the connector actor.
-pub(crate) struct DeviceWriter<S> {
-    pub(crate) sink: S,
-    pub(crate) stream_id: u64,
-}
-
-impl<S: ActorSink> DeviceWriter<S> {
-    fn write(
+    fn stream_exporter(
         &self,
-        data: Bytes,
-        fin: bool,
-    ) -> impl Future<Output = Result<(), CarrierClosed>> + Send + use<S> {
-        let sink = self.sink.clone();
-        let stream_id = self.stream_id;
-        async move {
-            let (reply, mut receiver) = oneshot::channel();
-            if !sink
-                .send(HttpActorRequest::Write {
-                    stream_id,
-                    data: tunnel_http_bridge::carrier::into_payload(data),
-                    fin,
-                    reply,
-                })
-                .await
-            {
-                return Err(CarrierClosed);
-            }
-            match actor_reply(&sink, &mut receiver).await {
-                Some(true) => Ok(()),
-                _ => Err(CarrierClosed),
-            }
-        }
-    }
-}
-
-impl<S: ActorSink> CarrierWriter for DeviceWriter<S> {
-    /// A small response is ready as a whole. Its head, body and END then
-    /// take one turn of the actor and one frame. The handoff's credit bounds
-    /// the total below the first window.
-    fn ready_data_limit(&self) -> usize {
-        tunnel_http_bridge::HANDOFF_CAPACITY
+        service_id: &str,
+        operation: &str,
+    ) -> Option<Arc<dyn tunnel_exit_core::StreamExporter>> {
+        self.streams
+            .get(service_id)
+            .filter(|exporter| exporter.operation() == operation)
+            .cloned()
     }
 
-    fn data(&mut self, data: Bytes) -> impl Future<Output = Result<(), CarrierClosed>> + Send {
-        self.write(data, false)
+    fn end_principal_sessions(&self, service_id: &str, binding: &str) -> u64 {
+        self.http.end_principal_sessions(service_id, binding)
     }
 
-    fn last(&mut self, data: Bytes) -> impl Future<Output = Result<(), CarrierClosed>> + Send {
-        self.write(data, true)
-    }
-
-    fn finish(&mut self) -> impl Future<Output = Result<(), CarrierClosed>> + Send {
-        let sink = self.sink.clone();
-        let stream_id = self.stream_id;
-        async move {
-            let (reply, mut receiver) = oneshot::channel();
-            if !sink
-                .send(HttpActorRequest::Finish { stream_id, reply })
-                .await
-            {
-                return Err(CarrierClosed);
-            }
-            match actor_reply(&sink, &mut receiver).await {
-                Some(true) => Ok(()),
-                _ => Err(CarrierClosed),
-            }
-        }
-    }
-
-    fn reset(&mut self, detail: ResetDetail) -> impl Future<Output = ()> + Send {
-        let sink = self.sink.clone();
-        let stream_id = self.stream_id;
-        async move {
-            let (reply, mut receiver) = oneshot::channel();
-            if sink
-                .send(HttpActorRequest::Reset {
-                    stream_id,
-                    reason: reset_reason_for(detail),
-                    outcome: result_outcome(detail),
-                    code: detail.code.as_str(),
-                    execution: detail.execution.as_str(),
-                    reply,
-                })
-                .await
-            {
-                let _ = actor_reply(&sink, &mut receiver).await;
-            }
-        }
-    }
-}
-
-/// Reads the bridge's request direction from the connector actor.
-/// Cancel-safe: an outstanding read survives a dropped `next` future.
-pub(crate) struct DeviceReader<S> {
-    pub(crate) sink: S,
-    pub(crate) stream_id: u64,
-    pub(crate) signal: ResetSignal,
-    pub(crate) pending: Option<oneshot::Receiver<DeviceRead>>,
-    /// The FIN came with the DATA returned before.
-    pub(crate) fin: bool,
-}
-
-impl<S: ActorSink> CarrierReader for DeviceReader<S> {
-    #[allow(clippy::manual_async_fn)]
-    fn next(&mut self) -> impl Future<Output = CarrierEvent> + Send {
-        async move {
-            if std::mem::take(&mut self.fin) {
-                return CarrierEvent::Fin;
-            }
-            loop {
-                if self.pending.is_none() {
-                    let (reply, receiver) = oneshot::channel();
-                    if !self
-                        .sink
-                        .send(HttpActorRequest::Read {
-                            stream_id: self.stream_id,
-                            reply,
-                        })
-                        .await
-                    {
-                        return CarrierEvent::Closed;
-                    }
-                    self.pending = Some(receiver);
-                }
-                let Some(receiver) = self.pending.as_mut() else {
-                    return CarrierEvent::Closed;
-                };
-                let read = actor_reply(&self.sink, receiver)
-                    .await
-                    .unwrap_or(DeviceRead::Closed);
-                self.pending = None;
-                match read {
-                    DeviceRead::Data(data) if data.is_empty() => {}
-                    DeviceRead::Data(data) => return CarrierEvent::Data(Bytes::from(data)),
-                    DeviceRead::Last(data) => {
-                        self.fin = true;
-                        return CarrierEvent::Data(Bytes::from(data));
-                    }
-                    DeviceRead::Fin => return CarrierEvent::Fin,
-                    DeviceRead::Reset(reason) => {
-                        return CarrierEvent::Reset(tunnel_http_bridge::detail_from_reason(reason));
-                    }
-                    DeviceRead::Closed => return CarrierEvent::Closed,
-                }
-            }
-        }
-    }
-
-    fn reset_signal(&self) -> ResetSignal {
-        self.signal.clone()
-    }
-}
-
-#[cfg(test)]
-mod stranded_reply_tests {
-    //! Task row M6-C162: a request stranded behind an actor whose receiver
-    //! is gone must end with the typed closed outcome, not wait forever.
-
-    use std::future::Future;
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use tokio::sync::mpsc;
-    use tunnel_http_bridge::{
-        CarrierClosed, CarrierEvent, CarrierReader, CarrierWriter, reset_signal_pair,
-    };
-
-    use super::{ActorSink, DeviceReader, DeviceWriter, HttpActorRequest};
-
-    /// A real bounded channel whose owner ends inside the send: the send
-    /// reserves its slot, the owner drops its receiver (draining an empty
-    /// queue), and only then is the request stored. This is the exact
-    /// interleaving measured in M6-C158, made deterministic. The request, and
-    /// the reply sender inside it, stays in the channel while this sink lives.
-    #[derive(Clone)]
-    struct StrandingSink {
-        tx: mpsc::Sender<HttpActorRequest>,
-        /// Tells the owner task, which holds the receiver, to end.
-        end_owner: Arc<tokio::sync::Notify>,
-    }
-
-    impl StrandingSink {
-        fn new() -> Self {
-            let (tx, rx) = mpsc::channel(4);
-            let end_owner = Arc::new(tokio::sync::Notify::new());
-            let ended = Arc::clone(&end_owner);
-            tokio::spawn(async move {
-                ended.notified().await;
-                drop(rx);
-            });
-            Self { tx, end_owner }
-        }
-    }
-
-    impl ActorSink for StrandingSink {
-        fn send(&self, request: HttpActorRequest) -> impl Future<Output = bool> + Send {
-            let tx = self.tx.clone();
-            let end_owner = Arc::clone(&self.end_owner);
-            async move {
-                let Ok(permit) = tx.reserve().await else {
-                    return false;
-                };
-                end_owner.notify_one();
-                tx.closed().await;
-                permit.send(request);
-                true
-            }
-        }
-
-        fn closed(&self) -> impl Future<Output = ()> + Send {
-            <mpsc::Sender<HttpActorRequest> as ActorSink>::closed(&self.tx)
-        }
-    }
-
-    const BOUND: Duration = Duration::from_secs(2);
-
-    /// A reply the actor sent before its receiver went away is still
-    /// returned: the reply is sent, then the receiver dropped, then waited on.
-    #[tokio::test]
-    async fn a_reply_sent_before_the_actor_receiver_closed_is_still_returned() {
-        let (sink, actor_rx) = mpsc::channel::<HttpActorRequest>(1);
-        let (reply, mut receiver) = tokio::sync::oneshot::channel();
-        reply.send(true).expect("receiver alive");
-        drop(actor_rx);
-        let outcome = tokio::time::timeout(BOUND, super::actor_reply(&sink, &mut receiver))
-            .await
-            .expect("the reply wait returns once the actor's receiver is gone");
-        assert_eq!(outcome, Some(true));
-    }
-
-    #[tokio::test]
-    async fn a_stranded_write_behind_an_exited_actor_reports_carrier_closed() {
-        let mut writer = DeviceWriter {
-            sink: StrandingSink::new(),
-            stream_id: 1,
-        };
-        let outcome = tokio::time::timeout(BOUND, writer.data(bytes::Bytes::from_static(b"x")))
-            .await
-            .expect(
-                "a write stranded behind an exited actor waited for a reply it could never get",
-            );
-        assert_eq!(outcome, Err(CarrierClosed));
-    }
-
-    #[tokio::test]
-    async fn a_stranded_finish_behind_an_exited_actor_reports_carrier_closed() {
-        let mut writer = DeviceWriter {
-            sink: StrandingSink::new(),
-            stream_id: 1,
-        };
-        let outcome = tokio::time::timeout(BOUND, writer.finish()).await.expect(
-            "a finish stranded behind an exited actor waited for a reply it could never get",
-        );
-        assert_eq!(outcome, Err(CarrierClosed));
-    }
-
-    #[tokio::test]
-    async fn a_stranded_reset_behind_an_exited_actor_returns() {
-        let mut writer = DeviceWriter {
-            sink: StrandingSink::new(),
-            stream_id: 1,
-        };
-        let detail =
-            tunnel_http_bridge::detail_from_reason(tunnel_protocol::reset_reason::CANCELLED);
-        tokio::time::timeout(BOUND, writer.reset(detail))
-            .await
-            .expect(
-                "a reset stranded behind an exited actor waited for a reply it could never get",
-            );
-    }
-
-    #[tokio::test]
-    async fn a_stranded_read_behind_an_exited_actor_reports_closed() {
-        let (_notifier, signal) = reset_signal_pair();
-        let mut reader = DeviceReader {
-            sink: StrandingSink::new(),
-            stream_id: 1,
-            signal,
-            pending: None,
-            fin: false,
-        };
-        let event = tokio::time::timeout(BOUND, reader.next())
-            .await
-            .expect("a read stranded behind an exited actor waited for a reply it could never get");
-        assert!(
-            matches!(event, CarrierEvent::Closed),
-            "a stranded read must report the carrier closed"
-        );
+    fn diagnostics(&self) -> DeviceHttpDiagnostics {
+        self.http.diagnostics()
     }
 }
 
 #[cfg(test)]
 mod proxy_registration_tests {
     use super::HttpHandlers;
+    use crate::config::ExportConfig;
 
     #[test]
     fn registers_a_configured_http_proxy_export() {
         let mut config = crate::RuntimeConfig::default();
         config.exports.insert(
             "44444444-4444-4444-8444-444444444444".to_owned(),
-            crate::ExportConfig {
+            ExportConfig {
                 kind: crate::ExportKind::HttpForward,
                 device_canary: None,
                 mcp: None,
@@ -981,7 +447,7 @@ mod proxy_registration_tests {
             };
             config.exports.insert(
                 (*service).to_owned(),
-                crate::ExportConfig {
+                ExportConfig {
                     kind: crate::ExportKind::HttpForward,
                     device_canary: None,
                     mcp: None,
@@ -1029,7 +495,7 @@ mod proxy_registration_tests {
         let mut config = crate::RuntimeConfig::default();
         config.exports.insert(
             "echo-proxy".to_owned(),
-            crate::ExportConfig {
+            ExportConfig {
                 kind: crate::ExportKind::Echo,
                 device_canary: Some("fixture".to_owned()),
                 mcp: None,

@@ -4105,20 +4105,21 @@ mod tests {
                     opened.await.unwrap().0
                 }
             );
-            let mut exit = crate::ClientWebSocket::from(exit);
             let result =
-                crate::receive_welcome(&mut exit, "hello", &CancellationToken::new()).await;
+                tunnel_exit_core::receive_welcome_stream(exit, "hello", &CancellationToken::new())
+                    .await
+                    .map_err(ClientError::from);
             drop(relay);
             result
         };
         // The control: the same WELCOME of this version is taken.
-        let taken = answer(welcome(crate::PROTOCOL_MAJOR)).await;
+        let taken = answer(welcome(tunnel_exit_core::PROTOCOL_MAJOR)).await;
         assert!(taken.is_ok(), "{taken:?}");
 
         let mut unattended = policy(1_000, 60_000, 0);
         unattended.tolerance.resilience = Resilience::Unattended;
         let now = tokio::time::Instant::now();
-        for refusal in [welcome(crate::PROTOCOL_MAJOR + 1), close] {
+        for refusal in [welcome(tunnel_exit_core::PROTOCOL_MAJOR + 1), close] {
             let error = answer(refusal).await.expect_err("another version");
             let error = SupervisorError::from_client(error);
             assert_eq!(error.cause, Cause::ProtocolUnsupported);

@@ -75,10 +75,12 @@ fn http_open_fixed_post_requires_a_configured_proxy_and_a_matched_session() {
     actor.http_open_uploads = true;
     assert!(actor.http_open_eligible(&upload));
     actor.http_open_uploads = false;
-    actor.config.exports.get_mut("http-svc").unwrap().proxy = Some(crate::HttpProxyConfig {
-        upstream: "http://127.0.0.1:1234".to_owned(),
-        ..Default::default()
-    });
+    actor
+        .config
+        .services
+        .get_mut("http-svc")
+        .unwrap()
+        .http_open_eligibility = crate::HttpOpenEligibility::FixedPostEnabled;
     assert!(actor.http_open_eligible(&open));
     actor.http_open_256_enabled = false;
     assert!(!actor.http_open_eligible(&open));
@@ -96,10 +98,12 @@ async fn a_whole_granted_upload_waits_for_its_open_and_confirmation() {
         let (mut actor, key, mut carrier, mut control) =
             test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
         register_http_test_export(&mut actor);
-        actor.config.exports.get_mut("http-svc").unwrap().proxy = Some(crate::HttpProxyConfig {
-            upstream: "http://127.0.0.1:1234".to_owned(),
-            ..Default::default()
-        });
+        actor
+            .config
+            .services
+            .get_mut("http-svc")
+            .unwrap()
+            .http_open_eligibility = crate::HttpOpenEligibility::FixedPostEnabled;
         actor.config.limits.max_queue_bytes = HttpWindow::EXIT_QUEUE_BYTES;
         actor.data_budget = Arc::new(QueueBudget::new(HttpWindow::EXIT_QUEUE_BYTES));
         actor.http_open_enabled = true;

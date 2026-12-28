@@ -481,7 +481,7 @@ async fn installed_warming_candidate_expiring_before_quiesce_waits_for_abort() {
 
 #[test]
 fn hello_offers_warming() {
-    let ControlMessage::Hello(hello) = m2_hello(&RuntimeConfig::default()) else {
+    let ControlMessage::Hello(hello) = m2_hello(&SessionConfig::default()) else {
         panic!("m2_hello builds a HELLO");
     };
     assert!(
