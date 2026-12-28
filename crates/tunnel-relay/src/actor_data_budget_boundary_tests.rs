@@ -2087,68 +2087,103 @@ async fn peer_reset_reply_retains_its_own_reason_in_addition_to_the_received_one
 
 #[tokio::test]
 async fn deferred_peer_reset_keeps_its_reserved_capacity_after_the_writer_drains() {
-    let mut fixture = HttpFixture::new(0).await;
-    let registration = fixture.admit_http(0).await;
-    fixture.registrations.push(registration);
-    let budget = fixture.actor.sessions[&fixture.key.scope()]
-        .queue_budget
-        .clone();
-    let held = budget.data_limit() - budget.used();
-    assert!(budget.reserve_data(held));
-    fixture.fill_data_writer();
-    fixture
-        .inbound(Frame::reset(
-            EPOCH,
-            GENERATION,
-            1,
-            1,
-            0,
-            reset_reason::CANCELLED,
-        ))
-        .await;
-    assert!(fixture.drain_data().is_empty());
-    assert!(fixture.stream(1).terminal_fin_failure);
-    assert_eq!(
-        fixture.stream(1).budget_bytes,
-        2,
-        "only the received reason"
-    );
-    assert_eq!(budget.used(), budget.data_limit() + 2);
+    use super::Terminal;
 
-    // The first pass pays the ACK. The second retries the RESET even
-    // though the unrelated DATA charge has not moved.
-    fixture.maintain_http().await;
-    fixture.maintain_http().await;
-    fixture.maintain_http().await;
-    let frames = fixture.drain_data();
-    assert_eq!(frames.len(), 2);
-    assert_eq!((frames[0].kind, frames[0].ack), (FrameKind::Ack, 1));
-    let reset = &frames[1];
-    assert_eq!(
-        (reset.kind, reset.sequence, reset.ack),
-        (FrameKind::Reset, 1, 1)
-    );
-    assert_eq!(reset.reset_reason().unwrap(), Some(reset_reason::CANCELLED));
-    assert!(fixture.stream(1).pending_terminal.is_none());
-    assert!(!fixture.stream(1).terminal_fin_failure);
-    assert_eq!(budget.used(), budget.data_limit() + 4);
-    fixture.inbound(Frame::ack(EPOCH, GENERATION, 1, 1)).await;
-    assert!(matches!(
-        fixture.drain_control().as_slice(),
-        [ControlMessage::StreamForget(forget)] if forget.stream_id == 1
-    ));
-    assert!(
-        !fixture.actor.sessions[&fixture.key.scope()]
-            .streams
-            .contains_key(&1)
-    );
-    assert_eq!(
-        budget.used(),
-        budget.data_limit(),
-        "only sibling DATA remains"
-    );
-    budget.release(held);
-    assert_eq!(budget.used(), 0);
+    for pending in [
+        None,
+        Some(Terminal::Fin),
+        Some(Terminal::Reset(reset_reason::ADAPTER_FAILURE)),
+    ] {
+        let mut fixture = HttpFixture::new(0).await;
+        let registration = fixture.admit_http(0).await;
+        fixture.registrations.push(registration);
+        let budget = fixture.actor.sessions[&fixture.key.scope()]
+            .queue_budget
+            .clone();
+        let held = budget.data_limit() - budget.used();
+        assert!(budget.reserve_data(held));
+        fixture.fill_data_writer();
+        let operation = fixture.registration(1).base.operation_id.clone();
+        let reason = match pending {
+            None => reset_reason::CANCELLED,
+            Some(Terminal::Fin) => {
+                assert!(
+                    !fixture
+                        .actor
+                        .finish_http_stream(&fixture.key, 1, &operation)
+                );
+                reset_reason::CANCELLED
+            }
+            Some(Terminal::Reset(reason)) => {
+                assert!(
+                    fixture
+                        .actor
+                        .reset_http_stream(&fixture.key, 1, &operation, reason)
+                        .accepted
+                );
+                reason
+            }
+        };
+        assert_eq!(fixture.stream(1).pending_terminal, pending);
+        fixture
+            .inbound(Frame::reset(
+                EPOCH,
+                GENERATION,
+                1,
+                1,
+                0,
+                reset_reason::CANCELLED,
+            ))
+            .await;
+        assert!(fixture.drain_data().is_empty());
+        assert!(fixture.stream(1).terminal_fin_failure);
+        assert_eq!(
+            fixture.stream(1).pending_terminal,
+            Some(Terminal::Reset(reason))
+        );
+        assert_eq!(
+            fixture.stream(1).budget_bytes,
+            2,
+            "only the received reason"
+        );
+        assert_eq!(budget.used(), budget.data_limit() + 2);
+
+        // The first pass pays the ACK. The second retries the RESET even
+        // though the unrelated DATA charge has not moved. A third pass must
+        // not queue another terminal.
+        fixture.maintain_http().await;
+        fixture.maintain_http().await;
+        fixture.maintain_http().await;
+        let frames = fixture.drain_data();
+        assert_eq!(frames.len(), 2);
+        assert_eq!((frames[0].kind, frames[0].ack), (FrameKind::Ack, 1));
+        let reset = &frames[1];
+        assert_eq!(
+            (reset.kind, reset.sequence, reset.ack),
+            (FrameKind::Reset, 1, 1)
+        );
+        assert_eq!(reset.reset_reason().unwrap(), Some(reason));
+        assert!(fixture.stream(1).pending_terminal.is_none());
+        assert!(!fixture.stream(1).terminal_fin_failure);
+        assert_eq!(budget.used(), budget.data_limit() + 4);
+        fixture.inbound(Frame::ack(EPOCH, GENERATION, 1, 1)).await;
+        assert!(matches!(
+            fixture.drain_control().as_slice(),
+            [ControlMessage::StreamForget(forget)] if forget.stream_id == 1
+        ));
+        assert!(
+            !fixture.actor.sessions[&fixture.key.scope()]
+                .streams
+                .contains_key(&1)
+        );
+        assert_eq!(
+            budget.used(),
+            budget.data_limit(),
+            "only sibling DATA remains"
+        );
+        budget.release(held);
+        assert_eq!(budget.used(), 0);
+    }
 }
 
 #[tokio::test]

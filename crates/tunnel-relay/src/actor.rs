@@ -13855,7 +13855,18 @@ impl RelayActor {
                 return true;
             }
             if let Some(stream) = session.streams.get_mut(&stream_id) {
-                stream.pending_terminal.get_or_insert(terminal);
+                // A peer RESET discards the parked upload. A request FIN
+                // still waiting behind it cannot complete that upload or
+                // draw on the reserved capacity for a RESET reply. Keep
+                // any RESET reason already owed and never rewrite the wire.
+                if stream.http.is_some()
+                    && stream.pending_terminal == Some(Terminal::Fin)
+                    && matches!(terminal, Terminal::Reset(_))
+                {
+                    stream.pending_terminal = Some(terminal);
+                } else {
+                    stream.pending_terminal.get_or_insert(terminal);
+                }
             }
             frozen || session.active_disconnect_pending()
         };
