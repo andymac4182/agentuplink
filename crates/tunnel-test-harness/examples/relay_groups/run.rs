@@ -20,13 +20,17 @@ use super::{
 
 pub type Outcome<T = ()> = Result<T, String>;
 
+#[path = "shard.rs"]
+pub(super) mod shard;
+
 const USAGE: &str = "relay_groups [--groups 1] [--relays 3] [--exits 100 (in each group)] \
 [--rps 0 (in all)] [--seconds 60 (at least 2)] [--transport websocket|masque|masque-h2] \
 [--placement any|same|fixed|direct (with processes)] [--stop none|term|kill|redis|pause:MILLISECONDS|script (steps on stdin)] [--connect-rate 100] \
 [--processes 0 (that hold the exits; 0 is this one)] [--shares 1,1,1 (of the exits, for each relay)] \
 [--patience 15 (seconds until a caller leaves)] [--samples FILE] [--witness FILE] [--held 0 (exits that connect only by a step)] [--redis-ports 0,0,0 (a way to Redis for each relay)] \
 [--peer-network loopback|linked (over scripts/relay-link.c)] [--relay-settings TOML] [--cluster-settings TOML] [--ready-seconds 90] \
-[--binaries target/release] [--directory NEW_DIRECTORY]";
+[--binaries target/release] [--directory NEW_DIRECTORY] \
+[--shard-samples true --seconds N --target-exits-per-host 20000 --target-rps-per-host 1000]";
 
 pub struct Options {
     pub groups: usize,
@@ -54,16 +58,21 @@ pub struct Options {
     pub ready_seconds: u64,
     pub binaries: PathBuf,
     pub directory: Option<PathBuf>,
+    shard: Option<shard::Config>,
 }
 
 impl Options {
     fn read() -> Outcome<Self> {
+        Self::parse(std::env::args().skip(1))
+    }
+
+    fn parse(mut arguments: impl Iterator<Item = String>) -> Outcome<Self> {
         let mut given = BTreeMap::new();
-        let mut arguments = std::env::args().skip(1);
         while let Some(flag) = arguments.next() {
             let value = arguments.next().ok_or(USAGE)?;
             given.insert(flag, value);
         }
+        let shard = shard::Config::take(&mut given)?;
         let mut take =
             |flag: &str, usual: &str| given.remove(flag).unwrap_or_else(|| usual.to_owned());
         let number = |text: String| text.parse::<usize>().map_err(|_| USAGE.to_owned());
@@ -75,6 +84,7 @@ impl Options {
             .split(',')
             .map(|it| it.parse().map_err(|_| USAGE));
         let options = Self {
+            shard,
             groups: number(take("--groups", "1"))?,
             relays,
             processes: number(take("--processes", "0"))?,
@@ -115,6 +125,9 @@ impl Options {
             && options.seconds >= 2
             && (options.placement != Placement::Direct || options.processes > 0)
         {
+            if let Some(config) = &options.shard {
+                config.validate(&options)?;
+            }
             Ok(options)
         } else {
             Err(USAGE.to_owned())
@@ -422,9 +435,13 @@ pub async fn run() -> Outcome {
         return Ok(());
     }
 
+    let trial = options
+        .shard
+        .as_ref()
+        .map(|config| config.trial(&options, start));
     let served = Arc::default();
     let witness = Witness::to(&options.witness)?;
-    let origin = load::origin(served, witness.clone(), 0).await?;
+    let origin = load::origin_with_trial(served, witness.clone(), 0, trial.clone()).await?;
     let mut all_targets = Vec::new();
     let mut all_exits = Vec::new();
     for group in &groups {
@@ -532,7 +549,11 @@ pub async fn run() -> Outcome {
     } else {
         (options.rps / 10).max(options.groups * options.relays)
     };
-    let waiting: Arc<load::Waiting> = Arc::default();
+    let waiting = Arc::new(load::Waiting::new(trial.clone()));
+    if let Some(trial) = &trial {
+        trial.begin(&options, callers)?;
+    }
+    let exits_running = running.len();
     for n in 0..callers {
         let index = n % options.groups;
         let group = &groups[index];
@@ -553,6 +574,25 @@ pub async fn run() -> Outcome {
             waiting: waiting.clone(),
         };
         running.push(tokio::spawn(caller.run(stop.clone())));
+    }
+    if let Some(trial) = trial {
+        // Stop offering at the exact cutoff, but keep the exits up until
+        // callers have accounted for their outstanding requests.
+        let result = shard::measure(
+            &options,
+            &groups[0],
+            &all_exits[0],
+            trial,
+            running.split_off(exits_running),
+        )
+        .await;
+        stop.cancel();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(20),
+            futures_util::future::join_all(running),
+        )
+        .await;
+        return result;
     }
     sleep(Duration::from_secs(3)).await;
     let steady = now();

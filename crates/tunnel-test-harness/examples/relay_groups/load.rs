@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     exits::{Exit, Targets},
-    run::Outcome,
+    run::{Outcome, shard::Trial},
     script::Witness,
 };
 
@@ -49,6 +49,15 @@ pub struct Sample {
 /// Answers every request with its own path.  The witness hears of each under
 /// `name`.
 pub async fn origin(served: Arc<AtomicU64>, witness: Witness, name: u64) -> Outcome<u16> {
+    origin_with_trial(served, witness, name, None).await
+}
+
+pub async fn origin_with_trial(
+    served: Arc<AtomicU64>,
+    witness: Witness,
+    name: u64,
+    trial: Option<Arc<Trial>>,
+) -> Outcome<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|error| error.to_string())?;
@@ -63,7 +72,7 @@ pub async fn origin(served: Arc<AtomicU64>, witness: Witness, name: u64) -> Outc
                 continue;
             };
             let _ = stream.set_nodelay(true);
-            let (served, witness) = (served.clone(), witness.clone());
+            let (served, witness, trial) = (served.clone(), witness.clone(), trial.clone());
             tokio::spawn(async move {
                 let mut head = Vec::new();
                 let mut buffer = [0; 4_096];
@@ -79,6 +88,9 @@ pub async fn origin(served: Arc<AtomicU64>, witness: Witness, name: u64) -> Outc
                     let path = line.split(' ').nth(1).unwrap_or("/").to_owned();
                     head.drain(..end + 4);
                     served.fetch_add(1, Relaxed);
+                    if let Some(trial) = &trial {
+                        trial.receipt(&path);
+                    }
                     witness.say(|| json!(["served", path, name]));
                     let length = path.len();
                     let answer = format!(
@@ -104,9 +116,17 @@ pub const MOST_WAITING: usize = 8_192;
 pub struct Waiting {
     now: AtomicUsize,
     pub most: AtomicUsize,
+    trial: Option<Arc<Trial>>,
 }
 
 impl Waiting {
+    pub fn new(trial: Option<Arc<Trial>>) -> Self {
+        Self {
+            trial,
+            ..Self::default()
+        }
+    }
+
     fn begin(self: &Arc<Self>) -> Option<OneWaiting> {
         // The guard gives the place back, also when there was none.
         let place = OneWaiting(self.clone());
@@ -148,6 +168,14 @@ pub struct Caller {
 type Sender = hyper::client::conn::http1::SendRequest<Empty<Bytes>>;
 
 impl Caller {
+    fn record(&self, number: u64, sample: Sample) {
+        if let Some(trial) = &self.waiting.trial {
+            trial.finish(number, &sample);
+        } else {
+            let _ = self.samples.send(sample);
+        }
+    }
+
     async fn connect(&self, relay: usize) -> Option<Sender> {
         let open = async {
             let stream = TcpStream::connect(self.consumers[relay]).await.ok()?;
@@ -201,18 +229,32 @@ impl Caller {
                 .find(|(at, sender)| *at == relay && !sender.is_closed());
             number += 1;
             let offered_at = caller.now();
+            // Register the offer before admission. The trial's number is
+            // unique across callers, including warmup and unsent requests.
+            let number = match &caller.waiting.trial {
+                None => number,
+                Some(trial) => {
+                    let Some(id) = trial.offer(relay, seed) else {
+                        break;
+                    };
+                    id
+                }
+            };
             let Some(place) = caller.waiting.begin() else {
-                let _ = caller.samples.send(Sample {
-                    group: caller.group,
-                    relay,
-                    exit: usize::MAX,
-                    offered_at,
-                    at: offered_at,
-                    micros: 0,
-                    status: 0,
-                    refusal: "not sent, too many wait".to_owned(),
-                    path: String::new(),
-                });
+                caller.record(
+                    number,
+                    Sample {
+                        group: caller.group,
+                        relay,
+                        exit: usize::MAX,
+                        offered_at,
+                        at: offered_at,
+                        micros: 0,
+                        status: 0,
+                        refusal: "not sent, too many wait".to_owned(),
+                        path: String::new(),
+                    },
+                );
                 continue;
             };
             let (caller, idle) = (caller.clone(), idle.clone());
@@ -248,22 +290,33 @@ impl Caller {
         let (status, refusal) = match &mut connection {
             None => (0, "not connected".to_owned()),
             Some(sender) => {
+                let started = self.waiting.trial.as_ref().map(|_| Instant::now());
                 let asked = timeout(self.patience, self.ask(sender, exit, &path));
-                let answer = asked.await.ok().flatten();
-                answer.unwrap_or((0, "no answer".to_owned()))
+                match asked.await {
+                    // A ready future can win the poll that notices expiry.
+                    _ if started.is_some_and(|at| at.elapsed() >= self.patience) => {
+                        (0, "expired".to_owned())
+                    }
+                    Ok(Some(answer)) => answer,
+                    Err(_) if self.waiting.trial.is_some() => (0, "expired".to_owned()),
+                    _ => (0, "no answer".to_owned()),
+                }
             }
         };
-        let _ = self.samples.send(Sample {
-            group: self.group,
-            relay,
-            exit: place,
-            offered_at,
-            at: self.now(),
-            micros: u64::try_from(began.elapsed().as_micros()).unwrap_or(0),
-            status,
-            refusal,
-            path,
-        });
+        self.record(
+            number,
+            Sample {
+                group: self.group,
+                relay,
+                exit: place,
+                offered_at,
+                at: self.now(),
+                micros: u64::try_from(began.elapsed().as_micros()).unwrap_or(0),
+                status,
+                refusal,
+                path,
+            },
+        );
         connection.filter(|_| status != 0)
     }
 

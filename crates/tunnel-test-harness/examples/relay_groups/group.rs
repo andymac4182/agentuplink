@@ -30,6 +30,7 @@ const FIRST_PORT: u16 = 10_000;
 /// Enough for the 32 relays a cluster may have.
 const PORTS_OF_A_GROUP: u16 = 200;
 const CALLER: &str = "relay-groups-caller";
+pub(super) const CALLER_TTL: Duration = Duration::from_secs(3_600);
 
 pub struct Relay {
     pub name: String,
@@ -188,7 +189,7 @@ impl Group {
             .issue_with(
                 CALLER,
                 tunnel_test_harness::OidcTokenOptions {
-                    expires_in: Duration::from_secs(3_600),
+                    expires_in: CALLER_TTL,
                     scope: Some("http:invoke".to_owned()),
                     tenant_id: Some(tenant),
                     ..Default::default()
@@ -714,8 +715,8 @@ pub async fn wait_for_port(address: SocketAddr) -> Outcome {
     Ok(())
 }
 
-/// A relay's metrics, by series with its labels.
-pub async fn metrics(relay: &Relay) -> Option<Vec<(String, f64)>> {
+/// The shard sampler also checks HTTP framing and exact integer gauges.
+pub(super) async fn metrics_response(relay: &Relay) -> Option<String> {
     let read = async {
         let mut stream = TcpStream::connect(relay.metrics).await.ok()?;
         stream
@@ -724,14 +725,20 @@ pub async fn metrics(relay: &Relay) -> Option<Vec<(String, f64)>> {
             .ok()?;
         let mut answer = String::new();
         stream.read_to_string(&mut answer).await.ok()?;
-        let series = answer.lines().filter(|line| !line.starts_with('#'));
-        let series = series.filter_map(|line| {
-            let (name, value) = line.rsplit_once(' ')?;
-            Some((name.to_owned(), value.trim().parse().ok()?))
-        });
-        Some(series.collect())
+        Some(answer)
     };
     timeout(Duration::from_secs(3), read).await.ok().flatten()
+}
+
+/// A relay's metrics, by series with its labels.
+pub async fn metrics(relay: &Relay) -> Option<Vec<(String, f64)>> {
+    let answer = metrics_response(relay).await?;
+    let series = answer.lines().filter(|line| !line.starts_with('#'));
+    let series = series.filter_map(|line| {
+        let (name, value) = line.rsplit_once(' ')?;
+        Some((name.to_owned(), value.trim().parse().ok()?))
+    });
+    Some(series.collect())
 }
 
 pub fn value(metrics: &[(String, f64)], name: &str) -> f64 {
