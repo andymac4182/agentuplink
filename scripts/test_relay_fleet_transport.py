@@ -80,9 +80,8 @@ class TransportChanges(unittest.TestCase):
         self.output = stdout
         self.first = self.clock_ns() + round(self.warmup * 1_000_000_000)
         self.index = 0
-        self.caller = Mock()
-        self.caller.poll.return_value = None
-        self.caller.wait.side_effect = self.finish_calls
+        self.caller = SimpleNamespace(returncode=None, poll=lambda: self.caller.returncode,
+                                      wait=Mock(side_effect=self.finish_calls), kill=Mock())
         return self.caller
 
     def sleep(self, duration):
@@ -138,8 +137,10 @@ class TransportChanges(unittest.TestCase):
     def finish_calls(self, *, timeout):
         self.assertGreater(timeout, 0)
         self.assertLessEqual(timeout, 31)
+        if self.finished:
+            return self.status
         if self.caller.kill.called:
-            self.caller.poll.return_value = -signal.SIGKILL
+            self.caller.returncode = -signal.SIGKILL
             return -signal.SIGKILL
         self.assertEqual(len(self.signals), 21)
         self.advance(max(0, (self.first + 1_000_000_000 - self.clock_ns()) / 1_000_000_000))
@@ -147,7 +148,7 @@ class TransportChanges(unittest.TestCase):
         self.finished = True
         self.output.write((json.dumps(self.result) + "\n").encode())
         self.output.flush()
-        self.caller.poll.return_value = self.status
+        self.caller.returncode = self.status
         return self.status
 
     def test_requires_every_confirmation_in_order(self):
@@ -300,12 +301,57 @@ class TransportChanges(unittest.TestCase):
     def test_caller_exit_before_last_confirmation_rejects_even_successful_exit(self):
         def reply(mode):
             if len(self.measured) == 21:
-                self.caller.poll.return_value = 0
+                self.caller.returncode = 0
             return ack(mode)
 
         self.reply = reply
         self.reject_traffic("Calls ended")
         self.assertEqual(len(self.signals), 21)
+
+    def exit_after_last_confirmation(self, last):
+        """Confirm at 1.997 s. Flush the last reply and exit before the next poll."""
+        progress = self.progress
+        self.progress = lambda i, start, end: last if i == 499 else progress(i, start, end)
+
+        def finish():
+            self.assertEqual(self.fleet.transport.offset, self.log.stat().st_size)
+            self.assertEqual(self.index, 500)
+            self.finish_calls(timeout=1)
+
+        def reply(mode):
+            if len(self.signals) == 21:
+                self.advance(1.997 - self.now)
+                self.on_sleep = finish
+            return ack(mode)
+
+        self.reply = reply
+
+    def test_clean_exit_after_last_confirmation_can_leave_the_fresh_call_buffered(self):
+        self.exit_after_last_confirmation("call 499 1998000000 1998500000\n")
+        self.fleet.start_relay()
+        self.fleet.change_transport("maintenance")
+        self.assertIsNone(self.on_sleep)
+        self.assertEqual(self.signals[-1], (signal.SIGHUP, "maintenance", True))
+        self.assertEqual(self.fleet.report.call_args.kwargs["overlap"][-1]["confirmed_ns"], 1_997_000_000)
+        self.caller.kill.assert_not_called()
+
+    def test_clean_exit_cannot_replace_a_new_dispatch_with_a_late_answer(self):
+        self.exit_after_last_confirmation("call 499 1997000000 1998500000\n")
+        self.reject_traffic("fresh")
+
+    def test_failed_exit_after_last_confirmation_rejects_even_buffered_success(self):
+        self.status = 1
+        self.exit_after_last_confirmation("call 499 1998000000 1998500000\n")
+        self.reject_traffic("Calls ended|caller failed")
+
+    def test_clean_exit_with_buffered_progress_before_another_signal_is_fatal(self):
+        def reply(mode):
+            self.on_sleep = lambda: setattr(self.caller, "returncode", 0)
+            return ack(mode)
+
+        self.reply = reply
+        self.reject_traffic("Calls ended")
+        self.assertEqual(len(self.signals), 1)
 
     def test_slow_changes_do_not_extend_the_measured_window(self):
         self.switch_time = 0.09

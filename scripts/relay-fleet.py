@@ -258,12 +258,21 @@ class SwitchTraffic:
         self.answers[index] = (start, end)
         return start
 
-    def wait_for_call(self, calls, after, deadline):
+    def wait_for_call(self, calls, after, deadline, *, final=False):
         # An answer from a request already in flight at the last confirmation
         # cannot demonstrate that a new request ran on the resulting setting.
-        while time.monotonic() < deadline:
-            if calls.poll() is not None:
+        while True:
+            status = calls.poll()
+            if status is not None:
+                # Only after the last confirmation can a finished caller
+                # suffice. Its on-time reply may have arrived between polls.
+                if final and status == 0:
+                    self.drain()
+                    if any(start > after for start, _ in self.answers.values()):
+                        return
                 raise SystemExit("Calls ended before fresh switch traffic")
+            if time.monotonic() >= deadline:
+                raise SystemExit("Timeout waiting for a fresh successful switch call")
             line = self.stream.readline(128)
             if line.endswith(b"\n"):
                 if self.record(line) > after:
@@ -273,14 +282,17 @@ class SwitchTraffic:
             else:
                 self.stream.seek(-len(line), os.SEEK_CUR)
                 time.sleep(max(0, min(SWITCH_POLL, deadline - time.monotonic())))
-        raise SystemExit("Timeout waiting for a fresh successful switch call")
+
+    def drain(self):
+        """Consume the completed worker's records, leaving the summary unread."""
+        while (line := self.stream.readline(128)).startswith(b"call "):
+            self.record(line)
+        self.stream.seek(-len(line), os.SEEK_CUR)
 
     def finish(self, windows):
         # Workers can finish out of order. Include all completed observations
         # before checking for a distinct call intersecting each measured switch.
-        while (line := self.stream.readline(128)).startswith(b"call "):
-            self.record(line)
-        self.stream.seek(-len(line), os.SEEK_CUR)
+        self.drain()
         summary = self.stream.readline(1 << 20)
         if not summary.endswith(b"\n") or self.stream.read(1):
             raise SystemExit("Incomplete or oversized switch call summary")
@@ -723,7 +735,8 @@ class Fleet:
             self.transport.expect([mode], self.relay, calls=calls, until=until)
             confirmed = switch_time_ns()
             windows.append((sent, confirmed))
-            traffic.wait_for_call(calls, confirmed, min(until, time.monotonic() + TRANSPORT_TIMEOUT))
+            traffic.wait_for_call(calls, confirmed, min(until, time.monotonic() + TRANSPORT_TIMEOUT),
+                                  final=index == len(requested))
         try:
             # Permit the last requests to drain under the caller's 30 s timeout.
             status = calls.wait(timeout=max(0, until - time.monotonic()) + 30)
