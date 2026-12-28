@@ -207,10 +207,53 @@ versions as the previous offline run.
   was delivered when the prior signal mask was restored. These failure paths
   used simulated children, with no live services or network sockets.
 
+### Witness response ordering and caller deadline
+
+On `3a320c19` a 502 could pass if the deliberate origin close happened
+during shutdown. The final close flag did not establish its order relative
+to the caller's response headers. Two four-second supervisor reads also
+let stream 17's exchange pass 13 seconds after caller completion.
+
+At `f517c361`, including `1da52f95`, all 62 offline checks passed on
+macOS 27.0 arm64 with Node 26.15.1 and Python 3.14.5. Run the
+[offline commands](#offline-smoke-checks) above plus the two commands
+below for 33 wrapper tests, seven Node tests, 22 receipt, planning and
+supervisor tests, and the JavaScript syntax checks.
+
+```sh
+node --check scripts/http-load-origin.cjs
+python3 -B -m unittest scripts.test_http_load.Plans.test_supervisor_status_counters_are_validated_before_subtraction
+```
+
+The [Node tests](../scripts/test-http-interruption-controls.cjs) feed
+in-memory byte streams through both HTTP parsers, the real upload validator
+and the caller's error classifier. The last upload byte arrives at 616 ms
+on a virtual clock. The deliberate close is due 1,500 ms later. Each
+simulated 502 carries `HTTP_STREAM_INTERRUPTED` with execution `dispatched`.
+
+| Order of events in the witness | Injected at response headers | Final injection flag | Decision |
+|---|---|---|---|
+| Headers at 1,715 ms, shutdown at 1,716 ms, close during drain by 2,118 ms | No | Yes | Reject |
+| Headers at 2,115 ms, close before the body at 2,117 ms | No | Yes | Reject |
+| Deliberate close first, then headers in the same 2,116 ms tick | Yes | Yes | Accept |
+| Peer closed the origin before the timer fired | No | No | Reject |
+
+Passing each Node witness through the Python driver with synthetic cap
+and normal waves accepted only the third row. That simulated comparison
+reconciled 17 attempts, 12 verified replies, 13 receipts, four drops, five
+uncertain POSTs and five joined streams. Each phase launched once. The
+earlier live smoke did not capture this order at the caller.
+
+The six seconds start when the caller returns. When each exit needed four
+seconds, the second read timed out after two seconds. When each needed
+two seconds, an exchange at five seconds and two 250 ms rechecks passed at
+5.5 seconds. Validation, an exchange or a session check completing exactly
+at expiry failed. A late verification left the stream uncredited.
+
 ## Next bounded control
 
 **Await an explicit smoke slot.** Use one isolated loopback stack and the
-driver at `7a53f6dd`. Set `BIN_DIR` to the staged `renewal-smoke-541b`
+driver at `f517c361`. Set `BIN_DIR` to the staged `renewal-smoke-541b`
 directory and `NODE_BINARY` to the absolute Node 26.15.1 executable. A
 read-only check matched both files and `manifest.sha256` with these pins.
 
@@ -239,6 +282,8 @@ and no warm-up. Exit B has an idle origin to catch any stray connection.
   indexes to successful caller indexes and reconcile both origin ledgers.
   The only exception is the single witness, which closes 1,500 ms after
   upload and requires one receipt, one close before headers and zero finishes.
+  Require `injectedAtHead` to be true when Node parses the witness response
+  headers. A later close during body delivery or shutdown fails the check.
   The exact reconciled flags are `REQUEST_ERRORS` for the cap, none at
   the default limit and `REQUEST_ERRORS` plus `RECEIPT_MISMATCH` for the witness.
 * Check both session IDs, epochs, rotation and recovery counts before and
@@ -249,9 +294,11 @@ and no warm-up. Exit B has an idle origin to catch any stray connection.
   and at least two confirmations at the exit, including a renewal. Reject
   failed pump joins, duplicate, stale or wrong-exit records and late failures.
 * The relay can spend five seconds closing a stream before it logs the
-  exchange. Poll only missing evidence, sharing one six-second deadline
-  per wave and a 1 MiB limit per daemon across reads. Recheck both sessions
-  after waiting. Any missing record at expiry fails the wave. Never relaunch
+  exchange. Start one six-second deadline at caller return, before result
+  validation or either exit status read. Limit each read to the smaller
+  of five seconds and the remaining budget. Poll only missing evidence,
+  retaining a 1 MiB limit per daemon across reads. Recheck both sessions
+  after waiting. Finish all checks strictly before expiry. Never relaunch
   the caller to complete a trace.
 * The public error has no stream ID. Compare the four cap executions by
   wave and keep the exit's dispatch evidence separate. Stream order cannot
@@ -274,6 +321,13 @@ review the [count driver](../scripts/http-load.py) with zero warm-up,
 its 750 s child timeout and a fresh 780 s token per step. Check the
 remaining token lifetime after setup and retain a margin for drain. No
 large run or historical attribution follows from this timing calculation.
+
+Record relay admission separately from origin drops, caller deadlines and
+renewals. At `541b9080` and `1da52f95` the [standard limits](../crates/tunnel-relay/src/config.rs)
+allow 64 active streams per device and up to 32 waiting calls per exit
+for one second. At width 128 with 1.9 s replies, admission refusals could
+make the [Node caller](../scripts/http-load.cjs) stop scheduling after
+24 consecutive errors. The historical limits and error sequence remain unknown.
 
 ## What remains for a quiet relay run
 
