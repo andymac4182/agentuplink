@@ -103,7 +103,8 @@ class Decisions(unittest.TestCase):
 
     def test_supervisor_and_login_guards_never_earn_source_credit(self):
         both = " ".join(sorted(audit.PROBE_NAMES))
-        for guard in (*audit.CONTRACT_GUARDS, "server::disposable::child_identity_is_unambiguous",
+        for guard in (*audit.CONTRACT_GUARDS, "crate/" + audit.TLS_GUARD,
+                      "server::disposable::child_identity_is_unambiguous",
                       "crate/disposable::forced_owner_exit_cleans_up_redis",
                       "crate/tls_disposable::forced_owner_exit_cleans_up_redis"):
             rows = self.parse(f"12 | {guard} {both} | {both} | Synthetic fixture guard.")
@@ -185,7 +186,7 @@ class Results(unittest.TestCase):
 
         contract = fixture("server::disposable") | audit.CONTRACT_GUARDS | {"wire::check"}
         real, tls = fixture("disposable"), fixture("tls_disposable")
-        existing = real | tls | {"certificate_user_and_fallback"}
+        existing = real | tls | {audit.TLS_GUARD, "certificate_user_and_fallback"}
         for transport in (False, True):
             with patch.object(audit, "probes", return_value=set()), redirect_stderr(StringIO()), \
                     patch.object(audit, "cargo", side_effect=["", output(contract), output(existing)]) as cargo:
@@ -203,6 +204,9 @@ class Results(unittest.TestCase):
             (contract | {"server::disposable::extra"}, existing),
             (contract, existing - real),
             (contract, existing - tls),
+            (contract, existing - {audit.TLS_GUARD}),
+            (contract, existing - {"disposable::stalled_close_defers_reaping"}),
+            (contract - {"server::disposable::simulated_owner_exits_on_parent_eof"}, existing),
         ]:
             with patch.object(audit, "probes", return_value=set()), redirect_stderr(StringIO()), \
                     patch.object(audit, "cargo", side_effect=["", output(upstream), output(crate)]):

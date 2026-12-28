@@ -268,6 +268,117 @@ async fn loss_during_dial_prevents_tls_and_login_bytes() {
     }
 }
 
+// The only network hop is the bridge to its own one-shot listener. The
+// raw peer is a duplex stream. No Redis process or service is involved.
+#[tokio::test]
+async fn cancelled_tls_dial_cannot_redirect_a_reconnect() {
+    use std::task::{Context, Wake, Waker};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
+        sync::{Notify, mpsc},
+    };
+    use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
+
+    struct Scripted(mpsc::Sender<DuplexStream>);
+    impl Dial for Scripted {
+        type Stream = DuplexStream;
+        async fn dial(&self, _: Instant) -> Result<DuplexStream, Error> {
+            let (stream, peer) = duplex(4096);
+            self.0.try_send(peer).unwrap();
+            Ok(stream)
+        }
+    }
+
+    struct Ready(Notify);
+    impl Wake for Ready {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    let authority = Authority::new();
+    let (chain, key) = authority.sign("127.0.0.1");
+    let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_protocol_versions(&[&TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from_pem_slice(chain.as_bytes()).unwrap()],
+            PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap(),
+        )
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let (tx, mut rx) = mpsc::channel(1);
+    let run = "a".repeat(40);
+    let factory = Factory::new(
+        tls::Bridge {
+            raw: Scripted(tx),
+            tls: authority.client(None, &TLS13),
+        },
+        Login::default(),
+        RunId {
+            owner: Owner::disconnected(41),
+            expected: Some(run.clone()),
+        },
+        ConnectConfig::default(),
+    );
+    let deadline = soon();
+    tokio::time::timeout_at(deadline, async {
+        // The bridge polls accept on its empty listener first. Wait for
+        // the dial's I/O wakeup without polling accept a second time.
+        let mut before = {
+            let mut pending = std::pin::pin!(factory.connect(deadline));
+            let ready = Arc::new(Ready(Notify::new()));
+            let waker = Waker::from(ready.clone());
+            assert!(
+                pending
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            tokio::time::timeout(SECOND, ready.0.notified())
+                .await
+                .unwrap();
+            rx.try_recv().unwrap()
+        };
+        assert_eq!(before.read(&mut [0]).await.unwrap(), 0);
+
+        // Cancel the next attempt after the bridge forwards a ClientHello.
+        let mut during = tokio::select! {
+            _ = factory.connect(deadline) => panic!("unexpected TLS reply"),
+            peer = async {
+                let mut peer = rx.recv().await.unwrap();
+                assert_eq!(peer.read_u8().await.unwrap(), 22);
+                peer
+            } => peer,
+        };
+        let mut chunk = [0; 4096];
+        while during.read(&mut chunk).await.unwrap() != 0 {}
+        assert_eq!(
+            during.write_all(b"x").await.unwrap_err().kind(),
+            ErrorKind::BrokenPipe
+        );
+
+        // A fresh dial on the very same factory must complete TLS and
+        // verify the scripted child on the third stream only.
+        let (result, ()) = tokio::join!(factory.connect(deadline), async {
+            let mut peer = acceptor.accept(rx.recv().await.unwrap()).await.unwrap();
+            const INFO: &[u8] = b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n";
+            let mut request = [0; INFO.len()];
+            peer.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[..], INFO);
+            let body = format!("process_id:41\r\nrun_id:{run}\r\n");
+            let answer = format!("${}\r\n{body}\r\n", body.len());
+            peer.write_all(answer.as_bytes()).await.unwrap();
+            peer.flush().await.unwrap();
+        });
+        assert_eq!(result.unwrap().identity(), &run);
+        assert!(rx.try_recv().is_err());
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires redis-server"]
 async fn tls_first_dial_and_reconnect_avoid_a_replacement_listener() {

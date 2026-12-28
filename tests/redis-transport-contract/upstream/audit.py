@@ -29,10 +29,12 @@ FIXTURE = {
     "child_identity_is_unambiguous", "identity_reply_has_a_byte_limit_and_one_deadline",
     "fixture_controls_its_own_addresses_and_storage", "forced_owner_exit_cleans_up_redis",
     "primary_loss_cannot_redirect_raw_connections_or_replication",
+    "stalled_close_defers_reaping", "simulated_owner_exits_on_parent_eof",
 }
 if os.name == "posix":
     FIXTURE.add("teardown_reports_a_deadline_and_a_missing_directory")
 CONTRACT_GUARDS = {"setup::guarded_login", "server::replacement"}
+TLS_GUARD = "cancelled_tls_dial_cannot_redirect_a_reconnect"
 FIXTURE_PREFIXES = ("server::disposable::", "crate/disposable::", "crate/tls_disposable::")
 PROBES = {
     "request_cut": range(29), "failed_flush": [29], "reply_cut": range(6),
@@ -193,6 +195,8 @@ def execute(transport):
         existing = passed(cargo("test", "-p", "redis-transport", *run_all))
         existing = separate_fixture(existing, "real", "disposable")
         existing = separate_fixture(existing, "upstream_tls", "tls_disposable")
+        require(TLS_GUARD in existing, "missing Transport TLS cancellation check")
+        existing.remove(TLS_GUARD)
         print(f"transport: {len(existing)} crate checks passed", file=sys.stderr)
         baseline.update("crate/" + test for test in existing)
     return tests, baseline
@@ -206,7 +210,8 @@ def audit(cases, rows, run, local_only=frozenset()):
         raise ValueError(f"{len(missing)} missing of {len(cases)}")
     for i, name in enumerate(("transport", "twin")):
         linked = {test for c in cases for test in rows[c][i].tests}
-        require(not (CONTRACT_GUARDS & linked or any(t.startswith(FIXTURE_PREFIXES) for t in linked)),
+        require(not (CONTRACT_GUARDS & linked or "crate/" + TLS_GUARD in linked
+                     or any(t.startswith(FIXTURE_PREFIXES) for t in linked)),
                 f"{name} fixture checks linked to upstream")
         require(not (PROBE_NAMES - linked), f"unmapped {name} probes: {sorted(PROBE_NAMES - linked)}")
         require(not (local_only & linked), f"{name} local-only checks linked to upstream")

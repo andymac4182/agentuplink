@@ -16,8 +16,8 @@ The [source record](../../../docs/sources.md#redis-client-test-reference-2026-12
 includes the manifest and both notice checksums.
 
 **Verification hold.** The last complete run was at `5513f5d9`. The
-supervised fixture and contract tests are now combined. Wait for a new
-independent review before running any live or ignored test or either
+supervised fixture and contract tests are now combined. Wait for follow-up
+review of the cleanup changes before running any live or ignored test or either
 `--run` audit. Use the [bounded offline checks and live plan](../../../docs/testing.md#redis-contract-fixture-review)
 for this integration.
 
@@ -48,6 +48,8 @@ for features in upstream upstream,transport; do
     search::vector::distinct_schemas server::disposable::child_identity_is_unambiguous \
     server::disposable::fixture_controls_its_own_addresses_and_storage \
     server::disposable::identity_reply_has_a_byte_limit_and_one_deadline \
+    server::disposable::simulated_owner_exits_on_parent_eof \
+    server::disposable::stalled_close_defers_reaping \
     setup::auth_answers setup::guarded_login setup::stalled_setup setup::urls \
     streams::claims::legacy streams::retention::status_shapes \
     transaction::cancellation::retained_pool types::integer_projection types::retained \
@@ -66,7 +68,9 @@ done
 ```
 
 The full mapping audit deliberately rejects these filtered results.
-These commands do not exercise the live fixtures or supply the raw seeds.
+The two cleanup checks re-enter the test binary using a private directory
+and a held loopback port. The scripted roles launch no Redis and accept no
+traffic. These commands do not supply the raw seeds.
 
 ## Reproduce the source inventory
 
@@ -386,11 +390,12 @@ reject any link to a local-only check. Logs and totals go to stderr. An
 audit that fails does not write a results table.
 
 The audit also requires the exact supervisor tests for each integration
-binary. On Unix there are six under `server::disposable` for each client
-and six each under `disposable` and `tls_disposable` in Transport. The
+binary. On Unix there are eight under `server::disposable` for each client
+and eight each under `disposable` and `tls_disposable` in Transport. The
 module names preserve the supervisor's exact re-entry test and keep the
 results unambiguous. The contract checks `setup::guarded_login` and
-`server::replacement` are required on both clients. These extra checks
+`server::replacement` are required on both clients. Transport also requires
+`cancelled_tls_dial_cannot_redirect_a_reconnect`. These extra checks
 carry no redis-rs credit. Listing the tests cannot validate the mapping
 against either source tree or demonstrate a successful run.
 

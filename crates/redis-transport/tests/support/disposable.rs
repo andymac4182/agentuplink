@@ -37,6 +37,7 @@ const HELLO: &[u8; 8] = b"fixture\0";
 
 pub struct Redis {
     supervisor: Option<Child>,
+    stop_budget: Duration,
     relay: tokio::task::JoinSet<io::Result<(u64, u64)>>,
     pub replication_port: Option<u16>,
     pub addr: SocketAddr,
@@ -278,6 +279,8 @@ impl Redis {
         let closed = Arc::new(AtomicBool::new(false));
         let mut redis = Self {
             supervisor: Some(child),
+            // A cancelled launch may still be reading the bounded startup log.
+            stop_budget: START + STOP,
             relay: tokio::task::JoinSet::new(),
             replication_port: None,
             addr,
@@ -291,7 +294,13 @@ impl Redis {
         // Serialize the private pipe. A timed-out check cannot leave its
         // acknowledgement for a later socket. Dropping the writer means stop.
         let (tx, ready) = oneshot::channel();
+        let supervisor = redis.supervisor.as_ref().unwrap().id();
         thread::spawn(move || -> io::Result<()> {
+            if env::var(ROLE).as_deref() == Ok("owner") {
+                // The forced-exit runner must know what to check even if
+                // startup fails. Do not start Redis before acknowledgement.
+                register_owner(supervisor, addr.port())?;
+            }
             input.write_all(&(config.len() as u32).to_be_bytes())?;
             drop(reservation);
             input.write_all(config.as_bytes())?;
@@ -347,6 +356,7 @@ impl Redis {
             return None;
         }
         redis.owner.pid = pid;
+        redis.stop_budget = STOP;
         redis
             .owner
             .live(deadline)
@@ -368,30 +378,62 @@ impl Redis {
     }
 
     fn stop(&mut self) -> io::Result<()> {
-        let Some(mut child) = self.supervisor.take() else {
+        let Some(child) = self.supervisor.take() else {
             return Ok(());
         };
         self.owner.closed.store(true, Ordering::Release);
         self.relay.abort_all();
         // A full queue already wakes the pipe owner, which checks closed.
         let _ = self.owner.requests.try_send(Check::Stop);
-        // A cancelled launch may still be reading its bounded startup log.
-        let grace = if self.owner.pid == 0 {
-            START + STOP
-        } else {
-            STOP
-        };
-        let status = wait_until(&mut child, Clock::now() + grace)?;
-        if !status.success() {
-            return Err(io::Error::other(format!(
-                "Redis supervisor exited with {status}"
-            )));
-        }
-        if home(child.id()).try_exists()? {
-            return Err(io::Error::other("Redis fixture directory still exists"));
-        }
-        Ok(())
+        reap_supervisor(child, self.stop_budget)
     }
+}
+
+fn reap_supervisor(mut child: Child, budget: Duration) -> io::Result<()> {
+    match wait_until(&mut child, Clock::now() + budget) {
+        Ok(status) => check_cleanup(child.id(), status),
+        Err(error) => Err(defer_reap(child, error)),
+    }
+}
+
+fn check_cleanup(pid: u32, status: ExitStatus) -> io::Result<()> {
+    let residue = home(pid).try_exists()?;
+    if !status.success() || residue {
+        return Err(io::Error::other(format!(
+            "Redis supervisor exited with {status}, directory remains: {residue}"
+        )));
+    }
+    Ok(())
+}
+
+// Never kill a supervisor to satisfy its caller's deadline. It may still
+// be the only process able to reap Redis and remove its private directory.
+// The waiter owns the Child even when the caller drops the error or runtime.
+#[derive(Debug)]
+struct DeferredReap {
+    cause: io::Error,
+    waiter: thread::JoinHandle<io::Result<()>>,
+}
+
+impl std::fmt::Display for DeferredReap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (supervisor reap deferred)", self.cause)
+    }
+}
+
+impl std::error::Error for DeferredReap {}
+
+fn defer_reap(mut child: Child, cause: io::Error) -> io::Error {
+    let waiter = thread::spawn(move || {
+        let result = child
+            .wait()
+            .and_then(|status| check_cleanup(child.id(), status));
+        if let Err(error) = &result {
+            eprintln!("Deferred Redis fixture cleanup failed ({:?})", error.kind());
+        }
+        result
+    });
+    io::Error::new(cause.kind(), DeferredReap { cause, waiter })
 }
 
 impl Drop for Redis {
@@ -465,20 +507,28 @@ fn read_hello(output: &mut impl Read) -> io::Result<()> {
     Ok(())
 }
 
-// Re-enter exactly one ignored test in this binary. No helper installation,
-// shell, external Redis address or platform-specific unsafe code is required.
+// Each role re-enters one exact test in the current binary. Scripted roles
+// have a separate, non-ignored entry point that cannot launch Redis.
 fn worker(role: &str) -> Child {
     let module = module_path!().split_once("::").unwrap().1;
     let mut cmd = Command::new(env::current_exe().unwrap());
+    let entry = match role {
+        "supervisor" | "owner" => {
+            cmd.arg("--ignored");
+            "forced_owner_exit_cleans_up_redis"
+        }
+        "scripted-supervisor" => "stalled_close_defers_reaping",
+        "scripted-owner" | "failed-owner" => "simulated_owner_exits_on_parent_eof",
+        _ => unreachable!(),
+    };
     #[cfg(unix)]
-    {
+    if matches!(role, "supervisor" | "scripted-supervisor") {
         use std::os::unix::process::CommandExt;
-        // A timeout may kill the whole test process group. EOF on the
-        // private pipe must still reach a supervisor able to reap Redis.
+        // Only the reaper should survive a timeout of the runner's group.
         cmd.process_group(0);
     }
-    cmd.args(["--ignored", "--exact", "--nocapture", "--test-threads=1"])
-        .arg(format!("{module}::forced_owner_exit_cleans_up_redis"))
+    cmd.args(["--exact", "--nocapture", "--test-threads=1"])
+        .arg(format!("{module}::{entry}"))
         .env(ROLE, role)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -516,14 +566,7 @@ fn supervise() -> io::Result<()> {
     };
     let files = TlsFiles { ca, chain, key };
     let home = home(std::process::id());
-    let mut directory = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        directory.mode(0o700);
-    }
-    // Never reuse or delete a directory we did not create.
-    directory.create(&home)?;
+    private_directory(&home)?;
     let mut child = match start_child(&home, port, files, options, relay.as_ref()) {
         Ok(child) => child,
         Err(error) => {
@@ -532,10 +575,27 @@ fn supervise() -> io::Result<()> {
         }
     };
     let result = serve(&mut child, &home, input);
-    terminate(&mut child)?;
+    let stopped = terminate(&mut child);
+    if stopped.is_err() {
+        // Keep the only child handle and the reserved bridge while a
+        // delayed kill completes. The runner has its own close deadline.
+        child.wait()?;
+    }
     drop(relay);
     fs::remove_dir_all(&home)?;
+    stopped?;
     result
+}
+
+fn private_directory(home: &Path) -> io::Result<()> {
+    let mut directory = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    // Never reuse or delete a directory we did not create.
+    directory.create(home)
 }
 
 // Hold the address until the replica is reaped, even on owner death.
@@ -698,6 +758,147 @@ fn serve(child: &mut Child, home: &Path, mut input: io::Stdin) -> io::Result<()>
     Ok(())
 }
 
+const PARENT_GONE: i32 = 204;
+
+// The report precedes startup. Until the runner acknowledges it, the
+// supervisor has no configuration and cannot have spawned Redis.
+fn register_owner(pid: u32, port: u16) -> io::Result<()> {
+    write_report(pid, port)?;
+    read_ack(&mut io::stdin())?;
+    thread::spawn(|| {
+        // The runner can disappear on its own, even on platforms without
+        // process groups. Exit without destructors just like the kill case.
+        let eof = matches!(io::stdin().read(&mut [0]), Ok(0));
+        std::process::exit(if eof { PARENT_GONE } else { 205 });
+    });
+    Ok(())
+}
+
+fn read_ack(input: &mut impl Read) -> io::Result<()> {
+    let mut ack = [0];
+    input.read_exact(&mut ack)?;
+    if ack != [1] {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+fn write_report(pid: u32, port: u16) -> io::Result<()> {
+    let mut output = io::stderr();
+    output.write_all(HELLO)?;
+    output.write_all(&pid.to_be_bytes())?;
+    output.write_all(&port.to_be_bytes())
+}
+
+fn bounded_read<T: Send + 'static>(
+    read: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = tx.send(read());
+    });
+    rx.recv_timeout(START + Duration::from_secs(1))
+        .map_err(|_| io::ErrorKind::TimedOut)?
+}
+
+struct Report {
+    directory: PathBuf,
+    addr: SocketAddr,
+}
+
+impl Report {
+    fn read(worker: &mut Child) -> io::Result<(Self, std::process::ChildStderr)> {
+        let mut pipe = worker.stderr.take().unwrap();
+        bounded_read(move || {
+            read_hello(&mut pipe)?;
+            let mut pid = [0; 4];
+            let mut port = [0; 2];
+            pipe.read_exact(&mut pid)?;
+            pipe.read_exact(&mut port)?;
+            let pid = u32::from_be_bytes(pid);
+            let port = u16::from_be_bytes(port);
+            if pid == 0 || port == 0 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let report = Self {
+                directory: home(pid),
+                addr: (Ipv4Addr::LOCALHOST, port).into(),
+            };
+            Ok((report, pipe))
+        })
+    }
+
+    fn occupied(&self) -> io::Result<()> {
+        if !self.directory.join("server.log").is_file()
+            || !matches!(TcpListener::bind(self.addr), Err(e) if e.kind() == io::ErrorKind::AddrInUse)
+        {
+            return Err(io::Error::other(
+                "missing startup evidence before owner exit",
+            ));
+        }
+        Ok(())
+    }
+
+    fn released(&self) -> io::Result<()> {
+        let end = Clock::now() + STOP;
+        while self.directory.try_exists()? {
+            if Clock::now() >= end {
+                return Err(io::Error::other("fixture survived its owner"));
+            }
+            thread::sleep(TICK);
+        }
+        TcpListener::bind(self.addr)?;
+        Ok(())
+    }
+}
+
+enum OwnerExit {
+    Kill,
+    PipeClosed,
+}
+
+fn exercise_owner(mut owner: Child, exit: OwnerExit) -> io::Result<()> {
+    let mut input = owner.stdin.take().unwrap();
+    let (report, mut output) = match Report::read(&mut owner) {
+        Ok(report) => report,
+        Err(error) => {
+            drop(input);
+            terminate(&mut owner)?;
+            return Err(error);
+        }
+    };
+    let started = input
+        .write_all(&[1])
+        .and_then(|()| bounded_read(move || read_ack(&mut output)))
+        .and_then(|()| report.occupied());
+    let kill = match exit {
+        OwnerExit::Kill => owner.kill(),
+        OwnerExit::PipeClosed => Ok(()),
+    };
+    // Keep the writer alive through a successful kill. If the kill failed,
+    // close it immediately so the owner still gets a shutdown signal.
+    if matches!(exit, OwnerExit::PipeClosed) || kill.is_err() {
+        drop(input);
+    }
+    let stopped = wait_until(&mut owner, Clock::now() + STOP);
+    let fallback = if stopped.is_err() {
+        terminate(&mut owner)
+    } else {
+        Ok(())
+    };
+    // Check both resources even when startup, the kill or the wait failed.
+    report.released()?;
+    fallback?;
+    started?;
+    kill?;
+    let status = stopped?;
+    match exit {
+        OwnerExit::Kill if !status.success() && status.code() != Some(PARENT_GONE) => Ok(()),
+        OwnerExit::PipeClosed if status.code() == Some(PARENT_GONE) => Ok(()),
+        _ => Err(io::Error::other(format!("unexpected owner exit: {status}"))),
+    }
+}
+
 #[test]
 #[ignore = "requires redis-server"]
 fn forced_owner_exit_cleans_up_redis() {
@@ -716,51 +917,111 @@ fn forced_owner_exit_cleans_up_redis() {
                 .enable_all()
                 .build()
                 .unwrap();
-            let redis = runtime.block_on(Redis::launch(&[], None));
-            let mut output = io::stderr();
-            output.write_all(HELLO).unwrap();
-            output
-                .write_all(&redis.supervisor.as_ref().unwrap().id().to_be_bytes())
+            let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let redis = runtime
+                .block_on(Redis::launch_on(&[], None, reservation))
                 .unwrap();
-            output.write_all(&redis.addr.port().to_be_bytes()).unwrap();
-            // A finite fallback even if the test parent has gone away.
+            io::stderr().write_all(&[1]).unwrap();
             thread::sleep(START + STOP);
             redis.close().unwrap();
         }
         _ => {
-            let mut owner = worker("owner");
-            let mut output = owner.stderr.take().unwrap();
-            let (tx, rx) = mpsc::sync_channel(1);
-            thread::spawn(move || {
-                let mut status = [0; 6];
-                if read_hello(&mut output).is_ok() && output.read_exact(&mut status).is_ok() {
-                    let _ = tx.send(status);
-                }
-            });
-            let Ok(status) = rx.recv_timeout(START + Duration::from_secs(1)) else {
-                terminate(&mut owner).unwrap();
-                panic!("fixture owner did not report startup");
-            };
-            let home = home(u32::from_be_bytes(status[..4].try_into().unwrap()));
-            let port = u16::from_be_bytes(status[4..].try_into().unwrap());
-            let created = home.join("server.log").is_file();
-            let listening = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-                .err()
-                .map(|e| e.kind());
-            owner.kill().unwrap();
-            let status = wait_until(&mut owner, Clock::now() + STOP).unwrap();
-            assert!(!status.success());
-            assert!(created, "missing startup evidence before owner exit");
-            assert_ne!(port, 0);
-            assert_eq!(listening, Some(io::ErrorKind::AddrInUse));
-            let end = Clock::now() + STOP;
-            while home.try_exists().unwrap() {
-                assert!(Clock::now() < end, "fixture survived its owner");
-                thread::sleep(TICK);
-            }
-            TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("Redis still listening");
+            exercise_owner(worker("owner"), OwnerExit::Kill).unwrap();
+            exercise_owner(worker("owner"), OwnerExit::PipeClosed).unwrap();
         }
     }
+}
+
+// A blank private log and a held (never accepted) listener model the
+// supervisor's resources. Nothing in the scripted roles can launch Redis.
+fn scripted_supervisor() -> io::Result<()> {
+    let pid = std::process::id();
+    let directory = home(pid);
+    private_directory(&directory)?;
+    let result = (|| {
+        fs::write(directory.join("server.log"), [])?;
+        let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        write_report(pid, held.local_addr()?.port())?;
+        if io::stdin().read(&mut [0])? != 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    })();
+    fs::remove_dir_all(&directory)?;
+    result
+}
+
+fn scripted_fixture() -> io::Result<(Child, Report)> {
+    let mut child = worker("scripted-supervisor");
+    match Report::read(&mut child) {
+        Ok((report, _)) => Ok((child, report)),
+        Err(error) => {
+            drop(child.stdin.take());
+            reap_supervisor(child, STOP)?;
+            Err(error)
+        }
+    }
+}
+
+#[test]
+fn stalled_close_defers_reaping() {
+    if env::var(ROLE).as_deref() == Ok("scripted-supervisor") {
+        scripted_supervisor().unwrap();
+        return;
+    }
+    let (mut child, report) = scripted_fixture().unwrap();
+    let gate = child.stdin.take().unwrap();
+    let owner = Owner::disconnected(child.id());
+    let redis = Redis {
+        supervisor: Some(child),
+        stop_budget: TICK * 2,
+        relay: tokio::task::JoinSet::new(),
+        replication_port: None,
+        addr: report.addr,
+        owner: owner.clone(),
+    };
+    let start = Clock::now();
+    let error = redis.close().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(start.elapsed() < STOP);
+    assert!(owner.closed.load(Ordering::Acquire));
+    let pending = error
+        .into_inner()
+        .unwrap()
+        .downcast::<DeferredReap>()
+        .unwrap();
+    report.occupied().unwrap();
+    assert!(!pending.waiter.is_finished());
+    drop(gate);
+    let end = Clock::now() + STOP;
+    while !pending.waiter.is_finished() {
+        assert!(Clock::now() < end, "deferred supervisor was not reaped");
+        thread::sleep(TICK);
+    }
+    pending.waiter.join().unwrap().unwrap();
+    report.released().unwrap();
+}
+
+#[test]
+fn simulated_owner_exits_on_parent_eof() {
+    if let Ok(role @ ("scripted-owner" | "failed-owner")) = env::var(ROLE).as_deref() {
+        let (mut supervisor, report) = scripted_fixture().unwrap();
+        let started = register_owner(supervisor.id(), report.addr.port())
+            .and_then(|()| io::stderr().write_all(&[u8::from(role == "scripted-owner")]));
+        if started.is_ok() {
+            thread::sleep(START + STOP);
+        }
+        drop(supervisor.stdin.take());
+        reap_supervisor(supervisor, STOP).unwrap();
+        started.unwrap();
+        return;
+    }
+    exercise_owner(worker("scripted-owner"), OwnerExit::Kill).unwrap();
+    exercise_owner(worker("scripted-owner"), OwnerExit::PipeClosed).unwrap();
+    // A malformed readiness report still owes the same cleanup. Residue
+    // would mask InvalidData with an error from Report::released.
+    let error = exercise_owner(worker("failed-owner"), OwnerExit::PipeClosed).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
 #[cfg(unix)]

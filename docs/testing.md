@@ -64,7 +64,7 @@ They do not select a catalog client or verify relay recovery.
 
 ### Redis contract fixture review
 
-**Hold all live runs pending new independent review.** The combined
+**Hold all live runs pending follow-up review of the cleanup changes.** The combined
 tests use the [supervised launcher](#disposable-redis-startup). The
 earlier results at `1e575559` and `5513f5d9` cover separate revisions.
 The combined clients still need the live trials and both source audits.
@@ -73,7 +73,9 @@ and contract owners.
 
 Start at the repository root in a fresh worktree with cached dependencies,
 GNU `timeout` and no existing `target`. Run one command at a time.
-Use this setup once for each independent trial.
+Use this setup once for each independent trial. The wrapper checks
+for residue on success, failure and timeout. Stop on the first failure
+and preserve any remaining fixture for diagnosis.
 
 ```sh
 set -eu
@@ -85,6 +87,15 @@ unset TEST_REDIS_URL REDIS_URL TUNNEL_CATALOG_REDIS_URL REDIS_TWIN_TEST_ADDRESS
 unset REDIS_TEST_SUPERVISOR_ROLE REDIS_CONTRACT_MODULES REDIS_CONTRACT_SEEDS
 mkdir -m 700 "$CARGO_TARGET_DIR"
 M=tests/redis-transport-contract/Cargo.toml
+fixture_trial() {
+  result=0
+  "$@" || result=$?
+  if test -n "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"; then
+    printf 'Fixture residue detected\n' >&2
+    return 1
+  fi
+  return "$result"
+}
 ```
 
 #### Offline fixture checks
@@ -93,6 +104,15 @@ Use the [exact scripted and library filters](../tests/redis-transport-contract/u
 in the same shell. The commands below compile the seeded targets without
 executing them. The probes use in-memory streams. Cargo's offline flag
 alone cannot prevent a test from starting Redis.
+
+The two supervisor regressions re-enter only non-ignored tests in the
+same binary. They hold a loopback listener without accepting traffic,
+create a blank private log and exercise pipe closure, forced exit and
+a malformed readiness report. A gated child stays alive past a 20 ms
+test budget so `close()` must report a timeout before it can be reaped.
+The TLS regression uses one-shot loopback listeners and a scripted
+in-memory peer. It cancels before accept and during the handshake, then
+checks the identity on a successful reconnect with the same factory.
 
 ```sh
 cargo --offline --locked fmt --all -- --check
@@ -105,15 +125,24 @@ for features in upstream-seeds upstream-seeds,transport; do
 done
 timeout -k 5s 60s cargo test --offline --locked -j 1 -p redis-transport -p redis-twin --lib --test connect --test lease --test shared -- --test-threads=1
 timeout -k 5s 60s cargo test --offline --locked -j 1 -p redis-transport -p redis-twin --doc -- --test-threads=1
-timeout -k 5s 60s cargo test --offline --locked -j 1 -p redis-transport --test real --test upstream_tls \
+fixture_trial timeout -k 5s 60s cargo test --offline --locked -j 1 -p redis-transport --test real --test upstream_tls \
   -p redis-twin --test redis -- --test-threads=1 --exact \
-  disposable::child_identity_is_unambiguous \
-  disposable::identity_reply_has_a_byte_limit_and_one_deadline \
-  disposable::fixture_controls_its_own_addresses_and_storage \
-  tls_disposable::child_identity_is_unambiguous \
-  tls_disposable::identity_reply_has_a_byte_limit_and_one_deadline \
-  tls_disposable::fixture_controls_its_own_addresses_and_storage \
-  coalesced_tail_is_processed_without_a_follow_up_read
+    cancelled_tls_dial_cannot_redirect_a_reconnect \
+    disposable::stalled_close_defers_reaping \
+    disposable::simulated_owner_exits_on_parent_eof \
+    disposable::child_identity_is_unambiguous \
+    disposable::identity_reply_has_a_byte_limit_and_one_deadline \
+    disposable::fixture_controls_its_own_addresses_and_storage \
+    tls_disposable::stalled_close_defers_reaping \
+    tls_disposable::simulated_owner_exits_on_parent_eof \
+    tls_disposable::child_identity_is_unambiguous \
+    tls_disposable::identity_reply_has_a_byte_limit_and_one_deadline \
+    tls_disposable::fixture_controls_its_own_addresses_and_storage \
+    coalesced_tail_is_processed_without_a_follow_up_read
+for trial in 1 2 3; do
+  fixture_trial timeout -k 5s 30s cargo test --offline --locked -j 1 -p redis-transport --test real -- --test-threads=1 --exact \
+    cancelled_tls_dial_cannot_redirect_a_reconnect disposable::stalled_close_defers_reaping disposable::simulated_owner_exits_on_parent_eof
+done
 timeout -k 5s 60s cargo run --offline --locked -j 1 --manifest-path "$M"
 timeout -k 5s 60s cargo run --offline --locked -j 1 --manifest-path "$M" --features transport
 timeout -k 5s 30s python3 -I -B -m unittest discover -s tests/redis-transport-contract/upstream -p 'test_*.py'
@@ -122,8 +151,8 @@ test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print 
 
 #### Offline result on `7f9fa4d8`
 
-At `7f9fa4d8e448d1912a6d3ebc4a1436556f450dec`, the commands above and
-the exact library and contract filters passed on macOS 27.0 arm64 with
+Before the cleanup changes, the offline checks at
+`7f9fa4d8e448d1912a6d3ebc4a1436556f450dec` passed on macOS 27.0 arm64 with
 Rust 1.100.1. Both format checks, strict all-target Clippy for both
 workspace crates and both seeded configurations, locked offline
 compilation and 18 Python tests passed. The following counts exclude
@@ -165,24 +194,23 @@ no connection from the old factory, and ROLE must report the bridge port.
 
 ```sh
 for features in upstream upstream,transport; do
-  timeout -k 5s 60s cargo test --offline --locked -j 1 --manifest-path "$M" \
+  fixture_trial timeout -k 5s 60s cargo test --offline --locked -j 1 --manifest-path "$M" \
     --features "$features" --test upstream -- --ignored --test-threads=1 --exact \
     server::occupied_port server::replacement setup::acl_login setup::database \
     setup::removed_user acl::info setup::roles transaction::read_only \
     runtime::closed runtime::drop_blocked_lease \
-    server::disposable::forced_owner_exit_cleans_up_redis
-  test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
+    server::disposable::forced_owner_exit_cleans_up_redis \
+    server::disposable::teardown_reports_a_deadline_and_a_missing_directory
 done
-timeout -k 5s 60s cargo test --offline --locked -j 1 -p redis-transport --test real \
+fixture_trial timeout -k 5s 60s cargo test --offline --locked -j 1 -p redis-transport --test real \
   --test upstream_tls -- --ignored --test-threads=1 --exact certificate_user_and_fallback \
   occupied_plain_port_is_never_probed occupied_tls_port_is_never_probed \
   replacement_before_login_or_reconnect_gets_no_connection \
   tls_first_dial_and_reconnect_avoid_a_replacement_listener \
   loss_during_dial_prevents_tls_and_login_bytes \
-  tls_disposable::forced_owner_exit_cleans_up_redis
-test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
-timeout -k 5s 180s cargo test --offline --locked -j 1 -p redis-twin -- --include-ignored --test-threads=1
-test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
+  tls_disposable::forced_owner_exit_cleans_up_redis \
+  disposable::teardown_reports_a_deadline_and_a_missing_directory
+fixture_trial timeout -k 5s 180s cargo test --offline --locked -j 1 -p redis-twin -- --include-ignored --test-threads=1
 ```
 
 For the full run, set `REDIS_RS_ARCHIVE` to the local Git archive already
@@ -198,10 +226,9 @@ test -d "$REDIS_RS_ARCHIVE"
 test -d "$REDIS_CONTRACT_MODULES"
 export REDIS_CONTRACT_MODULES
 for revision in beae89b8cf8880bb69520421cdba8a68344efda3 50ff1eb9bc9fa41ea6282022769bb3693f592d79; do
-  python3 -B tests/redis-transport-contract/upstream/audit.py "$REDIS_RS_ARCHIVE" \
+  fixture_trial python3 -B tests/redis-transport-contract/upstream/audit.py "$REDIS_RS_ARCHIVE" \
     --revision "$revision" --run > "$CARGO_TARGET_DIR/$revision.tsv"
   test -s "$CARGO_TARGET_DIR/$revision.tsv"
-  test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
 done
 ```
 
@@ -1276,8 +1303,9 @@ address. The refusal case reserves the local port of a client connected
 to the fixture without opening another listener.
 
 Each new TCP connection has a deadline and checks the supervisor's child
-handle before and after connecting. The TLS endpoint uses a test-owned
-loopback listener to forward the handshake over that checked socket.
+handle before and after connecting. Each TLS dial owns a new loopback
+listener and forwards its handshake over that checked socket. Cancellation
+drops the accept queue and aborts any relay still performing the handshake.
 Login can require `AUTH` and `SELECT` before Redis permits `INFO`. Before
 any test mutation, the same session must return the child's `process_id`
 and a unique 40-hex-digit `run_id` from `INFO server`. Every new session
@@ -1292,10 +1320,19 @@ private directory. On Unix it runs in a separate process group. Closing
 the control pipe, including on owner death, triggers kill, a one-second
 reap budget and directory removal. Explicit `close()` checks the supervisor
 exit and directory removal within three seconds for a started fixture.
-Cancellation during startup allows another five seconds. Cleanup errors
-fail the test. The forced-exit case kills only its own test owner and
-checks that the previously occupied port and directory are released.
-This does not cover simultaneous loss of the supervisor or the host.
+Cancellation during startup allows another five seconds. On timeout
+the caller reports failure and a separate thread retains the supervisor
+handle through exit and checks the directory. The supervisor stays
+responsible for its Redis child even if the one-second reap budget expires.
+
+The simulated owner stays in the runner's process group. Before starting
+Redis, it reports the supervisor PID and reserved port and waits for
+acknowledgement. The runner tests both killing that owner and closing
+its input pipe. The latter models runner loss without relying on the
+eight-second fallback. Both schedules check directory removal and port
+release even when the readiness check fails. This does not cover a
+permanently suspended supervisor, loss of the supervisor itself or loss
+of the host.
 
 These are the earlier two-crate trial instructions. The
 [combined fixture review hold](#redis-contract-fixture-review) also
