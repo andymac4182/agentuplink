@@ -3,6 +3,11 @@ use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::time::timeout;
 
+mod boundary;
+mod drain;
+#[cfg(feature = "upstream-seeds")]
+mod seeds;
+
 pub(super) const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
 
 pub(super) async fn receive(peer: &mut DuplexStream, want: &[u8]) {
@@ -11,8 +16,8 @@ pub(super) async fn receive(peer: &mut DuplexStream, want: &[u8]) {
     assert_eq!(bytes, want);
 }
 
-// At each incomplete prefix there must still be a waiter. Once complete,
-// the value must be delivered without a further byte, EOF, or a timer tick.
+// Basic scripted writes. Tests requiring observed read boundaries and
+// Pending use boundary::pair instead.
 async fn frame(
     lane: &Lane,
     peer: &mut DuplexStream,
@@ -45,13 +50,12 @@ async fn frame(
 }
 
 async fn valid(wire: &[u8], want: Value) {
-    let (io, mut peer) = duplex(16 * 1024);
-    let lane = open(io);
+    let (lane, mut peer) = boundary::pair(16 * 1024);
     for sizes in [&[wire.len()][..], &[1], &[3, 1, 4, 2]] {
-        let response = frame(&lane, &mut peer, wire, sizes).await.unwrap();
+        let response = peer.ping(&lane, wire, sizes).await.unwrap();
         assert_eq!(response, want);
     }
-    assert_eq!(frame(&lane, &mut peer, b"+OK\r\n", &[1]).await, Ok(ok()));
+    assert_eq!(peer.ping(&lane, b"+OK\r\n", &[1]).await, Ok(ok()));
 }
 
 async fn invalid(wire: &[u8]) {
@@ -106,8 +110,55 @@ async fn signed_integers() {
     ] {
         invalid(format!(":{literal}\r\n").as_bytes()).await;
     }
-    for bad in [b"$+1\r\n".as_slice(), b"*+1\r\n", b"$-2\r\n", b"*-2\r\n"] {
-        invalid(bad).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn length_forms() {
+    // The upstream parser treats any negative length as nil. Local clients
+    // distinguish the two null kinds and accept fewer length spellings.
+    for (header, expected) in [
+        ("$-1\r\n", Some(Bulk(None))),
+        ("*-1\r\n", Some(NullArray)),
+        (
+            "$-01\r\n",
+            cfg!(feature = "transport").then_some(Bulk(None)),
+        ),
+        ("*-01\r\n", cfg!(feature = "transport").then_some(NullArray)),
+        ("$-2\r\n", None),
+        ("*-2\r\n", None),
+        ("$+1\r\nx\r\n", None),
+        ("*+1\r\n:5\r\n", None),
+        ("$01\r\nx\r\n", Some(bulk("x"))),
+        ("*01\r\n:5\r\n", Some(Array(vec![Int(5)]))),
+        ("$00\r\n\r\n", Some(bulk(""))),
+        ("*00\r\n", Some(Array(vec![]))),
+    ] {
+        for nested in [false, true] {
+            let (wire, value) = if nested {
+                (
+                    format!("*2\r\n{header}+OK\r\n"),
+                    expected.clone().map(|v| Array(vec![v, ok()])),
+                )
+            } else {
+                (header.to_owned(), expected.clone())
+            };
+            if let Some(value) = value {
+                valid(wire.as_bytes(), value).await;
+            } else {
+                // Deliver once contiguously and once with a forced Pending
+                // immediately after the length marker, before any bad byte.
+                for prefix in [wire.len(), if nested { 5 } else { 1 }] {
+                    let (lane, mut peer) = boundary::pair(128);
+                    assert_eq!(
+                        peer.ping(&lane, wire.as_bytes(), &[prefix, wire.len()])
+                            .await,
+                        Err(Error::OutcomeUnknown),
+                        "{header:?}"
+                    );
+                    assert_eq!(command(&lane, "PING").await, Err(Error::NotDispatched));
+                }
+            }
+        }
     }
 }
 
@@ -173,8 +224,7 @@ fn tree(seed: &mut u32, depth: usize) -> Value {
 
 #[tokio::test(start_paused = true)]
 async fn generated_round_trips() {
-    let (io, mut peer) = duplex(16 * 1024);
-    let lane = open(io);
+    let (lane, mut peer) = boundary::pair(16 * 1024);
     let mut seed = 913;
     for _ in 0..512 {
         let value = tree(&mut seed, 4);
@@ -185,9 +235,36 @@ async fn generated_round_trips() {
             value => Ok(value),
         };
         for reads in [&[bytes.len()][..], &[1, 1 + seed as usize % 31, 3, 7]] {
-            assert_eq!(frame(&lane, &mut peer, &bytes, reads).await, want);
+            assert_eq!(peer.ping(&lane, &bytes, reads).await, want);
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn error_boundaries() {
+    let (lane, mut peer) = boundary::pair(256);
+    for (wire, want) in [
+        (
+            b"-ERR detail\r\n".as_slice(),
+            Err(Error::Server("ERR".into())),
+        ),
+        (
+            b"*2\r\n-ERR inner\r\n:11\r\n",
+            Ok(Array(vec![rejected("ERR"), Int(11)])),
+        ),
+        (
+            b"*2\r\n*1\r\n-WRONGTYPE inner\r\n+OK\r\n",
+            Ok(Array(vec![Array(vec![rejected("WRONGTYPE")]), ok()])),
+        ),
+    ] {
+        for width in 1..=wire.len() {
+            assert_eq!(peer.ping(&lane, wire, &[width]).await, want);
+        }
+        for widths in [&[1, 2][..], &[2, 1], &[3, 1, 4], &[5, 2]] {
+            assert_eq!(peer.ping(&lane, wire, widths).await, want);
+        }
+    }
+    assert_eq!(peer.ping(&lane, b":-18\r\n", &[1]).await, Ok(Int(-18)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -212,21 +289,12 @@ async fn every_chunk_and_mixed_errors() {
     }
     let commands = vec![args("PING"); values.len()];
     for n in 1..=bytes.len() {
-        let (io, mut peer) = duplex(512);
-        let lane = open(io);
-        let (response, ()) = timeout(Duration::from_millis(50), async {
-            tokio::join!(pipeline(&lane, &commands), async {
-                receive(&mut peer, &PING.repeat(values.len())).await;
-                for piece in bytes.chunks(n) {
-                    peer.write_all(piece).await.unwrap();
-                    tokio::task::yield_now().await;
-                }
-            })
-        })
-        .await
-        .unwrap();
+        let (lane, mut peer) = boundary::pair(512);
+        let response = peer
+            .exchange(pipeline(&lane, &commands), values.len(), &bytes, &[n])
+            .await;
         assert_eq!(response.unwrap(), values);
-        assert_eq!(frame(&lane, &mut peer, b":11\r\n", &[1]).await, Ok(Int(11)));
+        assert_eq!(peer.ping(&lane, b":11\r\n", &[1]).await, Ok(Int(11)));
     }
 }
 
@@ -273,11 +341,10 @@ async fn long_line_limit() {
         if size > limit {
             invalid(&wire).await;
         } else {
-            let (io, mut peer) = duplex(wire.len());
-            let lane = open(io);
+            let (lane, mut peer) = boundary::pair(wire.len());
             for reads in [&[wire.len()][..], &[7]] {
                 assert_eq!(
-                    frame(&lane, &mut peer, &wire, reads).await,
+                    peer.ping(&lane, &wire, reads).await,
                     Ok(Simple(vec![b'x'; size]))
                 );
             }

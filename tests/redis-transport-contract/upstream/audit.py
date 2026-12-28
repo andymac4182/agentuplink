@@ -3,15 +3,16 @@ import argparse
 from collections import Counter
 import csv
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
-from inventory import HERE, collect, report, require
+from inventory import HERE, SUPPLEMENT, collect_files, report, require, sources
 
 MANIFEST = HERE.parent / "Cargo.toml"
-SUPPLEMENT = {"doc", "seed", "harness", "example"}
 PROBES = {
     "request_cut": range(29), "failed_flush": [29], "reply_cut": range(6),
     "fragmented": range(29), "abandon_middle": [3], "duplex": [1, 4, 8, 16, 32, 128],
@@ -74,6 +75,10 @@ def mapping(cases, directory=HERE / "cases"):
                 require(len(matches) == 1, f"{where} unknown or ambiguous {path}:{key}")
                 case = matches[0]
                 require(case not in rows, f"{where} duplicate {path}:{key}")
+                if case.kind == "seed":
+                    test = "wire::seeds::" + case.name.replace("-", "_")
+                    require(test in left.tests and test in right.tests,
+                            f"{where} missing exact seed check {test}")
                 rows[case] = (left, right, note, where)
     return rows
 
@@ -110,11 +115,11 @@ def execute(transport):
     if transport:
         options += ["--features", "transport"]
     baseline = probes(cargo("run", *options))
-    tests = passed(cargo("test", *options, "--features", "upstream", "--test", "upstream",
-                         "--", "--test-threads=2", "--format=pretty"))
+    tests = passed(cargo("test", *options, "--features", "upstream-seeds", "--test", "upstream",
+                         "--", "--test-threads=1", "--format=pretty"))
     if transport:
         existing = passed(cargo("test", "-p", "redis-transport", "--", "--include-ignored",
-                                "--test-threads=2", "--format=pretty"))
+                                "--test-threads=1", "--format=pretty"))
         print(f"transport: {len(existing)} crate checks passed", file=sys.stderr)
         baseline.update("crate/" + test for test in existing)
     return tests, baseline
@@ -165,8 +170,19 @@ if __name__ == "__main__":
     parser.add_argument("checkout", type=Path)
     parser.add_argument("--run", action="store_true", help="require fresh passing local results")
     args = parser.parse_args()
-    items = collect(args.checkout)
+    files = sources(args.checkout)
+    items = collect_files(files)
     report(items)
     assignments = mapping(items)
-    audit(items, assignments, args.run)
+    if args.run:
+        # Reuse the pinned bytes from the inventory, even for a bare repo.
+        # No input from the caller's working tree or a prior audit.
+        with TemporaryDirectory(prefix="redis-contract-seeds-") as tmp:
+            for case in items:
+                if case.kind == "seed":
+                    (Path(tmp) / case.name).write_bytes(files[case.path])
+            os.environ["REDIS_CONTRACT_SEEDS"] = tmp
+            audit(items, assignments, True)
+    else:
+        audit(items, assignments, False)
     write(items, assignments, args.run)

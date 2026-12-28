@@ -52,7 +52,8 @@
 1139 | - | = | No recovery after an invalid provider update or automatic switch to another user.
 1195 1233 1263 1300 1342 1411 1457 | - | = | No provider-driven authentication, rotation, rejection handling or provider sharing over a cluster.
 [redis/examples/acl.rs]
-22 130 | acl::info | - setup::acl_login | Create, inspect and delete scoped users, command and channel rules. Twin can log in but cannot administer ACLs.
+22 | - | = | ASCII flowchart illustrating the ACL example. No executable code or assertions.
+130 | acl::info | - setup::acl_login | Create, inspect and delete scoped users, command and channel rules. Twin can log in but cannot administer ACLs.
 
 [redis/src/auth_management.rs]
 163 172 | - | = | No token lifetime, refresh threshold or background rotation configuration.

@@ -3,12 +3,12 @@
 1180 | - wire::packed_arguments | = | No ValueCodec allocation-transfer API. Check byte order across 8192, 8191 and 8192 byte fields separately.
 1207 | wire::error_codes_are_answers | = | Preserve ERR through DB-index and integer failures. Neither transport assigns redis-rs subtypes.
 1221 | wire::signed_integers wire::padded_integer_budget | = | Signed and padded decimals, nested offsets, extrema, unfinished prefixes, exact byte budgets and overflow. RESP2 forbids surrounding spaces.
-1267 1565 | wire::generated_round_trips wire::malformed_element_is_terminal | = | Bounded generated RESP2 trees plus invalid frames, complete and partial. No combine internals or claim of equivalent sample count.
-1279 | wire::signed_integers wire::nested_error_and_nulls wire::malformed_element_is_terminal wire::incomplete_bulk_at_eof wire::every_chunk_and_mixed_errors | = | Status, bulk, integer, rejection, nulls, nesting, concatenation and malformed framing. RESP3 is checked separately for refusal.
+1267 1565 | wire::generated_round_trips wire::malformed_element_is_terminal | = | Partial adaptation. Deterministic RESP2 tree oracle and invalid frames. Check contiguous and fragmented delivery with observed Pending. No redis-rs fast/combine differential decoding, shrinker or equivalent trial count.
+1279 | wire::length_forms wire::signed_integers wire::nested_error_and_nulls wire::malformed_element_is_terminal wire::incomplete_bulk_at_eof wire::every_chunk_and_mixed_errors | = | Partial adaptation. Values, concatenation and malformed framing. Both reject $-2 and *-2 (upstream nil). Transport accepts $-01 and *-01 as distinct nulls, Twin rejects both. No internal fast path comparison or RESP3.
 1370 1873 | wire::aggregate_boundaries | = | Arrays below, at and past each client's own depth bound. Sets have no RESP2 representation.
 1392 | wire::every_chunk_and_mixed_errors probe/fragmented | = | Mixed replies across every chunk width and a valid following slot.
 1439 | wire::long_line_limit wire::generated_round_trips | = | Reuse after draining, incomplete values and seven-byte chunks. A 5000-byte status exceeds Twin's default.
-1601 | wire::every_chunk_and_mixed_errors wire::error_codes_are_answers wire::nested_error_and_nulls | = | Complete without more input and preserve error positions including nested errors. No RESP3 blob errors.
+1601 | wire::error_boundaries wire::every_chunk_and_mixed_errors wire::error_codes_are_answers wire::nested_error_and_nulls | = | Partial adaptation. Complete on the final read without advancing time. Preserve nested and top-level errors. No redis-rs differential call trace or RESP3 blob errors.
 1628 1676 | wire::malformed_element_is_terminal | = | Inner and outer bad markers and non-decimal nested integers fail before timeout and retire the lane.
 1651 | wire::aggregate_boundaries probe/fragmented | = | No early completion during byte-at-a-time aggregate delivery.
 1691 | wire::truncated_or_clean_end probe/idle_eof probe/reply_cut | = | Final complete reply survives close. Check every prefix of a short reply and repeated subsequent calls.
@@ -16,20 +16,43 @@
 1758 1783 1797 1809 1821 1834 1847 1859 1892 | - wire::refuses_resp3 | = | RESP3 numeric, map, boolean, blob error, big number, set and push types and their internal limits cannot be decoded. Guards only.
 
 [redis/tests/parser.rs]
-partial_io_parse parse_redis_value_roundtrip | wire::generated_round_trips wire::aggregate_boundaries | = | Compare original trees with decoded values after contiguous writes, partial reads and Pending.
+partial_io_parse parse_redis_value_roundtrip | wire::generated_round_trips wire::aggregate_boundaries | = | Partial adaptation. Compare deterministic RESP2 trees with decoded values after contiguous writes and observed partial reads and Pending. No upstream generator, shrinker or RESP3.
+
+[redis/benches/bench_basic.rs]
+299 | wire::drain::heterogeneous | = | Six-element mixed RESP2 arrays with binary values of 16, 256 and 4096 bytes, distinct status, empty array, nil and large signed integer.
+[redis/benches/bench_codec.rs]
+143 | wire::drain::reuse | = | Complete the exact number of replies and read a sentinel after every batch. Include a MiB bulk, 5000 fields and 1000-command batches. Depths 50 and 90 exceed both clients' limits. No Criterion timing.
 
 [afl/parser/src/main.rs]
-parser | wire::generated_round_trips wire::malformed_element_is_terminal | = | Deterministic value oracle and error corpus. No AFL campaign.
+parser | wire::generated_round_trips wire::malformed_element_is_terminal | = | Partial adaptation. Deterministic RESP2 value oracle and error corpus. No AFL campaign or upstream differential parser.
 [afl/parser/src/codec.rs]
-codec | wire::generated_round_trips wire::every_chunk_and_mixed_errors wire::truncated_or_clean_end | = | Partial-read timing, EOF and order against independent expectations.
+codec | wire::generated_round_trips wire::every_chunk_and_mixed_errors wire::truncated_or_clean_end | = | Partial adaptation. Observed read boundaries, EOF and order against independent expectations. No AFL campaign or upstream differential codec trace.
 
 [afl/parser/in]
-array array-null bulkstring bulkstring-null integer string | wire::generated_round_trips wire::nested_error_and_nulls | = | RESP2 value and null distinctions with multiple delivery boundaries.
-error | wire::error_codes_are_answers | = | Server code survives as a completed response.
-eof-missing-crlf invalid-string | wire::incomplete_bulk_at_eof | = | A truncated body or terminator cannot complete a command.
-large-line | wire::long_line_limit | = | Long status and exact line cap. Excess length retires the connection.
-pipeline | wire::every_chunk_and_mixed_errors wire::refuses_resp3 | = | Check RESP2 sequence order, then guard unsupported marker families separately.
-attribute big-number blob-error boolean double double-special map nested null push-invalidate push-message set verbatim | - wire::refuses_resp3 | = | RESP3-only seed. Verify refusal of these markers, including inside arrays.
+array | wire::seeds::array | = | Preserve integer, null bulk and text in order.
+array-null | wire::seeds::array_null | = | Distinguish a null array from an empty array or a null bulk.
+bulkstring | wire::seeds::bulkstring | = | Exact six-byte bulk payload and following reply.
+bulkstring-null | wire::seeds::bulkstring_null | = | Preserve the null bulk and following reply.
+integer | wire::seeds::integer | = | Return the exact integer with contiguous and partial delivery.
+string | wire::seeds::string | = | Status remains distinct from a bulk reply.
+error | wire::seeds::error | = | ERR is a completed response and the next integer survives.
+eof-missing-crlf | wire::seeds::eof_missing_crlf | = | Complete body without terminator cannot complete a command.
+invalid-string | wire::seeds::invalid_string | = | Body shorter than the declared length before EOF retires the lane.
+large-line | wire::seeds::large_line wire::long_line_limit | = | Transport accepts the full 5000-byte status and following integer. Twin retires the connection at its configured line limit.
+pipeline | wire::seeds::pipeline wire::every_chunk_and_mixed_errors | = | Partial adaptation. Three ordered RESP2 replies, then terminal refusal of the RESP3 tail without returning its final integer to a new caller.
+attribute | - wire::seeds::attribute | = | Cannot decode an attribute prefix and an attached reply.
+big-number | - wire::seeds::big_number | = | No RESP3 arbitrary-precision number marker.
+blob-error | - wire::seeds::blob_error | = | No length-prefixed blob error representation.
+boolean | - wire::seeds::boolean | = | No RESP3 boolean pair even in a RESP2 array.
+double | - wire::seeds::double | = | No RESP3 floating point marker.
+double-special | - wire::seeds::double_special | = | No RESP3 infinities or NaN in an array.
+map | - wire::seeds::map | = | No RESP3 dictionary with boolean values.
+nested | - wire::seeds::nested | = | No nested RESP3 maps, sets or push messages.
+null | - wire::seeds::null | = | No untyped RESP3 null marker.
+push-invalidate | - wire::seeds::push_invalidate | = | No RESP3 invalidation pushes on the lane.
+push-message | - wire::seeds::push_message | = | No RESP3 message pushes on the lane.
+set | - wire::seeds::set | = | No RESP3 unordered set reply.
+verbatim | - wire::seeds::verbatim | = | No RESP3 tagged verbatim reply.
 
 [redis/src/errors/mod.rs]
 35 | wire::truncated_or_clean_end probe/idle_eof | = | A closed stream is terminal. Distinguish unanswered from never dispatched.

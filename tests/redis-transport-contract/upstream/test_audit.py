@@ -27,6 +27,16 @@ class Decisions(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             self.parse(self.row + "\n" + self.row.replace("12", "integer"))
 
+    def test_seeds_require_their_own_check_even_if_excluded(self):
+        seed = Case("afl/parser/in/big-number", 1, "seed", "big-number")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "seed.cases"
+            for other in ("wire::seeds::array", "- wire::refuses_resp3", "-"):
+                path.write_text("[afl/parser/in]\nbig-number | - wire::seeds::big_number | "
+                                + other + " | No arbitrary precision number.\n")
+                with self.assertRaisesRegex(ValueError, "missing exact seed"):
+                    audit.mapping([seed], path.parent)
+
     def test_missing_decision(self):
         with redirect_stderr(StringIO()), self.assertRaisesRegex(ValueError, "1 missing"):
             audit.audit([self.case], self.parse(""), False)

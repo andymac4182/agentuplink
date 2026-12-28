@@ -20,6 +20,7 @@ ATTRIBUTE = re.compile(
 FUNCTION = re.compile(r"^\s*(?:async\s+)?fn\s+(\w+)\s*\(")
 FENCE = re.compile(r"^\s*(?://[/!]\s*)?\x60{3}([a-z_,]*)\s*$")
 QUICK = re.compile(r"^\s*agree_on_(?:int|double)!\((\w+),")
+SUPPLEMENT = {"doc", "seed", "harness", "example", "bench_check"}
 
 
 @dataclass(frozen=True)
@@ -109,6 +110,8 @@ def rust_cases(path, source):
                 start, mode = fence
                 require(not opening[1], f"unbalanced fence {path}:{start}")
                 if mode not in {"text", "plain", "sh", "ini"}:
+                    if path == "redis/examples/acl.rs" and start == 22:
+                        mode = "diagram"
                     yield Case(path, start, "doc", f"doc{start}", (mode,), "ignore" in mode)
                 fence = None
             continue
@@ -137,11 +140,21 @@ def rust_cases(path, source):
     if path in ("afl/parser/src/main.rs", "afl/parser/src/codec.rs"):
         pos = next(i for i, s in enumerate(lines, 1) if "fuzz!(" in s)
         yield Case(path, pos, "harness", "codec" if path.endswith("codec.rs") else "parser")
+    if path.startswith("redis/benches/"):
+        for i, line in enumerate(lines, 1):
+            if re.search(r"\b(?:debug_)?assert(?:_eq|_ne)?!", line):
+                function = next(FUNCTION.match(item)[1] for item in reversed(lines[:i])
+                                if FUNCTION.match(item))
+                yield Case(path, i, "bench_check", function)
 
 
 def collect(repo):
+    return collect_files(sources(repo))
+
+
+def collect_files(files):
     cases = []
-    for path, data in sorted(sources(repo).items()):
+    for path, data in sorted(files.items()):
         if path.endswith(".rs"):
             cases.extend(rust_cases(path, data.decode()))
         elif path.startswith("afl/parser/in/"):
@@ -149,7 +162,7 @@ def collect(repo):
     # Independent totals from reviewing test attributes, expansions and programs.
     require(Counter(c.kind for c in cases) == {
         "test": 997, "async_test": 209, "tokio::test": 34, "rstest": 26, "quickcheck": 22,
-        "doc": 167, "harness": 2, "seed": 24, "example": 15,
+        "doc": 167, "harness": 2, "seed": 24, "example": 15, "bench_check": 2,
     }, "reconcile the corpus before updating the pin")
     require(len({(c.path, c.line) for c in cases}) == len(cases), "duplicate source locations")
     return cases
@@ -157,7 +170,7 @@ def collect(repo):
 
 def report(cases):
     kinds = Counter(c.kind for c in cases)
-    bodies = [c for c in cases if c.kind not in {"doc", "harness", "seed", "example"}]
+    bodies = [c for c in cases if c.kind not in SUPPLEMENT]
     print(f"{len(bodies)} test bodies ({sum('/src/' in c.path for c in bodies)} inline, "
           f"{sum(c.ignored for c in bodies)} ignored), "
           f"{sum(len(c.variants) or 1 for c in bodies)} potential invocations", file=sys.stderr)

@@ -5,8 +5,9 @@ identifies redis-rs as a third-party library. Its
 [crate manifest](https://github.com/redis-rs/redis-rs/blob/beae89b8cf8880bb69520421cdba8a68344efda3/redis/Cargo.toml)
 points to [redis-rs/redis-rs](https://github.com/redis-rs/redis-rs).
 We reviewed [beae89b8](https://github.com/redis-rs/redis-rs/commit/beae89b8cf8880bb69520421cdba8a68344efda3),
-the public main tip on 2026-12-27 at 09:11 UTC. This pin identifies the
-test reference only. The relay's dependency and defaults are unchanged.
+the public main tip on 2026-12-27 at 09:11 UTC. The reference package
+is redis-rs `2.0.0-rc.7`. The workspace lockfile still selects `1.8.5`.
+The relay's defaults are unchanged.
 The [source record](../../../docs/sources.md#redis-client-test-reference-2026-12-27)
 includes the manifest and both notice checksums.
 
@@ -36,7 +37,8 @@ row there is evidence only for the assertions in that probe.
 The inventory inspects 206 tracked files including 142 Rust files. Each
 source path plus line is unique, even when sync and async modules reuse
 a function name. The complete feature union covers 1,288 test bodies in
-74 files, including nine ignored by upstream.
+73 files, including nine tests ignored by upstream. The macro template
+file itself defines no additional test body.
 
 | Package | Inline | Integration |
 | --- | ---: | ---: |
@@ -44,8 +46,9 @@ a function name. The complete feature union covers 1,288 test bodies in
 | redis-test | 81 | 1 |
 
 The 997 plain tests, 34 Tokio tests, 209 async test attributes, 26 rstest
-functions and 22 QuickCheck properties include the two parser properties
-and 20 numeric macro invocations. The four rstest templates in
+functions and 22 QuickCheck registrations include the two parser properties
+and 20 numeric macro invocations. Two of the 997 ordinary tests also call
+QuickCheck internally (parser lines 1267 and 1565). The four rstest templates in
 `test-macros` generate tests for annotated functions. The variant column
 expands their runtime, connection and boolean dimensions and the explicit
 rstest cases and values (1,636 potential invocations including ignored and
@@ -54,13 +57,14 @@ matrix, Redis version, argument loop, random samples or thread count.
 The eight additional functions named `test_*` without test attributes
 are helpers called by tests or an example.
 
-The 208 supplemental rows include 167 Rust documentation blocks
-(including cfg docs, 128 no-run examples, one compile-fail and five
-ignored blocks), 15 example programs, both AFL targets and their 24 seed
-inputs. Track these separately from unit and integration tests.
-Standalone Markdown, shell and text snippets, Criterion workloads,
-support code, the AFL reproducer and the placeholder Valkey crate do not
-define additional tests. The extractor is specific to this pin. Recheck
+The 210 supplemental rows include 167 documentation fences. Of these,
+32 are regular Rust blocks, 128 are no-run examples, one is compile-fail,
+five are ignored and one is a non-executable ACL flowchart. The rest
+are 15 example programs, both AFL targets, their 24 seed inputs and two
+assertions inside Criterion workloads. Count the assertions separately
+from unit and integration tests. No performance measurement is implied.
+Standalone Markdown, shell and text snippets, support code, the AFL
+reproducer and the placeholder Valkey crate do not define additional tests. The extractor is specific to this pin. Recheck
 macros, attributes, documentation and fixtures before any update.
 
 ## Attribution
@@ -102,10 +106,16 @@ client count in the mapping. Neither client exposes a subscription API.
 ```sh
 M=tests/redis-transport-contract/Cargo.toml
 export REDIS_CONTRACT_MODULES=/opt/homebrew/lib/redis/modules
-cargo test --locked --manifest-path "$M" --test upstream --features upstream
-cargo test --locked --manifest-path "$M" --test upstream --features upstream,transport
-cargo test --locked -p redis-transport -- --include-ignored --test-threads=2
+export CARGO_BUILD_JOBS=1
+cargo test --locked --manifest-path "$M" --test upstream --features upstream -- --test-threads=1
+cargo test --locked --manifest-path "$M" --test upstream --features upstream,transport -- --test-threads=1
+cargo test --locked -p redis-transport -- --include-ignored --test-threads=1
 ```
+
+These standalone commands omit the 24 raw inputs. The complete audit uses
+`upstream-seeds` and supplies the exact data files from the verified Git
+archive in a temporary directory. Each input requires a distinct named
+check for both clients, including refusals. No upstream executable runs.
 
 The [integer probe](../tests/upstream/wire.rs) adapts
 [the upstream parsing check](https://github.com/redis-rs/redis-rs/blob/beae89b8cf8880bb69520421cdba8a68344efda3/redis/src/parser.rs#L1221).
@@ -113,6 +123,22 @@ The local clients follow the [RESP integer grammar](https://redis.io/docs/latest
 They accept signed decimal digits, including leading zeroes. They reject
 whitespace even though the upstream fallback trims it. A malformed frame
 after dispatch is an unknown outcome and the connection is retired.
+
+Null bulks and null arrays remain different values. The [upstream
+parser](https://github.com/redis-rs/redis-rs/blob/beae89b8cf8880bb69520421cdba8a68344efda3/redis/src/parser.rs#L163)
+accepts negative bulk and array lengths as nil. Both local clients accept
+`$-1` and `*-1` and reject `$-2` and `*-2`. Transport accepts `$-01` and
+`*-01` as nulls. Twin rejects both. The tests exercise top-level and
+nested forms including padded nonnegative lengths and forced read splits.
+
+The [read observer](../tests/upstream/wire/boundary.rs) waits for the
+client to consume the entire prefix and poll its socket to `Pending`
+before sending the next fragment. Tests check that the final bytes
+suffice without advancing virtual time. Other scripted writes alone
+make no claim about read boundaries. The generated RESP2 cases use an
+independent value oracle. They cover part of the parser scenarios and
+do not reproduce redis-rs's differential comparison with `combine`,
+its internal mode and call trace, or any AFL or QuickCheck campaign.
 
 ## Reading the mapping
 
@@ -161,12 +187,13 @@ Checks attached only to exclusions never earn credit.
 
 | Source | Both | Transport only | Twin only | Neither | Total |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Test bodies | 170 | 231 | 9 | 878 | 1,288 |
-| Rust doc blocks | 45 | 41 | 0 | 81 | 167 |
+| Test bodies | 169 | 231 | 9 | 879 | 1,288 |
+| Documentation fences | 45 | 40 | 0 | 82 | 167 |
+| Benchmark assertions | 2 | 0 | 0 | 0 | 2 |
 | Example programs | 7 | 5 | 0 | 3 | 15 |
 | AFL targets | 2 | 0 | 0 | 0 | 2 |
 | AFL seeds | 11 | 0 | 0 | 13 | 24 |
-| All sources | 235 | 277 | 9 | 975 | 1,496 |
+| All sources | 236 | 276 | 9 | 977 | 1,498 |
 
 For example, a scripted redirect reply checks preservation of the
 server's code. It gives no credit for cluster discovery, slot routing or
