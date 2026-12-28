@@ -34629,10 +34629,12 @@ mod stream_identity_tests {
                 && session.terminal_fin_failure_deadline.is_armed()
         }));
 
-        // Restore a live carrier only to account the connector's terminal
-        // cursor. This leaves the failed relay FIN debt present while making
-        // the forged opposite-direction FORGET evidence realistic.
-        let (peer_tx, mut peer_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
+        // Restore a live carrier with room for one frame so the connector's
+        // terminal cursor is accounted by ACK while the relay's local FIN
+        // still fails to publish. This leaves the failed relay FIN debt
+        // present while making the forged opposite-direction FORGET evidence
+        // realistic.
+        let (peer_tx, mut peer_rx) = mpsc::channel(1);
         if let Some(session) = actor.sessions.get_mut(&key.scope()) {
             session.active_carrier = Some(DataCarrier {
                 disconnecting: Default::default(),
@@ -34662,12 +34664,10 @@ mod stream_identity_tests {
                 false,
             )
             .await;
-        for _ in 0..2 {
-            let Some(DataOutbound::Binary(mut bytes)) = peer_rx.recv().await else {
-                panic!("peer terminal accounting must emit ACK and local FIN");
-            };
-            bytes.release();
-        }
+        let Some(DataOutbound::Binary(mut bytes)) = peer_rx.recv().await else {
+            panic!("peer terminal accounting must emit ACK");
+        };
+        bytes.release();
         let receive_state = actor
             .sessions
             .get(&key.scope())
