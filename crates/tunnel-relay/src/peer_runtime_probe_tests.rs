@@ -328,6 +328,28 @@ pub(crate) struct PeerRouteParts {
     pub(crate) target: PeerRouteTarget,
 }
 
+impl PeerRouteParts {
+    /// Install the exact same sample before and after a withdrawal so the
+    /// only difference the actor can see is the recovery generation.
+    pub(crate) async fn report_load(&self, sample: crate::even_out::LoadSample) {
+        self.client_provider
+            .set_route_targets(vec![self.target.clone()]);
+        let readiness = &self.client_readiness;
+        let pin = &self.target.approved_spki_sha256()[0];
+        assert!(
+            readiness
+                .record_probe_with_load_at(
+                    readiness.current_revision(),
+                    &self.target,
+                    pin,
+                    Some(sample)
+                )
+                .await
+                .expect("report current load")
+        );
+    }
+}
+
 pub(crate) async fn peer_route_parts(
     max_streams_per_connection: usize,
     stream_timeout: Duration,
@@ -775,6 +797,166 @@ async fn real_h3_probe_accepts_authenticated_empty_eof() {
         "empty authenticated probe failed: {result:?}"
     );
     assert!(fixture.client_readiness.is_ready());
+    fixture.shutdown().await;
+}
+
+/// M7-C269: the health answer says how many exits a relay holds while that
+/// relay has it to say, and what it said counts only while it answers.
+#[tokio::test]
+async fn a_relay_tells_its_peers_how_many_exits_it_holds() {
+    let fixture = H3Fixture::new(ProbeMode::Runtime, 2).await;
+    let targets = vec![fixture.target.clone()];
+    fixture.client_provider.set_route_targets(targets.clone());
+    let said = || {
+        let loads = fixture.client_runtime.peer_loads().expect("membership");
+        assert_eq!(
+            loads.targets.as_slice(),
+            std::slice::from_ref(&fixture.target)
+        );
+        assert_eq!(loads.samples.len(), 1);
+        loads.samples[0].map(|(load, _)| load)
+    };
+    assert_eq!(said(), None, "not asked yet");
+    fixture.restore_server_cluster_readiness().await;
+    assert!(fixture.server_runtime.reports_ready());
+    let load = crate::even_out::RelayLoad {
+        held: 13_333,
+        ready_for: 60,
+    };
+    let period = fixture.server_readiness.ready_period();
+    for tells in [None, Some(load), None, Some(load)] {
+        fixture
+            .server_runtime
+            .set_load(tells.map(|it| (it, period)));
+        fixture
+            .client_runtime
+            .refresh_required_routes(targets.clone())
+            .await
+            .expect("the peer answers");
+        assert_eq!(said(), tells);
+    }
+    // A binding provider can withdraw readiness without changing the
+    // installed route table. Even an immediate recovery invalidates the
+    // local sample that preceded an unready /readyz answer.
+    fixture.server_provider.set_ready(false);
+    assert!(!fixture.server_runtime.reports_ready());
+    fixture.server_provider.set_ready(true);
+    assert!(fixture.server_runtime.reports_ready());
+    fixture.server_runtime.set_load(Some((load, period)));
+    fixture
+        .client_runtime
+        .refresh_required_routes(targets.clone())
+        .await
+        .expect("binding restored");
+    assert_eq!(said(), None, "old settled time after binding recovery");
+    let period = fixture.server_readiness.ready_period();
+    fixture.server_runtime.set_load(Some((load, period)));
+    // A ready sample cannot accompany a probe once /readyz has changed,
+    // even in the brief interval before the next local count.
+    fixture.withdraw_server_cluster_readiness().await;
+    fixture
+        .client_runtime
+        .refresh_required_routes(targets.clone())
+        .await
+        .expect("probe while unready");
+    assert_eq!(said(), None, "withdrawn");
+    fixture.restore_server_cluster_readiness().await;
+    assert!(fixture.server_runtime.reports_ready());
+    // A late actor reply still carries the pre-withdrawal period.
+    fixture.server_runtime.set_load(Some((load, period)));
+    fixture
+        .client_runtime
+        .refresh_required_routes(targets.clone())
+        .await
+        .expect("probe after recovery");
+    assert_eq!(said(), None, "stale settled time after recovery");
+    let current = fixture.server_readiness.ready_period();
+    assert_ne!(period, current);
+    let fresh = crate::even_out::RelayLoad {
+        ready_for: 0,
+        ..load
+    };
+    fixture.server_runtime.set_load(Some((fresh, current)));
+    fixture
+        .client_runtime
+        .refresh_required_routes(targets.clone())
+        .await
+        .expect("new period");
+    assert_eq!(said(), Some(fresh));
+
+    // The probe must answer without a load even for a sample carrying
+    // the current period during a clock or node-fence withdrawal.
+    use crate::{
+        clock_offset::{ClockOffsetHealth, Measurement},
+        node_fence::{NodeFence, NodeFenceEvidence},
+    };
+    let clock = Arc::new(ClockOffsetHealth::new());
+    let fence = NodeFence::new("test", DESTINATION_NODE, DESTINATION_BOOT);
+    let checks = crate::health::ReadinessChecks {
+        authority: None,
+        clock: Some(Arc::clone(&clock)),
+        node_fence: Some(Arc::clone(&fence)),
+    };
+    crate::RelayReadiness::new(Some(Arc::clone(&fixture.server_runtime)), checks).track_settling();
+    let report = || {
+        fixture
+            .server_runtime
+            .set_load(Some((load, fixture.server_readiness.ready_period())))
+    };
+    let probe = async || {
+        fixture
+            .client_runtime
+            .refresh_required_routes(targets.clone())
+            .await
+            .expect("probe answered");
+        said()
+    };
+    let sample = |ms| {
+        for _ in 0..2 {
+            clock.record(&Measurement::Offset(chrono::TimeDelta::milliseconds(ms)));
+        }
+    };
+    sample(5_001);
+    report();
+    assert_eq!(probe().await, None, "no load while skewed");
+    sample(4_000);
+    assert_eq!(probe().await, None, "no stale load on recovery");
+    report();
+    assert_eq!(probe().await, Some(load));
+    sample(5_001);
+    sample(4_000);
+    assert_eq!(probe().await, None, "unobserved clock withdrawal");
+    assert!(fence.observe_refusal(
+        &tunnel_catalog::CatalogError::Conflict(tunnel_catalog::NODE_FENCED),
+        NodeFenceEvidence::Renew,
+    ));
+    report();
+    assert_eq!(probe().await, None, "no load while fenced");
+    let catalog: tunnel_catalog::SharedCatalog = Arc::new(MemoryCatalog::new());
+    fence.check_once(&catalog).await;
+    assert_eq!(
+        probe().await,
+        None,
+        "a late sample predating fence recovery"
+    );
+    report();
+    assert_eq!(probe().await, Some(load));
+
+    fixture.server_runtime.begin_leaving();
+    fixture
+        .client_runtime
+        .refresh_required_routes(targets.clone())
+        .await
+        .expect("probe while leaving");
+    assert_eq!(said(), None, "leaving");
+    let mode = ProbeMode::Blackhole as u8;
+    fixture.mode.store(mode, Ordering::Release);
+    fixture
+        .client_runtime
+        .refresh_required_routes(targets)
+        .await
+        .expect_err("the peer is silent");
+    assert_eq!(said(), None, "a silent peer says nothing");
     fixture.shutdown().await;
 }
 

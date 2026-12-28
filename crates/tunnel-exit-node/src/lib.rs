@@ -2389,6 +2389,19 @@ pub const NETWORK_CHANGED: &str = "this host changed network";
 /// (`[connection] follow_network`). Retryable.
 pub const HOST_SLEPT: &str = "this host slept";
 
+/// The `scope` of the transport error of a session whose relay said that it is
+/// stopping before it ended the session (task row M7-C265).  The next relay is
+/// as good as ever, so this is no reason to wait longer than after a session
+/// that lasted.
+pub const RELAY_STOPPING_SCOPE: &str = "the relay is stopping; control read";
+
+/// The same for a relay that lets its devices go one by one before it stops
+/// (task row M7-C268).  It spreads them itself, so each may come back at once.
+pub const RELAY_LET_GO_SCOPE: &str = "the relay let this device go; control read";
+
+/// The longest wait of a device that its relay let go, at random from nothing.
+pub(crate) const LET_GO_SPREAD: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// `Transport` scope of a `STREAM_FORGET` whose terminal proof was still
 /// waiting for the relay's final data-channel ACK when its bounded
 /// revalidation window ended (task row M6-C105). Everything but that ACK

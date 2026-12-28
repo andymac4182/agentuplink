@@ -6174,6 +6174,8 @@ async fn start_relay(
         membership_reconcile_seconds: 1,
         peer_idle_timeout_seconds: 60,
         tolerated_unreachable_peers: 0,
+        leave_seconds: 0,
+        even_out_per_second: 0,
         peer_links: None,
         peer_drain_timeout_seconds: 5,
         checkpoint_timeout_seconds: 2,
@@ -6416,15 +6418,17 @@ async fn start_relay(
         RelayBeaconTiming::default(),
     )
     .map_err(|error| HarnessError::InvalidInput(format!("relay liveness: {error}")))?;
-    // As `startup.rs` does before it binds: a marker this node's previous
-    // boot left is deleted first.
-    tunnel_relay::relay_beacon::clear_departure_marker_before_start(
-        &catalog,
-        &fixture.deployment_incarnation,
-        &node.node_id,
-    )
-    .await
-    .map_err(|error| HarnessError::Redis(format!("clearing departure marker: {error}")))?;
+    if !tunnel_relay::relay_beacon::ROLLING_UPDATE {
+        // As `startup.rs` does before it binds: a marker this node's previous
+        // boot left is deleted first.
+        tunnel_relay::relay_beacon::clear_departure_marker_before_start(
+            &catalog,
+            &fixture.deployment_incarnation,
+            &node.node_id,
+        )
+        .await
+        .map_err(|error| HarnessError::Redis(format!("clearing departure marker: {error}")))?;
+    }
     let departure_barrier = tunnel_relay::DepartureBarrier::new();
     liveness.install_departure_barrier(Arc::clone(&departure_barrier));
     let peer_runtime = Arc::new(

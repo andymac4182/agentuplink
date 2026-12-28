@@ -65,6 +65,7 @@ x509-parser = "0.18.1"
 [features]
 # Keep one-use data tickets on the owner. Redis still decides admission.
 relay-local-tickets = []
+rolling-update = ["tunnel-cluster/rolling-update"]
 default = ["public", "t3-connect"]
 # The `[public]` table and `tunnel-relay public` (docs/public-services.md).
 # The addon does without: an embedded relay cannot serve it.

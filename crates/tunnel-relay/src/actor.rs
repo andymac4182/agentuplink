@@ -106,12 +106,15 @@ mod grant_digests;
 mod idle_identity;
 #[path = "actor_late_resets.rs"]
 mod late_resets;
+#[path = "actor_leaving.rs"]
+mod leaving;
 #[path = "actor_pause.rs"]
 mod pause;
 #[path = "actor_renewal_repeat.rs"]
 mod renewal_repeat;
 use freeze_hold::sleep_until_hold_deadline;
 pub(crate) use freeze_hold::{ROTATION_FREEZE_ECHO_CODE, ROTATION_FREEZE_RETRY_AFTER_MS};
+pub use leaving::ExitsLetGo;
 
 #[path = "actor_connector_rejected.rs"]
 mod connector_rejected;
@@ -148,7 +151,7 @@ use rotation_attempt_state::{AbortEvent, AbortExchange, PeerPhasePins, RotationF
 
 #[path = "actor_http_open.rs"]
 mod reserved_open;
-pub(crate) use reserved_open::{HttpOpening, HttpRoute};
+pub(crate) use reserved_open::{HttpDispatch, HttpOpening, HttpRoute};
 use reserved_open::{ReclaimWindow, RenewedOffer, Reservations, WarmExits};
 
 #[path = "actor_http_stream.rs"]
@@ -5551,6 +5554,8 @@ struct DeviceSession {
     /// it back, and it is 1.7 KB.
     rotation: Option<Box<RotationRuntime>>,
     last_rotation: Instant,
+    /// When the exit joined this relay.
+    joined: Instant,
     /// When the policy timer first held this session's due rotation back
     /// (task row E1-34), for either reason: the relay would have refused the
     /// candidate, or the cap on rotations still preparing was reached.
@@ -5980,6 +5985,21 @@ enum Command {
         response:
             oneshot::Sender<Option<(crate::membership_runtime::OwnershipSurrenderCause, usize)>>,
     },
+    /// Let every exit go within `window`, before a planned stop
+    /// ([`leaving`]). Answers once the last one has gone.
+    LetExitsGo {
+        began: tokio::time::Instant,
+        window: Duration,
+        done: oneshot::Sender<ExitsLetGo>,
+    },
+    /// Let up to `most` quiet exits go to other relays, and say how many are
+    /// left and how many went (M7-C269).
+    LetSomeGo {
+        most: usize,
+        keep: usize,
+        check: crate::even_out::ReleaseCheck,
+        response: oneshot::Sender<(usize, usize)>,
+    },
     /// Test hook: run a closure against the live actor between commands.
     #[cfg(test)]
     TestMutate(Box<dyn FnOnce(&mut RelayActor) + Send>),
@@ -6076,6 +6096,7 @@ impl Command {
             // change. The common hook still drains refused cancellations.
             Self::Tick => HttpMaintenanceScope::None,
             Self::Shutdown(_) | Self::SurrenderOwnership { .. } => HttpMaintenanceScope::All,
+            Self::LetExitsGo { .. } | Self::LetSomeGo { .. } => HttpMaintenanceScope::None,
         }
     }
 }
@@ -6447,6 +6468,17 @@ impl RelayHandle {
         done_rx.await.expect("the bytes were counted");
     }
 
+    /// Advance only the age used to select idle exits for rebalancing.
+    pub(crate) async fn age_exit_for_test(&self, key: SessionKey) {
+        self.mutate_for_test(move |actor| {
+            let session = actor.session_mut(&key).expect("session");
+            session.joined = Instant::now()
+                .checked_sub(crate::even_out::STAYED)
+                .expect("a minute ago");
+        })
+        .await;
+    }
+
     /// Route-test hook (task row M6-C210): put `key`'s session into a frozen
     /// scheduled rotation attempt on the live actor, and wait until it is.
     pub(crate) async fn enter_rotation_freeze_for_test(&self, key: SessionKey) {
@@ -6713,6 +6745,13 @@ impl RelayHandle {
             #[cfg(test)]
             owner_backlog: owner_backlog.clone(),
         };
+        if options
+            .cluster
+            .as_ref()
+            .is_some_and(|cluster| cluster.leave_seconds != 0)
+        {
+            handle.http_hop_aggregates.track_responses();
+        }
         let wide_credit = http_stream::WideCredit::new(options.limits.http_wide_credit_mib);
         if options.limits.http_body_zstd {
             let switch = handle.http_forward_diagnostics.body_zstd().busy();
@@ -6777,6 +6816,7 @@ impl RelayHandle {
             owner_release_complete,
             maintenance_tick_pending: maintenance_tick_pending.clone(),
             lifecycle: ActorLifecycle::Running,
+            leaving: None,
             freeze_hold: freeze_hold::FreezeHold::default(),
             deadline_wakes: deadline_wake::DeadlineWakes::default(),
             scheduled_rotation_refill: fleet_rotation::ScheduledRotationRefill::default(),
@@ -7265,12 +7305,13 @@ impl RelayHandle {
         service_id: Uuid,
         mut grant: GrantSnapshot,
         consumer_expires_at: chrono::DateTime<Utc>,
-        route: HttpRoute,
+        route: HttpRoute<'_>,
         allow_body_zstd: bool,
     ) -> Result<HttpStreamRegistration, RelayError> {
-        let (mut request_id, opening, admission) = match route {
-            HttpRoute::Local(kind) => (None, kind, None),
-            HttpRoute::Forwarded(id, kind, edge) => (Some(id), kind, edge),
+        let (mut request_id, opening, admission, mut dispatch) = match route {
+            HttpRoute::Local(kind) => (None, kind, None, None),
+            HttpRoute::ObservedLocal(kind, dispatch) => (None, kind, None, Some(dispatch)),
+            HttpRoute::Forwarded(id, kind, edge) => (Some(id), kind, edge, None),
         };
         let mut expected = None;
         let mut wait_deadline = None;
@@ -7296,12 +7337,20 @@ impl RelayHandle {
                 })
                 .await
                 .map_err(|_| RelayError::Shutdown)?;
+            // No suspension between sending to the actor and marking it.
+            // A cancelled mpsc send waiting for capacity submitted nothing.
+            if let Some(progress) = dispatch.as_deref_mut() {
+                *progress = HttpDispatch::Submitted;
+            }
             // Each attempt can deliver an unread registration, including
             // the one made after a capacity wait on the same peer request.
             let wait = match self.admitted(receiver, place, admission.clone()).await? {
                 HttpAdmission::Admitted(stream) => return Ok(*stream),
                 HttpAdmission::Wait(wait) => *wait,
             };
+            if let Some(progress) = dispatch.as_deref_mut() {
+                *progress = HttpDispatch::Preparing;
+            }
             // No OPEN, stream ID or body has been dispatched. Wait off
             // the actor with a single bound even if another caller takes
             // the free slot. Recheck the same session and normal grants.
@@ -7852,6 +7901,60 @@ impl RelayHandle {
         self.reply(receiver).await.ok_or(RelayError::Shutdown)
     }
 
+    /// Let the exits go one by one for up to `window`, each when nothing is
+    /// open on it. The relay takes no new exit from then on. What is left at
+    /// the end is closed by [`Self::shutdown`].
+    pub(crate) async fn let_exits_go(&self, window: Duration) -> Option<ExitsLetGo> {
+        // Queueing the command, pacing the exits and awaiting the last
+        // response all consume the same leave window.
+        let began = tokio::time::Instant::now();
+        let deadline = began.checked_add(window)?;
+        let (done, gone) = oneshot::channel();
+        let command = Command::LetExitsGo {
+            began,
+            window,
+            done,
+        };
+        let all_gone = async {
+            self.tx.send(command).await.ok()?;
+            let went = self.reply(gone).await?;
+            // No further OPEN can reach an exit. A response already
+            // forgotten on the device can still have DATA or FIN queued
+            // for its ingress. Keep the peer listener alive for just the
+            // remainder of this same departure window.
+            if let Some(responses) = self.http_hop_aggregates.responses() {
+                responses.close();
+                tokio::select! {
+                    () = self.cancel.cancelled() => return None,
+                    () = self.actor_completion.wait() => return None,
+                    () = responses.wait() => {}
+                }
+            }
+            // A late poll can see both the timer and the last receipt
+            // ready. The timeout polls its inner future first.
+            (tokio::time::Instant::now() < deadline).then_some(went)
+        };
+        tokio::time::timeout_at(deadline, all_gone).await.ok()?
+    }
+
+    /// How many exits are left, and how many of `most` went.
+    pub(crate) async fn let_some_go(
+        &self,
+        most: usize,
+        keep: usize,
+        check: crate::even_out::ReleaseCheck,
+    ) -> Option<(usize, usize)> {
+        let (response, went) = oneshot::channel();
+        let command = Command::LetSomeGo {
+            most,
+            keep,
+            check,
+            response,
+        };
+        self.tx.send(command).await.ok()?;
+        self.reply(went).await
+    }
+
     pub async fn shutdown(&self) -> Result<(), RelayError> {
         // A supervisor that has already terminated cannot consume a newly
         // queued Shutdown command.  Observe its recorded outcome first so a
@@ -8266,6 +8369,8 @@ struct RelayActor {
     maintenance_tick_pending: Arc<AtomicBool>,
     /// Changed only by [`RelayActor::lifecycle_event`].
     lifecycle: ActorLifecycle,
+    /// Set once this relay lets its exits go before a planned stop.
+    leaving: Option<leaving::Leaving>,
     /// New OPENs held across a data-rotation freeze (task row M3-15).
     freeze_hold: freeze_hold::FreezeHold,
     /// Rotation attempt deadlines polled when they pass, not at the next
@@ -8397,6 +8502,12 @@ impl RelayActor {
                 {
                     self.refill_scheduled_rotations().await;
                 }
+                // A continuously nonempty command queue cannot starve the
+                // pacing step or the final cuts of an opted-in departure.
+                () = sleep_until_hold_deadline(leaving::next_step(&self.leaving)), if self.leaving.is_some() => {
+                    self.let_exits_go(tokio::time::Instant::now()).await;
+                    self.service_held_opens(tokio::time::Instant::now());
+                }
                 command = self.rx.recv() => {
                     let Some(command) = command else {
                         self.stop(StopCause::CommandChannelClosed);
@@ -8452,10 +8563,13 @@ impl RelayActor {
     /// The relay is closing because it was asked to, and no fault showed up
     /// meanwhile that its loop had not come to yet.
     fn stops_as_planned(&self) -> bool {
-        self.lifecycle == ActorLifecycle::Closing(StopCause::Requested)
-            && !self.fault.is_cancelled()
-            && !self.terminal_cleanup_overflowed.load(Ordering::Acquire)
-            && !self.background_failure.load(Ordering::Acquire)
+        self.lifecycle == ActorLifecycle::Closing(StopCause::Requested) && !self.has_met_a_fault()
+    }
+
+    fn has_met_a_fault(&self) -> bool {
+        self.fault.is_cancelled()
+            || self.terminal_cleanup_overflowed.load(Ordering::Acquire)
+            || self.background_failure.load(Ordering::Acquire)
     }
 
     /// A stop that began as planned may meet a fault later. What the closed
@@ -8961,6 +9075,26 @@ impl RelayActor {
                 };
                 let _ = response.send(surrendered);
             }
+            Command::LetExitsGo {
+                began,
+                window,
+                done,
+            } => self.begin_leaving(began, window, done),
+            Command::LetSomeGo {
+                most,
+                keep,
+                check,
+                response,
+            } => {
+                // Drops and new registrations can race the last count. Never
+                // shed below the calculated share or act on an expired tick.
+                if !response.is_closed() {
+                    let most = crate::even_out::release_count(self.sessions.len(), most, keep);
+                    let valid = || !response.is_closed() && check();
+                    let gone = self.let_some_go(most, valid).await;
+                    let _ = response.send((self.sessions.len(), gone));
+                }
+            }
             Command::Shutdown(response) => {
                 self.stop(StopCause::Requested);
                 let _ = response.send(());
@@ -9107,6 +9241,10 @@ impl RelayActor {
             let _ = response.send(Err(RelayError::Protocol(
                 "cluster session requires owner-fencing-v1".into(),
             )));
+            return;
+        }
+        if self.is_leaving() {
+            let _ = response.send(Err(RelayError::Shutdown));
             return;
         }
         let spki = identity.spki_sha256().to_hex();
@@ -9303,6 +9441,10 @@ impl RelayActor {
             let _ = response.send(Err(RelayError::Protocol(
                 "cluster session requires owner-fencing-v1".into(),
             )));
+            return;
+        }
+        if self.is_leaving() {
+            let _ = response.send(Err(RelayError::Shutdown));
             return;
         }
         let scope = DeviceScope::new(device.tenant_id, device.device_id);
@@ -9533,6 +9675,18 @@ impl RelayActor {
         };
         let scope = DeviceScope::new(device_identity.tenant_id, device_id);
         self.registering.remove(&scope);
+        // A direct or forwarded registration can finish its catalog claim
+        // after the actor has taken the drain snapshot. Release this exact
+        // owner without returning the ticket or publishing a new session.
+        // The catalog worker may already have issued a ticket for this claim.
+        if self.is_leaving() {
+            if let Some(cleanup) = owner_cleanup.as_mut() {
+                cleanup.disarm();
+            }
+            self.enqueue_cleanup(claim.token).await;
+            let _ = response.send(Err(RelayError::Shutdown));
+            return;
+        }
         if self.sessions.contains_key(&scope) {
             self.refuse_live_device(&scope, &spki);
             let token = claim.token;
@@ -9987,6 +10141,7 @@ impl RelayActor {
                 http_freeze_published: false,
                 rotation,
                 last_rotation,
+                joined: Instant::now(),
                 rotation_deferred_since: None,
                 rotation_unready_since: None,
                 rotations_completed: 0,
@@ -11111,6 +11266,19 @@ impl RelayActor {
                 },
                 fs_handshake,
             );
+        }
+        // Only a new forward OPEN can use the movement retry. Already
+        // held requests keep their original rotation and admission rules.
+        if hold
+            && http
+            && !fs
+            && self
+                .leaving
+                .as_ref()
+                .is_some_and(|leaving| leaving.pauses(&scope, tokio::time::Instant::now()))
+        {
+            let _ = response.send(Err(RelayError::OwnerNotReady));
+            return freeze_hold::Admission::Refused;
         }
         let large_http = http && !fs && session.http_windows.is_extended();
         let dedicated_http = request_id.is_none() && response.is_local_proxy();
@@ -12366,6 +12534,7 @@ impl RelayActor {
 
             let mut owner_record = None;
             let mut forget_record = None;
+            let mut forward_finished = false;
             let removed = if let Some(session) = self.session_mut(key) {
                 let matches = session
                     .streams
@@ -12396,6 +12565,7 @@ impl RelayActor {
                             .is_some_and(|http| http.is_http_forward())
                     {
                         session.http_reclaim.retire(stream_id);
+                        forward_finished = true;
                     }
                     if !session.http_reclaim.full(session.streams.len()) {
                         session.wake_http_admission();
@@ -12439,6 +12609,9 @@ impl RelayActor {
             }
             if let Some(record) = forget_record {
                 self.http_owner_records.forget(record);
+            }
+            if forward_finished && self.is_leaving() {
+                self.prepare_exit_after_transfer(key, stream_id);
             }
             if !removed {
                 // A sent FORGET must never remove a different operation.
@@ -24013,7 +24186,8 @@ impl RelayActor {
         };
         // Before anything else, the release of the owner above all: no data
         // socket of this session writes another queued frame.
-        if self.stops_as_planned() {
+        if self.lets_the_queue_out(reason) {
+            session.end.drain();
             self.draining.push(std::mem::take(&mut session.end));
         } else {
             session.end.now();
@@ -24325,7 +24499,7 @@ impl RelayActor {
         // or abort from here on does not drop it (task row M6-C187).
         self.owner_backlog.lift_cap();
         for key in keys {
-            self.close_session(&key, "SHUTDOWN").await;
+            self.close_session(&key, leaving::RELAY_STOPS).await;
         }
         // The sockets of these sessions end by themselves behind their
         // queues. One that is stuck by then is broken off like any other, and
@@ -25981,6 +26155,8 @@ pub struct RunningRelay {
     /// actor has closed its sessions and the departure is announced.  An
     /// embedded relay has no listener: its host stops accepting.
     stop_accepting: CancellationToken,
+    /// The same for the device listener alone.
+    stop_devices: CancellationToken,
     consumer_task: JoinHandle<Result<(), tunnel_transport::TransportError>>,
     device_task: JoinHandle<Result<(), tunnel_transport::TransportError>>,
     peer_task: Option<JoinHandle<Result<(), PeerTransportError>>>,
@@ -26377,6 +26553,35 @@ impl RunningRelay {
         }
         planned.cancel();
         Ok(())
+    }
+
+    /// Let the exits go to other relays before [`Self::shutdown`], for up to
+    /// `window` (task row M7-C266). The device listener closes at once, and
+    /// the actor lets go of each exit when nothing is open on it. Callers are
+    /// still served, though `/readyz` already answers not ready so a balancer
+    /// sends new ones elsewhere.
+    pub async fn let_exits_go(&self, window: Duration) {
+        let peers = self.handle.http_hop_aggregates();
+        let before = peers.response_failures();
+        if let Some(peer_runtime) = &self.peer_runtime {
+            peer_runtime.begin_leaving();
+        }
+        self.stop_devices.cancel();
+        let went = self.handle.let_exits_go(window).await;
+        let pending = peers.responses().map(|responses| responses.len());
+        let failed = peers
+            .response_failures()
+            .zip(before)
+            .map(|(after, before)| after.saturating_sub(before));
+        tracing::info!(
+            peer_responses_pending = pending,
+            peer_writer_failures = failed,
+            idle = went.map(|went| went.idle),
+            cut = went.map(|went| went.cut),
+            all_gone = went.is_some(),
+            phase = "exits_let_go",
+            "relay let its exits go before it stops"
+        );
     }
 
     /// Stop in order.
@@ -26946,6 +27151,30 @@ impl Relay {
                     None => server,
                 };
                 let peer_diagnostics = server.diagnostics();
+                // E1-33: a departure marker this node's previous boot left is
+                // deleted before the peer listener accepts, so no peer can
+                // read it beside a process that answers.  Bounded; a relay
+                // that cannot delete it does not start.  Nothing after this
+                // can refuse the start: until it serves, the node is as gone
+                // as its last process said, and without the marker every peer
+                // would wait for confirmations and be unready until it has
+                // them (task row M7-C262).
+                if crate::relay_beacon::ROLLING_UPDATE
+                    && let Some(liveness) = peer_runtime.relay_liveness()
+                {
+                    match liveness.clear_departure_before_serving().await {
+                        Ok(true) => {
+                            tracing::info!(
+                                "the departure of this node's last process is withdrawn"
+                            );
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            cancel.cancel();
+                            return Err(RelayError::Transport(error.to_string()));
+                        }
+                    }
+                }
                 // The endpoint has already been constructed and validated by the
                 // caller.  Publish Bound from the library lifecycle itself so
                 // readiness cannot depend on an executable-specific setter.
@@ -27063,6 +27292,7 @@ impl Relay {
         )?;
         let stop_accepting = CancellationToken::new();
         let device_tcp_start = listener_options.device.tcp_start.clone();
+        let stop_devices = stop_accepting.child_token();
         let (consumer_task, device_task, embedded) = match listeners {
             PublicListeners::Sockets {
                 consumer_listener,
@@ -27077,7 +27307,7 @@ impl Relay {
                 consumer_socket_options.stop_accepting = Some(stop_accepting.clone());
                 let mut device_socket_options = listener_options.device;
                 device_socket_options.listener.get_or_insert("device");
-                device_socket_options.stop_accepting = Some(stop_accepting.clone());
+                device_socket_options.stop_accepting = Some(stop_devices.clone());
                 let request_window = http_stream::HttpWindows::caller_window(
                     &options.limits,
                     listener_options
@@ -27097,7 +27327,7 @@ impl Relay {
                         )
                         .await
                     });
-                let stop_masque = stop_accepting.clone();
+                let stop_masque = stop_devices.clone();
                 let device_task =
                     spawn_transport_listener(cancel.clone(), handle.fault.clone(), async move {
                         if let Some(origin) = listener_options.cloudfront {
@@ -27194,6 +27424,7 @@ impl Relay {
             catalog,
             cancel,
             stop_accepting,
+            stop_devices,
             consumer_task,
             device_task,
             peer_task,
@@ -27790,7 +28021,7 @@ mod stream_identity_tests {
         assert!(super::validate_hello(&hello(device_id, "m6c38-same"), device_id).is_ok());
     }
 
-    fn hello(device_id: Uuid, message_id: &str) -> tunnel_protocol::Hello {
+    pub(super) fn hello(device_id: Uuid, message_id: &str) -> tunnel_protocol::Hello {
         let mut hello = tunnel_protocol::Hello::new(
             message_id,
             device_id.to_string(),
@@ -27815,7 +28046,7 @@ mod stream_identity_tests {
         }
     }
 
-    fn ec061_identity(key: &SessionKey, now: chrono::DateTime<Utc>) -> DeviceIdentity {
+    pub(super) fn ec061_identity(key: &SessionKey, now: chrono::DateTime<Utc>) -> DeviceIdentity {
         DeviceIdentity {
             tenant_id: key.tenant_id,
             device_id: key.device_id,
@@ -28142,6 +28373,7 @@ mod stream_identity_tests {
             http_freeze_published: false,
             rotation: None,
             last_rotation: std::time::Instant::now(),
+            joined: std::time::Instant::now(),
             rotation_deferred_since: None,
             rotation_unready_since: None,
             rotations_completed: 0,
@@ -28244,6 +28476,7 @@ mod stream_identity_tests {
             owner_release_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             maintenance_tick_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lifecycle: super::ActorLifecycle::Running,
+            leaving: None,
             freeze_hold: super::freeze_hold::FreezeHold::default(),
             deadline_wakes: super::deadline_wake::DeadlineWakes::default(),
             scheduled_rotation_refill: super::fleet_rotation::ScheduledRotationRefill::default(),
@@ -30370,6 +30603,7 @@ mod stream_identity_tests {
                     http_freeze_published: false,
                     rotation: None,
                     last_rotation: std::time::Instant::now(),
+                    joined: std::time::Instant::now(),
                     rotation_deferred_since: None,
                     rotation_unready_since: None,
                     rotations_completed: 0,
@@ -34740,6 +34974,7 @@ mod stream_identity_tests {
             http_freeze_published: false,
             rotation: None,
             last_rotation: std::time::Instant::now(),
+            joined: std::time::Instant::now(),
             rotation_deferred_since: None,
             rotation_unready_since: None,
             rotations_completed: 0,

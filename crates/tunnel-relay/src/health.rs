@@ -12,7 +12,7 @@
 //! records, endpoints, pins, tenant identifiers, or backend error details, and
 //! neither reaches Redis while answering.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use axum::{
     Json, Router,
@@ -40,6 +40,39 @@ pub(crate) struct ReadinessChecks {
     pub(crate) node_fence: Option<Arc<crate::node_fence::NodeFence>>,
 }
 
+/// A local readiness transition can recover between two load samples.
+/// Observe it at the writer without retaining the peer runtime. This is
+/// installed only when rebalancing is enabled.
+#[derive(Default)]
+pub(crate) struct SettlingObserver(OnceLock<Weak<crate::PeerReadiness>>);
+
+impl SettlingObserver {
+    pub(crate) fn get(&self) -> Option<Arc<crate::PeerReadiness>> {
+        self.0.get().and_then(Weak::upgrade)
+    }
+}
+
+impl ReadinessChecks {
+    pub(crate) fn is_ready(&self) -> bool {
+        self.authority.as_ref().is_none_or(|state| state.is_ready())
+            && self.clock.as_ref().is_none_or(|state| state.is_ready())
+            && self
+                .node_fence
+                .as_ref()
+                .is_none_or(|fence| !fence.is_fenced())
+    }
+
+    pub(crate) fn track_settling(&self, readiness: &Arc<crate::PeerReadiness>) {
+        // The single-relay authority probe is never run on a cluster node.
+        if let Some(clock) = &self.clock {
+            let _ = clock.settling.0.set(Arc::downgrade(readiness));
+        }
+        if let Some(fence) = &self.node_fence {
+            let _ = fence.settling.0.set(Arc::downgrade(readiness));
+        }
+    }
+}
+
 /// A read-only handle on the one readiness decision of a running relay:
 /// exactly what its `GET /readyz` answers and its admission of public work
 /// reads (`relay_ready`).  For a host that embeds the relay and reports
@@ -54,6 +87,14 @@ pub struct RelayReadiness {
 impl RelayReadiness {
     pub(crate) fn new(peer: Option<Arc<PeerRuntime>>, checks: ReadinessChecks) -> Self {
         Self { peer, checks }
+    }
+
+    /// Share the very same local checks with load sampling, the private
+    /// probe response and the actor's queued release guard.
+    pub(crate) fn track_settling(&self) {
+        if let Some(peer) = &self.peer {
+            peer.track_load_readiness(self.checks.clone());
+        }
     }
 
     /// Whether the relay's `/readyz` would answer `200` at this instant.
@@ -101,16 +142,7 @@ where
 /// (single relay, M6-C67) and the clock offset's (M7-C175), each only when
 /// present.
 pub(crate) fn relay_ready(peer: Option<&Arc<PeerRuntime>>, checks: &ReadinessChecks) -> bool {
-    peer.is_none_or(|runtime| runtime.reports_ready())
-        && checks
-            .authority
-            .as_ref()
-            .is_none_or(|state| state.is_ready())
-        && checks.clock.as_ref().is_none_or(|state| state.is_ready())
-        && checks
-            .node_fence
-            .as_ref()
-            .is_none_or(|fence| !fence.is_fenced())
+    peer.is_none_or(|runtime| runtime.reports_ready()) && checks.is_ready()
 }
 
 /// Return a process-only liveness response. This must not consult Redis,

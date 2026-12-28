@@ -1,12 +1,13 @@
 use std::{
     collections::BTreeMap,
+    fs,
     path::PathBuf,
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
 
 use serde_json::json;
-use tokio::{sync::mpsc, time::sleep};
+use tokio::{sync::mpsc, task::JoinHandle, time::sleep};
 use tokio_util::sync::CancellationToken;
 use tunnel_test_harness::{FixturePki, OidcFixture};
 
@@ -15,18 +16,24 @@ use super::{
     group::{Group, Shared, metrics, private_directory, value},
     hold::{Holder, Plan},
     load::{self, Caller, Sample},
-    script::{self, Witness},
+    machines,
+    script::{self, WitnessLog},
+    streams::{self, Front, Users},
 };
 
 pub type Outcome<T = ()> = Result<T, String>;
 
 const USAGE: &str = "relay_groups [--groups 1] [--relays 3] [--exits 100 (in each group)] \
 [--rps 0 (in all)] [--seconds 60 (at least 2)] [--transport websocket|masque|masque-h2] \
-[--placement any|same|fixed|direct (with processes)] [--stop none|term|kill|redis|pause:MILLISECONDS|script (steps on stdin)] [--connect-rate 100] \
+[--placement any|same|fixed|direct (with processes)] [--stop none|term|kill|roll|redis|pause:MILLISECONDS|script (steps on stdin)] [--connect-rate 100] \
 [--processes 0 (that hold the exits; 0 is this one)] [--shares 1,1,1 (of the exits, for each relay)] \
 [--patience 15 (seconds until a caller leaves)] [--samples FILE] [--witness FILE] [--held 0 (exits that connect only by a step)] [--redis-ports 0,0,0 (a way to Redis for each relay)] \
 [--peer-network loopback|linked (over scripts/relay-link.c)] [--relay-settings TOML] [--cluster-settings TOML] [--ready-seconds 90] \
-[--binaries target/release] [--directory NEW_DIRECTORY]";
+[--binaries target/release] [--directory NEW_DIRECTORY] \
+[--t3 0 (machines in each group, held by a process)] [--users 0 (of uploads, downloads and calls each, and four times \
+as many WebSockets, to exits and to machines)] [--first-binaries DIRECTORY (what runs before `--stop roll`)] \
+[--holder PROGRAM (this one of another version, for the processes)] [--between 10 (seconds after each relay)] \
+[--websockets no|yes (through exits, which older versions refuse)]";
 
 pub struct Options {
     pub groups: usize,
@@ -53,6 +60,12 @@ pub struct Options {
     pub linked: bool,
     pub ready_seconds: u64,
     pub binaries: PathBuf,
+    pub first_binaries: PathBuf,
+    pub holder: Option<PathBuf>,
+    pub machines: usize,
+    pub users: usize,
+    pub between: u64,
+    pub websockets: bool,
     pub directory: Option<PathBuf>,
 }
 
@@ -74,6 +87,7 @@ impl Options {
         let redis_ports = redis_ports
             .split(',')
             .map(|it| it.parse().map_err(|_| USAGE));
+        let binaries = take("--binaries", "target/release");
         let options = Self {
             groups: number(take("--groups", "1"))?,
             relays,
@@ -101,13 +115,31 @@ impl Options {
             redis_ports: redis_ports.collect::<Result<_, _>>()?,
             linked: take("--peer-network", "loopback") == "linked",
             ready_seconds: number(take("--ready-seconds", "90"))? as u64,
-            binaries: take("--binaries", "target/release").into(),
+            first_binaries: take("--first-binaries", &binaries).into(),
+            binaries: binaries.into(),
+            holder: Some(take("--holder", ""))
+                .filter(|it| !it.is_empty())
+                .map(PathBuf::from),
+            machines: number(take("--t3", "0"))?,
+            users: number(take("--users", "0"))?,
+            websockets: match take("--websockets", "no").as_str() {
+                "yes" => true,
+                "no" => false,
+                _ => return Err(USAGE.to_owned()),
+            },
+            between: number(take("--between", "10"))? as u64,
             directory: Some(take("--directory", ""))
                 .filter(|it| !it.is_empty())
                 .map(PathBuf::from),
         };
+        if options.stop == "roll"
+            && (options.exits == 0 || (options.rps == 0 && options.users == 0))
+        {
+            return Err("--stop roll requires exits and positive --rps or --users".to_owned());
+        }
         if given.is_empty()
             && options.groups > 0
+            && options.held <= options.exits
             && options.relays > 0
             && options.shares.len() == options.relays
             && options.redis_ports.len() == options.relays
@@ -220,6 +252,39 @@ fn part(sorted: &[u64], percent: usize) -> f64 {
     sorted.get(index).map_or(0.0, |it| *it as f64 / 1_000.0)
 }
 
+// The final metrics read can take place while callers are still offering work.
+// Verify every result from steady state through the end of the caller drain.
+fn rolling_forward_outcomes(
+    samples: &[Sample],
+    steady: u64,
+    failures: &mut Vec<String>,
+) -> serde_json::Value {
+    let mut answered = 0_usize;
+    let mut failed = 0_usize;
+    for sample in samples.iter().filter(|it| it.at >= steady) {
+        if sample.status == 200 {
+            answered += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        failures.push(format!("{failed} forward calls failed"));
+    } else if answered == 0 {
+        failures.push("missing forward calls".to_owned());
+    }
+    json!({"all": answered + failed, "answered": answered, "failed": failed})
+}
+
+fn rolling_user_coverage(first_group: &serde_json::Value, failures: &mut Vec<String>) {
+    // The other groups can keep serving even when the rolling group is silent.
+    for kind in ["exit call", "exit upload", "exit download"] {
+        if first_group[kind]["all"].as_u64().unwrap_or(0) == 0 {
+            failures.push(format!("missing {kind} outcomes in the rolling group"));
+        }
+    }
+}
+
 /// What came of the requests that ended in a span, beside how many were due in
 /// it.  When answers come late the two differ, and what ended says little
 /// about what was asked.
@@ -324,6 +389,131 @@ fn way_back(exits: &[Arc<Exit>], stopped: u64) -> serde_json::Value {
     })
 }
 
+/// Of those that lost a session: how often, and for how long in all and at
+/// most.
+fn away(exits: &[Arc<Exit>]) -> serde_json::Value {
+    let lost = || exits.iter().filter(|it| it.losses.load(Relaxed) > 0);
+    let spread = |of: &dyn Fn(&Exit) -> u64| {
+        let mut all: Vec<_> = lost().map(|it| of(it) * 1_000).collect();
+        all.sort_unstable();
+        [50, 95, 100].map(|percent| part(&all, percent))
+    };
+    json!({"of": exits.len(), "lost_a_session": lost().count(),
+        "losses": lost().map(|it| it.losses.load(Relaxed)).sum::<u64>(),
+        "longest_ms_p50_p95_max": spread(&|it| it.longest_away.load(Relaxed)),
+        "in_all_ms_p50_p95_max": spread(&|it| it.away.load(Relaxed))})
+}
+
+/// Whatever stands in for a load balancer in front of a group.
+struct Balancers<'a> {
+    exits: Arc<Targets>,
+    public: Option<Arc<Targets>>,
+    holders: Vec<&'a mut Holder>,
+}
+
+impl Balancers<'_> {
+    async fn withdraw(&mut self, relay: usize, out: u64) -> Outcome {
+        // Use the same elapsed milliseconds as the caller's verified
+        // answer. Wall time can step between withdrawal and sample export.
+        self.exits
+            .witness
+            .say(|| json!(["withdrawing", relay, out]));
+        self.set(relay, false).await
+    }
+
+    async fn set(&mut self, relay: usize, up: bool) -> Outcome {
+        self.exits.set(relay, up);
+        if let Some(public) = &self.public {
+            public.set(relay, up);
+        }
+        for holder in &mut self.holders {
+            holder.set(relay, up).await?;
+        }
+        Ok(())
+    }
+}
+
+/// When a relay left the load balancer, ended, and was ready as another one.
+struct Mark {
+    relay: usize,
+    out: u64,
+    signaled: u64,
+    ended: u64,
+    ready: u64,
+    retries: usize,
+}
+
+/// As a deploy does it: out of the load balancer, asked to stop, started from
+/// the other program, and back in once it says that it is ready.
+async fn update(
+    group: &mut Group,
+    relay: usize,
+    options: &Options,
+    front: &mut Balancers<'_>,
+    start: Instant,
+) -> Outcome<Mark> {
+    let now = || u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
+    let out = now();
+    front.withdraw(relay, out).await?;
+    sleep(Duration::from_secs(1)).await;
+    group.signal_relay(relay, "TERM")?;
+    let signaled = now();
+    let limit = now() + 90_000;
+    while group.is_running(relay) {
+        if now() > limit {
+            return Err(format!(
+                "relay {relay} did not end:\n{}",
+                group.log_of(relay)
+            ));
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    let status = group.relay_exit(relay)?;
+    if !status.success() {
+        return Err(format!(
+            "relay {relay} failed orderly shutdown ({status}):\n{}",
+            group.log_of(relay)
+        ));
+    }
+    let mut retries = 0;
+    let ended = now();
+    group.relays[relay].binaries.clone_from(&options.binaries);
+    group.start_relay(relay)?;
+    let limit = now() + options.ready_seconds * 1_000;
+    loop {
+        let answer = metrics(&group.relays[relay]).await;
+        if answer.is_some_and(|it| value(&it, "tunnel_relay_ready") >= 1.0) {
+            break;
+        }
+        if now() > limit {
+            return Err(format!(
+                "relay {relay} is not ready:\n{}",
+                group.log_of(relay)
+            ));
+        }
+        if !group.is_running(relay) {
+            let status = group.relay_exit(relay)?;
+            retries += 1;
+            say(
+                "restart_retry",
+                json!({"relay": relay, "retry": retries, "exit": status.to_string()}),
+            );
+            group.start_relay(relay)?;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    let ready = now();
+    front.set(relay, true).await?;
+    Ok(Mark {
+        relay,
+        out,
+        signaled,
+        ended,
+        ready,
+        retries,
+    })
+}
+
 /// Answered, failed and the median, every five seconds after the stop.
 fn course(samples: &[Sample], from: u64, to: u64) -> Vec<serde_json::Value> {
     (from..to)
@@ -344,6 +534,55 @@ fn course(samples: &[Sample], from: u64, to: u64) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// In a rolling trial a stop tells callers to finish their last requests.
+/// The in-process connectors must still be serving those requests, just
+/// like the exits in independent holder processes.
+struct ExitTasks {
+    stop: CancellationToken,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl ExitTasks {
+    fn new(traffic: &CancellationToken, rolling: bool) -> Self {
+        Self {
+            stop: if rolling {
+                CancellationToken::new()
+            } else {
+                traffic.clone()
+            },
+            tasks: Vec::new(),
+        }
+    }
+
+    async fn drain(
+        mut self,
+        mut traffic: Vec<JoinHandle<()>>,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        let callers = join_until(deadline, &mut traffic).await;
+        self.stop.cancel();
+        let exits = join_until(deadline, &mut self.tasks).await;
+        callers && exits
+    }
+}
+
+fn drain_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_secs(20)
+}
+
+async fn join_until(deadline: tokio::time::Instant, tasks: &mut [JoinHandle<()>]) -> bool {
+    match tokio::time::timeout_at(deadline, futures_util::future::join_all(tasks.iter_mut())).await
+    {
+        Ok(jobs) => jobs.iter().all(Result::is_ok),
+        Err(_) => {
+            for task in tasks {
+                task.abort();
+            }
+            false
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub async fn run() -> Outcome {
     let options = Options::read()?;
@@ -353,6 +592,9 @@ pub async fn run() -> Outcome {
         .clone()
         .unwrap_or_else(|| temporary.path().join("fleet"));
     let shared = shared(directory)?;
+    if options.machines > 0 {
+        machines::write_certificate(&shared)?;
+    }
     let start = Instant::now();
     let now = || u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
 
@@ -423,8 +665,17 @@ pub async fn run() -> Outcome {
     }
 
     let served = Arc::default();
-    let witness = Witness::to(&options.witness)?;
-    let origin = load::origin(served, witness.clone(), 0).await?;
+    let mut log = WitnessLog::to(
+        &options.witness,
+        options.stop == "roll" || options.users > 0,
+    )?;
+    let witness = log.witness.clone();
+    let rolling = options.stop == "roll";
+    let origin = log.observe(if options.users > 0 {
+        streams::origin(witness.clone(), rolling).await?
+    } else {
+        load::origin(served, witness.clone(), 0, rolling).await?
+    });
     let mut all_targets = Vec::new();
     let mut all_exits = Vec::new();
     for group in &groups {
@@ -452,6 +703,7 @@ pub async fn run() -> Outcome {
     );
 
     let stop = CancellationToken::new();
+    let mut exit_tasks = ExitTasks::new(&stop, options.stop == "roll");
     let ramp = now();
     let pause = Duration::from_secs_f64(1.0 / options.connect_rate as f64);
     let mut running = Vec::new();
@@ -473,18 +725,65 @@ pub async fn run() -> Outcome {
                     devices: part.iter().map(|exit| exit.device).collect(),
                     per_second: options.connect_rate as f64
                         / (options.processes * options.groups) as f64,
+                    websockets: options.websockets,
+                    machines: Vec::new(),
+                    public_ca: PathBuf::new(),
                 };
-                of_group.push(Holder::start(&plan, part.to_vec(), start).await?);
+                let holder = options.holder.as_deref();
+                of_group.push(Holder::start(holder, &plan, part.to_vec(), start).await?);
             }
             holders.push(of_group);
         }
+    }
+    let mut all_public = Vec::new();
+    let mut all_machines = Vec::new();
+    let mut machine_names = Vec::new();
+    let mut machine_holders = Vec::new();
+    for (index, group) in groups.iter().enumerate() {
+        if options.machines == 0 {
+            break;
+        }
+        let registered = machines::register(&shared, group, options.machines, origin).await?;
+        let public = group.relays.iter().map(|relay| relay.public).collect();
+        let public = Targets::new(public, options.shares.clone(), witness.clone());
+        exits::balancer_at(public.clone(), None, group.public_port).await?;
+        let (names, tokens): (Vec<_>, Vec<_>) = registered.into_iter().unzip();
+        let mirrors: Vec<_> = names
+            .iter()
+            .map(|_| Arc::new(Exit::new(uuid::Uuid::nil(), Default::default(), None)))
+            .collect();
+        let directory = shared.path(&format!("g{index}/machines"));
+        private_directory(&directory)?;
+        let plan = Plan {
+            relays: Vec::new(),
+            shares: Vec::new(),
+            transport: options.transport.clone(),
+            placement: Placement::Any,
+            slots: 0,
+            origin,
+            service: group.service,
+            ca: PathBuf::new(),
+            directory,
+            devices: Vec::new(),
+            per_second: 100.0,
+            websockets: false,
+            machines: tokens,
+            public_ca: shared.path("public-ca.pem"),
+        };
+        let holder = options.holder.as_deref();
+        machine_holders.push(Holder::start(holder, &plan, mirrors.clone(), start).await?);
+        all_public.push(public);
+        all_machines.push(mirrors);
+        machine_names.push(names);
     }
     for n in options.held..options.exits {
         if options.processes > 0 {
             break;
         }
         for group in &all_exits {
-            running.push(tokio::spawn(group[n].clone().run(start, stop.clone())));
+            exit_tasks.tasks.push(tokio::spawn(
+                group[n].clone().run(start, exit_tasks.stop.clone()),
+            ));
             sleep(pause).await;
         }
     }
@@ -495,7 +794,11 @@ pub async fn run() -> Outcome {
         0
     };
     let until = now() + starting + options.ready_seconds * 1_000;
-    while up(&all_exits).iter().sum::<usize>() < total - options.held && now() < until {
+    let machines_wanted = options.machines * options.groups;
+    while (up(&all_exits).iter().sum::<usize>() < total - options.held
+        || up(&all_machines).iter().sum::<usize>() < machines_wanted)
+        && now() < until
+    {
         sleep(Duration::from_millis(250)).await;
     }
     let errors: u64 = all_exits
@@ -514,7 +817,7 @@ pub async fn run() -> Outcome {
     };
     say(
         "exits",
-        json!({"up": up(&all_exits), "of_each": options.exits,
+        json!({"up": up(&all_exits), "of_each": options.exits, "machines_up": up(&all_machines),
             "ramp_seconds": (now() - ramp) as f64 / 1_000.0, "failed_attempts": errors,
             "each_exit_sent_and_received_bytes_to_connect": carried().map(|it| it.0 / total as u64),
             "memory_mib_redis_authority_relays": groups.iter().map(Group::memory).collect::<Vec<_>>(),
@@ -548,11 +851,61 @@ pub async fn run() -> Outcome {
             interval: Duration::from_secs_f64(callers as f64 / options.rps as f64),
             start,
             stays: options.stop == "script",
+            record_answers: options.stop == "roll" && !options.witness.is_empty(),
             patience: Duration::from_secs(options.patience),
             samples: sender.clone(),
             waiting: waiting.clone(),
         };
         running.push(tokio::spawn(caller.run(stop.clone())));
+    }
+    // Keep the rolling group's completions separate until coverage is checked.
+    let (first, mut first_done) = mpsc::unbounded_channel();
+    let (others, mut other_done) = mpsc::unbounded_channel();
+    if options.users > 0 {
+        let public = fs::read(shared.path("public-ca.pem")).unwrap_or_default();
+        for (index, group) in groups.iter().enumerate() {
+            let done = if index == 0 {
+                first.clone()
+            } else {
+                others.clone()
+            };
+            let users = Arc::new(Users { start, done });
+            let mut fronts = vec![Front::Exits {
+                relays: group.relays.iter().map(|relay| relay.consumer).collect(),
+                targets: all_targets[index].clone(),
+                exits: all_exits[index].clone(),
+                service: group.service.to_string(),
+                token: group.token.clone(),
+                tls: tls.clone(),
+            }];
+            if options.machines > 0 {
+                let tls = tunnel_transport::load_server_auth_client_config_from_pem_with_alpn(
+                    &public,
+                    &[b"http/1.1"],
+                );
+                fronts.push(Front::Machines {
+                    port: group.public_port,
+                    names: machine_names[index].clone(),
+                    tls: tls.map_err(|error| error.to_string())?,
+                });
+            }
+            for front in fronts {
+                for which in 0..options.users {
+                    for kind in ["upload", "download", "call"] {
+                        let users = users.clone();
+                        let user = users.repeat(front.clone(), which, kind, stop.clone());
+                        running.push(tokio::spawn(user));
+                    }
+                }
+                if matches!(front, Front::Exits { .. }) && !options.websockets {
+                    continue;
+                }
+                for which in 0..options.users * 4 {
+                    let user = users.clone().socket(front.clone(), which, stop.clone());
+                    running.push(tokio::spawn(user));
+                }
+            }
+        }
     }
     sleep(Duration::from_secs(3)).await;
     let steady = now();
@@ -599,6 +952,8 @@ pub async fn run() -> Outcome {
         Some(ms) => Some(ms.parse::<u64>().map_err(|error| error.to_string())?),
         None => None,
     };
+    let mut marks = Vec::new();
+    let mut failures = Vec::new();
     if options.stop == "script" {
         let watched = script::watch_owners(&groups[0], &all_exits[0], &witness);
         script::play(
@@ -607,10 +962,29 @@ pub async fn run() -> Outcome {
             &options,
             &all_targets[0],
             &all_exits[0],
-            &witness,
+            &mut log,
         )
         .await?;
         watched.abort();
+        let _ = watched.await;
+    } else if options.stop == "roll" {
+        let mut front = Balancers {
+            exits: all_targets[0].clone(),
+            public: all_public.first().cloned(),
+            holders: holders.iter_mut().take(1).flatten().collect(),
+        };
+        for relay in 0..options.relays {
+            let group = &mut groups[0];
+            match update(group, relay, &options, &mut front, start).await {
+                Ok(mark) => marks.push(mark),
+                Err(error) => {
+                    // Keep the failure and collect the last in-flight outcomes.
+                    failures.push(error);
+                    break;
+                }
+            }
+            sleep(Duration::from_secs(options.between)).await;
+        }
     } else if options.stop != "none" {
         match options.stop.as_str() {
             "redis" => groups[0].kill_redis(),
@@ -625,7 +999,7 @@ pub async fn run() -> Outcome {
                     // As a deploy does: out of the load balancer first.
                     all_targets[0].set(0, false);
                     for holder in holders.iter_mut().take(1).flatten() {
-                        holder.take_out(0).await?;
+                        holder.set(0, false).await?;
                     }
                     sleep(Duration::from_secs(1)).await;
                 }
@@ -649,7 +1023,7 @@ pub async fn run() -> Outcome {
         while now() < end {
             if unnoticed.as_mut().is_some_and(|it| it.try_recv().is_ok()) {
                 for holder in holders.iter_mut().take(1).flatten() {
-                    holder.take_out(0).await?;
+                    holder.set(0, false).await?;
                 }
                 unnoticed = None;
             }
@@ -690,11 +1064,32 @@ pub async fn run() -> Outcome {
     let last = spread(&groups[0]).await;
     stop.cancel();
     drop(sender);
-    let _ = tokio::time::timeout(
-        Duration::from_secs(20),
-        futures_util::future::join_all(running),
-    )
-    .await;
+    let deadline = drain_deadline();
+    let drained = exit_tasks.drain(running, deadline).await;
+    let machines_online = up(&all_machines);
+    if rolling {
+        if all_exits
+            .iter()
+            .flatten()
+            .any(|exit| exit.stop_timed_out.load(Relaxed))
+        {
+            failures.push("exit session stop timed out".to_owned());
+        }
+        let stops = holders
+            .into_iter()
+            .flatten()
+            .chain(machine_holders)
+            .map(|holder| holder.finish(deadline));
+        let results = futures_util::future::join_all(stops).await;
+        failures.extend(results.into_iter().filter_map(Result::err));
+    }
+    let (receipts, result) = log.finish(deadline).await;
+    if let Err(error) = result {
+        if options.stop != "roll" {
+            return Err(error);
+        }
+        failures.push(error);
+    }
     let mut samples = Vec::new();
     while let Ok(sample) = receiver.try_recv() {
         samples.push(sample);
@@ -723,6 +1118,90 @@ pub async fn run() -> Outcome {
         let lines: Vec<_> = samples.iter().map(line).collect();
         std::fs::write(&options.samples, lines.join("\n")).map_err(|error| error.to_string())?;
     }
+    let mut done = Vec::new();
+    while let Ok(one) = first_done.try_recv() {
+        done.push(one);
+    }
+    let first_count = done.len();
+    while let Ok(one) = other_done.try_recv() {
+        done.push(one);
+    }
+    if options.stop == "roll" {
+        if !drained {
+            failures.push("traffic tasks timed out or failed".to_owned());
+        }
+        if let Some(error) = waiting.task_failure() {
+            failures.push(error);
+        }
+        if options.rps > 0 {
+            say(
+                "forward_outcomes_including_drain",
+                rolling_forward_outcomes(&samples, steady, &mut failures),
+            );
+        }
+        let users = streams::summary(&done, steady, u64::MAX);
+        if users
+            .as_object()
+            .is_some_and(|kinds| kinds.values().any(|kind| kind["well"] != kind["all"]))
+        {
+            failures.push("user traffic failed".to_owned());
+        }
+        if options.users > 0 {
+            say("user_outcomes_including_drain", users);
+        }
+        let ends = marks.iter().skip(1).map(|it| it.out).chain([ended]);
+        for (mark, end) in marks.iter().zip(ends) {
+            // Traffic between updates cannot establish coverage during a restart.
+            let calls = samples
+                .iter()
+                .filter(|it| it.group == 0 && (mark.signaled..mark.ready).contains(&it.offered_at))
+                .count();
+            let users = streams::summary(&done[..first_count], mark.signaled, mark.ready);
+            let user_calls = users["exit call"]["well"].as_u64().unwrap_or(0);
+            if (options.rps > 0 && calls == 0) || (options.users > 0 && user_calls == 0) {
+                failures.push(format!(
+                    "missing forward traffic during relay {}",
+                    mark.relay
+                ));
+            }
+            say(
+                "updated",
+                json!({"relay": mark.relay, "ms_to_end": mark.ended - mark.out,
+                    "ms_to_ready": mark.ready - mark.ended,
+                    "restart_retries": mark.retries,
+                    "term_at_ms": mark.signaled,
+                    "ms_from_term_to_ready": mark.ready - mark.signaled,
+                    "first_group_calls_offered_until_ready": calls,
+                    "user_exit_calls_answered_until_ready": user_calls,
+                    "calls": summary(&samples, mark.out, end, None),
+                    "users": streams::summary(&done, mark.out, end)}),
+            );
+        }
+    }
+    let service = streams::service_receipts(
+        receipts,
+        &samples,
+        &done,
+        (options.stop == "roll").then_some(&mut failures),
+    );
+    if options.stop == "roll" {
+        say("service_receipts", service.clone());
+    }
+    if options.users > 0 {
+        if options.stop == "roll" {
+            let first_group = streams::summary(&done[..first_count], steady, u64::MAX);
+            rolling_user_coverage(&first_group, &mut failures);
+        }
+        say(
+            "users",
+            json!({"before": streams::summary(&done, steady, stopped),
+                "after": streams::summary(&done, stopped, ended),
+                "service": service,
+                "exits_away": away(&all_exits[0]),
+                "machines_away": away(all_machines.first().map_or(&[], Vec::as_slice)),
+                "machines_up_at_the_end": machines_online}),
+        );
+    }
     let result = json!({
         "before": summary(&samples, steady, stopped, None),
         "after": summary(&samples, stopped, ended, None),
@@ -738,9 +1217,164 @@ pub async fn run() -> Outcome {
         "all_back_after_ms": back,
         "back_ms_p50_p95_max": [part(&arrivals, 50), part(&arrivals, 95), part(&arrivals, 100)],
         "way_back": way_back(&all_exits[0], stopped),
-        "survivors_not_ready_ms": unready_ms,
+        "survivors_not_ready_ms": (options.stop != "roll").then_some(unready_ms),
         "spread": last,
     });
     say("result", result);
+    if !failures.is_empty() {
+        return Err(format!(
+            "rolling verification failed: {}",
+            failures.join(", ")
+        ));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn rolling_keeps_exits_serving_through_the_final_traffic_outcome() {
+        let stop = CancellationToken::new();
+        let mut exits = ExitTasks::new(&stop, true);
+        let connector = exits.stop.clone();
+        let check = connector.clone();
+        exits.tasks.push(tokio::spawn(connector.cancelled_owned()));
+        let last = tokio::spawn(async move {
+            sleep(Duration::from_secs(2)).await;
+            assert!(!check.is_cancelled());
+        });
+        stop.cancel();
+        assert!(exits.drain(vec![last], drain_deadline()).await);
+        assert!(ExitTasks::new(&stop, false).stop.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn rolling_witness_marks_withdrawal_between_verified_answers_despite_a_clock_step() {
+        let folder = tempfile::tempdir().expect("private witness folder");
+        let path = folder.path().join("mixed.witness");
+        let log = WitnessLog::to(path.to_str().expect("test path"), true).expect("open witness");
+        let witness = log.witness.clone();
+        let mut front = Balancers {
+            exits: Targets::new(vec![([127, 0, 0, 1], 1).into()], vec![1], witness.clone()),
+            public: None,
+            holders: Vec::new(),
+        };
+        witness.served("/before", 0);
+        witness.answered("/before", 999);
+        witness.served("/crossing", 0);
+        front.withdraw(0, 1_000).await.expect("withdraw");
+        assert!(!front.exits.is_up(0));
+        witness.answered("/crossing", 1_001);
+        front.set(0, true).await.expect("restore");
+        log.finish(drain_deadline()).await.1.expect("finish");
+        let lines = fs::read_to_string(path).expect("complete file");
+        let events: Vec<serde_json::Value> = lines
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("record"))
+            .collect();
+        assert_eq!(events.len(), 5);
+        for (event, expected) in events.iter().zip([
+            json!(["served", "/before", 0]),
+            json!(["answered", "/before", 999]),
+            json!(["served", "/crossing", 0]),
+            json!(["withdrawing", 0, 1_000]),
+            json!(["answered", "/crossing", 1_001]),
+        ]) {
+            assert!(event[0].is_number());
+            assert_eq!(
+                &event.as_array().expect("fields")[1..],
+                expected.as_array().expect("event").as_slice()
+            );
+        }
+        // A backwards step of one second before the sample export would
+        // put the crossing answer before withdrawal on the wall clock.
+        let withdrawal_wall = events[3][0].as_f64().expect("wall");
+        let tick = |i: usize| events[i][3].as_u64().expect("elapsed milliseconds");
+        let stepped_start = withdrawal_wall - tick(3) as f64 / 1_000.0 - 1.0;
+        assert!(stepped_start + tick(4) as f64 / 1_000.0 < withdrawal_wall);
+        assert!(tick(1) < tick(3));
+        assert!(tick(4) > tick(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rolling_shares_one_deadline_and_reports_failed_joins() {
+        let stop = CancellationToken::new();
+        let mut exits = ExitTasks::new(&stop, true);
+        let connector = exits.stop.clone();
+        exits.tasks.push(tokio::spawn(async move {
+            connector.cancelled().await;
+            sleep(Duration::from_secs(2)).await;
+        }));
+        let last = tokio::spawn(sleep(Duration::from_secs(19)));
+        stop.cancel();
+        let began = tokio::time::Instant::now();
+        assert!(!exits.drain(vec![last], drain_deadline()).await);
+        assert!((Duration::from_secs(20)..Duration::from_secs(21)).contains(&began.elapsed()));
+
+        let failed = tokio::spawn(std::future::pending::<()>());
+        failed.abort();
+        let exits = ExitTasks::new(&stop, true);
+        let check = exits.stop.clone();
+        assert!(!exits.drain(vec![failed], drain_deadline()).await);
+        assert!(check.is_cancelled());
+    }
+
+    #[test]
+    fn rolling_counts_forward_failures_during_the_final_metrics_read_and_drain() {
+        let sample = |group, offered_at, at, status| Sample {
+            group,
+            relay: 0,
+            exit: 0,
+            offered_at,
+            at,
+            micros: 0,
+            status,
+            refusal: String::new(),
+            path: String::new(),
+        };
+        let steady = 10;
+        let ended = 20;
+        let calls = [
+            sample(0, 1, steady - 1, 503),
+            sample(0, 2, steady, 200),
+            sample(0, ended - 1, ended + 3, 502),
+            sample(0, ended, ended + 1, 503),
+            sample(1, ended + 1, ended + 2, 0),
+        ];
+        let mut failures = Vec::new();
+        let counts = rolling_forward_outcomes(&calls[..2], steady, &mut failures);
+        assert_eq!(counts, json!({"all": 1, "answered": 1, "failed": 0}));
+        assert!(failures.is_empty());
+        let counts = rolling_forward_outcomes(&calls, steady, &mut failures);
+        assert_eq!(counts, json!({"all": 4, "answered": 1, "failed": 3}));
+        assert_eq!(failures, ["3 forward calls failed"]);
+        failures.clear();
+        let counts = rolling_forward_outcomes(&calls[..1], steady, &mut failures);
+        assert_eq!(counts["all"], 0);
+        assert_eq!(failures, ["missing forward calls"]);
+    }
+
+    #[test]
+    fn rolling_users_need_all_three_exit_kinds() {
+        let mut failures = Vec::new();
+        let calls = json!({"exit call": {"all": 1}});
+        rolling_user_coverage(&calls, &mut failures);
+        assert_eq!(
+            failures,
+            [
+                "missing exit upload outcomes in the rolling group",
+                "missing exit download outcomes in the rolling group",
+            ]
+        );
+        failures.clear();
+        let complete = json!({
+            "exit call": {"all": 1},
+            "exit upload": {"all": 1},
+            "exit download": {"all": 1},
+        });
+        rolling_user_coverage(&complete, &mut failures);
+        assert!(failures.is_empty());
+    }
 }

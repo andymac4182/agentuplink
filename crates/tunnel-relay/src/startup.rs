@@ -27,6 +27,7 @@ use crate::{
     PeerListenerConfig, PeerReadiness, PeerRouteTarget, PeerRuntime, RelayBeaconTiming,
     RelayLiveness, RelayOptions, RunningRelay, ServeConfig,
     device_credentials::DeviceCredentials,
+    even_out::{EvenOut, LOOK},
     membership_runtime::PeerInvalidationCallback,
     peer_rekey::{PeerRekey, PeerRekeyConfig},
     redis_connection::{self, RedisConnectionError, RedisConnectionStage, RedisTlsMaterialPaths},
@@ -98,6 +99,8 @@ pub struct ClusterRelay {
     pub rekey: Arc<PeerRekey>,
     membership_handle: crate::MembershipRuntimeHandle,
     shutdown: CancellationToken,
+    /// How long the exits get to move before a stop.
+    leave: std::time::Duration,
     /// This process's liveness beacon (E1-14): refreshed by `beacon_task`
     /// until the relay has drained, then deleted by [`Self::shutdown`].
     liveness: Arc<RelayLiveness>,
@@ -115,6 +118,17 @@ impl ClusterRelay {
         self.shutdown.clone()
     }
 
+    /// Let the exits go to other relays, for as long as
+    /// `cluster.leave_seconds` allows, and only the first time
+    /// ([`RunningRelay::let_exits_go`]). Callers are still served, so a host
+    /// with a listener of its own closes that one afterwards.
+    pub async fn let_exits_go(&mut self) {
+        let window = std::mem::take(&mut self.leave);
+        if !window.is_zero() {
+            self.running.let_exits_go(window).await;
+        }
+    }
+
     /// Drain and stop: the relay is unready, device ownership leases are
     /// released, the departure is announced, the peer listener stops, and
     /// every task is cancelled and joined (`RunningRelay::shutdown` has the
@@ -123,7 +137,8 @@ impl ClusterRelay {
     /// # Errors
     /// The first failure among the relay, the peer readiness task and the
     /// membership runtime; every one is still joined.
-    pub async fn shutdown(self) -> Result<(), StartupError> {
+    pub async fn shutdown(mut self) -> Result<(), StartupError> {
+        self.let_exits_go().await;
         let Self {
             running,
             device_credentials,
@@ -134,6 +149,7 @@ impl ClusterRelay {
             rekey: _,
             membership_handle,
             shutdown,
+            leave: _,
             liveness,
             beacon_task,
             beacon_guard,
@@ -557,16 +573,18 @@ pub async fn start_cluster(
     peer_limits.apply_to_server_config(&mut peer_server_config)?;
     let mut peer_client_config = peer_identity.quinn_client_config(&peer_ca)?;
     peer_limits.apply_to_client_config(&mut peer_client_config)?;
-    // E1-33: a departure marker this node's previous boot left is deleted
-    // before the private peer endpoint is bound and before anything is
-    // served, so no peer can read it beside this process.  Bounded; a relay
-    // that cannot delete it does not start.
-    crate::relay_beacon::clear_departure_marker_before_start(
-        &catalog,
-        &options.deployment_incarnation,
-        &options.node_id,
-    )
-    .await?;
+    if !crate::relay_beacon::ROLLING_UPDATE {
+        // E1-33: a departure marker this node's previous boot left is deleted
+        // before the private peer endpoint is bound and before anything is
+        // served, so no peer can read it beside this process.  Bounded; a relay
+        // that cannot delete it does not start.
+        crate::relay_beacon::clear_departure_marker_before_start(
+            &catalog,
+            &options.deployment_incarnation,
+            &options.node_id,
+        )
+        .await?;
+    }
     let accepted = cluster.accepted_peer_transports();
     let client_bind = std::net::SocketAddr::new(cluster.peer_bind.ip(), 0);
     let peer_server_endpoint = if accepted.contains(&PeerCarrier::Http3) {
@@ -616,6 +634,9 @@ pub async fn start_cluster(
         .min(peer_limits.max_streams_per_connection);
     let peer_readiness =
         Arc::new(PeerReadiness::new(1)?.tolerating(cluster.tolerated_unreachable_peers));
+    if cluster.even_out_per_second != 0 {
+        membership.track_settling(&peer_readiness);
+    }
     // Relay liveness (E1-14): this process's own beacon, and the bounded
     // reads of its peers' beacons that let the route refresh excuse a peer
     // shared evidence says is gone.  Availability only: it is never an input
@@ -750,8 +771,17 @@ pub async fn start_cluster(
         Duration::from_secs(cluster.membership_reconcile_seconds),
         shutdown.clone(),
     );
+    if cluster.even_out_per_second != 0 {
+        running.readiness().track_settling();
+    }
+    let evening_out = even_out(
+        running.handle.clone(),
+        Arc::clone(&peer_runtime),
+        cluster.even_out_per_second,
+        shutdown.clone(),
+    );
     let peer_task = tokio::spawn(async move {
-        tokio::join!(refreshing, retrying);
+        tokio::join!(refreshing, retrying, evening_out);
     });
 
     // A relay whose membership no longer entitles it to serve surrenders the
@@ -772,6 +802,7 @@ pub async fn start_cluster(
         rekey,
         membership_handle,
         shutdown,
+        leave: Duration::from_secs(cluster.leave_seconds),
         liveness,
         beacon_task,
         beacon_guard,
@@ -891,6 +922,9 @@ fn membership_pin_callback(
         };
         if let Err(error) = published {
             tracing::warn!(?error, "membership pin publication failed closed");
+            if let Some(membership) = membership.upgrade() {
+                membership.interrupt_settling();
+            }
             let _ = pins.replace(std::iter::empty::<SpkiSha256>());
         }
     })
@@ -904,6 +938,7 @@ fn publish_membership_pins(
     pins: &SharedPeerPins,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     if !matches!(membership.readiness(), MembershipReadiness::Ready) {
+        membership.interrupt_settling();
         pins.replace(std::iter::empty::<SpkiSha256>())?;
         return Ok(());
     }
@@ -925,6 +960,9 @@ fn publish_membership_pins(
             digests.push(SpkiSha256::from_bytes(bytes));
         }
     }
+    if digests.is_empty() {
+        membership.interrupt_settling();
+    }
     pins.replace(digests)?;
     Ok(())
 }
@@ -938,6 +976,62 @@ fn required_peer_routes(
         .into_iter()
         .filter(|target| target.node_id() != local_node_id)
         .collect()
+}
+
+/// Tell the other relays how many exits this one holds, and let some go while
+/// it holds far more than they do (task row M7-C269).
+async fn even_out(
+    handle: crate::RelayHandle,
+    peer: Arc<PeerRuntime>,
+    per_second: u32,
+    shutdown: CancellationToken,
+) {
+    if per_second == 0 {
+        return;
+    }
+    let mut even = EvenOut::new(per_second);
+    loop {
+        // Count from the last completed batch. A delayed actor cannot cause
+        // multiple batches to catch up in the same second.
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            () = peer.stops() => break,
+            () = tokio::time::sleep(LOOK) => {}
+        }
+        let sampled = std::time::Instant::now();
+        let peers = peer.peer_loads().unwrap_or_default();
+        let period = peers.ready_period;
+        let ready = peer.ready_for_load();
+        // Start settling after sampling the checks. The actor's guard
+        // still measures its deadline from before any of this work.
+        let most = even.may_go_for(std::time::Instant::now(), ready, &peers);
+        let check = peer.release_check(peers, sampled, shutdown.clone());
+        let release = handle.let_some_go(most as usize, even.keep(), check);
+        let result = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            () = peer.stops() => break,
+            result = tokio::time::timeout(LOOK, release) => result,
+        };
+        match result {
+            Ok(Some((held, gone))) => {
+                even.went(held, gone);
+                peer.set_load(
+                    even.load(std::time::Instant::now())
+                        .map(|load| (load, period)),
+                );
+            }
+            Ok(None) => break,
+            Err(_) => {
+                // The actor may already have acted. Discard the budget and
+                // wait for fresh counts and another full settling interval.
+                peer.set_load(None);
+                even = EvenOut::new(per_second);
+            }
+        }
+    }
+    peer.set_load(None);
 }
 
 async fn peer_refresh_loop(
@@ -977,6 +1071,7 @@ async fn peer_refresh_loop(
         {
             if let Err(error) = publish_membership_pins(&membership, &pins) {
                 tracing::warn!(?error, "membership pin refresh failed closed");
+                membership.interrupt_settling();
                 let _ = pins.replace(std::iter::empty::<SpkiSha256>());
             }
             if let Err(error) = peer.refresh_peer_pins().await {

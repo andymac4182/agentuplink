@@ -13,11 +13,11 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
-use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::mpsc,
+    task::{JoinError, JoinHandle, JoinSet},
     time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -46,9 +46,43 @@ pub struct Sample {
     pub path: String,
 }
 
-/// Answers every request with its own path.  The witness hears of each under
-/// `name`.
-pub async fn origin(served: Arc<AtomicU64>, witness: Witness, name: u64) -> Outcome<u16> {
+/// One listener owns all receipt producers. Stop accepting before the
+/// witness is sealed and let already admitted requests reach the service.
+pub struct Origin {
+    pub port: u16,
+    stop: CancellationToken,
+    listener: JoinHandle<Outcome>,
+}
+
+impl Origin {
+    pub async fn finish(mut self, deadline: tokio::time::Instant) -> Outcome {
+        self.stop.cancel();
+        match tokio::time::timeout_at(deadline, &mut self.listener).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => Err(format!("origin listener failed: {error}")),
+            Err(_) => {
+                self.listener.abort();
+                let _ = (&mut self.listener).await;
+                Err("origin handlers timed out during drain".to_owned())
+            }
+        }
+    }
+}
+
+impl Drop for Origin {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.listener.abort();
+    }
+}
+
+pub async fn listen<F>(
+    wait_for_eof: bool,
+    mut serve: impl FnMut(TcpStream, CancellationToken) -> F + Send + 'static,
+) -> Outcome<Origin>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|error| error.to_string())?;
@@ -56,42 +90,124 @@ pub async fn origin(served: Arc<AtomicU64>, witness: Witness, name: u64) -> Outc
         .local_addr()
         .map_err(|error| error.to_string())?
         .port();
-    tokio::spawn(async move {
+    let stop = CancellationToken::new();
+    let closing = stop.clone();
+    let listener = tokio::spawn(async move {
+        let mut handlers = JoinSet::new();
+        let mut failed = 0_usize;
+        // Rolling senders are joined first. Read each accepted stream to EOF,
+        // even if its first packet has not reached the reactor yet. Other
+        // modes may leave idle connections open until the harness returns.
+        let idle = if wait_for_eof {
+            CancellationToken::new()
+        } else {
+            closing.clone()
+        };
         loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                sleep(Duration::from_millis(20)).await;
-                continue;
-            };
-            let _ = stream.set_nodelay(true);
-            let (served, witness) = (served.clone(), witness.clone());
-            tokio::spawn(async move {
-                let mut head = Vec::new();
-                let mut buffer = [0; 4_096];
-                loop {
-                    let Some(end) = head.windows(4).position(|it| it == b"\r\n\r\n") else {
-                        match stream.read(&mut buffer).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(length) => head.extend_from_slice(&buffer[..length]),
-                        }
+            tokio::select! {
+                biased;
+                () = closing.cancelled() => break,
+                Some(done) = handlers.join_next(), if !handlers.is_empty() => {
+                    failed += usize::from(done.is_err());
+                }
+                next = listener.accept() => {
+                    let Ok((stream, _)) = next else {
+                        sleep(Duration::from_millis(20)).await;
                         continue;
                     };
-                    let line = String::from_utf8_lossy(&head[..end]).into_owned();
-                    let path = line.split(' ').nth(1).unwrap_or("/").to_owned();
-                    head.drain(..end + 4);
-                    served.fetch_add(1, Relaxed);
-                    witness.say(|| json!(["served", path, name]));
-                    let length = path.len();
-                    let answer = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {length}\r\n\r\n{path}"
-                    );
-                    if stream.write_all(answer.as_bytes()).await.is_err() {
-                        return;
-                    }
+                    let _ = stream.set_nodelay(true);
+                    handlers.spawn(serve(stream, idle.clone()));
                 }
-            });
+            }
         }
+        if wait_for_eof {
+            // A successful connect and write can precede Tokio observing
+            // readiness. Check the kernel's nonblocking accept queue directly
+            // after the last producer has stopped.
+            let backlog = listener.into_std().map_err(|error| error.to_string())?;
+            loop {
+                let stream = match backlog.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(format!("origin backlog failed: {error}")),
+                };
+                stream
+                    .set_nonblocking(true)
+                    .map_err(|error| error.to_string())?;
+                let stream = TcpStream::from_std(stream).map_err(|error| error.to_string())?;
+                handlers.spawn(serve(stream, idle.clone()));
+                tokio::task::yield_now().await;
+            }
+        } else {
+            drop(listener);
+        }
+        while let Some(done) = handlers.join_next().await {
+            failed += usize::from(done.is_err());
+        }
+        if failed > 0 {
+            return Err(format!("{failed} origin handlers failed to join"));
+        }
+        Ok(())
     });
-    Ok(port)
+    Ok(Origin {
+        port,
+        stop,
+        listener,
+    })
+}
+
+/// Answers every request with its own path. The witness hears of each under
+/// `name`.
+pub async fn origin(
+    served: Arc<AtomicU64>,
+    witness: Witness,
+    name: u64,
+    rolling: bool,
+) -> Outcome<Origin> {
+    listen(rolling, move |stream, closing| {
+        answer(stream, closing, served.clone(), witness.clone(), name)
+    })
+    .await
+}
+
+async fn answer(
+    mut stream: TcpStream,
+    closing: CancellationToken,
+    served: Arc<AtomicU64>,
+    witness: Witness,
+    name: u64,
+) {
+    let mut head = Vec::new();
+    let mut buffer = [0; 4_096];
+    loop {
+        let Some(end) = head.windows(4).position(|it| it == b"\r\n\r\n") else {
+            // Let an idle keep-alive close, but do not discard a
+            // buffered head or interrupt one that has already started.
+            let read = tokio::select! {
+                biased;
+                next = stream.read(&mut buffer) => next,
+                () = closing.cancelled(), if head.is_empty() => return,
+            };
+            match read {
+                Ok(0) | Err(_) => return,
+                Ok(length) => head.extend_from_slice(&buffer[..length]),
+            }
+            continue;
+        };
+        let line = String::from_utf8_lossy(&head[..end]).into_owned();
+        let path = line.split(' ').nth(1).unwrap_or("/").to_owned();
+        head.drain(..end + 4);
+        served.fetch_add(1, Relaxed);
+        witness.served(&path, name);
+        let length = path.len();
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {length}\r\n\r\n{path}"
+        );
+        if stream.write_all(answer.as_bytes()).await.is_err() {
+            return;
+        }
+    }
 }
 
 /// The most requests that wait for an answer at once, of all callers.  More
@@ -104,9 +220,35 @@ pub const MOST_WAITING: usize = 8_192;
 pub struct Waiting {
     now: AtomicUsize,
     pub most: AtomicUsize,
+    failed_tasks: AtomicUsize,
 }
 
 impl Waiting {
+    // A caller can join cleanly even if one of its requests never produced
+    // a sample. Count those failures separately from HTTP responses.
+    fn joined(&self, result: Result<(), JoinError>) {
+        if result.is_err() {
+            self.failed_tasks.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn collect_ready(&self, asked: &mut JoinSet<()>) {
+        while let Some(result) = asked.try_join_next() {
+            self.joined(result);
+        }
+    }
+
+    async fn finish(&self, mut asked: JoinSet<()>) {
+        while let Some(result) = asked.join_next().await {
+            self.joined(result);
+        }
+    }
+
+    pub fn task_failure(&self) -> Option<String> {
+        let failed = self.failed_tasks.load(Relaxed);
+        (failed > 0).then(|| format!("{failed} forward request tasks failed to join"))
+    }
+
     fn begin(self: &Arc<Self>) -> Option<OneWaiting> {
         // The guard gives the place back, also when there was none.
         let place = OneWaiting(self.clone());
@@ -140,6 +282,8 @@ pub struct Caller {
     pub patience: Duration,
     /// Ask this relay whatever the load balancer knows of it.
     pub stays: bool,
+    /// Emit verified completion times for a rolling witness only.
+    pub record_answers: bool,
     pub start: Instant,
     pub samples: mpsc::UnboundedSender<Sample>,
     pub waiting: Arc<Waiting>,
@@ -192,10 +336,10 @@ impl Caller {
         sleep(self.interval.mul_f64((seed % 1_000) as f64 / 1_000.0)).await;
         let caller = Arc::new(self);
         let (idle, mut returned) = mpsc::unbounded_channel::<(usize, Sender)>();
-        let mut asked = tokio::task::JoinSet::new();
+        let mut asked = JoinSet::new();
         while !stop.is_cancelled() {
             ticks.tick().await;
-            while asked.try_join_next().is_some() {}
+            caller.waiting.collect_ready(&mut asked);
             let relay = caller.relay_now();
             let connection = std::iter::from_fn(|| returned.try_recv().ok())
                 .find(|(at, sender)| *at == relay && !sender.is_closed());
@@ -225,7 +369,7 @@ impl Caller {
             });
         }
         // What still waits is counted as it ends, up to the caller's limit.
-        while asked.join_next().await.is_some() {}
+        caller.waiting.finish(asked).await;
     }
 
     async fn once(
@@ -253,13 +397,18 @@ impl Caller {
                 answer.unwrap_or((0, "no answer".to_owned()))
             }
         };
+        let at = self.now();
+        let micros = u64::try_from(began.elapsed().as_micros()).unwrap_or(0);
+        if self.record_answers && status == 200 {
+            self.targets.witness.answered(&path, at);
+        }
         let _ = self.samples.send(Sample {
             group: self.group,
             relay,
             exit: place,
             offered_at,
-            at: self.now(),
-            micros: u64::try_from(began.elapsed().as_micros()).unwrap_or(0),
+            at,
+            micros,
             status,
             refusal,
             path,
@@ -289,7 +438,7 @@ impl Caller {
 }
 
 /// The `code` and `execution` of an error envelope, wherever it holds them.
-fn reasons(body: &serde_json::Value) -> Vec<String> {
+pub fn reasons(body: &serde_json::Value) -> Vec<String> {
     let serde_json::Value::Object(fields) = body else {
         return Vec::new();
     };
@@ -301,4 +450,45 @@ fn reasons(body: &serde_json::Value) -> Vec<String> {
             .map(|value| value.chars().take(64).collect())
     });
     own.chain(fields.values().flat_map(reasons)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rolling_reports_lost_requests_during_load_and_final_drain() {
+        let waiting = Waiting::default();
+        let mut asked = JoinSet::new();
+        asked.spawn(async {});
+        let interrupted = asked.spawn(std::future::pending::<()>());
+        interrupted.abort();
+        timeout(Duration::from_secs(2), async {
+            while !asked.is_empty() {
+                tokio::task::yield_now().await;
+                waiting.collect_ready(&mut asked);
+            }
+        })
+        .await
+        .expect("collect completed requests during load");
+        assert_eq!(waiting.failed_tasks.load(Relaxed), 1);
+        assert!(waiting.task_failure().is_some());
+
+        let late = asked.spawn(std::future::pending::<()>());
+        late.abort();
+        asked.spawn(async {});
+        timeout(Duration::from_secs(2), waiting.finish(asked))
+            .await
+            .expect("final request drain");
+        assert_eq!(waiting.failed_tasks.load(Relaxed), 2);
+        assert!(waiting.task_failure().is_some());
+
+        let clean = Waiting::default();
+        let mut asked = JoinSet::new();
+        asked.spawn(async {});
+        timeout(Duration::from_secs(2), clean.finish(asked))
+            .await
+            .expect("completed request drain");
+        assert_eq!(clean.task_failure(), None);
+    }
 }

@@ -18,7 +18,9 @@ use crate::{
         exit_wait_tests::{Reply, assert_refused, read},
         gated_catalog::GatedCatalog,
     },
-    peer_runtime::peer_readiness::{PeerListenerState, PeerReadiness, PeerRouteTarget},
+    peer_runtime::peer_readiness::{
+        PeerListenerState, PeerProbeState, PeerReadiness, PeerRouteTarget,
+    },
     routing::Whereabouts,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -56,6 +58,21 @@ impl ProxyIngress {
         Self::build(label, wait, slots, crate::RelayLimits::default()).await
     }
 
+    /// An ingress that tolerates that the owner's relay does not answer.
+    async fn with_ways(label: &str, ways: &Arc<PeerReadiness>) -> Self {
+        let ways = Some(Arc::clone(ways));
+        let mut ingress = Self::build_watching(
+            label,
+            Duration::from_secs(5),
+            1,
+            crate::RelayLimits::default(),
+            ways,
+        )
+        .await;
+        ingress.slots.clear();
+        ingress
+    }
+
     /// Both relays, the exit and the service allow BODY_ZSTD records.
     async fn with_body_zstd(label: &str, wait: Duration) -> Self {
         let owner = crate::RelayLimits {
@@ -82,6 +99,27 @@ impl ProxyIngress {
         owner_limits: crate::RelayLimits,
         readiness: Option<Arc<PeerReadiness>>,
     ) -> Self {
+        Self::with_exports(
+            label,
+            wait,
+            slots,
+            owner_limits,
+            readiness,
+            proxy_exports(),
+            OwnerAnswers::AtOnce,
+        )
+        .await
+    }
+
+    async fn with_exports(
+        label: &str,
+        wait: Duration,
+        slots: usize,
+        owner_limits: crate::RelayLimits,
+        readiness: Option<Arc<PeerReadiness>>,
+        exports: crate::HttpForwardExports,
+        answers: OwnerAnswers,
+    ) -> Self {
         let http_body_zstd = owner_limits.http_body_zstd;
         let exit_groups = owner_limits.exit_groups;
         let exit_group_list = owner_limits.exit_group_list;
@@ -93,7 +131,7 @@ impl ProxyIngress {
             http_body_zstd_max_busy_percent: 100,
             ..owner_limits
         };
-        let relays = TwoRelays::start_with(label, owner_limits).await;
+        let relays = TwoRelays::start_answering(label, owner_limits, answers).await;
         relays
             .fixture
             .catalog
@@ -152,7 +190,7 @@ impl ProxyIngress {
             consumer_upgrade_barrier: None,
             peer_admission_barrier: None,
             control_attach_barrier: None,
-            http_forward: Some(Arc::new(proxy_exports())),
+            http_forward: Some(Arc::new(exports)),
             device_key_proof: None,
         });
         let router = axum::Router::new()
@@ -263,10 +301,15 @@ impl ProxyIngress {
     }
 
     /// Admit the next OPEN, a read without an offer, and make one with it.
-    async fn offer(&mut self, name: &str) {
+    async fn offer(&mut self, name: &str) -> tunnel_protocol::Open {
+        let open = self.relays.next_open().await;
+        self.offer_on(&open, name).await;
+        open
+    }
+
+    async fn offer_on(&self, open: &tunnel_protocol::Open, name: &str) {
         use tunnel_protocol::{ControlMessage, Opened, http_open};
         let key = self.relays.key.clone();
-        let open = self.relays.next_open().await;
         assert_eq!(
             open.metadata.get(http_open::BODYLESS_READ_KEY),
             Some(&http_open::BODYLESS_READ.to_owned())
@@ -289,6 +332,93 @@ impl ProxyIngress {
             .inbound_control(key, ControlMessage::Opened(opened))
             .await
             .expect("OPENED is delivered");
+    }
+
+    /// Complete the ordinary authorization challenge and consume the
+    /// request through FIN. The exit now owes the caller an HTTP response.
+    async fn receive_read(&mut self, open: &tunnel_protocol::Open) -> u64 {
+        use tunnel_protocol::{AuthorizationChallenge, Frame, FrameKind};
+
+        let challenge = AuthorizationChallenge::new(
+            "active-challenge",
+            &open.session_id,
+            open.epoch,
+            open.stream_id,
+            "active-read",
+            "active-nonce",
+            &open.service_id,
+            &open.metadata["permission_digest"],
+            open.metadata["grant_revision"].parse().expect("revision"),
+        );
+        let owner = &self.relays.fixture.handle;
+        owner
+            .inbound_control(
+                self.relays.key.clone(),
+                ControlMessage::AuthorizationChallenge(challenge),
+            )
+            .await
+            .expect("request authorization");
+        let carrier = &self.relays.carrier;
+        let mut request = Vec::new();
+        let mut sequence = 0;
+        loop {
+            let Some(DataOutbound::Binary(mut bytes)) = self.relays.data_rx.recv().await else {
+                panic!("the exit lost its data carrier during the read");
+            };
+            let frame = Frame::decode(bytes.as_slice()).expect("request frame");
+            bytes.release();
+            assert_eq!(frame.stream_id, open.stream_id);
+            match frame.kind {
+                FrameKind::Data => request.extend(frame.payload),
+                FrameKind::Fin => assert!(request.ends_with(&tunnel_http_forward::END_RECORD)),
+                FrameKind::Reset => panic!("the forwarded read was reset"),
+                _ => continue,
+            }
+            sequence += 1;
+            assert_eq!(frame.sequence, sequence);
+            let ack = Frame::ack(open.epoch, carrier.generation, open.stream_id, sequence);
+            owner
+                .inbound_data(carrier.clone(), ack.encode().expect("encode ACK"))
+                .await
+                .expect("deliver ACK");
+            if frame.kind == FrameKind::Fin {
+                return sequence;
+            }
+        }
+    }
+
+    /// Answer on the very same stream, including the response END and FIN.
+    async fn answer_read(&self, open: &tunnel_protocol::Open, ack: u64) {
+        use tunnel_http_forward::{
+            END_RECORD, Method, ResponseHead, encode_body, encode_response_head, proxy,
+        };
+        use tunnel_protocol::Frame;
+
+        let body = br#"{"survived":true}"#;
+        let profile = proxy::policies(4096, 4096).expect("proxy policy");
+        let head = ResponseHead {
+            status: 200,
+            headers: vec![],
+            body_length: Some(body.len() as u64),
+        };
+        let mut records = Vec::new();
+        encode_response_head(&head, &profile.response, Method::Get, &mut records)
+            .expect("HTTP head");
+        encode_body(body, &mut records);
+        records.extend_from_slice(&END_RECORD);
+        let carrier = &self.relays.carrier;
+        let generation = carrier.generation;
+        for frame in [
+            Frame::data(open.epoch, generation, open.stream_id, 1, ack, records),
+            Frame::fin(open.epoch, generation, open.stream_id, 2, ack),
+        ] {
+            self.relays
+                .fixture
+                .handle
+                .inbound_data(carrier.clone(), frame.encode().expect("response frame"))
+                .await
+                .expect("deliver response");
+        }
     }
 
     async fn finish(self, ended: WaitOutcome) {
@@ -361,12 +491,16 @@ async fn hold_slots(
     held
 }
 
-pub(super) fn proxy_exports() -> crate::http::forward::HttpForwardExports {
+pub(super) fn proxy_exports() -> crate::HttpForwardExports {
+    proxy_exports_with_deadline(60)
+}
+
+fn proxy_exports_with_deadline(seconds: u64) -> crate::HttpForwardExports {
     crate::HttpForwardServeConfig {
         profiles: vec![tunnel_http_forward::proxy::PROFILE_ID.to_owned()],
         request_body_bytes: None,
         response_body_bytes: None,
-        deadline_seconds: Some(60),
+        deadline_seconds: Some(seconds),
         public_url: None,
     }
     .exports()
@@ -499,6 +633,95 @@ async fn a_forwarded_call_stops_when_its_caller_leaves() {
     tokio::time::sleep(QUIET).await;
     assert_eq!(ingress.refusals().await.len(), before, "it asks no more");
     ingress.finish(WaitOutcome::CallerLeft).await;
+}
+
+/// M7-C263 / M7-C266. The slot became free but the new grant has not
+/// arrived. Expiry must drop the read and release both permits without
+/// sending the caller's request.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn a_held_grant_cannot_extend_a_forwarded_slot_wait() {
+    let wait = Duration::from_secs(1);
+    let mut ingress = ProxyIngress::start("slot-grant", wait).await;
+    let call = ingress.waiting().await;
+    ingress.gate.hold(tenant_id());
+    ingress.slots.clear();
+    timeout(wait, ingress.gate.until_held(1))
+        .await
+        .expect("grant read after the slot");
+    let reply = timeout(wait * 2, read(call)).await.expect("slot deadline");
+    assert_refused(&reply, 503, "PEER_UNAVAILABLE", "");
+    ingress.gate.until_held(0).await;
+    ingress.gate.release(tenant_id());
+    assert_eq!(ingress.relays.more_opens(), 0);
+    ingress.finish(WaitOutcome::ExitNotReady).await;
+}
+
+/// All four requests hold a stream permit on the same pooled connection.
+/// None sends an envelope. Losing the slot deadline during the next
+/// checkout must be a pre-dispatch refusal with no owner OPEN or retry.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn a_forwarded_slot_deadline_during_peer_checkout_is_not_dispatched() {
+    use crate::{peer_fault_diagnostics::PeerFaultCause, peer_runtime::PeerOpenDiagnosticStage};
+
+    let wait = Duration::from_secs(1);
+    let mut ingress = ProxyIngress::start("slot-checkout", wait).await;
+    let mut held = Vec::new();
+    for _ in 0..test_limits().max_streams_per_connection {
+        held.push(open_raw(&ingress.relays.fixture, InternalRoute::ConsumerStreams).await);
+    }
+    let call = ingress.waiting().await;
+    ingress.slots.clear();
+    let reply = timeout(wait * 2, read(call)).await.expect("slot deadline");
+    assert_refused(&reply, 503, "PEER_UNAVAILABLE", "");
+    let faults = ingress
+        .relays
+        .ingress
+        .snapshot()
+        .await
+        .expect("snapshot")
+        .peer_fault_diagnostics
+        .recent;
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert_eq!(
+        faults[0].stage,
+        PeerOpenDiagnosticStage::StreamPermitCheckout
+    );
+    assert_eq!(faults[0].cause, PeerFaultCause::Deadline);
+    assert_eq!(ingress.relays.more_opens(), 0);
+    for mut stream in held {
+        stream.cancel();
+    }
+    ingress.finish(WaitOutcome::ExitNotReady).await;
+}
+
+/// An unchanged owner's 500 ms includes the grant read after backoff.
+/// Exercise the actual peer refusal, route cache and ingress catalog.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn an_unchanged_owner_stops_at_its_own_grant_deadline() {
+    let mut ingress = ProxyIngress::start("owner-grant", Duration::from_secs(5)).await;
+    ingress.slots.clear();
+    let owner = ingress.relays.fixture.handle.clone();
+    let _carrier = owner
+        .take_carrier_for_test(ingress.relays.key.clone())
+        .await;
+    ingress.gate.hold_after(tenant_id(), 1);
+    let call = ingress.send(&selector(), 0).await;
+    timeout(BUDGET, ingress.gate.until_held(1))
+        .await
+        .expect("retry authorization");
+    assert_eq!(ingress.refusals().await.len(), 1);
+    let reply = timeout(Duration::from_secs(1), read(call))
+        .await
+        .expect("no two-second extension");
+    assert_refused(&reply, 503, "PEER_UNAVAILABLE", "not ready");
+    ingress.gate.until_held(0).await;
+    ingress.gate.release(tenant_id());
+    assert_eq!(ingress.relays.more_opens(), 0);
+    assert_eq!(ingress.refusals().await.len(), 1);
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
 }
 
 #[tokio::test]
@@ -676,6 +899,347 @@ async fn a_forwarded_call_asks_for_zstd_bodies_again_and_counts_one_hop() {
     assert_eq!(labels, ["on"]);
 }
 
+/// M7-C266. The transport drops the callback while its first read is
+/// pending. There is no successful return or writer result to count.
+#[tokio::test]
+async fn leaving_peer_writers_count_cancellation_during_authorization() {
+    use crate::http::gated_catalog::CONSUMERS;
+
+    let slot = Arc::default();
+    let mut ingress = ProxyIngress::with_exports(
+        "peer-leaving-cancel",
+        Duration::from_secs(5),
+        1,
+        crate::RelayLimits::default(),
+        None,
+        proxy_exports(),
+        OwnerAnswers::Held(Arc::clone(&slot)),
+    )
+    .await;
+    ingress.slots.clear();
+    let owner = ingress.relays.fixture.handle.clone();
+    let peers = owner.http_hop_aggregates();
+    peers.track_responses();
+    let writers = peers.responses().expect("enabled");
+    let catalog = slot.get().expect("owner catalog");
+    catalog.hold(CONSUMERS);
+    let call = ingress.send(&selector(), 0).await;
+    timeout(BUDGET, catalog.until_held(1))
+        .await
+        .expect("consumer read");
+    assert_eq!(writers.len(), 1);
+    writers.close();
+    ingress.relays.fixture.stop_server().await;
+    timeout(BUDGET, writers.wait())
+        .await
+        .expect("handler dropped");
+    assert_eq!(peers.response_failures(), Some(1));
+    catalog.until_held(0).await;
+    catalog.release(CONSUMERS);
+    let (status, body) = read(call).await;
+    let error = body.get("error").unwrap_or(&body);
+    assert!(status >= 500, "{status} {body}");
+    assert_eq!(error["execution"], "unknown", "{body}");
+    assert_eq!(ingress.relays.more_opens(), 0);
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}
+
+/// M7-C266. A second peer request is already here when the only active
+/// stream ends. Its first consumer lookup has not returned. It must still
+/// get its own pre-dispatch refusal once the owner has gone.
+#[tokio::test]
+async fn leaving_waits_for_the_incoming_authorization_and_refusal() {
+    use crate::http::gated_catalog::CONSUMERS;
+
+    let slot = Arc::default();
+    let mut ingress = ProxyIngress::with_exports(
+        "peer-leaving-auth",
+        Duration::from_secs(5),
+        2,
+        crate::RelayLimits {
+            http_open_reservations: true,
+            ..Default::default()
+        },
+        None,
+        proxy_exports(),
+        OwnerAnswers::Held(Arc::clone(&slot)),
+    )
+    .await;
+    ingress.slots.clear();
+    let owner = ingress.relays.fixture.handle.clone();
+    let peers = owner.http_hop_aggregates();
+    peers.track_responses();
+    let writers = peers.responses().expect("drain enabled");
+    let first = ingress.send(&selector(), 0).await;
+    let open = ingress.offer("one-active-offer").await;
+    let ack = timeout(BUDGET, ingress.receive_read(&open))
+        .await
+        .expect("full request");
+    let catalog = slot.get().expect("owner catalog");
+    catalog.hold(CONSUMERS);
+    let second = ingress.send(&selector(), 0).await;
+    timeout(BUDGET, catalog.until_held(1))
+        .await
+        .expect("consumer read");
+    assert_eq!(writers.len(), 2, "include the authorization in progress");
+
+    ingress.answer_read(&open, ack).await;
+    assert_eq!(
+        timeout(BUDGET, read(first)).await.expect("first call"),
+        (200, serde_json::json!({"survived": true}))
+    );
+    let mut drain = Box::pin(owner.let_exits_go(Duration::from_secs(1)));
+    tokio::select! {
+        biased;
+        result = &mut drain => panic!("returned during the catalog read: {result:?}"),
+        () = until(|| async {
+            writers.is_closed() && writers.len() == 1
+                && ingress.relays.fixture.catalog.current_owner(tenant_id(), device_id(), Utc::now()).await.expect("owner").is_none()
+        }) => {}
+    }
+    catalog.release(CONSUMERS);
+    let went = drain.await.expect("refusal inside the original window");
+    assert_eq!((went.idle, went.cut), (1, 0));
+    assert!(writers.is_empty());
+    assert_eq!(peers.response_failures(), Some(0));
+    let refused = timeout(BUDGET, read(second)).await.expect("second call");
+    assert_refused(&refused, 503, "PEER_UNAVAILABLE", "owner relay changed");
+    assert_eq!(ingress.relays.more_opens(), 0, "no extra device dispatch");
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}
+
+/// M7-C266. FORGET settles the exit stream before the peer's DATA writer
+/// has finished. A stop in that gap must not tear down the writer.
+#[tokio::test]
+async fn leaving_waits_for_the_last_forwarded_response_writer() {
+    use tokio_util::sync::CancellationToken;
+
+    let limits = crate::RelayLimits {
+        http_open_reservations: true,
+        ..crate::RelayLimits::default()
+    };
+    let mut ingress =
+        ProxyIngress::build("peer-leaving-writer", Duration::from_secs(5), 2, limits).await;
+    ingress.slots.clear();
+    let owner = ingress.relays.fixture.handle.clone();
+    let peers = owner.http_hop_aggregates();
+    peers.track_responses();
+    let writers = peers.responses().expect("track outgoing responses");
+    let aggregate = peers
+        .for_peer(SOURCE_NODE)
+        .await
+        .expect("ingress aggregate");
+    let stalled = CancellationToken::new();
+    let resume = CancellationToken::new();
+    aggregate
+        .stall_data
+        .set((stalled.clone(), resume.clone()))
+        .expect("stall just this peer");
+
+    let call = ingress.send(&selector(), 0).await;
+    let open = ingress.offer("last-offer").await;
+    let ack = timeout(BUDGET, ingress.receive_read(&open))
+        .await
+        .expect("exit receives the full request");
+    ingress.answer_read(&open, ack).await;
+    timeout(BUDGET, stalled.cancelled())
+        .await
+        .expect("owner writer stalled");
+    timeout(BUDGET, async {
+        loop {
+            let ControlOutbound::Text(text) = ingress
+                .relays
+                .control_rx
+                .recv()
+                .await
+                .expect("control stays live")
+            else {
+                panic!("control closed before FORGET");
+            };
+            let (text, mut charge) = text.into_parts();
+            charge.release();
+            match wire::parse_control(text.as_bytes()).expect("control message") {
+                ControlMessage::StreamForget(forget)
+                | ControlMessage::HttpStreamForget(tunnel_protocol::HttpStreamForget {
+                    forget,
+                    ..
+                }) => {
+                    assert_eq!(forget.stream_id, open.stream_id);
+                    break;
+                }
+                ControlMessage::Open(_) => panic!("the admitted call was repeated"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the exit sees FORGET while DATA is still queued");
+
+    let window = Duration::from_secs(1);
+    let deadline = Instant::now() + window;
+    let mut drain = Box::pin(owner.let_exits_go(window));
+    tokio::select! {
+        biased;
+        result = &mut drain => panic!("returned before DATA was sent: {result:?}"),
+        () = until(|| async { writers.is_closed() }) => {}
+    }
+    let snapshot = tokio::time::timeout_at(deadline, owner.snapshot())
+        .await
+        .expect("owner responds while its writer is stalled")
+        .expect("owner snapshot");
+    assert!(snapshot.sessions.is_empty());
+    assert_eq!(writers.len(), 1);
+    resume.cancel();
+    // The client and both ends of this exchange must finish within the
+    // original departure window. No extra read timeout after the drain.
+    let (went, reply, received) = tokio::time::timeout_at(deadline, async {
+        tokio::join!(drain, read(call), ingress.relays.recorded())
+    })
+    .await
+    .expect("deliver the final answer within the original window");
+    let went = went.expect("writer finished within the same deadline");
+    assert_eq!((went.idle, went.cut), (1, 0));
+    assert!(writers.is_empty());
+    assert_eq!(peers.response_failures(), Some(0));
+    assert_eq!(reply, (200, serde_json::json!({"survived": true})));
+    let sent = owner
+        .http_forward_diagnostics()
+        .snapshot(&Default::default())
+        .exchanges;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].role, "owner_peer");
+    assert_eq!(sent[0].stream_id, Some(open.stream_id));
+    for record in [&sent[0], &received] {
+        assert_eq!(record.request_outcome, "complete", "{record:?}");
+        assert_eq!(record.response_outcome, "complete", "{record:?}");
+        assert_eq!(record.error_code, None, "{record:?}");
+    }
+    assert_eq!(ingress.relays.more_opens(), 0);
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}
+
+/// M7-C269. The exit has the entire forwarded request and has yet to
+/// answer. Only the quiet exit may go. The original call must finish once.
+#[tokio::test]
+async fn even_out_keeps_an_active_forwarded_call() {
+    let limits = crate::RelayLimits {
+        http_open_reservations: true,
+        ..crate::RelayLimits::default()
+    };
+    let mut ingress = ProxyIngress::build("peer-even-out", Duration::from_secs(5), 2, limits).await;
+    ingress.slots.clear();
+    let owner = ingress.relays.fixture.handle.clone();
+    let idle = ingress.second_exit(Uuid::new_v4(), Uuid::new_v4()).await;
+    owner.age_exit_for_test(ingress.relays.key.clone()).await;
+    owner.age_exit_for_test(idle.key.clone()).await;
+    let call = ingress.send(&selector(), 0).await;
+    let open = ingress.offer("active-offer").await;
+    let ack = timeout(BUDGET, ingress.receive_read(&open))
+        .await
+        .expect("exit receives the full request");
+    let scope = OwnerScope::new(tenant_id(), device_id());
+    assert_eq!(ingress.scoped.in_flight(scope).await, 1);
+    assert_eq!(ingress.admission.available_permits(), PERMITS - 1);
+
+    assert_eq!(
+        owner.let_some_go(2, 0, Box::new(|| true)).await,
+        Some((1, 1))
+    );
+    let snapshot = owner.snapshot().await.expect("owner snapshot");
+    assert_eq!(snapshot.sessions.len(), 1);
+    let active = &snapshot.sessions[0];
+    assert_eq!(active.session_id, ingress.relays.key.session_id);
+    assert_eq!(active.streams.len(), 1);
+    assert!(active.streams[0].http.is_some());
+    assert!(!active.streams[0].terminal);
+    assert_eq!(
+        owner.let_some_go(1, 0, Box::new(|| true)).await,
+        Some((1, 0))
+    );
+    assert_eq!(ingress.relays.more_opens(), 0);
+    ingress.answer_read(&open, ack).await;
+    let reply = timeout(BUDGET, read(call)).await.expect("forwarded answer");
+    assert_eq!(reply, (200, serde_json::json!({"survived": true})));
+    // Content-Length can be satisfied before the response FIN. Wait for
+    // the exchange itself to finish in both directions.
+    let record = ingress.relays.recorded().await;
+    assert_eq!(record.request_outcome, "complete", "{record:?}");
+    assert_eq!(record.response_outcome, "complete", "{record:?}");
+    assert_eq!(record.error_code, None, "{record:?}");
+    assert_eq!(
+        ingress.relays.more_opens(),
+        0,
+        "the request was never retried"
+    );
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}
+
+/// LOSS-08 / M7-C269. The exit sends OPENED and stays silent. A dead
+/// client frees its relay permit promptly. The exit slot can still be in
+/// use until the peer terminates or the bounded discard interval ends.
+#[tokio::test]
+async fn even_out_cancels_a_dropped_call_to_a_silent_exit() {
+    let limits = crate::RelayLimits {
+        http_open_reservations: true,
+        ..crate::RelayLimits::default()
+    };
+    // Fit the ingress deadline plus its discard grace (3 + 3 seconds)
+    // inside the same ten-second cleanup budget. The owner stays silent.
+    let mut ingress = ProxyIngress::with_exports(
+        "peer-even-out-cancel",
+        Duration::from_secs(5),
+        2,
+        limits,
+        None,
+        proxy_exports_with_deadline(3),
+        OwnerAnswers::AtOnce,
+    )
+    .await;
+    ingress.slots.clear();
+    let owner = ingress.relays.fixture.handle.clone();
+    let idle = ingress.second_exit(Uuid::new_v4(), Uuid::new_v4()).await;
+    owner.age_exit_for_test(ingress.relays.key.clone()).await;
+    owner.age_exit_for_test(idle.key.clone()).await;
+    let abandoned = ingress.scoped.abandoned();
+    let places = abandoned.available_permits();
+    let call = ingress.send(&selector(), 0).await;
+    ingress.offer("silent-offer").await;
+    assert_eq!(
+        owner.let_some_go(2, 0, Box::new(|| true)).await,
+        Some((1, 1))
+    );
+    assert_eq!(
+        owner.let_some_go(1, 0, Box::new(|| true)).await,
+        Some((1, 0))
+    );
+    assert_eq!(ingress.admission.available_permits(), PERMITS - 1);
+    drop(call);
+
+    timeout(BUDGET, async {
+        timeout(
+            Duration::from_secs(2),
+            until(|| async { ingress.admission.available_permits() == PERMITS }),
+        )
+        .await
+        .expect("caller cancellation returns the relay permit before the deadline");
+        let scope = OwnerScope::new(tenant_id(), device_id());
+        assert_eq!(abandoned.available_permits(), places - 1);
+        assert_eq!(ingress.scoped.in_flight(scope).await, 1);
+        let record = ingress.relays.recorded().await;
+        assert_eq!(record.error_code, Some("HTTP_CANCELLED"), "{record:?}");
+        assert_eq!(record.progress_expired, None, "{record:?}");
+        assert_eq!(
+            ingress.relays.more_opens(),
+            0,
+            "no replay after cancellation"
+        );
+        ingress.finish_all(WaitOutcome::Admitted, 0).await;
+        assert_eq!(abandoned.available_permits(), places);
+    })
+    .await
+    .expect("all permits and scopes recovered after bounded discard");
+}
+
 /// A forwarded read opens on the exit's offer, as a call to the owner itself
 /// does, because the ingress says what the request will be. The exit then
 /// needs no second trip for the permission check.
@@ -748,6 +1312,89 @@ async fn wait05_a_read_whose_offer_came_too_late_is_opened_once_more() {
         assert_refused(&reply, 503, "DEVICE_REJECTED", "");
         assert_eq!(ingress.relays.more_opens(), 0, "{label}");
         first.abort();
+        ingress.relays.shutdown().await;
+    }
+}
+
+/// The single permitted reopen shares the existing recovery budget. Exercise
+/// both entry followed by owner loss and initial OPEN followed by entry loss.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn wait05_an_expired_offer_keeps_the_original_recovery_clock() {
+    use tunnel_protocol::{http_open, open_refusal};
+    for (label, entry_wait, code) in [
+        ("offer-owner-budget", true, "PEER_UNAVAILABLE"),
+        ("offer-entry-budget", false, "CLUSTER_UNREADY"),
+    ] {
+        let ways = Ways::new(true).await;
+        ways.back().await;
+        let mut ingress = ProxyIngress::build_watching(
+            label,
+            Duration::from_secs(5),
+            2,
+            crate::RelayLimits {
+                http_open_reservations: true,
+                ..crate::RelayLimits::default()
+            },
+            Some(Arc::clone(&ways.readiness)),
+        )
+        .await;
+        ingress.slots.clear();
+        let first = ingress.send(&selector(), 0).await;
+        let seed = ingress.relays.next_open().await;
+        let runtime = Arc::clone(&ingress.relays.fixture.runtime);
+        // Leave one place to make the start of the wait observable.
+        let mut occupied =
+            std::iter::from_fn(|| runtime.waiting_place_for_a_way()).collect::<Vec<_>>();
+        drop(occupied.pop().expect("one recovery place"));
+        if entry_wait {
+            ways.found(&ways.owner, PeerProbeState::Unreachable).await;
+            ways.found(&ways.other, PeerProbeState::Unreachable).await;
+        } else {
+            ingress.offer_on(&seed, "the-offer").await;
+        }
+        let began = Instant::now();
+        let second = answer(ingress.send(&selector(), 0).await);
+        let earlier = Duration::from_millis(1_100);
+        if entry_wait {
+            until(|| async { runtime.waiting_place_for_a_way().is_none() }).await;
+            tokio::time::sleep(earlier).await;
+            // The offer is usable for only 500 ms. Issue it just before
+            // recovery so the second read really opens on the offer.
+            ingress.offer_on(&seed, "the-offer").await;
+            ways.back().await;
+            ways.found(&ways.other, PeerProbeState::Reachable).await;
+        }
+        let open = ingress.relays.next_open().await;
+        assert_eq!(
+            open.metadata
+                .get(http_open::RESERVATION)
+                .map(String::as_str),
+            Some("the-offer")
+        );
+        if !entry_wait {
+            tokio::time::sleep(earlier).await;
+            ways.found(&ways.other, PeerProbeState::Unreachable).await;
+        }
+        ways.found(&ways.owner, PeerProbeState::Unreachable).await;
+        assert_eq!(ways.readiness.is_ready(), entry_wait);
+        ingress
+            .relays
+            .refuse(&open, open_refusal::AUTHORIZATION_WINDOW_EXPIRED)
+            .await;
+        until(|| async { runtime.waiting_place_for_a_way().is_none() }).await;
+        let reply = second.await.expect("answer");
+        let elapsed = began.elapsed();
+        assert_refused(&reply, 503, code, "");
+        assert!(
+            (1_900..2_800).contains(&elapsed.as_millis()),
+            "{label}: {elapsed:?}"
+        );
+        assert_eq!(ingress.relays.more_opens(), 0, "{label}");
+        assert!(runtime.waiting_place_for_a_way().is_some());
+        drop(occupied);
+        drop(runtime);
+        drop(first);
         ingress.relays.shutdown().await;
     }
 }
@@ -1011,6 +1658,259 @@ async fn calls_that_waited_for_a_slot_follow_an_exit_that_moves() {
     ingress
         .finish_all(WaitOutcome::Admitted, CALLS as u64)
         .await;
+}
+
+/// The ways of an ingress to the relay of the exits and to another one, which
+/// is always reached.
+struct Ways {
+    readiness: Arc<PeerReadiness>,
+    owner: PeerRouteTarget,
+    other: PeerRouteTarget,
+}
+
+impl Ways {
+    async fn new(owner_answered: bool) -> Self {
+        let readiness = PeerReadiness::new(1).expect("readiness").tolerating(1);
+        readiness.set_listener_state(PeerListenerState::Bound);
+        readiness.set_available_capacity(1).await;
+        let [owner, other] = [DESTINATION_NODE, "another-relay"].map(|node| {
+            PeerRouteTarget::for_test(node, "127.0.0.1:1", "localhost", vec!["a".repeat(64)])
+        });
+        let routes = [owner.clone(), other.clone()];
+        (readiness.replace_required_routes(routes).await).expect("routes");
+        let ways = Self {
+            readiness: Arc::new(readiness),
+            owner,
+            other,
+        };
+        ways.found(&ways.other, PeerProbeState::Reachable).await;
+        if owner_answered {
+            ways.back().await;
+        }
+        ways.found(&ways.owner, PeerProbeState::Unreachable).await;
+        ways
+    }
+
+    async fn found(&self, relay: &PeerRouteTarget, state: PeerProbeState) {
+        let revision = self.readiness.current_revision();
+        let recorded = self.readiness.record_probe_at(revision, relay, state).await;
+        recorded.expect("a probe");
+    }
+
+    async fn back(&self) {
+        self.found(&self.owner, PeerProbeState::Reachable).await;
+    }
+}
+
+/// An invalid token must never occupy a place for recovery. Default builds
+/// keep their immediate cluster refusal even for a valid token.
+#[tokio::test]
+async fn an_unready_relay_never_parks_an_invalid_token() {
+    let ways = Ways::new(true).await;
+    let ingress = ProxyIngress::with_ways("peer-way-token", &ways.readiness).await;
+    ways.found(&ways.other, PeerProbeState::Unreachable).await;
+    assert!(!ways.readiness.is_ready());
+    let mut socket = TcpStream::connect(ingress.address).await.expect("connect");
+    let request = format!(
+        "GET /peer-exit-wait HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+         Authorization: Bearer invalid\r\n{}\r\nx-service-id: {}\r\n\r\n",
+        selector(),
+        proxy_service_id(),
+    );
+    socket.write_all(request.as_bytes()).await.expect("write");
+    let reply = tokio::time::timeout(Duration::from_secs(1), read(socket))
+        .await
+        .expect("no recovery wait");
+    if crate::relay_beacon::ROLLING_UPDATE {
+        assert_refused(&reply, 401, "UNAUTHORIZED", "");
+    } else {
+        assert_refused(&reply, 503, "CLUSTER_UNREADY", "");
+        let valid = ingress.call(device_id()).await;
+        let reply = tokio::time::timeout(Duration::from_secs(1), valid)
+            .await
+            .expect("default immediate refusal")
+            .expect("reply");
+        assert_refused(&reply, 503, "CLUSTER_UNREADY", "");
+    }
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}
+
+/// First lose the majority, then regain only the other route. The remaining
+/// wait for the owner cannot start a fresh two-second budget.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn ingress_and_owner_recovery_share_one_wait_budget() {
+    let ways = Ways::new(true).await;
+    let ingress = ProxyIngress::with_ways("peer-way-budget", &ways.readiness).await;
+    let exit = Uuid::new_v4();
+    let mut connected = ingress.second_exit(exit, Uuid::new_v4()).await;
+    ways.found(&ways.other, PeerProbeState::Unreachable).await;
+    let began = Instant::now();
+    let call = ingress.call(exit).await;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert!(!call.is_finished());
+    assert_eq!(ingress.admission.available_permits(), PERMITS);
+    ways.found(&ways.other, PeerProbeState::Reachable).await;
+    let reply = call.await.expect("reply");
+    assert_refused(&reply, 503, "PEER_UNAVAILABLE", "");
+    let elapsed = began.elapsed();
+    assert!((1_900..2_800).contains(&elapsed.as_millis()), "{elapsed:?}");
+    assert!(connected.open_within(QUIET).await.is_none());
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}
+
+/// The way to the exits' relay breaks for a moment (M7-C263).  Calls wait for
+/// it without a permit, and arrive once, also when the exit connected again
+/// meanwhile.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn calls_wait_for_a_way_that_broke_a_moment_ago() {
+    let ways = Ways::new(true).await;
+    let ingress = ProxyIngress::with_ways("peer-way-back", &ways.readiness).await;
+    let [exit, group] = [Uuid::new_v4(), Uuid::new_v4()];
+    let mut connected = ingress.second_exit(exit, group).await;
+    ways.back().await;
+    let known = ingress.call(exit).await;
+    arrive_once(&mut connected, vec![known]).await;
+    for connects_again in [false, true] {
+        ways.found(&ways.owner, PeerProbeState::Unreachable).await;
+        let call = ingress.call(exit).await;
+        ingress.until_moving(exit, 1).await;
+        if connects_again {
+            ingress.disconnect(connected, exit).await;
+            connected = ingress.reconnect(exit).await;
+        }
+        assert!(connected.open_within(QUIET).await.is_none());
+        assert!(!call.is_finished());
+        ways.back().await;
+        arrive_once(&mut connected, vec![call]).await;
+    }
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}
+
+/// Calls that wait, for a way or for an exit that moves, do not hold up a
+/// relay that stops.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn calls_that_wait_end_when_the_relay_stops() {
+    for (way_broke, code) in [(true, "PEER_UNAVAILABLE"), (false, "DEVICE_OFFLINE")] {
+        let ways = Ways::new(true).await;
+        let ingress = ProxyIngress::with_ways("peer-way-stop", &ways.readiness).await;
+        let exit = Uuid::new_v4();
+        let mut connected = ingress.second_exit(exit, Uuid::new_v4()).await;
+        ways.back().await;
+        let known = ingress.call(exit).await;
+        arrive_once(&mut connected, vec![known]).await;
+        if way_broke {
+            ways.found(&ways.owner, PeerProbeState::Unreachable).await;
+        } else {
+            ingress.disconnect(connected, exit).await;
+        }
+        let call = ingress.call(exit).await;
+        ingress.until_moving(exit, 1).await;
+        let started = Instant::now();
+        ingress.relays.fixture.runtime.begin_ordered_stop();
+        let reply = call.await.expect("an answer");
+        assert_refused(&reply, 503, code, "");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        ingress.finish_all(WaitOutcome::Admitted, 0).await;
+    }
+}
+
+/// A relay that has just lost its way to all others keeps new calls for two
+/// seconds at most, and serves them when it is back in time.  One that has
+/// been alone for longer refuses them at once.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn a_relay_that_was_just_cut_off_keeps_new_calls_for_a_moment() {
+    let ways = Ways::new(true).await;
+    let ingress = ProxyIngress::with_ways("peer-way-alone", &ways.readiness).await;
+    let exit = Uuid::new_v4();
+    let mut connected = ingress.second_exit(exit, Uuid::new_v4()).await;
+    ways.found(&ways.other, PeerProbeState::Unreachable).await;
+    assert!(!ways.readiness.is_ready());
+    let call = ingress.call(exit).await;
+    assert!(connected.open_within(QUIET).await.is_none());
+    assert!(!call.is_finished());
+    ways.back().await;
+    arrive_once(&mut connected, vec![call]).await;
+
+    ways.found(&ways.owner, PeerProbeState::Unreachable).await;
+    let started = Instant::now();
+    let reply = ingress.call(exit).await.await.expect("an answer");
+    assert_refused(&reply, 503, "CLUSTER_UNREADY", "");
+    let took = started.elapsed();
+    assert!((1_900..2_800).contains(&took.as_millis()), "{took:?}");
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+
+    let ways = Ways::new(false).await;
+    let ingress = ProxyIngress::with_ways("peer-way-never", &ways.readiness).await;
+    ways.readiness.reset_route_probes().await;
+    let started = Instant::now();
+    let reply = ingress.call(exit).await.await.expect("an answer");
+    assert_refused(&reply, 503, "CLUSTER_UNREADY", "");
+    assert!(started.elapsed() < Duration::from_millis(900));
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}
+
+/// A way that stays broken costs a call two seconds.  One that broke longer
+/// ago, or for which many calls wait already, costs it none.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn calls_do_not_wait_long_for_a_way() {
+    let lately = Duration::from_millis(1_900)..Duration::from_millis(2_800);
+    let at_once = Duration::ZERO..Duration::from_millis(900);
+    for (answered, crowded, budget) in [
+        (true, false, &lately),
+        (true, true, &at_once),
+        (false, false, &at_once),
+    ] {
+        let ways = Ways::new(answered).await;
+        let ingress = ProxyIngress::with_ways("peer-way-lost", &ways.readiness).await;
+        let exit = Uuid::new_v4();
+        let mut connected = ingress.second_exit(exit, Uuid::new_v4()).await;
+        let runtime = &ingress.relays.fixture.runtime;
+        let others: Vec<_> = (0..if crowded { 512 } else { 0 })
+            .map(|_| runtime.waiting_place().expect("a place"))
+            .collect();
+        let started = Instant::now();
+        let reply = ingress.call(exit).await.await.expect("an answer");
+        let took = started.elapsed();
+        assert_refused(&reply, 503, "PEER_UNAVAILABLE", "not running");
+        assert!(budget.contains(&took), "{answered} {crowded}: {took:?}");
+        assert!(connected.open_within(QUIET).await.is_none());
+        drop(others);
+        ingress.finish_all(WaitOutcome::Admitted, 0).await;
+    }
+}
+
+/// A relay that stopped has let its exits go.  A call that still knew it as
+/// the owner follows the exit instead of being refused.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn a_call_for_a_relay_that_stopped_follows_the_exit() {
+    let ways = Ways::new(true).await;
+    let ingress = ProxyIngress::with_ways("peer-way-gone", &ways.readiness).await;
+    let [exit, group] = [Uuid::new_v4(), Uuid::new_v4()];
+    let mut connected = ingress.second_exit(exit, group).await;
+    ways.back().await;
+    let known = ingress.call(exit).await;
+    arrive_once(&mut connected, vec![known]).await;
+
+    let readiness = &ways.readiness;
+    let revision = readiness.current_revision();
+    let heard = readiness.record_beacon_boot_at(revision, &ways.owner, "its process");
+    assert!(heard.await.expect("a beacon"));
+    ways.found(&ways.owner, PeerProbeState::Unreachable).await;
+    let departed = readiness.record_departure_at(revision, &ways.owner, "its process");
+    assert!(departed.await.expect("a departure"));
+    ingress.disconnect(connected, exit).await;
+    let call = ingress.call(exit).await;
+    ingress.until_moving(exit, 1).await;
+    ways.back().await;
+    let mut connected = ingress.reconnect(exit).await;
+    arrive_once(&mut connected, vec![call]).await;
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
 }
 
 /// The claim of an exit that registers here can be read before its session is

@@ -69,7 +69,9 @@ use super::exit_node_group::{Ask, Choice, GroupRead, Named, Prefetched, Selectio
 use super::exit_wait::{ExitWait, Target, WaitOutcome};
 use super::waiting::WaitRefusal;
 use super::*;
-use crate::actor::{HttpOpening, HttpPeerReset, HttpRead, HttpRoute, HttpStreamRegistration};
+use crate::actor::{
+    HttpDispatch, HttpOpening, HttpPeerReset, HttpRead, HttpRoute, HttpStreamRegistration,
+};
 use crate::body_zstd::{AskBodyZstd, HopOutcome, RefusedCall, exchange_label, log_refused_call};
 use crate::http_forward_diagnostics::{
     HopBytePair, HopLivePair, HttpExchangeRecord, HttpForwardDiagnostics,
@@ -1396,7 +1398,7 @@ impl CarrierReader for PeerHopReader {
 /// Bounded hop statistics and task control.
 pub(crate) struct PeerHop {
     shared: Arc<HopShared>,
-    writer_task: JoinHandle<()>,
+    writer_task: JoinHandle<Option<PeerFaultCause>>,
     reader_task: JoinHandle<()>,
 }
 
@@ -1449,20 +1451,36 @@ impl PeerHop {
     }
 
     /// Let the writer flush its terminal record, then stop both tasks.
-    pub(crate) async fn finish(mut self, grace: Duration) {
-        let ended = tokio::time::timeout(grace, &mut self.writer_task).await;
+    pub(crate) async fn finish(self, grace: Duration) {
+        let _ = self.finish_writer(grace).await;
+    }
+
+    /// Only the opting-in owner changes its accounting. A successful
+    /// local finish is not evidence of peer receipt.
+    async fn finish_owner(self, peers: &HopAggregates) -> Option<PeerFaultCause> {
+        let cause = self.finish_writer(RELAY_TERMINAL_GRACE).await?;
+        peers.record_response_failure().then_some(cause)
+    }
+
+    async fn finish_writer(mut self, grace: Duration) -> Option<PeerFaultCause> {
+        let mut ended = tokio::time::timeout(grace, &mut self.writer_task).await;
         self.shared.stop.cancel();
         // Told to stop, a writer that has sent its FIN still finishes its
         // stream.  An abort resets it, and with it goes what the peer has not
         // read yet.
-        if ended.is_err()
-            && tokio::time::timeout(grace, &mut self.writer_task)
-                .await
-                .is_err()
-        {
-            self.writer_task.abort();
+        if ended.is_err() {
+            ended = tokio::time::timeout(grace, &mut self.writer_task).await;
         }
+        let failure = match ended {
+            Ok(Ok(failure)) => failure,
+            Ok(Err(_)) => Some(PeerFaultCause::TransportOther),
+            Err(_) => {
+                self.writer_task.abort();
+                Some(PeerFaultCause::TransportTimeout)
+            }
+        };
         let _ = (&mut self.reader_task).await;
+        failure
     }
 }
 
@@ -1759,6 +1777,7 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
     let writer_task = tokio::spawn(async move {
         let shared = writer_shared;
         let mut state = HopWriterState::Open;
+        let mut failed_write = None;
         // A RESET ends both directions.  After FIN the writer stays open for
         // a later RESET until the local endpoint releases it, and until the
         // peer's own terminal ends the need for CREDIT.
@@ -1806,6 +1825,16 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
                 }
             };
             let parts: [&[u8]; 2] = [tag, &body];
+            #[cfg(test)]
+            if tag == DATA_TAG
+                && let Some((stalled, resume)) = shared.aggregate.stall_data.get()
+            {
+                stalled.cancel();
+                tokio::select! {
+                    () = resume.cancelled() => {}
+                    () = shared.stop.cancelled() => {}
+                }
+            }
             let sent = tokio::select! {
                 biased;
                 () = shared.stop.cancelled() => Err(None),
@@ -1813,8 +1842,12 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
             };
             let after_send = match sent {
                 Ok(()) => continue,
-                Err(None) => HopWriterEvent::Stop,
+                Err(None) => {
+                    failed_write = Some(PeerFaultCause::TransportCancelled);
+                    HopWriterEvent::Stop
+                }
                 Err(Some(error)) => {
+                    failed_write = Some(PeerFaultCause::from_error(&error));
                     tracing::debug!(error = %error, phase = "http_forward_peer_hop_send");
                     HopWriterEvent::SendFailed
                 }
@@ -1825,12 +1858,20 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
             }
         };
         shared.close_credit();
-        match end {
-            HopWriterEnd::Cancel => send.cancel(),
-            HopWriterEnd::Finish => {
-                let _ = tokio::time::timeout(Duration::from_secs(5), send.finish()).await;
+        let terminal = match end {
+            HopWriterEnd::Cancel => {
+                send.cancel();
+                Some(PeerFaultCause::TransportCancelled)
             }
-        }
+            HopWriterEnd::Finish => {
+                match tokio::time::timeout(Duration::from_secs(5), send.finish()).await {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(PeerFaultCause::from_error(&error)),
+                    Err(_) => Some(PeerFaultCause::TransportTimeout),
+                }
+            }
+        };
+        failed_write.or(terminal)
     });
 
     let reader_shared = Arc::clone(&shared);
@@ -3192,8 +3233,11 @@ fn refused_credential(
 
 /// On the answer of a call that the exit refused because its offer had ended.
 /// Nothing of the call ran.
-#[derive(Clone, Copy)]
-struct OfferExpired;
+#[derive(Clone, Copy, Default)]
+struct OfferExpired {
+    // A second OPEN shares the original clock on this ingress.
+    first_wait: Option<tokio::time::Instant>,
+}
 
 /// On a call that is opened once more, now without an offer.
 #[derive(Clone, Copy)]
@@ -3223,15 +3267,20 @@ fn http_forward_route_inner(
     } else {
         (request, None)
     };
-    forward_once(state, request, target).then(move |response| match again {
-        Some(again) if response.extensions().get::<OfferExpired>().is_some() => {
-            tracing::debug!(phase = "http_forward_offer_expired_reopen");
-            let (state, parts) = *again;
-            let request = Request::from_parts(parts, axum::body::Body::empty());
-            let target = PublicForwardTarget::HttpProxy;
-            Either::Left(Box::pin(forward_once(state, request, target)))
-        }
-        _ => Either::Right(std::future::ready(response)),
+    forward_once(state, request, target, None).then(move |response| {
+        let Some((again, expired)) = again.zip(response.extensions().get::<OfferExpired>()) else {
+            return Either::Right(std::future::ready(response));
+        };
+        tracing::debug!(phase = "http_forward_offer_expired_reopen");
+        let (state, parts) = *again;
+        let request = Request::from_parts(parts, axum::body::Body::empty());
+        let target = PublicForwardTarget::HttpProxy;
+        Either::Left(Box::pin(forward_once(
+            state,
+            request,
+            target,
+            expired.first_wait,
+        )))
     })
 }
 
@@ -3239,9 +3288,12 @@ async fn forward_once(
     state: HttpState,
     mut request: Request,
     target: PublicForwardTarget,
+    mut first_wait: Option<tokio::time::Instant>,
 ) -> Response {
     let stage_start = matches!(&target, PublicForwardTarget::HttpProxy).then(Instant::now);
-    if let Some(response) = cluster_unready_response(&state) {
+    if !crate::relay_beacon::ROLLING_UPDATE
+        && let Some(response) = cluster_unready_response(&state)
+    {
         return response;
     }
     let Some(exports) = state.http_forward.clone() else {
@@ -3278,6 +3330,17 @@ async fn forward_once(
         Some(addressed) => Cow::Owned(format!("Bearer {}", addressed.bearer)),
         None => Cow::Borrowed(bearer(headers)),
     };
+    // Check the token before taking a bounded place for a broken route.
+    // enter() authenticates it again after the wait, including key changes.
+    if crate::relay_beacon::ROLLING_UPDATE && !cluster_is_ready(&state) {
+        if let Err(error) = oidc.identify(&authorization) {
+            return refused_credential(&error, &exports, oidc, headers, request.uri());
+        }
+        let began = *first_wait.get_or_insert_with(tokio::time::Instant::now);
+        if let Some(response) = open_retry::still_unready(&state, began).await {
+            return response;
+        }
+    }
     // The caller is known before the call takes a place here, so a request
     // without a valid token never holds one.
     let (claims, permit) = match state
@@ -3301,6 +3364,7 @@ async fn forward_once(
         claims,
         permit,
         stage_start,
+        first_wait,
     };
     Box::pin(forward_with_place(state, request, known)).await
 }
@@ -3314,6 +3378,7 @@ struct KnownCall {
     claims: tunnel_catalog::ValidatedClaims,
     permit: OwnedSemaphorePermit,
     stage_start: Option<Instant>,
+    first_wait: Option<tokio::time::Instant>,
 }
 
 /// Forward one call and tell its exit's counts, where calls are counted, how
@@ -3353,6 +3418,7 @@ async fn forward_known_call(
         claims,
         mut permit,
         mut stage_start,
+        first_wait,
     } = known;
     let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
         return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched");
@@ -3564,15 +3630,18 @@ async fn forward_known_call(
         .as_mut()
         .and_then(|read| read.owner.take())
         .map(|owner| (owner, read_start));
-    let mut authorized = match authorize_forward(&state, &target, pinned).await {
-        Ok(value) => value,
-        Err(response) => {
-            if let Some(wait) = &mut wait {
-                wait.refused(response.status());
+    let grant = authorize_forward(&state, &target, pinned);
+    let mut authorized =
+        match open_retry::before_dispatch(open_retry::slot_deadline(wait.as_ref()), grant).await {
+            Some(Ok(value)) => value,
+            Some(Err(response)) => {
+                if let Some(wait) = &mut wait {
+                    wait.refused(response.status());
+                }
+                return response;
             }
-            return response;
-        }
-    };
+            None => return open_retry::expired(wait.as_mut()),
+        };
     // An address has its own count of them, by account.
     let caller = (authorized.grant.tenant_id, validated.consumer.principal_id);
     let place = |exit| {
@@ -3629,12 +3698,15 @@ async fn forward_known_call(
                     };
                     permit = relay;
                     // The grant above is as old as the wait. Read it again.
-                    authorized = match authorize_forward(&state, &target, None).await {
-                        Ok(value) => value,
-                        Err(response) => {
+                    let deadline = open_retry::slot_deadline(Some(&waited));
+                    let grant = authorize_forward(&state, &target, None);
+                    authorized = match open_retry::before_dispatch(deadline, grant).await {
+                        Some(Ok(value)) => value,
+                        Some(Err(response)) => {
                             waited.refused(response.status());
                             return response;
                         }
+                        None => return open_retry::expired(Some(&mut waited)),
                     };
                     wait = Some(waited);
                     // The owner above is as old as the wait, too.
@@ -3657,7 +3729,7 @@ async fn forward_known_call(
     }
     let (mut parts, mut body) = request.into_parts();
     let is_http_proxy = proxy_path.is_some();
-    let mut retry = Retry::default();
+    let mut retry = Retry::new(first_wait);
     let mut known_route = None;
     let mut admission_us = 0;
     // For whoever carries the connection, to ask whether it may go on.
@@ -3691,9 +3763,19 @@ async fn forward_known_call(
                     return response;
                 }
             };
+        let dispatch_by = retry
+            .until()
+            .filter(|_| crate::relay_beacon::ROLLING_UPDATE)
+            .or_else(|| open_retry::slot_deadline(wait.as_ref()));
         let route = match known_route.take() {
             Some(route) => route,
-            None => owner_route(&state, prepared.scope, owner_read.take()).await,
+            None => {
+                let lookup = owner_route(&state, prepared.scope, owner_read.take());
+                let Some(route) = open_retry::before_dispatch(dispatch_by, lookup).await else {
+                    return open_retry::expired(wait.as_mut());
+                };
+                route
+            }
         };
         // The owner can have changed since the sender chose this way for it.
         if let Ok(Some((_, route @ OwnerRoute::Remote { .. }))) = &route
@@ -3750,6 +3832,7 @@ async fn forward_known_call(
                         RequestStart::AtOnce
                     },
                     watch.as_ref(),
+                    dispatch_by,
                 )
                 .await
             }
@@ -3771,12 +3854,15 @@ async fn forward_known_call(
                 let admitted = admitted(&prepared, held_place.clone());
                 let sent = forward_remote(&state, remote, prepared, body, permits).await;
                 let unread = match sent {
-                    Ok(response) => return connect::admit(response, admitted),
+                    Ok(response) => {
+                        return connect::admit(retry.carry_offer_clock(response), admitted);
+                    }
                     Err(unread) => *unread,
                 };
                 (body, permit, scope_permit) = (unread.body, unread.relay, unread.slot);
                 (unread.refusal, false)
             }
+            Err(OpenRefusal::WaitExpired) => return open_retry::expired(wait.as_mut()),
             // The request follows only an open that succeeded.
             Err(refusal) => (refusal, true),
         };
@@ -3799,6 +3885,11 @@ async fn forward_known_call(
         {
             Ok(next) => {
                 permit = next.permit;
+                if crate::relay_beacon::ROLLING_UPDATE
+                    && let Err(error) = oidc.identify(&format!("Bearer {bearer_token}"))
+                {
+                    return refused_credential(&error, &exports, oidc, &spare.headers, &spare.uri);
+                }
                 // A group's call can go on at another exit.
                 if target.device_id != scope.device_id {
                     drop(held_place.take());
@@ -3946,7 +4037,7 @@ async fn forward_known_call(
     )
     .await
     {
-        return explained;
+        return retry.carry_offer_clock(explained);
     }
     if is_http_proxy
         && !bodyless_reply
@@ -4311,7 +4402,7 @@ pub(crate) fn open_refusal_response(open_refusal: Option<&str>) -> Option<Respon
         "DEVICE_REJECTED" => Some(failure_outcome("DEVICE_REJECTED", "not_dispatched")),
         crate::actor::OFFER_EXPIRED_CODE => {
             let mut response = failure_outcome("DEVICE_REJECTED", "not_dispatched");
-            response.extensions_mut().insert(OfferExpired);
+            response.extensions_mut().insert(OfferExpired::default());
             Some(response)
         }
         _ => None,
@@ -4410,6 +4501,7 @@ async fn open_remote_http_exchange(
     diagnostic: &PeerOpenDiagnostic,
     hints: ForwardHints,
     operation: &str,
+    dispatch: Option<&mut HttpDispatch>,
 ) -> Result<PeerExchange, PeerRuntimeError> {
     let destination = Destination::new(route.owner_token().clone(), service_id);
     let bearer = forwarded_consumer_bearer(bearer_token, route.owner_token().clone())?;
@@ -4428,7 +4520,7 @@ async fn open_remote_http_exchange(
         }),
     );
     let exchange = peer
-        .open_forwarded_http(route, envelope, diagnostic, hints)
+        .open_forwarded_http(route, envelope, diagnostic, hints, dispatch)
         .await?;
     diagnostic.mark(PeerOpenDiagnosticStage::Head);
     Ok(exchange)
@@ -4992,7 +5084,13 @@ pub(crate) async fn handle_peer_http_stream(
     if matches!(closed, Ok(true)) {
         cleanup.disarm();
     }
-    hop.finish(RELAY_TERMINAL_GRACE).await;
+    let failure = hop.finish_owner(handle.http_hop_aggregates()).await;
+    let response_outcome = if let Some(cause) = failure {
+        handle.record_peer_fault_tuple(fault, PeerOpenDiagnosticStage::Body, cause);
+        Outcome::Aborted
+    } else {
+        owner_outcome(down_end, *down_finished.borrow())
+    };
     let verdict = verdict.get();
     handle
         .http_forward_diagnostics()
@@ -5008,8 +5106,10 @@ pub(crate) async fn handle_peer_http_stream(
             peer_coincident: coincident,
             peer_window: PEER_HOP_WINDOW_BYTES,
             request_outcome: outcome_label(owner_outcome(up_end, *up_finished.borrow())),
-            response_outcome: outcome_label(owner_outcome(down_end, *down_finished.borrow())),
-            error_code: verdict.map(|detail| detail.code.as_str()),
+            response_outcome: outcome_label(response_outcome),
+            error_code: verdict
+                .map(|detail| detail.code.as_str())
+                .or_else(|| failure.map(|_| HttpErrorCode::StreamInterrupted.as_str())),
             execution: verdict
                 .map_or(Execution::Unknown, |detail| detail.execution)
                 .as_str(),
@@ -5994,6 +6094,71 @@ mod tests {
             aggregate.release_send(budget);
             assert_eq!(ended.get(), Some(&HopWriterEnd::Cancel));
             assert_eq!(aggregate.current(), (0, 0));
+        }
+    }
+
+    /// A queued application FIN can still fail at the writer or in the
+    /// transport's local finish. Neither proves delivery at the other end.
+    #[tokio::test(start_paused = true)]
+    async fn leaving_peer_writers_report_local_send_finish_and_timeout_failures() {
+        #[derive(Clone, Copy)]
+        enum Fault {
+            Record,
+            Finish,
+            Stalled,
+        }
+
+        #[allow(clippy::manual_async_fn)]
+        impl PeerSendHalf for Fault {
+            fn send_record<'a>(
+                &'a mut self,
+                _: &'a [&'a [u8]],
+            ) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + 'a {
+                async move {
+                    if matches!(self, Self::Record) {
+                        Err(PeerRuntimeError::Transport(PeerTransportError::Cancelled))
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+
+            fn finish(&mut self) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + '_ {
+                async move {
+                    match self {
+                        Self::Record => panic!("a failed record must cancel the stream"),
+                        Self::Finish => {
+                            Err(PeerRuntimeError::Transport(PeerTransportError::GoAway))
+                        }
+                        Self::Stalled => std::future::pending().await,
+                    }
+                }
+            }
+
+            fn cancel(&mut self) {}
+        }
+
+        for tracked in [false, true] {
+            let peers = HopAggregates::default();
+            if tracked {
+                peers.track_responses();
+            }
+            for (fault, expected) in [
+                (Fault::Record, PeerFaultCause::TransportCancelled),
+                (Fault::Finish, PeerFaultCause::TransportGoAway),
+                (Fault::Stalled, PeerFaultCause::TransportTimeout),
+            ] {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+                let (mut writer, _reader, hop) =
+                    spawn_peer_hop(fault, Stalled, deadline, unshared_aggregate());
+                writer.finish().await.expect("queue terminal");
+                drop(writer);
+                let result = timeout(RELAY_TERMINAL_GRACE * 3, hop.finish_owner(&peers))
+                    .await
+                    .expect("existing finish bound");
+                assert_eq!(result, tracked.then_some(expected));
+            }
+            assert_eq!(peers.response_failures(), tracked.then_some(3));
         }
     }
 

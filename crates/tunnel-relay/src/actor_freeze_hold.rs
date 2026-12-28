@@ -265,6 +265,11 @@ impl FreezeHold {
         self.queues.is_empty()
     }
 
+    /// Held OPENs have no live stream yet, but still need this exit.
+    pub(super) fn has_held_opens(&self, scope: &DeviceScope) -> bool {
+        self.queues.contains_key(scope)
+    }
+
     /// The signal for the next time this device can take an OPEN. The pass
     /// after this command fires it at once if that is now.
     pub(super) fn when_ready(&mut self, scope: DeviceScope) -> CancellationToken {
@@ -489,7 +494,12 @@ impl RelayActor {
         let sessions = &self.sessions;
         self.freeze_hold.ready.retain(|scope, ready| {
             let waits = sessions.get(scope).is_some_and(|session| {
-                Self::owner_not_ready(session) || Self::rotation_frozen(session)
+                Self::owner_not_ready(session)
+                    || Self::rotation_frozen(session)
+                    || self
+                        .leaving
+                        .as_ref()
+                        .is_some_and(|leaving| leaving.pauses(scope, now))
             });
             if !waits {
                 ready.cancel();

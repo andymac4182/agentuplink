@@ -271,8 +271,17 @@ async fn serve(
                 jittered(REJECTED_DELAY)
             }
             Ended::Disconnected(code, detail, busy) => {
+                let planned = cfg!(feature = "rolling-update") && served.is_some();
+                let let_go = planned && detail.contains(crate::RELAY_LET_GO_SCOPE);
+                if let_go || (planned && detail.contains(crate::RELAY_STOPPING_SCOPE)) {
+                    waits.relay_stopped();
+                }
                 let most = wait(BACKOFF_MAX, busy, had_one.map(|it| it.elapsed()));
-                let delay = waits.pause(served, most, Instant::now());
+                let mut delay = waits.pause(served, most, Instant::now());
+                if let_go {
+                    // The relay spreads those itself (M7-C268).
+                    delay = crate::LET_GO_SPREAD.mul_f64(f64::from(random_byte()) / 255.0);
+                }
                 shared.observer.note(&detail);
                 shared.observer.event(&Event::Disconnected {
                     code,
@@ -341,6 +350,12 @@ impl Waits {
             }
             wait => jittered(wait.min(most)),
         }
+    }
+
+    /// The relay said that it stops in order, which says nothing about the
+    /// next one (M7-C265).
+    fn relay_stopped(&mut self) {
+        self.ended_soon = BACKOFF_BASE;
     }
 
     /// After a try whose session served for `served`, if it came to one.
@@ -619,6 +634,18 @@ mod tests {
             refused(ClientError::OwnerBusy),
             Ended::Disconnected(Disconnect::SessionFailed, _, true)
         ));
+    }
+
+    #[test]
+    fn a_relay_that_stops_in_order_holds_up_no_return() {
+        let mut waits = Waits::default();
+        let served = Some(Duration::from_secs(5));
+        for _ in 0..4 {
+            waits.relay_stopped();
+            assert_eq!(waits.next(served, Instant::now()), BACKOFF_BASE);
+        }
+        // Any other end soon after is one of a row again.
+        assert_eq!(waits.next(served, Instant::now()), 2 * BACKOFF_BASE);
     }
 
     #[test]

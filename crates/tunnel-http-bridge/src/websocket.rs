@@ -33,6 +33,8 @@ const LONGEST: Duration = if cfg!(feature = "short-limits") {
 const RECORD_BUDGET: Duration = Duration::from_secs(60);
 /// How long one direction may go on after the other has ended.
 const LINGER: Duration = Duration::from_secs(10);
+/// How long a consumer has to take the close of a cut connection.
+const LAST_WORD: Duration = Duration::from_secs(1);
 const CHUNK: usize = 16 * 1024;
 
 /// The limits of an exchange that is a WebSocket.  Both ends use them.
@@ -77,6 +79,65 @@ pub fn is_open<B>(response: &http::Response<B>) -> bool {
         && response.headers().contains_key(SEC_WEBSOCKET_ACCEPT)
 }
 
+/// The close that a consumer gets when its exchange breaks: 1012, "service
+/// restart".  It says that the connection was cut and may be opened again,
+/// not that the service was done.
+const CUT: [u8; 4] = [0x88, 2, 0x03, 0xf4];
+
+/// Follows the frames that a service sends, only to know where one ends.  A
+/// close may not be put into the middle of another frame.
+#[derive(Debug, Default)]
+struct Frames {
+    /// The header read so far.
+    header: [u8; 14],
+    filled: usize,
+    /// What is still to come of the payload.
+    payload: u64,
+    closed: bool,
+}
+
+impl Frames {
+    fn pass(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if self.payload > 0 {
+                let here =
+                    usize::try_from(self.payload).map_or(bytes.len(), |n| n.min(bytes.len()));
+                self.payload -= here as u64;
+                bytes = &bytes[here..];
+                continue;
+            }
+            self.header[self.filled] = bytes[0];
+            self.filled += 1;
+            bytes = &bytes[1..];
+            if self.filled < 2 {
+                continue;
+            }
+            let [first, second, ..] = self.header;
+            let mask = if second & 0x80 == 0 { 0 } else { 4 };
+            let wide = match second & 0x7f {
+                126 => 2,
+                127 => 8,
+                _ => 0,
+            };
+            if self.filled < 2 + wide + mask {
+                continue;
+            }
+            self.payload = match wide {
+                0 => u64::from(second & 0x7f),
+                _ => (self.header[2..2 + wide].iter())
+                    .fold(0, |length, byte| length << 8 | u64::from(*byte)),
+            };
+            self.filled = 0;
+            self.closed |= first & 0x0f == 8;
+        }
+    }
+
+    /// Whether a close may follow what went out so far.
+    fn may_close(&self) -> bool {
+        self.filled == 0 && self.payload == 0 && !self.closed
+    }
+}
+
 /// Carry a switched connection over the two bodies of its exchange, until
 /// either end closes it or the exchange ends.
 ///
@@ -90,7 +151,7 @@ where
     I: AsyncRead + AsyncWrite,
     B: Body<Data = Bytes>,
 {
-    carry(connection, to_tunnel, from_tunnel, None::<()>).await
+    carry(connection, to_tunnel, from_tunnel, None::<()>, None).await
 }
 
 /// [`splice`] for the consumer's end.  Once the service has ended the
@@ -109,7 +170,26 @@ where
     I: AsyncRead + AsyncWrite,
     B: Body<Data = Bytes>,
 {
-    carry(connection, to_tunnel, from_tunnel, Some(place)).await
+    carry(connection, to_tunnel, from_tunnel, Some(place), None).await
+}
+
+/// Like [`splice_consumer`], with a best-effort 1012 close on a cut exchange
+/// or cancellation. A partial frame or a service close suppresses that close.
+///
+/// # Errors
+/// As [`splice`].
+pub async fn splice_consumer_with_restart<I, B, P>(
+    connection: I,
+    to_tunnel: BodySender,
+    from_tunnel: B,
+    place: P,
+    ended: CancellationToken,
+) -> io::Result<()>
+where
+    I: AsyncRead + AsyncWrite,
+    B: Body<Data = Bytes>,
+{
+    carry(connection, to_tunnel, from_tunnel, Some(place), Some(ended)).await
 }
 
 async fn carry<I, B, P>(
@@ -117,11 +197,14 @@ async fn carry<I, B, P>(
     to_tunnel: BodySender,
     from_tunnel: B,
     place: Option<P>,
+    ended: Option<CancellationToken>,
 ) -> io::Result<()>
 where
     I: AsyncRead + AsyncWrite,
     B: Body<Data = Bytes>,
 {
+    let notify_restart = ended.is_some();
+    let ended = ended.unwrap_or_default();
     let (mut reader, mut writer) = tokio::io::split(connection);
     let answered = AtomicBool::new(false);
     let over = CancellationToken::new();
@@ -156,51 +239,99 @@ where
             }
         }
     };
+    let mut frames = Frames::default();
+    // Whether the exchange broke, with nothing of the service's half written.
+    let mut cut = false;
     let inbound = async {
         let mut body = std::pin::pin!(from_tunnel);
         loop {
-            match std::future::poll_fn(|context| body.as_mut().poll_frame(context)).await {
-                None => {
+            let next = std::future::poll_fn(|context| body.as_mut().poll_frame(context));
+            match ended.run_until_cancelled(next).await {
+                Some(None) => {
                     answered.store(true, Ordering::Relaxed);
                     // A consumer that reads nothing more can hold this up.
                     let end = tokio::time::timeout(LINGER, writer.shutdown());
                     return end.await.map_err(late)?;
                 }
-                Some(Err(_)) => return Err(io::ErrorKind::ConnectionReset.into()),
-                Some(Ok(frame)) => {
-                    // Nobody looks at the body meanwhile, so neither its end
-                    // nor its failure would free a consumer that reads nothing.
+                None | Some(Some(Err(_))) => {
+                    cut = true;
+                    return Err(io::ErrorKind::ConnectionReset.into());
+                }
+                Some(Some(Ok(frame))) => {
                     if let Ok(mut data) = frame.into_data() {
-                        while !data.is_empty() {
-                            let some =
-                                tokio::time::timeout(STALL_BUDGET, writer.write_buf(&mut data));
-                            if some.await.map_err(late)?? == 0 {
-                                return Err(io::ErrorKind::WriteZero.into());
-                            }
+                        if notify_restart {
+                            frames.pass(&data);
                         }
-                        let flushed = tokio::time::timeout(STALL_BUDGET, writer.flush());
-                        flushed.await.map_err(late)??;
+                        // A cancellation during a write can leave a partial frame.
+                        // Drop that connection without appending a close. Bound each
+                        // write separately so a slow reader can keep making progress.
+                        let write = async {
+                            while !data.is_empty() {
+                                let some =
+                                    tokio::time::timeout(STALL_BUDGET, writer.write_buf(&mut data));
+                                if some.await.map_err(late)?? == 0 {
+                                    return Err(io::ErrorKind::WriteZero.into());
+                                }
+                            }
+                            tokio::time::timeout(STALL_BUDGET, writer.flush())
+                                .await
+                                .map_err(late)?
+                        };
+                        match ended.run_until_cancelled(write).await {
+                            Some(written) => written?,
+                            None => return Err(io::ErrorKind::ConnectionReset.into()),
+                        }
                     }
                 }
             }
         }
     };
-    {
+    let mut linger_until = None;
+    let result = {
         let (mut outbound, mut inbound) = (std::pin::pin!(outbound), std::pin::pin!(inbound));
         tokio::select! {
-            first = &mut outbound => {
-                first?;
-                return tokio::time::timeout(LINGER, inbound).await.map_err(late)?;
-            }
-            first = &mut inbound => {
-                first?;
-                if place.is_none() {
+            first = &mut outbound => match first {
+                Ok(()) => {
+                    // The consumer may still be reading. A cut during this
+                    // half-close uses only what remains of the same linger.
+                    let until = tokio::time::Instant::now() + LINGER;
+                    linger_until = Some(until);
+                    match tokio::time::timeout_at(until, inbound).await.map_err(late)? {
+                        Ok(()) => return Ok(()),
+                        broken => broken,
+                    }
+                }
+                broken => broken,
+            },
+            first = &mut inbound => match first {
+                Ok(()) if place.is_none() => {
                     return tokio::time::timeout(LINGER, outbound).await.map_err(late)?;
                 }
-                over.cancel();
-                outbound.await?;
+                Ok(()) => {
+                    over.cancel();
+                    outbound.await
+                }
+                broken => broken,
             }
         }
+    };
+    if let Err(error) = result {
+        // The service has been let go with `outbound`. Whoever waits for the
+        // place does not wait for the consumer's last word either.
+        let is_consumer = place.is_some();
+        drop(place);
+        if notify_restart && cut && is_consumer && frames.may_close() {
+            let close = async {
+                writer.write_all(&CUT).await?;
+                writer.shutdown().await
+            };
+            let until = tokio::time::Instant::now() + LAST_WORD;
+            let until = linger_until.map_or(until, |linger| linger.min(until));
+            if tokio::time::Instant::now() < until {
+                let _ = tokio::time::timeout_at(until, close).await;
+            }
+        }
+        return Err(error);
     }
     drop(place);
     // Unread bytes would reset the connection, and the end of what the
@@ -438,6 +569,175 @@ mod tests {
         assert_eq!(got, 1024);
         drop(far);
         spliced.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn default_consumer_drops_a_cut_connection_without_a_synthetic_close() {
+        let (near, mut far) = tokio::io::duplex(64);
+        let (to_tunnel, _sent) = ChannelBody::channel(4, None, None);
+        let (arrives, from_tunnel) = ChannelBody::channel(4, None, None);
+        arrives.fail(crate::HttpErrorCode::StreamInterrupted);
+        assert!(
+            splice_consumer(near, to_tunnel, from_tunnel, ())
+                .await
+                .is_err()
+        );
+        let mut got = Vec::new();
+        far.read_to_end(&mut got).await.expect("read");
+        assert!(got.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_notification_cannot_bypass_the_stalled_write_budget() {
+        let (near, _far) = tokio::io::duplex(2);
+        let (to_tunnel, _sent) = ChannelBody::channel(4, None, None);
+        let (arrives, from_tunnel) = ChannelBody::channel(4, None, None);
+        arrives
+            .send(Bytes::from_static(&[0x81, 1, b'a']))
+            .await
+            .unwrap();
+        let began = tokio::time::Instant::now();
+        let result = splice_consumer_with_restart(
+            near,
+            to_tunnel,
+            from_tunnel,
+            (),
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(began.elapsed(), STALL_BUDGET);
+    }
+
+    /// A consumer whose exchange breaks is told so, unless a frame or a close
+    /// of the service went out just before.
+    #[tokio::test]
+    async fn a_consumer_is_told_that_its_connection_was_cut() {
+        let long = [&[0x82, 126, 0x01, 0x00][..], &[7; 256]].concat();
+        let longest = [&[0x82, 127, 0, 0, 0, 0, 0, 0, 0, 3][..], b"abc"].concat();
+        for (sent, told, by_the_relay) in [
+            (vec![], true),
+            (vec![0x81, 2, b'h', b'i'], true),
+            (long.clone(), true),
+            (longest, true),
+            (vec![0x01, 1, b'h'], true),
+            (long[..200].to_vec(), false),
+            (long[..3].to_vec(), false),
+            (vec![0x81], false),
+            (vec![0x88, 2, 0x03, 0xe8], false),
+        ]
+        .into_iter()
+        .flat_map(|(sent, told)| [(sent.clone(), told, false), (sent, told, true)])
+        {
+            let (near, mut far) = tokio::io::duplex(1024);
+            let (to_tunnel, _sent) = ChannelBody::channel(4, None, None);
+            let (arrives, from_tunnel) = ChannelBody::channel(400, None, None);
+            // However the frames are cut up on their way.
+            for byte in &sent {
+                let byte = Bytes::copy_from_slice(&[*byte]);
+                arrives.send(byte).await.expect("send");
+            }
+            let over = CancellationToken::new();
+            let mut got = Vec::new();
+            if by_the_relay {
+                let ended = over.clone();
+                let spliced = splice_consumer_with_restart(near, to_tunnel, from_tunnel, (), ended);
+                let read = async {
+                    let mut first = vec![0; sent.len()];
+                    far.read_exact(&mut first).await.expect("read");
+                    over.cancel();
+                    got = first;
+                };
+                assert!(tokio::join!(spliced, read).0.is_err());
+                drop(arrives);
+            } else {
+                arrives.fail(crate::HttpErrorCode::StreamInterrupted);
+                let spliced = splice_consumer_with_restart(near, to_tunnel, from_tunnel, (), over);
+                assert!(spliced.await.is_err());
+            }
+            far.read_to_end(&mut got).await.expect("read");
+            let expected = [&sent[..], if told { &CUT } else { &[] }].concat();
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_half_closed_consumer_gets_a_restart_only_between_frames() {
+        for (frame, may_close) in [
+            (&[0x81, 1, b'x'][..], true),
+            (&[0x81][..], false),
+            (&[0x81, 2, b'x'][..], false),
+            (&[0x88, 2, 0x03, 0xe8][..], false),
+        ] {
+            for (notify, cancel) in [(true, false), (true, true), (false, false)] {
+                let (near, mut far) = tokio::io::duplex(64);
+                let (to_tunnel, mut sent) = ChannelBody::channel(4, None, None);
+                let (arrives, from_tunnel) = ChannelBody::channel(4, None, None);
+                let ended = CancellationToken::new();
+                far.shutdown().await.expect("half-close");
+                let spliced = if notify {
+                    tokio::spawn(splice_consumer_with_restart(
+                        near,
+                        to_tunnel,
+                        from_tunnel,
+                        (),
+                        ended.clone(),
+                    ))
+                } else {
+                    tokio::spawn(splice_consumer(near, to_tunnel, from_tunnel, ()))
+                };
+                // The outbound future has finished before the cut.
+                let end = std::future::poll_fn(|cx| Pin::new(&mut sent).poll_frame(cx)).await;
+                assert!(end.is_none());
+                arrives
+                    .send(Bytes::copy_from_slice(frame))
+                    .await
+                    .expect("send");
+                let mut got = vec![0; frame.len()];
+                far.read_exact(&mut got).await.expect("read service bytes");
+                if cancel {
+                    ended.cancel();
+                } else {
+                    arrives.fail(crate::HttpErrorCode::StreamInterrupted);
+                }
+                let error = spliced.await.expect("join").expect_err("cut");
+                assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+                far.read_to_end(&mut got).await.expect("read to close");
+                let expected = [frame, if notify && may_close { &CUT } else { &[] }].concat();
+                assert_eq!(got, expected, "notify={notify} cancel={cancel}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_half_closed_consumer_cannot_extend_linger_for_a_restart() {
+        for delay in [Duration::ZERO, LINGER - Duration::from_millis(250)] {
+            let (near, mut far) = tokio::io::duplex(64);
+            let (to_tunnel, mut sent) = ChannelBody::channel(4, None, None);
+            let (arrives, from_tunnel) = ChannelBody::channel(4, None, None);
+            let (place, free) = tokio::sync::oneshot::channel::<()>();
+            far.shutdown().await.expect("half-close");
+            let began = tokio::time::Instant::now();
+            let spliced = tokio::spawn(splice_consumer_with_restart(
+                NoEnd(near),
+                to_tunnel,
+                from_tunnel,
+                place,
+                CancellationToken::new(),
+            ));
+            let end = std::future::poll_fn(|cx| Pin::new(&mut sent).poll_frame(cx)).await;
+            assert!(end.is_none());
+            tokio::time::advance(delay).await;
+            arrives.fail(crate::HttpErrorCode::StreamInterrupted);
+            assert!(free.await.is_err(), "released before the stalled shutdown");
+            assert_eq!(began.elapsed(), delay);
+            let error = spliced.await.expect("join").expect_err("cut");
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+            assert_eq!(began.elapsed(), LINGER.min(delay + LAST_WORD));
+            let mut got = Vec::new();
+            far.read_to_end(&mut got).await.expect("read close");
+            assert_eq!(got, CUT);
+        }
     }
 
     #[tokio::test(start_paused = true)]

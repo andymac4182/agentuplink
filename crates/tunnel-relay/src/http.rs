@@ -4669,6 +4669,31 @@ pub fn peer_ingress_handler_with_http_forward(
     )
 }
 
+fn is_forwarded_http(request: &InternalRequest) -> bool {
+    matches!(
+        request,
+        InternalRequest::ConsumerStreams(stream)
+            if matches!(
+                stream.required_scope.as_str(),
+                crate::HTTP_FORWARD_OPERATION | crate::HTTP_CONNECT_OPERATION
+            )
+    )
+}
+
+/// A refusal can itself fail to reach the local writer. Keep its original
+/// admission fault and wire result. The owner counts this separately from
+/// a completed admission followed by a failed DATA or FIN.
+fn peer_admission_write(
+    peers: &forward::HopAggregates,
+    request: &InternalRequest,
+    sent: Result<(), PeerRuntimeError>,
+) -> Result<(), PeerRuntimeError> {
+    if sent.is_err() && is_forwarded_http(request) {
+        peers.record_response_failure();
+    }
+    sent
+}
+
 /// The ordinary peer callback with the existing bounded, one-shot fixture
 /// barrier also available at forwarded HELLO registration. Production callers
 /// supply `None`; no admission check or registration policy is bypassed.
@@ -4691,6 +4716,14 @@ pub(crate) fn peer_ingress_handler_with_control_attach_barrier(
         let local_boot_id = local_boot_id.clone();
         let http_forward = http_forward.clone();
         let control_attach_barrier = control_attach_barrier.clone();
+        // Count the HTTP request as soon as the authenticated peer hands
+        // it over. The last exit can leave during even the first catalog
+        // read. Keep the guard through every refusal and the final writer.
+        let response = if is_forwarded_http(&request.envelope().request) {
+            handle.http_hop_aggregates().begin_response()
+        } else {
+            None
+        };
         // The verifier decides; the token only says which one to ask.
         let edge = match &request.envelope().request {
             InternalRequest::ConsumerStreams(stream) => public_edge
@@ -4703,7 +4736,7 @@ pub(crate) fn peer_ingress_handler_with_control_attach_barrier(
             None => (oidc, http_forward),
         };
         async move {
-            handle_peer_ingress(
+            let sent = handle_peer_ingress(
                 request,
                 handle,
                 catalog,
@@ -4713,7 +4746,11 @@ pub(crate) fn peer_ingress_handler_with_control_attach_barrier(
                 http_forward,
                 control_attach_barrier,
             )
-            .await
+            .await;
+            if let Some(response) = response {
+                response.returned();
+            }
+            sent
         }
     }
 }
@@ -4779,6 +4816,8 @@ async fn handle_peer_ingress_inner(
     control_attach_barrier: Option<(Arc<ControlAttachBarrier>, Duration)>,
 ) -> Result<(), PeerRuntimeError> {
     let envelope = request.envelope().clone();
+    let admission =
+        |sent| peer_admission_write(handle.http_hop_aggregates(), &envelope.request, sent);
     let destination = envelope.destination.clone();
     let started = crate::routing::AuthorityReadStart::here();
     // Every refusal before the stream is split is answered on this request's
@@ -4793,7 +4832,7 @@ async fn handle_peer_ingress_inner(
     // It never evaluated the credential: retryable, as for the public
     // boundary (2aefebca).  Only a rejected credential is a 401.
     if let Some(Err(tunnel_catalog::OidcError::Catalog(_))) = &owner_access {
-        let _ = request.reject_owner_not_ready().await;
+        let _ = admission(request.reject_owner_not_ready().await);
         return Err(PeerRuntimeError::Membership(
             OWNER_AUTHORIZATION_UNAVAILABLE.to_owned(),
         ));
@@ -4818,13 +4857,13 @@ async fn handle_peer_ingress_inner(
         Ok(None) => {
             // The owner the request named no longer holds the device.  The
             // owner-side fault keeps its `membership` classification.
-            let _ = request.reject_owner_changed().await;
+            let _ = admission(request.reject_owner_changed().await);
             return Err(PeerRuntimeError::Membership(
                 "owner is unavailable".to_owned(),
             ));
         }
         Err(_) => {
-            let _ = request.reject_owner_not_ready().await;
+            let _ = admission(request.reject_owner_not_ready().await);
             return Err(PeerRuntimeError::Membership(
                 "owner catalog unavailable".to_owned(),
             ));
@@ -4839,7 +4878,7 @@ async fn handle_peer_ingress_inner(
         // let quinn finish the stream with no response headers, which the
         // ingress's HTTP/3 client raises as a connection error, taking down
         // every other request multiplexed on that peer connection.
-        let _ = request.reject_owner_changed().await;
+        let _ = admission(request.reject_owner_changed().await);
         return Err(PeerRuntimeError::Membership(
             "peer request is not for this owner".to_owned(),
         ));
@@ -4849,14 +4888,14 @@ async fn handle_peer_ingress_inner(
         // distinct bounded stage from an owner mismatch.
         fault.mark(PeerOpenDiagnosticStage::Lease);
         // The claim is still this relay's; the lease renewal may catch up.
-        let _ = request.reject_owner_not_ready().await;
+        let _ = admission(request.reject_owner_not_ready().await);
         return Err(PeerRuntimeError::Membership(
             "peer owner lease has expired".to_owned(),
         ));
     }
     let Ok(verified_peer) = VerifiedPeerIdentity::from_verified_peer_binding(request.binding())
     else {
-        let _ = request.reject_refused(StatusCode::FORBIDDEN).await;
+        let _ = admission(request.reject_refused(StatusCode::FORBIDDEN).await);
         return Err(PeerRuntimeError::Membership(
             "peer envelope rejected".to_owned(),
         ));
@@ -4865,7 +4904,7 @@ async fn handle_peer_ingress_inner(
         None => (None, None),
         Some(Ok((access, read))) => (Some(access), read),
         Some(Err(_)) => {
-            let _ = request.reject_refused(StatusCode::UNAUTHORIZED).await;
+            let _ = admission(request.reject_refused(StatusCode::UNAUTHORIZED).await);
             return Err(PeerRuntimeError::Membership(
                 "consumer authentication failed".to_owned(),
             ));
@@ -4875,7 +4914,7 @@ async fn handle_peer_ingress_inner(
         .validate(now, &verified_peer, &destination, owner_access.as_ref())
         .is_err()
     {
-        let _ = request.reject_refused(StatusCode::FORBIDDEN).await;
+        let _ = admission(request.reject_refused(StatusCode::FORBIDDEN).await);
         return Err(PeerRuntimeError::Membership(
             "peer envelope rejected".to_owned(),
         ));
@@ -4936,7 +4975,7 @@ async fn handle_peer_ingress_inner(
             {
                 Ok(granted) => granted,
                 Err(error) => {
-                    refuse_peer_admission(request, &error).await;
+                    let _ = admission(send_peer_refusal(request, &error).await);
                     return Err(error);
                 }
             };
@@ -4949,7 +4988,7 @@ async fn handle_peer_ingress_inner(
                     exports.select(&capabilities)
                 }
             });
-            crate::http::forward::handle_peer_http_stream(
+            let sent = crate::http::forward::handle_peer_http_stream(
                 request,
                 handle.clone(),
                 access.consumer,
@@ -4973,7 +5012,8 @@ async fn handle_peer_ingress_inner(
                     None => None,
                 },
             )
-            .await
+            .await;
+            admission(sent)
         }
         InternalRequest::ConsumerStreams(body)
             if body.required_scope == crate::FS_SESSION_OPERATION =>
@@ -5047,10 +5087,17 @@ fn is_transient_owner_refusal(error: &PeerRuntimeError) -> bool {
 /// M7-C110): a transient catalog failure as owner-not-ready, a real denial
 /// as `403`.
 async fn refuse_peer_admission(request: InboundPeerRequest, error: &PeerRuntimeError) {
+    let _ = send_peer_refusal(request, error).await;
+}
+
+async fn send_peer_refusal(
+    request: InboundPeerRequest,
+    error: &PeerRuntimeError,
+) -> Result<(), PeerRuntimeError> {
     if is_transient_owner_refusal(error) {
-        let _ = request.reject_owner_not_ready().await;
+        request.reject_owner_not_ready().await
     } else {
-        let _ = request.reject_refused(StatusCode::FORBIDDEN).await;
+        request.reject_refused(StatusCode::FORBIDDEN).await
     }
 }
 

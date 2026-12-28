@@ -22,6 +22,7 @@ mod config;
 mod consumer_framing;
 mod consumer_write_diagnostics;
 pub mod device_credentials;
+mod even_out;
 mod file_identity;
 mod health;
 mod http;

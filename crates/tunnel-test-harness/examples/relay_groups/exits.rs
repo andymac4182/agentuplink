@@ -51,11 +51,17 @@ pub struct Exit {
     /// Milliseconds since the start of the run at which it last did.
     pub ready_at: AtomicU64,
     pub errors: AtomicU64,
+    /// No proof that an earlier session's upstream writers stopped.
+    pub stop_timed_out: AtomicBool,
     /// When it last lost a session, on the same clock, how often it tried
     /// since, and for how many milliseconds the lost relay's claim refused it.
     pub lost_at: AtomicU64,
     pub tries: AtomicU64,
     pub refused_for: AtomicU64,
+    /// Over all losses: how many, and milliseconds away in all and at most.
+    pub losses: AtomicU64,
+    pub away: AtomicU64,
+    pub longest_away: AtomicU64,
 }
 
 /// Which relay a new connection of an exit goes to.
@@ -128,7 +134,7 @@ impl Targets {
         self.up[relay].load(Relaxed)
     }
 
-    fn any(&self) -> Option<usize> {
+    pub fn any(&self) -> Option<usize> {
         let up = || (0..self.devices.len()).filter(|n| self.is_up(*n));
         let total: u64 = up().map(|n| u64::from(self.shares[n])).sum();
         let chosen = uuid::Uuid::new_v4().as_u64_pair().0 >> 16;
@@ -158,7 +164,12 @@ impl Targets {
 
 /// Forward TCP connections at a port of its own to a relay that runs.
 pub async fn balancer(targets: Arc<Targets>, key: Option<u64>) -> Outcome<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")
+    balancer_at(targets, key, 0).await
+}
+
+/// The same at a port that others were told of before.
+pub async fn balancer_at(targets: Arc<Targets>, key: Option<u64>, port: u16) -> Outcome<u16> {
+    let listener = TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|error| error.to_string())?;
     let port = listener
@@ -281,10 +292,14 @@ pub fn config(
     service: Uuid,
     directory: &std::path::Path,
     ca: &std::path::Path,
-    transport: &str,
+    (transport, websockets): (&str, bool),
     origin: u16,
     port: u16,
 ) -> Outcome<ConnectConfig> {
+    let options = tunnel_http_forward::proxy::Options {
+        websockets,
+        ..Default::default()
+    };
     let mut config = ConnectConfig {
         device_id: device.to_string(),
         relay_url: relay_url(port),
@@ -309,6 +324,7 @@ pub fn config(
                 proxy: Some(HttpProxyConfig {
                     upstream: format!("http://127.0.0.1:{origin}"),
                     host_header: Some(format!("{device}.invalid")),
+                    options,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -422,10 +438,17 @@ fn record(
         group.service,
         directory,
         ca,
-        &options.transport,
+        (&options.transport, options.websockets),
         origin,
         port,
     )?;
+    let mut capabilities = serde_json::json!({
+        "operations": [tunnel_relay::HTTP_FORWARD_OPERATION],
+        "http_forward_profile": "http-proxy-v1",
+    });
+    if options.websockets {
+        capabilities["proxy_options"] = serde_json::json!({"websockets": true});
+    }
     let row = (
         FixtureDevice {
             tenant_id: group.tenant,
@@ -454,10 +477,7 @@ fn record(
             service_id: group.service,
             service_type: tunnel_relay::HTTP_FORWARD_SERVICE_TYPE.to_owned(),
             display_name: "Exit proxy".to_owned(),
-            capabilities: serde_json::json!({
-                "operations": [tunnel_relay::HTTP_FORWARD_OPERATION],
-                "http_forward_profile": "http-proxy-v1",
-            }),
+            capabilities,
             version: 1,
             active: true,
         },
@@ -487,9 +507,58 @@ impl Exit {
             sessions: AtomicU64::new(0),
             ready_at: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            stop_timed_out: AtomicBool::new(false),
             lost_at: AtomicU64::new(0),
             tries: AtomicU64::new(0),
             refused_for: AtomicU64::new(0),
+            losses: AtomicU64::new(0),
+            away: AtomicU64::new(0),
+            longest_away: AtomicU64::new(0),
+        }
+    }
+
+    /// What a machine's connector says of itself.
+    pub fn is_ready(&self, ready: bool, start: Instant) {
+        if self.ready.swap(ready, Relaxed) == ready {
+            return;
+        }
+        let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
+        if ready {
+            self.sessions.fetch_add(1, Relaxed);
+            self.came(now);
+        } else {
+            self.went(now);
+        }
+    }
+
+    pub fn failed(&self) {
+        self.errors.fetch_add(1, Relaxed);
+    }
+
+    /// It has a session again.
+    pub fn came(&self, now: u64) {
+        self.ready_at.store(now, Relaxed);
+        if self.losses.load(Relaxed) > 0 {
+            let away = now.saturating_sub(self.lost_at.load(Relaxed));
+            self.away.fetch_add(away, Relaxed);
+            self.longest_away.fetch_max(away, Relaxed);
+        }
+    }
+
+    /// It lost its session.
+    pub fn went(&self, now: u64) {
+        self.lost_at.store(now, Relaxed);
+        self.losses.fetch_add(1, Relaxed);
+    }
+
+    async fn stop_session(&self, handle: &tunnel_exit_node::ConnectionHandle) {
+        // Even a failed session replies only after joining its supervisor.
+        // A timeout, however, cannot prove the last sender has stopped.
+        if timeout(Duration::from_secs(5), handle.stop())
+            .await
+            .is_err()
+        {
+            self.stop_timed_out.store(true, Relaxed);
         }
     }
 
@@ -508,7 +577,7 @@ impl Exit {
             }
             let options = ConnectOptions::new(config);
             let session = options.cancellation.clone();
-            let (mut wait, mut busy) = (None, false);
+            let (mut wait, mut busy, mut let_go) = (None, false, false);
             self.tries.fetch_add(1, Relaxed);
             let opened = Instant::now();
             match timeout(Duration::from_secs(30), tunnel_exit_node::connect(options)).await {
@@ -516,7 +585,7 @@ impl Exit {
                     if let Ok(Ok(_)) = timeout(Duration::from_secs(30), handle.wait_ready()).await {
                         self.sessions.fetch_add(1, Relaxed);
                         let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
-                        self.ready_at.store(now, Relaxed);
+                        self.came(now);
                         self.ready.store(true, Relaxed);
                         let mut readiness = handle.readiness();
                         tokio::select! {
@@ -525,21 +594,31 @@ impl Exit {
                         }
                         self.ready.store(false, Relaxed);
                         if stop.is_cancelled() {
-                            let _ = timeout(Duration::from_secs(5), handle.stop()).await;
+                            self.stop_session(&handle).await;
                             return;
                         }
                         lost = Instant::now();
                         let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
-                        self.lost_at.store(now, Relaxed);
+                        self.went(now);
                         self.tries.store(0, Relaxed);
                         self.refused_for.store(0, Relaxed);
-                        if opened.elapsed() > Duration::from_secs(60) {
+                        // Record the loss at Stopping. Closed has the final reason
+                        // only after both writers finish, just as in the connector.
+                        let lasted = opened.elapsed();
+                        self.stop_session(&handle).await;
+                        let mut stopped = false;
+                        if let tunnel_exit_node::Readiness::Closed { reason } = &*readiness.borrow()
+                        {
+                            let_go = reason.starts_with(tunnel_exit_node::RELAY_LET_GO_SCOPE);
+                            stopped = reason.starts_with(tunnel_exit_node::RELAY_STOPPING_SCOPE);
+                        }
+                        if let_go || stopped || lasted > Duration::from_secs(60) {
                             failures = 0;
                         }
                     } else {
                         self.errors.fetch_add(1, Relaxed);
+                        self.stop_session(&handle).await;
                     }
-                    let _ = timeout(Duration::from_secs(5), handle.stop()).await;
                 }
                 Ok(Err(error)) => {
                     if self.errors.fetch_add(1, Relaxed) == 0 {
@@ -566,7 +645,11 @@ impl Exit {
                     .expect("four bytes"),
             )) / f64::from(u32::MAX);
             let delay = most.mul_f64(0.5 + part / 2.0);
-            let delay = delay.max(wait.unwrap_or_default());
+            let delay = if let_go {
+                Duration::from_millis(200).mul_f64(part)
+            } else {
+                delay.max(wait.unwrap_or_default())
+            };
             tokio::select! {
                 () = stop.cancelled() => {}
                 () = sleep(delay) => {}

@@ -7813,6 +7813,60 @@ async fn m4_47_a_unary_request_refused_by_a_full_writer_is_not_dispatched() {
     );
 }
 
+/// M7-C266: a stopping relay cuts an exit on which only something old is open
+/// before one with a call that began after the stop.
+#[tokio::test]
+async fn an_exit_with_only_old_streams_is_let_go_first() {
+    for old_one in [true, false] {
+        let mut fixture = FreezeFixture::new("leaving-order", false);
+        let key = SessionKey {
+            tenant_id: Uuid::from_u128(1),
+            device_id: Uuid::from_u128(2),
+            session_id: "other".to_owned(),
+            epoch: 1,
+        };
+        let identity = super::stream_identity_tests::ec061_identity(&key, Utc::now());
+        let (mut other, _control) = admitted_control_actor(identity, key.clone());
+        let mut session = other.sessions.remove(&key.scope()).expect("session");
+        let mut stream = |id| {
+            fixture.add_stream(id);
+            let session = fixture.actor.sessions.get_mut(&fixture.key.scope());
+            session
+                .and_then(|session| session.streams.remove(&id))
+                .expect("stream")
+        };
+        let (old, new) = (stream(20), stream(21));
+        session.next_stream_id = 21;
+        session.streams.insert(20, old);
+        fixture.actor.sessions.insert(key.scope(), session);
+        let began = tokio::time::Instant::now();
+        let (done, _gone) = oneshot::channel();
+        fixture
+            .actor
+            .begin_leaving(began, StdDuration::from_secs(20), done);
+        // The fixture's own stream is older still.
+        if old_one {
+            fixture.add_stream(fixture.session().next_stream_id);
+        } else {
+            let session = fixture.actor.sessions.get_mut(&key.scope());
+            session.expect("session").streams.insert(21, new);
+        }
+        fixture
+            .actor
+            .let_exits_go(began + StdDuration::from_secs(15))
+            .await;
+        assert_eq!(fixture.actor.sessions.len(), 2);
+        fixture
+            .actor
+            .let_exits_go(began + StdDuration::from_millis(17_500))
+            .await;
+        assert_eq!(fixture.actor.sessions.len(), 1);
+        assert_eq!(fixture.actor.sessions.contains_key(&key.scope()), !old_one);
+    }
+}
+
+#[path = "actor_leaving_stream_tests.rs"]
+mod leaving_stream_tests;
 #[path = "actor_rotation_queue_tests.rs"]
 mod queue_tests;
 #[path = "actor_freeze_timing_tests.rs"]

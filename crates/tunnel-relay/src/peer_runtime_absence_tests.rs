@@ -254,6 +254,109 @@ async fn e1_14_stopped_peer_is_excused_only_while_its_beacon_is_gone() {
     fixture.shutdown_stopped().await;
 }
 
+/// Task row M7-C262: a peer that was started again while a pass asked it is
+/// asked once more, and this relay stays ready.  One whose process had
+/// answered before is not: it runs, and does not answer.
+#[tokio::test]
+async fn m7_c262_a_peer_that_came_back_during_a_pass_is_asked_again() {
+    let fixture = AbsenceFixture::ready().await;
+    // One pass whose first question gets no answer; a later one would.
+    let ask = async || {
+        fixture.h3.set_mode(ProbeMode::Delayed);
+        let asked = fixture.h3.probe_started.notified();
+        let answers_again = async {
+            asked.await;
+            fixture.h3.set_mode(ProbeMode::Runtime);
+        };
+        let asked = tokio::join!(fixture.pass(), answers_again).0;
+        // It lets go of the question, which holds one of its two places.
+        fixture.h3.release_probe.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        asked
+    };
+    let silent = async |why: &str| {
+        ask().await.expect_err(why);
+        assert_eq!(fixture.state(), PeerProbeState::Unreachable, "{why}");
+        assert!(!fixture.is_ready(), "{why}");
+    };
+    // A beacon beside a peer that this relay never read one of is no sign
+    // that it was started again, and one that it read before is none either.
+    fixture.publish_destination_beacon().await;
+    silent("no process of this peer was heard before").await;
+    fixture.pass().await.expect("the peer answers");
+    silent("the process that answered before").await;
+    fixture.pass().await.expect("the peer answers");
+
+    // Another process: it is asked again, and once it answered it counts as
+    // heard.
+    fixture.withdraw_destination_beacon().await;
+    fixture
+        .beacons
+        .publish(
+            DESTINATION_NODE,
+            "its next process",
+            Duration::from_secs(60),
+        )
+        .await;
+    if !crate::relay_beacon::ROLLING_UPDATE {
+        silent("a default build only probes once").await;
+        fixture.shutdown().await;
+        return;
+    }
+    ask().await.expect("the second question is answered");
+    assert_eq!(fixture.state(), PeerProbeState::Reachable);
+    assert!(fixture.is_ready());
+    silent("the next process, heard by now").await;
+    fixture.shutdown().await;
+}
+
+/// **M7-C264.** A relay that starts beside one that does not answer waits for
+/// it for a moment only, where it may serve without it.  Every later pass asks
+/// for as long as before.
+#[tokio::test]
+async fn a_starting_relay_does_not_wait_long_for_a_silent_one() {
+    let after = async |tolerated: usize| {
+        let long = Duration::from_secs(20);
+        // The peer's port is bound, and nobody answers there.
+        let parts = peer_route_parts(4, long, long).await;
+        let readiness = PeerReadiness::new(1)
+            .expect("readiness")
+            .tolerating(tolerated);
+        let readiness = Arc::new(readiness);
+        let runtime = parts.client_runtime.watching(Arc::clone(&readiness));
+        let mut took = Vec::new();
+        for _ in 0..2 {
+            let started = Instant::now();
+            let targets = vec![parts.target.clone()];
+            runtime
+                .refresh_required_routes(targets)
+                .await
+                .expect_err("nobody answers");
+            took.push(started.elapsed());
+            let route = readiness.route_readiness(DESTINATION_NODE);
+            assert_eq!(route.expect("a route").state, PeerProbeState::Unreachable);
+        }
+        took
+    };
+    let (before, now) = tokio::join!(after(0), after(1));
+    let first = if crate::relay_beacon::ROLLING_UPDATE {
+        Duration::from_millis(1_500)
+    } else {
+        Duration::from_secs(5)
+    };
+    for (took, expected) in before.into_iter().chain(now).zip([
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        first,
+        Duration::from_secs(5),
+    ]) {
+        assert!(
+            took.abs_diff(expected) < Duration::from_millis(750),
+            "{took:?} expected {expected:?}"
+        );
+    }
+}
+
 /// A failed or hung beacon read is never absence.  It is counted, bounded,
 /// and contributes no confirmation.
 #[tokio::test]

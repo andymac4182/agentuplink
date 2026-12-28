@@ -22,12 +22,19 @@
 //! way to its exit's relay failed (task row GROUP-05). That is certain to send
 //! nothing twice because the request only ever follows an open that succeeded:
 //! see `docs/exit-groups-lost-relay.md`.
+//!
+//! A call whose way to the owner's relay broke a moment ago waits in the same
+//! way for as long at most (task row M7-C263). Nothing was dialled for it.
+//! When the way is back, the owner is read again. A call also waits like this
+//! at a relay that has just lost its way to most others and is not ready for
+//! that reason. A relay that has stopped, or is known to be gone, has let its
+//! devices go, so a call for one of those looks for where it went.
 
 use tokio::time::{Instant, sleep, timeout_at};
 
 use super::super::exit_node_group::select_device;
 use super::*;
-use crate::peer_runtime::{ForwardHints, PeerExchange};
+use crate::peer_runtime::{ForwardHints, PeerExchange, peer_readiness::WayTo};
 use crate::routing::{MAX_MOVE_WAIT, OwnerRoutingError, Whereabouts};
 use tunnel_catalog::OwnerToken;
 use tunnel_transport::PeerTransportError;
@@ -88,6 +95,11 @@ pub(super) struct UnansweredHop {
 
 /// Why the owner did not take a call.
 pub(super) enum OpenRefusal {
+    /// The wait ended before an attempt reached the actor or peer.
+    WaitExpired,
+    /// The peer transport's own stream deadline expired before the
+    /// envelope. The caller may still have time to select another exit.
+    CheckoutTimeout,
     Local(RelayError),
     /// This relay's own actor did not answer in time, so the outcome is
     /// unknown.
@@ -100,11 +112,24 @@ pub(super) enum OpenRefusal {
 enum NotReady {
     /// A scheduled data rotation, and the owner's hold is full or too slow.
     Freeze,
-    /// The exit has no usable data connection now.
+    /// The owner has no usable data connection or has paused new OPENs.
     Recovery,
 }
 
 impl OpenRefusal {
+    /// The transport can time out opening a request stream before the
+    /// relay deadline. Only the caller of the envelope writer knows
+    /// whether a write was attempted. Keep the original fault diagnostic.
+    fn peer_open(error: PeerRuntimeError, dispatch: Option<HttpDispatch>) -> Self {
+        match (dispatch, error) {
+            (
+                Some(HttpDispatch::Preparing),
+                PeerRuntimeError::Transport(PeerTransportError::Timeout),
+            ) => Self::CheckoutTimeout,
+            (_, error) => Self::Peer(error),
+        }
+    }
+
     /// `None` for every other refusal. Those are final, and some of them do
     /// not say whether the call ran.
     fn not_ready(&self) -> Option<NotReady> {
@@ -113,7 +138,11 @@ impl OpenRefusal {
             | Self::Peer(PeerRuntimeError::RotationFreeze { .. }) => Some(NotReady::Freeze),
             Self::Local(RelayError::OwnerNotReady)
             | Self::Peer(PeerRuntimeError::OwnerNotReady { .. }) => Some(NotReady::Recovery),
-            Self::Local(_) | Self::LocalTimeout | Self::Peer(_) => None,
+            Self::WaitExpired
+            | Self::CheckoutTimeout
+            | Self::Local(_)
+            | Self::LocalTimeout
+            | Self::Peer(_) => None,
         }
     }
 
@@ -137,24 +166,31 @@ impl OpenRefusal {
     fn way_failed(&self) -> bool {
         matches!(
             self,
-            Self::Peer(
-                PeerRuntimeError::PeerAbsent { .. }
-                    | PeerRuntimeError::Transport(
-                        PeerTransportError::Capacity
-                            | PeerTransportError::GoAway
-                            | PeerTransportError::Timeout
-                            | PeerTransportError::Silent
-                            | PeerTransportError::Quic(_)
-                            | PeerTransportError::H3(_)
-                    )
-                    | PeerRuntimeError::NotReached(
-                        PeerTransportError::Timeout
-                            | PeerTransportError::Silent
-                            | PeerTransportError::Quic(_)
-                            | PeerTransportError::H3(_)
-                    )
-            )
+            Self::CheckoutTimeout
+                | Self::Peer(
+                    PeerRuntimeError::PeerAbsent { .. }
+                        | PeerRuntimeError::Transport(
+                            PeerTransportError::Capacity
+                                | PeerTransportError::GoAway
+                                | PeerTransportError::Timeout
+                                | PeerTransportError::Silent
+                                | PeerTransportError::Quic(_)
+                                | PeerTransportError::H3(_)
+                        )
+                        | PeerRuntimeError::NotReached(
+                            PeerTransportError::Timeout
+                                | PeerTransportError::Silent
+                                | PeerTransportError::Quic(_)
+                                | PeerTransportError::H3(_)
+                        )
+                )
         )
+    }
+
+    /// Whether this relay did not even try, because the owner's relay does not
+    /// answer.
+    fn way_broke(&self) -> bool {
+        matches!(self, Self::Peer(PeerRuntimeError::PeerAbsent { .. }))
     }
 
     /// Whether the owner that was asked said that it has the exit no more.
@@ -168,6 +204,11 @@ impl OpenRefusal {
 
     pub(super) fn into_response(self) -> Response {
         match self {
+            Self::WaitExpired | Self::CheckoutTimeout => gateway_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "PEER_UNAVAILABLE",
+                "not_dispatched",
+            ),
             Self::Local(error) => local_consumer_admission_response("http-forward", error),
             Self::LocalTimeout => gateway_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -192,25 +233,37 @@ pub(super) async fn open_exchange(
     bearer_token: &str,
     start: RequestStart,
     watch: Option<&Arc<CallWatch>>,
+    dispatch_by: Option<Instant>,
 ) -> Result<Opened, OpenRefusal> {
+    if dispatch_by.is_some_and(|at| Instant::now() >= at) {
+        return Err(OpenRefusal::WaitExpired);
+    }
     let service_id = prepared.service_id;
+    let mut dispatch = crate::relay_beacon::ROLLING_UPDATE.then_some(HttpDispatch::Preparing);
     let Some((peer, route @ OwnerRoute::Remote { .. })) = route else {
+        let local = match dispatch.as_mut() {
+            Some(progress) => HttpRoute::ObservedLocal(opening, progress),
+            None => HttpRoute::Local(opening),
+        };
         let open = state.handle.open_http_stream(
             validated.consumer.clone(),
             prepared.scope.device_id,
             service_id,
             grant,
             validated.expires_at,
-            HttpRoute::Local(opening),
+            local,
             prepared.export.body_zstd,
         );
-        return match timeout(state.limits.operation_timeout, open).await {
-            Ok(Ok(registration)) => Ok(Opened::Local {
+        let operation_by = Instant::now() + state.limits.operation_timeout;
+        // Once submitted to the actor, a timeout has an unknown outcome.
+        return match submit_open(dispatch_by, operation_by, open).await {
+            Some(Ok(registration)) => Ok(Opened::Local {
                 registration: Box::new(registration),
                 opening,
             }),
-            Ok(Err(error)) => Err(OpenRefusal::Local(error)),
-            Err(_) => Err(OpenRefusal::LocalTimeout),
+            Some(Err(error)) => Err(OpenRefusal::Local(error)),
+            None if dispatch == Some(HttpDispatch::Preparing) => Err(OpenRefusal::WaitExpired),
+            None => Err(OpenRefusal::LocalTimeout),
         };
     };
     let request_id = Uuid::new_v4().to_string();
@@ -226,11 +279,13 @@ pub(super) async fn open_exchange(
     // aggregate the hop would be unbounded across streams, so it is refused
     // as the peer byte budget being unavailable (`PEER_UNAVAILABLE`,
     // `not_dispatched`).
-    let Some(aggregate) = state
+    let lookup = state
         .handle
         .http_hop_aggregates()
-        .for_peer(&route.owner_token().node_id)
+        .for_peer(&route.owner_token().node_id);
+    let Some(aggregate) = before_dispatch(dispatch_by, lookup)
         .await
+        .ok_or(OpenRefusal::WaitExpired)?
     else {
         let error = PeerRuntimeError::Transport(PeerTransportError::Capacity);
         state.handle.record_peer_fault(&fault, &error);
@@ -260,11 +315,23 @@ pub(super) async fn open_exchange(
             reopens: opening == HttpOpening::BodylessRead && state.limits.http_open_reservations,
         },
         prepared.ask.operation(),
+        dispatch.as_mut(),
     );
-    let exchange = match tokio::time::timeout_at(answer_by, open).await {
-        Ok(Ok(exchange)) => exchange,
-        Ok(Err(error)) => return Err(Unanswered::Refused(error).refusal(&state.handle, &fault)),
-        Err(_) => return Err(Unanswered::Late.refusal(&state.handle, &fault)),
+    // Bound dispatch through the peer envelope. Admission and a permitted
+    // exchange retain their own deadlines once the envelope has left.
+    let exchange = match submit_open(dispatch_by, answer_by, open).await {
+        Some(Ok(exchange)) => exchange,
+        Some(Err(error)) => {
+            state.handle.record_peer_fault(&fault, &error);
+            return Err(OpenRefusal::peer_open(error, dispatch));
+        }
+        None if dispatch == Some(HttpDispatch::Preparing) => {
+            state
+                .handle
+                .record_peer_fault_tuple(&fault, fault.stage(), PeerFaultCause::Deadline);
+            return Err(OpenRefusal::WaitExpired);
+        }
+        None => return Err(Unanswered::Late.refusal(&state.handle, &fault)),
     };
     let body_zstd = BodyZstdAnswer::default();
     if !ask_body_zstd.asks() {
@@ -349,6 +416,73 @@ pub(super) struct Refused {
     pub(super) unsent: bool,
 }
 
+/// A queued caller keeps the deadline it had while waiting for a slot.
+/// A call following an exit has a shorter cap until it sees a move.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OwnerWait {
+    Slot,
+    Unchanged,
+    Changed,
+}
+
+/// The initial authorization and owner lookup after a slot wait share its
+/// absolute budget, even before a first refusal starts the retry loop.
+pub(super) fn slot_deadline(wait: Option<&ExitWait>) -> Option<Instant> {
+    wait.filter(|_| crate::relay_beacon::ROLLING_UPDATE)
+        .map(ExitWait::deadline)
+}
+
+pub(super) fn expired(wait: Option<&mut ExitWait>) -> Response {
+    if let Some(wait) = wait {
+        wait.end(WaitOutcome::ExitNotReady);
+    }
+    OpenRefusal::WaitExpired.into_response()
+}
+
+/// A grant or permit returned too late must be dropped before dispatch,
+/// even if its future and the timer became ready on the same poll.
+pub(super) async fn before_dispatch<T>(
+    deadline: Option<Instant>,
+    prepare: impl Future<Output = T>,
+) -> Option<T> {
+    let Some(deadline) = deadline else {
+        return Some(prepare.await);
+    };
+    if crate::relay_beacon::ROLLING_UPDATE && Instant::now() >= deadline {
+        return None;
+    }
+    let ready = timeout_at(deadline, prepare).await.ok()?;
+    (!crate::relay_beacon::ROLLING_UPDATE || Instant::now() < deadline).then_some(ready)
+}
+
+/// A delayed actor or peer checkout can become available in the same
+/// turn as the timer. Give the dispatch deadline priority without dropping
+/// an admission already returned by the open future.
+async fn submit_open<T>(
+    dispatch_by: Option<Instant>,
+    operation_by: Instant,
+    open: impl Future<Output = T>,
+) -> Option<T> {
+    let at = match dispatch_by {
+        Some(at) if at <= operation_by => at,
+        _ if crate::relay_beacon::ROLLING_UPDATE => operation_by,
+        _ => return timeout_at(operation_by, open).await.ok(),
+    };
+    // Tokio polls the inner future first and rounds timer wakeups up to
+    // a millisecond. A permit can wake the task in that gap. Check the
+    // exact deadline before each poll that could dispatch, never after a
+    // poll that has returned a registration.
+    let mut open = std::pin::pin!(open);
+    let bounded = std::future::poll_fn(|cx| {
+        if Instant::now() >= at {
+            std::task::Poll::Ready(None)
+        } else {
+            open.as_mut().poll(cx).map(Some)
+        }
+    });
+    timeout_at(at, bounded).await.ok().flatten()
+}
+
 /// The further tries of one call.
 pub(super) struct Retry {
     /// A group call has looked for another exit once.
@@ -359,18 +493,29 @@ pub(super) struct Retry {
     until: Option<Instant>,
 }
 
-impl Default for Retry {
-    fn default() -> Self {
+impl Retry {
+    /// Waiting for this relay and for the owner's route share one clock.
+    pub(super) fn new(first_wait: Option<Instant>) -> Self {
         Self {
             moved: false,
             delay: FIRST_DELAY,
-            began: Instant::now(),
+            began: first_wait.unwrap_or_else(Instant::now),
             until: None,
         }
     }
-}
 
-impl Retry {
+    /// Both a local and a forwarded refusal can prove an offer expired.
+    /// Only that existing proof allows a bodyless read to reopen. Keep
+    /// the clock across the fresh token, grant and owner checks.
+    pub(super) fn carry_offer_clock(&self, mut response: Response) -> Response {
+        if crate::relay_beacon::ROLLING_UPDATE
+            && let Some(expired) = response.extensions_mut().get_mut::<OfferExpired>()
+        {
+            expired.first_wait = Some(self.began);
+        }
+        response
+    }
+
     /// No further try is opened after this.
     pub(super) fn until(&self) -> Option<Instant> {
         self.until
@@ -391,12 +536,17 @@ impl Retry {
                 .when_ready(state, target, held, wait, reason, refused.refusal)
                 .await;
         }
-        if state.limits.exit_group_move && refused.unsent && refused.refusal.way_failed() {
+        if state.limits.exit_group_move
+            && (!crate::relay_beacon::ROLLING_UPDATE || target.group.is_some())
+            && refused.unsent
+            && refused.refusal.way_failed()
+        {
             return self
                 .past_lost_relay(state, target, held, wait, refused.refusal)
                 .await;
         }
-        let next = self.after_move(state, target, held, refused).await;
+        let slot_by = wait.as_ref().map(ExitWait::deadline);
+        let next = self.after_move(state, target, held, refused, slot_by).await;
         if let (Some(wait), Err(response)) = (wait, &next) {
             wait.refused(response.status());
         }
@@ -424,19 +574,19 @@ impl Retry {
             || self.until_ready(state, target, &refusal, deadline).await;
         if ready {
             wait.resume();
-            match timeout_at(deadline, check_again(state, target)).await {
-                Ok(Ok((authorized, route))) => {
+            match before_dispatch(self.until(), check_again(state, target)).await {
+                Some(Ok((authorized, route))) => {
                     return Ok(NextTry {
                         authorized,
                         route,
                         permit: held.relay,
                     });
                 }
-                Ok(Err(response)) => {
+                Some(Err(response)) => {
                     wait.refused(response.status());
                     return Err(response);
                 }
-                Err(_) => {}
+                None => {}
             }
         }
         wait.end(WaitOutcome::ExitNotReady);
@@ -463,16 +613,16 @@ impl Retry {
             .move_to_another_exit(state, target, held.slot, deadline)
             .await
         {
-            match timeout_at(deadline, check_again(state, target)).await {
-                Ok(Ok((authorized, route))) => {
+            match before_dispatch(self.until(), check_again(state, target)).await {
+                Some(Ok((authorized, route))) => {
                     return Ok(NextTry {
                         authorized,
                         route,
                         permit: held.relay,
                     });
                 }
-                Ok(Err(response)) => answer = Some(response),
-                Err(_) => {}
+                Some(Err(response)) => answer = Some(response),
+                None => {}
             }
         }
         let response = answer.unwrap_or_else(|| refusal.into_response());
@@ -482,63 +632,140 @@ impl Retry {
         Err(response)
     }
 
-    /// The next try of a call whose exit is on its way to another relay.
+    /// Schedule the next lookup for an owner still present. The ordinary
+    /// backoff can skip the end of a 250 ms admission pause. Only a typed
+    /// pre-dispatch refusal on an unchanged owner gets one last attempt,
+    /// leaving a permit polling interval inside the applicable wait.
+    fn next_owner_try(
+        &mut self,
+        now: Instant,
+        kind: OwnerWait,
+        refusal: &OpenRefusal,
+        deadline: Instant,
+    ) -> Option<Instant> {
+        let delay = self.delay;
+        self.delay = (delay * 2).min(LONGEST_DELAY);
+        let until = match kind {
+            OwnerWait::Unchanged => deadline.min(self.began + LONGEST_LETTING_GO),
+            OwnerWait::Changed | OwnerWait::Slot => deadline,
+        };
+        if crate::relay_beacon::ROLLING_UPDATE {
+            self.until = Some(until);
+        }
+        if now + delay < until {
+            return Some(now + delay);
+        }
+        if kind == OwnerWait::Changed
+            || !crate::relay_beacon::ROLLING_UPDATE
+            || refusal.not_ready() != Some(NotReady::Recovery)
+        {
+            return None;
+        }
+        // Absolute, so another refusal at this instant cannot spin.
+        let last = until.checked_sub(PERMIT_DELAY)?;
+        (now < last).then_some(last)
+    }
+
+    /// The next try of a call whose exit is on its way to another relay, or
+    /// whose way to that relay broke.
     async fn after_move(
         &mut self,
         state: &HttpState,
         target: &ForwardTarget<'_>,
         held: Held<'_>,
         refused: Refused,
+        slot_by: Option<Instant>,
     ) -> Result<NextTry, Response> {
         let Refused {
             scope,
             owner,
             refusal,
-            unsent: _,
+            unsent,
         } = refused;
-        let peer = state.peer.as_ref().filter(|_| refusal.while_moving());
-        let Some(peer) = peer else {
+        // A transport failure after an OPEN is ambiguous. Only a route
+        // refused before dialing can enter the broken-route wait.
+        let broke = owner
+            .as_ref()
+            .filter(|_| crate::relay_beacon::ROLLING_UPDATE && unsent && refusal.way_broke());
+        let waits = broke.is_some() || refusal.while_moving();
+        let Some(peer) = state.peer.as_ref().filter(|_| waits) else {
             return Err(refusal.into_response());
         };
-        let Some(_place) = peer.waiting_place() else {
+        let place = match broke {
+            Some(_) => peer.waiting_place_for_a_way(),
+            None => peer.waiting_place(),
+        };
+        let Some(_place) = place else {
             return Err(refusal.into_response());
         };
         held.slot.relay.after_wait = None;
         drop(held.relay);
-        let deadline = self.began + MAX_MOVE_WAIT;
+        let mut deadline = self.began + MAX_MOVE_WAIT;
+        if crate::relay_beacon::ROLLING_UPDATE
+            && let Some(slot_by) = slot_by
+        {
+            deadline = deadline.min(slot_by);
+        }
+        if crate::relay_beacon::ROLLING_UPDATE && Instant::now() >= deadline {
+            return Err(refusal.into_response());
+        }
         self.until = Some(deadline);
         let whereabouts = async {
-            if let (true, Some(owner)) = (refusal.ends_owner(), &owner) {
+            if let Some(owner) = broke {
+                match peer.way_to(&owner.node_id).await {
+                    WayTo::Open => {
+                        peer.forget_route(scope).await;
+                        return Whereabouts::Here { new: true };
+                    }
+                    WayTo::Gone => peer.left(owner).await,
+                    WayTo::LostLately | WayTo::Lost => return Whereabouts::Unknown,
+                }
+            } else if let (true, Some(owner)) = (refusal.ends_owner(), &owner) {
                 peer.left(owner).await;
             }
             peer.whereabouts(scope).await
         };
-        let ready = match timeout_at(deadline, whereabouts).await {
-            Err(_) | Ok(Whereabouts::Unknown) => false,
-            Ok(Whereabouts::Away { until, mut arrival }) => {
-                let until = deadline.min(until.into());
-                let came = timeout_at(until, arrival.wait_for(|came| *came)).await;
-                matches!(came, Ok(Ok(_)))
-            }
-            Ok(Whereabouts::Here { new }) => {
-                let delay = self.delay;
-                self.delay = (delay * 2).min(LONGEST_DELAY);
-                let until = if new {
-                    deadline
-                } else {
-                    self.began + LONGEST_LETTING_GO
-                };
-                let ready = Instant::now() + delay < until;
-                if ready {
-                    sleep(delay).await;
+        let ready = async {
+            match timeout_at(deadline, whereabouts).await {
+                Err(_) | Ok(Whereabouts::Unknown) => false,
+                Ok(Whereabouts::Away { until, mut arrival }) => {
+                    let until = deadline.min(until.into());
+                    if crate::relay_beacon::ROLLING_UPDATE {
+                        self.until = Some(until);
+                    }
+                    let came = timeout_at(until, arrival.wait_for(|came| *came)).await;
+                    matches!(came, Ok(Ok(_)))
                 }
-                ready
+                Ok(Whereabouts::Here { new }) => {
+                    let kind = if new {
+                        OwnerWait::Changed
+                    } else {
+                        OwnerWait::Unchanged
+                    };
+                    let Some(at) = self.next_owner_try(Instant::now(), kind, &refusal, deadline)
+                    else {
+                        return false;
+                    };
+                    tokio::time::sleep_until(at).await;
+                    true
+                }
             }
+        };
+        let ready = tokio::select! {
+            biased;
+            () = peer.stops(), if crate::relay_beacon::ROLLING_UPDATE => false,
+            ready = ready => ready,
         };
         if !ready {
             return Err(refusal.into_response());
         }
         let next = async {
+            if crate::relay_beacon::ROLLING_UPDATE
+                && !cluster_is_ready(state)
+                && !ready_again(state).await
+            {
+                return Err(cluster_unready_error());
+            }
             let permit = relay_permit(state).await;
             let (authorized, route) = check_again(state, target).await?;
             Ok(NextTry {
@@ -547,9 +774,13 @@ impl Retry {
                 permit,
             })
         };
-        match timeout_at(deadline, next).await {
-            Ok(next) => next,
-            Err(_) => Err(refusal.into_response()),
+        tokio::select! {
+            biased;
+            () = peer.stops(), if crate::relay_beacon::ROLLING_UPDATE => Err(refusal.into_response()),
+            result = before_dispatch(self.until(), next) => match result {
+                Some(next) => next,
+                None => Err(refusal.into_response()),
+            }
         }
     }
 
@@ -602,13 +833,12 @@ impl Retry {
                 .http_open_ready(tenant, target.device_id, deadline)
                 .await;
         }
-        let delay = self.delay;
-        self.delay = (delay * 2).min(LONGEST_DELAY);
-        if Instant::now() + delay >= deadline {
+        let Some(at) = self.next_owner_try(Instant::now(), OwnerWait::Slot, refusal, deadline)
+        else {
             return false;
-        }
-        sleep(delay).await;
-        true
+        };
+        tokio::time::sleep_until(at).await;
+        !crate::relay_beacon::ROLLING_UPDATE || Instant::now() < deadline
     }
 }
 
@@ -623,6 +853,29 @@ async fn relay_permit(state: &HttpState) -> OwnedSemaphorePermit {
             return permit;
         }
         sleep(PERMIT_DELAY).await;
+    }
+}
+
+/// The answer of a relay that is cut off from most others.  When that began a
+/// moment ago, a caller with a verified token can wait without holding a
+/// relay-wide permit. Its body stays unread.
+pub(super) async fn still_unready(state: &HttpState, began: Instant) -> Option<Response> {
+    let refused = cluster_unready_response(state)?;
+    let place = state.peer.as_ref()?.waiting_place_for_a_way();
+    let deadline = began + MAX_MOVE_WAIT;
+    let ready =
+        place.is_some() && before_dispatch(Some(deadline), ready_again(state)).await == Some(true);
+    (!ready).then_some(refused)
+}
+
+async fn ready_again(state: &HttpState) -> bool {
+    let Some(peer) = &state.peer else {
+        return false;
+    };
+    tokio::select! {
+        biased;
+        () = peer.stops() => false,
+        ready = peer.ready_again() => ready,
     }
 }
 
@@ -645,6 +898,215 @@ async fn check_again(
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn wait05_only_a_proven_local_expiry_can_carry_the_clock() {
+        let began = Instant::now();
+        let retry = Retry::new(None);
+        tokio::time::advance(Duration::from_millis(1_100)).await;
+        let local =
+            |code| retry.carry_offer_clock(refused_open_response(Some(code)).expect("refusal"));
+        let expired = local(crate::actor::OFFER_EXPIRED_CODE);
+        let proof = expired
+            .extensions()
+            .get::<OfferExpired>()
+            .expect("exact refusal");
+        assert_eq!(
+            proof.first_wait,
+            crate::relay_beacon::ROLLING_UPDATE.then_some(began)
+        );
+        assert!(
+            local("DEVICE_REJECTED")
+                .extensions()
+                .get::<OfferExpired>()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_unchanged_owner_can_resume_before_the_last_try() {
+        let began = Instant::now();
+        let at = |ms| began + Duration::from_millis(ms);
+        let deadline = began + MAX_MOVE_WAIT;
+        for refusal in [
+            OpenRefusal::Local(RelayError::OwnerNotReady),
+            OpenRefusal::Peer(PeerRuntimeError::OwnerNotReady {
+                retry_after_ms: OWNER_NOT_READY_RETRY_AFTER_MS,
+            }),
+        ] {
+            let mut retry = Retry::new(Some(began));
+            // Admission closes at 175 ms. The 200 ms backoff after 325 ms
+            // used to give up before it reopened at 425 ms.
+            let mut again =
+                |now| retry.next_owner_try(at(now), OwnerWait::Unchanged, &refusal, deadline);
+            assert_eq!(again(175), Some(at(225)));
+            assert_eq!(again(225), Some(at(325)));
+            let last = again(325);
+            if crate::relay_beacon::ROLLING_UPDATE {
+                assert_eq!(last, Some(at(480)));
+                assert!((at(425)..at(500)).contains(&last.expect("one last try")));
+            } else {
+                assert_eq!(last, None);
+            }
+            assert_eq!(again(480), None);
+            assert_eq!(again(500), None);
+        }
+    }
+
+    #[test]
+    fn a_slot_waiter_can_try_after_the_pause_within_its_original_second() {
+        let began = Instant::now();
+        let at = |ms| began + Duration::from_millis(ms);
+        // The slot is returned at 680 ms. Admission resumes at 930 ms.
+        let mut retry = Retry::new(Some(at(680)));
+        let refusal = OpenRefusal::Peer(PeerRuntimeError::OwnerNotReady {
+            retry_after_ms: 250,
+        });
+        let mut again = |now| retry.next_owner_try(at(now), OwnerWait::Slot, &refusal, at(1_000));
+        assert_eq!(again(680), Some(at(730)));
+        assert_eq!(again(730), Some(at(830)));
+        assert_eq!(
+            again(830),
+            crate::relay_beacon::ROLLING_UPDATE.then(|| at(980))
+        );
+        assert_eq!(again(980), None);
+        assert_eq!(again(1_000), None);
+        if crate::relay_beacon::ROLLING_UPDATE {
+            assert_eq!(retry.until(), Some(at(1_000)));
+        }
+    }
+
+    #[cfg(feature = "rolling-update")]
+    #[tokio::test(start_paused = true)]
+    async fn final_retries_cannot_wait_past_their_budget_for_a_permit_or_grant() {
+        use tokio::sync::Semaphore;
+        for (kind, first, last, end) in [
+            (OwnerWait::Unchanged, 175, 480, 500),
+            (OwnerWait::Slot, 680, 980, 1_000),
+        ] {
+            for block_permit in [true, false] {
+                let began = Instant::now();
+                let at = |ms| began + Duration::from_millis(ms);
+                let mut retry = Retry::new(Some(began));
+                let refusal = OpenRefusal::Peer(PeerRuntimeError::OwnerNotReady {
+                    retry_after_ms: 250,
+                });
+                let deadline = if kind == OwnerWait::Slot {
+                    at(end)
+                } else {
+                    began + MAX_MOVE_WAIT
+                };
+                let mut now = at(first);
+                for _ in 0..3 {
+                    now = retry
+                        .next_owner_try(now, kind, &refusal, deadline)
+                        .expect("scheduled");
+                }
+                assert_eq!(now, at(last));
+                assert_eq!(retry.until(), Some(at(end)));
+                tokio::time::advance(Duration::from_millis(last)).await;
+
+                let permits = Semaphore::new(1);
+                let held = block_permit.then(|| permits.try_acquire().unwrap());
+                let mut reached_grant = false;
+                let prepare = async {
+                    let permit = permits.acquire().await.expect("permit");
+                    reached_grant = true;
+                    // The owner would answer after this attempt's deadline.
+                    sleep(Duration::from_millis(60)).await;
+                    permit
+                };
+                assert!(before_dispatch(retry.until(), prepare).await.is_none());
+                assert_eq!(reached_grant, !block_permit);
+                assert!((at(end)..at(end + 10)).contains(&Instant::now()));
+                drop(held);
+                assert_eq!(permits.available_permits(), 1);
+                // An already ready future must not run once time is up.
+                let mut dispatched = false;
+                let result = before_dispatch(retry.until(), async {
+                    dispatched = true;
+                })
+                .await;
+                assert!(result.is_none());
+                assert!(
+                    submit_open(retry.until(), began + MAX_MOVE_WAIT, async {
+                        dispatched = true;
+                    })
+                    .await
+                    .is_none()
+                );
+                assert!(!dispatched);
+            }
+        }
+    }
+
+    /// An actor slot or peer permit can wake an already parked OPEN
+    /// before the timer wheel observes the deadline on the next tick.
+    #[tokio::test(start_paused = true)]
+    async fn a_permit_released_at_the_earliest_deadline_respects_the_rolling_cutoff() {
+        use tokio::sync::Semaphore;
+
+        for (dispatch, operation, released) in [
+            (None, 500, 500),
+            (Some(1_500), 500, 500),
+            (Some(500), 1_500, 500),
+            (Some(500), 1_500, 499),
+        ] {
+            let began = Instant::now();
+            let at = |us| began + Duration::from_micros(us);
+            let room = Semaphore::new(0);
+            let mut posted = false;
+            let mut attempt = Box::pin(submit_open(dispatch.map(at), at(operation), async {
+                let _permit = room.acquire().await.expect("capacity");
+                posted = true;
+            }));
+            assert!(futures_util::poll!(attempt.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_micros(released)).await;
+            room.add_permits(1);
+            let result = attempt.await;
+            // Without rolling updates a fresh operation keeps Tokio's
+            // ordinary ready-first behavior. Production sets a dispatch
+            // deadline only for rolling updates.
+            let expected =
+                released < 500 || (!crate::relay_beacon::ROLLING_UPDATE && dispatch != Some(500));
+            assert_eq!(result.is_some(), expected);
+            assert_eq!(posted, expected);
+            assert_eq!(room.available_permits(), 1);
+        }
+    }
+
+    #[test]
+    fn no_final_owner_try_after_other_refusals_or_a_changed_owner_deadline() {
+        let began = Instant::now();
+        let now = began + Duration::from_millis(325);
+        let mut retry = Retry::new(Some(began));
+        retry.delay = Duration::from_millis(200);
+        for refusal in [
+            OpenRefusal::LocalTimeout,
+            OpenRefusal::Local(RelayError::DeviceOffline),
+            OpenRefusal::Peer(PeerRuntimeError::Closed),
+            OpenRefusal::Peer(PeerRuntimeError::Transport(PeerTransportError::Timeout)),
+            OpenRefusal::Peer(PeerRuntimeError::RotationFreeze {
+                retry_after_ms: 250,
+            }),
+        ] {
+            assert_eq!(
+                retry.next_owner_try(now, OwnerWait::Unchanged, &refusal, began + MAX_MOVE_WAIT),
+                None
+            );
+        }
+        let refused = OpenRefusal::Local(RelayError::OwnerNotReady);
+        let deadline = began + MAX_MOVE_WAIT;
+        assert_eq!(
+            retry.next_owner_try(
+                deadline - FIRST_DELAY,
+                OwnerWait::Changed,
+                &refused,
+                deadline
+            ),
+            None
+        );
+    }
+
     #[test]
     fn only_a_refusal_before_dispatch_allows_another_try() {
         let retry_after_ms = 250;
@@ -657,6 +1119,7 @@ mod tests {
             (OpenRefusal::Local(RelayError::StreamLimit), None),
             (OpenRefusal::Local(RelayError::Forbidden), None),
             (OpenRefusal::Local(RelayError::Shutdown), None),
+            (OpenRefusal::WaitExpired, None),
             (OpenRefusal::LocalTimeout, None),
             (
                 OpenRefusal::Peer(PeerRuntimeError::RotationFreeze { retry_after_ms }),
@@ -681,6 +1144,52 @@ mod tests {
             ),
         ] {
             assert_eq!(refusal.not_ready(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transport_timeout_only_precedes_dispatch_before_the_envelope() {
+        for (progress, execution) in [
+            (Some(HttpDispatch::Preparing), "not_dispatched"),
+            (Some(HttpDispatch::Submitted), "unknown"),
+            (None, "unknown"),
+        ] {
+            let timed_out = PeerRuntimeError::Transport(PeerTransportError::Timeout);
+            let refusal = OpenRefusal::peer_open(timed_out, progress);
+            // GROUP-05 additionally requires the application request to be
+            // untouched. A connection failure is never an owner refusal.
+            assert!(refusal.way_failed());
+            assert!(!refusal.way_broke());
+            assert!(!refusal.while_moving());
+            assert!(refusal.not_ready().is_none());
+            let response = refusal.into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .expect("body");
+            let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+            assert_eq!(body["code"], "PEER_UNAVAILABLE");
+            assert_eq!(body["execution"], execution);
+        }
+    }
+
+    #[test]
+    fn a_broken_route_wait_requires_an_explicit_pre_dial_refusal() {
+        let absent = OpenRefusal::Peer(PeerRuntimeError::PeerAbsent {
+            retry_after_ms: 250,
+        });
+        assert!(absent.way_broke());
+        for error in [
+            PeerRuntimeError::Closed,
+            PeerRuntimeError::Transport(PeerTransportError::Timeout),
+            PeerRuntimeError::Transport(PeerTransportError::Silent),
+            PeerRuntimeError::Transport(PeerTransportError::GoAway),
+            PeerRuntimeError::RemoteStatus(StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let refusal = OpenRefusal::Peer(error);
+            assert!(!refusal.way_broke());
+            assert!(!refusal.while_moving());
+            assert!(refusal.not_ready().is_none());
         }
     }
 

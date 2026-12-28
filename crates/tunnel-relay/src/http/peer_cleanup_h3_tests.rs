@@ -4437,6 +4437,36 @@ fn http_forward_envelope(owner: &OwnerToken, token: &str) -> RequestEnvelope {
     )
 }
 
+#[test]
+fn leaving_peer_writers_count_only_failed_http_admission_writes() {
+    use crate::http::{forward::HopAggregates, peer_admission_write};
+
+    let owner = component_owner_token();
+    let mut http = http_forward_envelope(&owner, "test-token").request;
+    let echo = consumer_envelope("request", "stream", &owner, "test-token").request;
+    let peers = HopAggregates::default();
+    let failed = |request: &InternalRequest| {
+        assert!(matches!(
+            peer_admission_write(&peers, request, Err(PeerRuntimeError::Closed)),
+            Err(PeerRuntimeError::Closed)
+        ));
+    };
+    failed(&http);
+    assert_eq!(peers.response_failures(), None);
+    peers.track_responses();
+    failed(&echo);
+    peer_admission_write(&peers, &http, Ok(())).expect("typed refusal sent");
+    assert_eq!(peers.response_failures(), Some(0));
+    failed(&http);
+    assert_eq!(peers.response_failures(), Some(1));
+    let InternalRequest::ConsumerStreams(stream) = &mut http else {
+        panic!("expected HTTP request");
+    };
+    stream.required_scope = crate::HTTP_CONNECT_OPERATION.to_owned();
+    failed(&http);
+    assert_eq!(peers.response_failures(), Some(2));
+}
+
 fn http_scope_token(fixture: &H3PeerFixture) -> String {
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
     header.kid = Some("cleanup".to_owned());

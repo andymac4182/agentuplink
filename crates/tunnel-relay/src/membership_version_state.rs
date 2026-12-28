@@ -13,14 +13,16 @@ use std::{
     error::Error,
     fmt,
     fs::{self, File, Metadata, OpenOptions, TryLockError},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Component, Path, PathBuf},
     sync::{Arc, mpsc},
     time::Instant,
 };
 
 use serde::{Deserialize, Serialize};
-use tunnel_cluster::membership::{MAX_AUTHORIZED_NODES, MembershipVersionState};
+use tunnel_cluster::membership::{
+    MAX_AUTHORIZED_NODES, MembershipRecordDigests, MembershipVersionState,
+};
 
 /// Schema version for the local membership-fence envelope.
 pub const MEMBERSHIP_VERSION_STATE_SCHEMA_VERSION: u16 = 1;
@@ -173,16 +175,40 @@ impl Error for MembershipVersionStateStoreError {}
 /// not already exist.  Callers should serialize writes through one store
 /// instance: clones share one writer thread that owns the write path and
 /// applies each save whole, in arrival order, so two writes never interleave.
-/// Each write is still committed with a temporary file, fsync, and atomic
-/// rename, and a save returns only after that thread reports the outcome.
-/// The configured
-/// parent directory must be an existing owner-only (`0700`) directory with no
-/// symlink components.
+/// Each fence write uses a temporary file, fsync, and atomic rename. A save
+/// returns only after that thread reports the outcome. The optional digest
+/// cache has a separate, best-effort writer.
+/// The parent directory must be an existing owner-only (`0700`) directory
+/// with no symlink components.
 #[derive(Clone, Debug)]
 pub struct MembershipVersionStateStore {
     file: MembershipFenceFile,
-    _lock: Arc<File>,
+    owner: Arc<StoreOwner>,
     writer: mpsc::SyncSender<SaveRequest>,
+}
+
+#[derive(Debug)]
+struct StoreOwner {
+    _lock: File,
+    digests: Option<DigestWriter>,
+}
+
+#[derive(Debug)]
+struct DigestWriter {
+    sender: mpsc::SyncSender<MembershipRecordDigests>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Drop for StoreOwner {
+    fn drop(&mut self) {
+        // Close the only sender and drain pending writes while we still hold
+        // the lock. A fresh bootstrap may retire the digests as soon as we
+        // return, and no old writer may recreate it afterwards.
+        if let Some(writer) = self.digests.take() {
+            drop(writer.sender);
+            let _ = writer.thread.join();
+        }
+    }
 }
 
 /// Saves queued for the writer thread.  The queue is bounded: a caller
@@ -230,6 +256,33 @@ fn run_writer(file: MembershipFenceFile, requests: mpsc::Receiver<SaveRequest>) 
     }
 }
 
+/// The thread that writes the digests (task row M7-C261).  Only the last
+/// store drop waits for it. Fence saves never queue behind digest writes.
+fn run_digest_writer(file: MembershipFenceFile, requests: mpsc::Receiver<MembershipRecordDigests>) {
+    let mut saved = None;
+    let mut warned = false;
+    for digests in requests {
+        // Every pass sends them, and few passes find a new record.
+        if saved.as_ref() == Some(&digests) {
+            continue;
+        }
+        match file.save_digests(&digests) {
+            Ok(()) => (saved, warned) = (Some(digests), false),
+            // The next pass sends them again.
+            Err(error) => {
+                if !warned {
+                    tracing::warn!(
+                        %error,
+                        "the digests of the accepted membership records were not saved; \
+                         a relay that starts again waits for the next publication"
+                    );
+                }
+                warned = true;
+            }
+        }
+    }
+}
+
 impl MembershipVersionStateStore {
     /// Open an existing state file in persisted mode.
     ///
@@ -246,7 +299,8 @@ impl MembershipVersionStateStore {
 
     /// Explicitly create a new empty state file for a new deployment.
     ///
-    /// Existing files are never replaced by bootstrap.  Operators must
+    /// Existing fences are never replaced. A fresh bootstrap clears any
+    /// matching record digests, even in a default build. Operators must
     /// provide a fresh path (or perform an independently reviewed recovery
     /// procedure) when changing deployment incarnation.
     pub fn bootstrap(
@@ -256,7 +310,14 @@ impl MembershipVersionStateStore {
         let store = Self::new(path, identity)?;
         let envelope = PersistedMembershipVersionState::empty(&store.file.identity);
         let bytes = encode_envelope(&envelope)?;
-        store.file.create_initial(&bytes)?;
+        // Even a default build can be followed by a rolling restart at
+        // the same version. Retire the previous digests before publishing
+        // fresh fences, but never on an attempted bootstrap over a file.
+        if matches!(fs::symlink_metadata(&store.file.path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            store.file.retire_digests()?;
+        }
+        store.file.create_initial(&bytes, InitialFile::Fence)?;
         Ok(store)
     }
 
@@ -313,6 +374,30 @@ impl MembershipVersionStateStore {
         response.result
     }
 
+    /// Store which records the saved versions stand for, in a file beside the
+    /// fences, whose format an older relay goes on reading.  It neither waits
+    /// nor fails: the file is only a help to the next start.  Call it after
+    /// the save of those versions.  While a write is under way it keeps one
+    /// more, and drops others: the next pass sends what is current then.
+    pub fn save_record_digests(&self, digests: MembershipRecordDigests) {
+        if digests.records.len() <= MAX_AUTHORIZED_NODES
+            && let Some(writer) = &self.owner.digests
+        {
+            let _ = writer.sender.try_send(digests);
+        }
+    }
+
+    /// The digests of the last save.  A file that is missing, damaged or not
+    /// this relay's counts as none.
+    #[must_use]
+    pub fn load_record_digests(&self) -> MembershipRecordDigests {
+        if self.owner.digests.is_some() {
+            self.file.load_digests().unwrap_or_default()
+        } else {
+            MembershipRecordDigests::default()
+        }
+    }
+
     fn new(
         path: impl Into<PathBuf>,
         identity: MembershipVersionStateIdentity,
@@ -322,7 +407,7 @@ impl MembershipVersionStateStore {
         validate_identifier(&identity.deployment_id)?;
         validate_identifier(&identity.deployment_incarnation)?;
         validate_identifier(&identity.node_id)?;
-        let lock = Arc::new(open_lock_file(&lock_path(&path)?)?);
+        let lock = open_lock_file(&lock_path(&path)?)?;
         let file = MembershipFenceFile { path, identity };
         let (writer, requests) = mpsc::sync_channel(WRITER_QUEUE);
         let writer_file = file.clone();
@@ -330,9 +415,23 @@ impl MembershipVersionStateStore {
             .name("membership-fence-writer".to_owned())
             .spawn(move || run_writer(writer_file, requests))
             .map_err(|_| MembershipVersionStateStoreError::Io)?;
+        let digests = if crate::relay_beacon::ROLLING_UPDATE {
+            let (sender, requests) = mpsc::sync_channel(1);
+            let digest_file = file.clone();
+            let thread = std::thread::Builder::new()
+                .name("membership-digest-writer".to_owned())
+                .spawn(move || run_digest_writer(digest_file, requests))
+                .map_err(|_| MembershipVersionStateStoreError::Io)?;
+            Some(DigestWriter { sender, thread })
+        } else {
+            None
+        };
         Ok(Self {
             file,
-            _lock: lock,
+            owner: Arc::new(StoreOwner {
+                _lock: lock,
+                digests,
+            }),
             writer,
         })
     }
@@ -371,6 +470,244 @@ impl MembershipFenceFile {
         self.replace_atomically(&bytes, timing)
     }
 
+    fn beside(&self) -> Result<Self, MembershipVersionStateStoreError> {
+        let name = self.path.file_name().and_then(|name| name.to_str());
+        let name = name.ok_or(MembershipVersionStateStoreError::InvalidPath)?;
+        let path = self.path.with_file_name(format!("{name}.records"));
+        validate_path(&path)?;
+        Ok(Self {
+            path,
+            identity: self.identity.clone(),
+        })
+    }
+
+    fn retire_digests(&self) -> Result<(), MembershipVersionStateStoreError> {
+        use MembershipVersionStateStoreError as Error;
+
+        let empty = self.encode_digests(&MembershipRecordDigests::default())?;
+        if !crate::relay_beacon::ROLLING_UPDATE {
+            // The default build never reserved this name. Avoid even creating
+            // a sibling lock for an unrelated file. This probe cannot authorize
+            // a write: recheck the actual handle under both locks below.
+            let header = digest_header(&empty)?;
+            let probe = self
+                .beside()
+                .and_then(|beside| open_checked_file(&beside.path, FileAccess::ProbeRetirement))
+                .and_then(|file| read_bounded(&file))
+                .and_then(|bytes| self.decode_digests(&bytes, Some(header)));
+            match probe {
+                Ok(_) => {}
+                Err(
+                    Error::Missing
+                    | Error::Corrupt
+                    | Error::IdentityMismatch
+                    | Error::InvalidPath
+                    | Error::SymlinkRejected
+                    | Error::NotRegularFile
+                    | Error::Oversized { .. },
+                ) => return Ok(()),
+                // An I/O failure cannot rule out an old, usable digest.
+                Err(error) => return Err(error),
+            }
+        } else {
+            match fs::symlink_metadata(self.beside()?.path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(_) => return Err(Error::Io),
+                Ok(_) => {}
+            }
+        }
+        // Never unlink a name after checking its contents.
+        self.write_digests(&empty, FileAccess::Retire)
+    }
+
+    fn save_digests(
+        &self,
+        digests: &MembershipRecordDigests,
+    ) -> Result<(), MembershipVersionStateStoreError> {
+        self.write_digests(&self.encode_digests(digests)?, FileAccess::Write)
+    }
+
+    fn encode_digests(
+        &self,
+        digests: &MembershipRecordDigests,
+    ) -> Result<Vec<u8>, MembershipVersionStateStoreError> {
+        if digests.records.len() > MAX_AUTHORIZED_NODES {
+            return Err(MembershipVersionStateStoreError::InvalidState);
+        }
+        let identity = self.identity.clone();
+        let envelope = PersistedRecordDigests {
+            schema_version: MEMBERSHIP_VERSION_STATE_SCHEMA_VERSION,
+            deployment_id: identity.deployment_id,
+            deployment_incarnation: identity.deployment_incarnation,
+            node_id: identity.node_id,
+            digests: digests.clone(),
+        };
+        let bytes = serde_json::to_vec(&envelope)
+            .map_err(|_| MembershipVersionStateStoreError::Serialization)?;
+        if bytes.len() > MAX_MEMBERSHIP_VERSION_STATE_BYTES {
+            return Err(MembershipVersionStateStoreError::Oversized {
+                size: bytes.len(),
+                max: MAX_MEMBERSHIP_VERSION_STATE_BYTES,
+            });
+        }
+        Ok(bytes)
+    }
+
+    fn write_digests(
+        &self,
+        bytes: &[u8],
+        access: FileAccess,
+    ) -> Result<(), MembershipVersionStateStoreError> {
+        let beside = self.beside()?;
+        // Serialize with stores configured to use this name as their primary.
+        let _lock = open_lock_file(&lock_path(&beside.path)?)?;
+        let header = digest_header(bytes)?;
+        match beside.open_digests(access, Some(header)) {
+            Ok((file, _)) => beside.rewrite_digests(file, bytes, header.len(), access),
+            Err(MembershipVersionStateStoreError::Missing)
+                if matches!(access, FileAccess::Write) =>
+            {
+                beside.create_initial(bytes, InitialFile::Digests)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn load_digests(&self) -> Result<MembershipRecordDigests, MembershipVersionStateStoreError> {
+        self.beside()?
+            .open_digests(FileAccess::Read, None)
+            .map(|(_, digests)| digests)
+    }
+
+    // Keep the same handle locked from validation through the update.
+    // Readers skip a concurrent partial write.
+    fn open_digests(
+        &self,
+        access: FileAccess,
+        repair_header: Option<&[u8]>,
+    ) -> Result<(File, MembershipRecordDigests), MembershipVersionStateStoreError> {
+        let file = open_checked_file(&self.path, access)?;
+        if access.writable() {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        }
+        .map_err(|error| match error {
+            TryLockError::WouldBlock => MembershipVersionStateStoreError::Busy,
+            TryLockError::Error(_) => MembershipVersionStateStoreError::Io,
+        })?;
+        let bytes = read_bounded(&file)?;
+        let digests = self.decode_digests(&bytes, repair_header)?;
+        if repair_header.is_some_and(|header| !bytes.starts_with(header)) {
+            return Err(MembershipVersionStateStoreError::Corrupt);
+        }
+        Ok((file, digests))
+    }
+
+    fn decode_digests(
+        &self,
+        bytes: &[u8],
+        repair_header: Option<&[u8]>,
+    ) -> Result<MembershipRecordDigests, MembershipVersionStateStoreError> {
+        let envelope: PersistedRecordDigests = match serde_json::from_slice(bytes) {
+            Ok(envelope) => envelope,
+            // Only a writer may recover an interrupted payload. Never infer
+            // ownership from an empty file or a partial identity.
+            Err(error) if error.is_eof() && repair_header.is_some_and(|h| bytes.starts_with(h)) => {
+                return Ok(MembershipRecordDigests::default());
+            }
+            Err(_) => return Err(MembershipVersionStateStoreError::Corrupt),
+        };
+        if envelope.schema_version != MEMBERSHIP_VERSION_STATE_SCHEMA_VERSION
+            || envelope.deployment_id != self.identity.deployment_id
+            || envelope.deployment_incarnation != self.identity.deployment_incarnation
+            || envelope.node_id != self.identity.node_id
+            || envelope.digests.records.len() > MAX_AUTHORIZED_NODES
+        {
+            return Err(MembershipVersionStateStoreError::IdentityMismatch);
+        }
+        Ok(envelope.digests)
+    }
+
+    fn rewrite_digests(
+        &self,
+        mut file: File,
+        bytes: &[u8],
+        header_len: usize,
+        access: FileAccess,
+    ) -> Result<(), MembershipVersionStateStoreError> {
+        use MembershipVersionStateStoreError as Error;
+
+        let still_here = |file: &File| {
+            let opened = Observed::file(file).map_err(|_| Error::Io)?;
+            #[cfg(unix)]
+            let links = {
+                use std::os::unix::fs::MetadataExt;
+                opened.nlink()
+            };
+            #[cfg(windows)]
+            let links = winapi_util::file::information(file)
+                .map_err(|_| Error::Io)?
+                .number_of_links();
+            #[cfg(any(unix, windows))]
+            match links {
+                1 => {}
+                2 if self.has_creation_link(file, &opened)? => {}
+                _ => return Err(Error::PathChanged),
+            }
+            let current = Observed::path_no_follow(&self.path).map_err(|_| Error::PathChanged)?;
+            if !same_file_metadata(&opened, &current) {
+                return Err(Error::PathChanged);
+            }
+            access.validate(&current)
+        };
+        still_here(&file)?;
+        truncate_digest_payload(&mut file, header_len)?;
+        file.write_all(&bytes[header_len..])
+            .map_err(|_| Error::Io)?;
+        file.sync_all().map_err(|_| Error::DurableSync)?;
+        still_here(&file)
+    }
+
+    // A crash after publishing the first hard link can leave both names
+    // for the same file. Require the writer's independent publication
+    // witness as well as its exact temporary name and file identity. Never
+    // unlink names discovered during recovery: they may have been exchanged.
+    #[cfg(any(unix, windows))]
+    fn has_creation_link(
+        &self,
+        file: &File,
+        opened: &Observed,
+    ) -> Result<bool, MembershipVersionStateStoreError> {
+        use MembershipVersionStateStoreError as Error;
+
+        let parent = parent_directory(&self.path);
+        ensure_parent_directory(parent)?;
+        for entry in fs::read_dir(parent).map_err(|_| Error::Io)? {
+            let entry = entry.map_err(|_| Error::Io)?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some((_, suffix)) = name.rsplit_once(".tmp-") else {
+                continue;
+            };
+            let Ok(id) = uuid::Uuid::try_parse(suffix) else {
+                continue;
+            };
+            if id.get_version_num() != 4
+                || id.get_variant() != uuid::Variant::RFC4122
+                || self.temporary_name(id)? != name
+            {
+                continue;
+            }
+            let alias = Observed::path_no_follow(&entry.path()).map_err(|_| Error::PathChanged)?;
+            if alias.is_file() && same_file_metadata(opened, &alias) {
+                let (path, expected) = publication_witness(&entry.path(), file)?;
+                return Ok(publication_witness_matches(&path, &expected));
+            }
+        }
+        Ok(false)
+    }
+
     fn validate_envelope(
         &self,
         envelope: &PersistedMembershipVersionState,
@@ -392,7 +729,11 @@ impl MembershipFenceFile {
         validate_state(&envelope.state)
     }
 
-    fn create_initial(&self, bytes: &[u8]) -> Result<(), MembershipVersionStateStoreError> {
+    fn create_initial(
+        &self,
+        bytes: &[u8],
+        kind: InitialFile,
+    ) -> Result<(), MembershipVersionStateStoreError> {
         let parent = parent_directory(&self.path);
         let parent_metadata = ensure_parent_directory(parent)?;
         match fs::symlink_metadata(&self.path) {
@@ -407,16 +748,42 @@ impl MembershipFenceFile {
         }
 
         let mut timing = SaveTiming::default();
-        let temp = self.write_temporary(bytes, &mut timing)?;
-        let result = match fs::hard_link(&temp, &self.path) {
-            Ok(()) => sync_parent_directory(parent, &parent_metadata),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                Err(MembershipVersionStateStoreError::AlreadyExists)
-            }
-            Err(_) => Err(MembershipVersionStateStoreError::Io),
+        let (temp, file) = self.write_temporary(bytes, &mut timing)?;
+        let witness = match kind {
+            InitialFile::Fence => None,
+            InitialFile::Digests => match record_publication(&temp, &file, &parent_metadata) {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    drop(file);
+                    let _ = fs::remove_file(&temp);
+                    return Err(error);
+                }
+            },
         };
-        let _ = fs::remove_file(&temp);
-        result
+        drop(file);
+        // A hard link publishes the complete file without replacing a
+        // destination that appeared since the check. Keep the witness until
+        // the temporary name is durably gone, including across a crash.
+        let result = fs::hard_link(&temp, &self.path);
+        let removed = fs::remove_file(&temp).is_ok();
+        if let Err(error) = result {
+            if let Some(path) = witness {
+                let _ = fs::remove_file(path);
+            }
+            return Err(if error.kind() == io::ErrorKind::AlreadyExists {
+                MembershipVersionStateStoreError::AlreadyExists
+            } else {
+                MembershipVersionStateStoreError::Io
+            });
+        }
+        sync_parent_directory(parent, &parent_metadata)?;
+        if let Some(path) = witness
+            && removed
+            && fs::remove_file(path).is_ok()
+        {
+            sync_parent_directory(parent, &parent_metadata)?;
+        }
+        Ok(())
     }
 
     fn replace_atomically(
@@ -426,7 +793,7 @@ impl MembershipFenceFile {
     ) -> Result<(), MembershipVersionStateStoreError> {
         let parent = parent_directory(&self.path);
         let parent_metadata = ensure_parent_directory(parent)?;
-        let temp = self.write_temporary(bytes, timing)?;
+        let (temp, _) = self.write_temporary(bytes, timing)?;
         let result = match measure(&mut timing.rename_ms, || fs::rename(&temp, &self.path)) {
             Ok(()) => measure(&mut timing.parent_sync_ms, || {
                 sync_parent_directory(parent, &parent_metadata)
@@ -439,22 +806,24 @@ impl MembershipFenceFile {
         result
     }
 
+    fn temporary_name(&self, id: uuid::Uuid) -> Result<String, MembershipVersionStateStoreError> {
+        let name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(MembershipVersionStateStoreError::InvalidPath)?;
+        Ok(format!(".{name}.tmp-{}", id.simple()))
+    }
+
     fn write_temporary(
         &self,
         bytes: &[u8],
         timing: &mut SaveTiming,
-    ) -> Result<PathBuf, MembershipVersionStateStoreError> {
+    ) -> Result<(PathBuf, File), MembershipVersionStateStoreError> {
         let parent = parent_directory(&self.path);
         let _parent_metadata = ensure_parent_directory(parent)?;
         for _ in 0..MAX_TEMP_FILE_ATTEMPTS {
-            let temp_name = format!(
-                ".{}.tmp-{}",
-                self.path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or(MembershipVersionStateStoreError::InvalidPath)?,
-                uuid::Uuid::new_v4().simple()
-            );
+            let temp_name = self.temporary_name(uuid::Uuid::new_v4())?;
             let temp = parent.join(temp_name);
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
@@ -480,15 +849,144 @@ impl MembershipFenceFile {
                     measure(&mut timing.file_sync_ms, || file.sync_all())
                         .map_err(|_| MembershipVersionStateStoreError::DurableSync)
                 });
-            drop(file);
             if let Err(error) = result {
+                drop(file);
                 let _ = fs::remove_file(&temp);
                 return Err(error);
             }
-            return Ok(temp);
+            return Ok((temp, file));
         }
         Err(MembershipVersionStateStoreError::Io)
     }
+}
+
+enum InitialFile {
+    Fence,
+    Digests,
+}
+
+// The link's name and file identity alone cannot distinguish an interrupted
+// publication from a later hard link. Record both while we own the newly
+// created file, before we can publish it. The witness is an independent
+// private file. The sidecar and primary formats stay unchanged.
+#[cfg(any(unix, windows))]
+fn publication_witness(
+    temp: &Path,
+    file: &File,
+) -> Result<(PathBuf, Vec<u8>), MembershipVersionStateStoreError> {
+    use MembershipVersionStateStoreError as Error;
+
+    let name = temp
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(Error::InvalidPath)?;
+    let (stem, id) = name.rsplit_once(".tmp-").ok_or(Error::InvalidPath)?;
+    let path = temp.with_file_name(format!("{stem}.pub-{id}"));
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::fs::MetadataExt;
+        // The same volume can have a different st_dev on a replacement
+        // instance. Only the inode and exact name persist within it. Live
+        // alias and path comparisons still require both device and inode.
+        let inode = file.metadata().map_err(|_| Error::Io)?.ino();
+        format!("membership-records-v2 {inode} {name}\n")
+    };
+    #[cfg(windows)]
+    let bytes = {
+        let info = winapi_util::file::information(file).map_err(|_| Error::Io)?;
+        format!(
+            "membership-records-v1 {} {} {name}\n",
+            info.volume_serial_number(),
+            info.file_index()
+        )
+    };
+    Ok((path, bytes.into_bytes()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn publication_witness(
+    _temp: &Path,
+    _file: &File,
+) -> Result<(PathBuf, Vec<u8>), MembershipVersionStateStoreError> {
+    Err(MembershipVersionStateStoreError::Io)
+}
+
+fn private_publication_file(file: &File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().is_ok_and(|metadata| {
+            metadata.nlink() == 1 && metadata.mode() & 0o7777 == MEMBERSHIP_VERSION_STATE_FILE_MODE
+        })
+    }
+    #[cfg(windows)]
+    {
+        winapi_util::file::information(file).is_ok_and(|info| info.number_of_links() == 1)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        false
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn publication_witness_matches(path: &Path, expected: &[u8]) -> bool {
+    let Ok(file) = open_checked_file(path, FileAccess::Read) else {
+        return false;
+    };
+    if !private_publication_file(&file) {
+        return false;
+    }
+    let Ok(bytes) = read_bounded(&file) else {
+        return false;
+    };
+    // Older Unix witnesses included the device number. Require its original
+    // decimal encoding but compare only the exact inode and name suffix.
+    #[cfg(unix)]
+    if let Ok(text) = std::str::from_utf8(&bytes)
+        && let Some(fields) = text.strip_prefix("membership-records-v1 ")
+        && let Some((device, rest)) = fields.split_once(' ')
+    {
+        return device
+            .parse::<u64>()
+            .is_ok_and(|value| value.to_string() == device)
+            && expected.strip_prefix(b"membership-records-v2 ") == Some(rest.as_bytes());
+    }
+    bytes == expected
+}
+
+fn record_publication(
+    temp: &Path,
+    file: &File,
+    parent: &Observed,
+) -> Result<PathBuf, MembershipVersionStateStoreError> {
+    use MembershipVersionStateStoreError as Error;
+
+    let (path, bytes) = publication_witness(temp, file)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(MEMBERSHIP_VERSION_STATE_FILE_MODE);
+    }
+    let mut witness = options.open(&path).map_err(|_| Error::Io)?;
+    let result = if private_publication_file(file) && private_publication_file(&witness) {
+        witness
+            .write_all(&bytes)
+            .map_err(|_| Error::Io)
+            .and_then(|()| witness.sync_all().map_err(|_| Error::DurableSync))
+            .and_then(|()| sync_parent_directory(parent_directory(temp), parent))
+    } else {
+        Err(Error::PathChanged)
+    };
+    drop(witness);
+    if let Err(error) = result {
+        let _ = fs::remove_file(&path);
+        return Err(error);
+    }
+    Ok(path)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -499,6 +997,44 @@ struct PersistedMembershipVersionState {
     deployment_incarnation: String,
     node_id: String,
     state: MembershipVersionState,
+}
+
+/// The file beside it, for the same relay of the same deployment.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedRecordDigests {
+    schema_version: u16,
+    deployment_id: String,
+    deployment_incarnation: String,
+    node_id: String,
+    digests: MembershipRecordDigests,
+}
+
+// Only inspect freshly encoded bytes. The schema and all identity fields
+// precede this key. Quotes inside a JSON string are escaped.
+fn digest_header(encoded: &[u8]) -> Result<&[u8], MembershipVersionStateStoreError> {
+    const KEY: &[u8] = br#","digests":"#;
+    let start = encoded
+        .windows(KEY.len())
+        .position(|window| window == KEY)
+        .ok_or(MembershipVersionStateStoreError::Serialization)?;
+    Ok(&encoded[..start + KEY.len()])
+}
+
+// Truncate only the payload on the validated handle. Sync before appending
+// so an interrupted update leaves a recognizable owner and cannot combine
+// a new record with the old suffix.
+fn truncate_digest_payload(
+    file: &mut File,
+    header_len: usize,
+) -> Result<(), MembershipVersionStateStoreError> {
+    use MembershipVersionStateStoreError as Error;
+
+    let offset = header_len as u64;
+    file.seek(io::SeekFrom::Start(offset))
+        .map_err(|_| Error::Io)?;
+    file.set_len(offset).map_err(|_| Error::Io)?;
+    file.sync_all().map_err(|_| Error::DurableSync)
 }
 
 impl PersistedMembershipVersionState {
@@ -609,7 +1145,42 @@ fn decode_envelope(
     Ok(envelope)
 }
 
+#[derive(Clone, Copy)]
+enum FileAccess {
+    Read,
+    Write,
+    ProbeRetirement,
+    Retire,
+}
+
+impl FileAccess {
+    fn writable(self) -> bool {
+        matches!(self, Self::Write | Self::Retire)
+    }
+
+    fn validate(self, metadata: &Metadata) -> Result<(), MembershipVersionStateStoreError> {
+        match validate_file_metadata(metadata) {
+            // A chmod must not hide a previous generation until its mode is
+            // restored. Only identification and clearing of an owned sidecar
+            // may proceed. Neither changes its mode nor admits any records.
+            Err(MembershipVersionStateStoreError::InsecurePermissions)
+                if matches!(self, Self::ProbeRetirement | Self::Retire) =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+}
+
 fn read_bounded_file(path: &Path) -> Result<Vec<u8>, MembershipVersionStateStoreError> {
+    read_bounded(&open_checked_file(path, FileAccess::Read)?)
+}
+
+fn open_checked_file(
+    path: &Path,
+    access: FileAccess,
+) -> Result<File, MembershipVersionStateStoreError> {
     let parent = parent_directory(path);
     let parent_metadata = ensure_parent_directory(parent)?;
     let path_metadata = Observed::path_no_follow(path).map_err(|error| {
@@ -619,8 +1190,8 @@ fn read_bounded_file(path: &Path) -> Result<Vec<u8>, MembershipVersionStateStore
             MembershipVersionStateStoreError::Io
         }
     })?;
-    validate_file_metadata(&path_metadata)?;
-    let file = open_readonly_nofollow(path).map_err(|error| {
+    access.validate(&path_metadata)?;
+    let file = open_nofollow(path, access.writable()).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             MembershipVersionStateStoreError::Missing
         } else {
@@ -629,7 +1200,7 @@ fn read_bounded_file(path: &Path) -> Result<Vec<u8>, MembershipVersionStateStore
     })?;
     let opened_metadata =
         Observed::file(&file).map_err(|_| MembershipVersionStateStoreError::Io)?;
-    validate_file_metadata(&opened_metadata)?;
+    access.validate(&opened_metadata)?;
     if !same_file_metadata(&path_metadata, &opened_metadata) {
         return Err(MembershipVersionStateStoreError::PathChanged);
     }
@@ -650,6 +1221,10 @@ fn read_bounded_file(path: &Path) -> Result<Vec<u8>, MembershipVersionStateStore
     if !same_file_metadata(&parent_metadata, &current_parent_metadata) {
         return Err(MembershipVersionStateStoreError::PathChanged);
     }
+    Ok(file)
+}
+
+fn read_bounded(file: &File) -> Result<Vec<u8>, MembershipVersionStateStoreError> {
     let mut bytes = Vec::with_capacity(MAX_MEMBERSHIP_VERSION_STATE_BYTES.min(4096));
     let mut bounded = file.take((MAX_MEMBERSHIP_VERSION_STATE_BYTES + 1) as u64);
     bounded
@@ -664,19 +1239,15 @@ fn read_bounded_file(path: &Path) -> Result<Vec<u8>, MembershipVersionStateStore
     Ok(bytes)
 }
 
-fn open_readonly_nofollow(path: &Path) -> io::Result<File> {
+fn open_nofollow(path: &Path, writable: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(writable);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut options = OpenOptions::new();
-        options.read(true);
         options.custom_flags(libc::O_NOFOLLOW);
-        options.open(path)
     }
-    #[cfg(not(unix))]
-    {
-        File::open(path)
-    }
+    options.open(path)
 }
 
 fn lock_path(path: &Path) -> Result<PathBuf, MembershipVersionStateStoreError> {
@@ -840,7 +1411,7 @@ fn sync_parent_directory(
     #[cfg(unix)]
     {
         let directory =
-            open_readonly_nofollow(path).map_err(|_| MembershipVersionStateStoreError::Io)?;
+            open_nofollow(path, false).map_err(|_| MembershipVersionStateStoreError::Io)?;
         let opened =
             Observed::file(&directory).map_err(|_| MembershipVersionStateStoreError::Io)?;
         if !same_file_metadata(expected, &opened) {
@@ -914,6 +1485,610 @@ mod tests {
                 .map(|(node_id, version)| ((*node_id).to_owned(), *version))
                 .collect(),
         }
+    }
+
+    fn digests(version: u64) -> MembershipRecordDigests {
+        let digest = tunnel_cluster::membership::MembershipRecordDigest {
+            version,
+            sha256: [7; 32],
+        };
+        MembershipRecordDigests {
+            records: [("relay-b".to_owned(), digest)].into(),
+        }
+    }
+
+    #[test]
+    fn rebootstrap_without_digest_writes_retires_the_previous_record_at_the_same_version() {
+        let directory = TestDirectory::new();
+        let path = directory.state_path();
+        let previous = MembershipVersionStateStore::bootstrap(&path, identity()).expect("original");
+        let fences = state(1, &[("relay-b", 2)]);
+        previous.save(&fences).expect("record A");
+        // Seed the rolling writer's exact file even in a default build.
+        previous.file.save_digests(&digests(2)).expect("digest A");
+        assert_eq!(previous.file.load_digests().expect("read A"), digests(2));
+        drop(previous);
+        fs::remove_file(&path).expect("retire original fences");
+
+        let fresh = MembershipVersionStateStore::bootstrap(&path, identity()).expect("fresh");
+        fresh.save(&fences).expect("record B at the same version");
+        drop(fresh);
+        let restarted = MembershipVersionStateStore::open(&path, identity()).expect("restart");
+        assert_eq!(restarted.load().expect("fences"), fences);
+        assert_eq!(
+            restarted.file.load_digests().expect("retired"),
+            MembershipRecordDigests::default()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retirement_survives_temporarily_broad_sidecar_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = TestDirectory::new();
+        let path = directory.state_path();
+        let previous = MembershipVersionStateStore::bootstrap(&path, identity()).expect("original");
+        let fences = state(1, &[("relay-b", 2)]);
+        previous.save(&fences).expect("record A");
+        previous.file.save_digests(&digests(2)).expect("digest A");
+        let sibling = previous.file.beside().expect("sibling").path;
+        fs::set_permissions(&sibling, fs::Permissions::from_mode(0o644)).expect("broaden");
+        assert_eq!(
+            previous.file.load_digests(),
+            Err(MembershipVersionStateStoreError::InsecurePermissions)
+        );
+        assert_eq!(
+            previous.file.save_digests(&digests(3)),
+            Err(MembershipVersionStateStoreError::InsecurePermissions)
+        );
+        drop(previous);
+        fs::remove_file(&path).expect("retire original fences");
+        let fresh = MembershipVersionStateStore::bootstrap(&path, identity()).expect("fresh");
+        fresh.save(&fences).expect("record B at the same version");
+        drop(fresh);
+
+        let mode = fs::metadata(&sibling)
+            .expect("sibling")
+            .permissions()
+            .mode();
+        assert_eq!(mode & FILE_MODE_MASK, 0o644);
+        fs::set_permissions(&sibling, fs::Permissions::from_mode(0o600)).expect("restore");
+        let restarted = MembershipVersionStateStore::open(&path, identity()).expect("restart");
+        assert_eq!(restarted.load().expect("fences"), fences);
+        assert_eq!(
+            restarted.file.load_digests().expect("retired"),
+            MembershipRecordDigests::default()
+        );
+    }
+
+    #[test]
+    fn interrupted_digest_payload_can_be_refreshed_or_retired() {
+        let directory = TestDirectory::new();
+        let primary = MembershipFenceFile {
+            path: directory.state_path(),
+            identity: identity(),
+        };
+        primary.save_digests(&digests(2)).expect("seed");
+        let sibling = primary.beside().expect("sibling");
+        let original = fs::read(&sibling.path).expect("original");
+        let header = digest_header(&original).expect("header");
+        let interrupt = |cut| {
+            let (mut file, _) = sibling
+                .open_digests(FileAccess::Write, Some(header))
+                .expect("validated");
+            truncate_digest_payload(&mut file, header.len()).expect("sync truncation");
+            file.write_all(&original[header.len()..cut])
+                .expect("short write");
+            file.sync_all().expect("sync prefix");
+            drop(file);
+            assert_eq!(
+                fs::read(&sibling.path).expect("interrupted"),
+                &original[..cut]
+            );
+        };
+        for cut in [header.len(), header.len() + 5, original.len() - 1] {
+            interrupt(cut);
+            assert_eq!(
+                primary.load_digests(),
+                Err(MembershipVersionStateStoreError::Corrupt)
+            );
+            primary.save_digests(&digests(3)).expect("repair on save");
+            assert_eq!(primary.load_digests().expect("refreshed"), digests(3));
+        }
+
+        interrupt(header.len());
+        let fresh =
+            MembershipVersionStateStore::bootstrap(&primary.path, identity()).expect("fresh");
+        assert_eq!(
+            fresh.file.load_digests().expect("repaired on bootstrap"),
+            MembershipRecordDigests::default()
+        );
+    }
+
+    #[test]
+    fn oversized_digest_map_never_displaces_a_readable_sidecar() {
+        let directory = TestDirectory::new();
+        let store = MembershipVersionStateStore::bootstrap(directory.state_path(), identity())
+            .expect("bootstrap");
+        let mut maximum = MembershipRecordDigests::default();
+        for index in 0..MAX_AUTHORIZED_NODES {
+            maximum.records.insert(
+                format!("relay-{index}"),
+                tunnel_cluster::membership::MembershipRecordDigest {
+                    version: 2,
+                    sha256: [7; 32],
+                },
+            );
+        }
+        store.file.save_digests(&maximum).expect("exact maximum");
+        let mut too_many = maximum.clone();
+        too_many.records.extend(digests(3).records);
+        assert_eq!(
+            store.file.save_digests(&too_many),
+            Err(MembershipVersionStateStoreError::InvalidState)
+        );
+        store.save_record_digests(too_many);
+        let primary = store.file.clone();
+        drop(store);
+        assert_eq!(primary.load_digests().expect("preserved"), maximum);
+    }
+
+    #[test]
+    fn digest_operations_preserve_another_fence_even_after_its_owner_drops() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("state");
+        let sibling = directory.0.join("state.records");
+        let other = MembershipVersionStateStore::bootstrap(&sibling, identity()).expect("other");
+        other
+            .save(&state(1, &[("relay-b", 2)]))
+            .expect("save other");
+        let original = fs::read(&sibling).expect("other bytes");
+        let file = MembershipFenceFile {
+            path: path.clone(),
+            identity: identity(),
+        };
+        let check = |error| {
+            let bootstrap = MembershipVersionStateStore::bootstrap(&path, identity());
+            if crate::relay_beacon::ROLLING_UPDATE {
+                assert_eq!(bootstrap.expect_err("collision"), error);
+                assert!(!path.exists());
+            } else {
+                let store = bootstrap.expect("an independent default store");
+                store.save(&state(3, &[("relay-c", 3)])).expect("save");
+                drop(store);
+                fs::remove_file(&path).expect("reset primary");
+            }
+            assert_eq!(file.save_digests(&digests(3)), Err(error));
+            assert_eq!(fs::read(&sibling).expect("preserved"), original);
+        };
+        check(MembershipVersionStateStoreError::Busy);
+        drop(other);
+        check(MembershipVersionStateStoreError::Corrupt);
+    }
+
+    #[test]
+    fn digest_operations_preserve_foreign_and_damaged_sidecars() {
+        let directory = TestDirectory::new();
+        let file = MembershipFenceFile {
+            path: directory.state_path(),
+            identity: identity(),
+        };
+        let mut foreign = file.clone();
+        foreign.identity.node_id = "relay-z".to_owned();
+        foreign.save_digests(&digests(2)).expect("foreign");
+        let path = file.beside().expect("sibling").path;
+        let other = fs::read(&path).expect("foreign bytes");
+        let owned = file.encode_digests(&digests(2)).expect("owner");
+        let header = digest_header(&owned).expect("header");
+        for bytes in [
+            digest_header(&other).expect("foreign header").to_vec(),
+            other,
+            Vec::new(),
+            header[..header.len() - 1].to_vec(),
+            [header, b"unrelated"].concat(),
+            b"unrelated".to_vec(),
+        ] {
+            fs::write(&path, &bytes).expect("fixture");
+            let retired = file.retire_digests();
+            assert_eq!(retired.is_err(), crate::relay_beacon::ROLLING_UPDATE);
+            assert!(file.save_digests(&digests(3)).is_err());
+            assert_eq!(fs::read(&path).expect("preserved"), bytes);
+        }
+    }
+
+    #[cfg(not(feature = "rolling-update"))]
+    #[test]
+    fn default_bootstrap_leaves_unrelated_sibling_and_its_lock_name_alone() {
+        let directory = TestDirectory::new();
+        let path = directory.state_path();
+        let sibling = directory.0.join("membership-state.json.records");
+        let lock = lock_path(&sibling).expect("lock name");
+        fs::write(&sibling, b"unrelated").expect("fixture");
+        #[cfg(unix)]
+        let _held = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sibling, fs::Permissions::from_mode(0o644)).expect("unrelated");
+            let held = File::open(&sibling).expect("open fixture");
+            held.try_lock().expect("lock fixture");
+            held
+        };
+        let store = MembershipVersionStateStore::bootstrap(&path, identity()).expect("bootstrap");
+        store.save_record_digests(digests(2));
+        drop(store);
+        assert_eq!(fs::read(&sibling).expect("preserved"), b"unrelated");
+        assert!(!lock.exists());
+    }
+
+    #[test]
+    fn a_swapped_sibling_is_never_the_target_of_a_validated_update() {
+        let directory = TestDirectory::new();
+        let primary = MembershipFenceFile {
+            path: directory.state_path(),
+            identity: identity(),
+        };
+        primary.save_digests(&digests(2)).expect("seed");
+        let beside = primary.beside().expect("sibling");
+        for (access, digests) in [
+            (FileAccess::Write, digests(3)),
+            (FileAccess::Retire, MembershipRecordDigests::default()),
+        ] {
+            let update = primary.encode_digests(&digests).expect("update");
+            let header = digest_header(&update).expect("header");
+            let (file, _) = beside
+                .open_digests(access, Some(header))
+                .expect("validated");
+            assert_eq!(
+                primary.load_digests(),
+                Err(MembershipVersionStateStoreError::Busy)
+            );
+            let original = directory.0.join("original");
+            fs::rename(&beside.path, &original).expect("move checked file");
+            fs::write(&beside.path, b"replacement").expect("replace name");
+            assert_eq!(
+                beside.rewrite_digests(file, &update, header.len(), access),
+                Err(MembershipVersionStateStoreError::PathChanged)
+            );
+            assert_eq!(fs::read(&beside.path).expect("preserved"), b"replacement");
+            fs::remove_file(&beside.path).expect("remove fixture");
+            fs::rename(&original, &beside.path).expect("restore");
+        }
+        assert_eq!(primary.load_digests().expect("initial"), digests(2));
+        primary.save_digests(&digests(3)).expect("update");
+        assert_eq!(primary.load_digests().expect("updated"), digests(3));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_clean_digest_publication_leaves_no_witness_or_temporary_name() {
+        let directory = TestDirectory::new();
+        let primary = MembershipFenceFile {
+            path: directory.state_path(),
+            identity: identity(),
+        };
+        primary.save_digests(&digests(2)).expect("publish");
+        let sibling = primary.beside().expect("sibling");
+        let lock = lock_path(&sibling.path).expect("lock");
+        assert_eq!(
+            fs::read(&sibling.path).expect("read"),
+            primary
+                .encode_digests(&digests(2))
+                .expect("unchanged format")
+        );
+        for entry in fs::read_dir(&directory.0).expect("directory") {
+            let path = entry.expect("entry").path();
+            assert!(path == sibling.path || path == lock);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(&path).expect("metadata").permissions().mode() & 0o7777,
+                    0o600
+                );
+            }
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn interrupted_first_digest_link_allows_refresh_and_retirement() {
+        let directory = TestDirectory::new();
+        let primary = MembershipFenceFile {
+            path: directory.state_path(),
+            identity: identity(),
+        };
+        let beside = primary.beside().expect("sibling");
+        let parent = ensure_parent_directory(&directory.0).expect("private parent");
+        let bytes = primary.encode_digests(&digests(2)).expect("original");
+        let (temp, file) = beside
+            .write_temporary(&bytes, &mut SaveTiming::default())
+            .expect("temporary");
+        let witness = record_publication(&temp, &file, &parent).expect("record publication");
+        drop(file);
+        #[cfg(unix)]
+        for path in [&temp, &witness] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(path).expect("metadata").permissions().mode() & 0o7777,
+                0o600
+            );
+        }
+        assert!(witness.exists());
+        fs::hard_link(&temp, &beside.path).expect("publish");
+        sync_parent_directory(&directory.0, &parent).expect("sync both names");
+        // Simulate a stop before the writer removes its temporary name.
+        assert_eq!(primary.load_digests().expect("initial"), digests(2));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for mode in [0o644, 0o700] {
+                fs::set_permissions(&witness, fs::Permissions::from_mode(mode))
+                    .expect("alter witness");
+                assert_eq!(
+                    primary.retire_digests(),
+                    Err(MembershipVersionStateStoreError::PathChanged)
+                );
+                assert_eq!(fs::read(&temp).expect("preserved"), bytes);
+            }
+            fs::set_permissions(&witness, fs::Permissions::from_mode(0o600))
+                .expect("restore witness");
+        }
+        let foreign = directory.0.join("also-used");
+        fs::hard_link(&beside.path, &foreign).expect("third name");
+        assert_eq!(
+            primary.save_digests(&digests(3)),
+            Err(MembershipVersionStateStoreError::PathChanged)
+        );
+        assert_eq!(
+            primary.retire_digests(),
+            Err(MembershipVersionStateStoreError::PathChanged)
+        );
+        assert_eq!(fs::read(&foreign).expect("preserved"), bytes);
+        fs::remove_file(foreign).expect("restore interrupted creation");
+
+        primary.save_digests(&digests(3)).expect("refresh");
+        assert_eq!(primary.load_digests().expect("updated"), digests(3));
+        let fresh =
+            MembershipVersionStateStore::bootstrap(&primary.path, identity()).expect("retire");
+        assert_eq!(
+            fresh.file.load_digests().expect("empty"),
+            MembershipRecordDigests::default()
+        );
+        assert_eq!(
+            fs::read(&temp).expect("temporary"),
+            fs::read(&beside.path).expect("retired")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_digest_publication_survives_a_change_of_device_number() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = TestDirectory::new();
+        let primary = MembershipFenceFile {
+            path: directory.state_path(),
+            identity: identity(),
+        };
+        let sibling = primary.beside().expect("sibling");
+        let parent = ensure_parent_directory(&directory.0).expect("private parent");
+        let bytes = primary.encode_digests(&digests(2)).expect("original");
+        let (temp, file) = sibling
+            .write_temporary(&bytes, &mut SaveTiming::default())
+            .expect("temporary");
+        let witness = record_publication(&temp, &file, &parent).expect("record publication");
+        let info = file.metadata().expect("metadata");
+        drop(file);
+        let name = temp.file_name().expect("name").to_str().expect("UTF-8");
+        assert_eq!(
+            fs::read_to_string(&witness).expect("read witness"),
+            format!("membership-records-v2 {} {name}\n", info.ino())
+        );
+        fs::hard_link(&temp, &sibling.path).expect("publish");
+        sync_parent_directory(&directory.0, &parent).expect("sync both names");
+
+        // Simulate a v1 writer on a previous attachment of this volume.
+        let previous_device = info.dev() ^ 1;
+        let previous = |inode| format!("membership-records-v1 {previous_device} {inode} {name}\n");
+        for invalid in [
+            previous(info.ino() ^ 1),
+            format!(
+                "membership-records-v1 +{previous_device} {} {name}\n",
+                info.ino()
+            ),
+        ] {
+            fs::write(&witness, invalid).expect("wrong inode or malformed device");
+            assert_eq!(
+                primary.retire_digests(),
+                Err(MembershipVersionStateStoreError::PathChanged)
+            );
+            assert_eq!(fs::read(&temp).expect("preserved"), bytes);
+        }
+
+        fs::write(&witness, previous(info.ino())).expect("same inode on previous device");
+        primary.save_digests(&digests(3)).expect("refresh");
+        assert_eq!(primary.load_digests().expect("updated"), digests(3));
+        primary.retire_digests().expect("retire");
+        assert_eq!(
+            primary.load_digests().expect("empty"),
+            MembershipRecordDigests::default()
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn publication_witness_must_belong_to_the_file_and_temporary_name() {
+        let directory = TestDirectory::new();
+        let primary = MembershipFenceFile {
+            path: directory.state_path(),
+            identity: identity(),
+        };
+        primary.save_digests(&digests(2)).expect("seed");
+        let sibling = primary.beside().expect("sibling");
+        let bytes = fs::read(&sibling.path).expect("original");
+        let parent = ensure_parent_directory(&directory.0).expect("private parent");
+        let (temp, file) = sibling
+            .write_temporary(&bytes, &mut SaveTiming::default())
+            .expect("decoy");
+        let (occupied, _) = publication_witness(&temp, &file).expect("witness path");
+        fs::write(&occupied, b"unrelated").expect("collision");
+        assert!(record_publication(&temp, &file, &parent).is_err());
+        assert_eq!(fs::read(&occupied).expect("preserved"), b"unrelated");
+        fs::remove_file(occupied).expect("remove fixture");
+        let witness = record_publication(&temp, &file, &parent).expect("separate file's witness");
+        drop(file);
+        fs::remove_file(&temp).expect("remove decoy");
+        fs::hard_link(&sibling.path, &temp).expect("same name, different file");
+        assert_eq!(
+            primary.save_digests(&digests(3)),
+            Err(MembershipVersionStateStoreError::PathChanged)
+        );
+        assert_eq!(
+            primary.retire_digests(),
+            Err(MembershipVersionStateStoreError::PathChanged)
+        );
+        assert_eq!(fs::read(&temp).expect("preserved"), bytes);
+        assert!(witness.exists());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn shared_digest_inode_is_neither_retired_nor_rewritten() {
+        let directory = TestDirectory::new();
+        let primary = MembershipFenceFile {
+            path: directory.state_path(),
+            identity: identity(),
+        };
+        primary.save_digests(&digests(2)).expect("seed");
+        let sibling = primary.beside().expect("sibling");
+        let bytes = fs::read(&sibling.path).expect("original");
+        // A real temporary with identical bytes cannot explain a separate,
+        // exactly named UUIDv4 alias that was never published by the writer.
+        let (decoy, _) = sibling
+            .write_temporary(&bytes, &mut SaveTiming::default())
+            .expect("decoy");
+        #[cfg(unix)]
+        {
+            let symlink = sibling
+                .temporary_name(uuid::Uuid::new_v4())
+                .expect("symlink name");
+            std::os::unix::fs::symlink(&sibling.path, directory.0.join(symlink)).expect("symlink");
+        }
+        let alias = directory.0.join(
+            sibling
+                .temporary_name(uuid::Uuid::new_v4())
+                .expect("lookalike"),
+        );
+        fs::hard_link(&sibling.path, &alias).expect("link");
+        assert_eq!(
+            primary.retire_digests(),
+            Err(MembershipVersionStateStoreError::PathChanged)
+        );
+        assert_eq!(
+            primary.save_digests(&digests(3)),
+            Err(MembershipVersionStateStoreError::PathChanged)
+        );
+        assert_eq!(primary.load_digests().expect("preserved"), digests(2));
+        assert_eq!(fs::read(alias).expect("alias"), bytes);
+        assert_eq!(fs::read(decoy).expect("decoy"), bytes);
+    }
+
+    #[cfg(feature = "rolling-update")]
+    #[test]
+    fn last_drop_drains_digests_before_immediate_reopen_and_bootstrap() {
+        let directory = TestDirectory::new();
+        let path = directory.state_path();
+        let store = MembershipVersionStateStore::bootstrap(&path, identity()).expect("bootstrap");
+        let last = store.clone();
+        drop(store);
+        last.save(&state(1, &[("relay-b", 3)])).expect("fences");
+        last.save_record_digests(digests(3));
+        drop(last);
+
+        // No polling or retry: disposal must finish the write and release the lock.
+        let reopened = MembershipVersionStateStore::open(&path, identity()).expect("reopen");
+        assert_eq!(reopened.load_record_digests(), digests(3));
+        reopened
+            .save(&state(2, &[("relay-b", 4)]))
+            .expect("advance");
+        reopened.save_record_digests(digests(4));
+        drop(reopened);
+        fs::remove_file(&path).expect("retire fences");
+        let fresh = MembershipVersionStateStore::bootstrap(&path, identity()).expect("fresh");
+        assert_eq!(
+            fresh.file.load_digests().expect("retired"),
+            MembershipRecordDigests::default()
+        );
+        assert_eq!(
+            fresh.load_record_digests(),
+            MembershipRecordDigests::default()
+        );
+    }
+
+    /// Task row M7-C261.
+    #[test]
+    #[cfg(feature = "rolling-update")]
+    fn digests_are_kept_beside_fences_that_stay_as_they_were() {
+        let directory = TestDirectory::new();
+        let path = directory.state_path();
+        let store = MembershipVersionStateStore::bootstrap(&path, identity()).expect("bootstrap");
+        assert_eq!(
+            store.load_record_digests(),
+            MembershipRecordDigests::default()
+        );
+        store.save(&state(1, &[("relay-b", 3)])).expect("fences");
+        let fences = fs::read(&path).expect("the file of the fences");
+        store.save_record_digests(digests(3));
+        let saved = || store.load_record_digests() == digests(3);
+        for _ in 0..500 {
+            if saved() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(saved());
+        assert_eq!(fs::read(&path).expect("the same file"), fences);
+
+        let beside = directory.0.join("membership-state.json.records");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&beside).expect("a file").permissions().mode();
+            assert_eq!(mode & 0o777, MEMBERSHIP_VERSION_STATE_FILE_MODE);
+        }
+        // Another relay's, a damaged and a missing file say nothing, and none
+        // of them stops a start.
+        let whole = fs::read_to_string(&beside).expect("digests");
+        for text in [whole.replace("relay-a", "relay-z"), whole[..20].to_owned()] {
+            fs::write(&beside, text).expect("write");
+            assert_eq!(
+                store.load_record_digests(),
+                MembershipRecordDigests::default()
+            );
+        }
+        // They end with the fences that they are of.
+        fs::write(&beside, &whole).expect("write");
+        assert_eq!(store.load_record_digests(), digests(3));
+        drop(store);
+        assert_eq!(
+            MembershipVersionStateStore::bootstrap(&path, identity()).err(),
+            Some(MembershipVersionStateStoreError::AlreadyExists)
+        );
+        assert!(beside.exists());
+        fs::rename(&path, directory.0.join("earlier fences")).expect("rename");
+        let next = MembershipVersionStateStore::bootstrap(&path, identity()).expect("bootstrap");
+        assert_eq!(
+            next.file.load_digests().expect("retired"),
+            MembershipRecordDigests::default()
+        );
+        drop(next);
+        fs::rename(directory.0.join("earlier fences"), &path).expect("rename");
+        let store = MembershipVersionStateStore::open(&path, identity()).expect("open");
+        assert_eq!(
+            store.load_record_digests(),
+            MembershipRecordDigests::default()
+        );
+        assert_eq!(store.load().expect("fences"), state(1, &[("relay-b", 3)]));
     }
 
     #[test]

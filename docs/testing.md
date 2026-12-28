@@ -14,6 +14,279 @@ open. See
 
 Read [the protocol plan](protocol.md) for authoritative connection and rotation rules, [runtime.md](runtime.md) for mTLS/CLI behavior, [cluster.md](cluster.md) for peer trust and ownership, [the filesystem API](filesystem-api.md) and [adapters](filesystem-adapters.md) for filesystem contracts, and [acp.md](acp.md) for agent HTTP transport. [The integrations plan](integrations.md) also covers computer use. Every implementation milestone must update this document to identify which checks actually run and link to their test code or CI job.
 
+## Rolling relay updates
+
+M7-C261 through M7-C269 need tests in both feature modes and real loopback
+processes. Use one dedicated target directory, a private directory for
+logs, and a disposable Redis primary on loopback for the ignored tests and
+harness commands. Set `TEST_REDIS_URL` to that fixture. The `relay_groups`
+example starts its own TLS Redis. Run from the repository root.
+
+### Short rolling controls
+
+Build the standalone programs separately from the harness. This keeps
+the harness's relay test hooks out of the binaries being restarted. Save
+the two default executables before building the opt-in replacements. The
+first control has no saved membership digests. The warm control starts
+with opt-in programs and keeps uploads, downloads and calls active.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
+export CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=2
+work=$(mktemp -d)
+export CARGO_TARGET_DIR="$work/target"
+BIN="$CARGO_TARGET_DIR/debug"
+FIRST="$CARGO_TARGET_DIR/first"
+features=tunnel-relay/rolling-update,tunnel-exit-node/rolling-update
+cargo build --locked -p tunnel-relay -p tunnel-authority --bins
+mkdir "$FIRST"
+cp "$BIN/tunnel-relay" "$BIN/tunnel-authority" "$FIRST/"
+cargo build --locked -p tunnel-relay -p tunnel-exit-node --bins --features "$features"
+cargo build --locked -p tunnel-test-harness --features "fleet,$features" --bin tunnel-test-harness --example relay_groups
+rolling_control() {
+    label=$1
+    shift
+    result=0
+    "$BIN/examples/relay_groups" --binaries "$BIN" --relays 3 --exits 6 --rps 12 \
+        --seconds 6 --between 2 --stop roll --samples "$work/$label.samples" "$@" \
+        >"$work/$label.log" 2>&1 || result=$?
+    printf '%s\n' "$result" >"$work/$label.status"
+    return "$result"
+}
+rolling_control upgrade --first-binaries "$FIRST"
+rolling_control warm --users 1
+```
+
+Keep the exit status and both files for each invocation, including failed
+runs. These two short controls repeat the earlier traffic and timing with
+new binaries. To isolate the effect of the drain and fast reconnect, run
+the following comparisons separately.
+
+### Drain and route recovery
+
+```sh
+rolling_control warm-calls
+rolling_control paced --cluster-settings 'leave_seconds = 20'
+rolling_control paced-users --cluster-settings 'leave_seconds = 20' --users 1
+rolling_control paced-sockets --cluster-settings 'leave_seconds = 20' --users 1 --websockets yes
+```
+
+[The actor regressions](../crates/tunnel-relay/src/actor_leaving_stream_tests.rs)
+drive two overlapping HTTP streams through their FIN, ACK and FORGET proofs.
+Run `cargo test --locked -p tunnel-relay --lib leaving_stream_tests` in both
+feature modes. In the same modes, run the relay library tests matching
+`leaving_peer_writers` and `leaving_waits_for_the_last_forwarded_response_writer`.
+Hold the actor queue full for half the leave window. The idle exit must
+then leave without waiting another half-window. Release the last writer
+one millisecond before, exactly at and one millisecond after the cutoff.
+Only the first may report completion. Also hold one writer indefinitely and
+stall the final peer DATA through FORGET in the loopback case.
+The client and both peer endpoints must finish within the
+original departure window after the last exit leaves. Also run
+`leaving_waits_for_the_incoming_authorization_and_refusal`, which holds a
+second request in the first owner-side catalog read while the only active
+call finishes and the exit leaves. Check `peer_writer_failures` and
+`peer_responses_pending` on `exits_let_go`. The paused writer tests exercise
+cancelled records, failed finish and a stuck finish in both tracking modes.
+The admission counter test covers HTTP forward and CONNECT, a successful
+refusal, a failed refusal and an unrelated echo stream. The cancellation
+checks drop a handler before polling it and stop a real H3 server while
+an HTTP handler waits on the first catalog read. Both must release the
+tracker token after accounting for the lost response.
+A live shutdown with a delayed final QUIC packet still requires a separate
+delivery check. Successful local finish alone cannot close that case.
+Also run `cargo test --locked -p tunnel-test-harness --features
+fleet --example relay_groups` for the harness shutdown tests.
+
+Zero is the default drain window. Check that the programs being stopped
+accept the setting. Every TERM must end in an orderly exit. Check each
+`updated` event for `restart_retries`, `ms_from_term_to_ready`, positive
+`first_group_calls_offered_until_ready` and, with users, positive
+`user_exit_calls_answered_until_ready`. The one-second load-balancer
+withdrawal precedes TERM and cannot supply this coverage. On every rolling
+run with users, inspect `user_outcomes_including_drain` for the per-kind
+`all`, `well` and `wrong` counts from steady state through the end of drain.
+With positive `--rps`, check `forward_outcomes_including_drain` for positive
+`all`, matching `answered` and zero `failed`. This includes calls offered
+during the final metrics read after the timed measurement ends. The same
+outcomes determine the rolling verdict.
+For each mixed-version control set `RELAY_LOG=info` on the harness and pass
+`--directory "$work/$label-fleet" --witness "$work/$label.witness" --samples
+"$work/$label.samples"` with a fresh label under a private temporary
+directory. Keep the directory until you have checked relay zero's
+`fields.phase == "exits_let_go"` counters in `g0/g0r0.log`. The default
+warning filter omits them. Protect the fixture keys and remove the private
+fixture after verification. A `session` line records a connection attempt.
+Require the matching `served` path and verified response for each sampled
+delivery. To establish both directions before the first withdrawal, use
+the first `[seconds, "withdrawing", 0, out_ms]` witness row. Require a
+session for the exit, a matching `served` record and an
+`[seconds, "answered", path, completed_ms]` record, in that order before
+the withdrawal row. Require a matching successful sample and
+`completed_ms < out_ms`. Both offsets use the same monotonic run clock.
+Equal ticks are inconclusive. Sample wall times are reconstructed after
+drain and may shift relative to witness wall times. Do not compare those
+clocks for this check. TERM follows withdrawal. Run
+`rolling_witness_marks_withdrawal` for the crossing-response regression.
+The harness must finish the witness file inside the same 20-second
+drain as the traffic and connectors. One collector counts deliveries even
+without a witness file. Failed writes or flushes, a full record queue and
+a blocked collector fail verification. After callers and connectors drain,
+the rolling harness signals EOF to external exit and machine holders and
+waits for their processes to end. It drains the origin's kernel accept queue,
+reads accepted connections through EOF, and joins the handlers before sealing
+the collector. An exit stop timeout, failed holder, backlog error or stuck
+handler fails verification under the same deadline. Run the `witness_`
+example tests, including the delayed duplicate, written-but-unaccepted
+duplicate on both origins and stuck origin cases.
+
+With `--samples`, sort the rows by completion time (second field) and check
+the last `all` rows. Their fifth fields must reproduce the counts of 200
+and other statuses. Earlier rows belong to warmup. The value of `all`
+must be at least `before.ended` plus `after.ended` because those two
+timed counts omit completions during drain.
+In rolling runs, callers finish their last requests before the harness stops
+its in-process exits. Both steps share the original 20-second limit. A timeout,
+failed task or failed relay update fails verification even when all recorded
+requests succeeded. Check individual request joins during load and during
+the final drain, including tasks that ended without recording a sample.
+With users, require call, upload and download outcomes in the rolling group
+from steady state through drain. Other groups cannot supply this coverage.
+On every rolling run check `service_receipts` for equal, positive
+`requests_seen` and `successful_requests`, an empty `seen_twice` map and
+zero `repeated_ids`, `missing` and `unexpected`. Both origins count each
+request by path before responding. Reconcile successful calls, uploads,
+downloads and WebSocket handshakes from warmup through drain. A later
+socket cut fails the traffic check without adding another handshake.
+Run the `rolling_forward_receipts` and `rolling_users_cannot_substitute`
+example tests for rejected missing, repeated and unrelated paths.
+Inspect the close code separately, including 1012 between complete frames.
+Run the bridge's `a_half_closed_consumer_` tests. After the consumer
+half-closes its write side, a relay cancellation or failed response can
+still send 1012. A partial frame, a service close or default forwarding
+suppresses it. A stalled close must free admission before the attempt and
+take at most one second within the original ten-second linger.
+Never replay ambiguous operations. The rolling example does not sample
+survivor readiness. Use the graceful-departure gate below.
+
+### Rebalancing idle exits
+
+Run the [membership regressions](../crates/tunnel-relay/src/membership_runtime.rs)
+with `cargo test --locked -p tunnel-relay --lib even_out_observes`. They cover
+a recovered catalog outage and trust expiry during a directory renewal,
+with and without an intervening admission read. The [clock and fence
+regression](../crates/tunnel-relay/src/clock_offset_tests.rs) checks
+`/readyz`, queued releases and seconds 29 and 30 after recovery. The
+[HTTP/3 probe test](../crates/tunnel-relay/src/peer_runtime_probe_tests.rs)
+checks the actual load header during both withdrawals and after recovery.
+
+Compare both rates with the same skew and enough time for the exits to age.
+These are weighted-placement controls. The weights still apply on every
+reconnect, so an exit can return to the same relay. In a separate uniform
+placement run allow at least a minute after each restart for rebalancing.
+
+```sh
+for rate in 0 1; do
+    "$BIN/examples/relay_groups" --binaries "$BIN" --relays 3 --exits 12 \
+        --shares 8,1,1 --rps 4 --seconds 80 --stop none \
+        --cluster-settings "even_out_per_second = $rate" \
+        --samples "$work/skew-$rate.samples" >"$work/skew-$rate.log" 2>&1
+    "$BIN/examples/relay_groups" --binaries "$BIN" --relays 3 --exits 12 \
+        --rps 12 --seconds 6 --stop roll --between 80 \
+        --cluster-settings "leave_seconds = 20
+even_out_per_second = $rate" \
+        --samples "$work/even-$rate.samples" >"$work/even-$rate.log" 2>&1
+done
+```
+
+Inspect the `spread` objects in the `exits` and `result` events. Require
+three session counts totalling 12 and `peer_routes_reachable` equal to
+`[2, 2, 2]`. A missing series or relay leaves the observation incomplete.
+For the skewed control require at least six exits at one relay initially
+(above 125% of the average). Compare the final counts, reconnects and
+`exits_with_a_second_session`. A reconnect alone cannot prove redistribution.
+Check failures and nonempty samples explicitly for `--stop none`, which
+does not enforce rolling traffic checks. Exercise mixed peers, an unavailable
+member and sticky placement before closing M7-C269.
+
+### Joined relay checks
+
+Check `open_retry::` in both modes. Release a permit exactly at the earlier
+of the operation and dispatch deadlines, including between timer ticks.
+The opt-in path must post no late OPEN. The opt-in retries at 480 ms and
+980 ms cover the 250 ms pauses starting at 175 ms and at a queued slot's
+release at 680 ms, respectively. Hold the permit or authorization beyond
+the original deadline. The peer loopback tests for held grants require
+zero extra OPENs and both permits back. Exercise a transport deadline
+before the envelope, after submission and with tracking disabled. Only the
+first can report `not_dispatched`. With `rolling-update`, run
+`open_retry_counts_only_a_posted_http_admission_as_submitted` for the full
+actor queue and the posted command with no reply. The loopback case
+`a_forwarded_slot_deadline_during_peer_checkout_is_not_dispatched` holds
+all peer stream permits and requires exactly one checkout deadline,
+`not_dispatched`, zero owner OPENs and full permit recovery.
+
+Run `even_out_rechecks_the_proven_peer_key_at_publication` for renewal with
+two overlapping signed keys. The case with no tolerance must invalidate the
+queued release when its proven pin expires. Expiry of the other key and an
+interruption within tolerance must retain the ready period.
+
+Run the focused tests first, including the active forwarded read beside
+an idle exit (request FIN acknowledged before release, then an exact 200
+response on that stream, both exchange directions complete without error,
+no retry and all admission permits recovered),
+a client disconnect after OPENED with a silent exit (prompt global permit
+return, bounded exit slot retention, HTTP_CANCELLED and eventual cleanup),
+changed peer counts, a queued release at and below 110% of
+the live average, failures and recoveries between ticks with zero and one
+tolerated peer, the 29/30-second settling boundary, stale health headers,
+a catalog outage and recovery with surviving admissions, ordinary renewal,
+trust expiry and a temporary change of the approved peer key,
+a withdrawal before a queued release, real HTTP/3 observation, late owner
+release, token checks and the shared wait budget. The `recovery_scan_`
+tests check each endpoint on the same listener and route sample, including
+pending withdrawals, strict tolerance, ordered stop and the exact freshness
+boundaries. Run the `wait05_` tests
+with and without `rolling-update`. Check the expired-offer reopen after
+entry recovery followed by owner loss, and after an initially ready OPEN
+followed by loss of readiness. Both opt-in cases must end on the original
+two-second budget without another device OPEN. Exercise both
+store modes, including default rejection of an equal-version restart and
+the opt-in immediate reopen, interrupted first link with a matching
+publication record, unwitnessed UUID aliases, mismatched records, changed
+Unix device numbers across volume attachments, sidecar repair and retirement
+cases.
+
+```sh
+cargo fmt --all -- --check
+cargo test --locked -p tunnel-relay --lib --features rolling-update -- membership_version_state:: leaving:: leaving_stream_tests:: leaving_peer_writers leaving_releases_an_owner even_out a_load_is_published a_relay_tells_its_peers peer_exit_wait_tests:: open_retry a_cluster_tolerates_lost_peers
+cargo test --locked -p tunnel-relay --test m7_membership_persistence
+cargo test --locked -p tunnel-relay --test m7_membership_persistence --features rolling-update
+export TUNNEL_CATALOG_REDIS_URL="${TEST_REDIS_URL:?set the disposable loopback Redis URL}"
+export TUNNEL_RELAY_BIN="$BIN/tunnel-relay" TUNNEL_EXIT_NODE_BIN="$BIN/tunnel-exit-node"
+cargo test --locked -p tunnel-catalog --test redis_cluster -- --ignored --test-threads=1
+cargo test --locked -p tunnel-test-harness --features "fleet,$features" --test m7_deployment_port_binding -- --ignored --test-threads=1
+for gate in verify-e1-33-graceful-departure verify-m7-ec025-handover \
+    verify-m7-owner-loss-effect verify-m7-side-effect verify-m7-side-effect-late \
+    verify-m3-http-forward-real-path; do
+    "$BIN/tunnel-test-harness" "$gate" || printf 'FAILED %s\n' "$gate" >&2
+done
+export TUNNEL_RELAY_BIN="$FIRST/tunnel-relay"
+cargo test --locked -p tunnel-test-harness --test m7_deployment_port_binding -- --ignored --test-threads=1
+unset TUNNEL_RELAY_BIN TUNNEL_EXIT_NODE_BIN
+set -- -p tunnel-catalog -p tunnel-cluster -p tunnel-relay -p tunnel-exit-node -p tunnel-http-bridge -p tunnel-test-harness
+cargo clippy --locked --all-targets "$@" -- -D warnings
+cargo test --locked "$@" --no-fail-fast
+cargo clippy --locked --all-targets "$@" --features "$features,tunnel-test-harness/fleet" -- -D warnings
+cargo test --locked "$@" --features "$features,tunnel-test-harness/fleet" --no-fail-fast
+```
+
+Keep the revision, features, fixtures, test counts and outstanding failures
+in [the tracker](tasks.md). Include the WebSocket stalled-writer cases,
+the default rate of zero and rejection above 300. These checks leave the
+workspace and full cluster acceptance gates in force. After validation,
+run `cargo clean` with this same dedicated target and retain only evidence.
+
 ## Current bootstrap checks
 
 Run these commands from the repository root:

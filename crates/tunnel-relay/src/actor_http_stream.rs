@@ -2213,6 +2213,9 @@ impl RelayActor {
         self.refresh_http_session_state(scope).await;
         if let Some(scope) = retry_scope {
             self.retry_writer_held_http_for_scope(&scope);
+            if self.is_leaving() {
+                self.let_idle_exit_go(&scope).await;
+            }
         }
     }
 

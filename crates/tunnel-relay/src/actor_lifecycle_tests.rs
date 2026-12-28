@@ -481,6 +481,7 @@ async fn dropping_running_relay_stops_actor_and_maintenance_sender() {
         catalog: Arc::new(MemoryCatalog::new()),
         cancel: cancel.clone(),
         stop_accepting: CancellationToken::new(),
+        stop_devices: CancellationToken::new(),
         consumer_task: listener_until_cancel(cancel.clone(), Arc::clone(&listeners_finished)),
         device_task: listener_until_cancel(cancel.clone(), Arc::clone(&listeners_finished)),
         peer_task: None,
@@ -558,6 +559,7 @@ async fn shutdown_joins_siblings_after_first_listener_error() {
         catalog: Arc::new(MemoryCatalog::new()),
         cancel: CancellationToken::new(),
         stop_accepting: CancellationToken::new(),
+        stop_devices: CancellationToken::new(),
         consumer_task: consumer_error,
         device_task,
         peer_task: Some(peer_task),
@@ -644,6 +646,158 @@ async fn dropping_started_relay_releases_both_listener_sockets() {
     })
     .await
     .expect("both listener addresses become reusable after relay drop");
+}
+
+/// A stalled peer writer consumes only the unused part of the original
+/// departure window, even after the actor reports that every exit went.
+#[tokio::test(start_paused = true)]
+async fn leaving_peer_writers_share_the_actor_deadline() {
+    let catalog = HeldCatalog::new();
+    let handle = test_handle_with_catalog(
+        CancellationToken::new(),
+        Arc::new(catalog.clone()),
+        Duration::from_secs(30),
+    );
+    // A single idle exit leaves near the midpoint of the window. Starting
+    // a fresh timeout for its writer would therefore take almost 3 seconds.
+    let (_, _, _registrations) = register_live_sessions(&handle, &catalog, 1).await;
+    let peers = handle.http_hop_aggregates();
+    assert!(peers.responses().is_none(), "disabled by default");
+    peers.track_responses();
+    let writers = peers.responses().expect("enabled");
+    let pending = writers.token();
+    let window = Duration::from_secs(2);
+    let began = tokio::time::Instant::now();
+    let mut drain = Box::pin(handle.let_exits_go(window));
+    tokio::select! {
+        result = &mut drain => panic!("the writer is still stalled: {result:?}"),
+        () = tokio::time::sleep(Duration::from_millis(500)) => {}
+    }
+    assert!(!writers.is_closed(), "the actor is still pacing departure");
+    tokio::select! {
+        result = &mut drain => panic!("the writer is still stalled: {result:?}"),
+        () = tokio::time::sleep(Duration::from_millis(750)) => {}
+    }
+    assert!(writers.is_closed(), "the actor has finished departure");
+    assert_eq!(drain.await, None);
+    assert!((window..window + Duration::from_millis(10)).contains(&began.elapsed()));
+    drop(pending);
+    assert!(writers.is_empty());
+    handle.shutdown().await.expect("stop after drain");
+}
+
+/// Waiting for the command queue must not give the actor a new first half.
+#[tokio::test(start_paused = true)]
+async fn leaving_peer_writers_and_exits_share_the_command_queue_wait() {
+    let catalog = HeldCatalog::new();
+    let handle = test_handle_with_catalog(
+        CancellationToken::new(),
+        Arc::new(catalog.clone()),
+        Duration::from_secs(30),
+    );
+    let (_, _, _registrations) = register_live_sessions(&handle, &catalog, 1).await;
+    let peers = handle.http_hop_aggregates();
+    peers.track_responses();
+    let writers = peers.responses().expect("enabled");
+    let pending = writers.token();
+    let window = Duration::from_secs(2);
+    let full = timeout(window, handle.tx.reserve_many(handle.tx.max_capacity()))
+        .await
+        .expect("command queue drains")
+        .expect("actor running");
+    let mut drain = Box::pin(handle.let_exits_go(window));
+    tokio::select! {
+        biased;
+        result = &mut drain => panic!("command still queued: {result:?}"),
+        () = tokio::time::sleep(window / 2) => {}
+    }
+    assert!(!writers.is_closed());
+    drop(full);
+    tokio::select! {
+        biased;
+        result = &mut drain => panic!("writer still pending: {result:?}"),
+        () = tokio::time::sleep(window / 4) => {}
+    }
+    assert!(
+        writers.is_closed(),
+        "idle exit due at the original midpoint"
+    );
+    drop(pending);
+    let went = drain.await.expect("exit and writer finished on time");
+    assert_eq!((went.idle, went.cut), (1, 0));
+    handle.shutdown().await.expect("stop after drain");
+}
+
+/// Stop polling the drain while the last writer and the timer become ready.
+#[tokio::test(start_paused = true)]
+async fn leaving_peer_writers_must_finish_before_the_original_deadline() {
+    let window = Duration::from_secs(2);
+    let tick = Duration::from_millis(1);
+    for release in [window - tick, window, window + tick] {
+        let handle = test_handle();
+        let peers = handle.http_hop_aggregates();
+        peers.track_responses();
+        let writers = peers.responses().expect("enabled");
+        let pending = writers.token();
+        let began = tokio::time::Instant::now();
+        let mut drain = Box::pin(handle.let_exits_go(window));
+        tokio::select! {
+            biased;
+            result = &mut drain => panic!("writer still pending: {result:?}"),
+            () = tokio::time::sleep(window / 2) => {}
+        }
+        assert!(writers.is_closed());
+        tokio::time::advance(release - began.elapsed()).await;
+        drop(pending);
+        assert!(writers.is_empty());
+        assert_eq!(
+            drain.await,
+            (release < window).then_some(super::ExitsLetGo::default())
+        );
+        handle.shutdown().await.expect("stop after drain");
+    }
+}
+
+/// A registration already in Redis is absent from the drain snapshot.
+#[tokio::test]
+async fn leaving_releases_an_owner_claim_that_finishes_after_the_drain() {
+    let (catalog, tenant, device, identity) = prepared_lifecycle_catalog().await;
+    catalog
+        .hold_claim_after_commit
+        .store(true, Ordering::Release);
+    let handle = test_handle_with_catalog(
+        CancellationToken::new(),
+        Arc::new(catalog.clone()),
+        Duration::from_secs(30),
+    );
+    let registering = handle.clone();
+    let task = tokio::spawn(async move {
+        registering
+            .register_forwarded_control(
+                identity,
+                LIFECYCLE_SPKI.to_owned(),
+                lifecycle_hello(device),
+            )
+            .await
+    });
+    timeout(Duration::from_secs(2), catalog.wait_for_claim())
+        .await
+        .expect("claim committed");
+    assert_eq!(still_claimed(&catalog, tenant, &[device]).await, 1);
+    let gone = handle.let_exits_go(Duration::from_secs(2)).await;
+    assert_eq!(gone, Some(super::ExitsLetGo::default()));
+    catalog
+        .hold_claim_after_commit
+        .store(false, Ordering::Release);
+    catalog.release_claim.notify_one();
+    let result = timeout(Duration::from_secs(2), task)
+        .await
+        .expect("bounded reply")
+        .expect("registration");
+    assert!(matches!(result, Err(RelayError::Shutdown)));
+    // Waiting until shutdown here would mask the leak.
+    assert_eq!(wait_released(&catalog, tenant, &[device]).await, 0);
+    handle.shutdown().await.expect("stop after drain");
 }
 
 #[tokio::test]
@@ -1850,6 +2004,7 @@ async fn e1_33_shutdown_stops_accepting_before_the_actor_is_asked() {
         catalog: Arc::new(MemoryCatalog::new()),
         cancel: cancel.clone(),
         stop_accepting: stop_accepting.clone(),
+        stop_devices: stop_accepting.child_token(),
         consumer_task: listener_until_cancel(cancel.clone(), Arc::clone(&finished)),
         device_task: listener_until_cancel(cancel.clone(), Arc::clone(&finished)),
         peer_task: None,

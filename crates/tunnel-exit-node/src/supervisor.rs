@@ -1430,6 +1430,18 @@ enum ReconnectDecision {
 }
 
 impl ReconnectDecision {
+    /// The retry of a device that its relay let go. The relay spreads those,
+    /// and calls wait two seconds for one of them (task row M7-C268).
+    fn at_once(self, random: u64) -> Self {
+        match self {
+            Self::Exit => Self::Exit,
+            Self::Retry { attempt, .. } => Self::Retry {
+                attempt,
+                delay: std::time::Duration::from_millis(random % millis(crate::LET_GO_SPREAD)),
+            },
+        }
+    }
+
     /// Never retry sooner than the relay asked (task row M6-C194).  A shorter
     /// backoff delay starts after a `CONNECTION_LIMIT` refusal's
     /// `retry_after_ms`.  A mere floor would undo its jitter: a first delay is
@@ -1476,6 +1488,14 @@ struct ReconnectState {
 }
 
 impl ReconnectState {
+    /// A session that was ready ended because its relay stops in order.  That
+    /// says nothing about the next relay, and in an update of several relays a
+    /// device can be moved as often as there are relays, each time after a few
+    /// seconds (task row M7-C265).
+    fn relay_stopped(&mut self) {
+        self.failures = 0;
+    }
+
     /// An attempt sent its HELLO and then failed with `cause`, before a
     /// session was ready.  Unless the relay refused it, it may have taken the
     /// owner slot: a relay that a whole fleet returns to answers late.  Without
@@ -2135,6 +2155,11 @@ async fn run_supervised<S: StopSource, O: Observer>(
         if error.host_moved() {
             state.moved();
         }
+        let planned = cfg!(feature = "rolling-update") && ready.is_some();
+        let let_go = planned && error.message.contains(crate::RELAY_LET_GO_SCOPE);
+        if let_go || (planned && error.message.contains(crate::RELAY_STOPPING_SCOPE)) {
+            state.relay_stopped();
+        }
         let decision = state.decide(
             &policy,
             error.cause,
@@ -2142,6 +2167,11 @@ async fn run_supervised<S: StopSource, O: Observer>(
             tokio::time::Instant::now(),
             jitter_random(),
         );
+        let decision = if let_go {
+            decision.at_once(jitter_random())
+        } else {
+            decision
+        };
         let decision = decision.honouring(retry_after);
         let ReconnectDecision::Retry { attempt, delay } = decision else {
             if policy.enabled && policy.max_attempts != 0 && state.failures > policy.max_attempts {
@@ -3962,6 +3992,39 @@ mod tests {
 
     /// M6-C895: a violation ends `connect` only before its first session.
     /// 33 of 20,000 exits had stayed away for good after a relay's restart.
+    #[test]
+    fn a_relay_that_stops_in_order_holds_up_no_return() {
+        let policy = policy(1_000, 60_000, 0);
+        let now = tokio::time::Instant::now();
+        let ready = Some(std::time::Duration::from_secs(5));
+        let mut state = ReconnectState::default();
+        let mut attempts = |stopped: bool| {
+            if stopped {
+                state.relay_stopped();
+            }
+            match state.decide(&policy, Cause::TransportError, ready, now, 0) {
+                ReconnectDecision::Retry { attempt, .. } => attempt,
+                ReconnectDecision::Exit => panic!("a retry"),
+            }
+        };
+        assert_eq!([true, true, true].map(&mut attempts), [1, 1, 1]);
+        assert_eq!([false, false, true].map(&mut attempts), [2, 3, 1]);
+        // The loop tells the two by the message of the error.
+        for scope in [crate::RELAY_STOPPING_SCOPE, crate::RELAY_LET_GO_SCOPE] {
+            let detail = "control socket closed".to_owned();
+            let error = SupervisorError::from_client(ClientError::Transport { scope, detail });
+            assert!(error.message.contains(scope), "{}", error.message);
+        }
+        // One that was let go comes back at once, if it comes back at all.
+        let delay = std::time::Duration::from_secs(1);
+        let let_go = ReconnectDecision::Retry { attempt: 1, delay }.at_once(u64::MAX);
+        assert!(matches!(
+            let_go,
+            ReconnectDecision::Retry { attempt: 1, delay } if delay < crate::LET_GO_SPREAD
+        ));
+        assert_eq!(ReconnectDecision::Exit.at_once(0), ReconnectDecision::Exit);
+    }
+
     #[test]
     fn a_device_that_has_served_comes_back_after_a_violation() {
         let published = policy(1_000, 60_000, 0);
