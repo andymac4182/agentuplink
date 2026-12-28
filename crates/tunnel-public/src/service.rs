@@ -472,6 +472,25 @@ async fn may_start() -> bool {
     HANDSHAKES.may_start(came, HANDSHAKE_PATIENCE).await
 }
 
+/// Nothing has been admitted while the listener waits for a handshake.
+async fn accept_tls<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: S,
+    tls: Arc<rustls::ServerConfig>,
+    _stop: &CancellationToken,
+) -> Option<TlsStream<S>> {
+    let open = async {
+        if !may_start().await {
+            return None;
+        }
+        let handshake = HANDSHAKES.run(TlsAcceptor::from(tls).accept(socket));
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
+            .await
+            .ok()?
+            .ok()
+    };
+    open.await
+}
+
 /// A connection to the listener that is for CONNECT alone.
 async fn to_connect(
     socket: TcpStream,
@@ -481,11 +500,7 @@ async fn to_connect(
     places: Arc<Places>,
     stop: CancellationToken,
 ) {
-    if !may_start().await {
-        return;
-    }
-    let handshake = HANDSHAKES.run(TlsAcceptor::from(tls).accept(socket));
-    let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
+    let Some(stream) = accept_tls(socket, tls, &stop).await else {
         return;
     };
     let Some(AskedName(name)) = asked_name(&stream) else {
@@ -527,11 +542,7 @@ async fn connection(
     let Some(tls) = tls else {
         return http(socket, peer, None, front, places, stop).await;
     };
-    if !may_start().await {
-        return;
-    }
-    let handshake = HANDSHAKES.run(TlsAcceptor::from(tls).accept(socket));
-    let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
+    let Some(stream) = accept_tls(socket, tls, &stop).await else {
         return;
     };
     if let Some(cloudfront) = &front.service.config.cloudfront {
@@ -1028,6 +1039,78 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unfinished_handshake_stops_with_the_listener() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
+        let stop = CancellationToken::new();
+        let (mut client, server) = tokio::io::duplex(1);
+        let opening = accept_tls(server, Arc::new(tls), &stop);
+        let stopping = async {
+            // With one byte of space the second byte cannot fit until
+            // the server has started reading the TLS record.
+            client.write_all(&[0x16, 0x03]).await.unwrap();
+            stop.cancel();
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        };
+        let (opened, ()) = tokio::time::timeout(DRAIN, async { tokio::join!(opening, stopping) })
+            .await
+            .expect("a handshake has no request to drain");
+        assert!(opened.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http1_allows_the_drain_period_then_releases_the_connection() {
+        for slow in [false, true] {
+            let (mut client, server) = tokio::io::duplex(1024);
+            let held = Arc::new(());
+            let guarded = Guarded {
+                stream: server,
+                _guard: held.clone(),
+            };
+            let started = Arc::new(Notify::new());
+            let waiting = started.clone();
+            let handler = move |_: Request<Incoming>| {
+                started.notify_one();
+                async move {
+                    if slow {
+                        std::future::pending::<()>().await;
+                    }
+                    tokio::time::sleep(DRAIN / 2).await;
+                    StatusCode::OK.into_response()
+                }
+            };
+            let stop = CancellationToken::new();
+            let serving = tokio::spawn(serve_http(guarded, handler, stop.clone()));
+            client
+                .write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), waiting.notified())
+                .await
+                .unwrap();
+            let began = tokio::time::Instant::now();
+            stop.cancel();
+            tokio::time::timeout(DRAIN + Duration::from_secs(1), serving)
+                .await
+                .expect("an unresponsive request must release its connection at shutdown")
+                .unwrap();
+            assert_eq!(Arc::strong_count(&held), 1);
+            let mut answer = Vec::new();
+            client.read_to_end(&mut answer).await.unwrap();
+            if slow {
+                assert!(began.elapsed() >= DRAIN);
+                assert!(answer.is_empty());
+            } else {
+                assert!(answer.starts_with(b"HTTP/1.1 200"));
+            }
+        }
+    }
 
     async fn check_failed_device_upgrade(cancel: bool) {
         use futures_util::FutureExt as _;

@@ -374,12 +374,11 @@ impl Edge {
                 return StatusCode::BAD_GATEWAY.into_response();
             };
             let upstream = hyper::upgrade::on(&mut response);
-            tokio::spawn(async move {
-                if let Ok((downstream, upstream)) = tokio::try_join!(downstream, upstream) {
-                    let (client, service) = (TokioIo::new(downstream), TokioIo::new(upstream));
-                    carry(client, service, held).await;
-                }
-            });
+            let opened = async move {
+                let (downstream, upstream) = tokio::try_join!(downstream, upstream).ok()?;
+                Some((TokioIo::new(downstream), TokioIo::new(upstream)))
+            };
+            tokio::spawn(carry(opened, self.streams.clone(), held));
             return response;
         }
         strip_hop_by_hop(response.headers_mut());
@@ -451,11 +450,15 @@ fn may_go_again(lost: Option<Lost>, request: &http::request::Parts) -> bool {
 /// The bytes of an upgraded connection, both ways.  Once the service has ended
 /// it, nothing of the client's can reach it, and the place is given back: a
 /// client that ignores the end keeps nobody else out.
-async fn carry(
-    client: impl AsyncRead + AsyncWrite,
-    service: impl AsyncRead + AsyncWrite,
+async fn carry<C: AsyncRead + AsyncWrite, S: AsyncRead + AsyncWrite>(
+    opening: impl Future<Output = Option<(C, S)>>,
+    _streams: CancellationToken,
     held: Held,
 ) {
+    let ready = opening.await;
+    let Some((client, service)) = ready else {
+        return;
+    };
     let (mut from_client, mut to_client) = tokio::io::split(client);
     {
         let (mut from_service, mut to_service) = tokio::io::split(service);
@@ -805,6 +808,76 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
+    async fn tenant_shutdown_interrupts_an_upgrade_with_a_full_copy_buffer() {
+        use futures_util::FutureExt as _;
+        use tunnel_connector::write_channel;
+
+        let shares = crate::share::Shares::new(1, 1);
+        let id = Uuid::from_u128(1);
+        let place = || shares.stream([192, 0, 2, 1].into(), id, "ann", id);
+        let mut held = place().unwrap();
+        let _exchange = held.exchange(&mut Request::new(Body::empty()));
+        let streams = CancellationToken::new();
+        let (mut client, downstream) = tokio::io::duplex(1);
+        client.shutdown().await.unwrap();
+        let (reply, body) = write_channel();
+        let (upload, _request) = write_channel();
+        let upstream = TunnelConnection {
+            io: TunnelIo::new(body, upload),
+            line: Line::Answered,
+            unanswered_later: UnansweredLater::default(),
+            ended: Box::pin(streams.clone().cancelled_owned()),
+        };
+        // Fill the copy buffer. It cannot ask the tunnel for more until
+        // this client reads again, even when the tenant wakes it up.
+        reply
+            .try_send(bytes::Bytes::from(vec![0; 32 * 1024]))
+            .unwrap();
+        let opening = std::future::ready(Some((downstream, upstream)));
+        let mut carrying = std::pin::pin!(carry(opening, streams.clone(), held));
+        assert!(carrying.as_mut().now_or_never().is_none());
+        assert_eq!(reply.capacity(), reply.max_capacity());
+        assert!(place().is_none());
+
+        streams.cancel();
+        tokio::time::timeout(Duration::from_secs(1), carrying)
+            .await
+            .expect("a blocked client cannot keep the tenant's stream alive");
+        assert!(reply.is_closed());
+        assert!(place().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upgrade_can_end_before_both_sockets_arrive() {
+        use crate::exchange::Why;
+        use futures_util::FutureExt as _;
+        use tokio::io::DuplexStream;
+
+        for evicted in [true, false] {
+            let shares = crate::share::Shares::new(1, 1);
+            let id = Uuid::from_u128(1);
+            let place = || shares.stream([192, 0, 2, 1].into(), id, "ann", id);
+            let mut held = place().unwrap();
+            let exchange = held.exchange(&mut Request::new(Body::empty()));
+            let streams = CancellationToken::new();
+            let opening = std::future::pending::<Option<(DuplexStream, DuplexStream)>>();
+            let mut carrying = std::pin::pin!(carry(opening, streams.clone(), held));
+            assert!(carrying.as_mut().now_or_never().is_none());
+            assert!(place().is_none());
+
+            if evicted {
+                exchange.end(Why::TakenBack);
+            } else {
+                streams.cancel();
+            }
+            tokio::time::timeout(Duration::from_secs(1), carrying)
+                .await
+                .expect("a pending upgrade must give its place back");
+            assert!(place().is_some());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_evicted_upgrade_stops_after_the_client_half_closes() {
         use crate::{exchange::Why, share::Shares};
         use futures_util::FutureExt as _;
@@ -819,7 +892,11 @@ mod tests {
         client.shutdown().await.unwrap();
         // One byte fits. The rest stays stuck behind the slow reader.
         service.write_all(b"ab").await.unwrap();
-        let mut carrying = std::pin::pin!(carry(downstream, upstream, held));
+        let mut carrying = std::pin::pin!(carry(
+            std::future::ready(Some((downstream, upstream))),
+            CancellationToken::new(),
+            held
+        ));
         assert!(carrying.as_mut().now_or_never().is_none());
         assert_eq!(service.read(&mut [0]).now_or_never().unwrap().unwrap(), 0);
         assert!(place().is_none());
@@ -851,7 +928,14 @@ mod tests {
             assert_eq!(answer, b"a");
         };
         tokio::time::timeout(Duration::from_secs(1), async {
-            tokio::join!(carry(downstream, upstream, held), send);
+            tokio::join!(
+                carry(
+                    std::future::ready(Some((downstream, upstream))),
+                    CancellationToken::new(),
+                    held
+                ),
+                send
+            );
         })
         .await
         .unwrap();

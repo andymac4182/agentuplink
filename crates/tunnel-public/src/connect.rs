@@ -190,20 +190,29 @@ impl Permit {
 
     /// Returns when the connection must end, and says why.
     async fn ends(self) -> &'static str {
-        let mut answered = Instant::now();
-        loop {
-            tokio::select! {
-                () = self.tenant.streams.cancelled() => return "the relay closed it",
-                () = tokio::time::sleep(ASK_AGAIN) => {}
+        until_ended(&self.tenant.streams, || self.still_holds()).await
+    }
+}
+
+/// Keep watching for shutdown and for the last answer to expire even while
+/// a check is waiting for the store.
+async fn until_ended<F: Future<Output = Result<bool, AccessError>>>(
+    streams: &tokio_util::sync::CancellationToken,
+    check: impl Fn() -> F,
+) -> &'static str {
+    let mut answered = Instant::now();
+    loop {
+        tokio::select! {
+            () = streams.cancelled() => return "the relay closed it",
+            () = tokio::time::sleep(ASK_AGAIN) => {}
+        }
+        match check().await {
+            Ok(true) => answered = Instant::now(),
+            Ok(false) => return "access ended",
+            Err(_) if answered.elapsed() > WITHOUT_ANSWER => {
+                return "access could not be checked";
             }
-            match self.still_holds().await {
-                Ok(true) => answered = Instant::now(),
-                Ok(false) => return "access ended",
-                Err(_) if answered.elapsed() > WITHOUT_ANSWER => {
-                    return "access could not be checked";
-                }
-                Err(_) => {}
-            }
+            Err(_) => {}
         }
     }
 }
@@ -290,6 +299,70 @@ impl Open {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn tenant_shutdown_interrupts_a_pending_connect_check() {
+        let streams = tokio_util::sync::CancellationToken::new();
+        let checking = tokio::sync::Notify::new();
+        let ends = until_ended(&streams, || {
+            checking.notify_one();
+            std::future::pending()
+        });
+        let close = async {
+            checking.notified().await;
+            streams.cancel();
+        };
+        let (why, ()) = tokio::time::timeout(ASK_AGAIN + Duration::from_secs(1), async {
+            tokio::join!(ends, close)
+        })
+        .await
+        .expect("the relay can close a connection while the check is pending");
+        assert_eq!(why, "the relay closed it");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_without_an_answer_stops_at_the_deadline() {
+        for stalled in [false, true] {
+            let streams = tokio_util::sync::CancellationToken::new();
+            let began = Instant::now();
+            let ends = until_ended(&streams, || async {
+                if stalled {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Err(AccessError::Store)
+            });
+            let why = tokio::time::timeout(WITHOUT_ANSWER + ASK_AGAIN, ends)
+                .await
+                .expect("an unanswered check must not extend the deadline");
+            assert_eq!(why, "access could not be checked");
+            assert_eq!(began.elapsed().as_secs(), WITHOUT_ANSWER.as_secs());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_successful_connect_check_renews_the_deadline() {
+        let streams = tokio_util::sync::CancellationToken::new();
+        let began = Instant::now();
+        let why = until_ended(&streams, || {
+            let elapsed = began.elapsed();
+            std::future::ready(
+                if elapsed.as_secs() == (WITHOUT_ANSWER - ASK_AGAIN).as_secs() {
+                    Ok(true)
+                } else if elapsed >= WITHOUT_ANSWER + ASK_AGAIN {
+                    Ok(false)
+                } else {
+                    Err(AccessError::Store)
+                },
+            )
+        })
+        .await;
+        assert_eq!(why, "access ended");
+        assert_eq!(
+            began.elapsed().as_secs(),
+            (WITHOUT_ANSWER + ASK_AGAIN).as_secs()
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_connection_that_was_just_used_is_not_unused() {
