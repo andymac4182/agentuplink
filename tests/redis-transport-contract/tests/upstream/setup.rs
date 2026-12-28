@@ -296,6 +296,9 @@ fn urls() {
     assert_eq!(login.database, 2);
     let debug = format!("{login:?}");
     assert!(!debug.contains("%case%") && !debug.contains("#@<>$"));
+    // An empty username puts the invalid UTF-8 byte in the password.
+    let invalid_login = format!(":%{:02x}", 0xff_u8);
+    let invalid_password_url = format!("redis://{invalid_login}@127.0.0.1");
     for bad in [
         "127.0.0.1",
         "redis://",
@@ -309,7 +312,7 @@ fn urls() {
         "redis+unix:///local.sock",
         "valkey+unix:///local.sock",
         "redis://%ff@127.0.0.1",
-        "redis://:%ff@127.0.0.1",
+        invalid_password_url.as_str(),
         "rediss://127.0.0.1",
         "valkeys://[::1]",
     ] {
