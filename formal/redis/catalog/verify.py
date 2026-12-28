@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,9 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 BATCH = ROOT / "crates/tunnel-catalog/src/redis/batch.rs"
 DIGEST = "4e5f3abb58c4c52562589e178a386e9237fd45a513acff3892f76434fd30b699"
+# Reviewed count-checking variant. Never follow a moving branch name.
+COUNT_REV = "356dab1429b0587a0c7efb08dc681a870ade3ca8"
+COUNT_DIGEST = "7e18ec6c72065840199cbd685e91520500f1a72de5f70efe96c90268bb15c0b6"
 # Original scripts from 541dd60d. Reuse their checks without copying a second
 # version of the client proof suite into this tree.
 PINS = {
@@ -25,21 +29,26 @@ PINS = {
 HARNESSES = {
     "ticket": 4,
     "admission": 6,
-    "fifo::boundary": 2,
+    "fifo::boundary": 3,
     "reply_pair": 4,
+    "reply_three": 2,
     "first_poll": 2,
     "reset": 2,
-    "pipeline_range": 2,
+    "adapter_single": 3,
+    "adapter_pipeline": 4,
+    "atomic_pipeline": 2,
+    "ordinary_pipeline": 2,
     "coalesced": 2,
     "follower": 3,
     "fifo::live_pipeline": 2,
     "fifo::refused_pipeline": 2,
 }
+PIPELINE_READ = ".send_packed_commands(pipeline, *offset, *count)\n                .await?;"
 MUTATIONS = [
     ("ticket", "Self::WAITING, outcome,", "Self::WAITING, Self::WAITING,",
-     "ticket lost the winner"),
+     "ticket trace diverged"),
     ("ticket", "== Ticket::SENT", "== Ticket::GIVEN_UP",
-     "incorrect ambiguity"),
+     "ticket trace diverged"),
     ("admission", "Instant::now() < deadline", "Instant::now() <= deadline",
      "wrong admission"),
     ("reply_pair", "replies.into_iter().rev()", "replies.into_iter()",
@@ -48,10 +57,26 @@ MUTATIONS = [
      "deferred range overtaken"),
     ("reset", "batches.ticket = Arc::default()", "drop(Arc::clone(&batches.ticket))",
      "stale ticket before first poll"),
-    ("pipeline_range", "send_packed_commands(pipeline, *offset, *count)",
-     "send_packed_commands(pipeline, 0, *count)", "changed pipeline range"),
+    ("adapter_single", "batches.ask(self.deadline, work).await?",
+     "batches.ask(None, work).await?", "single adapter deadline"),
+    ("adapter_pipeline", "batches.ask(self.deadline, work).await\n",
+     "batches.ask(None, work).await\n", "pipeline adapter deadline"),
+    ("adapter_pipeline", "pipeline: pipeline.clone(),\n                        offset,",
+     "pipeline: pipeline.clone(),\n                        offset: 0,", "pipeline adapter offset"),
+    ("adapter_pipeline", "                        offset,\n                        count,",
+     "                        offset,\n                        count: 1,", "pipeline adapter count"),
+    ("atomic_pipeline", "send_packed_commands(pipeline, *offset, *count)",
+     "send_packed_commands(pipeline, 0, *count)", "request pipeline offset"),
+    ("ordinary_pipeline", "send_packed_commands(pipeline, *offset, *count)",
+     "send_packed_commands(pipeline, *offset, 1)", "request pipeline count"),
+    ("atomic_pipeline", PIPELINE_READ, PIPELINE_READ + " let mut values = values; let _ = values.pop();",
+     "atomic pipeline result"),
+    ("ordinary_pipeline", PIPELINE_READ, PIPELINE_READ + " let mut values = values; values.reverse();",
+     "ordinary pipeline result"),
+    ("reply_three", "let answer = answers.pop()",
+     "if reply.is_closed() { continue; } let answer = answers.pop()", "middle receiver shifted replies"),
     ("coalesced", "for one in work {", "for one in work.into_iter().rev() {",
-     "changed FIFO order"),
+     "request command order"),
     ("first_poll", "Poll::Ready(future.as_mut().poll(context))",
      "let _ = future.as_mut().poll(context); Poll::Ready(future.as_mut().poll(context))",
      "repolled the handoff"),
@@ -61,6 +86,35 @@ MUTATIONS = [
      "pipeline went with successor"),
     ("fifo::refused_pipeline", "bytes = Some(0);", "bytes = None;", "lost pipeline boundary"),
 ]
+
+ATOMIC = "atomic_adapter_returns_one_exec_then_the_sentinel"
+ORDINARY = "ordinary_adapter_returns_four_values_then_the_sentinel"
+DEADLINES = "both_adapter_deadlines_refuse_at_the_sample"
+# Reuse the Kani mutations for cheap executable checks. Each must fail the
+# specified test at the intended assertion, even after a future source repin.
+REGRESSIONS = {
+    "single adapter deadline": (DEADLINES, "single adapter deadline"),
+    "pipeline adapter deadline": (DEADLINES, "pipeline adapter deadline"),
+    "pipeline adapter offset": (ATOMIC, "pipeline adapter offset"),
+    "pipeline adapter count": (ORDINARY, "pipeline adapter count"),
+    "request pipeline offset": (ATOMIC, "request pipeline range"),
+    "request pipeline count": (ORDINARY, "request pipeline range"),
+    "atomic pipeline result": (ATOMIC, "pipeline result"),
+    "ordinary pipeline result": (ORDINARY, "pipeline result"),
+    "middle receiver shifted replies": (ATOMIC, "middle cancellation shifted A"),
+}
+
+
+def regressions(checks_counts):
+    for _, before, after, label in MUTATIONS:
+        if label in REGRESSIONS:
+            yield before, after, *REGRESSIONS[label]
+    yield "Ok(vec![vec![value]])", "Ok(vec![Vec::new()])", ORDINARY, "sentinel result"
+    if checks_counts:
+        yield ("results.and_then(|answers| exact_count(answers, replies.len()))", "results",
+               "malformed_groups_at_delivery", "delivered a malformed group list")
+        yield ("exact_count(values, *count)?", "values", "malformed_pipeline_at_request",
+               "unexpected pipeline length")
 
 
 def pinned(path, digest):
@@ -80,22 +134,45 @@ def script(work, name):
     return module
 
 
-def excerpts(src, item):
+def batch_source(revision):
+    if revision:
+        raw = subprocess.check_output(["git", "show", f"{COUNT_REV}:{BATCH.relative_to(ROOT)}"],
+                                      cwd=ROOT, timeout=10, env=dict(os.environ, GIT_NO_LAZY_FETCH="1"))
+    else:
+        raw = BATCH.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest not in (DIGEST, COUNT_DIGEST) or (revision and digest != COUNT_DIGEST):
+        raise SystemExit(f"Unexpected batch.rs SHA-256 {digest}. Review before updating the pin.")
+    print(f"Checked batch.rs SHA-256 {digest}", flush=True)
+    return raw.decode("utf-8"), digest == COUNT_DIGEST
+
+
+def excerpts(src, item, checks_counts=False):
     """All source spans below come from the previously pinned file."""
     def span(start, end):
         if src.count(start) != 1 or src.count(end) != 1:
             raise SystemExit(f"Ambiguous or missing span: {start!r} .. {end!r}")
         return src[src.index(start):src.index(end, src.index(start))].rstrip()
 
+    if checks_counts:
+        delivery = [item(src, "fn distribute<G>("),
+                    item(src, "fn exact_count<T>(values: Vec<T>, expected: usize) -> RedisResult<Vec<T>> {")]
+    else:
+        delivery = ["fn distribute<G>(replies: Vec<oneshot::Sender<RedisResult<G>>>,",
+                    "                 results: RedisResult<Vec<G>>) -> bool {",
+                    span("    match results {", "/// The values of each piece of work.")]
+
     return "\n".join([
+        "#[cfg(test)]",
+        f"const CHECKS_COUNTS: bool = {str(checks_counts).lower()};",
         span("const COMMANDS:", "/// Commands that wait here."),
         span("#[derive(Default)]\nstruct Ticket", "/// One physical connection,"),
         "impl BatchedConnection {",
         item(src, "    pub(super) fn send_before(&mut self, deadline: Instant) {"),
         item(src, "    pub(super) fn has_sent(&self) -> bool {"),
         "}",
-        "#[cfg(test)]",
         item(src, "impl Batches {"),
+        item(src, "impl ConnectionLike for BatchedConnection {"),
         # Instantiate the same two bodies for shared and inline tickets.
         "macro_rules! queue_methods { () => {",
         item(src, "async fn next("),
@@ -110,11 +187,49 @@ def excerpts(src, item):
         span("    let (work, replies):", "    let results = tokio::select!"),
         "    distribute(replies, request(connection, work).await)",
         "}",
-        "fn distribute<G>(replies: Vec<oneshot::Sender<RedisResult<G>>>,",
-        "                 results: RedisResult<Vec<G>>) -> bool {",
-        span("    match results {", "/// The values of each piece of work."),
+        *delivery,
         item(src, "async fn request("),
     ]) + "\n"
+
+
+def audit(runner, original, checks_counts):
+    """Check the projected code and the test inventory without a compiler."""
+    reports = runpy.run_path(str(HERE / "reports.py"))
+    reports["install"](runner)
+    reports["self_test"](runner.validate)
+    bodies = {}
+    for file, prefix in (("proofs.rs", ""), ("fifo.rs", "fifo::")):
+        src = (HERE / "rust" / file).read_text()
+        proofs = re.findall(r"^#\[kani::proof\]\n#\[kani::unwind\([1-9]\d*\)\]\n"
+                            r"fn (\w+)\(\) \{(.*?)^\}", src, re.M | re.S)
+        runner.check(len(proofs) == src.count("#[kani::proof]"), f"Unrecognized proof in {file}")
+        for name, body in proofs:
+            runner.check(prefix + name not in bodies, f"Duplicate proof {name}")
+            bodies[prefix + name] = body
+    found = {name: body.count("kani::cover!") for name, body in bodies.items()}
+    runner.check(found == HARNESSES, "Check harness and cover inventory")
+    runner.check({m[0] for m in MUTATIONS} == set(found), "Check mutation inventory")
+    runner.check(set(REGRESSIONS) <= {m[3] for m in MUTATIONS}, "Missing regression control")
+    sink = runner.item((HERE / "rust/fixture.rs").read_text(), "impl MultiplexedConnection {")
+    for name, before, after, label in MUTATIONS:
+        runner.check(original.count(before) == 1 and before != after,
+                     f"Missing, ambiguous or inert mutation in {name}: {before}")
+        scope = bodies[name]
+        if name in ("atomic_pipeline", "ordinary_pipeline", "coalesced"):
+            scope += sink
+        assertions = re.findall(r"\bassert!\((.*?)\);", scope, re.S)
+        runner.check(sum(f'"{label}"' in a for a in assertions) == 1,
+                     f"Missing or ambiguous assertion in {name}: {label}")
+    tests = (HERE / "rust/tests.rs").read_text()
+    for before, after, test, reason in regressions(checks_counts):
+        runner.check(original.count(before) == 1 and before != after
+                     and tests.count(f"#[test]\nfn {test}()") == 1 and f'"{reason}"' in tests,
+                     f"Missing regression control for {test}: {reason}")
+    runner.check("impl ConnectionLike for BatchedConnection {" in original
+                 and original.count("batches.ask(self.deadline, work).await") == 2,
+                 "Missing adapter or ambiguous deadline forwarding")
+    print(f"Audited {len(found)} harnesses, {sum(found.values())} cover sites and "
+          f"{len(MUTATIONS)} mutation sites", flush=True)
 
 
 def stage(crate, source):
@@ -141,7 +256,7 @@ version = "0.0.0"
     (crate / "production.rs").write_text(source)
 
 
-def rust(crate):
+def rust(crate, original, negative, checks_counts):
     def check(*args):
         subprocess.run(args, cwd=crate, check=True, timeout=30)
 
@@ -151,7 +266,28 @@ def rust(crate):
     print(version, flush=True)
     check("rustfmt", "--edition", "2024", "--check", *sorted((HERE / "rust").glob("*.rs")))
     check("cargo", "clippy", "--locked", "--offline", "--all-targets", "--", "-D", "warnings")
-    check("cargo", "test", "--locked", "--offline", "--lib", "--", "--test-threads=1")
+    args = ["cargo", "test", "--locked", "--offline", "--lib", "--", "--test-threads=1"]
+    result = subprocess.run(args, cwd=crate, stdout=subprocess.PIPE, text=True, timeout=30)
+    print(result.stdout, flush=True)
+    result.check_returncode()
+    tests = (crate / "tests.rs").read_text()
+    required = re.findall(r"^#\[test\]\nfn (\w+)\(", tests, re.M)
+    seen = re.findall(r"^test batch::tests::(\w+) \.\.\. ok$", result.stdout, re.M)
+    if sorted(seen) != sorted(required) or len(seen) != tests.count("#[test]"):
+        raise SystemExit("Missing, ignored or unexpected Rust test")
+    if negative:
+        try:
+            for before, after, test, reason in regressions(checks_counts):
+                (crate / "production.rs").write_text(original.replace(before, after))
+                name = "batch::tests::" + test
+                result = subprocess.run(args + ["--exact", name], cwd=crate, text=True, timeout=30,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                if (result.returncode != 101 or f"test {name} ... FAILED\n" not in result.stdout
+                        or f"failed: {reason}\n" not in result.stdout):
+                    raise SystemExit(f"Missing exact regression failure for {name}: {reason}\n{result.stdout}")
+                print(f"Expected failure in {test} ({reason})", flush=True)
+        finally:
+            (crate / "production.rs").write_text(original)
 
 
 def kani(work, crate, runner, original, selected, negative):
@@ -235,7 +371,9 @@ def lean(work, crate, negative):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work", type=Path)
-    parser.add_argument("--only", choices=["rust", "kani", "lean", "compare"])
+    parser.add_argument("--source", choices=[COUNT_REV[:8]],
+                        help="Read the pinned count-checking variant from local Git instead of the checkout")
+    parser.add_argument("--only", choices=["audit", "rust", "kani", "lean", "compare"])
     parser.add_argument("--harness", choices=list(HARNESSES), action="append")
     parser.add_argument("--negative", action="store_true")
     opt = parser.parse_args()
@@ -243,8 +381,8 @@ def main():
         parser.error("--harness requires --only kani")
     if opt.harness and len(opt.harness) != len(set(opt.harness)):
         parser.error("Duplicate --harness")
-    if opt.only == "rust" and opt.negative:
-        parser.error("Mutation controls require Kani or Lean")
+    if opt.only == "audit" and opt.negative:
+        parser.error("The source audit does not execute mutations")
     work = opt.work.resolve(strict=True)
     if work.parent != ROOT / "work" or not work.name.startswith("catalog."):
         parser.error("Use a private catalog.* directory in this checkout's work/")
@@ -256,16 +394,18 @@ def main():
                       RUSTUP_HOME=str(tools / "rustup"), CARGO_HOME=str(tools / "cargo"),
                       RUSTUP_TOOLCHAIN="1.100.1", KANI_HOME=str(tools), CARGO_BUILD_JOBS="1",
                       CARGO_NET_OFFLINE="true", CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0",
-                      CARGO_PROFILE_TEST_DEBUG="0")
+                      CARGO_PROFILE_TEST_DEBUG="0", CARGO_PROFILE_TEST_STRIP="none")
     runner = script(work, "verify-kani")
-    runner.check({m[0] for m in MUTATIONS} == set(HARNESSES), "Check mutation inventory")
-    original = excerpts(pinned(BATCH, DIGEST), runner.item)
-    print(f"Checked batch.rs SHA-256 {DIGEST}", flush=True)
+    source, checks_counts = batch_source(opt.source)
+    original = excerpts(source, runner.item, checks_counts)
+    audit(runner, original, checks_counts)
+    if opt.only == "audit":
+        return
     with tempfile.TemporaryDirectory(dir=work, prefix="crate-") as tmp:
         crate = Path(tmp)
         stage(crate, original)
         if opt.only in (None, "rust", "compare"):
-            rust(crate)
+            rust(crate, original, opt.negative, checks_counts)
             runner.check((crate / "groups.json").is_file(), "Missing Rust batch table")
         if opt.only in (None, "lean", "compare"):
             lean(work, crate, opt.negative)
