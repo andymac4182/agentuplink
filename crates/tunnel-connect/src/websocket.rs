@@ -82,6 +82,11 @@ impl Socket {
     }
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // The pump drops its only inbound sender as soon as it sees Close.
+        // Its writer can still be waiting on the queue at that point.
+        if self.inbound.is_closed() {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
         self.outbound
             .poll_reserve(cx)
             .map_err(|_| io::ErrorKind::BrokenPipe.into())
@@ -354,10 +359,13 @@ mod tests {
     use futures_util::FutureExt as _;
     use tokio::io::AsyncWriteExt;
 
-    fn datagram_writer(capacity: usize) -> (Datagrams, mpsc::Receiver<Buffer>) {
+    type Incoming = mpsc::Sender<io::Result<Buffer>>;
+
+    fn datagram_writer(capacity: usize) -> (Datagrams, mpsc::Receiver<Buffer>, Incoming) {
         let (tx, rx) = mpsc::channel(capacity);
+        let (incoming, inbound) = mpsc::channel(INBOUND);
         let socket = Socket {
-            inbound: mpsc::channel(INBOUND).1,
+            inbound,
             outbound: PollSender::new(tx),
             _lifetime: oneshot::channel().0,
         };
@@ -366,12 +374,12 @@ mod tests {
             unread: Buffer::new(),
             capsules: Capsules::default(),
         };
-        (stream, rx)
+        (stream, rx, incoming)
     }
 
     #[tokio::test]
     async fn a_cancelled_datagram_write_needs_no_spare_slot_at_shutdown() {
-        let (mut stream, mut rx) = datagram_writer(1);
+        let (mut stream, mut rx, _incoming) = datagram_writer(1);
         let pair = [datagram(b"one"), datagram(b"two")].concat();
         stream.write_all(&pair).await.unwrap();
         // The first message fills the queue, the second is still buffered.
@@ -395,7 +403,7 @@ mod tests {
     async fn a_partial_datagram_cannot_finish_until_its_tail_arrives() {
         let frame = datagram(b"last");
         for end in 1..frame.len() {
-            let (mut stream, mut rx) = datagram_writer(2);
+            let (mut stream, mut rx, _incoming) = datagram_writer(2);
             stream.write_all(&frame[..end]).await.unwrap();
             stream.flush().await.unwrap();
             let error = stream.shutdown().await.unwrap_err();
@@ -410,7 +418,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_large_datagram_is_admitted_in_bounded_writes() {
-        let (mut stream, mut rx) = datagram_writer(2);
+        let (mut stream, mut rx, _incoming) = datagram_writer(2);
         let payload = vec![7; MAX_DATAGRAM];
         let frame = datagram(&payload);
         let first = stream.write(&frame).await.unwrap();
@@ -423,7 +431,7 @@ mod tests {
 
     #[tokio::test]
     async fn datagram_shutdown_notices_a_receiver_lost_after_reservation() {
-        let (mut stream, rx) = datagram_writer(1);
+        let (mut stream, rx, _incoming) = datagram_writer(1);
         stream.write_all(&datagram(b"last")).await.unwrap();
         drop(rx);
         assert_eq!(
@@ -434,7 +442,7 @@ mod tests {
 
     #[tokio::test]
     async fn datagram_shutdown_releases_the_unused_reservation() {
-        let (mut stream, mut rx) = datagram_writer(OUTBOUND);
+        let (mut stream, mut rx, _incoming) = datagram_writer(OUTBOUND);
         stream.write_all(&datagram(b"last")).await.unwrap();
         stream.shutdown().await.unwrap();
         stream.shutdown().await.unwrap();
@@ -499,6 +507,36 @@ mod tests {
                     Err(mpsc::error::TryRecvError::Disconnected)
                 );
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_close_cannot_accept_a_later_websocket_reply() {
+        for reply in [false, true] {
+            let (tx, inbound) = mpsc::channel(INBOUND);
+            let (outbound, rx) = mpsc::channel(1);
+            let (lifetime, left) = oneshot::channel();
+            let stream = futures_util::stream::iter([Ok(Message::Close(None))]);
+            let mut task = std::pin::pin!(pump(futures_util::sink::drain(), stream, tx, rx, left));
+            // The pump saw the Close. Do not poll its writer again before EOF.
+            assert!(task.as_mut().now_or_never().is_none());
+            assert!(inbound.is_closed());
+            let client = Bytes {
+                socket: Socket {
+                    inbound,
+                    outbound: PollSender::new(outbound),
+                    _lifetime: lifetime,
+                },
+                unread: Buffer::new(),
+                ends_inside: false,
+            };
+            let (mut device, mut service) = tokio::io::duplex(1);
+            if reply {
+                service.write_all(b"x").await.unwrap();
+            }
+            service.shutdown().await.unwrap();
+            let transfer = crate::carry(client, &mut device, std::future::pending()).await;
+            assert_eq!(transfer.done, !reply);
         }
     }
 }

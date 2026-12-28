@@ -603,6 +603,31 @@ struct Places {
 }
 
 impl Places {
+    /// A device request remains an ordinary connection unless the handler
+    /// accepts its upgrade.
+    async fn upgrade(
+        self: &Arc<Self>,
+        shares: &Shares,
+        client: ClientAddress,
+        handler: impl Future<Output = Response>,
+    ) -> Response {
+        let Some(socket) = shares.reserve_device_socket(client.0).await else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let response = handler.await;
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+            // No proof can have been seen before this answer is sent.
+            self.connector.get_or_init(|| {
+                let DeviceSocket { place, unproven } = socket.upgrade();
+                // One that closes without a proof keeps its place all the same,
+                // or a stranger could have a new one as fast as it closes them.
+                tokio::spawn(until_proven(self.clone(), unproven));
+                place
+            });
+        }
+        response
+    }
+
     /// The relay's routes have verified this connector's proof.
     fn proven(&self) {
         self.proven.notify_one();
@@ -909,10 +934,6 @@ impl Front {
         if !request.uri().path().starts_with(DEVICE_SOCKETS) {
             return StatusCode::NOT_FOUND.into_response();
         }
-        let Some(socket) = self.service.shares.device_socket(client.0).await else {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        };
-        let DeviceSocket { place, unproven } = socket;
         let proving = Arc::downgrade(places);
         let service = Arc::downgrade(&self.service);
         request.extensions_mut().insert(OnKeyProven::new(move || {
@@ -924,17 +945,13 @@ impl Front {
                 places.proven();
             }
         }));
-        let response = call(self.devices.clone(), request).await;
-        // Anything else leaves an ordinary connection behind.
-        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-            // The socket is not the relay's before this answer is sent, so
-            // no proof can have been seen yet.
-            let _ = places.connector.set(place);
-            // One that closes without a proof keeps its place all the same,
-            // or a stranger could have a new one as fast as it closes them.
-            tokio::spawn(until_proven(places.clone(), unproven));
-        }
-        response
+        places
+            .upgrade(
+                &self.service.shares,
+                client,
+                call(self.devices.clone(), request),
+            )
+            .await
     }
 
     async fn address(
@@ -1009,6 +1026,68 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    async fn check_failed_device_upgrade(cancel: bool) {
+        use futures_util::FutureExt as _;
+
+        let shares = Shares::new(100, crate::share::DEFAULT_STREAMS);
+        let client = ClientAddress("203.0.113.7".parse().unwrap());
+        let places = Arc::new(Places {
+            listener: watch::Sender::new(None),
+            proven: Notify::new(),
+            connector: OnceLock::new(),
+        });
+        let _full: Vec<_> = (0..256)
+            .map(|_| shares.connection(client.0).now_or_never().unwrap().unwrap())
+            .collect();
+        let mut next = std::pin::pin!(shares.connection(client.0));
+        assert!(next.as_mut().now_or_never().is_none());
+
+        let entered = std::cell::Cell::new(false);
+        let attempt = places.upgrade(&shares, client, async {
+            entered.set(true);
+            if cancel {
+                std::future::pending::<()>().await;
+            }
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        });
+        if cancel {
+            let mut attempt = Box::pin(attempt);
+            assert!(attempt.as_mut().now_or_never().is_none());
+            assert!(
+                next.as_mut().now_or_never().is_none(),
+                "the handler is still deciding"
+            );
+            drop(attempt);
+        } else {
+            assert_eq!(attempt.await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        assert!(entered.get());
+        assert!(places.connector.get().is_none());
+        assert!(
+            next.as_mut().now_or_never().is_none(),
+            "an unaccepted upgrade added capacity"
+        );
+
+        let accepted = async { StatusCode::SWITCHING_PROTOCOLS.into_response() };
+        assert_eq!(
+            places.upgrade(&shares, client, accepted).await.status(),
+            StatusCode::SWITCHING_PROTOCOLS
+        );
+        assert!(places.connector.get().is_some());
+        assert!(next.as_mut().now_or_never().unwrap().is_some());
+        places.proven();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_device_upgrade_cannot_open_an_extra_connection() {
+        check_failed_device_upgrade(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_device_upgrade_cannot_open_an_extra_connection() {
+        check_failed_device_upgrade(true).await;
+    }
 
     #[tokio::test(start_paused = true)]
     async fn only_a_proof_gives_an_unproven_place_back_early() {

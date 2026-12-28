@@ -180,7 +180,7 @@ enum Share {
     ProofsWaitingOf(Network),
     /// A connector's socket for as long as it lasts.
     Connectors,
-    /// Sockets of one network admitted to proof. Only counted.
+    /// Upgraded sockets of one network. Only counted.
     ConnectorsOf(Network),
     /// As `Streams`, for those that wait.
     Waiting,
@@ -688,6 +688,32 @@ pub struct DeviceSocket {
     pub unproven: Held,
 }
 
+/// Global socket and proof slots held while the HTTP handler decides.
+/// A refusal or a cancelled handler drops both without changing the network.
+pub(crate) struct PendingDeviceSocket {
+    network: Network,
+    place: Held,
+    unproven: Held,
+}
+
+impl PendingDeviceSocket {
+    pub(crate) fn upgrade(self) -> DeviceSocket {
+        let Self {
+            network,
+            mut place,
+            unproven,
+        } = self;
+        // Count the socket and grant the oldest waiter its connection in
+        // one step so a newcomer cannot get ahead of the line.
+        let socket = Share::ConnectorsOf(network);
+        place.shares.push(socket.clone());
+        place.counts.free(&[Share::Connections(network)], |state| {
+            state.add(&[socket]);
+        });
+        DeviceSocket { place, unproven }
+    }
+}
+
 impl Shares {
     /// With room for the sockets of this many connectors, and for clients in
     /// three quarters of `streams`.
@@ -888,6 +914,13 @@ impl Shares {
     /// A place for a connector's socket that may start to prove its key, when
     /// it is its turn.  Drop `unproven` once it has, or after [`PROOF_TIME`].
     pub async fn device_socket(&self, client: IpAddr) -> Option<DeviceSocket> {
+        Some(self.reserve_device_socket(client).await?.upgrade())
+    }
+
+    pub(crate) async fn reserve_device_socket(
+        &self,
+        client: IpAddr,
+    ) -> Option<PendingDeviceSocket> {
         let network = Network::of(client);
         let known = self.known.send_if_modified(|known| {
             known
@@ -904,17 +937,13 @@ impl Shares {
         let proof = Wanted::one(Share::Sockets(known.then_some(network)));
         // Reserve the global slot while waiting. A refusal, timeout or
         // cancellation before we collect the proof slot adds no capacity.
-        let mut place = self.take(&Wanted::one(Share::Connectors))?;
+        let place = self.take(&Wanted::one(Share::Connectors))?;
         let unproven = self.soon(proof, room, TURN).await?;
-
-        // Count the socket for its network and grant its extra connection
-        // in one step so a newcomer cannot get ahead of the line.
-        let socket = Share::ConnectorsOf(network);
-        place.shares.push(socket.clone());
-        self.counts.free(&[Share::Connections(network)], |state| {
-            state.add(&[socket]);
-        });
-        Some(DeviceSocket { place, unproven })
+        Some(PendingDeviceSocket {
+            network,
+            place,
+            unproven,
+        })
     }
 }
 
