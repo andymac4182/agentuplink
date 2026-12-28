@@ -219,7 +219,9 @@ instead, and the app goes by the relay or asks again. Who leaves while waiting g
 a turn and says nothing loses it after 5 seconds, so it takes 16 such apps or links to hold all turns. Once inside,
 one app has at most 8 of the 64 places. An app needs two. The machine reserves both the app's place and a
 machine-wide place before it sends a direct welcome. If either is unavailable, it closes the new connection.
-An app should keep its working relay until direct admission succeeds.
+An app should keep its working relay until direct admission succeeds. When HTTP/2 ends on a direct
+connection, the machine waits up to 500 ms for the app to finish its WebSocket close, holding both places.
+It discards at most 64 KiB of remaining data without forwarding it to the service.
 
 **What an app gives away by looking.** Each time it connects or changes networks it asks at all addresses it knows for
 the machine. In a café somebody else can have `192.168.1.5`, or listen. They learn that address and port, and that

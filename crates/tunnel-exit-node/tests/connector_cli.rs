@@ -54,6 +54,31 @@ fn a_new_join_rejects_direct_without_sealing_before_enrolling() {
 }
 
 #[test]
+fn asking_by_environment_also_requires_sealing() {
+    let home = tempfile::tempdir().unwrap();
+    for mode in [None, Some("off")] {
+        let mut command = connector();
+        if let Some(mode) = mode {
+            command.env("RELAY_CONNECTOR_SEALED", mode);
+        }
+        let output = command
+            .arg("--stop-on-stdin-close")
+            .env("AGENT_UPLINK_HOME", home.path())
+            .env("RELAY_CONNECTOR_STATE_DIR", home.path())
+            .env("RELAY_CONNECTOR_TOKEN", "synthetic")
+            .env("RELAY_CONNECTOR_DIRECT", "ask")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("RELAY_CONNECTOR_DIRECT needs RELAY_CONNECTOR_SEALED")
+        );
+    }
+}
+
+#[test]
 fn it_says_which_protocol_it_speaks() {
     let output = connector().arg("--version").output().expect("run");
     assert!(output.status.success());

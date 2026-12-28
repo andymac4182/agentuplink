@@ -108,8 +108,11 @@ hosted infrastructure are outside this test.
 Run the listener checks independently with
 `cargo test --locked -p tunnel-exit-node --lib connector::on_request::tests`.
 They use real loopback sockets and advance Tokio's clock between connections
-to cross the production 30-second offer and 300-second idle deadlines. They
-do not wait five wall-clock minutes or put the computer to sleep.
+to cross the production 30-second offer and 300-second idle deadlines.
+On a dual-stack host, one request opens both loopback listeners. The unused
+IPv4 listener expires while the IPv6 connection still carries requests.
+On an IPv4-only host, the test opens a second IPv4 listener separately.
+These checks do not wait five wall-clock minutes or put the computer to sleep.
 
 ## Direct device transport checks
 

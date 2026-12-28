@@ -139,9 +139,13 @@ async fn open(own: IpAddr, machine: &Arc<Machine>) -> Option<Port> {
 /// at an address that the internet knows.
 fn may_be_near(app: IpAddr, own: IpAddr) -> bool {
     match (app.to_canonical(), own.to_canonical()) {
+        // Only the loopback fixtures supply these addresses. Discovery
+        // excludes both families on a real machine.
+        #[cfg(any(test, feature = "test-hooks"))]
+        (app, own) if own.is_loopback() => app == own,
         (IpAddr::V4(app), IpAddr::V4(own)) => {
             (is_shared(app) && is_shared(own))
-                || (own.is_private() || own.is_link_local() || own.is_loopback())
+                || (own.is_private() || own.is_link_local())
                     && app.octets()[..2] == own.octets()[..2]
         }
         (IpAddr::V6(app), IpAddr::V6(own)) => {
@@ -320,7 +324,7 @@ mod tests {
         let app = desk.comes(at).await.unwrap();
         assert_eq!(desk.machine.inside_directly(), 1);
         // For as long as somebody is there, and a while after.
-        desk.after(FOR_ONE_THAT_ASKED + LOOK).await;
+        desk.after(Duration::from_secs(31)).await;
         let second = desk.comes(at).await.unwrap();
         // An app that came directly has no need to ask, and is told of none.
         assert_eq!(second.direct(), Some(&[][..]));
@@ -333,15 +337,17 @@ mod tests {
         .await
         .unwrap();
         desk.after(LOOK).await;
-        desk.after(AFTER_THE_LAST - LOOK * 3).await;
+        desk.after(Duration::from_secs(297)).await;
         drop(TcpStream::connect(at).await.unwrap());
         desk.after(LOOK * 4).await;
         closed(at).await;
         // The next one that asks has another.
         let again = desk.asks(&[own]).await;
         let at = &again.direct().unwrap()[0];
-        // A TCP connection alone does not renew an unused listener.
-        desk.after(FOR_ONE_THAT_ASKED - LOOK * 2).await;
+        // A further offer renews it. Merely establishing TCP does not.
+        desk.after(Duration::from_secs(28)).await;
+        assert_eq!(desk.asks(&[own]).await.direct(), again.direct());
+        desk.after(Duration::from_secs(28)).await;
         drop(TcpStream::connect(at).await.unwrap());
         desk.after(LOOK * 3).await;
         closed(at).await;
@@ -361,19 +367,26 @@ mod tests {
     #[tokio::test]
     async fn a_busy_port_does_not_keep_an_unused_offer_open() {
         let desk = Desk::new(true).await;
-        // Use IPv6 and IPv4 loopback. On IPv4-only machines bind two
-        // independent listeners on the same address instead.
-        let other = match open(Ipv6Addr::LOCALHOST.into(), &desk.machine).await {
-            Some(port) => port,
-            None => open(HERE, &desk.machine).await.unwrap(),
+        let both = [HERE, Ipv6Addr::LOCALHOST.into()];
+        desk.addresses.send_replace(both.to_vec());
+        let by_relay = desk.asks(&both).await;
+        let offers = by_relay.direct().unwrap();
+        let unused = &offers[0];
+        let (busy, _extra) = match offers {
+            // Both sockets belong to the same owner and offer.
+            [_, second] => (second.clone(), None),
+            // IPv4-only machines can still exercise the per-listener count.
+            [_] => {
+                assert!(TcpListener::bind((both[1], 0)).await.is_err());
+                let other = open(HERE, &desk.machine).await.unwrap();
+                let extra = AbortOnDropHandle::new(tokio::spawn(other.accepting));
+                (other.at.to_string(), Some(extra))
+            }
+            _ => panic!("expected one port per loopback interface"),
         };
-        let busy = other.at;
-        let _open = AbortOnDropHandle::new(tokio::spawn(other.accepting));
-        let mut app = desk.comes(&busy.to_string()).await.unwrap();
-        let by_relay = desk.asks(&[HERE]).await;
-        let unused = &by_relay.direct().unwrap()[0];
-        assert_ne!(busy.to_string(), *unused);
-        desk.after(FOR_ONE_THAT_ASKED + LOOK).await;
+        assert_ne!(busy, *unused);
+        let mut app = desk.comes(&busy).await.unwrap();
+        desk.after(Duration::from_secs(31)).await;
         ask(&mut app).await.unwrap();
         closed(unused).await;
     }
