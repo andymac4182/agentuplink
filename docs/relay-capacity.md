@@ -121,6 +121,37 @@ could is not known until the exits run elsewhere (M6-C884). The
 mix the machine moved memory to disk, and small calls to all 20,000 fell to 719
 in the slowest second.
 
+### Verifying synthetic POSTs on one relay
+
+Ordinary measurements, including the table above, check HTTP 200, the
+reported upload length and the reply length. A swapped reply of the same
+size can pass. For a separate correctness run, set
+`RELAY_FLEET_VERIFY_POSTS=1` on the driver. Leave it unset or set it to
+`0` for the original workload. When starting the Rust example directly,
+`--verify-posts true` on `origin`, `exits` and `call` overrides the environment.
+Use one rebuilt example for all three. Older binaries can ignore the setting.
+
+Each caller process gets a fresh run ID and assigns a distinct index to
+every POST across its workers. The origin reconstructs the expected bytes
+from the synthetic path, direction and upstream Host. A private exit sets
+that Host from its own device and service IDs. A public T3 connector supplies
+its configured name and port, omitting port 443. This checks the routed
+public address. It cannot identify the physical machine behind it.
+
+The origin checks every upload byte through the end of the body before
+returning a successful reply. The caller requires HTTP 200 and checks
+every reply byte through the end before counting an answer or reporting
+timing evidence. Each direction accepts 64 to 65,536 bytes. Each sender
+generates one body and each receiver compares frames with at most 4 KiB
+of scratch space. Work scales with the bytes checked. There is no stored
+history of bodies and the check makes no claim about exactly-once delivery.
+Keep these timings separate from ordinary capacity results.
+
+For the [short one-relay checks](testing.md#verified-one-relay-post-checks),
+require `verified_posts` in each caller summary. A failed or incomplete
+offer exits unsuccessfully. Ordinary summaries and numeric restart GETs
+keep their existing format.
+
 ### How fast Redis has to save
 
 Redis saves its log to disk before it answers (`appendfsync always`), and a

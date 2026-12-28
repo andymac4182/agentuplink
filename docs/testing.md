@@ -245,6 +245,51 @@ lost sessions, 21 changes and 21 distinct [overlap records](redis-transport-swit
 Check the restarted relay too. A synthetic driver test alone cannot establish
 these live results.
 
+## Verified one-relay POST checks
+
+Use the [opt-in fixture](relay-capacity.md#verifying-synthetic-posts-on-one-relay)
+for a separate correctness run. Use one dedicated `CARGO_TARGET_DIR` for
+the example, tests and relay at the same revision.
+
+```sh
+cargo --locked fmt --all -- --check
+cargo test --locked -p tunnel-test-harness --features fleet --example relay_fleet --no-run
+timeout -k 2s 30s cargo test --locked -p tunnel-test-harness --features fleet --example relay_fleet -- --test-threads=1
+cargo clippy --locked -p tunnel-test-harness --features fleet --all-targets -- -D warnings
+cargo build --locked -p tunnel-relay --bin tunnel-relay
+cargo build --locked -p tunnel-test-harness --features fleet --example relay_fleet
+```
+
+The example tests cover both HTTP request shapes, concurrent calls,
+same-length swaps across calls, runs and destinations, corrupt suffixes,
+truncated and extra data, read errors, missing end-of-body, refusals,
+incomplete totals and the default workload.
+
+On Linux with `/proc`, use the driver's dedicated loopback TLS Redis.
+For the public HTTP/1 path, `home.fleet.test` and `relay.fleet.test` must
+already resolve to loopback. Private calls use HTTP/2. This small run
+visits every exit in turn, then one busy exit of each kind.
+
+```sh
+RELAY_FLEET_VERIFY_POSTS=1 timeout -k 5s 60s python3 -I -B scripts/relay-fleet.py \
+  --relay "${CARGO_TARGET_DIR:?}/debug/tunnel-relay" \
+  --program "$CARGO_TARGET_DIR/debug/examples/relay_fleet" \
+  --ws 2 --h2 2 --h3 2 --t3 2 --idle 1 --few 1 --callers 4 --call-seconds 1 \
+  --calls 16x256/256,16x4096/16384,16x65536/65536
+```
+
+Require a clean exit, eight ready exits and six `calls` reports covering
+`many` and `few` for every size. Each must have `asked`, `answered` and
+`verified_posts` all equal to 16, empty `failures` and zero `lost`.
+Repeat with the variable unset to check ordinary results without
+`verified_posts`. Record only counters, sizes and timings. Keep synthetic
+bodies and credentials out of the evidence.
+
+With a driver that supports `--beside`, use a POST offer for the primary
+caller. Check the second sign-in's independent `verified_posts` total in
+`beside` against its own rate times duration. It uses 256 bytes each way.
+Both caller totals and a positive overlap are required for each report.
+
 ## Mixed relay ticket checks
 
 Use a disposable loopback Redis primary in `TEST_REDIS_URL`. Set
