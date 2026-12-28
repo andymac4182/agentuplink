@@ -301,18 +301,20 @@ async fn only_a_connection_with_nothing_open_goes_to_the_next() {
         (&[&["BLPOP k 1"]], true),
         (&[&["WATCH k"]], false),
         (&[&["WATCH k"], &["UNWATCH"]], true),
+        // This server answers EXEC with a status, which cannot establish
+        // that MULTI ended. The transaction schedules replay real shapes.
         (
             &[&["WATCH k"], &["GET k"], &["MULTI", "SET k v", "EXEC"]],
-            true,
+            false,
         ),
-        (&[&["watch k"], &["multi"], &["exec"]], true),
+        (&[&["watch k"], &["multi"], &["exec"]], false),
         (&[&["MULTI"]], false),
         (&[&["MULTI"], &["SET k v"]], false),
         (&[&["MULTI"], &["DISCARD"]], true),
         // Inside a transaction it is only queued.
         (&[&["WATCH k"], &["MULTI", "UNWATCH"]], false),
         (&[&["MULTI", "EXEC", "WATCH k"]], false),
-        (&[&["MULTI", "EXEC", "MULTI", "EXEC"]], true),
+        (&[&["MULTI", "EXEC", "MULTI", "EXEC"]], false),
     ] {
         let servers = Servers::new(4096);
         let leases = servers.leases(few(1));

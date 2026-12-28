@@ -1339,6 +1339,52 @@ including 17 focused checks and 103 selected tests (56 unit, 4 connect,
 13 lease, 30 shared). There were no doctests. The same offline limits
 apply.
 
+### Redis lease lifecycle correspondence
+
+Use the [offline lease commands](#redis-lease-lifetime-checks) above.
+The filters here select the regression cases within the same client.
+The correspondence below describes production decisions and observable
+results. Formal verification and live Redis behavior remain separate.
+
+**AU-REDIS-DRIVER-11** checks [transaction reuse](../crates/redis-transport/src/lease/schedules/transactions.rs).
+
+```sh
+cargo test --offline --locked -j 1 -p redis-transport --lib --test lease --no-fail-fast -- transactions:: only_a_connection_with_nothing an_exec_that_failed a_request_given_up
+```
+
+At `a83fe18a`, a one-connection pool gave the next caller connection 1
+after `MULTI`, `DISCARD extra`, `UNWATCH` received `+OK`, `-ERR`,
+`+QUEUED`. The regression now sees all three replies unchanged, EOF on
+the first stream and connection 2 on the next checkout.
+
+In [line.rs](../crates/redis-transport/src/line.rs), `Line::run` keeps
+one `Control` tag per leased command position before the request buffer
+becomes the reply buffer. It skips this scan for ordinary shared commands.
+Up to 16 tags stay inline. Longer groups use temporary one-byte tags
+bounded by the reply byte budget. No arguments are copied. After all
+replies arrive, `Open::after` pairs each tag with its top-level value.
+
+| Event | State after the reply |
+| --- | --- |
+| Attempted `MULTI` | `Multi`, including a previously watched connection |
+| Attempted `WATCH` | `Watch` unless already in `Multi` |
+| `UNWATCH` with `+OK` | `None` unless in `Multi` |
+| `DISCARD` with `+OK` | `None` |
+| `EXEC` with an array, null array or exact `EXECABORT` error code | `None`, including arrays with nested errors |
+| Other replies, including a queued terminator or failed discard | Unchanged |
+
+`Leased::drop` returns a connection only when `Line::is_clean` sees
+both an idle line and `Open::None`. Interruption keeps the line busy.
+The existing lease test server gives `EXEC` a generic status that cannot
+confirm termination. The tests now require replacement in those cases
+and check reuse with array replies for the corresponding sequences.
+
+On macOS 27.0 arm64 with Rust 1.100.1, client tree
+`22a03062784da85b19c055dd160858d2445c654a` passed seven focused checks
+and 107 selected tests (60 unit, 4 connect, 13 lease, 30 shared).
+Formatting, the default library check and strict library and all-target
+client Clippy passed. There were no doctests.
+
 ## Frame parsing and transport conformance
 
 Give the frame codec independent tests before introducing real sockets. Test round trips, negotiated versions, unknown frame kinds, malformed lengths, truncated payloads, invalid encoding, duplicate identifiers, sequence violations, binary payloads, and configured maximum sizes. Parsing must reject oversized input before allocating according to an attacker-supplied length.

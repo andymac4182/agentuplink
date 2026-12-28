@@ -15,6 +15,8 @@ use tokio::{
 use super::*;
 use crate::{ConnectConfig, Fresh, Login};
 
+mod transactions;
+
 struct Local(UnboundedSender<DuplexStream>);
 
 impl Dial for Local {
