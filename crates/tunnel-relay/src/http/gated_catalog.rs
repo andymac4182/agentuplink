@@ -55,6 +55,9 @@ pub(super) const DEVICES: Uuid = Uuid::nil();
 /// can read the claim meanwhile.
 pub(super) const CLAIMS: Uuid = Uuid::max();
 
+/// Hold the initial consumer lookup, before the owner or grant is read.
+pub(super) const CONSUMERS: Uuid = Uuid::from_u128(u128::MAX - 1);
+
 /// Hold this instead of a tenant to hold the answers to owner reads.
 pub(super) const OWNERS: Uuid = Uuid::from_u128(1);
 
@@ -217,6 +220,7 @@ impl Catalog for GatedCatalog {
         subject: &str,
         tenant: Option<Uuid>,
     ) -> Result<Option<AuthenticatedConsumer>> {
+        self.wait_while_held(CONSUMERS).await;
         if self.fails_consumers {
             return Err(CatalogError::Database(
                 std::io::Error::other("consumer reads fail").into(),

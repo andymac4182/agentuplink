@@ -4816,15 +4816,6 @@ pub(crate) async fn handle_peer_http_stream(
         ForwardHints::opening(request.request().headers())
     };
     let ingress_reopens = ForwardHints::reopens(request.request().headers());
-    // Register before OPEN so a fast actor can never release its last
-    // exit between admission and registration here. The guard outlives
-    // actor close and the peer writer's bounded finish below. Cancellation
-    // drops it together with the hop.
-    let _response = handle
-        .http_hop_aggregates()
-        .responses()
-        .filter(|responses| !responses.is_closed())
-        .map(tokio_util::task::TaskTracker::token);
     let mut registration = match handle
         .open_http_stream(
             consumer,

@@ -78,7 +78,10 @@ feature modes. In the same modes, run the relay library tests matching
 `leaving_peer_writers` and `leaving_waits_for_the_last_forwarded_response_writer`.
 One holds a writer past the deadline. The other stalls the final peer DATA
 through FORGET. The client and both peer endpoints must finish within the
-original departure window after the last exit leaves.
+original departure window after the last exit leaves. Also run
+`leaving_waits_for_the_incoming_authorization_and_refusal`, which holds a
+second request in the first owner-side catalog read while the only active
+call finishes and the exit leaves.
 Also run `cargo test --locked -p tunnel-test-harness --features
 fleet --example relay_groups` for the harness shutdown tests.
 

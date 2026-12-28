@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T12:21:48+10:00
+Last updated: 2026-12-28T12:27:56+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5885,3 +5885,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T12:16:14+10:00 | M7-C266 / M7-C263 | bounded pause retry, awaiting tests | codex-heron reproduced the timing gap by tracing refusals at 175, 225 and 325 ms against the pause ending at 425 ms. An opt-in ingress can retry a proven owner-not-ready refusal once at 480 ms within the original unchanged-owner wait. Deterministic schedule tests cover both feature modes, no repeat at the limit and no extra try after ambiguous failures. Coordinator reruns pending. |
 | 2026-12-28T12:17:43+10:00 | M7-C266 | rolling request accounting, awaiting tests | codex-heron retained failed individual request joins during load and final drain so a missing sample cannot pass rolling verification. Caller cadence, normal trial policy and the 20-second drain budget are unchanged. A bounded harness regression covers both interrupted joins and successful completions. Coordinator reruns pending. |
 | 2026-12-28T12:21:48+10:00 | M7-C266 | final response regression tightened | codex-heron applied the same absolute one-second departure deadline to the stalled writer, client answer and ingress terminal record. The test also checks both terminal outcomes on the owner and identifies the original stream. No runtime changes. Awaiting coordinator tests. |
+| 2026-12-28T12:27:56+10:00 | M7-C266 | incoming authorization, awaiting tests | codex-heron moved opt-in tracking to the authenticated peer callback before the first consumer read. A two-request loopback regression holds that read through the last owner release and requires a typed owner-changed refusal with no further device OPEN. The local writer still lacks transport-level delivery confirmation. That API needs coordination with the transport owner. |
+| 2026-12-28T12:27:56+10:00 | M7-C261 through M7-C269 | coordinator results on `6d2b7079` | Coordinator reported 218 focused passes. The tightened final-answer test on `9ba5b3a8`, later corrections, persistence and real rolling controls require separate evidence. |

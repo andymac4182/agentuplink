@@ -99,7 +99,16 @@ impl ProxyIngress {
         owner_limits: crate::RelayLimits,
         readiness: Option<Arc<PeerReadiness>>,
     ) -> Self {
-        Self::with_exports(label, wait, slots, owner_limits, readiness, proxy_exports()).await
+        Self::with_exports(
+            label,
+            wait,
+            slots,
+            owner_limits,
+            readiness,
+            proxy_exports(),
+            OwnerAnswers::AtOnce,
+        )
+        .await
     }
 
     async fn with_exports(
@@ -109,6 +118,7 @@ impl ProxyIngress {
         owner_limits: crate::RelayLimits,
         readiness: Option<Arc<PeerReadiness>>,
         exports: crate::HttpForwardExports,
+        answers: OwnerAnswers,
     ) -> Self {
         let http_body_zstd = owner_limits.http_body_zstd;
         let exit_groups = owner_limits.exit_groups;
@@ -121,7 +131,7 @@ impl ProxyIngress {
             http_body_zstd_max_busy_percent: 100,
             ..owner_limits
         };
-        let relays = TwoRelays::start_with(label, owner_limits).await;
+        let relays = TwoRelays::start_answering(label, owner_limits, answers).await;
         relays
             .fixture
             .catalog
@@ -795,6 +805,69 @@ async fn a_forwarded_call_asks_for_zstd_bodies_again_and_counts_one_hop() {
     assert_eq!(labels, ["on"]);
 }
 
+/// M7-C266. A second peer request is already here when the only active
+/// stream ends. Its first consumer lookup has not returned. It must still
+/// get its own pre-dispatch refusal once the owner has gone.
+#[tokio::test]
+async fn leaving_waits_for_the_incoming_authorization_and_refusal() {
+    use crate::http::gated_catalog::CONSUMERS;
+
+    let slot = Arc::default();
+    let mut ingress = ProxyIngress::with_exports(
+        "peer-leaving-auth",
+        Duration::from_secs(5),
+        2,
+        crate::RelayLimits {
+            http_open_reservations: true,
+            ..Default::default()
+        },
+        None,
+        proxy_exports(),
+        OwnerAnswers::Held(Arc::clone(&slot)),
+    )
+    .await;
+    ingress.slots.clear();
+    let owner = ingress.relays.fixture.handle.clone();
+    let peers = owner.http_hop_aggregates();
+    peers.track_responses();
+    let writers = peers.responses().expect("drain enabled");
+    let first = ingress.send(&selector(), 0).await;
+    let open = ingress.offer("one-active-offer").await;
+    let ack = timeout(BUDGET, ingress.receive_read(&open))
+        .await
+        .expect("full request");
+    let catalog = slot.get().expect("owner catalog");
+    catalog.hold(CONSUMERS);
+    let second = ingress.send(&selector(), 0).await;
+    timeout(BUDGET, catalog.until_held(1))
+        .await
+        .expect("consumer read");
+    assert_eq!(writers.len(), 2, "include the authorization in progress");
+
+    ingress.answer_read(&open, ack).await;
+    assert_eq!(
+        timeout(BUDGET, read(first)).await.expect("first call"),
+        (200, serde_json::json!({"survived": true}))
+    );
+    let mut drain = Box::pin(owner.let_exits_go(Duration::from_secs(1)));
+    tokio::select! {
+        biased;
+        result = &mut drain => panic!("returned during the catalog read: {result:?}"),
+        () = until(|| async {
+            writers.is_closed() && writers.len() == 1
+                && ingress.relays.fixture.catalog.current_owner(tenant_id(), device_id(), Utc::now()).await.expect("owner").is_none()
+        }) => {}
+    }
+    catalog.release(CONSUMERS);
+    let went = drain.await.expect("refusal inside the original window");
+    assert_eq!((went.idle, went.cut), (1, 0));
+    assert!(writers.is_empty());
+    let refused = timeout(BUDGET, read(second)).await.expect("second call");
+    assert_refused(&refused, 503, "PEER_UNAVAILABLE", "owner relay changed");
+    assert_eq!(ingress.relays.more_opens(), 0, "no extra device dispatch");
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}
+
 /// M7-C266. FORGET settles the exit stream before the peer's DATA writer
 /// has finished. A stop in that gap must not tear down the writer.
 #[tokio::test]
@@ -978,6 +1051,7 @@ async fn even_out_cancels_a_dropped_call_to_a_silent_exit() {
         limits,
         None,
         proxy_exports_with_deadline(3),
+        OwnerAnswers::AtOnce,
     )
     .await;
     ingress.slots.clear();

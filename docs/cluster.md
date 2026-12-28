@@ -808,7 +808,9 @@ If the exit stays busy, admission resumes for at least 500 ms before another
 pause. The final quarter and the overall stop deadline remain unchanged.
 
 The window ends early once all exits have left and the owner has finished
-writing their HTTP responses to peers. An exit can already have seen
+writing their HTTP responses to peers. This includes requests handed to the
+owner before its last exit leaves, even during the first authorization read.
+A pending request still gets its own admission decision. An exit can already have seen
 FORGET while DATA or FIN is queued for its ingress. Those peer writers get
 only the time left in the same window, with their existing terminal timeout.
 A call that stays open does not make the window longer. A second stop signal ends the process at once, as in any other step. The service manager has to allow for this time and about ten seconds more: `TimeoutStopSec` is 45 s for a cluster node in `deploy/aws` and `kill_timeout` 60 s on Fly.
