@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T16:31:15+10:00
+Last updated: 2026-12-28T17:05:23+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1806,9 +1806,9 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 
 | ID | Task | Status | Owner | Acceptance scope and evidence | Completed at |
 | --- | --- | --- | --- | --- | --- |
-| MESH-COORD-01 | Share fenced leases and expiring holder advertisements. | in progress | Codex | [Local checks](shared-mesh.md#verification) for memory and disposable Redis. Check one fill for 100 concurrent callers, stale owner rejection, conditional cleanup, cancellation, expiry and unknown writes. | — |
-| MESH-CACHE-01 | Combine cache tiers, adaptive peer reads, verified streaming and optional fill coordination. | in progress | Codex | [Local checks](shared-mesh.md#verification) for slow and corrupt peers, bounded warming, renewal, loser cleanup and independent reads during maintenance. Check the standalone cache meter and Rust 1.95 consumer. | — |
-| MESH-LOCAL-01 | Bound local admission and add an optional immutable disk tier. | in progress | Codex | [Local checks](shared-mesh.md#verification) for pinned reads, atomic promotion, cancellation, disk headroom, concurrent reservations, startup reconciliation and corruption. | — |
+| MESH-COORD-01 | Share fenced leases and expiring holder advertisements. | verified local | Codex | [Local checks](shared-mesh.md#cache-verification) at `b0ec9dfafb94`. Memory and Redis each served 100 callers with one fill. Stale owners, conditional removal, expiry, cancellation and lost replies passed. | 2026-12-28T17:05:23+10:00 |
+| MESH-CACHE-01 | Combine cache tiers, adaptive peer reads, verified streaming and optional fill coordination. | verified local | Codex | [Local checks](shared-mesh.md#cache-verification) at `b0ec9dfafb94`. Slow and corrupt replicas, loser cancellation, bounded warming, renewal, concurrent reads during maintenance and verified staging passed. The Rust 1.95 consumer and standalone meter passed. | 2026-12-28T17:05:23+10:00 |
+| MESH-LOCAL-01 | Bound local admission and add an optional immutable disk tier. | verified local | Codex | [Local checks](shared-mesh.md#cache-verification) at `b0ec9dfafb94`. Temporary directory tests covered atomic promotion, pins, cancellation, corruption and restart recovery. Concurrent reservations and simulated headroom limits passed. | 2026-12-28T17:05:23+10:00 |
 | PERF-01 | Share bounded transport primitives and test fixtures with mount-rs. Keep relay owner, Redis and record-copy work in the mesh task. | implemented awaiting verification | Codex | [Scope and reruns](shared-mesh.md). Test all shared packages, both consumers, real Redis and delayed and impaired peer streams. Rerun the full workspace and hosted M7, rotation and adapter gates before carrying forward any affected historical verification. | — |
 | PERF-02 | Share raw 9P fields without changing either filesystem profile. | implemented awaiting verification | Codex | [Scope](shared-mesh.md). Re-encode the shared fixtures in both codecs at every split and run both package suites. Keep the profile-specific UTF-8 and qid checks. Rerun filesystem acceptance before renewing its historical verification. | — |
 | MPATH-01 | [x] Read the caller, the grant and the owner of a forwarded HTTP request in one Redis operation at each relay. | implemented awaiting verification | Claude | [What a forwarded request reads](cluster.md). Redis calls for each request: 8 to 3. `redis_pinned_service_lookup_preserves_indices_grant_and_tenant` checks that the owner comes only with a live grant and equals a separate read. Hosted M7 is still to run. | — |
@@ -5848,3 +5848,6 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T16:31:15+10:00 | MESH-COORD-01 | new scope | Reusable memory and Redis coordination. Local acceptance pending. |
 | 2026-12-28T16:31:15+10:00 | MESH-CACHE-01 | new scope | Optional coordinated cache engine and streaming verification. Local acceptance pending. |
 | 2026-12-28T16:33:34+10:00 | MESH-LOCAL-01 | new scope | Shared admission and optional disk store. Local acceptance pending. |
+| 2026-12-28T17:05:23+10:00 | MESH-COORD-01 | first completion | [Local checks](shared-mesh.md#cache-verification) at `b0ec9dfafb94` on macOS arm64. Memory and Redis each served 100 callers with one fill. Stale owners, conditional removal, expiry, cancellation and lost replies passed. |
+| 2026-12-28T17:05:23+10:00 | MESH-CACHE-01 | first completion | [Local checks](shared-mesh.md#cache-verification) at `b0ec9dfafb94` on macOS arm64. Slow and corrupt replicas, loser cancellation, bounded warming, renewal, concurrent reads during maintenance and verified staging passed. The Rust 1.95 consumer and standalone meter passed. |
+| 2026-12-28T17:05:23+10:00 | MESH-LOCAL-01 | first completion | [Local checks](shared-mesh.md#cache-verification) at `b0ec9dfafb94` on macOS arm64. Temporary directory tests covered atomic promotion, pins, cancellation, corruption and restart recovery. Concurrent reservations and simulated headroom limits passed. |

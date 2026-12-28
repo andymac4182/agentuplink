@@ -159,15 +159,6 @@ cargo test --release --locked -p tunnel-transport --test peer_stalls -- --ignore
 cargo test --locked -p tunnel-transport --test e1_peer_liveness -- --include-ignored --test-threads=1
 ```
 
-To exercise the optional cache paths, install the `redis-server` binary
-and start a disposable Redis primary on loopback. Set `REDIS_TWIN_TEST_ADDRESS` to its socket address. This
-runs the shared-store contracts and the coordinated cold-read test with
-ten independent Redis connections.
-
-```sh
-cargo test --locked -p mesh-cache -p mesh-coordination -p mesh-cache-distributed --all-features -- --include-ignored --test-threads=1
-```
-
 Each impairment profile runs four waves of eight streams. Check the
 connection identifier and cumulative accepted streams after each wave.
 Counting one visible connection cannot distinguish reuse from a redial.
@@ -177,6 +168,45 @@ delayed and impaired loopback cases and the mount-rs standalone lock checks.
 Injected delays are local test conditions. Record actual queue time and
 packet effects separately from application timings. Recheck deployment
 latency and throughput on separate hosts before sizing a fleet.
+
+### Cache verification
+
+On macOS arm64 at `b0ec9dfafb94`, all 156 cache and coordination tests
+passed on both Rust 1.95.0 and 1.100.1 with Redis 8.12.1. One hundred
+concurrent cold reads across ten independent Redis connections made one
+origin read. A separate singleflight test used 100 independent Redis
+clients. Disk checks used temporary directories and simulated headroom.
+An external Rust 1.95 project also compiled against the three path
+dependencies with disk, coordination and Redis enabled.
+
+Install `redis-server` for the tests that start their own instances. Start
+a disposable Redis primary on loopback for the shared tests and set
+`REDIS_TWIN_TEST_ADDRESS` to its socket address, such as `127.0.0.1:6379`.
+
+```sh
+cargo test --locked -p mesh-coordination -p mesh-cache -p mesh-cache-distributed --all-features --no-fail-fast -- --include-ignored --test-threads=1
+cargo +1.95.0 test --locked -p mesh-coordination -p mesh-cache -p mesh-cache-distributed --all-features -- --include-ignored --test-threads=1
+cargo test --locked -p mesh-coordination -p mesh-cache -p mesh-cache-distributed
+cargo test --locked -p mesh-cache --no-default-features
+```
+
+The [standalone meter](../crates/mesh-cache-distributed/measure/README.md)
+matched the per-operation allocation, reallocation, byte and live-byte
+counts from `1da52f95` in all 19 cases. The local instruction limits passed.
+Use the same Apple silicon host and Rust toolchain for both revisions.
+
+```sh
+cd crates/mesh-cache-distributed/measure
+cargo test --release --locked
+cargo run --release --locked
+cargo test --release --locked --features cpu
+```
+
+These results cover the three crates locally. The parallel workspace run
+hit the transport shutdown test tracked in [M7-C222](tasks.md).
+It returned `ConnectionClosed` during this run. All 124 tests in the same
+transport library binary passed serially. Hosted CI and downstream
+adoption remain separate checks.
 
 ### CONNECT-UDP
 
