@@ -10,7 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from inventory import HERE, SOURCE_COLUMNS, SUPPLEMENT, collect_files, report, require, sources
+from inventory import HERE, PIN, SOURCE_COLUMNS, SUPPLEMENT, TREES, collect_files, report, require, sources
 
 MANIFEST = HERE.parent / "Cargo.toml"
 # These commands have no matching upstream assertion. Require their
@@ -63,7 +63,11 @@ def mapping(cases, directory=HERE / "cases"):
             index.setdefault((path, key), []).append(c)
 
     rows = {}
-    for file in sorted(directory.glob("*.cases")):
+    revision, = {case.revision for case in cases}
+    # Shared decisions use stable names if a later pin moved an item.
+    files = sorted(directory.glob("*.cases"))
+    files += sorted((directory / revision[:8]).glob("*.cases"))
+    for file in files:
         path = None
         for n, line in enumerate(file.read_text().splitlines(), 1):
             line = line.strip()
@@ -72,7 +76,7 @@ def mapping(cases, directory=HERE / "cases"):
             if line.startswith("[") and line.endswith("]"):
                 path = line[1:-1]
                 continue
-            where = f"{file.name}:{n}"
+            where = f"{file.relative_to(directory)}:{n}"
             fields = [part.strip() for part in line.split("|")]
             require(len(fields) == 4 and all(fields), where)
             keys, transport, twin, note = fields
@@ -186,9 +190,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path)
     parser.add_argument("--run", action="store_true", help="require fresh passing local results")
+    parser.add_argument("--revision", choices=TREES, default=PIN)
     args = parser.parse_args()
-    files = sources(args.checkout)
-    items = collect_files(files)
+    files = sources(args.checkout, args.revision)
+    items = collect_files(files, args.revision)
     report(items)
     assignments = mapping(items)
     if args.run:

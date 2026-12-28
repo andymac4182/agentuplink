@@ -7,7 +7,11 @@ points to [redis-rs/redis-rs](https://github.com/redis-rs/redis-rs).
 We reviewed [beae89b8](https://github.com/redis-rs/redis-rs/commit/beae89b8cf8880bb69520421cdba8a68344efda3),
 the public main tip on 2026-12-27 at 09:11 UTC. The reference package
 is redis-rs `2.0.0-rc.7`. The workspace lockfile still selects `1.8.5`.
-The relay's defaults are unchanged.
+The relay's defaults are unchanged. The review pin remains the default
+so a checkout containing only that commit still works. We also pinned
+[50ff1eb9](https://github.com/redis-rs/redis-rs/commit/50ff1eb9bc9fa41ea6282022769bb3693f592d79),
+the public main tip on 2026-12-28 at 00:35 UTC, and checked the entire
+tree delta. Both manifests and notices are unchanged.
 The [source record](../../../docs/sources.md#redis-client-test-reference-2026-12-27)
 includes the manifest and both notice checksums.
 
@@ -32,9 +36,22 @@ cuts and flush failure, short and fragmented replies, an abandoned middle
 request, duplex backpressure, progress, idle close and silence. A passing
 row there is evidence only for the assertions in that probe.
 
+### Reproduce the newer pin
+
+Run from the same directory with the variables above. The two scripts
+accept only the two reviewed commit IDs and verify the corresponding
+tree IDs. Each invocation reads just one pin. Never sum the two results.
+
+```sh
+REV=50ff1eb9bc9fa41ea6282022769bb3693f592d79
+git -C "$D/redis-rs" fetch --depth=1 --no-tags https://github.com/redis-rs/redis-rs.git "$REV"
+python3 -I -B "$M/upstream/inventory.py" "$D/redis-rs" --revision "$REV" > "$D/new-inventory.tsv"
+python3 -B "$M/upstream/audit.py" "$D/redis-rs" --revision "$REV" > "$D/new-mapping.tsv"
+```
+
 ## Counting rules
 
-The inventory inspects 206 tracked files including 142 Rust files. Each
+The default inventory inspects 206 tracked files including 142 Rust files. Each
 source path plus line is unique, even when sync and async modules reuse
 a function name. The complete feature union covers 1,288 test bodies in
 73 files, including nine tests ignored by upstream. The macro template
@@ -67,10 +84,19 @@ Standalone Markdown, shell and text snippets, support code, the AFL
 reproducer and the placeholder Valkey crate do not define additional tests. The extractor is specific to this pin. Recheck
 macros, attributes, documentation and fixtures before any update.
 
+The newer pin changes only `redis/src/commands/streams.rs`. It adds two
+ordinary inline tests under the streams feature, giving 999 ordinary tests,
+546 inline bodies, 1,290 bodies overall, 925 with an explicit feature gate,
+1,638 potential invocations and 1,500 rows. The affected decisions use
+stable function names. The [two new decisions](cases/50ff1eb9/streams.cases)
+exclude the typed conversions on both clients. Transport preserves the
+unrecognized integer and null, and Twin refuses the two verbs. Neither
+client exposes redis-rs's stream status enums or their parse diagnostics.
+
 ### Upstream source conditions
 
 Both TSVs preserve source conditions separately from local results. The
-reviewed tree has 923 test bodies gated by an explicit feature and four
+default tree has 923 test bodies gated by an explicit feature and four
 more gated only by platform. The reader follows module declarations and
 enclosing inline modules, crate and item `cfg` attributes, and Cargo's
 `required-features`. See `feature_guards` for the exact expressions and
@@ -204,6 +230,8 @@ M=tests/redis-transport-contract
 python3 -B -m unittest discover -s "$M/upstream" -p 'test_*.py'
 python3 -B "$M/upstream/audit.py" "$D/redis-rs" > "$D/mapping.tsv"
 python3 -B "$M/upstream/audit.py" "$D/redis-rs" --run > "$D/results.tsv"
+# After fetching the newer pin above
+python3 -B "$M/upstream/audit.py" "$D/redis-rs" --revision "$REV" --run > "$D/new-results.tsv"
 ```
 
 The first audit resolves every source location, rejects omissions and
@@ -237,7 +265,8 @@ Checks attached only to exclusions never earn credit.
 | Example programs | 7 | 5 | 0 | 3 | 15 |
 | AFL targets | 2 | 0 | 0 | 0 | 2 |
 | AFL seeds | 11 | 0 | 0 | 13 | 24 |
-| All sources | 236 | 276 | 9 | 977 | 1,498 |
+| All sources at beae89b8 | 236 | 276 | 9 | 977 | 1,498 |
+| All sources at 50ff1eb9 | 236 | 276 | 9 | 979 | 1,500 |
 
 For example, a scripted redirect reply checks preservation of the
 server's code. It gives no credit for cluster discovery, slot routing or

@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import audit
-from inventory import Case
+from inventory import Case, STREAM_PIN
 
 
 class Decisions(unittest.TestCase):
@@ -36,6 +36,20 @@ class Decisions(unittest.TestCase):
                                 + other + " | No arbitrary precision number.\n")
                 with self.assertRaisesRegex(ValueError, "missing exact seed"):
                     audit.mapping([seed], path.parent)
+
+    def test_newer_pin_can_extend_but_cannot_replace_decisions(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            addition = root / STREAM_PIN[:8] / "check.cases"
+            addition.parent.mkdir()
+            addition.write_text(f"[{self.case.path}]\n{self.row}\n")
+            self.assertFalse(audit.mapping([self.case], root))
+            newer = Case(self.case.path, 12, "test", "integer", revision=STREAM_PIN)
+            self.assertIn(STREAM_PIN, newer.url)
+            self.assertEqual(audit.mapping([newer], root)[newer][3], "50ff1eb9/check.cases:2")
+            (root / "both.cases").write_text(addition.read_text())
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                audit.mapping([newer], root)
 
     def test_missing_decision(self):
         with redirect_stderr(StringIO()), self.assertRaisesRegex(ValueError, "1 missing"):

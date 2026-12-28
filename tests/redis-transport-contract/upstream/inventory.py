@@ -13,7 +13,11 @@ import sys
 import tarfile
 
 PIN = "beae89b8cf8880bb69520421cdba8a68344efda3"
-TREE = "539a7e218b1da4f841ac4a94f4aa81bc161944fc"
+STREAM_PIN = "50ff1eb9bc9fa41ea6282022769bb3693f592d79"
+TREES = {
+    PIN: "539a7e218b1da4f841ac4a94f4aa81bc161944fc",
+    STREAM_PIN: "77d6ff6e88d983d7c78ac98f396051bf4df6dc1a",
+}
 HERE = Path(__file__).resolve().parent
 ATTRIBUTE = re.compile(
     r"^\s*#\[(test|(?:test_macros::)?async_test|tokio::test|rstest(?:::rstest)?)(?:\(.*\))?\]$"
@@ -40,6 +44,7 @@ class Case:
     variant_guards: tuple[str, ...] = ()
     server_guards: tuple[str, ...] = ()
     conditions: tuple[str, ...] = ()
+    revision: str = PIN
 
     def source_fields(self):
         return (self.path, self.line, self.kind, self.name, ";".join(self.variants), self.ignored,
@@ -48,7 +53,7 @@ class Case:
 
     @property
     def url(self):
-        return f"https://github.com/redis-rs/redis-rs/blob/{PIN}/{self.path}#L{self.line}"
+        return f"https://github.com/redis-rs/redis-rs/blob/{self.revision}/{self.path}#L{self.line}"
 
 
 def require(check, why):
@@ -56,14 +61,15 @@ def require(check, why):
         raise ValueError(why)
 
 
-def sources(repo):
+def sources(repo, revision=PIN):
     # Read only the pinned objects. Local changes, untracked files and target/
     # contents must never add cases or hide failures.
     def git(*args):
         return subprocess.check_output(["git", "-C", repo, "--no-replace-objects", *args])
 
-    require(git("rev-parse", f"{PIN}^{{tree}}").decode().strip() == TREE, "wrong tree")
-    with tarfile.open(fileobj=io.BytesIO(git("archive", "--format=tar", PIN))) as archive:
+    require(revision in TREES, "unreviewed revision")
+    require(git("rev-parse", f"{revision}^{{tree}}").decode().strip() == TREES[revision], "wrong tree")
+    with tarfile.open(fileobj=io.BytesIO(git("archive", "--format=tar", revision))) as archive:
         files = {f.name: archive.extractfile(f).read() for f in archive if f.isfile()}
         for member in archive.getmembers():
             if member.issym():
@@ -304,11 +310,13 @@ def annotate(files, cases):
                       server_guards=server, conditions=conditions)
 
 
-def collect(repo):
-    return collect_files(sources(repo))
+def collect(repo, revision=PIN):
+    return collect_files(sources(repo, revision), revision)
 
 
-def collect_files(files):
+def collect_files(files, revision=PIN):
+    require(revision in TREES, "unreviewed revision")
+    added = 2 if revision == STREAM_PIN else 0
     cases = []
     for path, data in sorted(files.items()):
         if path.endswith(".rs"):
@@ -317,12 +325,12 @@ def collect_files(files):
             cases.append(Case(path, 1, "seed", Path(path).name))
     # Independent totals from reviewing test attributes, expansions and programs.
     require(Counter(c.kind for c in cases) == {
-        "test": 997, "async_test": 209, "tokio::test": 34, "rstest": 26, "quickcheck": 22,
+        "test": 997 + added, "async_test": 209, "tokio::test": 34, "rstest": 26, "quickcheck": 22,
         "doc": 167, "harness": 2, "seed": 24, "example": 15, "bench_check": 2,
     }, "reconcile the corpus before updating the pin")
     require(len({(c.path, c.line) for c in cases}) == len(cases), "duplicate source locations")
-    result = list(annotate(files, cases))
-    require(guard_counts(result) == (73, 923, 105, 19), "source guards changed")
+    result = [replace(c, revision=revision) for c in annotate(files, cases)]
+    require(guard_counts(result) == (73, 923 + added, 105, 19), "source guards changed")
     return result
 
 
@@ -335,6 +343,7 @@ def guard_counts(cases):
 
 
 def report(cases):
+    print(f"source: redis-rs/redis-rs {cases[0].revision}", file=sys.stderr)
     kinds = Counter(c.kind for c in cases)
     bodies = [c for c in cases if c.kind not in SUPPLEMENT]
     print(f"{len(bodies)} test bodies ({sum('/src/' in c.path for c in bodies)} inline, "
@@ -349,8 +358,9 @@ def report(cases):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path)
+    parser.add_argument("--revision", choices=TREES, default=PIN)
     args = parser.parse_args()
-    items = collect(args.checkout)
+    items = collect(args.checkout, args.revision)
     report(items)
     writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
     writer.writerow([*SOURCE_COLUMNS, "source"])

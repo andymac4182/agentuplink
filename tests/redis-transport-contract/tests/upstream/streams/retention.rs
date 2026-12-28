@@ -1,6 +1,37 @@
 use super::*;
 
 #[cfg(feature = "transport")]
+#[tokio::test(start_paused = true)]
+async fn status_shapes() {
+    use tokio::io::{AsyncWriteExt, duplex};
+    let (io, mut peer) = duplex(512);
+    let lane = open(io);
+    // These are scripted application-level inconsistencies. Transport has
+    // no status enum, so it must preserve the unexpected slot unchanged.
+    for (line, reply, expected) in [
+        (
+            "XACKDEL s g IDS 3 1-0 2-0 3-0",
+            b"*3\r\n:-1\r\n:3\r\n:2\r\n".as_slice(),
+            Array(vec![Int(-1), Int(3), Int(2)]),
+        ),
+        (
+            "XDELEX s IDS 3 1-0 2-0 3-0",
+            b"*3\r\n:1\r\n$-1\r\n:-1\r\n",
+            Array(vec![Int(1), Bulk(None), Int(-1)]),
+        ),
+        ("PING", b"+PONG\r\n", Simple(b"PONG".to_vec())),
+    ] {
+        let mut request = Vec::new();
+        wire::encode(&Array(args(line).iter().map(bulk).collect()), &mut request);
+        let (answer, ()) = tokio::join!(command(&lane, line), async {
+            wire::receive(&mut peer, &request).await;
+            peer.write_all(reply).await.unwrap();
+        });
+        assert_eq!(answer, Ok(expected));
+    }
+}
+
+#[cfg(feature = "transport")]
 async fn fixture_command(server: &Redis, line: &str, want: Value) {
     assert_eq!(run(&server.lane().await, line).await, want);
 }

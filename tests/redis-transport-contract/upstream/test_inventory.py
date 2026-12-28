@@ -1,7 +1,7 @@
 """Regression checks for per-case attribution in the pinned Redis inventory."""
 import unittest
 
-from inventory import Case, annotate, rust_cases
+from inventory import Case, annotate, rust_cases, sources
 
 
 class SourceGuards(unittest.TestCase):
@@ -70,6 +70,10 @@ fn next() {
         self.assertEqual(len(sibling.server_guards), 1)
         self.assertIn("REDIS_CE_8_2", sibling.server_guards[0])
         self.assertFalse(sibling.conditions)
+
+    def test_unreviewed_revision_cannot_select_a_source(self):
+        with self.assertRaisesRegex(ValueError, "unreviewed revision"):
+            sources(".", "HEAD")
 
     def test_seed_has_no_compile_gate(self):
         case = Case("afl/parser/in/array", 1, "seed", "array")
