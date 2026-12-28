@@ -67,13 +67,13 @@ use tokio::time::Instant;
 
 use chrono::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
-use tunnel_catalog::{AuthenticatedConsumer, GrantSnapshot};
+use tunnel_catalog::AuthenticatedConsumer;
 use tunnel_protocol::rotation::RotationPhase;
 use uuid::Uuid;
 
 use super::{
     DeviceScope, DeviceSession, DispatchRequest, EchoOutcome, IssuedMap, RelayActor, RelayError,
-    SessionKey, StreamAdmissionReply,
+    SessionKey, StreamAdmissionReply, StreamOpenContext,
 };
 use crate::runtime::RotationFreezeHoldSnapshot;
 
@@ -165,7 +165,7 @@ pub(super) enum HeldKind {
         consumer: AuthenticatedConsumer,
         device_id: Uuid,
         service_id: Uuid,
-        grant: GrantSnapshot,
+        context: StreamOpenContext,
         consumer_expires_at: DateTime<Utc>,
         request_id: Option<String>,
         response: StreamAdmissionReply,
@@ -592,7 +592,7 @@ impl RelayActor {
                     consumer,
                     device_id,
                     service_id,
-                    grant,
+                    context,
                     consumer_expires_at,
                     request_id,
                     response,
@@ -600,7 +600,7 @@ impl RelayActor {
                     consumer,
                     device_id,
                     service_id,
-                    grant,
+                    context,
                     consumer_expires_at,
                     request_id,
                     response,

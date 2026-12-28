@@ -2925,13 +2925,8 @@ impl Drop for TerminalCleanupGuard {
                 if self.admission.as_ref().is_some_and(peer_admission_lost) {
                     *peer_admission = PeerAdmissionAtClose::Cancelled;
                 }
-                if cause.is_none()
-                    && self
-                        .admission
-                        .as_ref()
-                        .is_some_and(PeerAdmissionCancellation::trust_expired)
-                {
-                    *cause = Some(StreamTerminalCause::PeerMembershipExpired);
+                if cause.is_none() {
+                    *cause = peer_expiry_cause(self.admission.as_ref());
                 }
             }
             self.dispatcher.enqueue(cleanup, self.place.take());
@@ -2944,6 +2939,12 @@ impl Drop for TerminalCleanupGuard {
 /// trust deadline has passed.  Positive evidence read from the edge.
 pub(crate) fn peer_admission_lost(admission: &PeerAdmissionCancellation) -> bool {
     admission.is_cancelled() || admission.reason().is_some() || admission.trust_expired()
+}
+
+fn peer_expiry_cause(admission: Option<&PeerAdmissionCancellation>) -> Option<StreamTerminalCause> {
+    admission
+        .is_some_and(PeerAdmissionCancellation::trust_expired)
+        .then_some(StreamTerminalCause::PeerMembershipExpired)
 }
 
 pub(crate) async fn release_owner_bounded(catalog: &SharedCatalog, owner: &OwnerToken) -> bool {
@@ -5063,6 +5064,24 @@ fn stream_open_refusal_code(
     connector_open_refusal_code(&rejected.code, attempt_frozen)
 }
 
+/// Keep the actor's copy of the peer edge with the already boxed grant.
+/// A failed registration send never reaches the waiter's cleanup guard.
+/// This context ends at delivery, including after a scheduled freeze.
+struct StreamOpenContext {
+    grant: GrantSnapshot,
+    admission: Option<PeerAdmissionCancellation>,
+}
+
+#[cfg(test)]
+impl From<GrantSnapshot> for StreamOpenContext {
+    fn from(grant: GrantSnapshot) -> Self {
+        Self {
+            grant,
+            admission: None,
+        }
+    }
+}
+
 /// The reply channel of one consumer stream admission.
 enum StreamAdmissionReply {
     Echo(oneshot::Sender<Result<ConsumerStreamRegistration, RelayError>>),
@@ -5857,7 +5876,7 @@ enum Command {
         consumer: AuthenticatedConsumer,
         device_id: Uuid,
         service_id: Uuid,
-        grant: Box<GrantSnapshot>,
+        context: Box<StreamOpenContext>,
         consumer_expires_at: chrono::DateTime<Utc>,
         request_id: Option<String>,
         response: oneshot::Sender<Result<ConsumerStreamRegistration, RelayError>>,
@@ -5881,7 +5900,7 @@ enum Command {
         consumer: AuthenticatedConsumer,
         device_id: Uuid,
         service_id: Uuid,
-        grant: Box<GrantSnapshot>,
+        context: Box<StreamOpenContext>,
         consumer_expires_at: chrono::DateTime<Utc>,
         request_id: Option<String>,
         expected: Option<Box<SessionKey>>,
@@ -5893,7 +5912,7 @@ enum Command {
         consumer: AuthenticatedConsumer,
         device_id: Uuid,
         service_id: Uuid,
-        grant: Box<GrantSnapshot>,
+        context: Box<StreamOpenContext>,
         consumer_expires_at: chrono::DateTime<Utc>,
         request_id: Option<String>,
         capabilities: String,
@@ -7170,7 +7189,10 @@ impl RelayHandle {
                 consumer,
                 device_id,
                 service_id,
-                grant: Box::new(grant),
+                context: Box::new(StreamOpenContext {
+                    grant,
+                    admission: admission.clone(),
+                }),
                 consumer_expires_at,
                 request_id,
                 response,
@@ -7261,7 +7283,10 @@ impl RelayHandle {
                     consumer,
                     device_id,
                     service_id,
-                    grant: Box::new(grant),
+                    context: Box::new(StreamOpenContext {
+                        grant,
+                        admission: admission.clone(),
+                    }),
                     consumer_expires_at,
                     request_id,
                     expected,
@@ -7330,7 +7355,10 @@ impl RelayHandle {
                 consumer,
                 device_id,
                 service_id,
-                grant: Box::new(grant),
+                context: Box::new(StreamOpenContext {
+                    grant,
+                    admission: admission.clone(),
+                }),
                 consumer_expires_at,
                 request_id,
                 capabilities,
@@ -8748,7 +8776,7 @@ impl RelayActor {
                 consumer,
                 device_id,
                 service_id,
-                grant,
+                context,
                 consumer_expires_at,
                 request_id,
                 response,
@@ -8760,7 +8788,7 @@ impl RelayActor {
                     consumer,
                     device_id,
                     service_id,
-                    *grant,
+                    *context,
                     consumer_expires_at,
                     request_id,
                     response,
@@ -8805,7 +8833,7 @@ impl RelayActor {
                 consumer,
                 device_id,
                 service_id,
-                grant,
+                context,
                 consumer_expires_at,
                 request_id,
                 expected,
@@ -8824,7 +8852,7 @@ impl RelayActor {
                     consumer,
                     device_id,
                     service_id,
-                    *grant,
+                    *context,
                     consumer_expires_at,
                     request_id,
                     StreamAdmissionReply::Http {
@@ -8838,7 +8866,7 @@ impl RelayActor {
                 consumer,
                 device_id,
                 service_id,
-                grant,
+                context,
                 consumer_expires_at,
                 request_id,
                 capabilities,
@@ -8851,7 +8879,7 @@ impl RelayActor {
                     consumer,
                     device_id,
                     service_id,
-                    *grant,
+                    *context,
                     consumer_expires_at,
                     request_id,
                     StreamAdmissionReply::Fs {
@@ -10941,7 +10969,7 @@ impl RelayActor {
         consumer: AuthenticatedConsumer,
         device_id: Uuid,
         service_id: Uuid,
-        grant: GrantSnapshot,
+        context: impl Into<StreamOpenContext>,
         consumer_expires_at: chrono::DateTime<Utc>,
         request_id: Option<String>,
         response: oneshot::Sender<Result<ConsumerStreamRegistration, RelayError>>,
@@ -10950,7 +10978,7 @@ impl RelayActor {
             consumer,
             device_id,
             service_id,
-            grant,
+            context,
             consumer_expires_at,
             request_id,
             StreamAdmissionReply::Echo(response),
@@ -10968,7 +10996,7 @@ impl RelayActor {
         consumer: AuthenticatedConsumer,
         device_id: Uuid,
         service_id: Uuid,
-        grant: GrantSnapshot,
+        context: impl Into<StreamOpenContext>,
         consumer_expires_at: chrono::DateTime<Utc>,
         request_id: Option<String>,
         response: StreamAdmissionReply,
@@ -10977,7 +11005,7 @@ impl RelayActor {
             consumer,
             device_id,
             service_id,
-            grant,
+            context.into(),
             consumer_expires_at,
             request_id,
             response,
@@ -10994,7 +11022,7 @@ impl RelayActor {
         consumer: AuthenticatedConsumer,
         device_id: Uuid,
         service_id: Uuid,
-        grant: GrantSnapshot,
+        StreamOpenContext { grant, admission }: StreamOpenContext,
         consumer_expires_at: chrono::DateTime<Utc>,
         request_id: Option<String>,
         response: StreamAdmissionReply,
@@ -11076,7 +11104,7 @@ impl RelayActor {
                     consumer,
                     device_id,
                     service_id,
-                    grant,
+                    context: StreamOpenContext { grant, admission },
                     consumer_expires_at,
                     request_id,
                     response,
@@ -11459,15 +11487,11 @@ impl RelayActor {
                     freeze: watchers.freeze,
                     body_zstd: uses_body_zstd,
                 }) {
-                    self.remove_echo_stream(
-                        &returned.base.key,
-                        returned.base.stream_id,
-                        &returned.base.operation_id,
-                    );
+                    self.remove_echo_stream(&returned.base, admission.as_ref());
                 }
             }
             (StreamAdmissionReply::Echo(response), _) => {
-                self.send_echo_registration(response, registration);
+                self.send_echo_registration(response, registration, admission.as_ref());
             }
             (StreamAdmissionReply::Http { .. } | StreamAdmissionReply::Fs { .. }, None) => {
                 unreachable!("a raw-stream admission always creates HTTP stream state")
@@ -11483,13 +11507,10 @@ impl RelayActor {
         &mut self,
         response: oneshot::Sender<Result<ConsumerStreamRegistration, RelayError>>,
         registration: ConsumerStreamRegistration,
+        admission: Option<&PeerAdmissionCancellation>,
     ) {
         if let Some(registration) = send_registration(response, Ok(registration)) {
-            self.remove_echo_stream(
-                &registration.key,
-                registration.stream_id,
-                &registration.operation_id,
-            );
+            self.remove_echo_stream(&registration, admission);
         }
     }
 
@@ -11498,31 +11519,40 @@ impl RelayActor {
     /// admitted OPEN uses the normal terminal FIN/RESET path before physical
     /// removal. A full or closed queue leaves the exact tombstone for the
     /// actor tick to retry.
-    fn remove_echo_stream(&mut self, key: &SessionKey, stream_id: u64, operation_id: &str) {
-        let Some(session) = self.session_for(key) else {
+    fn remove_echo_stream(
+        &mut self,
+        registration: &ConsumerStreamRegistration,
+        admission: Option<&PeerAdmissionCancellation>,
+    ) {
+        let key = &registration.key;
+        let id = registration.stream_id;
+        let Some(stream) = self
+            .session_for(key)
+            .and_then(|session| session.streams.get(&id))
+        else {
             return;
         };
-        let Some(stream) = session.streams.get(&stream_id) else {
+        if stream.operation_id != registration.operation_id {
             return;
+        }
+        // Sample the edge when delivery fails. A pending OPEN retains the
+        // cause through its matching OPENED, even if trust changes again.
+        let pending = stream.admission.open_pending();
+        let peer = if admission.is_some_and(peer_admission_lost) {
+            PeerAdmissionAtClose::Cancelled
+        } else {
+            PeerAdmissionAtClose::LiveOrLocal
         };
-        if stream.operation_id != operation_id {
-            return;
+        self.close_echo_stream_from(
+            key,
+            id,
+            &registration.operation_id,
+            peer_expiry_cause(admission),
+            peer,
+        );
+        if !pending {
+            let _ = self.flush_owner_stream_forgets(key);
         }
-        if stream.admission.open_pending() {
-            // A dropped registration does not prove that the connector
-            // rejected OPEN. Keep the exact OPEN identity until OPENED or a
-            // matching REJECTED arrives; after OPENED, the branch below uses
-            // the normal transactional FIN path.  The close path performs
-            // exactly this deferral for a pending OPEN.
-            let _ = self.close_echo_stream(key, stream_id, operation_id);
-            return;
-        }
-
-        // OPENED was already observed, so a dropped registration is a real
-        // consumer-side close. Emit FIN/RESET through the existing
-        // transactional close path before attempting owner FORGET.
-        self.close_echo_stream(key, stream_id, operation_id);
-        let _ = self.flush_owner_stream_forgets(key);
     }
 
     /// Fence a stream and release its waiter/application state. The
@@ -11579,7 +11609,10 @@ impl RelayActor {
         session: &DeviceSession,
         stream: &M2Stream,
     ) -> Option<ResumeDirectionState> {
-        if !stream.terminal || stream.admission.open_pending() {
+        // A prior HTTP FIN can be fully ACKed while a later RESET is
+        // still waiting for a writer slot. That FIN is not our final cursor.
+        if !stream.terminal || stream.admission.open_pending() || stream.pending_terminal.is_some()
+        {
             return None;
         }
         // RESET can acknowledge all request bytes before RESULT_STATUS
@@ -13499,6 +13532,7 @@ impl RelayActor {
         self.retry_writer_held_http_for(&key);
     }
 
+    #[cfg(test)]
     fn close_echo_stream(&mut self, key: &SessionKey, stream_id: u64, operation_id: &str) -> bool {
         self.close_echo_stream_with_cause(key, stream_id, operation_id, None)
     }
@@ -30487,7 +30521,7 @@ mod stream_identity_tests {
         let closed = registration.closed.clone();
         let (dropped_response, dropped_receiver) = oneshot::channel();
         drop(dropped_receiver);
-        echo_actor.send_echo_registration(dropped_response, registration);
+        echo_actor.send_echo_registration(dropped_response, registration, None);
         assert!(
             echo_actor
                 .sessions
@@ -30603,7 +30637,7 @@ mod stream_identity_tests {
         drop(echo_data_rx);
         let (opened_drop_response, opened_drop_receiver) = oneshot::channel();
         drop(opened_drop_receiver);
-        echo_actor.send_echo_registration(opened_drop_response, opened_registration);
+        echo_actor.send_echo_registration(opened_drop_response, opened_registration, None);
         echo_actor
             .inbound_control(
                 stale_key.clone(),
@@ -32356,7 +32390,7 @@ mod stream_identity_tests {
         // outcome instead of publishing a fabricated no-stream FORGET.
         let (dropped_response, dropped_receiver) = oneshot::channel();
         drop(dropped_receiver);
-        actor.send_echo_registration(dropped_response, admitted);
+        actor.send_echo_registration(dropped_response, admitted, None);
         assert!(actor.sessions.get(&key.scope()).is_some_and(|session| {
             session.streams.get(&stream_id).is_some_and(|stream| {
                 stream.admission.open_pending()

@@ -834,7 +834,7 @@ fn hold_http_request(
             consumer: fixture.consumer.clone(),
             device_id: fixture.device_id,
             service_id: fixture.service_id,
-            grant: fixture.grant.clone(),
+            context: fixture.grant.clone().into(),
             consumer_expires_at: fixture.consumer_expires_at,
             request_id: request_id.map(str::to_owned),
             response: StreamAdmissionReply::Http {
