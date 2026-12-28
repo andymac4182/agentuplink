@@ -5,6 +5,16 @@ use crate::words::Gone;
 use std::marker::PhantomData;
 use std::sync::atomic::AtomicU8;
 
+mod replies {
+    include!("../../replies.rs");
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn transport_reply_debt() {
+    replies::debt();
+}
+
 mod mailbox {
     include!("../../mailbox.rs");
 }

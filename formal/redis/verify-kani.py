@@ -24,6 +24,7 @@ PROOFS = {
             "transport_queued_expiry": 3,
             "transport_owed_expiry": 3,
             "transport_ready_reply": 3,
+            "transport_reply_debt": 3,
             "transport_collect": 3,
             "transport_shutdown": 4,
         },
@@ -59,6 +60,10 @@ CONTROLS = {
         "if !parcel.sent.set() {\n                continue;\n            }",
         "let _ = parcel.sent.set();",
         "lost claim reached the output buffer",
+    ),
+    "transport_reply_debt": (
+        "self.scanner.renew();", "let _ = &self.scanner;",
+        "reply budget out of step with the queue",
     ),
     "transport_collect": (
         "if parcel.commands > 0 && parcel.abandoned() {", "if false {",
@@ -117,6 +122,15 @@ def stage_transitions(crate):
             "}",
         ]
         (crate / "proof-driver.rs").write_text("\n\n".join(blocks))
+        replies = [
+            item(source, "struct Owed {"),
+            "impl Driver {",
+            item(source, "    fn answer(&mut self, mut rest: &[u8]) -> Result<(), Violation> {"),
+            item(source, "    fn settle(&mut self, now: Instant) -> Option<Box<Parcel>> {"),
+            item(source, "    fn progress(&mut self, now: Option<Instant>) {"),
+            "}",
+        ]
+        (crate / "proof-replies.rs").write_text("\n\n".join(replies))
         resources = [
             "impl Room {",
             item(source, "    fn leave(&self, share: u64) {"),

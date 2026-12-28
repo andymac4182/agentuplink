@@ -105,3 +105,13 @@ fn transport_nested_reply() {
     kani::cover!(scanner.depth == 1, "only inner array ended");
     kani::cover!(scanner.depth == 2, "inner array still open");
 }
+
+// Called by the driver proof with already delimited four-byte frames.
+impl Scanner {
+    pub(crate) fn proof_frame(&mut self) -> Result<Scan, Violation> {
+        self.whole(4)
+    }
+    pub(crate) fn proof_left(&self) -> usize {
+        self.bytes
+    }
+}
