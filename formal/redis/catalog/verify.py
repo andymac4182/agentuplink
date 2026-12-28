@@ -15,10 +15,14 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 BATCH = ROOT / "crates/tunnel-catalog/src/redis/batch.rs"
+# Historical snapshots are opt-in. A stale checkout must fail the default audit.
+ORIGINAL_REV = "d7223d51e97c7a339e48133238dc8ccabb2412cc"
 DIGEST = "4e5f3abb58c4c52562589e178a386e9237fd45a513acff3892f76434fd30b699"
-# Reviewed count-checking variant. Never follow a moving branch name.
 COUNT_REV = "356dab1429b0587a0c7efb08dc681a870ade3ca8"
 COUNT_DIGEST = "7e18ec6c72065840199cbd685e91520500f1a72de5f70efe96c90268bb15c0b6"
+HISTORICAL = {ORIGINAL_REV[:8]: (ORIGINAL_REV, DIGEST), COUNT_REV[:8]: (COUNT_REV, COUNT_DIGEST)}
+# The checkout must match the bounded gather in 629b89f4.
+SCAN_DIGEST = "a13e2b1b849fd8c047f329cdf118bd61837212dfc6d9041c6cdeab4ede1a0279"
 # Original scripts from 541dd60d. Reuse their checks without copying a second
 # version of the client proof suite into this tree.
 PINS = {
@@ -105,7 +109,7 @@ REGRESSIONS = {
 }
 
 
-def regressions(checks_counts):
+def regressions(checks_counts, bounded_scan):
     for _, before, after, label in MUTATIONS:
         if label in REGRESSIONS:
             yield before, after, *REGRESSIONS[label]
@@ -115,6 +119,14 @@ def regressions(checks_counts):
                "malformed_groups_at_delivery", "delivered a malformed group list")
         yield ("exact_count(values, *count)?", "values", "malformed_pipeline_at_request",
                "unexpected pipeline length")
+    if bounded_scan:
+        test = "scan_boundary_counts_refusals_and_the_first_item"
+        for before, after in [
+            ("let mut examined = 1;", "let mut examined = 2;"),
+            ("while examined < QUEUE", "while examined <= QUEUE"),
+            ("examined += 1;", "examined = batch.len() + 1;"),
+        ]:
+            yield before, after, test, "candidate scan boundary"
 
 
 def pinned(path, digest):
@@ -136,18 +148,20 @@ def script(work, name):
 
 def batch_source(revision):
     if revision:
-        raw = subprocess.check_output(["git", "show", f"{COUNT_REV}:{BATCH.relative_to(ROOT)}"],
+        commit, expected = HISTORICAL[revision]
+        raw = subprocess.check_output(["git", "show", f"{commit}:{BATCH.relative_to(ROOT)}"],
                                       cwd=ROOT, timeout=10, env=dict(os.environ, GIT_NO_LAZY_FETCH="1"))
     else:
+        expected = SCAN_DIGEST
         raw = BATCH.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
-    if digest not in (DIGEST, COUNT_DIGEST) or (revision and digest != COUNT_DIGEST):
+    if digest != expected:
         raise SystemExit(f"Unexpected batch.rs SHA-256 {digest}. Review before updating the pin.")
     print(f"Checked batch.rs SHA-256 {digest}", flush=True)
-    return raw.decode("utf-8"), digest == COUNT_DIGEST
+    return raw.decode("utf-8"), digest != DIGEST, digest == SCAN_DIGEST
 
 
-def excerpts(src, item, checks_counts=False):
+def excerpts(src, item, checks_counts, bounded_scan):
     """All source spans below come from the previously pinned file."""
     def span(start, end):
         if src.count(start) != 1 or src.count(end) != 1:
@@ -165,7 +179,9 @@ def excerpts(src, item, checks_counts=False):
     return "\n".join([
         "#[cfg(test)]",
         f"const CHECKS_COUNTS: bool = {str(checks_counts).lower()};",
-        span("const COMMANDS:", "/// Commands that wait here."),
+        "#[cfg(test)]",
+        f"const BOUNDED_SCAN: bool = {str(bounded_scan).lower()};",
+        span("const COMMANDS:", "/// A caller's deadline runs"),
         span("#[derive(Default)]\nstruct Ticket", "/// One physical connection,"),
         "impl BatchedConnection {",
         item(src, "    pub(super) fn send_before(&mut self, deadline: Instant) {"),
@@ -192,7 +208,7 @@ def excerpts(src, item, checks_counts=False):
     ]) + "\n"
 
 
-def audit(runner, original, checks_counts):
+def audit(runner, original, checks_counts, bounded_scan):
     """Check the projected code and the test inventory without a compiler."""
     reports = runpy.run_path(str(HERE / "reports.py"))
     reports["install"](runner)
@@ -221,7 +237,8 @@ def audit(runner, original, checks_counts):
         runner.check(sum(f'"{label}"' in a for a in assertions) == 1,
                      f"Missing or ambiguous assertion in {name}: {label}")
     tests = (HERE / "rust/tests.rs").read_text()
-    for before, after, test, reason in regressions(checks_counts):
+    runner.check(original.count("const QUEUE: usize = 256;") == 1, "Missing or changed scan limit")
+    for before, after, test, reason in regressions(checks_counts, bounded_scan):
         runner.check(original.count(before) == 1 and before != after
                      and tests.count(f"#[test]\nfn {test}()") == 1 and f'"{reason}"' in tests,
                      f"Missing regression control for {test}: {reason}")
@@ -256,7 +273,7 @@ version = "0.0.0"
     (crate / "production.rs").write_text(source)
 
 
-def rust(crate, original, negative, checks_counts):
+def rust(crate, original, negative, checks_counts, bounded_scan):
     def check(*args):
         subprocess.run(args, cwd=crate, check=True, timeout=30)
 
@@ -277,7 +294,7 @@ def rust(crate, original, negative, checks_counts):
         raise SystemExit("Missing, ignored or unexpected Rust test")
     if negative:
         try:
-            for before, after, test, reason in regressions(checks_counts):
+            for before, after, test, reason in regressions(checks_counts, bounded_scan):
                 (crate / "production.rs").write_text(original.replace(before, after))
                 name = "batch::tests::" + test
                 result = subprocess.run(args + ["--exact", name], cwd=crate, text=True, timeout=30,
@@ -326,12 +343,12 @@ def kani(work, crate, runner, original, selected, negative):
           f"and detected {controls} deliberate mutations", flush=True)
 
 
-def lean(work, crate, negative):
+def lean(work, crate, negative, bounded_scan):
     audit = script(work, "verify-lean")
     audit.SOURCES = shutil.copytree(HERE / "lean", crate / "lean")
     audit.THEOREMS = {
         "CatalogTicket": "deadline closed inTime oneStep count atMostOnce finalWord classification",
-        "CatalogBatch": "defer fifo shape bounds progress drainFifo",
+        "CatalogBatch": "defer fifo scanLimit shape bounds progress drainFifo",
         "CatalogReplies": "position singlesMatch groupShape pairing exactRanges shortSuccess",
     }
     audit.CONTROLS = [
@@ -344,22 +361,34 @@ def lean(work, crate, negative):
         ("CatalogBatch", "(x :: tail.1, tail.2)", "(tail.1 ++ [x], tail.2)",
          "congrArg (List.cons x) (ih k"),
         ("CatalogBatch", "some _, .pipeline _ _ => false", "some _, .pipeline _ _ => true",
-         "case cons.succ.true.true.pipeline.some.refl"),
+         "case cons.succ.succ.true.true.pipeline.some.refl"),
+        ("CatalogBatch", "else gather limit xs (k+1) scan used",
+         "else gather limit xs (k+1) (scan+1) used",
+         "gather limit (xs ++ rest) (k + 1) (xs.length + 1) used"),
         ("CatalogReplies", "[⟨offset, count⟩]", "[⟨count, offset⟩]", "case pipeline"),
         ("CatalogReplies", "let tail := pop live xs rs", "let tail := pop live xs (r :: rs)",
          "⊢ plan live (i + 1) xs"),
     ]
     if (crate / "groups.json").is_file():
-        trace = (crate / "groups.json").read_text()
-        if not re.fullmatch(r"[012 ,\[\]]+", trace) or len(json.loads(trace)) != 216:
-            raise SystemExit("Incomplete or invalid Rust batch table")
         template = (HERE / "Comparison.lean.in").read_text()
-        if template.count("__RUST_GROUPS__") != 1:
-            raise SystemExit("Missing comparison table marker")
-        (audit.SOURCES / "Comparison.lean").write_text(template.replace("__RUST_GROUPS__", trace))
-        audit.THEOREMS["Comparison"] = "rustAgreement"
-        audit.CONTROLS.append(("Comparison", "64 none", "1 none",
-                               "tactic 'rfl' failed"))
+        for name, rows in [("groups", 216), ("scan", 3)]:
+            trace = (crate / f"{name}.json").read_text()
+            if not re.fullmatch(r"[012 ,\[\]]+", trace) or len(json.loads(trace)) != rows:
+                raise SystemExit(f"Incomplete or invalid Rust {name} table")
+            marker = f"__RUST_{name.upper()}__"
+            if template.count(marker) != 1:
+                raise SystemExit(f"Missing or duplicate {marker}")
+            template = template.replace(marker, trace)
+        # Historical gathers could scan the entire finite queue.
+        if template.count("__SCAN_LIMIT__") != 1:
+            raise SystemExit("Missing or duplicate scan limit")
+        budget = "256" if bounded_scan else "(x :: xs).length"
+        template = template.replace("__SCAN_LIMIT__", budget)
+        (audit.SOURCES / "Comparison.lean").write_text(template)
+        audit.THEOREMS["Comparison"] = "rustAgreement scanAgreement"
+        audit.CONTROLS.append(("Comparison", ") 64 ", ") 1 ", "tactic 'rfl' failed"))
+        if bounded_scan:
+            audit.CONTROLS.append(("Comparison", "256 none", "257 none", "tactic 'rfl' failed"))
     saved = sys.argv
     try:
         sys.argv = [audit.__file__, str(work / "tools")] + (["--negative"] if negative else [])
@@ -371,8 +400,8 @@ def lean(work, crate, negative):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work", type=Path)
-    parser.add_argument("--source", choices=[COUNT_REV[:8]],
-                        help="Read the pinned count-checking variant from local Git instead of the checkout")
+    parser.add_argument("--source", choices=list(HISTORICAL),
+                        help="Read a pinned historical batcher from local Git instead of the checkout")
     parser.add_argument("--only", choices=["audit", "rust", "kani", "lean", "compare"])
     parser.add_argument("--harness", choices=list(HARNESSES), action="append")
     parser.add_argument("--negative", action="store_true")
@@ -396,19 +425,20 @@ def main():
                       CARGO_NET_OFFLINE="true", CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0",
                       CARGO_PROFILE_TEST_DEBUG="0", CARGO_PROFILE_TEST_STRIP="none")
     runner = script(work, "verify-kani")
-    source, checks_counts = batch_source(opt.source)
-    original = excerpts(source, runner.item, checks_counts)
-    audit(runner, original, checks_counts)
+    source, checks_counts, bounded_scan = batch_source(opt.source)
+    original = excerpts(source, runner.item, checks_counts, bounded_scan)
+    audit(runner, original, checks_counts, bounded_scan)
     if opt.only == "audit":
         return
     with tempfile.TemporaryDirectory(dir=work, prefix="crate-") as tmp:
         crate = Path(tmp)
         stage(crate, original)
         if opt.only in (None, "rust", "compare"):
-            rust(crate, original, opt.negative, checks_counts)
-            runner.check((crate / "groups.json").is_file(), "Missing Rust batch table")
+            rust(crate, original, opt.negative, checks_counts, bounded_scan)
+            for name in ("groups", "scan"):
+                runner.check((crate / f"{name}.json").is_file(), f"Missing Rust {name} table")
         if opt.only in (None, "lean", "compare"):
-            lean(work, crate, opt.negative)
+            lean(work, crate, opt.negative, bounded_scan)
         if opt.only in (None, "kani"):
             kani(work, crate, runner, original, opt.harness, opt.negative)
 

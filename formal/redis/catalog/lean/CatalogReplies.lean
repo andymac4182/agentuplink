@@ -100,11 +100,11 @@ theorem pairing (live : Nat → Bool) (i : Nat) (xs rest : List Entry) (rs : Lis
 
 -- Selection, request grouping and delivery compose, including a deferred
 -- pipeline with a nonzero offset and the loss of any subset of receivers.
-theorem exactRanges (limit k : Nat) (q : List Entry) (live : Nat → Bool) :
-    let batch := (gather limit q k none).1
+theorem exactRanges (limit k scan : Nat) (q : List Entry) (live : Nat → Bool) :
+    let batch := (gather limit q k scan none).1
     pop live (backwards batch []) (backwards (groups batch) []) = plan live 0 batch [] := by
   dsimp only
-  rw [groupShape _ (shape limit k none q)]
+  rw [groupShape _ (shape limit k scan none q)]
   exact pairing live 0 _ [] []
 
 -- Witness the limit of the successful-reply assumption. If only A's group

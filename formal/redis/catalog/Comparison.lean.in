@@ -18,15 +18,34 @@ def input (n i : Nat) : Entry :=
 def rounds : Nat → List Entry → List (List Nat)
   | 0, _ | _, [] => []
   | k+1, x :: xs =>
-    let r := gather 16384 (x :: xs) 64 none
+    let r := gather 16384 (x :: xs) 64 __SCAN_LIMIT__ none
     r.1.map Entry.id :: rounds k r.2
 
 def observed : List (List (List Nat)) := __RUST_GROUPS__
+
+-- Reproduce the alternating refusal modes of the Rust scan test. The
+-- final live command sits at the last included or first excluded position.
+def refused (i : Nat) : Entry :=
+  let mode := i % 3
+  ⟨i+2, .single 16, mode != 0, 1, if mode == 1 then some 1 else none,
+   if mode == 2 then .givenUp else .waiting⟩
+
+def boundary (live : Bool) (skipped : Nat) : List Entry :=
+  { input 0 0 with live := live } :: ((List.range skipped).map refused ++ [input 0 1])
+
+def scanObserved : List (List (List Nat)) := __RUST_SCAN__
 
 set_option maxRecDepth 4096 in
 theorem rustAgreement :
     (List.range 216).map (fun n => rounds 3 ([0,1,2].map (input n))) = observed := by
   rfl
 
+set_option maxRecDepth 4096 in
+theorem scanAgreement :
+    [boundary true 254, boundary true 255, boundary false 255].map (rounds 2) =
+      scanObserved := by
+  rfl
+
 #print axioms rustAgreement
+#print axioms scanAgreement
 end Redis.Comparison

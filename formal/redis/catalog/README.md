@@ -3,11 +3,16 @@
 [AU-CATALOG-PROOF-01](../../../docs/tasks.md#switchyard-connection-and-adapter-checks)
 covers the `Carrier::Batches` path in
 [batch.rs](../../../crates/tunnel-catalog/src/redis/batch.rs)
-at `d7223d51e97c7a339e48133238dc8ccabb2412cc` (unchanged at `b4375418`).
-The separate `356dab1429b0587a0c7efb08dc681a870ade3ca8` snapshot checks
-reply counts before delivery. Both inputs are pinned by whole-file digest.
-The [current evidence](#local-evidence) is limited to source, validator and
-isolated Rust checks. The expanded Kani and Lean rerun is pending.
+at `629b89f40f49675ed06aeb7ce0b0b6be63740af7`. The default verifier checks
+the whole file in the checkout. Historical comparisons use two earlier
+snapshots from Git. See [local evidence](#local-evidence) for the scope
+of each run.
+
+| Source | Check reply counts before delivery | Candidates examined per gather |
+| --- | --- | --- |
+| Default, `629b89f4` | Yes | At most 256, including the first |
+| `--source 356dab14` | Yes | No bound under replenishment |
+| `--source d7223d51` | No | No bound under replenishment |
 
 Dispatch means winning the `SENT` ticket and selecting work for a batch.
 A lost answer after that point is ambiguous for an outcome-sensitive write.
@@ -16,12 +21,12 @@ A lost answer after that point is ambiguous for an outcome-sensitive write.
 
 | Boundary | What the wrapper establishes |
 | --- | --- |
-| [Ticket](../../../crates/tunnel-catalog/src/redis/batch.rs#L70) | At most one strong compare-exchange from `WAITING` wins per ticket. Only `SENT` and `GIVEN_UP` compete. Neither can be overwritten. Any number of subsequent attempts adds zero dispatches. |
-| [Caller](../../../crates/tunnel-catalog/src/redis/batch.rs#L190) | `has_sent()` tries to give up. A false result precludes any subsequent dispatch on that ticket. A true result means the driver won. The later acquire load after a failed compare-exchange sees a terminal word. |
+| [Ticket](../../../crates/tunnel-catalog/src/redis/batch.rs#L73) | At most one strong compare-exchange from `WAITING` wins per ticket. Only `SENT` and `GIVEN_UP` compete. Neither can be overwritten. Any number of subsequent attempts adds zero dispatches. |
+| [Caller](../../../crates/tunnel-catalog/src/redis/batch.rs#L192) | `has_sent()` tries to give up. A false result precludes any subsequent dispatch on that ticket. A true result means the driver won. The later acquire load after a failed compare-exchange sees a terminal word. |
 | [Adapter](../../../crates/tunnel-catalog/src/redis/batch.rs#L257) | Both request methods pass the handle deadline to `ask`. They clone the command or pipeline. The pipeline keeps its offset and count. A successful single returns the last value of its own group. |
-| [Selection](../../../crates/tunnel-catalog/src/redis/batch.rs#L386) | A receiver observed closed or an item sampled at or after its deadline skips the driver's claim. A previously cancelled ticket also fails. The item is removed and a timeout is attempted. Skipping the claim alone leaves a fresh word waiting. |
-| [FIFO](../../../crates/tunnel-catalog/src/redis/batch.rs#L373) | In receive order, the selected prefix followed by the eligible portion of the unprocessed suffix equals the eligible input. A nonfitting head is deferred **before** its eligibility check, then reconsidered first. Pipelines stand alone. Rejection consumes no command capacity. The cap is 64 items, and the 16 KiB test uses estimated sizes. A large first single can go alone. |
-| [Replies](../../../crates/tunnel-catalog/src/redis/batch.rs#L426) | For ordered, exact-sized successful results, accepted single `i` owns `[i, i+1)` within its call, starting at zero. A lone pipeline forwards its own `offset` and `count` and owns the entire returned group for `[offset, offset+count)`. Splitting work and senders keeps their order. Reversing the senders and popping answers preserves the pairing. A failed send still consumes that sender's group. |
+| [Selection](../../../crates/tunnel-catalog/src/redis/batch.rs#L394) | A receiver observed closed or an item sampled at or after its deadline skips the driver's claim. A previously cancelled ticket also fails. The item is removed and a timeout is attempted. Skipping the claim alone leaves a fresh word waiting. |
+| [FIFO](../../../crates/tunnel-catalog/src/redis/batch.rs#L381) | In receive order, the selected prefix followed by the eligible portion of the unprocessed suffix equals the eligible input. A nonfitting head is deferred **before** its eligibility check, then reconsidered first. Pipelines stand alone. Rejection costs one scan step. Up to 64 commands can win, and the 16 KiB test uses estimated sizes. A large first single can go alone. |
+| [Replies](../../../crates/tunnel-catalog/src/redis/batch.rs#L457) | For ordered, exact-sized successful results, accepted single `i` owns `[i, i+1)` within its call, starting at zero. A lone pipeline forwards its own `offset` and `count` and owns the entire returned group for `[offset, offset+count)`. Splitting work and senders keeps their order. Reversing the senders and popping answers preserves the pairing. A failed send still consumes that sender's group. |
 
 The [lane](../../../crates/tunnel-catalog/src/redis/lane.rs#L1557) sets
 `send_before` before running an operation. This resets a stale ticket even
@@ -47,7 +52,7 @@ These schedules describe the wrapper with a synthetic clock and sink.
    `send` poll hands A to the sink at 2. There is no recheck before that
    poll. The strict cutoff applies at the per-item sample. A wall-clock
    cutoff at the CAS, first poll, write or execution is stronger.
-2. **First poll can precede acceptance.** [run](../../../crates/tunnel-catalog/src/redis/batch.rs#L341)
+2. **First poll can precede acceptance.** [run](../../../crates/tunnel-catalog/src/redis/batch.rs#L357)
    polls the send future once before spawning a pending continuation.
    In `first_poll_order_does_not_force_sink_acceptance_order` A is marked
    sent. At tick 1 the sink returns pending without accepting A. It
@@ -59,19 +64,26 @@ These schedules describe the wrapper with a synthetic clock and sink.
    `malformed_groups_at_delivery` the senders are A and B. At `d7223d51`,
    supplying just A's group gives it to B and reports `closed()` to A.
    Supplying A, B, C gives B to A and C to B. Both schedules return true.
-   At `356dab14`, both senders get a parse error and delivery returns false
-   in either case. In `malformed_pipeline_at_request`, return zero or two
-   values for a one-value EXEC. The original forwards the vector unchanged.
-   The second snapshot rejects either length. These are injected contract
+   At `356dab14` and `629b89f4`, both senders get a parse error and delivery
+   returns false in either case. In `malformed_pipeline_at_request`, return
+   zero or two values for a one-value EXEC. The original forwards the vector
+   unchanged.
+   Both later snapshots reject either length. These are injected contract
    violations. No real-client short success has been demonstrated.
 4. **Receiver loss alone has no atomic cutoff.** The receiver can disappear
    between `is_closed` and the driver CAS. If the caller wins the CAS first,
    the driver loses. If the driver wins, dropping the wait or losing the
    answer cannot restore a definite unsent outcome. The two timeout
    outcomes are exercised in `the_same_timeout_has_different_ticket_outcomes`.
-5. **Only accepted work counts toward 64.** Repeatedly replenish the queue
-   with expired followers as the driver removes them. The finite-queue
-   progress theorem gives no bound on that synchronous turn.
+5. **Refusals and the scan budget.** At the two earlier revisions a producer
+   could replace each expired follower as soon as the driver freed a slot.
+   The selected count stayed at one while the driver kept scanning. At
+   `629b89f4` a claimed head can have at most 255 followers examined before
+   handoff. An empty scan with more queued work calls `yield_now`. The
+   [production tests](../../../crates/tunnel-catalog/src/redis/batch.rs#L601)
+   exercise refill and the empty turn. The proof fixture covers selection
+   only. Tokio can wait for a concurrent sender inside `try_recv`, and the
+   clock can advance between any two samples.
 
 The tests use synthetic data only. These observations make no claim about
 redis-rs internals. The stronger guarantees of a hard wall-clock handoff
@@ -111,9 +123,10 @@ The temporary dependency-free crate has its own workspace and lockfile.
 and boxed future have single-threaded signatures. The tests retain the
 `unzip` in `send` and directly await `request` in place of the silence race.
 At `d7223d51` the runner makes the original `match results` block generic
-over one group's type. At `356dab14` it extracts the production `distribute`
-and `exact_count` functions verbatim. The fixture treats closed and parse
-errors as lane loss. It does not model the full lane policy.
+over one group's type. At both later snapshots it extracts the production
+`distribute` and `exact_count` functions verbatim. All three projections
+include `COMMANDS`, `BYTES` and `QUEUE` from the selected file. The fixture
+treats closed and parse errors as lane loss. It omits the full lane policy.
 
 The [fixtures](rust/fixture.rs) supply single-argument length tags, byte
 ticks, a FIFO input, observable reply slots, an uninhabited alternate carrier
@@ -128,7 +141,7 @@ The bounded queue holds two items behind the first. The three
 inline atomic tickets and always-open recipients. The other selection checks
 and Rust regressions keep `Waiting` and real `Arc<Ticket>` sharing.
 
-The pending inventory has 15 harnesses, 43 cover sites and 20 mutations.
+The Kani inventory has 15 harnesses, 43 cover sites and 20 mutations.
 
 | Kani harness | Domain | Unwind | Covers |
 | --- | --- | ---: | ---: |
@@ -150,9 +163,12 @@ The pending inventory has 15 harnesses, 43 cover sites and 20 mutations.
 
 [Ticket](lean/CatalogTicket.lean) counts actual dispatch effects across
 arbitrary finite lists of linearized events. [Batch](lean/CatalogBatch.lean)
-proves FIFO, shape, count and finite-queue progress. A queue entry records
-the observations made when it is finally considered. Deferred work uses
-the later sample. [Replies](lean/CatalogReplies.lean) compares the reverse
+models two independent budgets for accepted work and examined candidates.
+Its FIFO, shape, count and finite-queue progress theorems cover both.
+`scanLimit` says that extending an available prefix beyond the scan budget
+preserves the selected group and appends the extension to the untouched
+suffix. A queue entry records the observations at its eligibility check.
+Deferred work uses the later sample. [Replies](lean/CatalogReplies.lean) compares the reverse
 pop loop with an independent forward assignment, for any set of live
 receiver IDs. Assume distinct logical IDs and one queue entry per submission.
 The general theorem includes both ranges. It does not prove nested EXEC
@@ -162,8 +178,23 @@ The [comparison](Comparison.lean.in) checks actual Rust gather boundaries,
 including empty rounds, against Lean for all 216 length-three queues over
 six choices per entry. The choices are a small single, an empty pipeline,
 an oversized single, equality at deadline, a closed receiver and a prior
-cancellation. The verifier inserts only numeric lists into the theorem and
-checks its axiom report alongside the general proofs.
+cancellation.
+
+Three other Rust traces put a live command at position 256 or 257 after
+a cycle of closed, deadline-equal and withdrawn followers. Tags 0 and 1
+identify the head and the final live command. Each inner list records one
+gather, including an empty round.
+
+| Head | Refused followers | Bounded scan | Earlier scans |
+| --- | ---: | --- | --- |
+| Live | 254 | `[[0, 1]]` | `[[0, 1]]` |
+| Live | 255 | `[[0], [1]]` | `[[0, 1]]` |
+| Closed | 255 | `[[], [1]]` | `[[1]]` |
+
+Lean compares the recorded boundaries with its own selection function,
+using a budget of 256 for the integrated driver and the available queue
+length for the two older snapshots. The verifier checks the axiom reports
+for both comparisons. The small Kani queues cannot reach this limit.
 
 The correspondence outside the finite comparison is manual. Kani checks
 sequential atomics. The arguments assume a linearization order for the
@@ -197,9 +228,13 @@ original reader and has not been reclassified.
 
 Use a fresh shell at the checkout root. Materialize the pinned reader
 from local Git. The source and synthetic report audit needs only Python 3
-and the local objects. The default reads the checkout and refuses unknown
-file bytes. `--source 356dab14` reads only the second pinned file via
-`git show`. This never checks out a branch.
+and the local objects. The default rejects even a known historical digest.
+Each `--source` option reads its exact Git object and checks its digest.
+The reader and installation scripts come from commit `541dd60d` on
+`codex/switchyard-formal`. A single-branch or shallow checkout may need
+that object fetched from origin before the offline steps. For example,
+`git fetch --no-tags origin 541dd60d651e31a79238f4a0b97217e0e3cbc25f`
+obtains the exact revision without changing the checkout.
 
 ```sh
 set -eu
@@ -211,6 +246,7 @@ git show "${pin}:formal/redis/verify-kani.py" > "$work/verify-kani.py"
 verify=formal/redis/catalog/verify.py
 python3 -I -B "$verify" "$work" --only audit
 python3 -I -B "$verify" "$work" --only audit --source 356dab14
+python3 -I -B "$verify" "$work" --only audit --source d7223d51
 ```
 
 With Rust 1.100.1, rustfmt and Clippy already installed, put their actual
@@ -225,6 +261,7 @@ export CARGO_HOME="$work/tools/cargo"
 export TMPDIR="$work" CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR="$work/target"
 python3 -I -B "$verify" "$work" --only rust --negative
 python3 -I -B "$verify" "$work" --only rust --negative --source 356dab14
+python3 -I -B "$verify" "$work" --only rust --negative --source d7223d51
 ```
 
 ### Combined verification after a solver slot is reserved
@@ -250,7 +287,7 @@ python3 -I -B "$verify" "$work" --negative
 ```
 
 Run `--only rust` for Rust checks alone, `--only lean` for the three static
-modules, or `--only compare --negative` for both and the generated theorem.
+modules, or `--only compare --negative` for both and the two comparisons.
 For a short Kani subset use `--only kani --harness adapter_pipeline
 --harness atomic_pipeline --negative`. Use one invocation at a time.
 
@@ -292,6 +329,26 @@ deployment is part of this check.
 
 ## Local evidence
 
+### Bounded scan integration
+
+The integration combines the batcher at `629b89f4` with the adapter
+checks at `2da5bf7f`. The scan comparison has three negative Rust controls.
+They stop a turn one item early, let one extra item through, or make its
+budget depend on accepted work. The Lean controls include preserving the
+scan budget on refusal and admitting a 257th item. These checks complement
+the production refill test, which exercises the real Tokio channel.
+
+The checkout pin is SHA-256
+`a13e2b1b849fd8c047f329cdf118bd61837212dfc6d9041c6cdeab4ede1a0279`.
+The source audit passed on all three inputs, including 52 synthetic report
+checks per input. As separate negative checks, the default refused both
+historical snapshots and a changed byte string. The audit rejected each
+missing or duplicate declaration of `QUEUE`, initial scan count, loop guard
+and counter increment. No solver execution follows from this inventory.
+
+The combined rerun awaits the shared build slot. The earlier runs below
+cover different production and proof sources.
+
 ### Review follow-up
 
 The [offline commands](#static-audit-and-isolated-rust) passed with the
@@ -313,10 +370,10 @@ four adapter mutations propagated into the projection. A separate Rust
 metadata check used stand-ins for Kani inputs and cover macros to type-check
 both projections and all 20 mutations each. It did not execute a harness.
 
-The expanded Kani inventory and combined Lean comparison await a reserved
-solver slot and a final source check. A counted cover site does not imply
-the solver reached it. The negative Rust controls exercise both adapter
-deadlines, adapter and sink offsets and counts, lost EXEC, reordered
+The `6e8fdf88` run counted Kani coverage sites without invoking the
+solver or running the combined Lean comparison. The negative Rust controls
+exercise both adapter deadlines, adapter and sink offsets and counts,
+lost EXEC, reordered
 ordinary values, skipped middle answer and missing sentinel. The second
 snapshot adds removal of each count check.
 

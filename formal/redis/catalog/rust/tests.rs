@@ -255,6 +255,49 @@ fn count_and_estimated_byte_boundaries_preserve_the_next_item() {
 }
 
 #[test]
+fn scan_boundary_counts_refusals_and_the_first_item() {
+    CLOCK.set(1);
+    assert_eq!(QUEUE, 256);
+    let mut table = Vec::new();
+    for (live, skipped) in [(true, 254), (true, 255), (false, 255)] {
+        let mut first = one(0);
+        first.reply.closed = !live;
+        let mut items = vec![first];
+        for i in 0..skipped {
+            let mut w = one(2);
+            match i % 3 {
+                0 => w.reply.closed = true,
+                1 => w.deadline = Some(Instant(1)),
+                _ => assert!(!connection(&w.ticket).has_sent()),
+            }
+            items.push(w);
+        }
+        // A live sentinel is candidate 256 or 257, counting the head.
+        items.push(one(1));
+        let mut q = queue(items);
+        let mut left = None;
+        let mut rounds = Vec::new();
+        while let Some(first) = ready(next(&mut left, &mut q)) {
+            let group = gather(first, &mut left, &mut q);
+            rounds.push(group.iter().map(tag).collect::<Vec<_>>());
+        }
+        table.push(rounds);
+    }
+    let expected = if BOUNDED_SCAN {
+        vec![
+            vec![vec![0, 1]],
+            vec![vec![0], vec![1]],
+            vec![vec![], vec![1]],
+        ]
+    } else {
+        vec![vec![vec![0, 1]], vec![vec![0, 1]], vec![vec![1]]]
+    };
+    assert!(table == expected, "candidate scan boundary");
+    let trace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scan.json");
+    std::fs::write(trace, format!("{table:?}")).unwrap();
+}
+
+#[test]
 fn the_same_timeout_has_different_ticket_outcomes() {
     CLOCK.set(1);
     let mut a = one(1);
