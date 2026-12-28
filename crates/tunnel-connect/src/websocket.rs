@@ -315,7 +315,13 @@ async fn pump(
                 // The codec has queued a Close response. Send it now,
                 // even if the device keeps its response side open.
                 sent.peer_closed.store(true, Ordering::Release);
-                let _ = tokio::time::timeout(LINGER, sink.close()).await;
+                // The owner may have left while a heartbeat was blocked.
+                // Keep its earlier deadline as well as the peer's.
+                tokio::select! {
+                    biased;
+                    () = given_up => {}
+                    _ = tokio::time::timeout(LINGER, sink.close()) => {}
+                }
             }
             return;
         }
