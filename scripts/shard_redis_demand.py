@@ -2,7 +2,6 @@
 
 import json
 import sys
-from typing import NamedTuple
 
 
 SECOND = 1_000_000
@@ -72,7 +71,7 @@ def difference(start, end):
 
 
 def interval(window, duration, where):
-    fields(window, ["before", "after", "due", "identity_only", "rotations",
+    fields(window, ["before", "after", "due", "renewal_executions", "identity_only", "rotations",
                     "remote_rotations", "refreshes", *HAZARDS], where)
     for side in ("before", "after"):
         snapshot(window[side], f"{where}.{side}")
@@ -96,12 +95,20 @@ def interval(window, duration, where):
           f"{where} ticket operations disagree with completed rotations")
     rows = d["pexpireat"] - 2 * issues - spends
     check(rows == sum(due), f"{where} lease writes disagree with clean due dispatches")
+    # Three GETs and one TIME can also belong to an unrelated read-only
+    # script. Only an independent count can identify these executions.
+    groups = number(window["renewal_executions"], f"{where}.renewal_executions")
+    minimum = sum((n + 31) // 32 for n in due)
+    check(minimum <= groups <= min(rows, executed),
+          f"{where}.renewal_executions outside per-holder or execution bounds")
     directory = d["hset"] - 2 * rows - issues - spends
     check(0 <= directory <= d["expire"], f"{where} unexplained HSET")
     return d, {
         "script_attempts": attempts, "noscript": d["noscript"], "executions": executed,
         "ticket_issue_proxy": issues, "ticket_spend_proxy": spends,
-        "renewal_row_proxy": rows, "due_by_relay": due,
+        "renewal_row_proxy": rows, "due_by_relay": due, "renewal_executions": groups,
+        "renewal_groups_range": [groups, groups],
+        "core_write_scripts_range": [groups + issues + spends] * 2,
         "coordination": dict(directory_hset_proxy=directory, set=d["set"], expire=d["expire"]),
         **{name: d[name] for name in OPTIONAL},
     }
@@ -112,15 +119,8 @@ def half(value, label):
     return value // 2
 
 
-class Background(NamedTuple):
-    with_groups: int
-    minimum: int
-    maximum: int
-    signature: tuple
-
-
 def residual(d, report, window, calls, forwarded, challenges):
-    """Remove full successful script paths. Keep the unknown renewal group count G."""
+    """Remove full successful paths including the independently counted groups."""
     authorizations = half(d["sismember"], "authorization")
     check(d["smembers"] == calls and authorizations == calls + forwarded,
           "caller membership or forwarded authorization mismatch")
@@ -131,10 +131,12 @@ def residual(d, report, window, calls, forwarded, challenges):
     # A recheck alongside a renewal is absent from the identity-only counter.
     alongside = devices - 2 * tickets - window["identity_only"]
     check(0 <= alongside <= rows, "identity reads outside maintenance bounds")
-    # Each renewal group has one TIME and three GETs shared by 1..32 rows.
-    scripts = report["executions"] - authorizations - challenges - owners - devices - 2 * tickets
-    times = d["time"] - authorizations - 3 * challenges - owners - devices - 2 * tickets
-    gets = d["get"] - 2 * authorizations - 4 * challenges - 2 * (owners + devices) - 6 * tickets
+    groups = report["renewal_executions"]
+    core = authorizations + challenges + owners + devices + 2 * tickets + groups
+    scripts = report["executions"] - core
+    times = d["time"] - core - 2 * challenges
+    gets = (d["get"] - 2 * authorizations - 4 * challenges - 2 * (owners + devices)
+            - 6 * tickets - 3 * groups)
     # The issue script reads 13 hash fields and the consume script reads 40.
     hgets = d["hget"] - 3 * authorizations - 5 * challenges - rows - (13 + 40) * tickets - owners
     check(hgets >= d["expire"], "unexplained owner or directory reads")
@@ -143,11 +145,9 @@ def residual(d, report, window, calls, forwarded, challenges):
                   device_read_proxy=devices, identity_alongside_renewal_proxy=alongside)
     # Allow at least one unchanged-device poll. Every SET for an existing
     # fence or beacon needs at least three GETs, in addition to that poll.
-    low = sum((n + 31) // 32 for n in report["due_by_relay"])
-    high = min(rows, times, (gets - 3 * d["set"] - 4) // 3, scripts - d["set"] - d["expire"] - 1)
-    # With identical background, both windows must admit the same B = scripts - G.
-    signature = (gets - 3 * scripts, hgets, report["coordination"])
-    return Background(scripts, scripts - high, scripts - low, signature)
+    check(times >= 0 and gets >= 3 * d["set"] + 4 and scripts >= d["set"] + d["expire"] + 1,
+          "insufficient background after accounting for renewal executions")
+    return dict(scripts=scripts, time=times, get=gets, hget=hgets, coordination=report["coordination"])
 
 
 def redis_demand(data, calls, forwarded, complete):
@@ -167,15 +167,11 @@ def redis_demand(data, calls, forwarded, complete):
     check(challenges == calls + load["refreshes"], "unexpected challenge reads")
     left = residual(a, base, idle, 0, 0, 0)
     right = residual(b, busy, load, calls, forwarded, challenges)
-    check(left.signature == right.signature, "unmatched background GET, HGET or writes")
-    lower, upper = max(left.minimum, right.minimum), min(left.maximum, right.maximum)
-    check(lower <= upper, "no common background within per-relay renewal group bounds")
-    for report, bg in ((base, left), (busy, right)):
-        groups = [bg.with_groups - upper, bg.with_groups - lower]
-        report["renewal_groups_range"] = groups
-        report["core_write_scripts_range"] = [n + 2 * report["ticket_spend_proxy"] for n in groups]
+    changed = [name for name in left if left[name] != right[name]]
+    check(not changed, "background mismatch after subtracting renewal_executions for "
+          + ", ".join(changed))
     return {
-        "idle": base, "load": busy, "background_scripts_range": [lower, upper],
+        "idle": base, "load": busy, "background_scripts_range": [left["scripts"]] * 2,
         "challenge_read_proxy": challenges, "expected_challenge_reads": calls + load["refreshes"],
         "expected_ingress": calls, "expected_forwarded": forwarded,
         "forwarded_lookup_proxy": busy["authorization_proxy"] - b["smembers"],

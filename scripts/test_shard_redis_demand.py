@@ -35,10 +35,10 @@ def fixture():
     add(end, evalsha=32, time=44, get=82, smembers=6, sismember=20, hget=235,
         hmget=143, hset=132, pexpireat=70, zadd=2, zrem=2, exists=4, zcard=2,
         zremrangebyscore=2, script_usec=320)
-    idle = dict(before=before, after=idle_end, due=[0, 0, 0], identity_only=0,
+    idle = dict(before=before, after=idle_end, due=[0, 0, 0], renewal_executions=0, identity_only=0,
                 rotations=0, remote_rotations=0, refreshes=0, unknown_writes=0,
                 readbacks=0, renew_errors=0, retries=0, boundary_pending=0)
-    load = dict(idle, before=load_start, after=end, due=[32, 32, 0],
+    load = dict(idle, before=load_start, after=end, due=[32, 32, 0], renewal_executions=2,
                 identity_only=1, rotations=2, remote_rotations=1)
     offers, replies, receipts = [], [], []
     for second in range(2):
@@ -106,16 +106,76 @@ class Demand(unittest.TestCase):
                     end[field] += step
                     self.assertNotEqual(cli(data)[0], 0, (field, step))
 
-    def test_idle_renewals_leave_a_range_not_a_point_estimate(self):
+    def test_read_only_signature_cannot_create_a_renewal_execution(self):
+        data = fixture()
+        add(data["load"]["after"], evalsha=1, time=1, get=3)
+        code, out, _ = cli(data)
+        self.assertEqual(code, 1)
+        report = json.loads(out)
+        self.assertIn("background mismatch", report["issues"][0])
+        self.assertIsNone(report["redis"])
+
+        # Identical command totals also fit three genuine renewal groups.
+        data["load"]["renewal_executions"] = 3
+        redis = demand.analyze(data)["redis"]
+        self.assertEqual(redis["load"]["renewal_groups_range"], [3, 3])
+        self.assertEqual(redis["load"]["core_write_scripts_range"], [7, 7])
+
+    def test_matching_read_only_scripts_stay_in_background(self):
+        data = fixture()
+        for window, side in (("idle", "after"), ("load", "before"), ("load", "after")):
+            add(data[window][side], evalsha=1, time=1, get=3)
+        add(data["load"]["after"], evalsha=1, time=1, get=3)
+        redis = demand.analyze(data)["redis"]
+        self.assertEqual(redis["background_scripts_range"], [18, 18])
+        self.assertEqual(redis["load"]["renewal_executions"], 2)
+        self.assertEqual(redis["load"]["core_write_scripts_range"], [6, 6])
+
+    def test_renewal_executions_need_independent_evidence_even_for_zero_rows(self):
+        for side in ("idle", "load"):
+            for value in ("missing", None, False, -1, 2.0, "2"):
+                with self.subTest(side=side, value=value):
+                    data = fixture()
+                    if value == "missing":
+                        del data[side]["renewal_executions"]
+                    else:
+                        data[side]["renewal_executions"] = value
+                    code, _, err = cli(data)
+                    self.assertEqual(code, 2)
+                    self.assertIn(f"{side}.renewal_executions", err)
+
+    def test_zero_renewals_and_inconsistent_execution_counts(self):
+        idle = demand.analyze(fixture())["redis"]["idle"]
+        self.assertEqual(idle["renewal_groups_range"], [0, 0])
+        self.assertEqual(idle["core_write_scripts_range"], [0, 0])
+        for side, value in (("idle", 1), ("load", 0), ("load", 1), ("load", 3), ("load", 65)):
+            with self.subTest(side=side, value=value):
+                data = fixture()
+                data[side]["renewal_executions"] = value
+                self.assertEqual(cli(data)[0], 1)
+
+    def test_at_most_one_execution_per_renewed_row_even_if_totals_fit(self):
+        for groups, expected in ((64, 0), (65, 1)):
+            data = fixture()
+            extra = groups - 2
+            add(data["load"]["after"], evalsha=extra, time=extra, get=3 * extra)
+            data["load"]["renewal_executions"] = groups
+            self.assertEqual(cli(data)[0], expected)
+
+    def test_idle_and_load_evidence_must_agree_on_one_background(self):
         data = fixture()
         data["idle"]["due"] = [2, 0, 0]
+        data["idle"]["renewal_executions"] = 1
         for window, side in (("idle", "after"), ("load", "before"), ("load", "after")):
             add(data[window][side], evalsha=1, time=1, get=3, hget=2, hmget=2,
                 hset=4, pexpireat=2)
         redis = demand.analyze(data)["redis"]
-        self.assertEqual(redis["idle"]["renewal_groups_range"], [1, 2])
-        self.assertEqual(redis["load"]["renewal_groups_range"], [2, 3])
+        self.assertEqual(redis["idle"]["renewal_groups_range"], [1, 1])
+        self.assertEqual(redis["load"]["renewal_groups_range"], [2, 2])
         self.assertEqual(redis["load"]["renewal_row_proxy"], 64)
+        # Both counts separately fit the rows and the old inferred ranges.
+        data["idle"]["renewal_executions"] = 2
+        self.assertEqual(cli(data)[0], 1)
 
     def test_groups_cannot_cross_holders(self):
         data = fixture()
@@ -138,6 +198,8 @@ class Demand(unittest.TestCase):
         add(data["load"]["after"], eval=1, failed_evalsha=1, errors=1, noscript=1)
         result = demand.analyze(data)["redis"]["load"]
         self.assertEqual((result["script_attempts"], result["executions"]), (50, 49))
+        self.assertEqual(result["renewal_executions"], 2)
+        self.assertEqual(result["core_write_scripts_range"], [6, 6])
         for name in ("eval", "failed_evalsha", "errors", "noscript"):
             with self.subTest(name=name):
                 data["load"]["after"][name] -= 1
@@ -154,7 +216,8 @@ class Demand(unittest.TestCase):
                         if source == "receipts":
                             row[4] = row[3]
                 load = data["load"]
-                load.update(due=[0, 0, 0], rotations=0, remote_rotations=0, identity_only=0)
+                load.update(due=[0, 0, 0], renewal_executions=0, rotations=0,
+                            remote_rotations=0, identity_only=0)
                 # Just the background plus six successful HTTP calls.
                 end = load["after"] = load["before"].copy()
                 add(end, at_us=2_000_000, evalsha=17, time=2, get=62, hget=1,

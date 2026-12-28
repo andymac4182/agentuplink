@@ -12,10 +12,11 @@ python3 -B -I scripts/test_shard_redis_demand.py --example | python3 -B -I scrip
 
 The example has 64 simulated exits per relay and a fixture floor of one.
 Each second has three verified calls. Over both seconds, four of six calls
-cross relays. The expected HTTP cost is 16 scripts. The counter signatures
-give 64 lease rows in two groups, two ticket issues and two spends, and
-49 total script executions including 17 background scripts. Sync counts are
-unknown. These are hand-counted inputs for testing the arithmetic.
+cross relays. The expected HTTP cost is 16 scripts. The fixture independently
+specifies zero renewal executions in idle and two under load. The load
+counters are consistent with 64 lease rows, two ticket issues, two spends
+and 49 total script executions including 17 background scripts. Sync counts
+are unknown. These are hand-counted inputs for testing the arithmetic.
 
 Exit 0 means the supplied evidence is consistent with this model. Exit 1
 means a contradiction or a fixture shortfall. Exit 2 means missing, malformed
@@ -102,6 +103,15 @@ alias for one primary run without counter resets. Each pair brackets exactly
 
 The following fields are independent **interval counts** in both windows.
 
+- `renewal_executions` is the total number of nonempty, holder-specific
+  renewal scripts that ran in that window. Supply an independent count
+  from evidence that identifies the operation. The example supplies the
+  group counts by hand. The relay's existing due counter counts rows.
+  Count a successful NOSCRIPT fallback once. Require explicit zero when
+  no renewals ran. Missing or null evidence gives exit 2, including for
+  older exports. Neither Redis commandstats, due rows, disk saves nor the
+  minimum possible batch count can supply this field. The checker cannot
+  authenticate the source of a supplied count.
 - `due` contains three [maintenance due dispatch deltas](../crates/tunnel-relay/src/metrics.rs).
   They can include uncertain readbacks. Require zero `unknown_writes`
   (including tickets), `readbacks`, `renew_errors`, `retries` and
@@ -137,10 +147,18 @@ and unrelated commands. A mismatch can mean the calibration drifted.
   forwarded attachment. Device reads include two per rotation, identity-only
   rechecks and at most one extra per renewed row. For each window subtract
   the modeled work from executions, TIME, GET, HGET and HMGET.
-  Remaining executions are background scripts plus renewal groups.
-  Each group contributes three GETs and one TIME. Its row count is 1–32
-  within a single holder. Intersect the feasible background ranges across
-  windows, preserving uncertainty in both group and write-script counts.
+  For the independent renewal count `G`, require
+  `sum(ceil(due[i] / 32)) ≤ G ≤ min(R, E)`. Each group contains 1–32 rows
+  from a single holder. Subtract exactly `G` executions, `3G` GETs and
+  `G` TIME calls. Both windows must then agree on the remaining background.
+  The existing range fields retain equal endpoints for the supplied count,
+  the modeled `G + I + J` core write scripts and the common background.
+
+For example, an extra read-only script with one EVALSHA, three GETs and one
+TIME in the load window has the same shared command counts as splitting one
+renewal group. With independent evidence of two groups, those extra commands
+leave unmatched background and the checker exits 1. Only evidence of a
+third group can support seven core write scripts in that example.
 
 These are consistency checks on aggregate command signatures. Compensating
 errors can share a signature. Counters cannot establish a particular write,

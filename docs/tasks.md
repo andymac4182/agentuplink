@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T14:02:04+10:00
+Last updated: 2026-12-28T14:12:02+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1874,7 +1874,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | AU-REDIS-DRIVER-06 | [x] Preserve an established Redis failure when shutdown interrupts final mailbox cleanup. | verified local | codex-kookaburra | [Driver drop checks](testing.md#shared-redis-drain-schedules). A timeout or protocol failure survives driver loss for every drain. The dispatched write remains uncertain. Interrupted cleanup without a failure returns Closed to drains. | 2026-12-28T10:33:54+10:00 |
 | AU-REDIS-DRIVER-07 | [x] Preserve FIFO rejection and refund queue credit if the driver drops during mailbox cleanup. | verified local | codex-kookaburra | [Interrupted cleanup checks](testing.md#shared-redis-drain-schedules). Before the cutoff, queued work keeps the timeout. Later publications get Closed. The driver returns without waiting for publication and the last active sender releases remaining credit. | 2026-12-28T10:53:08+10:00 |
 | AU-HTTP-PIN-01 | [x] Distinguish the historical HTTP pin from current recovery controls. | verified local | codex-teal | Checked the [HTTP pin qualification](production-readiness.md#verified-http-build) against the pinned and current source and operator docs. Documentation scope only. Artifact and target acceptance remain open. | 2026-12-28T13:28:16+10:00 |
-| AU-SHARD-REDIS-01 | [x] Cross-check one shard’s Redis demand and short HTTP request accounting from offline synthetic data. | verified local | codex-dunlin | [Offline checker and commands](shard-redis-demand.md) at `5a8001f8`. All 19 tests passed, including seven counter and eight accounting controls. Real calibration and simultaneous three-host capacity remain unmeasured. | 2026-12-28T14:01:49+10:00 |
+| AU-SHARD-REDIS-01 | [ ] Cross-check one shard’s Redis demand and short HTTP request accounting from offline synthetic data. | implemented awaiting verification | codex-dunlin | Reopened after [the checker](shard-redis-demand.md) accepted an extra read as a renewal group. Check independent renewal execution counts in both windows against holder bounds and shared background. Cover explicit zero, absent and contradictory evidence. | — |
 
 On macOS arm64 at `f85eba7e`, Rust 1.100.1 and Node 26.15.1, 14 focused Rust tests and 21 AI SDK tests passed.
 Workspace formatting and strict all-targets Clippy for the eight named crates passed.
@@ -5845,3 +5845,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T13:55:03+10:00 | T3C-72 | evidence correction | The verified row cited a sibling branch. It now cites `9dd7940a` in the history of main. Git confirmed the contract files have the same blob on both branches. The original verification date and scope are unchanged. |
 | 2026-12-28T13:50:42+10:00 | AU-SHARD-REDIS-01 | new scope | codex-dunlin will check Redis demand offline on synthetic inputs. Existing summaries can hide missing seconds and cannot alone establish ticket outcomes, fallback or caller identity. Live trials remain outside this row. |
 | 2026-12-28T14:01:49+10:00 | AU-SHARD-REDIS-01 | first completion | On macOS 27.0 arm64 with Python 3.14.5 at `5a8001f8092889686345b2449785f3519e08b077`, `python3 -B -I scripts/test_shard_redis_demand.py -v` passed 19 tests. The [two-second synthetic example](shard-redis-demand.md) reconciled six pinned GETs, four forwarded, 64 renewal rows and 49 executions. All 37 single-counter variations were detected. No Cargo, Redis, fleet, physical-host or hosted check ran. |
+| 2026-12-28T14:09:14+10:00 | AU-SHARD-REDIS-01 | reopening and new scope | At `aeb8f5f3` one extra EVALSHA, TIME and three GETs changed two renewal groups to three and six write scripts to seven with the same 64 renewed rows. Require independent renewal execution evidence for attribution. The first completion remains historical. |
