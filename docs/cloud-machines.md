@@ -153,14 +153,8 @@ the relay allows that wait up to four of the five readiness seconds. The
 cloud check remains independent and can cover a new machine on a relay
 that has been running for a long time.
 
-The loopback test requires an isolated Redis primary in
-`TUNNEL_CATALOG_REDIS_URL`. Each run covers cloud checking both off and on.
-Run both commands to cover all four settings.
-
-```sh
-cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open:: --test-threads=1
-T3_CONNECT_TEST_DEVICE_RETURN=1 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open:: --test-threads=1
-```
+See the [focused checks](testing.md#cloud-machine-first-open) and the
+[browser trial](../scripts/t3-connect/browser-trial.md).
 
 ## Its repository
 

@@ -447,6 +447,9 @@ async fn mint(
             },
         )
         .map_err(|_| ApiError::Internal)?;
+    if matches!(dispatch, Dispatch::Mint { .. }) {
+        tracing::debug!("t3-connect: machine mint prepared");
+    }
     let response: MintResponse = call(app, address, MINT_PATH, proof, dispatch).await?;
     let signed: MintResponseProof = answer(
         app,
@@ -465,6 +468,9 @@ async fn mint(
         || Some(signed.exp) != expires_at
     {
         return Err(ApiError::EndpointResponseInvalid);
+    }
+    if matches!(dispatch, Dispatch::Mint { .. }) {
+        tracing::debug!("t3-connect: machine mint verified");
     }
     Ok(ConnectResponse {
         environment_id: environment_id.to_owned(),
