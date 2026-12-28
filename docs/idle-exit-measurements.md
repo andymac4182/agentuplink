@@ -24,6 +24,7 @@ steady device connections and record any temporary third during rotation.
 | Quiet TLS | Same trial binary, `device_quiet_tls = false` and `true` | Compare WebSocket at 1,000 and 4,000 exits, then HTTP/2 at 500 and 2,000. Measure resident relay bytes per ready exit. Repeat HTTP/3 and T3 as unchanged controls. |
 | Smaller QUIC events | Same base, quiet TLS off, compare default and `--features compact-quic-events` builds of the same revision | HTTP/3 at 500 and 2,000. Check the cost of joining, coalesced packets, busy traffic and re-idling as well as idle RSS. Use WebSocket as an unchanged control. |
 | Forwarding client | Same client base, compare its default with an opt-in 16 KiB read buffer from `0c79af10` | Hold one device, first with one forwarding WebSocket, then with 16. Measure the forwarding process per open connection, separately for TCP and UDP. Direct TCP CONNECT bypasses this buffer. Exclude this case from the relay savings. |
+| Idle-parked data socket | Same trial binary, `idle_data_park_seconds = 0` and a positive value, WebSocket exits that advertise `idle-data-park-v1` | After the idle window the parked population holds one control socket per exit. Compare 16 and 48 idle WebSocket exits against the default two-socket path. The first call after park pays one wake round trip. Record the device-socket count with RSS so a parked sample is not confused with a two-socket idle population. |
 
 For the TLS comparison start the relay via `serve` with the prepared file
 and change only the top-level `device_quiet_tls` setting. Check both modes
@@ -150,6 +151,27 @@ exits, which this Mac did not remeasure, gives about 2,414 MiB. Both
 projections sit above the 500–900 MiB band. A 20,000-exit WebSocket-only
 projection from the 45.5 KiB slope is about 909 MiB. These are macOS
 small-sample projections, not a Linux 20,000-exit measurement.
+
+## macOS idle-parked data-socket sample
+
+On 2026-12-28, macOS 27.0 arm64, Rust 1.100.1, the same device-only
+`private-catalog` fixture compared one trial relay binary with
+`idle_data_park_seconds = 0` and `idle_data_park_seconds = 5`. Each count
+used a fresh relay, 30 seconds to settle plus the park window, and 30
+one-second `ps` RSS samples. Device sockets were counted with `lsof` at
+each plateau.
+
+| Case | Device sockets at 16 / 48 | Empty relay RSS | RSS at 16 exits | RSS at 48 exits | Bytes per additional exit |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Default (`idle_data_park_seconds = 0`) | 32 / 96 | 20,135,936 | 25,804,800 | 27,754,496 | 60,928 (59.5 KiB) |
+| Parked (`idle_data_park_seconds = 5`) | 16 / 48 | 20,480,000 | 26,378,240 | 28,180,480 | 56,320 (55.0 KiB) |
+
+The parked run held one device socket per exit, so the idle park itself
+worked. The RSS slope fell by 4,608 bytes (4.5 KiB) per exit on this
+sample. That is not the half-memory cut a closed data socket would suggest
+if the second socket were half of the resident cost, and it is not a
+20,000-exit result. An earlier unmatched run without socket counts is not
+used here.
 
 `rustls` 0.24 is still a pre-release (`0.24.0-dev.4` on 2026-12-18). The
 workspace pins `rustls` 0.23.49. Current `tokio-rustls` 0.26.6,

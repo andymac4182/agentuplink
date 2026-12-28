@@ -473,6 +473,9 @@ pub struct RelayOptions {
     pub owner_lease: Duration,
     /// See [`ServeConfig::device_follow_network`].
     pub device_follow_network: bool,
+    /// Seconds an opted-in idle exit may keep only its control socket.
+    /// Zero (the default) keeps the two-socket steady state.
+    pub idle_data_park_seconds: u64,
     pub rotation: RotationConfig,
     pub shutdown: CancellationToken,
 }
@@ -501,6 +504,7 @@ impl RelayOptions {
             challenge_interval: Duration::from_secs(2),
             owner_lease: Duration::from_secs(30),
             device_follow_network: false,
+            idle_data_park_seconds: 0,
             rotation: RotationConfig::default(),
             shutdown: CancellationToken::new(),
         }
@@ -528,6 +532,11 @@ impl RelayOptions {
         }
         self.limits.validate()?;
         self.rotation.validate().map_err(ConfigError::Rotation)?;
+        if self.idle_data_park_seconds > 86_400 {
+            return Err(ConfigError::Invalid(
+                "idle_data_park_seconds must be 0..=86400",
+            ));
+        }
         if let Some(cluster) = &self.cluster {
             cluster.validate()?;
             if let Some(cluster_node_id) = &cluster.node_id
@@ -1434,6 +1443,7 @@ pub struct ServeFile {
     /// Base configuration for catalog, credential and other administrative use.
     pub config: ServeConfig,
     device_quiet_tls: bool,
+    idle_data_park_seconds: u64,
 }
 
 impl ServeFile {
@@ -1441,35 +1451,58 @@ impl ServeFile {
     pub fn parse(input: &str) -> Result<Self, ConfigError> {
         // Keep the original deserializer and error locations for existing files.
         // On failure, extract only the extra top-level key from a parsed table.
-        let (config, device_quiet_tls) = match toml::from_str::<ServeConfig>(input) {
-            Ok(config) => (config, false),
-            Err(error) => {
-                let original = ConfigError::Toml(toml_error_summary(&error, input));
-                let Ok(mut fields) = toml::from_str::<toml::Table>(input) else {
-                    return Err(original);
-                };
-                let Some(value) = fields.remove("device_quiet_tls") else {
-                    return Err(original);
-                };
-                let quiet = value
-                    .as_bool()
-                    .ok_or(ConfigError::Invalid("device_quiet_tls must be a boolean"))?;
-                // Deserialize every other key through the original strict schema.
-                let config: ServeConfig = toml::Value::Table(fields)
-                    .try_into()
-                    .map_err(|error| ConfigError::Toml(toml_error_summary(&error, input)))?;
-                (config, quiet)
-            }
-        };
+        let (config, device_quiet_tls, idle_data_park_seconds) =
+            match toml::from_str::<ServeConfig>(input) {
+                Ok(config) => (config, false, 0),
+                Err(error) => {
+                    let original = ConfigError::Toml(toml_error_summary(&error, input));
+                    let Ok(mut fields) = toml::from_str::<toml::Table>(input) else {
+                        return Err(original);
+                    };
+                    let quiet_value = fields.remove("device_quiet_tls");
+                    let park_value = fields.remove("idle_data_park_seconds");
+                    if quiet_value.is_none() && park_value.is_none() {
+                        return Err(original);
+                    }
+                    let quiet = match quiet_value {
+                        Some(value) => value
+                            .as_bool()
+                            .ok_or(ConfigError::Invalid("device_quiet_tls must be a boolean"))?,
+                        None => false,
+                    };
+                    let park = match park_value {
+                        Some(value) => {
+                            let seconds = value.as_integer().ok_or(ConfigError::Invalid(
+                                "idle_data_park_seconds must be an integer",
+                            ))?;
+                            u64::try_from(seconds).map_err(|_| {
+                                ConfigError::Invalid("idle_data_park_seconds must be 0..=86400")
+                            })?
+                        }
+                        None => 0,
+                    };
+                    // Deserialize every other key through the original strict schema.
+                    let config: ServeConfig = toml::Value::Table(fields)
+                        .try_into()
+                        .map_err(|error| ConfigError::Toml(toml_error_summary(&error, input)))?;
+                    (config, quiet, park)
+                }
+            };
         config.validate()?;
         if device_quiet_tls && (config.embedded.is_some() || !config.has_own_listeners()) {
             return Err(ConfigError::Invalid(
                 "device_quiet_tls requires the relay's own device listener",
             ));
         }
+        if idle_data_park_seconds > 86_400 {
+            return Err(ConfigError::Invalid(
+                "idle_data_park_seconds must be 0..=86400",
+            ));
+        }
         Ok(Self {
             config,
             device_quiet_tls,
+            idle_data_park_seconds,
         })
     }
 
@@ -1477,6 +1510,12 @@ impl ServeFile {
     #[must_use]
     pub fn device_quiet_tls(&self) -> bool {
         self.device_quiet_tls
+    }
+
+    /// Seconds an opted-in idle exit may keep only its control socket.
+    #[must_use]
+    pub fn idle_data_park_seconds(&self) -> u64 {
+        self.idle_data_park_seconds
     }
 
     /// Start the standalone relay with the file's device listener setting.
@@ -1489,6 +1528,8 @@ impl ServeFile {
         consumer_tls: Arc<rustls::ServerConfig>,
         device_tls: Arc<rustls::ServerConfig>,
     ) -> Result<crate::RunningRelay, crate::RelayError> {
+        let mut options = options;
+        options.idle_data_park_seconds = self.idle_data_park_seconds;
         self.config
             .start_on(
                 options,
@@ -2030,6 +2071,11 @@ impl ServeConfig {
         if file.device_quiet_tls {
             return Err(ConfigError::Invalid(
                 "device_quiet_tls requires ServeFile::parse and its listener startup methods",
+            ));
+        }
+        if file.idle_data_park_seconds > 0 {
+            return Err(ConfigError::Invalid(
+                "idle_data_park_seconds requires ServeFile::parse and its listener startup methods",
             ));
         }
         Ok(file.config)
@@ -3385,6 +3431,21 @@ consumer_tls_private_key = "consumer-key.pem"
             // The legacy parse-and-start API cannot silently discard an opt-in.
             assert_eq!(ServeConfig::parse(&input).is_err(), enabled);
         }
+        let park = ServeFile::parse(&format!("idle_data_park_seconds = 30\n{}", valid_toml()))
+            .expect("park opt-in");
+        assert_eq!(park.idle_data_park_seconds(), 30);
+        assert!(
+            ServeConfig::parse(&format!("idle_data_park_seconds = 30\n{}", valid_toml())).is_err()
+        );
+        assert!(
+            ServeFile::parse(&format!("idle_data_park_seconds = 86401\n{}", valid_toml())).is_err()
+        );
+        assert_eq!(
+            ServeFile::parse(valid_toml())
+                .expect("default file")
+                .idle_data_park_seconds(),
+            0
+        );
         for settings in [
             "device_quiet_tls = 1",
             "device_quiet_tls = true\ndevice_quiet_tls = false",

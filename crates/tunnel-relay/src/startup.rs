@@ -509,6 +509,8 @@ impl crate::ServeFile {
         if self.device_quiet_tls() && matches!(&listeners, ClusterListeners::Embedded { .. }) {
             return Err("device_quiet_tls requires the relay's own device listener".into());
         }
+        let mut options = options;
+        options.idle_data_park_seconds = self.idle_data_park_seconds();
         start_cluster_inner(
             &self.config,
             options,

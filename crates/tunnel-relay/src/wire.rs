@@ -198,6 +198,8 @@ pub(crate) struct WelcomeM2Params<'a> {
     pub http_response_growth: bool,
     /// BODY_ZSTD records, off unless this relay enables them.
     pub http_body_zstd: bool,
+    /// Idle-parked data sockets, listed only when both peers selected it.
+    pub idle_data_park: bool,
 }
 
 pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
@@ -274,6 +276,11 @@ pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
         welcome
             .supported_features
             .push(tunnel_protocol::HTTP_BODY_ZSTD_FEATURE.to_owned());
+    }
+    if params.idle_data_park {
+        welcome
+            .supported_features
+            .push(tunnel_protocol::IDLE_DATA_PARK_FEATURE.to_owned());
     }
     if let Some(feature) = params.http_window_feature {
         welcome
@@ -600,6 +607,40 @@ mod tests {
         assert_eq!(open.initial_send_window as usize, MAX_BODY_BYTES);
         assert_eq!(open.initial_receive_window as usize, MAX_BODY_BYTES);
     }
+}
+
+pub(crate) fn data_wake(
+    session_id: &str,
+    epoch: u64,
+    generation: u64,
+    connection_id: &str,
+    ticket: &str,
+    remaining_ms: u64,
+) -> ControlMessage {
+    ControlMessage::DataWake(tunnel_protocol::DataWake {
+        message_id: random_token(),
+        session_id: session_id.to_owned(),
+        epoch,
+        generation,
+        connection_id: connection_id.to_owned(),
+        attachment_ticket: ticket.to_owned(),
+        remaining_ms,
+    })
+}
+
+pub(crate) fn data_park(
+    session_id: &str,
+    epoch: u64,
+    generation: u64,
+    connection_id: &str,
+) -> ControlMessage {
+    ControlMessage::DataPark(tunnel_protocol::DataPark {
+        message_id: random_token(),
+        session_id: session_id.to_owned(),
+        epoch,
+        generation,
+        connection_id: connection_id.to_owned(),
+    })
 }
 
 pub(crate) fn rotate_prepare(

@@ -1118,6 +1118,82 @@ pub struct PrincipalSessionsEnd {
     pub reason: String,
 }
 
+/// HELLO/WELCOME capability for the opt-in idle-parked data socket.
+///
+/// Both peers must select it. An exit that does not advertise it, or a relay
+/// whose `idle_data_park_seconds` is zero, keeps the two-socket steady state.
+pub const IDLE_DATA_PARK_FEATURE: &str = "idle-data-park-v1";
+
+/// DATA_WAKE asks a parked connector to attach a fresh data socket.
+///
+/// Owner to connector only, and only where [`IDLE_DATA_PARK_FEATURE`] was
+/// negotiated. The ticket is the same authenticated attachment path as
+/// WELCOME and ROTATE_PREPARE; this message only delivers it after the idle
+/// data socket was retired.
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataWake {
+    pub message_id: String,
+    pub session_id: String,
+    #[serde(with = "decimal_u64")]
+    pub epoch: u64,
+    #[serde(with = "decimal_u64")]
+    pub generation: u64,
+    pub connection_id: String,
+    pub attachment_ticket: String,
+    #[serde(with = "decimal_u64")]
+    pub remaining_ms: u64,
+}
+
+impl fmt::Debug for DataWake {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DataWake")
+            .field("message_id", &self.message_id)
+            .field("session_id", &self.session_id)
+            .field("epoch", &self.epoch)
+            .field("generation", &self.generation)
+            .field("connection_id", &self.connection_id)
+            .field("attachment_ticket", &"<redacted>")
+            .field("remaining_ms", &self.remaining_ms)
+            .finish()
+    }
+}
+
+/// DATA_PARK asks a connector to retire its idle data socket.
+///
+/// Owner to connector only, and only where [`IDLE_DATA_PARK_FEATURE`] was
+/// negotiated. The named generation and connection ID must be the active
+/// data socket. Control-plane traffic stays on the control socket.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataPark {
+    pub message_id: String,
+    pub session_id: String,
+    #[serde(with = "decimal_u64")]
+    pub epoch: u64,
+    #[serde(with = "decimal_u64")]
+    pub generation: u64,
+    pub connection_id: String,
+}
+
+/// DATA_PARKED reports that the connector closed the parked data socket.
+///
+/// Connector to owner only. The owner treats a matching physical close as
+/// the same event, so a lost DATA_PARKED still completes the park.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataParked {
+    pub message_id: String,
+    pub reply_to: String,
+    pub session_id: String,
+    #[serde(with = "decimal_u64")]
+    pub epoch: u64,
+    #[serde(with = "decimal_u64")]
+    pub generation: u64,
+    pub connection_id: String,
+}
+
 /// STREAM_RECLAIMED is a device-to-owner, session-level resource advisory.
 ///
 /// The exit has already removed these journal entries after their carrier
@@ -1223,6 +1299,9 @@ pub enum ControlMessage {
     RecoveryBegin(RecoveryBegin),
     RecoveryClosed(RecoveryClosed),
     PrincipalSessionsEnd(PrincipalSessionsEnd),
+    DataWake(DataWake),
+    DataPark(DataPark),
+    DataParked(DataParked),
 }
 
 /// Short aliases for callers that use `Control`/`Message` vocabulary.
@@ -1273,6 +1352,9 @@ impl ControlMessage {
             Self::Resumed(message) => &message.message_id,
             Self::RecoveryBegin(message) => &message.message_id,
             Self::RecoveryClosed(message) => &message.message_id,
+            Self::DataWake(message) => &message.message_id,
+            Self::DataPark(message) => &message.message_id,
+            Self::DataParked(message) => &message.message_id,
         }
     }
 
@@ -1314,6 +1396,7 @@ impl ControlMessage {
             Self::Resumed(message) => &message.reply_to,
             Self::RecoveryBegin(message) => &message.reply_to,
             Self::RecoveryClosed(message) => &message.reply_to,
+            Self::DataParked(message) => &message.reply_to,
             Self::Hello(_)
             | Self::Open(_)
             | Self::Ping(_)
@@ -1327,7 +1410,9 @@ impl ControlMessage {
             | Self::RotateWarm(_)
             | Self::StreamReclaimed(_)
             | Self::HttpOpenOffer(_)
-            | Self::OwnerFence(_) => return None,
+            | Self::OwnerFence(_)
+            | Self::DataWake(_)
+            | Self::DataPark(_) => return None,
         };
         (!value.is_empty()).then_some(value)
     }
@@ -1375,6 +1460,9 @@ impl ControlMessage {
             Self::RecoveryBegin(_) => "RECOVERY_BEGIN",
             Self::RecoveryClosed(_) => "RECOVERY_CLOSED",
             Self::PrincipalSessionsEnd(_) => "PRINCIPAL_SESSIONS_END",
+            Self::DataWake(_) => "DATA_WAKE",
+            Self::DataPark(_) => "DATA_PARK",
+            Self::DataParked(_) => "DATA_PARKED",
         }
     }
 
@@ -1569,6 +1657,31 @@ impl ControlMessage {
                 }
                 validate_reason("reason", &message.reason)?;
             }
+            Self::DataWake(message) => {
+                validate_id("session_id", &message.session_id)?;
+                validate_id("connection_id", &message.connection_id)?;
+                validate_credential("attachment_ticket", &message.attachment_ticket)?;
+                validate_nonzero_counter("generation", message.generation)?;
+                if message.remaining_ms == 0
+                    || message.remaining_ms > MAX_ROTATION_HANDSHAKE_TIMEOUT_MS
+                {
+                    return Err(ControlError::InvalidRotationPolicy {
+                        field: "remaining_ms",
+                        reason: "must be within the candidate handshake timeout",
+                    });
+                }
+            }
+            Self::DataPark(message) => {
+                validate_id("session_id", &message.session_id)?;
+                validate_id("connection_id", &message.connection_id)?;
+                validate_nonzero_counter("generation", message.generation)?;
+            }
+            Self::DataParked(message) => {
+                validate_id("reply_to", &message.reply_to)?;
+                validate_id("session_id", &message.session_id)?;
+                validate_id("connection_id", &message.connection_id)?;
+                validate_nonzero_counter("generation", message.generation)?;
+            }
         }
         Ok(())
     }
@@ -1735,6 +1848,9 @@ mod tag_first {
         RecoveryBegin,
         RecoveryClosed,
         PrincipalSessionsEnd,
+        DataWake,
+        DataPark,
+        DataParked,
     );
 }
 
@@ -3249,6 +3365,30 @@ mod call_message_tests {
                 },
             }),
             ControlMessage::StreamReclaimed(StreamReclaimed::default()),
+            ControlMessage::DataWake(DataWake {
+                message_id: "w".to_owned(),
+                session_id: "s".to_owned(),
+                epoch: 3,
+                generation: 4,
+                connection_id: "data-wake".to_owned(),
+                attachment_ticket: "ticket".to_owned(),
+                remaining_ms: 10_000,
+            }),
+            ControlMessage::DataPark(DataPark {
+                message_id: "p".to_owned(),
+                session_id: "s".to_owned(),
+                epoch: 3,
+                generation: 3,
+                connection_id: "data-old".to_owned(),
+            }),
+            ControlMessage::DataParked(DataParked {
+                message_id: "k".to_owned(),
+                reply_to: "p".to_owned(),
+                session_id: "s".to_owned(),
+                epoch: 3,
+                generation: 3,
+                connection_id: "data-old".to_owned(),
+            }),
         ]
     }
 
@@ -3303,5 +3443,43 @@ mod call_message_tests {
                 assert_eq!(told.to_string(), general.to_string());
             }
         }
+    }
+
+    #[test]
+    fn idle_data_park_messages_round_trip_and_redact_the_wake_ticket() {
+        let wake = ControlMessage::DataWake(DataWake {
+            message_id: "wake-1".to_owned(),
+            session_id: "session".to_owned(),
+            epoch: 7,
+            generation: 2,
+            connection_id: "data-2".to_owned(),
+            attachment_ticket: "secret-ticket".to_owned(),
+            remaining_ms: 10_000,
+        });
+        wake.validate().expect("valid DATA_WAKE");
+        let encoded = encode_control(&wake).expect("encode DATA_WAKE");
+        assert_eq!(decode_control(&encoded).expect("decode DATA_WAKE"), wake);
+        let debug = format!("{wake:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("secret-ticket"));
+
+        let park = ControlMessage::DataPark(DataPark {
+            message_id: "park-1".to_owned(),
+            session_id: "session".to_owned(),
+            epoch: 7,
+            generation: 1,
+            connection_id: "data-1".to_owned(),
+        });
+        park.validate().expect("valid DATA_PARK");
+        let parked = ControlMessage::DataParked(DataParked {
+            message_id: "parked-1".to_owned(),
+            reply_to: "park-1".to_owned(),
+            session_id: "session".to_owned(),
+            epoch: 7,
+            generation: 1,
+            connection_id: "data-1".to_owned(),
+        });
+        parked.validate().expect("valid DATA_PARKED");
+        assert_eq!(IDLE_DATA_PARK_FEATURE, "idle-data-park-v1");
     }
 }

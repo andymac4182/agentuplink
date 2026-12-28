@@ -19,6 +19,12 @@ A **connector** runs on a computer and opens outbound connections to the **relay
 1. A control socket for authentication, capability discovery, stream creation, cancellation, heartbeats, configuration and rotation coordination.
 2. A binary data socket multiplexing the payloads of all admitted logical streams.
 
+An optional idle park (`idle_data_park_seconds` on the relay, off by default)
+lets a negotiated exit retire that data socket after a quiet window. The
+control socket stays up, so `CANCEL`, revocation, heartbeats and lease
+renewal remain immediate. The next `OPEN` wakes a fresh data socket with a
+new attachment ticket. See [Idle-parked data sockets](#idle-parked-data-sockets).
+
 The default carrier is WebSocket over TLS. An opted-in direct mTLS device
 can use [MASQUE over HTTP/3 or HTTP/2](device-transports.md#wire-profile)
 on both sockets. It carries the same text, binary, ping, pong and close
@@ -68,13 +74,34 @@ Only one control owner is active for a connector at a time. A replacement connec
 
 Cluster ownership is part of the first usable core. Both device sockets route to the same session owner, directly or through authenticated relay peers. [Cluster design](cluster.md) defines HTTP/3 peer mTLS, Redis-distributed server public-key records, ownership leases and fencing. Peer authentication does not grant tenant access or replace stream admission. The owner serializes stream and rotation state; an ingress proxy must not originate independent sequence numbers. Owner process loss ends its in-memory sessions; Redis durable-catalog persistence does not provide transport continuity.
 
+## Idle-parked data sockets
+
+The relay setting `idle_data_park_seconds` is `0` by default. A positive
+value selects `idle-data-park-v1` only for an exit that advertised that
+feature in `HELLO`. An older exit keeps two sockets. While the data socket
+is attached, scheduled 300-second rotation is unchanged.
+
+After the negotiated idle window with no active streams, no pending
+terminals or replay debt, and no rotation or recovery, the owner sends
+`DATA_PARK` for the active generation and connection ID. The exit closes
+that socket and answers `DATA_PARKED`. A matching physical close is the
+same event if the confirmation is lost.
+
+A later consumer `OPEN` on a parked exit does not fail as offline. The
+owner issues a fresh attachment ticket, sends `DATA_WAKE` with a greater
+generation, and holds the `OPEN` until `DATA_READY`. Concurrent `OPEN`s
+share that one dial. If the data socket does not attach before the
+handshake budget, or the session is revoked, the held calls fail
+`not_dispatched` and the exit stays parked or the session closes. The
+first call after idle therefore costs one extra round trip.
+
 ## Bootstrap and attachment
 
 1. The Rust CLI connector establishes the control connection with **mutual TLS**: verify the relay server certificate and present an enrolled device client certificate. Direct TLS verifies the certificate chain, validity and device identity before upgrade. With [CloudFront passthrough](cloudfront.md), CloudFront checks possession and the relay verifies the forwarded viewer chain on each upgrade over a pinned origin connection. Ordinary HTTP headers cannot authenticate a device.
 2. `HELLO` advertises supported protocol major/minor versions, connector identity and supported transport features. The relay checks the device identity against the enrolled, active credential in the catalog and negotiates a common version before allocating stream resources.
 3. `WELCOME` returns the session, epoch, negotiated limits, heartbeat policy, effective rotation policy and an opaque reconnect credential. It also returns a short-lived, single-use attachment ticket for the initial data generation.
 4. The connector opens every initial, candidate and recovery data connection using mTLS with the same enrolled device identity. An authorization header carries the attachment ticket. The owner consumes it atomically, verifying expiry and binding to tenant, connector, device certificate public-key fingerprint, session, epoch, generation, connection ID and intended data endpoint. The ticket supplements mTLS; neither alone authorizes a data attachment.
-5. The relay reports `DATA_READY` on the control channel after the attachment is accepted. It accepts streams only once an active data socket is ready.
+5. The relay reports `DATA_READY` on the control channel after the attachment is accepted. It accepts streams only once an active data socket is ready. A parked session holds the `OPEN` until that wake attach completes, bounded by the caller's deadline.
 
 Attachment tickets cannot create a control session, select a different tenant or generation, or be reused. A reconnect credential also supplements device mTLS and must match the original active device credential binding; it never bypasses certificate verification or revocation. Tickets and reconnect credentials are redacted from logs. Retry after an ambiguous attachment failure closes the uncertain transport before a fresh attachment attempt with a new ticket, generation and connection ID.
 
@@ -138,6 +165,7 @@ Control messages use bounded UTF-8 JSON WebSocket messages for initial inspectab
 | Authorization challenge/confirmation | Independent, delay-safe device grant freshness with a five-second ceiling; see [cluster.md](cluster.md). |
 | Ownership challenge/confirmation | Challenge-bound lease confirmation and connector dispatch permission, as specified in [cluster.md](cluster.md); distinct from a heartbeat. |
 | `ROTATE_REQUEST`, `ROTATE_PREPARE`, `DATA_READY` | Request rotation, authorize one candidate and establish its readiness. |
+| `DATA_PARK`, `DATA_PARKED`, `DATA_WAKE` | Opt-in idle park: retire a quiet data socket, confirm the close, and attach a fresh data socket with a new ticket. |
 | `ROTATE_QUIESCE`, `ROTATE_FROZEN`, `ROTATE_DRAINED` | Freeze stream admission/writers, exchange immutable per-direction fences and prove both old directions drained. |
 | `ROTATE_COMMIT`, `ROTATE_COMMITTED` | Select the already-drained replacement and acknowledge activation. |
 | `ROTATE_RETIRE`, `ROTATE_RETIRED`, `ROTATE_COMPLETE` | Close the old transport, report closure and finish the attempt. |
@@ -1408,7 +1436,7 @@ Structured logs identify tenant, connector, owner, session, epoch, generation, c
 
 ## Testable invariants
 
-1. A connected connector has one control and one active data socket in steady state, with no more than one candidate data socket during transition.
+1. A connected connector has one control and one active data socket in steady state, with no more than one candidate data socket during transition. An opted-in idle park may hold only the control socket until the next stream wake.
 2. Overlap never exceeds its configured deadline; repeated rotation requests cannot extend it.
 3. Attachment attempt generations and acquired epoch values strictly increase; aborted attempts are not reused and stale owners cannot submit work after fencing.
 4. A ticket attaches exactly once to its authorized tenant, connector, device certificate public key, session, epoch, generation and connection ID; it cannot replace mTLS or be exchanged for control access.
