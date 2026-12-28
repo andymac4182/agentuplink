@@ -139,7 +139,10 @@ fn canary_snapshot() -> RelaySnapshot {
 }
 
 fn rendered() -> String {
-    let snapshot = canary_snapshot();
+    rendered_with(&ActorMetrics::from(&canary_snapshot()))
+}
+
+fn rendered_with(snapshot: &ActorMetrics) -> String {
     render(&MetricsInput {
         ready: true,
         authority: Some(AuthorityMetrics {
@@ -162,7 +165,7 @@ fn rendered() -> String {
         membership: Some(crate::MembershipReadiness::Unready(
             crate::MembershipUnreadyReason::CatalogUnavailable,
         )),
-        snapshot: &ActorMetrics::from(&snapshot),
+        snapshot,
         local_proxy: crate::http_forward_diagnostics::LocalProxyTotals {
             heads: 2,
             stage_microseconds: [11, 22, 33, 44, 55, 66],
@@ -284,6 +287,27 @@ fn rendered() -> String {
             }),
         }),
     })
+}
+
+#[test]
+fn shard_admission_count_is_absent_by_default() {
+    assert!(!rendered().contains("tunnel_relay_shard_admission_ready_sessions"));
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn shard_admission_count_is_distinct_from_connected_even_at_zero() {
+    let mut snapshot = ActorMetrics::from(&canary_snapshot());
+    for usable in [0, 1] {
+        snapshot.sessions.shard_ready = Some(usable);
+        let text = rendered_with(&snapshot);
+        let expected = format!("tunnel_relay_shard_admission_ready_sessions {usable}");
+        assert_eq!(text.lines().filter(|line| *line == expected).count(), 1);
+        assert!(
+            text.lines()
+                .any(|line| line == "tunnel_relay_device_sessions 2")
+        );
+    }
 }
 
 /// M6-C193: the consumer listener's pressure and turnover are scraped under

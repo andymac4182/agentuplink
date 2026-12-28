@@ -134,6 +134,10 @@ mod clean_close;
 pub(crate) use clean_close::PeerAdmissionAtClose;
 use clean_close::{CleanCloseEvent, CleanCloseFacts, CleanCloseRefresh};
 
+#[cfg(feature = "test-hooks")]
+#[path = "actor_shard_samples.rs"]
+mod shard_samples;
+
 #[path = "actor_session_state.rs"]
 mod session_state;
 use session_state::{FailClosedDeadline, LeaseEvent, LeaseMaintenance};
@@ -24736,7 +24740,13 @@ impl RelayActor {
 
     fn metrics_snapshot(&self) -> crate::metrics::ActorMetrics {
         let mut sessions = crate::metrics::SessionTotals::default();
+        #[cfg(feature = "test-hooks")]
+        let mut shard = shard_samples::Sample::for_process(self);
         for session in self.sessions.values() {
+            #[cfg(feature = "test-hooks")]
+            if let Some(sample) = &mut shard {
+                sample.record(session);
+            }
             let attached = session.attached_sockets();
             let (phase, slots) = if let Some(rotation) = &session.rotation {
                 (
@@ -24762,6 +24772,10 @@ impl RelayActor {
                 session.queue_budget.used(),
                 replay,
             );
+        }
+        #[cfg(feature = "test-hooks")]
+        {
+            sessions.shard_ready = shard.map(|sample| sample.usable);
         }
         let faults = self.peer_fault_diagnostics.snapshot();
         crate::metrics::ActorMetrics {

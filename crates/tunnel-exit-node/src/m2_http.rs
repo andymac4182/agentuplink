@@ -1336,12 +1336,9 @@ impl M2Actor {
         // Parking also retains bytes. Temporary credit or carrier pressure
         // can wait, but a write without room even to park must release this
         // exchange instead of taking capacity from the next request.
-        if self.ensure_bulk_retained_capacity(data.len()).is_err()
-            && self
-                .streams
-                .get(&stream_id)
-                .is_some_and(|stream| stream.operation == HTTP_FORWARD_OPERATION)
-        {
+        // HTTP and 9P use the same writer. Either adapter may already
+        // have applied the operation, so report an unknown outcome.
+        if self.ensure_bulk_retained_capacity(data.len()).is_err() {
             let _ = reply.send(false);
             return self.http_overload(stream_id).await;
         }
@@ -1390,7 +1387,10 @@ impl M2Actor {
                 payload: data,
                 reset_reason: None,
             };
-            return match self.emit_or_defer_with(&mut output, false).await {
+            return match self
+                .emit_or_defer_with(&mut output, OutputReservation::Ordinary)
+                .await
+            {
                 Ok(()) => Ok(None),
                 Err(ClientError::QueueLimit) => Ok(Some(output.payload)),
                 Err(error) => Err(error),
@@ -1541,6 +1541,44 @@ impl M2Actor {
                 Err(error)
             }
         }
+    }
+
+    /// A response can arrive between carrier loss and the peer's snapshot.
+    /// It is already charged but the handler still awaits its reply. If the
+    /// validated replay needs that space, fail only enough parked exchanges
+    /// to make room, largest first. Never discard sequenced DATA or an
+    /// acknowledged write. A held FIN shares its write's failure.
+    pub(super) async fn make_room_for_peer_replay(&mut self) -> Result<(), ClientError> {
+        let short = |actor: &Self| {
+            let missing = actor.missing_peer_replay_bytes();
+            missing > 0
+                && actor
+                    .retained_without_writer()
+                    .saturating_add(actor.bulk_headroom())
+                    .saturating_add(missing)
+                    > actor.config.limits.max_queue_bytes
+        };
+        if !short(self) {
+            return Ok(());
+        }
+        let mut parked = self
+            .streams
+            .iter()
+            .filter_map(|(&id, stream)| {
+                let len = stream.http.as_ref()?.parked_len()?;
+                (len > 0).then_some((len, id))
+            })
+            .collect::<Vec<_>>();
+        parked.sort_unstable();
+        for (_, id) in parked.into_iter().rev() {
+            self.http_overload(id).await?;
+            // Abandoning this request can also release buffered input
+            // and remove some of the missing DATA from our obligations.
+            if !short(self) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Retry parked writes, held FINs and resets when admission resumes and on the tick.
@@ -2544,6 +2582,7 @@ mod tests {
                 },
             },
             sequence: StreamState::new(1, 1024).expect("test sequence"),
+            buffered_sequences: Vec::new(),
             pending: VecDeque::new(),
             pending_bytes: 0,
             record_buffer: Vec::new(),
@@ -4296,20 +4335,34 @@ mod tests {
         assert!(receiver.try_recv().is_err());
         actor.config.limits.max_queue_bytes = 5_417; // 4,063 data bytes
         actor.flush_pending_outputs().await.unwrap();
-        assert!(receiver.try_recv().is_err());
-        assert_eq!(actor.pending_output_bytes, 2_000);
+        let mut delivered = Vec::new();
+        let mut sequence = 0;
+        while let Ok(CarrierCommand::Frame(frame)) = receiver.try_recv() {
+            let frame = Frame::decode(&frame.bytes).expect("frame decodes");
+            assert_eq!(frame.kind, FrameKind::Data);
+            sequence += 1;
+            assert_eq!(frame.sequence, sequence);
+            assert_ne!(
+                frame.payload, data,
+                "the full parked write still needs room for replay and the encoded frame together"
+            );
+            delivered.extend_from_slice(&frame.payload);
+        }
         actor.config.limits.max_queue_bytes += 1;
         actor.flush_pending_outputs().await.unwrap();
+        while actor.pending_output_bytes > 0 {
+            actor.config.limits.max_queue_bytes += 1;
+            actor.flush_pending_outputs().await.unwrap();
+        }
+        while let Ok(CarrierCommand::Frame(frame)) = receiver.try_recv() {
+            let frame = Frame::decode(&frame.bytes).expect("frame decodes");
+            assert_eq!(frame.kind, FrameKind::Data);
+            sequence += 1;
+            assert_eq!(frame.sequence, sequence);
+            delivered.extend_from_slice(&frame.payload);
+        }
         assert_eq!(actor.pending_output_bytes, 0);
-        assert_eq!(actor.aggregate_retained_bytes(), 4_064);
-        let Ok(CarrierCommand::Frame(frame)) = receiver.try_recv() else {
-            panic!("the write is on the carrier");
-        };
-        let frame = Frame::decode(&frame.bytes).expect("frame decodes");
-        assert_eq!(
-            (frame.kind, frame.sequence, frame.payload),
-            (FrameKind::Data, 1, data)
-        );
+        assert_eq!(delivered, data);
     }
 
     #[tokio::test]
