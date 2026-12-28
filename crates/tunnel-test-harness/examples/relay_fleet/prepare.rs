@@ -15,7 +15,7 @@ use tunnel_catalog::{
 };
 use tunnel_connector::ConnectorToken;
 use tunnel_public::{Operator, State, Store, StoreTls, identity::Person};
-use tunnel_relay::{HTTP_FORWARD_OPERATION, HTTP_FORWARD_SERVICE_TYPE, ServeConfig, public};
+use tunnel_relay::{HTTP_FORWARD_OPERATION, HTTP_FORWARD_SERVICE_TYPE, ServeFile, public};
 use tunnel_test_harness::{
     CertificateProfile, FixturePki, OidcFixture, OidcTokenOptions, Validity,
 };
@@ -256,8 +256,9 @@ async fn catalog(arguments: &Arguments) -> Result<(), Failure> {
         eprintln!("prepared {} {}", exits.len(), kind.name());
     }
 
-    let config = ServeConfig::parse(&std::fs::read_to_string(directory.join("relay.toml"))?)
-        .map_err(|error| error.to_string())?;
+    let config = ServeFile::parse(&std::fs::read_to_string(directory.join("relay.toml"))?)
+        .map_err(|error| error.to_string())?
+        .config;
     let table = config.public.clone().ok_or("no [public] table")?;
     State::create(&table.state_dir).map_err(|error| error.to_string())?;
     std::fs::create_dir_all(directory.join("state/secrets"))?;

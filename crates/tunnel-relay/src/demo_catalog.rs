@@ -203,7 +203,9 @@ pub(super) fn uses_cloudfront(path: &Path) -> Result<bool, &'static str> {
 fn load_config(path: &Path) -> Result<ServeConfig, &'static str> {
     let bytes = read_bounded(path).map_err(|_| CONFIG_ERROR)?;
     let input = std::str::from_utf8(&bytes).map_err(|_| CONFIG_ERROR)?;
-    ServeConfig::parse(input).map_err(|_| CONFIG_ERROR)
+    tunnel_relay::ServeFile::parse(input)
+        .map(|file| file.config)
+        .map_err(|_| CONFIG_ERROR)
 }
 
 fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {

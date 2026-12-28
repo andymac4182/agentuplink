@@ -98,6 +98,18 @@ class SettingsTable(unittest.TestCase):
                               capture_output=True, text=True, timeout=120)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
+    def test_file_only_device_tls_option_belongs_to_the_version_that_reads_it(self):
+        key = ("relay", "device_quiet_tls")
+        self.assertIn(key, self.script.known())
+        # Model a version with the same public ServeConfig and no ServeFile reader.
+        path = "crates/tunnel-relay/src/config.rs"
+        texts = self.script.sources(None)
+        source = texts[path]
+        start = source.index("impl ServeFile {")
+        texts[path] = source[:start] + source[source.index("\n}", start) + 2:]
+        with unittest.mock.patch.object(self.script, "sources", lambda rev: texts):
+            self.assertNotIn(key, self.script.known("older"))
+
     def test_a_new_setting_anywhere_is_red(self):
         for path, field, row in [
             ("crates/tunnel-relay/src/config.rs", "    pub max_waiting_calls: usize,\n    /// H", "relay | `planted`"),

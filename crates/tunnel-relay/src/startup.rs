@@ -4,8 +4,8 @@
 //! Everything here reads operator-provisioned files: the OIDC JWKS, the peer
 //! TLS identity, the membership trust keys and, for an embedded relay, the
 //! device certificate authority.  It moved here from the executable unchanged
-//! so that the embedded start cannot drift from `serve`: both call
-//! [`start_cluster`], and differ only in [`ClusterListeners`].
+//! so that the embedded start and `serve` share the same cluster bootstrap.
+//! Only a relay with its own device listener can opt in to quiet TLS.
 
 use std::{error::Error, fs, io::Cursor, sync::Arc, time::Duration};
 
@@ -475,9 +475,41 @@ pub async fn start_embedded_with_credentials(
 /// starts a listener or hands out a router.
 pub async fn start_cluster(
     config: &ServeConfig,
+    options: RelayOptions,
+    catalog: SharedCatalog,
+    listeners: ClusterListeners,
+) -> Result<ClusterRelay, StartupError> {
+    start_cluster_inner(config, options, catalog, listeners, false).await
+}
+
+impl crate::ServeFile {
+    /// Use the shared cluster bootstrap with the device mode from this file.
+    pub async fn start_cluster(
+        &self,
+        options: RelayOptions,
+        catalog: SharedCatalog,
+        listeners: ClusterListeners,
+    ) -> Result<ClusterRelay, StartupError> {
+        if self.device_quiet_tls() && matches!(&listeners, ClusterListeners::Embedded { .. }) {
+            return Err("device_quiet_tls requires the relay's own device listener".into());
+        }
+        start_cluster_inner(
+            &self.config,
+            options,
+            catalog,
+            listeners,
+            self.device_quiet_tls(),
+        )
+        .await
+    }
+}
+
+async fn start_cluster_inner(
+    config: &ServeConfig,
     mut options: RelayOptions,
     catalog: SharedCatalog,
     listeners: ClusterListeners,
+    device_quiet_tls: bool,
 ) -> Result<ClusterRelay, StartupError> {
     let cluster = config
         .cluster
@@ -690,15 +722,19 @@ pub async fn start_cluster(
             device_tls,
         } => {
             config
-                .start_with_peer(
+                .start_on_with_peer(
                     options,
                     catalog,
-                    consumer_listener,
-                    device_listener,
-                    consumer_tls,
-                    device_tls,
+                    crate::actor::PublicListeners::Sockets {
+                        consumer_listener,
+                        device_listener,
+                        consumer_tls,
+                        device_tls,
+                        device_quiet_tls,
+                    },
                     peer_listener,
                     Arc::clone(&peer_runtime),
+                    None,
                 )
                 .await
         }

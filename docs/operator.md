@@ -897,17 +897,16 @@ with `stage=connection_establishment class=timeout`.
 <a id="redis-transport"></a>
 #### The client that talks to Redis (REDIS-01)
 
-`redis_transport`, a top-level key, decides which of the relay's connections to
-Redis go over the workspace's own client,
-[`redis-transport`](../crates/redis-transport/README.md), in place of redis-rs:
+The top-level `redis_transport` setting chooses which connections to Redis
+use the workspace's [`redis-transport` client](redis-transport-switch.md).
+The other connections use redis-rs.
 
 - `"off"`, the same as no key: none.
 - `"maintenance"`: the two that renew owners and check devices.
 - `"authorization"`: those, and the four that authorize.
 
-**Leave it off for now.** It is being compared, see the
-[plan](redis-transport-switch.md). Redis holds the same data either way, and
-the relays of a cluster can differ.
+**Leave it off for now.** The comparison is still in progress. Redis holds
+the same data either way, and the relays of a cluster can differ.
 
 To change it while the relay serves, edit the key and send `SIGHUP`. No device
 is disconnected and no call fails for it. The relay logs `Redis transport in
@@ -1880,6 +1879,14 @@ relay built before that accepted RSA and ECDSA. Without this check the first
 sign is a relay that exits on every start. `check-serve-config` does not
 cover it, because it reads no credential.
 
+**Older exit nodes (DEP-25).** A client built before the direct listener
+required the hybrid key exchange can retry with only `TRANSPORT_ERROR` and
+`websocket handshake failed`. Upgrade that client and check its credentials
+against section 2.1. Reissue old RSA or ECDSA credentials for the direct
+listener. A key exchange mismatch can happen before any certificate is
+checked. Changing the trusted CA alone cannot add a missing key exchange.
+For relay-side evidence, see the optional TLS diagnostics in section 5.
+
 With [public addresses](public-services.md), also run the new binary's
 `tunnel-relay public check --config PATH`. A tenant's settings are kept in
 Redis, and a newer relay may know one of them no longer. It then starts without
@@ -1960,6 +1967,11 @@ before that setting existed.
    can run beside the newer ones.
 3. Install the older bundle and start it.
 
+When rolling back to a version without [quiet TLS](quiet-tls-refusals.md),
+remove `device_quiet_tls` even if its value is `false`. That version rejects
+the key itself. The separate refusal diagnostics option is a build feature
+and has no file key to remove.
+
 <!-- settings-since: written by scripts/settings-since.py --write -->
 New since 69a34bf1:
 
@@ -1973,6 +1985,7 @@ New since 69a34bf1:
 | exit node | `exports.ID.proxy.options.connect` | Open connections to where a caller says, as far as the device's owner allows (`connect_policies`). |
 | exit node | `limits.http_open_renew` | Offer to keep a permission offer fresh for 30 seconds after a call, with one small message a second. |
 | relay | `device_follow_network` | Keep up with a device that changes network. |
+| relay | `device_quiet_tls` | Use unbuffered TLS on the relay's device TCP listener. |
 | relay | `device_tcp_congestion` | How the relay's operating system paces WebSocket and HTTP/2 replies to exits on the relay's own device listener: `"system"` (default), `"cubic"` or the opt-in `"bbr"`. |
 | relay | `exit_group_list_ms` | How long in milliseconds, `0..=1000`, the relay may choose from what it last read of a group. |
 | relay | `exit_group_move` | Whether a group's call may go to another exit, once, when the way to its exit's relay failed before anything of the request was sent. |
@@ -1980,6 +1993,7 @@ New since 69a34bf1:
 | relay | `http_body_zstd_max_busy_percent` | Leave the bodies of new calls plain while this relay's threads are at least this busy, in percent, `1..=100`. |
 | relay | `http_open_renew` | Keep an offer fresh for the exits in use. |
 | relay | `max_waiting_calls` | Calls that may wait up to 2 seconds for one of the relay's own `max_pending_operations` places, `0..=8192`. |
+| relay | `redis_transport` | Which connections to Redis `redis-transport` carries in place of redis-rs: `"off"`, `"maintenance"` or `"authorization"`. |
 | relay | `share_exit_between_callers` | Keep places on an exit free for callers with few calls open there. |
 <!-- settings-since: end -->
 
@@ -2331,8 +2345,8 @@ the relay's bottleneck, a low value does not fully rule it out), and the gauges 
 (`listener` `consumer` or `device`) has the gauge `listener_under_pressure`
 (1 while a connection arrived with every permit held within the last second)
 and the counters `listener_pressure_episodes_total`,
-`listener_capacity_refusals_total` (connections answered `503
-CONNECTION_LIMIT`), `listener_fairness_handoffs_total` (connections over the
+`listener_capacity_refusals_total` (connections sent to the over-capacity
+path before TLS), `listener_fairness_handoffs_total` (connections over the
 limit served with a permit freed while they waited) and
 `listener_fairness_recycled_total` (keep-alive connections closed for
 turnover) (task rows M6-C153, M6-C193). The owner's admission hold across a
@@ -2374,8 +2388,23 @@ a deliberate leak). Counters restart from zero with the process.
 This covers only part of the metrics list in
 [runtime.md](runtime.md#debugging-and-deployment-contract): rotation duration,
 overlap time, credit stalls, peer RTT and request latency are not measured
-yet, device TLS and session refusals are logged but not counted, and the
-peer-fault series count only what the relay's diagnostics already record.
+yet. Device session refusals are logged only. The peer-fault series count
+only what the relay's diagnostics already record.
+
+**Optional TLS diagnostics (DEP-25).** Build `tunnel-relay` with
+`--features tls-refusal-diagnostics` to include
+`tunnel_relay_tls_handshakes_refused_total{listener,reason}` on the private
+scrape. The default build omits this family. Each classified TLS failure on
+`device` or `consumer` increments one process-wide counter, even when the
+listener is full or the log line is suppressed. Series appear on first use.
+Bare closes, timeouts and failures without a classified reason are excluded.
+Viewer TLS terminated upstream is outside this count.
+A rejected connection can increment both the capacity counter and the
+TLS counter. The capacity decision precedes the handshake. A completed
+handshake followed by HTTP `503 CONNECTION_LIMIT` adds only to capacity.
+The [listener acceptance notes](quiet-tls-refusals.md) explain how to
+distinguish a handshake failure from an HTTP capacity refusal and how to
+check the separate `device_quiet_tls` file setting.
 
 ### Compressed HTTP bodies
 
@@ -2447,8 +2476,16 @@ refused` lines come after authentication and are not limited:
   `..._expired`, `..._not_yet_valid`, `..._unknown_issuer`,
   `..._bad_signature`, `..._revoked`, `..._wrong_purpose`, `..._invalid`, or
   `peer_refused_server_certificate` (with `_unknown_ca` or `_expired` when the
-  peer's alert says so). Other handshake failures, such as a bare TCP close,
-  stay at `debug`.
+  peer's alert says so). With `tls-refusal-diagnostics` the same rate-limited
+  `info` log also reports `no_common_key_exchange`, `no_common_signature_scheme`,
+  `no_common_cipher_suite`, `no_common_tls_version` and `required_extension_missing`
+  when the relay detects those problems. A `peer_protocol_version_alert` or
+  `peer_handshake_alert` records an alert from the peer. A generic alert
+  cannot identify the failed algorithm or diagnose a certificate. The metric
+  uses the same labels as the log. The log budget for each reason is shared
+  across listeners. Other failures, such as a bare TCP close, stay at
+  `debug`. The optional build also limits these rejection lines and omits
+  the underlying error text.
 - `connector rejected an OPEN` (`phase="connector_rejected"`, M7-C160), one
   line per connector `REJECTED` for a live session, which is what a consumer
   sees as `503 DEVICE_REJECTED` (or `RESOURCE_EXHAUSTED`, or for a unary

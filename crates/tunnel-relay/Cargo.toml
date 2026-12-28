@@ -63,6 +63,8 @@ tunnel-public = { path = "../tunnel-public", optional = true }
 x509-parser = "0.18.1"
 
 [features]
+# DEP-25. Fixed TLS negotiation diagnostics on the public listeners.
+tls-refusal-diagnostics = ["tunnel-transport/tls-refusal-diagnostics"]
 # Keep one-use data tickets on the owner. Redis still decides admission.
 relay-local-tickets = []
 default = ["public", "t3-connect"]

@@ -26,7 +26,7 @@ cargo run --locked -p tunnel-exit-node -- config check --config examples/m1-clie
 cargo run --locked -p tunnel-relay -- check-serve-config --config examples/m1-relay.toml
 ```
 
-Each checked-in example must be validated by the parser that actually loads it, not by a parser that merely accepts a similar shape. `examples/m1-relay.toml` is the relay's serving document, so only `check-serve-config --config PATH` — which constructs the same `ServeConfig` as `serve --config PATH` — is evidence for it. The executable/package is `tunnel-exit-node` and its Rust library import is `tunnel_exit_node`; `tunnel_core` holds the shared rotation settings and is not an alias for another executable. The CI workflow expands `examples/*-relay.toml` and dry-runs every match, and `crates/tunnel-relay/tests/example_configs.rs` plus `crates/tunnel-exit-node/tests/example_configs.rs` walk the examples directory and fail on any file not classified with its parser, so a newly added example cannot escape coverage. Keep a serving example's filename matching that glob.
+Each checked-in example must be validated by the parser that actually loads it, not by a parser that merely accepts a similar shape. `examples/m1-relay.toml` is the relay's serving document, so only `check-serve-config --config PATH` — which parses the same `ServeFile` as `serve --config PATH` — is evidence for it. The executable/package is `tunnel-exit-node` and its Rust library import is `tunnel_exit_node`; `tunnel_core` holds the shared rotation settings and is not an alias for another executable. The CI workflow expands `examples/*-relay.toml` and dry-runs every match, and `crates/tunnel-relay/tests/example_configs.rs` plus `crates/tunnel-exit-node/tests/example_configs.rs` walk the examples directory and fail on any file not classified with its parser, so a newly added example cannot escape coverage. Keep a serving example's filename matching that glob.
 
 Both validation commands are read-only: they open no socket, contact no Redis authority, and read no credential, key or JWKS material. `check-serve-config` exits 0 when the configuration is valid and 1 with a redacted field-level reason on stderr when it is not; validating the referenced credential material stays in `serve`'s own startup.
 
@@ -83,6 +83,96 @@ must receive only its own responses. The fault gate runs seven injections
 through HTTP/2 over TCP. The last gate requires three real five-minute
 rotations on each of the two MASQUE carriers while checking echo responses
 and socket counts. Run the WebSocket M2 suite separately.
+
+### Opt-in idle TLS on device TCP sockets (AU-IDLE-01)
+
+The top-level relay setting `device_quiet_tls = true` selects rustls's
+unbuffered interface on the device TCP listener. Omission and `false` use
+`tokio_rustls`. Consumer HTTPS, QUIC and private peers keep their existing
+paths. A relay without its own device listener rejects the opt-in.
+
+The [send tests](../crates/tunnel-transport/src/quiet_tls_send_tests.rs)
+use an in-memory handshake, then explicit polls of a transport with one write
+waker. Exercise both poll orders, cancellation and replacement, reader-driven
+completion, a blocked flush, and a cancelled shutdown. Compare the exact
+bytes after every short send and the message received by the peer. A zero
+write or error after a prefix must persist through the next writer poll.
+A successful buffered write alone says nothing about delivery.
+
+Park the reader before writing the first two bytes. Drop the writer with
+or without a pending flush. Restore capacity and wake the transport once.
+The reader must be woken before any further poll and finish the same record
+exactly once. Separately, put one valid record before a one-shot socket
+reset. The caller must receive all plaintext, including any buffered tail,
+then the reset exactly once.
+
+For AU-IDLE-05, interrupt a write after two bytes. A flush or a surviving
+reader must send only the remaining ciphertext. The scripts also interrupt
+the underlying read, flush, shutdown and handshake. Require one wake per
+waiting task and a return to the executor between interrupted attempts.
+After eight scheduled retries in one direction without progress, the ninth
+interruption must reach the caller. Retrying the established stream must
+still use the same cursor. A real socket wait or progress resets the count.
+A synchronous source of one-byte fragments must yield after 32 reads in a
+single poll and eventually deliver one intact record.
+
+Run the two original regressions first, then all [quiet TLS unit tests](../crates/tunnel-transport/src/quiet_tls_tests.rs).
+The transport tests need neither Redis nor a relay process. Record results in
+[the idle tracker](tasks.md#idle-connections-on-the-relay).
+
+```sh
+cargo test --locked -j 1 -p tunnel-transport --lib -- --test-threads=1 parked_reader_drains plaintext_precedes
+cargo test --locked -j 1 -p tunnel-transport --lib quiet_tls::tests::send:: -- --test-threads=1
+cargo test --locked -j 1 -p tunnel-transport --lib quiet_tls:: -- --test-threads=1
+```
+
+The [HTTP/2 handoff fixture](../crates/tunnel-transport/tests/quiet_tls_listener.rs)
+uses a complete `AcceptedSocketOptions` literal and the original
+`AuthenticatedH2` parameter type, `tokio_rustls::server::TlsStream<StartStream>`.
+On loopback it checks the device identity and negotiated `h2` ALPN. The
+separate `DeviceTlsAcceptor` entry point hands `DeviceH2` a buffered stream
+for `false` and an unbuffered stream for `true`. The [pinned origin
+fixture](../crates/tunnel-transport/tests/origin_pinning.rs) also checks the
+HTTP/1.1 response and origin marker with each TLS implementation.
+
+```sh
+cargo test --locked -j 1 -p tunnel-transport --test quiet_tls_listener -- --test-threads=1
+cargo test --locked -j 1 -p tunnel-transport --test quiet_tls_listener --test origin_pinning -- --test-threads=1
+cargo clippy --locked -j 1 -p tunnel-transport --all-targets -- -D warnings
+```
+
+Use the [combined listener checks](quiet-tls-refusals.md) for AU-IDLE-08
+and DEP-25. Run the buffered and quiet cases with diagnostics enabled and
+repeat the default listener and metrics checks without the feature.
+
+The `serve` and `check-serve-config` commands both use
+[`ServeFile::parse`](../crates/tunnel-relay/src/config.rs). Library callers
+opting in must keep the returned file through `.start()` or `.start_cluster()`.
+Its `.config` is the original `ServeConfig` for administrative use. Existing
+`ServeConfig` starts use buffered TLS. Its parser accepts an omitted or false
+key and rejects true with guidance to use `ServeFile`. Reloading Redis
+transport settings does not switch the device listener.
+
+When relay checks resume, verify both valid modes, strict parsing, redacted
+errors and rejection on a listenerless relay. Compile the complete
+[cluster literal](../crates/tunnel-test-harness/src/production_cluster.rs)
+and fleet preparation with the `fleet` feature. The typed cluster harness
+uses buffered TLS, so run opt-in acceptance through `serve` with an explicit
+file for both standalone and cluster startup.
+
+```sh
+cargo test --locked -j 1 -p tunnel-relay --lib -- --test-threads=1 device_quiet_tls_ serve_toml_errors
+cargo test --locked -j 1 -p tunnel-relay --test example_configs check_serve_config -- --test-threads=1
+cargo check --locked -j 1 -p tunnel-test-harness --all-targets --features fleet
+cargo clippy --locked -j 1 -p tunnel-relay -p tunnel-test-harness --all-targets --features tunnel-test-harness/fleet -- -D warnings
+```
+
+The handoff covers TLS negotiation through the callback. Full relay sessions,
+HTTP/2 frames and rotation still need separate acceptance. Repeat the
+locked workspace checks, M1, M2, MASQUE and M7 acceptance with dedicated
+loopback Redis. Record which runs actually enable the setting. Include
+WebSocket and HTTP/2 device traffic, refusal, close, rotation and stalled
+writes on both settings. Keep resident memory measurements separate.
 
 ## TCP slow-start checks
 

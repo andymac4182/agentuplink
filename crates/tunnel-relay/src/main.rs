@@ -26,6 +26,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 use tunnel_catalog::{CatalogConnectionFailure, RedisCatalog, SharedCatalog};
 use tunnel_relay::{
     MembershipVersionStateIdentity, MembershipVersionStateStore, RelayOptions, ServeConfig,
+    ServeFile,
     peer_rekey::{ConfiguredPeerRekey, ConfiguredPeerRekeyError, PeerRekey},
     recovery::{
         QuiescenceAcknowledgement, RecoverRequest, RecoveryApprovalVersionStore,
@@ -487,7 +488,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
 /// Read-only dry run of the configuration `serve` actually serves with.
 ///
-/// It calls the same `ServeConfig::parse` that `serve` calls first, so every rule
+/// It calls the same `ServeFile::parse` that `serve` calls first, so every rule
 /// `serve` applies to the configuration document — the Redis authority
 /// namespace, the Redis TLS/scheme pairing, rotation timing, and the cluster
 /// and recovery cross-field rules — produces its verdict here.
@@ -513,7 +514,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
 /// no credential, so without this an operator learns that an upgrade refuses
 /// a certificate from a relay that exits on every start.
 fn check_credentials(path: &Path) -> Result<(), Box<dyn Error>> {
-    let config = ServeConfig::parse(&fs::read_to_string(path)?)?;
+    let config = ServeFile::parse(&fs::read_to_string(path)?)?.config;
     if !config.has_own_listeners() {
         println!(
             "This configuration has no listener of its own (a relay embedded in a host process): there is no serving credential to check."
@@ -633,7 +634,7 @@ fn check_credentials(path: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 fn check_serve_config(path: &Path) -> Result<(), Box<dyn Error>> {
-    let config = ServeConfig::parse(&fs::read_to_string(path)?)?;
+    let config = ServeFile::parse(&fs::read_to_string(path)?)?.config;
     if let Some(embedded) = &config.embedded {
         // An embedded relay has no listener of its own to name.
         println!(
@@ -690,7 +691,7 @@ fn check_serve_config(path: &Path) -> Result<(), Box<dyn Error>> {
 /// deployment.  Serving never calls this path implicitly: an operator must
 /// provision the parent directory and opt into initialization separately.
 async fn initialize(path: &Path) -> Result<(), Box<dyn Error>> {
-    let config = ServeConfig::parse(&fs::read_to_string(path)?)?;
+    let config = ServeFile::parse(&fs::read_to_string(path)?)?.config;
     let cluster = config
         .cluster
         .as_ref()
@@ -909,7 +910,7 @@ fn checked_recovery_config(config: &ServeConfig) -> Result<RecoveryWorkflowConfi
 async fn recovery_initialize(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     let parsed = parse_recovery_arguments(args, RecoveryCommand::Initialize)?;
     let config_path = parsed.config_path.expect("validated recovery config path");
-    let config = ServeConfig::parse(&fs::read_to_string(&config_path)?)?;
+    let config = ServeFile::parse(&fs::read_to_string(&config_path)?)?.config;
     let workflow = checked_recovery_config(&config)?;
     let identity = RecoveryFenceIdentity::new(
         workflow.deployment_id.clone(),
@@ -931,7 +932,7 @@ async fn recovery_initialize(args: &[OsString]) -> Result<(), Box<dyn Error>> {
 async fn recovery_observe(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     let parsed = parse_recovery_arguments(args, RecoveryCommand::Observe)?;
     let config_path = parsed.config_path.expect("validated recovery config path");
-    let config = ServeConfig::parse(&fs::read_to_string(&config_path)?)?;
+    let config = ServeFile::parse(&fs::read_to_string(&config_path)?)?.config;
     let workflow = checked_recovery_config(&config)?;
     let observation =
         tunnel_relay::recovery::recovery_observe_with_profile(&workflow, parsed.profile).await?;
@@ -942,7 +943,7 @@ async fn recovery_observe(args: &[OsString]) -> Result<(), Box<dyn Error>> {
 async fn recover(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     let parsed = parse_recovery_arguments(args, RecoveryCommand::Recover)?;
     let config_path = parsed.config_path.expect("validated recovery config path");
-    let config = ServeConfig::parse(&fs::read_to_string(&config_path)?)?;
+    let config = ServeFile::parse(&fs::read_to_string(&config_path)?)?.config;
     let workflow = checked_recovery_config(&config)?;
     let request = RecoverRequest {
         expected_nonce: parsed.expected_nonce.expect("validated recovery nonce"),
@@ -1048,20 +1049,20 @@ const AUTHORITY_RETRY: Duration = Duration::from_secs(3);
 #[cfg(feature = "public")]
 async fn start_when_redis_can_be_used(
     path: &Path,
-    config: &ServeConfig,
+    file: &ServeFile,
     public: &tunnel_public::ServiceConfig,
     oidc: Option<Oidc>,
 ) -> Result<Serving, Box<dyn Error>> {
     let mut waiting: Option<tunnel_public::health::Waiting> = None;
     let mut said = None;
     loop {
-        let error = match open_authority(config).await {
+        let error = match open_authority(&file.config).await {
             Ok(authority) => {
                 // The relay needs the address now.
                 if let Some(waiting) = waiting.take() {
                     waiting.end().await;
                 }
-                match start_with(path, config, oidc.clone(), authority).await {
+                match start_with(path, file, oidc.clone(), authority).await {
                     Ok(serving) => {
                         if said.is_some() {
                             eprintln!("tunnel-relay: Redis can be used; serving");
@@ -1248,7 +1249,8 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     // First, so a relay that then fails to start has still said which code
     // refused: a deploy of the wrong commit is found in the first log line.
     eprintln!("{} starting", tunnel_relay::build_identity::line());
-    let config = ServeConfig::parse(&fs::read_to_string(path)?)?;
+    let file = ServeFile::parse(&fs::read_to_string(path)?)?;
+    let config = &file.config;
     if config.embedded.is_some() {
         return Err(
             "this configuration has an [embedded] table: it is for a relay embedded in a host process and opens no public listener; `serve` cannot run it"
@@ -1265,32 +1267,33 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     }
     // A relay for public addresses alone has no consumers of its own to verify.
     let oidc = if config.has_own_listeners() {
-        Some(startup::oidc_verifier(&config).await.map_err(boxed)?)
+        Some(startup::oidc_verifier(config).await.map_err(boxed)?)
     } else {
         None
     };
     #[cfg(feature = "public")]
     if let Some(public) = &config.public {
-        return start_when_redis_can_be_used(path, &config, public, oidc).await;
+        return start_when_redis_can_be_used(path, &file, public, oidc).await;
     }
-    let authority = open_authority(&config).await?;
-    start_with(path, &config, oidc, authority).await
+    let authority = open_authority(config).await?;
+    start_with(path, &file, oidc, authority).await
 }
 
 type Oidc = std::sync::Arc<tunnel_catalog::OidcVerifier>;
 
 async fn start_with(
     path: &Path,
-    config: &ServeConfig,
+    file: &ServeFile,
     oidc: Option<Oidc>,
     authority: Authority,
 ) -> Result<Serving, Box<dyn Error>> {
+    let config = &file.config;
     let transport = TransportSetting::install(path, config, authority.0.clone())?;
     if let Some(which) = config.redis_transport {
         let line = redis_transport::use_configured(&authority.0, which).await;
         eprintln!("{line}");
     }
-    let serving = start_listeners(config, oidc, authority).await?;
+    let serving = start_listeners(file, oidc, authority).await?;
     if let Some(transport) = transport {
         tokio::spawn(transport.follow());
     }
@@ -1357,10 +1360,11 @@ impl TransportSetting {
 }
 
 async fn start_listeners(
-    config: &ServeConfig,
+    file: &ServeFile,
     oidc: Option<Oidc>,
     (catalog, continuity): Authority,
 ) -> Result<Serving, Box<dyn Error>> {
+    let config = &file.config;
     let redis_catalog = Arc::new(catalog);
     let catalog: SharedCatalog = redis_catalog.clone();
     let Some(oidc) = oidc else {
@@ -1410,19 +1414,19 @@ async fn start_listeners(
     )?;
     let device_tls = startup::device_listener_tls(config).map_err(boxed)?;
     if let Some(cluster) = &config.cluster {
-        let relay = startup::start_cluster(
-            config,
-            options,
-            catalog,
-            ClusterListeners::Public {
-                consumer_listener,
-                device_listener,
-                consumer_tls,
-                device_tls,
-            },
-        )
-        .await
-        .map_err(boxed)?;
+        let relay = file
+            .start_cluster(
+                options,
+                catalog,
+                ClusterListeners::Public {
+                    consumer_listener,
+                    device_listener,
+                    consumer_tls,
+                    device_tls,
+                },
+            )
+            .await
+            .map_err(boxed)?;
         let rekey_trigger = RekeyTrigger::install(cluster, Arc::clone(&relay.rekey))?;
         eprintln!(
             "tunnel-relay listening: consumer={} device={} peer={}",
@@ -1448,7 +1452,7 @@ async fn start_listeners(
             public,
         }));
     }
-    let running = config
+    let running = file
         .start(
             options,
             catalog,
