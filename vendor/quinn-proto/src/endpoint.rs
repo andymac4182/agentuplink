@@ -243,7 +243,7 @@ impl Endpoint {
                 }
                 RouteDatagramTo::Connection(ch) => Some(DatagramEvent::ConnectionEvent(
                     ch,
-                    ConnectionEvent(ConnectionEventInner::Datagram(event)),
+                    ConnectionEvent::datagram(event),
                 )),
             }
         } else if event.first_decode.initial_header().is_some() {
@@ -678,7 +678,8 @@ impl Endpoint {
                 trace!(id = ch.0, icid = %dst_cid, "new connection");
 
                 for event in incoming_buffer.datagrams {
-                    conn.handle_event(ConnectionEvent(ConnectionEventInner::Datagram(event)))
+                    // Already on the connection's stack. No queue storage needed.
+                    conn.handle_datagram(event);
                 }
 
                 Ok((ch, conn))
@@ -1167,6 +1168,13 @@ impl IndexMut<ConnectionHandle> for Slab<ConnectionMeta> {
 }
 
 /// Event resulting from processing a single datagram
+#[cfg_attr(
+    all(feature = "compact-quic-events", target_pointer_width = "64"),
+    expect(
+        clippy::large_enum_variant,
+        reason = "keep the public Incoming variant inline when only ConnectionEvent shrinks"
+    )
+)]
 pub enum DatagramEvent {
     /// The datagram is redirected to its `Connection`
     ConnectionEvent(ConnectionHandle, ConnectionEvent),

@@ -63,6 +63,8 @@ tunnel-public = { path = "../tunnel-public", optional = true }
 x509-parser = "0.18.1"
 
 [features]
+# The vendored Quinn is shared by MASQUE and private HTTP/3 in this build.
+compact-quic-events = ["tunnel-masque/compact-quic-events"]
 # Keep one-use data tickets on the owner. Redis still decides admission.
 relay-local-tickets = []
 default = ["public", "t3-connect"]

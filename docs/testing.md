@@ -84,6 +84,111 @@ through HTTP/2 over TCP. The last gate requires three real five-minute
 rotations on each of the two MASQUE carriers while checking echo responses
 and socket counts. Run the WebSocket M2 suite separately.
 
+### Compact QUIC events
+
+[AU-QUIC-EVENTS-01](tasks.md#switchyard-connection-and-adapter-checks) is an
+off-by-default [local Quinn patch](../vendor/quinn-proto/UPSTREAM_PATCH.md#compact-connection-events-au-quic-events-01).
+The relay flag affects all uses of this Quinn in the build. Keep the load
+generator fixed and compile the two relay binaries in separate invocations.
+
+**Standalone evidence.** On macOS 27.0 arm64 with Rust 1.100.1, a small
+fixture compiled the invariant decoder, event types and queue conversions
+with both locked `bytes` versions (vendor 1.12.1, workspace 1.12.2). The
+vendor source at `d7223d51` matched the parent of `65ce20bb`. The same
+inputs gave these sizes and additional allocations. Each allocation column
+shows count and requested bytes beyond decoding the same packet on main.
+
+| Storage | Event size / alignment (B) | PartialDecode (B) | 32 event slots (B) | Short | Single long | Coalesced |
+|---|---:|---:|---:|---:|---:|---:|
+| Default | 208 / 8 | 120 | 6,656 | 0 / 0 | 0 / 0 | 0 / 0 |
+| Source change `65ce20bb` | 128 / 8 | 64 | 4,096 | 0 / 0 | 1 / 80 | 2 / 112 |
+| `compact-quic-events` | 112 / 8 | 120 | 3,584 | 0 / 0 | 1 / 80 | 1 / 112 |
+
+The coalesced input already needed one 40-byte allocation to split a fresh
+buffer in all three builds. The source change also allocated 80 bytes
+before rejecting a truncated long packet. Both current builds rejected
+it without allocating. All [four layout and round-trip tests](../vendor/quinn-proto/src/packet/queue_tests.rs)
+and the isolated allocator test passed in the fixture for each flag and
+`bytes` version (vendor tree `50ab994b6231`). They check cursor position,
+buffer identity, all header forms, coalescing, metadata, release on delivery
+and discard. Replacing the compact layout with a 120-byte version, flipping
+the spin bit, copying a buffer, losing the tail and adding a temporary
+allocation each failed its intended check. Full Quinn tests, workspace
+lint and tests, networking acceptance and RSS measurements remain open.
+
+Quinn 0.11.12 wraps the event with close and rebind alternatives. A model
+of that wrapper had the same stride. Tokio 1.54.2 uses 32 slots per block
+on 64-bit targets, plus four words of bookkeeping. A block with 32 slots
+saves **3,072 fixed bytes**. Empty blocks can be reused or reclaimed.
+A live coalesced event with its box costs 224 bytes before allocator
+overhead, 16 more than the inline event. Neither number predicts RSS.
+The public `DatagramEvent` is a separate return value. Its `Incoming`
+variant still dominated at 376 bytes in the fixture. Compact 64-bit
+builds expect Clippy's variant-size warning here to keep that public
+variant unchanged.
+
+**Bounded follow-up.** Run from a clean checkout on a disposable local
+Linux host with cached dependencies and TLS-enabled Redis. Use one private
+target for all commands. The vendor crate is excluded from workspace tests.
+The [allocation check](../scripts/check-quic-event-allocations.sh) links the
+existing System allocator counters only into its single-test processes.
+The two dependency trees should differ only by `compact-quic-events`.
+
+```bash
+set -euo pipefail
+mkdir -p work
+trial=$(mktemp -d "$PWD/work/quic-$(date -u +%Y%m%dT%H%M%SZ)-$$-XXXXXXXX")
+export TMPDIR="$trial" CARGO_TARGET_DIR="$trial/target" CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true
+stamp="run=${trial##*/} head=$(git rev-parse HEAD)"
+rustc +1.100.1 -vV
+cargo +1.100.1 fmt --all -- --check
+cargo +1.100.1 tree --locked -p tunnel-relay -e features -i quinn-proto --depth 1
+cargo +1.100.1 tree --locked -p tunnel-relay -e features -i quinn-proto --depth 1 --features compact-quic-events
+bash scripts/check-quic-event-allocations.sh
+for f in rustls-aws-lc-rs rustls-aws-lc-rs,compact-quic-events; do
+  opts=(--locked --manifest-path vendor/quinn-proto/Cargo.toml --no-default-features --features "$f")
+  cargo +1.100.1 test "${opts[@]}" --lib -- --test-threads=1 --nocapture \
+    packet::queue_tests:: packet::tests::header_encoding tests::lifecycle \
+    tests::version_negotiate_client tests::token::stateless_retry \
+    tests::pending_incoming_survives_server_config_change tests::zero_rtt_incoming_buffer_size
+  cargo +1.100.1 clippy "${opts[@]}" --all-targets -- -D warnings
+done
+```
+
+**Idle RSS trial, still pending.** Use the same shell and host. Each
+[fixture](../scripts/relay-fleet.py) starts fresh local processes, including
+a disposable Redis. Use only H3 over loopback, without fault injection,
+rotation overlap or application calls. Keep host load and allocator fixed.
+
+```bash
+cargo +1.100.1 build --release --locked -p tunnel-test-harness --features fleet --example relay_fleet
+cargo +1.100.1 build --release --locked -p tunnel-relay
+cp "$CARGO_TARGET_DIR/release/tunnel-relay" "$trial/A"
+cargo +1.100.1 build --release --locked -p tunnel-relay --features compact-quic-events
+cp "$CARGO_TARGET_DIR/release/tunnel-relay" "$trial/B"
+for sample in A1 B1 B2 A2; do
+  {
+    echo "$stamp sample=$sample"
+    timeout -k 10s 150s python3 -I -B scripts/relay-fleet.py \
+      --relay "$trial/${sample%?}" --program "$CARGO_TARGET_DIR/release/examples/relay_fleet" \
+      --h3 512 --steps 0.25,1 --rate 32 --relay-cores 2 --idle 15
+    echo "$stamp sample=$sample"
+  } > "$trial/$sample.log"
+done
+```
+
+Require both stamps. In the two `idle` records, `exits.h3`, `exits.ready` and
+`exits.connects` must agree at 128 then 512, with zero `lost`, `exits.losses`
+and `exits.ended`. These count sessions. Each uses the standard control and
+data pair. Compare each run's `relay_mib` samples as `1024 × (MiB at 512 − MiB at 128) / 384` KiB per exit. Report both
+paired differences, idle CPU and join time. The script rounds RSS to MiB,
+so small or inconsistent differences are inconclusive. Keep peak RSS
+separate. After reviewing the samples and finishing all checks, run
+`cargo +1.100.1 clean --locked --target-dir "$CARGO_TARGET_DIR"` and remove
+only this trial's directory. The [workspace](#current-bootstrap-checks),
+[device](#direct-device-transport-checks), M1, M2 and [M7](#repeatable-m7-harness-commands)
+gates still apply before integration.
+
 ## TCP slow-start checks
 
 `tunnel-tcp-start` is the crate behind the opt-in `until-loss` start of long

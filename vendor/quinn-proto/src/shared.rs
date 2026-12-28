@@ -4,19 +4,33 @@ use bytes::{Buf, BufMut, BytesMut};
 
 use crate::{Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, packet::PartialDecode};
 
+#[cfg(feature = "compact-quic-events")]
+use crate::packet::QueuedDatagram;
+#[cfg(not(feature = "compact-quic-events"))]
+type QueuedDatagram = DatagramConnectionEvent;
+
 /// Events sent from an Endpoint to a Connection
 #[derive(Debug)]
 pub struct ConnectionEvent(pub(crate) ConnectionEventInner);
 
+impl ConnectionEvent {
+    pub(crate) fn datagram(event: DatagramConnectionEvent) -> Self {
+        #[cfg(feature = "compact-quic-events")]
+        let event = QueuedDatagram::pack(event);
+        Self(ConnectionEventInner::Datagram(event))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum ConnectionEventInner {
     /// A datagram has been received for the Connection
-    Datagram(DatagramConnectionEvent),
+    Datagram(QueuedDatagram),
     /// New connection identifiers have been issued for the Connection
     NewIdentifiers(Vec<IssuedCid>, Instant),
 }
 
-/// Variant of [`ConnectionEventInner`].
+/// Decoded datagram before queueing or after removal from the queue.
+#[cfg_attr(test, derive(Clone, Eq, PartialEq))]
 #[derive(Debug)]
 pub(crate) struct DatagramConnectionEvent {
     pub(crate) now: Instant,
@@ -24,6 +38,13 @@ pub(crate) struct DatagramConnectionEvent {
     pub(crate) ecn: Option<EcnCodepoint>,
     pub(crate) first_decode: PartialDecode,
     pub(crate) remaining: Option<BytesMut>,
+}
+
+#[cfg(not(feature = "compact-quic-events"))]
+impl DatagramConnectionEvent {
+    pub(crate) fn unpack(self) -> Self {
+        self
+    }
 }
 
 /// Events sent from a Connection to an Endpoint
