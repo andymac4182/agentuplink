@@ -592,14 +592,16 @@ async fn http(
 
 /// What a connection holds.  It gives the rest back when it closes.
 struct Places {
+    /// A connector's place, once this is a connector's socket. Drop this
+    /// first so an unproven socket loses its extra network allowance
+    /// before returning its listener connection to the next waiter.
+    connector: OnceLock<Held>,
     /// One of the listener's connections, and one of its client's.  Given
     /// back once a connector has proved its key: a relay holds two sockets
     /// for each of its devices, and those are counted by `connector`.
     listener: watch::Sender<Option<(OwnedSemaphorePermit, Option<Held>)>>,
     /// Tells that the key of this socket was proved.
     proven: Notify,
-    /// A connector's place, once this is a connector's socket.
-    connector: OnceLock<Held>,
 }
 
 impl Places {
@@ -1087,6 +1089,51 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_cancelled_device_upgrade_cannot_open_an_extra_connection() {
         check_failed_device_upgrade(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_unproven_upgrade_cannot_grant_an_extra_connection() {
+        use futures_util::FutureExt as _;
+
+        let shares = Shares::new(100, crate::share::DEFAULT_STREAMS);
+        let client = ClientAddress("203.0.113.7".parse().unwrap());
+        let mut ordinary: Vec<_> = (0..255)
+            .map(|_| shares.connection(client.0).now_or_never().unwrap().unwrap())
+            .collect();
+        let listener = Arc::new(Semaphore::new(1));
+        let permit = listener.clone().try_acquire_owned().unwrap();
+        let connection = shares.connection(client.0).await.unwrap();
+        let places = Arc::new(Places {
+            listener: watch::Sender::new(Some((permit, Some(connection)))),
+            proven: Notify::new(),
+            connector: OnceLock::new(),
+        });
+        let mut first = std::pin::pin!(shares.connection(client.0));
+        assert!(first.as_mut().now_or_never().is_none());
+        let accepted = async { StatusCode::SWITCHING_PROTOCOLS.into_response() };
+        assert_eq!(
+            places.upgrade(&shares, client, accepted).await.status(),
+            StatusCode::SWITCHING_PROTOCOLS
+        );
+        ordinary.push(first.as_mut().now_or_never().unwrap().unwrap());
+
+        // The socket goes away. Its network place and the extra allowance
+        // stay together until the proof timer drops the final reference.
+        drop(places);
+        tokio::time::sleep(PROOF_TIME - Duration::from_secs(1)).await;
+        assert_eq!(listener.available_permits(), 0);
+        let mut second = std::pin::pin!(shares.connection(client.0));
+        assert!(second.as_mut().now_or_never().is_none());
+        let _released = tokio::time::timeout(Duration::from_secs(2), listener.acquire())
+            .await
+            .expect("the listener permit was released at proof expiry")
+            .unwrap();
+        assert!(
+            second.as_mut().now_or_never().is_none(),
+            "connection 257 was granted during teardown"
+        );
+        drop(ordinary.pop());
+        assert!(second.as_mut().now_or_never().unwrap().is_some());
     }
 
     #[tokio::test(start_paused = true)]

@@ -3,7 +3,10 @@
 use std::{
     io,
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -58,6 +61,10 @@ struct Socket {
     inbound: mpsc::Receiver<io::Result<Buffer>>,
     outbound: PollSender<Buffer>,
     _lifetime: oneshot::Sender<()>,
+    // At most OUTBOUND + 1 binary messages can be outstanding, even
+    // across counter wrap. Only the pump writes the completed count.
+    queued: u64,
+    sent: Arc<AtomicU64>,
 }
 
 impl Socket {
@@ -68,11 +75,29 @@ impl Socket {
         // from the reader until the writing half also finished.
         let (lifetime, left) = oneshot::channel();
         let (sink, stream) = socket.split();
-        tokio::spawn(pump(sink, stream, to_connection, from_connection, left));
+        let connection = Self::from_channels(inbound, outbound, lifetime);
+        tokio::spawn(pump(
+            sink,
+            stream,
+            to_connection,
+            from_connection,
+            left,
+            connection.sent.clone(),
+        ));
+        connection
+    }
+
+    fn from_channels(
+        inbound: mpsc::Receiver<io::Result<Buffer>>,
+        outbound: mpsc::Sender<Buffer>,
+        lifetime: oneshot::Sender<()>,
+    ) -> Self {
         Self {
             inbound,
             outbound: PollSender::new(outbound),
             _lifetime: lifetime,
+            queued: 0,
+            sent: Arc::default(),
         }
     }
 
@@ -94,12 +119,21 @@ impl Socket {
 
     fn poll_send(&mut self, cx: &mut Context<'_>, message: Buffer) -> Poll<io::Result<()>> {
         ready!(self.poll_ready(cx))?;
-        let sent = self.outbound.send_item(message);
-        Poll::Ready(sent.map_err(|_| io::ErrorKind::BrokenPipe.into()))
+        self.outbound
+            .send_item(message)
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        self.queued = self.queued.wrapping_add(1);
+        Poll::Ready(Ok(()))
     }
 
     /// What was sent is on its way; this says whether there is still one.
     fn flushed(&self) -> io::Result<()> {
+        // A peer Close can finish the reader while the writer still
+        // owns a reply or has more in the queue. Neither can be assumed
+        // to have reached the sink just because its receiver is alive.
+        if self.inbound.is_closed() && self.sent.load(Ordering::Acquire) != self.queued {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         match self.outbound.get_ref() {
             Some(outbound) if outbound.is_closed() => Err(io::ErrorKind::BrokenPipe.into()),
             _ => Ok(()),
@@ -120,6 +154,7 @@ async fn pump(
     inbound: mpsc::Sender<io::Result<Buffer>>,
     mut outbound: mpsc::Receiver<Buffer>,
     left: oneshot::Receiver<()>,
+    sent: Arc<AtomicU64>,
 ) {
     let unheard = AtomicBool::new(false);
     let reading = async {
@@ -153,6 +188,7 @@ async fn pump(
         }
     };
     let writing = async {
+        let mut completed = 0_u64;
         let mut pings = tokio::time::interval_at(Instant::now() + PING, PING);
         pings.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -166,9 +202,14 @@ async fn pump(
                 },
                 _ = pings.tick() => Message::Ping(Buffer::new()),
             };
+            let reply = matches!(message, Message::Binary(_));
             if sink.send(message).await.is_err() {
                 outbound.close();
                 return;
+            }
+            if reply {
+                completed = completed.wrapping_add(1);
+                sent.store(completed, Ordering::Release);
             }
         }
         let _ = sink.close().await;
@@ -364,11 +405,7 @@ mod tests {
     fn datagram_writer(capacity: usize) -> (Datagrams, mpsc::Receiver<Buffer>, Incoming) {
         let (tx, rx) = mpsc::channel(capacity);
         let (incoming, inbound) = mpsc::channel(INBOUND);
-        let socket = Socket {
-            inbound,
-            outbound: PollSender::new(tx),
-            _lifetime: oneshot::channel().0,
-        };
+        let socket = Socket::from_channels(inbound, tx, oneshot::channel().0);
         let stream = Datagrams {
             socket,
             unread: Buffer::new(),
@@ -460,7 +497,14 @@ mod tests {
             Ok(Message::Binary(bytes.clone())),
             Ok(Message::Close(None)),
         ]);
-        let task = tokio::spawn(pump(futures_util::sink::drain(), stream, tx, rx, left));
+        let task = tokio::spawn(pump(
+            futures_util::sink::drain(),
+            stream,
+            tx,
+            rx,
+            left,
+            Arc::default(),
+        ));
         assert_eq!(inbound.recv().await.unwrap().unwrap(), bytes);
         assert!(
             tokio::time::timeout(PING, inbound.recv())
@@ -481,11 +525,7 @@ mod tests {
             let (_inbound, inbound) = mpsc::channel(INBOUND);
             let (tx, outbound) = mpsc::channel(1);
             let client = Bytes {
-                socket: Socket {
-                    inbound,
-                    outbound: PollSender::new(tx),
-                    _lifetime: oneshot::channel().0,
-                },
+                socket: Socket::from_channels(inbound, tx, oneshot::channel().0),
                 unread: Buffer::new(),
                 ends_inside: false,
             };
@@ -510,6 +550,148 @@ mod tests {
         }
     }
 
+    async fn peer_close_with_a_reply(udp: bool, blocked: bool, replies: u8) {
+        use futures_util::future::Either;
+
+        let (tx, inbound) = mpsc::channel(INBOUND);
+        let (outbound, rx) = mpsc::channel(1);
+        let monitor = outbound.clone();
+        let (lifetime, left) = oneshot::channel();
+        let (close, closed) = oneshot::channel();
+        let stream = Box::pin(futures_util::stream::once(async move {
+            closed.await.unwrap();
+            Ok(Message::Close(None))
+        }));
+        let started = std::cell::Cell::new(0_u8);
+        let pinged = std::cell::Cell::new(false);
+        let sink = futures_util::sink::unfold((), |(), message: Message| {
+            if matches!(message, Message::Ping(_)) {
+                pinged.set(true);
+                return Either::Right(std::future::ready(Ok(())));
+            }
+            let Message::Binary(bytes) = message else {
+                panic!("expected a reply")
+            };
+            assert_eq!(bytes.as_ref(), &[started.get()]);
+            started.set(started.get() + 1);
+            if blocked {
+                Either::Left(std::future::pending::<Result<(), ()>>())
+            } else {
+                Either::Right(std::future::ready(Ok(())))
+            }
+        });
+        let socket = Socket::from_channels(inbound, outbound, lifetime);
+        let mut task = std::pin::pin!(pump(sink, stream, tx, rx, left, socket.sent.clone()));
+        let client = if udp {
+            crate::Client::new(Datagrams {
+                socket,
+                unread: Buffer::new(),
+                capsules: Capsules::default(),
+            })
+        } else {
+            crate::Client::new(Bytes {
+                socket,
+                unread: Buffer::new(),
+                ends_inside: false,
+            })
+        };
+        let (mut device, mut service) = tokio::io::duplex(16);
+        let mut transfer =
+            std::pin::pin!(crate::carry(client, &mut device, std::future::pending()));
+        // A successful ping does not complete a binary reply.
+        assert!(task.as_mut().now_or_never().is_none());
+        tokio::time::sleep(PING).await;
+        assert!(task.as_mut().now_or_never().is_none());
+        assert!(pinged.get());
+        for byte in 0..replies {
+            let input = if udp {
+                datagram(&[byte])
+            } else {
+                Buffer::copy_from_slice(&[byte])
+            };
+            service.write_all(&input).await.unwrap();
+            assert!(transfer.as_mut().now_or_never().is_none());
+            assert_eq!(monitor.capacity(), 0);
+            assert!(task.as_mut().now_or_never().is_none());
+        }
+        // The sink has taken the first reply. When it stalls there,
+        // a second reply fills the only slot and cannot be sent later.
+        assert_eq!(started.get(), if blocked { 1 } else { replies });
+        assert_eq!(monitor.capacity(), usize::from(!blocked || replies < 2));
+        drop(monitor);
+        close.send(()).unwrap();
+        let _ = task.as_mut().now_or_never();
+        service.shutdown().await.unwrap();
+        let result = tokio::time::timeout(PING, transfer).await.unwrap();
+        assert_eq!(
+            result.done, !blocked,
+            "udp={udp} replies={replies} blocked={blocked}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_close_with_an_unsent_raw_reply_is_not_a_clean_end() {
+        peer_close_with_a_reply(false, true, 2).await;
+        peer_close_with_a_reply(false, true, 1).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_close_with_an_unsent_datagram_is_not_a_clean_end() {
+        peer_close_with_a_reply(true, true, 2).await;
+        peer_close_with_a_reply(true, true, 1).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_close_without_an_outstanding_reply_is_a_clean_end() {
+        for udp in [false, true] {
+            peer_close_with_a_reply(udp, false, 0).await;
+            peer_close_with_a_reply(udp, false, 2).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_in_band_half_close_still_allows_a_reply_and_final_data() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (tx, inbound) = mpsc::channel(INBOUND);
+        let (outbound, rx) = mpsc::channel(1);
+        let (lifetime, left) = oneshot::channel();
+        let stream =
+            futures_util::stream::iter([Ok(Message::Binary(Buffer::from_static(&[9, 0])))])
+                .chain(futures_util::stream::pending());
+        let mut replies = Vec::new();
+        {
+            let sink = futures_util::sink::unfold((), |(), message: Message| {
+                let Message::Binary(bytes) = message else {
+                    panic!("expected a capsule")
+                };
+                replies.extend_from_slice(&bytes);
+                std::future::ready(Ok::<(), ()>(()))
+            });
+            let socket = Socket::from_channels(inbound, outbound, lifetime);
+            let mut task = std::pin::pin!(pump(sink, stream, tx, rx, left, socket.sent.clone()));
+            assert!(task.as_mut().now_or_never().is_none());
+            let client = tunnel_connector::CapsuleIo::new(Bytes {
+                socket,
+                unread: Buffer::new(),
+                ends_inside: true,
+            });
+            let (mut device, mut service) = tokio::io::duplex(1);
+            let mut transfer =
+                std::pin::pin!(crate::carry(client, &mut device, std::future::pending()));
+            assert!(transfer.as_mut().now_or_never().is_none());
+            assert_eq!(service.read(&mut [0]).now_or_never().unwrap().unwrap(), 0);
+            service.write_all(b"x").await.unwrap();
+            service.shutdown().await.unwrap();
+            // The DATA and FINAL_DATA capsules share one queue slot.
+            assert!(transfer.as_mut().now_or_never().is_none());
+            assert!(task.as_mut().now_or_never().is_none());
+            assert!(transfer.as_mut().now_or_never().unwrap().done);
+            let _ = task.as_mut().now_or_never();
+        }
+        assert_eq!(replies, [8, 1, b'x', 9, 0]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_peer_close_cannot_accept_a_later_websocket_reply() {
         for reply in [false, true] {
@@ -517,16 +699,20 @@ mod tests {
             let (outbound, rx) = mpsc::channel(1);
             let (lifetime, left) = oneshot::channel();
             let stream = futures_util::stream::iter([Ok(Message::Close(None))]);
-            let mut task = std::pin::pin!(pump(futures_util::sink::drain(), stream, tx, rx, left));
+            let socket = Socket::from_channels(inbound, outbound, lifetime);
+            let mut task = std::pin::pin!(pump(
+                futures_util::sink::drain(),
+                stream,
+                tx,
+                rx,
+                left,
+                socket.sent.clone()
+            ));
             // The pump saw the Close. Do not poll its writer again before EOF.
             assert!(task.as_mut().now_or_never().is_none());
-            assert!(inbound.is_closed());
+            assert!(socket.inbound.is_closed());
             let client = Bytes {
-                socket: Socket {
-                    inbound,
-                    outbound: PollSender::new(outbound),
-                    _lifetime: lifetime,
-                },
+                socket,
                 unread: Buffer::new(),
                 ends_inside: false,
             };
