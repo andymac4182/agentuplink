@@ -1,8 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T11:08:16+10:00
-Last updated: 2026-12-27T07:48:37+10:00
-Last updated: 2026-12-27T07:35:23+10:00
+Last updated: 2026-12-28T11:13:02+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5839,3 +5837,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T10:59:39+10:00 | REDIS-01-FLEET | new scope | Stork found two timing errors in the `c3a6fa8f` fleet. Connection setup or waiting for HTTP readiness can appear to overlap a switch before a request is sent. A clean caller exit can hide a buffered successful request after the last confirmation. codex-bittern owns dispatch timing for both HTTP versions and the final read. The two-workload comparison stays with its separate owner. |
 | 2026-12-28T11:02:45+10:00 | REDIS-01-FLEET | clean caller exit | After `e4d3fc76`, the driver drains buffered timing records on a successful exit only after confirmation 21. Stork’s 1.997 s confirmation and 1.9985 s reply failed before this change and now pass. Earlier exits, failed exits and a dispatch at the cutoff still fail. On macOS arm64, Python 3.14.5 passed 41 driver tests and 64 with `65c4dafd` merged in memory. One earlier filtered run hit a nine-second cap. Polls now read a simple fixture status. HTTP dispatch timing and native reruns remain open. |
 | 2026-12-28T11:08:16+10:00 | REDIS-01-FLEET | dispatch timing | On the patch after `6ae068da`, both HTTP senders timestamp only after readiness, immediately before `send_request`. Checked in-window replies keep the [same progress format](testing.md#redis-transport-checks-for-fleet-measurements). Python 3.14.5 on macOS arm64 passed 42 controlled tests, including Stork’s 1.847 s dispatch after a 1.846 s confirmation. The combined suites with `65c4dafd` and `6c3b24bd` each passed 65. Direct formatting and an isolated metadata-only type check with stand-ins passed. A source-order check rejected the earlier caller and six changes across HTTP/1 and HTTP/2. Current Cargo, native tests, strict Clippy and live fleet checks remain pending. |
+| 2026-12-28T11:13:02+10:00 | REDIS-01-FLEET | dispatch interface rerun | At `82338c8b`, 12 short Python child processes supplied synthetic records for clean and failed exits, intermediate and final checks, and dispatch one nanosecond before, at or after confirmation. Only a clean final exit with a fresh dispatch passed. An isolated Rust 1.100.1 check with inert HTTP stand-ins showed readiness, callback and send in both paths. In-memory integration with `6c3b24bd` (which contains `c3a6fa8f`) preserved both histories and conflicted only on the tracker header. Kept one current header. No Cargo build or live service run. |
