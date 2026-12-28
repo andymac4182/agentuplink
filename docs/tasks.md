@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T12:53:40+10:00
+Last updated: 2026-12-28T13:17:25+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1874,6 +1874,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | AU-REDIS-DRIVER-06 | [x] Preserve an established Redis failure when shutdown interrupts final mailbox cleanup. | verified local | codex-kookaburra | [Driver drop checks](testing.md#shared-redis-drain-schedules). A timeout or protocol failure survives driver loss for every drain. The dispatched write remains uncertain. Interrupted cleanup without a failure returns Closed to drains. | 2026-12-28T10:33:54+10:00 |
 | AU-REDIS-DRIVER-07 | [x] Preserve FIFO rejection and refund queue credit if the driver drops during mailbox cleanup. | verified local | codex-kookaburra | [Interrupted cleanup checks](testing.md#shared-redis-drain-schedules). Before the cutoff, queued work keeps the timeout. Later publications get Closed. The driver returns without waiting for publication and the last active sender releases remaining credit. | 2026-12-28T10:53:08+10:00 |
 | AU-CATALOG-BATCH-01 | [ ] Check reply counts and first-poll ordering in the [default Redis batcher](../crates/tunnel-catalog/src/redis/batch.rs). | implemented awaiting verification | codex-oriole | [Static review and pending checks](#default-redis-batch-replies). Reject the entire malformed batch, preserve exact groups and the [EC-014](m7-edge-cases.md#numbered-edge-case-inventory) unknown outcome for dispatched writes. | — |
+| AU-CATALOG-BATCH-02 | [ ] Bound each gather when new callers replace expired or abandoned commands. | implemented awaiting verification | codex-oriole | [Static review and pending reruns](#default-redis-batch-replies). Bound examined candidates independently of accepted commands. Check handoff, yield, FIFO and [EC-014](m7-edge-cases.md#numbered-edge-case-inventory) dispatch uncertainty under refill. | — |
 | AU-CATALOG-ORDER-01 | [ ] Check a delayed owner claim while the relay stays up. | planned | Unassigned | Hold a dispatched claim past its reply deadline, let cleanup read no owner on the catalog connection, then deliver the claim before lease expiry. Check for a busy lease, continued refusal of admission, no replay and no release of a successor. See [EC-020](m7-edge-cases.md#numbered-edge-case-inventory). | — |
 
 On macOS arm64 at `f85eba7e`, Rust 1.100.1 and Node 26.15.1, 14 focused Rust tests and 21 AI SDK tests passed.
@@ -1920,10 +1921,29 @@ race. [Owner writes](../crates/tunnel-catalog/src/redis.rs) share a device
 lane while [claim cleanup](../crates/tunnel-relay/src/actor.rs) reads
 `current_owner` on the catalog lane. AU-CATALOG-ORDER-01 remains untested.
 
-Focused rustfmt and `git diff --check` passed. Pending the build slot, run
-`cargo test --locked -p tunnel-catalog --lib redis::batch::tests` and
-`cargo test --locked -p tunnel-catalog --lib redis::lane::tests`, then
-the required workspace and Redis acceptance checks. No test run is claimed.
+For AU-CATALOG-BATCH-02, each gather examines up to 256 entries including
+its first, even when every refusal immediately frees a slot for another.
+The 64-command and byte limits still apply. An empty scan with more queued
+work yields to Tokio. A claimed batch still gets its first poll in the same
+turn. This bounds the number examined, with no wall-clock guarantee between
+sampling a deadline and handing off the batch.
+
+One paused-clock regression feeds 512 expired or withdrawn requests one
+at a time. It checks the head's handoff, scheduler yield and ticket states
+after a lost reply. The other checks FIFO across 255 dropped receivers.
+Focused rustfmt and `git diff --check` passed. Execution awaits a build
+slot. Run the two short regressions first. The ignored tests below require
+`TUNNEL_CATALOG_REDIS_URL` set to a disposable local primary.
+
+```sh
+cargo test --locked -p tunnel-catalog --lib -- replenished_refusals_allow_handoff_then_yield abandoned_followers_leave_the_next_live_ticket_in_fifo_order
+cargo test --locked -p tunnel-catalog --lib -- redis::batch::tests redis::lane::tests
+cargo test --locked -p tunnel-relay --lib actor::owner_write_tests
+cargo test --locked -p tunnel-catalog --test redis_authority_lost_reply --test redis_lane_reconnect --test redis_maintenance_queue -- --ignored --test-threads=1
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
 
 ## Updating rules
 
@@ -5880,3 +5900,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T12:34:49+10:00 | T3C-72 | first completion | On macOS arm64, `0a890a3e` with T3 Code `061f64d7` passed the strict contract comparison, the 45-operation inventory check with its existing push-address exclusions, 41 unit and nine store tests, formatting and strict workspace Clippy. The two local `verify.mjs` runs passed 13 steps each on Redis 8.10.3 and Node 26.15.1 with OpenID Connect and with passkeys behind the CloudFront stand-in. Both included pairing, WebSocket calls, relay and host restarts and unlinking. Hosted CI remains unverified for this revision. |
 | 2026-12-28T12:40:40+10:00 | AU-CATALOG-BATCH-01 | new scope | The synthetic short success in `9d688cbd:formal/redis/catalog/README.md` would shift answers at `d7223d51`. Check reachability on the catalog path and guard reply ownership. Check the limits of first-poll ordering. No live failure established. |
 | 2026-12-28T12:52:05+10:00 | AU-CATALOG-ORDER-01 | new scope | Check a cleanup read that precedes execution of an uncertain claim on another connection. Existing committed-then-lost-reply coverage starts after execution. No live failure established. |
+| 2026-12-28T13:10:46+10:00 | AU-CATALOG-BATCH-02 | new scope | At `356dab14`, each dequeue returns a permit. Replenishing rejected followers could keep the driver in `gather` after it had claimed a live command. Bound the scan without moving the ticket decision. |

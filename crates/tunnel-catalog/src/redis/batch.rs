@@ -342,6 +342,11 @@ async fn run(
                 let Some(first) = next else { return };
                 let batch = gather(first, &mut left_over, &mut waiting);
                 if batch.is_empty() {
+                    // A refilled queue of refusals must also give the
+                    // scheduler a turn. No ticket was claimed in this scan.
+                    if !waiting.is_empty() {
+                        tokio::task::yield_now().await;
+                    }
                     continue;
                 }
                 // Enqueue in gather order before spawning the wait. With
@@ -407,10 +412,15 @@ fn gather(
         let _ = first.reply.send(Err(redis_timeout()));
         bytes = Some(0);
     }
-    while batch.len() < COMMANDS
+    // Each receive frees a slot. Even if every rejected command is
+    // replaced at once, examine at most QUEUE entries, including first.
+    let mut examined = 1;
+    while examined < QUEUE
+        && batch.len() < COMMANDS
         && let Some(so_far) = bytes
         && let Ok(next) = waiting.try_recv()
     {
+        examined += 1;
         let total = next.work.size().map(|size| so_far + size);
         if !batch.is_empty() && total.is_none_or(|total| total > BYTES) {
             *left_over = Some(next);
@@ -523,6 +533,134 @@ mod tests {
     use super::*;
 
     const DEADLINE: Duration = Duration::from_secs(5);
+
+    type Answer = oneshot::Receiver<RedisResult<Vec<Value>>>;
+
+    fn ping() -> (Waiting, Answer) {
+        let (reply, answer) = oneshot::channel();
+        let item = Waiting {
+            work: Work::One(redis::cmd("PING")),
+            deadline: None,
+            ticket: Arc::default(),
+            reply,
+        };
+        (item, answer)
+    }
+
+    /// Each timeout wakes the next producer synchronously. Holding all
+    /// the receipts caps this at two queues of work even without the fix.
+    fn replenish(
+        commands: &mpsc::Sender<Waiting>,
+        since: watch::Receiver<Option<Instant>>,
+    ) -> mpsc::Receiver<(Arc<Ticket>, Answer)> {
+        use std::task::{Context, Wake, Waker};
+
+        struct Refill {
+            commands: mpsc::Sender<Waiting>,
+            answers: mpsc::Sender<(Arc<Ticket>, Answer)>,
+            since: watch::Receiver<Option<Instant>>,
+        }
+
+        impl Wake for Refill {
+            fn wake(self: Arc<Self>) {
+                let left = self.answers.capacity();
+                if left == 0 || self.answers.is_closed() || self.commands.is_closed() {
+                    return;
+                }
+                // The first scan fits the live head and 255 refusals. At
+                // refusal 256 the head must already be awaiting a reply.
+                if left == QUEUE {
+                    assert!(self.since.borrow().is_some());
+                }
+                let (mut item, mut answer) = ping();
+                if left.is_multiple_of(2) {
+                    item.deadline = Some(Instant::now());
+                } else {
+                    assert!(item.ticket.settle(Ticket::GIVEN_UP));
+                }
+                let waker = Waker::from(Arc::clone(&self));
+                let mut cx = Context::from_waker(&waker);
+                assert!(Pin::new(&mut answer).poll(&mut cx).is_pending());
+                let receipt = (Arc::clone(&item.ticket), answer);
+                assert!(self.answers.try_send(receipt).is_ok());
+                assert!(self.commands.try_send(item).is_ok());
+            }
+        }
+
+        let (answers, receipts) = mpsc::channel(2 * QUEUE);
+        Arc::new(Refill {
+            commands: commands.clone(),
+            answers,
+            since,
+        })
+        .wake();
+        receipts
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replenished_refusals_allow_handoff_then_yield() {
+        let (ours, _peer) = tokio::io::duplex(128);
+        let info = redis::RedisConnectionInfo::default().set_skip_set_lib_name();
+        // Withhold the driver so the live command loses its answer.
+        let (connection, _driver) = MultiplexedConnection::new(&info, ours).await.unwrap();
+        let (commands, waiting) = mpsc::channel(QUEUE);
+        let (mut head, mut answer) = ping();
+        head.deadline = Some(Instant::now() + Duration::from_millis(1));
+        let ticket = Arc::clone(&head.ticket);
+        assert!(commands.try_send(head).is_ok());
+        let (silent, since) = watch::channel(None);
+        let mut refused = replenish(&commands, since);
+        let mut running = Box::pin(run(connection, waiting, silent));
+
+        // Head + 255 refusals, then 256 refusals and an explicit yield.
+        // Even an unconstrained poll must leave the final replacement queued.
+        assert!(poll_once(running.as_mut()).await.is_pending());
+        assert_eq!(refused.len(), 2 * QUEUE);
+        assert_eq!(commands.capacity(), QUEUE - 1);
+        assert!(!ticket.settle(Ticket::GIVEN_UP));
+        assert_eq!(ticket.0.load(Ordering::Acquire), Ticket::SENT);
+
+        assert!(poll_once(running.as_mut()).await.is_pending());
+        assert_eq!(commands.capacity(), QUEUE);
+        for index in 0..2 * QUEUE {
+            let (ticket, mut reply) = refused.try_recv().unwrap();
+            // The expired tickets can still be given up. The others were
+            // given up before the driver saw them.
+            assert_eq!(ticket.settle(Ticket::GIVEN_UP), index.is_multiple_of(2));
+            assert_eq!(ticket.0.load(Ordering::Acquire), Ticket::GIVEN_UP);
+            assert!(reply.try_recv().unwrap().unwrap_err().is_timeout());
+        }
+        tokio::time::timeout(DEADLINE, running).await.unwrap();
+        assert!(answer.try_recv().unwrap().unwrap_err().is_timeout());
+        assert_eq!(ticket.0.load(Ordering::Acquire), Ticket::SENT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_followers_leave_the_next_live_ticket_in_fifo_order() {
+        let (commands, mut waiting) = mpsc::channel(QUEUE);
+        let (first, _first_answer) = ping();
+        for _ in 1..QUEUE {
+            let (item, gone) = ping();
+            drop(gone);
+            assert!(commands.try_send(item).is_ok());
+        }
+        let (second, _second_answer) = ping();
+        let second_ticket = Arc::clone(&second.ticket);
+        assert!(commands.try_send(second).is_ok());
+        let mut left = None;
+        assert_eq!(gather(first, &mut left, &mut waiting).len(), 1);
+        assert!(left.is_none());
+        assert_eq!(second_ticket.0.load(Ordering::Acquire), Ticket::WAITING);
+
+        let (third, _third_answer) = ping();
+        let third_ticket = Arc::clone(&third.ticket);
+        assert!(commands.try_send(third).is_ok());
+        let first = next(&mut left, &mut waiting).await.unwrap();
+        let batch = gather(first, &mut left, &mut waiting);
+        assert_eq!(batch.len(), 2);
+        assert!(Arc::ptr_eq(&batch[0].ticket, &second_ticket));
+        assert!(Arc::ptr_eq(&batch[1].ticket, &third_ticket));
+    }
 
     /// Inject malformed successes at the client boundary. A partial read on
     /// the socket would still be waiting for the remaining replies.
