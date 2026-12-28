@@ -400,14 +400,17 @@ pub(super) fn askers(
             }
             Err(_) => return,
         };
-        let left = Duration::from_nanos(until.saturating_sub(now_ns()));
-        let deadline = Instant::now() + left;
         let (tx, rx) = mpsc::channel(ASKERS);
         for index in 0..ASKERS.min(states.len()) {
             let (load, states, tx) = (load.clone(), states.clone(), tx.clone());
             tokio::spawn(async move {
                 let mut kept: Option<Caller> = None;
-                probe_exits(index, states, after, deadline, tx, async |exit| {
+                let window = ProbeWindow {
+                    after,
+                    until,
+                    clock_ns: now_ns,
+                };
+                probe_exits(index, states, window, tx, async |exit| {
                     // Take the connection out of the slot until the entire
                     // reply arrives. Dropping this future discards it.
                     let mut caller = kept.take().unwrap_or(Caller {
@@ -461,20 +464,32 @@ async fn write_observations(
     Ok(())
 }
 
+/// Both bounds and every recorded timestamp use the driver's monotonic clock.
+/// Tokio timers wake blocked workers, but can return ready work after expiry.
+struct ProbeWindow<C> {
+    after: u64,
+    until: u64,
+    clock_ns: C,
+}
+
 async fn probe_exits(
     index: usize,
     states: States,
-    after: u64,
-    deadline: Instant,
+    window: ProbeWindow<impl Fn() -> u64>,
     tx: mpsc::Sender<Observation>,
     mut ask: impl AsyncFnMut(usize) -> bool,
 ) {
+    let ProbeWindow {
+        after,
+        until,
+        clock_ns,
+    } = window;
     let mut pending: VecDeque<_> = (index..states.len())
         .step_by(ASKERS)
         .map(|exit| (exit, states[exit].clone(), false))
         .collect();
     let work = async {
-        while !pending.is_empty() && Instant::now() < deadline {
+        while !pending.is_empty() && clock_ns() < until {
             for _ in 0..pending.len() {
                 let (exit, mut state, mut reported) =
                     pending.pop_front().expect("one turn per pending exit");
@@ -482,7 +497,7 @@ async fn probe_exits(
                 if state.has_changed().is_err() {
                     continue; // The exit ended. Its missing reply must fail the mark.
                 }
-                if ready > after {
+                if ready > after && ready <= until {
                     if !reported {
                         if tx.send((exit, ready, None)).await.is_err() {
                             return;
@@ -494,7 +509,8 @@ async fn probe_exits(
                     let Ok(receipt) = tx.reserve().await else {
                         return;
                     };
-                    if Instant::now() >= deadline {
+                    let started = clock_ns();
+                    if started >= until {
                         return;
                     }
                     // The readiness event may have waited for log space. Check
@@ -506,8 +522,15 @@ async fn probe_exits(
                         result = tokio::time::timeout(PROBE_TIMEOUT, ask(exit)) => matches!(result, Ok(true)),
                     };
                     if answered {
-                        let completed = now_ns();
-                        if matches!(state.has_changed(), Ok(false)) {
+                        // Sample once, before handing the evidence to the writer.
+                        // A late attempt may retry. A closed window cannot.
+                        let completed = clock_ns();
+                        if completed > until {
+                            return;
+                        }
+                        if Duration::from_nanos(completed - started) <= PROBE_TIMEOUT
+                            && matches!(state.has_changed(), Ok(false))
+                        {
                             receipt.send((exit, ready, Some(completed)));
                             continue;
                         }
@@ -521,10 +544,11 @@ async fn probe_exits(
             }
         }
     };
+    let remaining = Duration::from_nanos(until.saturating_sub(clock_ns()));
     tokio::select! {
         biased;
         () = tx.closed() => {}
-        _ = tokio::time::timeout_at(deadline, work) => {}
+        _ = tokio::time::timeout(remaining, work) => {}
     }
 }
 
@@ -601,6 +625,21 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
 mod tests {
     use super::*;
 
+    // A worker first observes the mark 44 seconds after the signal. Paused
+    // Tokio time advances the same nanosecond clock used to judge a reply.
+    const START_NS: u64 = 44_000_000_000;
+
+    fn paused_window(deadline: Instant) -> ProbeWindow<impl Fn() -> u64> {
+        let start = Instant::now();
+        let timestamp =
+            move |time: Instant| START_NS + u64::try_from((time - start).as_nanos()).unwrap();
+        ProbeWindow {
+            after: 10,
+            until: timestamp(deadline),
+            clock_ns: move || timestamp(Instant::now()),
+        }
+    }
+
     #[test]
     fn the_probe_requires_the_complete_synthetic_answer() {
         let mut answer = [0; 256];
@@ -651,7 +690,110 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    /// Hold a polled worker off the scheduler with a reply ready. Both the
+    /// reply and any expired timers will be visible on its very next poll.
+    async fn stalled_probe(
+        window: Duration,
+        stall: Duration,
+    ) -> (Vec<Duration>, mpsc::Receiver<Observation>) {
+        let (status, reader) = tokio::sync::watch::channel(crate::exits::Status::default());
+        status.send_modify(|s| s.ready_ns = START_NS);
+        let (tx, rx) = mpsc::channel(2);
+        let start = Instant::now();
+        let reply = tokio::sync::Notify::new();
+        let mut completions = Vec::new();
+        {
+            let probe = probe_exits(
+                0,
+                vec![reader].into(),
+                paused_window(start + window),
+                tx,
+                async |_| {
+                    if completions.is_empty() {
+                        reply.notified().await;
+                    }
+                    completions.push(start.elapsed());
+                    true
+                },
+            );
+            tokio::pin!(probe);
+            assert!(futures_util::poll!(&mut probe).is_pending());
+            reply.notify_one();
+            tokio::time::advance(stall).await;
+            probe.await;
+        }
+        assert_eq!(completions.first(), Some(&stall));
+        assert!(rx.is_closed());
+        (completions, rx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_reply_after_the_attempt_deadline_must_retry_inside_the_window() {
+        let stall = PROBE_TIMEOUT + Duration::from_nanos(1);
+        let (completed, mut rx) = stalled_probe(Duration::from_secs(3), stall).await;
+        assert_eq!(completed.len(), 2);
+        assert!(completed[1] >= stall + RETRY_PAUSE);
+        let retried = START_NS + u64::try_from(completed[1].as_nanos()).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), (0, START_NS, None));
+        assert_eq!(rx.try_recv().unwrap(), (0, START_NS, Some(retried)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_reply_after_the_observation_deadline_never_enters_the_flush() {
+        let window = Duration::from_secs(1);
+        for late in [Duration::from_nanos(1), Duration::from_millis(20)] {
+            let (completed, mut rx) = stalled_probe(window, window + late).await;
+            assert_eq!(completed.len(), 1);
+            assert_eq!(rx.try_recv().unwrap(), (0, START_NS, None));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_driver_cutoff_applies_even_before_the_local_timer_wakes() {
+        let (status, reader) = tokio::sync::watch::channel(crate::exits::Status::default());
+        status.send_modify(|s| s.ready_ns = START_NS);
+        let (tx, mut rx) = mpsc::channel(2);
+        let clock = std::cell::Cell::new(START_NS);
+        let until = 45_000_000_000;
+        let window = ProbeWindow {
+            after: 10,
+            until,
+            clock_ns: || clock.get(),
+        };
+        let local = Instant::now();
+        probe_exits(0, vec![reader].into(), window, tx, async |_| {
+            clock.set(until + 1);
+            true
+        })
+        .await;
+        assert_eq!(Instant::now(), local);
+        assert_eq!(clock.get(), until + 1);
+        assert_eq!(rx.try_recv().unwrap(), (0, START_NS, None));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_on_time_reply_keeps_its_timestamp_when_the_writer_flushes_later() {
+        for window in [Duration::from_secs(1), PROBE_TIMEOUT] {
+            let (completed, rx) = stalled_probe(window, window).await;
+            assert_eq!(completed, [window]);
+            tokio::time::advance(Duration::from_millis(200)).await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("observations");
+            let file = std::fs::File::create_new(&path).unwrap();
+            let counts = Counts::default();
+            write_observations(file, 0, rx, &counts).await.unwrap();
+            assert_eq!(counts.answered.load(Ordering::Relaxed), 1);
+            let text = std::fs::read_to_string(path).unwrap();
+            let last: serde_json::Value =
+                serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
+            let until = START_NS + u64::try_from(window.as_nanos()).unwrap();
+            assert_eq!(last["answered_ns"], until);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_old_registration_waits_for_a_fresh_ready_and_a_failure_never_counts() {
         use crate::exits::Status;
@@ -659,8 +801,8 @@ mod tests {
         status.send_modify(|s| s.ready_ns = 9);
         let (tx, mut rx) = mpsc::channel(2);
         let mut calls = 0;
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let probe = probe_exits(0, vec![reader].into(), 10, deadline, tx, async |exit| {
+        let window = paused_window(Instant::now() + Duration::from_secs(1));
+        let probe = probe_exits(0, vec![reader].into(), window, tx, async |exit| {
             assert_eq!(exit, 0);
             assert_eq!(status.borrow().ready_ns, 11);
             calls += 1;
@@ -682,7 +824,6 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn a_reconnect_during_a_probe_cannot_claim_the_new_session_or_block_another_exit() {
         use crate::exits::Status;
@@ -694,8 +835,8 @@ mod tests {
         states.push(other_reader);
         let mut calls = Vec::new();
         let (tx, mut rx) = mpsc::channel(4);
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let probe = probe_exits(0, states.into(), 10, deadline, tx, async |exit| {
+        let window = paused_window(Instant::now() + Duration::from_secs(1));
+        let probe = probe_exits(0, states.into(), window, tx, async |exit| {
             calls.push(exit);
             if calls.len() == 1 {
                 status.send_modify(|s| s.ready_ns = 0);
@@ -714,7 +855,6 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn a_new_session_cancels_an_in_flight_request_even_with_the_same_clock_reading() {
         let (status, reader) = tokio::sync::watch::channel(crate::exits::Status::default());
@@ -722,8 +862,8 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(2);
         let start = Instant::now();
         let mut calls = 0;
-        let deadline = start + RETRY_PAUSE * 2;
-        probe_exits(0, vec![reader].into(), 10, deadline, tx, async |_| {
+        let window = paused_window(start + RETRY_PAUSE * 2);
+        probe_exits(0, vec![reader].into(), window, tx, async |_| {
             calls += 1;
             if calls == 1 {
                 status.send_modify(|s| s.ready_ns = 0);
@@ -740,7 +880,6 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn a_backpressured_registration_is_rechecked_before_it_can_send_a_get() {
         let (status, reader) = tokio::sync::watch::channel(crate::exits::Status::default());
@@ -748,9 +887,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         tx.try_send((99, 11, None)).unwrap();
         let start = Instant::now();
-        let deadline = start + Duration::from_secs(1);
+        let window = paused_window(start + Duration::from_secs(1));
         let mut asked = Vec::new();
-        let probe = probe_exits(0, vec![reader].into(), 10, deadline, tx, async |_| {
+        let probe = probe_exits(0, vec![reader].into(), window, tx, async |_| {
             asked.push(start.elapsed());
             true
         });
@@ -765,7 +904,6 @@ mod tests {
         assert_eq!(asked, [RETRY_PAUSE]);
     }
 
-    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn a_full_or_closed_writer_cannot_keep_a_worker_alive() {
         let (status, reader) = tokio::sync::watch::channel(crate::exits::Status::default());
@@ -775,8 +913,7 @@ mod tests {
         probe_exits(
             0,
             vec![reader.clone()].into(),
-            10,
-            deadline,
+            paused_window(deadline),
             tx,
             async |_| panic!("no receipt slot"),
         )
@@ -791,8 +928,7 @@ mod tests {
         let probe = probe_exits(
             0,
             vec![reader].into(),
-            10,
-            start + PROBE_TIMEOUT,
+            paused_window(start + PROBE_TIMEOUT),
             tx,
             async |_| {
                 attempted = true;
@@ -808,7 +944,6 @@ mod tests {
         assert_eq!(Instant::now(), start);
     }
 
-    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn repeated_failures_are_bounded_by_the_attempt_and_observation_deadlines() {
         let (status, reader) = tokio::sync::watch::channel(crate::exits::Status::default());
@@ -817,7 +952,8 @@ mod tests {
         let mut asked = Vec::new();
         let start = Instant::now();
         let deadline = start + PROBE_TIMEOUT + RETRY_PAUSE * 3;
-        let probe = probe_exits(0, vec![reader].into(), 10, deadline, tx, async |_| {
+        let window = paused_window(deadline);
+        let probe = probe_exits(0, vec![reader].into(), window, tx, async |_| {
             asked.push(start.elapsed());
             if asked.len() == 1 {
                 std::future::pending::<()>().await;

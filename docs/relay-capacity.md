@@ -489,9 +489,17 @@ The check compares monotonic nanoseconds before display rounding. A reply
 exactly on the limit passes. A missing or late reply fails the command.
 If the JSON number loses precision, `within_exact` preserves the decimal
 limit. The driver publishes the absolute `--restart-seconds` deadline
-before arming the workers. Late replies within that window are still
-reported. One extra 250 ms poll permits an on-time record to flush without
-extending either deadline. The sampled `exits` counters can lag these events.
+before arming the workers. The worker timestamps the checked reply once
+on that same monotonic clock. The timestamp must fall within both the
+two-second GET budget and the observation window, including equality.
+A worker that resumes late can retry an expired GET while the window
+remains open. A reply after `--within` but inside both budgets still
+appears in the report and fails the mark.
+
+One extra 250 ms poll lets the writer flush on-time records. For a 45 s
+window, a GET started at 44 s and completed at 45 s still counts when
+flushed at 45.2 s. Completion at 45.02 s supplies no answer. The sampled
+`exits` counters can lag these events.
 
 * `--crashes 4 --crash-seconds 3` restarts the relay four times with three
   seconds of serving between restarts. Only the last restart arms the check.
