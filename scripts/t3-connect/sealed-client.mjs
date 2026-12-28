@@ -1,42 +1,80 @@
-// For public::sealed::paired_sealed_client only (docs/testing.md). Run the fork's
-// desktop connection and gateway without Electron or a T3 account.
+// For public::sealed::paired_sealed_client only (docs/testing.md).
 import assert from "node:assert/strict";
-import { subscribe } from "node:diagnostics_channel";
+import { createHash } from "node:crypto";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import dns from "node:dns";
-import { EventEmitter, once } from "node:events";
+import { once } from "node:events";
 import { request } from "node:http";
 import { createRequire, registerHooks, syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { createInterface } from "node:readline";
 
-const [clients, mode, relay, priorPort] = process.argv.slice(2);
-const input = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
-const root = join(clients, mode === "previous" ? "previous" : "current");
+const [clients, variant, mode, relayPort, priorPort] = process.argv.slice(2);
+const relay = Number(relayPort);
+const flag = process.env.T3CODE_SEALED_DIRECT_ON_REQUEST;
+const candidate = variant === "candidate";
+const input = mode === "check"
+  ? null
+  : createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 const local = "127.0.0.1";
 const hostname = "app--home.t3.test";
 const elsewhere = "203.0.113.10";
 let here = local;
 let phase = "load";
+let changed;
 
-// Give the fork a synthetic interface list, and resolve only this test relay.
-// TLS still verifies its certificate for the actual hostname.
-os.networkInterfaces = () => ({ test: [{ address: here, internal: false }] });
+// Expose only a synthetic interface. A read after a move, before any new
+// gateway request, lets the negative cases wait for the actual watcher.
+os.networkInterfaces = () => {
+  changed?.();
+  return { test: [{ address: here, internal: false }] };
+};
 const lookup = dns.lookup;
 dns.lookup = (host, ...args) => {
   assert.ok(host === hostname || host === local);
   return lookup(local, ...args);
 };
 syncBuiltinESMExports();
-const file = (name) => pathToFileURL(join(root, name)).href;
+const file = (name) => pathToFileURL(join(clients, variant, name)).href;
 const remote = file("packages/shared/src/remote.ts");
+const sealed = (name) => file("apps/desktop/src/sealed/" + name + ".ts");
+const observer = new URL("./sealed-observer.mjs", import.meta.url).href;
 registerHooks({
   resolve(name, context, next) {
-    return next(name === "@t3tools/shared/remote" ? remote : name, context);
+    if (name === "@t3tools/shared/remote") return next(remote, context);
+    if (name === "fixture:connection") return next(sealed("sealedConnection"), context);
+    if (
+      name === "./sealedConnection.ts" &&
+      [sealed("sealedGateway"), sealed("sealedWays")].includes(context.parentURL)
+    ) {
+      return next(observer, context);
+    }
+    return next(name, context);
   },
 });
+const { changes, openings } = await import(observer);
+
+function noOffer(said) {
+  assert.ok(!said.passing);
+  assert.deepEqual(said.direct ?? [], []);
+}
+
+// A standalone connection has no gateway to supply the hello callback.
+// Gateway cases always exercise the client's own opt-in and network logic.
+function standalone(options) {
+  if (!candidate || flag !== "1") return options;
+  return {
+    ...options,
+    onRelayHello() {
+      const network = { here: [here], signal: new AbortController().signal };
+      return { network, order: 1, request: { here: network.here, expiresAt: Date.now() + 30_000 } };
+    },
+  };
+}
 
 async function echo(connection) {
   const body = "sealed-fixture";
@@ -77,31 +115,63 @@ async function message(socket, body) {
   assert.ok((await reply)[0].toString() === body);
 }
 
-// Keep an upload and a WebSocket on the relay until the real network watcher
-// has independently requested and learned a direct way for both new lanes.
-async function watchPromotion(url, connect, until, active, on, port, welcomes) {
-  phase = "start relay streams";
-  await until(() => on(Number(relay)) === 2 && welcomes() >= 2);
-  const old = await connect();
-  await message(old, "first-relay-frame");
-  const upload = request("http://" + url + "/upload/promotion", {
+// The origin acknowledges this upload ID through the Rust parent. Keep the
+// body incomplete until the specific network transition under test.
+async function beginUpload(url, id) {
+  const upload = request("http://" + url + "/upload/" + variant + "-" + id, {
     method: "POST",
+    agent: false,
     headers: { "content-length": 11 },
   });
   const response = once(upload, "response");
   response.catch(() => {});
   upload.write("before");
-  // The Rust origin has seen this request. Leave it unfinished during the move.
   assert.equal((await input.next()).value, "upload-started");
+  return { upload, response };
+}
+
+async function until(done) {
+  while (!done()) await once(changes, "changed");
+}
+
+const relays = () => openings.filter((item) => !item.direct);
+const directs = () => openings.filter((item) => item.direct);
+const ready = (item) => item.offer && item.admitted;
+const hint = (attempt, expected) => {
+  if (!candidate) return;
+  assert.ok(attempt.hello);
+  assert.deepEqual(attempt.hints, flag === "1" ? [expected] : undefined);
+};
+
+async function watchPromotion({ url, connect, active, on, port }) {
+  phase = "start relay streams";
+  await until(() => on(relay) === 2 && relays().filter(ready).length === 2);
+  const old = await connect();
+  await message(old, "first-relay-frame");
+  const { upload, response } = await beginUpload(url, "watch");
   const original = [...active];
   assert.equal(original.length, 2);
-  const before = welcomes();
+  for (const entry of relays()) {
+    noOffer(entry.offer);
+    hint(entry, elsewhere);
+  }
+  assert.equal(directs().length, 0);
+  const before = relays().length;
   phase = "watcher promotion";
   here = local;
-  // No gateway calls or socket faults to induce the change. Wait for one
-  // discovery welcome, both new welcomes and the discovery socket to close.
-  await until(() => welcomes() >= before + 3 && on(port) === 2 && active.size === 4);
+  // No requests, faults or explicit discovery calls after the move. Observe
+  // a separate relay welcome, two direct welcomes with HTTP/2 SETTINGS, and
+  // the discovery socket closing while both old carriers remain.
+  await until(() =>
+    relays().slice(before).some((entry) => entry.offer?.passing) &&
+    directs().filter(ready).length === 2 && on(port) === 2 && active.size === 4
+  );
+  assert.equal(relays().length, before + 1);
+  const discovery = relays()[before];
+  hint(discovery, local);
+  assert.deepEqual(discovery.offer.direct, [local + ":" + port]);
   assert.ok(original.every((s) => active.has(s)));
+  console.error(variant, "watch: discovery welcome=1 direct welcomes with SETTINGS=2 old relay=2");
   phase = "drain old streams";
   const fresh = await connect();
   await message(fresh, "first-direct-frame");
@@ -110,37 +180,95 @@ async function watchPromotion(url, connect, until, active, on, port, welcomes) {
   upload.end("after");
   const [answer] = await response;
   assert.equal(answer.statusCode, 200);
-  answer.resume();
-  await once(answer, "end");
+  let digest = "";
+  for await (const chunk of answer) digest += chunk;
+  assert.ok(digest === createHash("sha256").update("beforeafter").digest("base64url"));
   await until(() => active.size === 3 && on(port) === 2);
   await message(old, "last-relay-frame");
   old.terminate();
   await until(() => active.size === 2 && on(port) === 2);
-  // A new WebSocket attached to the retired lane would have kept it alive.
   await message(fresh, "still-on-direct");
   await post(url, "direct-only");
   assert.equal(on(port), 2);
   assert.equal(active.size, 2);
-  console.error("watch: relay upload and WebSocket survived promotion, retired one at a time");
-  console.error("watch: new HTTP and WebSocket echoes continued on direct only");
+  console.error(variant, "watch: upload digest matched, old lanes drained separately, new echoes direct");
 }
 
-async function gatewayTest(options, port) {
-  const module = file("apps/desktop/src/sealed/sealedGateway.ts");
+async function fallback({ url, connect, active, allOn, port }) {
+  phase = "gateway promotion";
+  await until(() => allOn(port) && directs().filter(ready).length === 2);
+  assert.ok(relays().length >= 2);
+  await post(url, "synthetic".repeat(400));
+  const ws = await connect();
+  await message(ws, "before-fallback");
+  const { upload, response } = await beginUpload(url, "loss");
+  assert.ok(allOn(port));
+  phase = "forced loss";
+  const closed = once(ws, "close");
+  const before = directs().length;
+  const lost = [...active];
+  here = elsewhere;
+  for (const socket of lost) socket.destroy();
+  await until(() => lost.every((socket) => !active.has(socket)));
+  await closed;
+  // This POST was already submitted. The origin must see one interruption
+  // and no retry. Only a fresh request and WebSocket should succeed.
+  const [failure] = await response;
+  assert.equal(failure.statusCode, 502);
+  failure.resume();
+  upload.destroy();
+  phase = "fresh fallback echoes";
+  const again = await fetch("http://" + url + "/seen");
+  assert.equal(again.status, 200);
+  assert.equal((await again.json()).method, "GET");
+  const recovered = await connect();
+  await message(recovered, "after-fallback");
+  await until(() => allOn(relay));
+  assert.equal(directs().length, before);
+  console.error(variant, "loss: POST failed, relay GET and new WebSocket echoed, stale direct attempts=0");
+}
+
+async function relayOnly({ url, connect, active, allOn }, move) {
+  phase = "relay only";
+  await until(() => allOn(relay) && relays().filter(ready).length === 2);
+  const ws = await connect();
+  await message(ws, "relay-start");
+  await post(url, "relay-start");
+  const original = [...active];
+  if (move) {
+    phase = "opt-out network change";
+    const read = Promise.withResolvers();
+    changed = read.resolve;
+    here = elsewhere;
+    await read.promise;
+    changed = undefined;
+    await nextTurn();
+  }
+  await post(url, "relay-after");
+  await message(ws, "relay-after");
+  assert.ok(allOn(relay) && original.every((socket) => active.has(socket)));
+  assert.equal(directs().length, 0);
+  assert.equal(relays().length, 2);
+  for (const entry of relays()) {
+    hint(entry, local);
+    noOffer(entry.offer);
+  }
+  console.error(variant, move ? "no hints or discovery across move" : "direct disabled, no offer",
+    "flag=" + (flag ?? "unset"), "relay HTTP and WebSocket echoed");
+}
+
+async function gatewayTest(options, port, scenario) {
+  phase = "gateway open";
+  const module = sealed("sealedGateway");
   const { openSealedGateway } = await import(module);
   const { WebSocket } = createRequire(module)("ws");
-  const changes = new EventEmitter();
+  openings.length = 0;
   const active = new Set();
   const on = (where) => [...active].filter((s) => s.remotePort === where).length;
   const allOn = (where) => active.size === 2 && on(where) === 2;
-  let direct = 0;
-  let relayed = 0;
-  let welcomes = 0;
-  subscribe("net.client.socket", ({ socket }) => {
+  const track = ({ socket }) => {
     socket.once("connect", () => {
-      if (![port, Number(relay)].includes(socket.remotePort)) return;
-      if (socket.remotePort === port) direct++;
-      else relayed++;
+      if (![port, relay].includes(socket.remotePort)) return;
       active.add(socket);
       socket.once("close", () => {
         active.delete(socket);
@@ -148,20 +276,14 @@ async function gatewayTest(options, port) {
       });
       changes.emit("changed");
     });
-  });
-  const until = async (done) => {
-    while (!done()) await once(changes, "changed");
   };
-  const saved = [];
+  let saved = 0;
   const gateway = await openSealedGateway({
     ...options,
     addresses: {
       get: () => [],
       put(addresses) {
-        saved.push(...addresses);
-        // The gateway reports its remembered addresses after each welcome.
-        welcomes++;
-        changes.emit("changed");
+        saved += addresses.length;
         return false;
       },
     },
@@ -174,45 +296,10 @@ async function gatewayTest(options, port) {
     await once(ws, "open");
     return ws;
   };
-  const fallback = async () => {
-    phase = "gateway promotion";
-    await until(() => allOn(port));
-    assert.ok(relayed >= 2);
-    phase = "gateway HTTP";
-    await post(url, "synthetic".repeat(400));
-    phase = "gateway WebSocket";
-    const ws = await connect();
-    await message(ws, "before-fallback");
-    ws.terminate();
-    assert.equal(saved.length, 0);
-    assert.ok(allOn(port));
-    console.error("gateway: direct HTTP and WebSocket echoes; temporary addresses saved=0");
-    // Lose just this gateway's two test connections. The listener is still
-    // reachable, so a stale redial on the other network would actually work.
-    phase = "new network";
-    here = elsewhere;
-    const before = direct;
-    const lost = [...active];
-    for (const socket of lost) socket.destroy();
-    await until(() => lost.every((socket) => !active.has(socket)));
-    const again = await fetch("http://" + url + "/seen");
-    assert.equal(again.status, 200);
-    assert.equal((await again.json()).method, "GET");
-    phase = "fallback WebSocket";
-    const recovered = await connect();
-    await message(recovered, "after-fallback");
-    await until(() => allOn(Number(relay)));
-    assert.equal(direct, before);
-    console.error("gateway: relay GET and fresh WebSocket echo after loss, stale connections=0");
-  };
+  subscribe("net.client.socket", track);
   try {
-    phase = "gateway open";
     await gateway.open();
-    if (mode === "watch") {
-      await watchPromotion(url, connect, until, active, on, port, () => welcomes);
-    } else {
-      await fallback();
-    }
+    await scenario({ url, connect, active, on, allOn, port });
   } finally {
     for (const ws of sockets) {
       if (ws.readyState !== WebSocket.CLOSED) {
@@ -222,19 +309,40 @@ async function gatewayTest(options, port) {
       }
     }
     gateway.close();
+    unsubscribe("net.client.socket", track);
   }
   phase = "gateway cleanup";
   await until(() => active.size === 0);
-  assert.equal(saved.length, 0);
-  console.error(mode, "relay sockets=" + relayed + " direct sockets=" + direct + " saved=0 open=0");
+  assert.equal(saved, 0);
+  console.error(variant, mode, "relay opens=" + relays().length, "direct opens=" + directs().length,
+    "saved=0 open=0");
+}
+
+async function refused(port) {
+  assert.ok(port > 0);
+  const probe = net.connect(port, local);
+  await assert.rejects(once(probe, "connect"), { code: "ECONNREFUSED" });
 }
 
 async function run() {
   const { readSealedPairingLink } = await import(remote);
-  const { generateAppKey, openSealedConnection } = await import(
-    file("apps/desktop/src/sealed/sealedConnection.ts")
-  );
-  const { openBestWay, openDirectWay } = await import(file("apps/desktop/src/sealed/sealedWays.ts"));
+  const { generateAppKey, openSealedConnection } = await import(sealed("sealedConnection"));
+  const { openBestWay, openDirectWay } = await import(sealed("sealedWays"));
+  if (mode === "check") {
+    for (const fn of [generateAppKey, openSealedConnection, openBestWay, openDirectWay, readSealedPairingLink]) {
+      assert.equal(typeof fn, "function");
+    }
+    if (variant !== "previous") {
+      const { openSealedGateway } = await import(sealed("sealedGateway"));
+      assert.equal(typeof openSealedGateway, "function");
+    }
+    console.error(variant, "module imports passed");
+    return;
+  }
+
+  const enabled = candidate && ["ask", "watch"].includes(mode);
+  const expected = mode === "zero" ? "0" : enabled ? "1" : undefined;
+  assert.equal(flag, expected);
   const link = readSealedPairingLink((await input.next()).value + "#token=test");
   assert.ok(link && !link.machine.direct);
   const machine = { ...link.machine, hostname: hostname + ":" + relay };
@@ -243,76 +351,77 @@ async function run() {
   const fresh = { ...options, invite: { secret: link.secret, name: "synthetic" } };
   phase = "relay";
   if (mode === "ask" || mode === "watch") here = elsewhere;
-  const first = await openSealedConnection(fresh);
-  const said = await first.welcomed;
-  assert.deepEqual(said.direct, []);
-  assert.ok(!said.passing);
+  const first = await openSealedConnection(standalone(fresh));
+  noOffer(await first.welcomed);
   await echo(first);
   phase = "first close";
   await close(first);
-  if (mode === "previous") {
+  if (variant === "previous") {
     console.error("previous: sealed relay echo, no direct offer");
     return 0;
   }
+  if (mode === "unset" || mode === "zero") {
+    await gatewayTest(options, 0, (state) => relayOnly(state, true));
+    return 0;
+  }
+  if (mode === "disabled") {
+    await refused(Number(priorPort));
+    await gatewayTest(options, 0, relayOnly);
+    return 0;
+  }
   if (mode === "watch") {
-    await gatewayTest(options, Number(priorPort));
+    await gatewayTest(options, Number(priorPort), watchPromotion);
     phase = "connector restart";
     console.log("restart");
     assert.equal((await input.next()).value, "restarted");
-    // Reuse this app key with no invitation after the connector restarts.
+    // Retain this app key in memory. Do not supply another invitation.
     phase = "listener cleanup";
-    const probe = net.connect(Number(priorPort), local);
-    await assert.rejects(once(probe, "connect"), { code: "ECONNREFUSED" });
+    await refused(Number(priorPort));
     phase = "fallback";
-    const way = await openBestWay(options, [local + ":" + priorPort], () => assert.fail());
+    const way = await openBestWay(standalone(options), [local + ":" + priorPort], () => assert.fail());
     assert.equal(way.direct, false);
-    const restarted = await way.connection.welcomed;
-    assert.deepEqual(restarted.direct, []);
-    assert.ok(!restarted.passing);
+    noOffer(await way.connection.welcomed);
     await echo(way.connection);
     await close(way.connection);
-    console.error("default: old port refused, same approved key, relay echo, no direct offer");
+    await gatewayTest(options, 0, relayOnly);
+    console.error(variant, "restart: old port refused, same approved key, no direct offer");
     return 0;
   }
   assert.equal(mode, "ask");
-  console.error("ask: other network stayed on sealed relay");
   phase = "same network";
   here = local;
-  const byRelay = await openSealedConnection(options);
+  const byRelay = await openSealedConnection(standalone(options));
   const offer = await byRelay.welcomed;
   assert.equal(offer.passing, true);
-  assert.equal(offer.direct.length, 1);
+  assert.equal(offer.direct?.length, 1);
   assert.match(offer.direct[0], /^127\.0\.0\.1:\d+$/);
   const port = Number(offer.direct[0].split(":")[1]);
   await echo(byRelay);
   phase = "direct";
   const way = await openDirectWay(options, offer.direct);
   assert.equal(way.direct, true);
-  phase = "direct welcome";
-  const direct = await way.connection.welcomed;
-  assert.ok(!direct.passing && !direct.direct.length);
-  phase = "direct echo";
+  noOffer(await way.connection.welcomed);
   await echo(way.connection);
   phase = "direct close";
   await close(way.connection);
   phase = "relay close";
   await close(byRelay);
-  console.error("ask: passing offer, sealed relay and direct TCP echoes, no recursive offer");
-  await gatewayTest(options, port);
+  console.error(variant, "ask: other network stayed on relay, same network direct echo, no recursive offer");
+  await gatewayTest(options, port, fallback);
   return port;
 }
 
 const deadline = setTimeout(() => {
-  console.error(mode, phase, "deadline", process.getActiveResourcesInfo());
+  console.error(variant, mode, phase, "deadline", process.getActiveResourcesInfo());
   process.exit(1);
 }, 18_000);
 try {
   const port = await run();
-  console.log(port);
+  if (port !== undefined) console.log(port);
   phase = "process exit";
 } catch (error) {
   // Never dump an invitation, request, body, key or ticket, even on a failed check.
-  console.error(mode, phase, error.name, error.code ?? error.failure ?? "", error.cause?.code ?? "",
+  console.error(variant, mode, phase, error.name, error.code ?? error.failure ?? "", error.cause?.code ?? "",
     error.stack?.split("\n").find((s) => s.includes("sealed-client.mjs:"))?.trim() ?? "");
   process.exitCode = 1;
 } finally {

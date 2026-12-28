@@ -51,59 +51,78 @@ Every arm now builds its future through `boxed` in `src/main.rs`: the future is 
 
 ## Paired sealed client on loopback (E2EE-15)
 
-The optional [public relay test](../crates/tunnel-relay/tests/public/sealed.rs)
-runs the [desktop connection and gateway](../scripts/t3-connect/sealed-client.mjs)
-from a local checkout of the owner's T3 Code fork. It needs both `6d4597b2` and
-its parent `061f64d7`, Node 26, Python 3, Git, curl and tar. The
-[preparation script](../scripts/t3-connect/prepare-sealed-client.py) reads those
-revisions locally and checks four npm tarballs and two patches against the
-fork's lockfile. It runs no package scripts and leaves the checkout alone.
+The optional [relay test](../crates/tunnel-relay/tests/public/sealed.rs)
+runs the [Node fixture](../scripts/t3-connect/sealed-client.mjs) with two
+controls (`061f64d7` and `6d4597b2`) and a candidate you select at run time.
+Supply a local checkout containing all three commits and the candidate's
+full 40-character commit ID. Keep the checkout and the candidate ID local.
+The [preparation script](../scripts/t3-connect/prepare-sealed-client.py)
+reads Git objects without fetching, requires identical lockfiles and
+checks four npm tarballs and two patches. It stages only the required
+modules in a temporary directory and runs no package scripts.
 
-Set `T3_FORK` to the local fork's checkout directory. Start a dedicated disposable loopback Redis and set
-`TUNNEL_CATALOG_REDIS_URL=redis://127.0.0.1:PORT` to its actual port.
-Use a debug build. The test feature supplies the connector with a loopback
-interface in place of the machine's own networks. The client sees a synthetic
-interface and resolves the fixture's relay name to loopback. The relay, TLS,
-connector, HTTP service and direct TCP sockets are real. The application data
-is synthetic. No app or user profile is needed.
+From the repository root use Node 26, Python 3, Bash, Git, curl and tar.
+Set `T3_CHECKOUT` and `CANDIDATE_COMMIT` as above. To check preparation,
+syntax and module imports without running Cargo or starting a service, run
 
 ```sh
-(
-  set -eu
-  work=$(mktemp -d)
-  trap 'rm -rf "$work"' EXIT
-  export T3_SEALED_CLIENTS="$work/clients" TMPDIR="$work"
-  python3 -I -B scripts/t3-connect/prepare-sealed-client.py "$T3_FORK" "$T3_SEALED_CLIENTS"
-  unset T3_CONNECT_TEST_BYTE_STREAMS
-  for route in proxy streams; do
-    if [ "$route" = streams ]; then export T3_CONNECT_TEST_BYTE_STREAMS=1; fi
-    cargo test --locked -p tunnel-relay --features sealed-client-test --test public -- \
-      --ignored --exact sealed::paired_sealed_client --nocapture
-  done
-)
+bash scripts/t3-connect/test-sealed-client.sh --check "$T3_CHECKOUT" "$CANDIDATE_COMMIT"
 ```
 
-Require one test to pass on each route. The earlier client stays on the
-sealed relay. The current client obtains a temporary port on a matching
-network. Two separate, time-bounded gateway runs check the transition.
+For the paired test, set `CARGO_TARGET_DIR` to this worktree's existing
+debug target. Start a dedicated disposable Redis bound to `127.0.0.1` and
+set `REDIS_PORT` to its port. The [runner](../scripts/t3-connect/test-sealed-client.sh)
+uses one low-priority Cargo job and the locked dependencies. It runs the
+ignored test `sealed::paired_sealed_client` with feature `sealed-client-test`
+first with `T3_CONNECT_TEST_BYTE_STREAMS` unset, then with it set to `1`.
 
-- After losing both direct connections on a different synthetic network,
-  require a GET and a distinct echo on a fresh WebSocket over the relay.
-  The original listener is still reachable, so a stale redial would work.
-- Start on the relay with a WebSocket and a partially sent upload. Wait for
-  the origin to observe the upload. Change only the synthetic interface
-  list and let the fork's watcher request a direct route. Keep using the old
-  WebSocket as the upload finishes, then close it. Require both retired
-  connections to drain separately while new HTTP and WebSocket traffic
-  continues over direct TCP.
+```sh
+bash scripts/t3-connect/test-sealed-client.sh --paired "$T3_CHECKOUT" "$CANDIDATE_COMMIT" "$REDIS_PORT"
+```
 
-Check for zero remaining gateway connections, no persisted temporary
-addresses, and a refused connection to the old port immediately after the
-connector stops. Keep the watcher client's key in the same Node process.
-After restarting the connector with direct disabled, require a sealed
-relay echo without a new invitation. The ordinary public suite has no
-dependency on the fork. Physical interfaces, OS sleep, the desktop UI and
-hosted infrastructure are outside this test.
+The Rust fixture checks the actual relay route and clears the Node child's
+environment before setting `T3CODE_SEALED_DIRECT_ON_REQUEST` for that case
+alone. The connector gets only a loopback candidate. The client sees
+synthetic interfaces and resolves the test hostname to loopback. All
+application traffic is synthetic. No desktop app or user profile is needed.
+
+| Client | Child flag | Connector | Cases per route | What must pass |
+|---|---|---|---:|---|
+| `061f64d7` | unset | ask | 1 | Sealed relay echo without an offer |
+| `6d4597b2` | unset | ask | 2 | Direct request and forced loss, then independent watcher promotion |
+| `6d4597b2` | unset | direct disabled | 1 | Approval survives restart and both relay lanes work |
+| Candidate | unset and `0` | ask | 2 | No hints, discovery or direct attempts on a move. Both relay lanes survive |
+| Candidate | `1` | ask | 2 | Direct request and forced loss, then independent watcher promotion |
+| Candidate | unset and `1` | direct disabled | 2 | Old port refused, no offer, relay HTTP and WebSocket echoes. The enabled case reuses the watcher key |
+| Rust control | — | sealing disabled | 1 | Plain HTTP succeeds without sealed state |
+
+Each route must report **10 client cases and 1 plain control** and one
+passing Rust test. Across both routes this is 20 client cases and two
+plain controls. The two transitions run in separate, bounded children.
+
+- For forced loss, wait for the origin to begin receiving a POST. Change
+  the synthetic network and drop both direct carriers. Require a failed
+  POST, a closed old WebSocket, a fresh relay GET and a distinct new
+  WebSocket echo. The listener is still reachable. Count direct opens
+  from the start of the call, including unsuccessful attempts.
+- For promotion, start an upload and WebSocket on the relay. Change only
+  the synthetic network. The [observer](../scripts/t3-connect/sealed-observer.mjs)
+  forwards the client's original calls and promises. Observe a separate
+  discovery welcome and two direct welcomes with HTTP/2 settings while
+  the two original carriers remain. Finish the old upload and check its
+  returned digest against `beforeafter`. Keep the old WebSocket echoing
+  while the lanes drain separately and new HTTP and WebSocket traffic
+  continues directly. Address-store writes measure persistence only.
+- Use different upload IDs for each client and transition. Require exactly
+  one start per ID at the origin, one interruption for each forced loss
+  and one 11-byte completion for each promotion. Reject any replay.
+  Check zero tracked gateway sockets and zero stored temporary addresses.
+  Probe the old port immediately after stop. Restart with direct disabled
+  and use the same approved watcher key without another invitation.
+
+The ordinary public suite needs no local client checkout. Managed settings,
+physical interfaces, OS sleep, the desktop UI and hosted infrastructure
+are outside this gate.
 
 Run the listener checks independently with
 `cargo test --locked -p tunnel-exit-node --lib connector::on_request::tests`.
