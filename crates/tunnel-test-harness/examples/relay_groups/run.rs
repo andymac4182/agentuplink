@@ -413,6 +413,11 @@ struct Balancers<'a> {
 
 impl Balancers<'_> {
     async fn set(&mut self, relay: usize, up: bool) -> Outcome {
+        if !up {
+            // Use the same clock and ordering as session and service records.
+            // TERM follows at least a second later.
+            self.exits.witness.say(|| json!(["withdrawing", relay]));
+        }
         self.exits.set(relay, up);
         if let Some(public) = &self.public {
             public.set(relay, up);
@@ -1217,6 +1222,42 @@ mod tests {
         stop.cancel();
         assert!(exits.drain(vec![last], drain_deadline()).await);
         assert!(ExitTasks::new(&stop, false).stop.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn rolling_witness_marks_withdrawal_between_service_receipts() {
+        let folder = tempfile::tempdir().expect("private witness folder");
+        let path = folder.path().join("mixed.witness");
+        let witness = Witness::to(path.to_str().expect("test path")).expect("open witness");
+        let mut front = Balancers {
+            exits: Targets::new(vec![([127, 0, 0, 1], 1).into()], vec![1], witness.clone()),
+            public: None,
+            holders: Vec::new(),
+        };
+        witness.served("/before", 0);
+        front.set(0, false).await.expect("withdraw");
+        assert!(!front.exits.is_up(0));
+        witness.served("/after", 0);
+        front.set(0, true).await.expect("restore");
+        witness.finish(drain_deadline()).await.expect("finish");
+        let lines = fs::read_to_string(path).expect("complete file");
+        let events: Vec<_> = lines
+            .lines()
+            .map(|line| {
+                let mut fields: Vec<serde_json::Value> =
+                    serde_json::from_str(line).expect("record");
+                assert!(fields.remove(0).is_number(), "wall time");
+                serde_json::Value::Array(fields)
+            })
+            .collect();
+        assert_eq!(
+            events,
+            [
+                json!(["served", "/before", 0]),
+                json!(["withdrawing", 0]),
+                json!(["served", "/after", 0]),
+            ]
+        );
     }
 
     #[tokio::test(start_paused = true)]

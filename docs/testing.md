@@ -118,7 +118,12 @@ directory. Keep the directory until you have checked relay zero's
 warning filter omits them. Protect the fixture keys and remove the private
 fixture after verification. A `session` line records a connection attempt.
 Require the matching `served` path and verified response for each sampled
-delivery. The harness must finish the witness file inside the same 20-second
+delivery. To establish both directions before the first withdrawal, use
+the `[seconds, "withdrawing", 0]` witness row. Require the session and
+service records before that row and a successful sample completed before
+its wall time. The TERM offset is on the harness's elapsed clock and follows
+the withdrawal. Run `rolling_witness_marks_withdrawal` to check file order.
+The harness must finish the witness file inside the same 20-second
 drain as the traffic and connectors. Failed writes or flushes, lost records
 and a blocked writer fail verification. Run the `witness_` example tests.
 
