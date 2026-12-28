@@ -1,11 +1,9 @@
 """Stage the REDIS-RS-07 standalone crate and reuse the Redis Kani verifier."""
 
 import argparse
-import json
 import os
 from pathlib import Path
 import re
-import runpy
 import subprocess
 import tempfile
 
@@ -13,20 +11,21 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 CLIENT = ROOT / "crates/redis-transport/src"
-REFERENCE = "9947c02e4a897282b049003a264896a639cc9f9e"
+REFERENCE = "53dcdcb5ce72cd821e4f8cc7dafa946850f83907"
+
+
+def reference(name):
+    """Read the reviewed verifier and fixtures from local Git, even after integration."""
+    return subprocess.check_output(
+        ["git", "--no-replace-objects", "show", f"{REFERENCE}:formal/redis/{name}"],
+        cwd=ROOT, env=dict(os.environ, GIT_NO_LAZY_FETCH="1"),
+    )
 
 
 def verifier():
-    """Use the shared runner after integration, or its reviewed local Git object before it."""
     path = HERE.parent / "verify-kani.py"
-    if path.is_file():
-        return runpy.run_path(str(path))
-    source = subprocess.check_output(
-        ["git", "--no-replace-objects", "show", f"{REFERENCE}:formal/redis/verify-kani.py"],
-        cwd=ROOT, env=dict(os.environ, GIT_NO_LAZY_FETCH="1"),
-    )
     scope = {"__name__": "redis_kani", "__file__": str(path)}
-    exec(compile(source, str(path), "exec"), scope)
+    exec(compile(reference(path.name), str(path), "exec"), scope)
     return scope
 
 
@@ -37,23 +36,99 @@ PROOFS = {"budget.rs": "", "scanner.rs": "reply::", "shared.rs": "shared::", "le
 # Fully qualified name -> expected satisfiable covers. Keep the inventory
 # independent of both the source scan and the verifier's exported results.
 COVERS = {
-    "reply::held_open": 2, "reply::integer_cut": 4, "reply::pair": 2, "reply::pipeline": 5,
-    "reply::array": 4, "reply::shapes": 5,
-    "shared::silent": 3, "shared::neighbour": 3,
-    "leased::blocked": 2, "leased::flush": 5, "leased::three": 2, "dispatch": 2,
+    "reply::held_open": 2, "reply::integer_cut": 4, "reply::pair": 2, "reply::pipeline": 6,
+    "reply::array": 6, "reply::shapes": 5, "reply::exhausted_values": 2, "reply::suffix": 6,
+    "reply::bulk_header": 5, "reply::read_cap": 5, "reply::clipped_child": 2,
+    "shared::silent": 4, "shared::neighbour": 3,
+    "leased::blocked": 3, "leased::flush": 5, "leased::three": 2, "dispatch": 2,
 }
+
+SUFFIX_CHECK = """        if owed > 1 {
+            let later = owed - 1;
+            if later > self.bytes / LEAST || later > self.values {
+                return Err(Violation::Limit);
+            }
+        }
+"""
+READ_CAP = "let input = &input[..input.len().min(self.bytes)];"
+
+
+def ignore_debt(prefix, harness="reply::suffix", reason="impossible reply suffix admitted"):
+    """Change just one of the three real exits to whole."""
+    site = prefix + "return self.whole(at, owed);"
+    return harness, "reply.rs", site, site.replace("at, owed", "at, 1"), reason
+
 
 # Each mutation applies to one staged production item, never to a proof.
 # The last field identifies the required failing assertion.
 CONTROLS = {
     "old_whole": (
-        "reply::held_open", "reply.rs",
-        "        if self.bytes == 0 && owed > 1 {\n            return Err(Violation::Limit);\n        }\n",
+        "reply::held_open", "reply.rs", SUFFIX_CHECK,
         "        let _ = owed;\n", "waited for another marker",
     ),
+    "old_values": (
+        "reply::exhausted_values", "reply.rs", SUFFIX_CHECK,
+        "        if self.bytes == 0 && owed > 1 {\n            return Err(Violation::Limit);\n        }\n",
+        "waited after last value slot",
+    ),
+    "fast_exit": ignore_debt(
+        "at += end;\n                        if self.value_ends() {\n                            ",
+        "reply::held_open", "waited for another marker",
+    ),
+    "number_exit": ignore_debt(
+        "if ended {\n                        if self.value_ends() {\n                            ",
+    ),
+    "text_body_exit": ignore_debt("if self.value_ends() {\n                        "),
+    "one_slot": (
+        "reply::suffix", "reply.rs", "later > self.values", "self.values == 0",
+        "impossible reply suffix admitted",
+    ),
+    "one_byte": (
+        "reply::suffix", "reply.rs", "later > self.bytes / LEAST", "self.bytes == 0",
+        "impossible reply suffix admitted",
+    ),
+    "reject_min_bytes": (
+        "reply::suffix", "reply.rs", "later > self.bytes / LEAST", "later >= self.bytes / LEAST",
+        "possible reply suffix rejected",
+    ),
+    "reject_min_slots": (
+        "reply::suffix", "reply.rs", "later > self.values", "later >= self.values",
+        "possible reply suffix rejected",
+    ),
+    "charge_later": (
+        "reply::suffix", "reply.rs", SUFFIX_CHECK,
+        SUFFIX_CHECK.replace("            }\n", "            }\n            self.values -= later;\n"),
+        "suffix charged at admission",
+    ),
+    "reject_prepaid": (
+        "reply::suffix", "reply.rs", "if at >= self.bytes {",
+        "if at >= self.bytes || (self.depth > 0 && owed > 1 && self.values == 0) {",
+        "rejected prepaid prefix",
+    ),
+    "free_children": (
+        "reply::array", "reply.rs", "self.values.checked_sub(count)", "self.values.checked_sub(0)",
+        "wrong value charge",
+    ),
+    "short_trailer": (
+        "reply::bulk_header", "reply.rs", "let overhead = at.checked_add(2)", "let overhead = at.checked_add(1)",
+        "waited for impossible bulk trailer",
+    ),
+    "charge_trailer": (
+        "reply::bulk_header", "reply.rs", "let left = self.fits(value, 1, overhead)?;",
+        "let left = self.fits(value, 1, overhead)?;\n                            self.bytes -= 2;",
+        "bulk trailer charged early",
+    ),
+    "unclipped": (
+        "reply::read_cap", "reply.rs", READ_CAP, "", "read beyond remaining cap",
+    ),
+    "original_cap": (
+        "reply::clipped_child", "reply.rs", READ_CAP, READ_CAP.replace("self.bytes", "self.limits.bytes"),
+        "fast path closed clipped child",
+    ),
     "reject_exact": (
-        "reply::pair", "reply.rs", "self.bytes == 0 && owed > 1",
-        "self.bytes == 0 && owed > 0", "exact final reply refused",
+        "reply::pair", "reply.rs", "if owed > 1 {",
+        "if self.bytes == 0 { return Err(Violation::Limit); }\n        if owed > 1 {",
+        "exact final reply refused",
     ),
     "wait_for_lf": (
         "reply::pair", "reply.rs", "if at >= self.bytes {", "if at > self.bytes {",
@@ -73,6 +148,10 @@ CONTROLS = {
     ),
     "keep_spent": (
         "shared::neighbour", "driver.rs", "self.scanner.renew();", "",
+        "missing renewal at settlement",
+    ),
+    "keep_slots": (
+        "shared::neighbour", "reply.rs", "self.values = self.limits.values;", "",
         "missing renewal at settlement",
     ),
     "early_renewal": (
@@ -161,29 +240,21 @@ def mutate(files, control):
 
 def preflight(files):
     counts = {}
+    locations = {}
     for path, module in PROOFS.items():
         text = files[path]
         headers = re.findall(r"^#\[kani::proof\]\n#\[kani::unwind\([1-9]\d*\)\]\n(fn (\w+)\(\) \{)$",
                              text, re.MULTILINE)
         check(len(headers) == text.count("#[kani::proof]"), f"Missing unwind bound in {path}")
         for header, name in headers:
+            check(module + name not in counts, f"Duplicate harness {module + name}")
             counts[module + name] = item(text, header).count("kani::cover!")
+            locations[module + name] = path
     check(counts == COVERS, f"Proof inventory changed: {counts}")
     for key, (harness, _, _, _, description) in CONTROLS.items():
         check(harness in COVERS, f"Unregistered control {key}")
-        check(any(f'"{description}"' in files[p] for p in PROOFS),
-              f"Missing assertion for {key}")
+        check(f'"{description}"' in files[locations[harness]], f"Missing assertion for {key}")
         mutate(files, key)
-
-
-def check_control(result, negative):
-    """The shared verifier requires the named failure. Also reject a mixed failure."""
-    check(not result["has_refcount_caveat"] and all(
-        op["status"] in ("SUCCESS", "UNREACHABLE") for op in result["unsupported_constructs"]
-    ), "Incomplete control")
-    failures = result["failed_properties"]
-    check(failures and all(f["status"] == "FAILURE" and negative in f["description"] for f in failures),
-          f"Expected only the named assertion: {negative}")
 
 
 def run(files, tools, target, names, timeout, control=None):
@@ -204,10 +275,8 @@ def run(files, tools, target, names, timeout, control=None):
             args.extend(["--harness", name])
         report = work / f"{control or 'positive'}.json"
         expected = {name: COVERS[name] for name in names}
+        # The pinned runner owns both exit-code and strict full-report validation.
         support["run_kani"](target, report, args, expected, negative, timeout_seconds=timeout, env=env)
-        if negative:
-            result, = json.loads(report.read_text())["harnesses"]
-            check_control(result, negative)
 
 
 def main():
@@ -217,21 +286,27 @@ def main():
     mode.add_argument("--tools", type=Path, help="Private directory from the shared pinned install")
     parser.add_argument("--harness", action="append", choices=COVERS)
     parser.add_argument("--negative", action="store_true", help="Also check selected mutations")
+    parser.add_argument("--control", action="append", choices=CONTROLS, default=[],
+                        help="Limit --negative to named mutations of the selected harnesses (repeatable)")
     parser.add_argument("--timeout-seconds", type=int, default=45)
     opts = parser.parse_args()
     names = opts.harness or list(COVERS)
     if len(names) != len(set(names)) or opts.timeout_seconds < 1:
         parser.error("Use distinct harness names and a positive timeout")
-    if opts.static and (opts.harness or opts.negative):
+    if opts.static and (opts.harness or opts.negative or opts.control):
         parser.error("--static always checks the full inventory without running it")
+    controls = [key for key, (name, *_) in CONTROLS.items()
+                if opts.negative and name in names and (not opts.control or key in opts.control)]
+    if opts.control and sorted(opts.control) != sorted(controls):
+        parser.error("Use --negative and select each control once within the chosen harnesses")
+    if opts.negative and not controls:
+        parser.error("No mutation for selected harnesses")
     sources = stage()
     preflight(sources)
     if opts.static:
         print(f"Static staging only: {len(COVERS)} harnesses, {sum(COVERS.values())} declared covers, "
               f"{len(CONTROLS)} mutation sites. No Rust or Kani execution.")
         return
-    controls = [key for key, (name, *_) in CONTROLS.items() if opts.negative and name in names]
-    check(not opts.negative or controls, "No mutation for selected harnesses")
     check("CARGO_TARGET_DIR" in os.environ, "Set CARGO_TARGET_DIR to a dedicated private target")
     target = Path(os.environ["CARGO_TARGET_DIR"]).resolve()
     check(not target.is_relative_to(ROOT) and target.is_dir(), "Use a private target outside the checkout")

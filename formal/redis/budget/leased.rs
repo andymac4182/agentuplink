@@ -48,10 +48,10 @@ struct Lease {
 }
 
 impl Lease {
-    fn new(left: usize, cap: usize, early: &[u8]) -> Self {
-        let mut bytes = Vec::with_capacity(16);
+    fn new(left: usize, cap: usize, values: usize, early: &[u8]) -> Self {
+        let mut bytes = Vec::with_capacity(17);
         bytes.extend_from_slice(b"req");
-        let mut buffered = Vec::with_capacity(16);
+        let mut buffered = Vec::with_capacity(17);
         buffered.extend_from_slice(early);
         Self {
             turn: Turn {
@@ -63,6 +63,7 @@ impl Lease {
             },
             scanner: Scanner::new(ReplyLimits {
                 bytes: cap,
+                values,
                 ..ReplyLimits::default()
             }),
             parcel: Parcel { bytes },
@@ -82,15 +83,23 @@ impl Lease {
 #[kani::proof]
 #[kani::unwind(11)]
 fn blocked() {
-    let third: bool = kani::any();
-    let mut l = Lease::new(2 + usize::from(third), 9, b":123456\r\n");
+    let (which, third): (u8, bool) = kani::any();
+    kani::assume(which < 3);
+    let owed = 2 + usize::from(third);
+    let mut l = match which {
+        0 => Lease::new(owed, 9, owed, b":123456\r\n"),
+        1 => Lease::new(owed, if third { 12 } else { 9 }, owed, b"+PONG\r\n"),
+        _ => Lease::new(owed, 32, owed, b"*1\r\n$-1\r\n"),
+    };
     let result = l.poll(false);
     assert!(
         result == Poll::Ready(Err(Kind::Protocol(Violation::Limit))),
         "write stall hid the reply limit"
     );
-    kani::cover!(!third && !l.turn.flushed, "waiting for second write");
-    kani::cover!(third && !l.turn.flushed, "two more replies due");
+    assert!(!l.turn.flushed && l.turn.at == 0 && l.turn.left == owed);
+    kani::cover!(which == 0 && !third, "no bytes left");
+    kani::cover!(which == 1 && third, "five bytes for two replies");
+    kani::cover!(which == 2 && !third, "silent with no slot left");
 }
 
 #[kani::proof]
@@ -100,10 +109,11 @@ fn flush() {
     let cut: u8 = kani::any();
     kani::assume(cut <= 9);
     let cut = usize::from(cut);
-    let mut l = Lease::new(2, 9, &WIRE[..cut]);
+    let mut l = Lease::new(2, 9, 2, &WIRE[..cut]);
     let left = 2 - usize::from(cut >= 4) - usize::from(cut == 9);
+    let credit = (9 - cut, 2 - usize::from(cut > 0) - usize::from(cut > 4));
     assert!(l.poll(false).is_pending());
-    assert!(l.turn.at == cut && l.turn.left == left && l.scanner.remaining() == 9 - cut);
+    assert!(l.turn.at == cut && l.turn.left == left && l.scanner.credit() == credit);
     let flushed = l.poll(true);
     let expected = if cut == 9 {
         Poll::Ready(Ok(()))
@@ -114,7 +124,7 @@ fn flush() {
         flushed == expected
             && l.turn.at == cut
             && l.turn.left == left
-            && l.scanner.remaining() == 9 - cut,
+            && l.scanner.credit() == credit,
         "early bytes charged twice"
     );
     assert!(l.turn.flushed && l.turn.early.is_empty() && l.parcel.bytes.as_slice() == &WIRE[..cut]);
@@ -122,7 +132,7 @@ fn flush() {
         l.parcel.bytes.extend_from_slice(&WIRE[cut..]);
         assert!(l.poll(true) == Poll::Ready(Ok(())));
     }
-    assert!(l.turn.at == 9 && l.turn.left == 0 && l.scanner.remaining() == 0);
+    assert!(l.turn.at == 9 && l.turn.left == 0 && l.scanner.credit() == (0, 0));
     assert!(l.parcel.bytes.as_slice() == WIRE);
     kani::cover!(cut == 0, "post-flush only");
     kani::cover!(cut == 3, "before first LF");
@@ -131,28 +141,32 @@ fn flush() {
     kani::cover!(cut == 9, "all replies early");
 }
 
-// One nested child has arrived. The next chunk ends both the outer array
-// and the second top-level reply, leaving exactly one debt on success.
+// Both caps admit the two minimum replies after the array. A four-byte
+// second reply leaves only two bytes for the third in the smaller case.
 #[kani::proof]
 #[kani::unwind(11)]
 fn three() {
     let fits: bool = kani::any();
-    let cap = if fits { 16 } else { 13 };
-    let mut l = Lease::new(3, cap, b"*2\r\n+\r\n");
+    let cap = if fits { 17 } else { 16 };
+    let mut l = Lease::new(3, cap, 5, b"*2\r\n+\r\n");
     assert!(l.poll(false).is_pending());
-    assert!(l.turn.left == 3 && l.turn.at == 7 && l.scanner.remaining() == cap - 7);
-    l.turn.early.extend_from_slice(b"+\r\n+\r\n");
+    assert!(l.turn.left == 3 && l.turn.at == 7 && l.scanner.credit() == (cap - 7, 2));
+    l.turn.early.extend_from_slice(b"+\r\n");
+    assert!(l.poll(false).is_pending());
+    assert!(l.turn.left == 2 && l.turn.at == 10 && l.scanner.credit() == (cap - 10, 2));
+    l.turn.early.extend_from_slice(b"+X\r\n");
     let second = l.poll(false);
     if fits {
         assert!(second.is_pending());
-        assert!(l.turn.left == 1 && l.turn.at == 13 && l.scanner.remaining() == 3);
+        assert!(l.turn.left == 1 && l.turn.at == 14 && l.scanner.credit() == (3, 1));
         assert!(l.poll(true).is_pending());
         l.parcel.bytes.extend_from_slice(b"+\r\n");
         assert!(l.poll(true) == Poll::Ready(Ok(())));
-        assert!(l.turn.left == 0 && l.turn.at == 16 && l.scanner.remaining() == 0);
+        assert!(l.turn.left == 0 && l.turn.at == 17 && l.scanner.credit() == (0, 0));
     } else {
         assert!(second == Poll::Ready(Err(Kind::Protocol(Violation::Limit))));
+        assert!(l.turn.at == 10 && l.turn.left == 2 && l.scanner.credit() == (2, 1));
     }
     kani::cover!(fits, "third reply exactly fits");
-    kani::cover!(!fits, "second reply spends last byte");
+    kani::cover!(!fits, "second reply leaves too few bytes");
 }
