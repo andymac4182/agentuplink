@@ -172,6 +172,65 @@ fn few(connections: usize) -> LeaseConfig {
     }
 }
 
+struct Count(AtomicBool);
+
+impl Wake for Count {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn losing_the_lease_owner_releases_the_only_waiter_without_a_timeout() {
+    use std::{pin::pin, task::Poll};
+
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+    };
+    let owner = runtime();
+    let servers = Servers::new(4096);
+    let leases = {
+        let _entered = owner.enter();
+        servers.leases(LeaseConfig {
+            waiting: 1,
+            ..few(1)
+        })
+    };
+    let caller = runtime();
+    let _entered = caller.enter();
+    let count = Arc::new(Count(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&count));
+    let mut cx = Context::from_waker(&waker);
+    let deadline = soon();
+    let mut first = pin!(leases.lease(deadline));
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    let Poll::Ready(Err(full)) = pin!(leases.lease(deadline)).poll(&mut cx) else {
+        panic!("the single waiting slot should be taken");
+    };
+    assert!(matches!(full.kind(), Kind::Refused(_)));
+    assert!(!count.0.load(Ordering::SeqCst));
+    drop(owner);
+    assert!(count.0.load(Ordering::SeqCst));
+    for result in [
+        first.poll(&mut cx),
+        pin!(leases.lease(deadline)).poll(&mut cx),
+    ] {
+        let Poll::Ready(Err(error)) = result else {
+            panic!("lease should fail immediately");
+        };
+        assert_eq!(
+            (error.kind(), error.stage(), error.sent()),
+            (&Kind::Closed, Stage::Lease, Sent::No)
+        );
+    }
+    assert_eq!(servers.made(), 0);
+    assert!(Instant::now() < deadline);
+}
+
 #[tokio::test(start_paused = true)]
 async fn one_connection_serves_one_after_the_other_in_their_order() {
     let servers = Servers::new(4096);
@@ -218,12 +277,6 @@ async fn an_answer_too_many_is_seen_at_the_end_of_a_turn_too() {
 /// Whoever leaves the line takes the way to wake it along at once.
 #[tokio::test(start_paused = true)]
 async fn a_caller_that_leaves_the_line_is_not_remembered() {
-    struct Count(AtomicBool);
-    impl Wake for Count {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
     let leases = Servers::new(4096).leases(few(1));
     let mine = leases.lease(soon()).await.unwrap();
     let count = Arc::new(Count(AtomicBool::new(false)));
@@ -248,18 +301,20 @@ async fn only_a_connection_with_nothing_open_goes_to_the_next() {
         (&[&["BLPOP k 1"]], true),
         (&[&["WATCH k"]], false),
         (&[&["WATCH k"], &["UNWATCH"]], true),
+        // This server answers EXEC with a status, which cannot establish
+        // that MULTI ended. The transaction schedules replay real shapes.
         (
             &[&["WATCH k"], &["GET k"], &["MULTI", "SET k v", "EXEC"]],
-            true,
+            false,
         ),
-        (&[&["watch k"], &["multi"], &["exec"]], true),
+        (&[&["watch k"], &["multi"], &["exec"]], false),
         (&[&["MULTI"]], false),
         (&[&["MULTI"], &["SET k v"]], false),
         (&[&["MULTI"], &["DISCARD"]], true),
         // Inside a transaction it is only queued.
         (&[&["WATCH k"], &["MULTI", "UNWATCH"]], false),
         (&[&["MULTI", "EXEC", "WATCH k"]], false),
-        (&[&["MULTI", "EXEC", "MULTI", "EXEC"]], true),
+        (&[&["MULTI", "EXEC", "MULTI", "EXEC"]], false),
     ] {
         let servers = Servers::new(4096);
         let leases = servers.leases(few(1));

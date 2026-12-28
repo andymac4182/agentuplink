@@ -1,0 +1,165 @@
+"""Serial fixture review, separate from the two source-credit audits."""
+import argparse
+import os
+import re
+import signal
+
+import audit
+from inventory import require
+
+
+def fixture(module, names):
+    return {f"{module}::{name}" for name in names}
+
+
+# Keep an explicit allowlist as well as checking the binary's ignored flags.
+# Neither a new test nor an accidentally removed ignore may start a server.
+SCRIPTED = set("""
+    commands::shared_expire_and_single_error group::crossslot_error group::hundred_reads
+    runtime::abandoned_watchdog runtime::batch_bound runtime::batch_byte_boundary
+    runtime::big_duplex runtime::byte_status runtime::cancelled_rejection
+    runtime::configured_batches runtime::cut_write runtime::drop_during_drain
+    runtime::dropped_handles runtime::final_handle_watchdog runtime::group_bound
+    runtime::oversized_group runtime::split_timeout runtime::unanswered runtime::unsupported_modes
+    scripts::packed setup::auth_answers setup::guarded_login setup::stalled_setup
+    transaction::cancellation::retained_pool types::integer_projection types::retained
+    wire::absent_codes wire::aggregate_boundaries wire::alignment::empty_array_depth
+    wire::alignment::malformed_after_dispatch wire::alignment::nested_loading
+    wire::alignment::nested_loading_at_eof wire::completed_error_once
+    wire::drain::heterogeneous wire::drain::reuse wire::error_boundaries
+    wire::error_codes_are_answers wire::every_chunk_and_mixed_errors
+    wire::generated_round_trips wire::incomplete_at_cap wire::incomplete_bulk_at_eof
+    wire::length_forms wire::long_line_limit wire::malformed_element_is_terminal
+    wire::nested_error_and_nulls wire::numeric_line_limit wire::packed_arguments
+    wire::padded_integer_budget wire::padded_lengths wire::pipeline_at_cap
+    wire::refuses_resp3 wire::signed_integers wire::truncated_or_clean_end wire::wide_arrays
+""".split()) | fixture("server::disposable", audit.OFFLINE_FIXTURE)
+
+SCRIPTED_TRANSPORT = {
+    "bloom::untyped", "search::vector::distinct_schemas", "setup::urls",
+    "streams::claims::legacy", "streams::retention::status_shapes",
+}
+CONTRACT_LIVE = {
+    "server::occupied_port", "server::replacement", "setup::acl_login", "setup::database",
+    "setup::removed_user", "transaction::read_only", "runtime::closed", "runtime::drop_blocked_lease",
+    "server::disposable::forced_owner_exit_cleans_up_redis",
+    "server::disposable::teardown_reports_a_deadline_and_a_missing_directory",
+}
+REAL_LIVE = {
+    "occupied_plain_port_is_never_probed", "occupied_tls_port_is_never_probed",
+    "replacement_before_login_or_reconnect_gets_no_connection",
+    "tls_first_dial_and_reconnect_avoid_a_replacement_listener",
+    "loss_during_dial_prevents_tls_and_login_bytes",
+    "disposable::teardown_reports_a_deadline_and_a_missing_directory",
+}
+TWIN_LIVE = fixture("disposable", audit.LIVE_FIXTURE) | {
+    "saturated_lane_matches_binary_echoes_and_orders_pipeline_rejections",
+    "script_projection_and_wait_use_the_leased_connection",
+}
+
+
+def contracts(mode):
+    for transport in (False, True):
+        options = ["--manifest-path", str(audit.MANIFEST)]
+        if transport:
+            options += ["--features", "transport"]
+        if mode == "offline":
+            names = SCRIPTED | (SCRIPTED_TRANSPORT if transport else {"runtime::excluded_verbs"})
+        elif mode == "live":
+            names = CONTRACT_LIVE | ({"acl::info", "setup::roles"} if transport else set())
+        else:
+            names = None
+        audit.suite([*options, "--features", "upstream", "--test", "upstream"], {"upstream"},
+                    mode=mode, selected=None if names is None else {"upstream": names})
+        if mode == "offline":
+            audit.probes(audit.cargo("run", *options))
+
+
+def twin_doctests():
+    docs = ["cargo", "test", "--locked", "--offline", "-j", "1", "-p", "redis-twin", "--doc", "--"]
+    examples = audit.listed(docs)
+    require(len(examples) == 2, "unexpected Twin doctest inventory")
+    # Rustdoc can split a spaced --exact name and select zero tests. Check
+    # both line suffixes against the complete listing before running either.
+    filters = {}
+    for name in sorted(examples):
+        match = re.search(r"\(line ([0-9]+\))$", name)
+        require(match and sum(match[1] in other for other in examples) == 1,
+                f"missing or ambiguous Twin doctest filter for {name}")
+        filters[name] = match[1]
+    for name, token in filters.items():
+        audit.run_case(docs, name, token)
+
+
+def offline():
+    # Unit tests and the three stream-only binaries run in full. Each
+    # executable with a fixture must match its entire scripted roster.
+    regular = fixture("disposable", audit.OFFLINE_FIXTURE)
+    audit.suite(["-p", "redis-transport"], audit.TRANSPORT, mode="offline", selected={
+        "redis_transport": None, "connect": None, "lease": None, "shared": None,
+        "real": regular | {audit.TLS_GUARD},
+        "upstream_tls": fixture("tls_disposable", audit.OFFLINE_FIXTURE),
+    })
+    audit.suite(["-p", "redis-twin"], audit.TWIN, mode="offline", selected={
+        "redis_twin": None,
+        "redis": regular | {"coalesced_tail_is_processed_without_a_follow_up_read"},
+    })
+    twin_doctests()
+    contracts("offline")
+    repeat_offline()
+
+
+def repeat_offline():
+    repeat = {"disposable::stalled_close_defers_reaping", "disposable::simulated_owner_exits_on_parent_eof",
+              "disposable::owner_exit_precedes_readiness_error", audit.TLS_GUARD}
+    program = audit.binaries(["-p", "redis-transport", "--test", "real"], {"real"})["real"]
+    names, ignored = audit.roster("real", program)
+    require(repeat <= names - ignored, "missing or ignored offline repeat")
+    for _ in range(3):
+        audit.run_cases(program, repeat)
+
+
+def live():
+    contracts("live")
+    audit.suite(["-p", "redis-transport", "--test", "real", "--test", "upstream_tls"],
+                {"real", "upstream_tls"}, mode="live", selected={
+                    "real": REAL_LIVE,
+                    "upstream_tls": {"certificate_user_and_fallback",
+                                     "tls_disposable::forced_owner_exit_cleans_up_redis"},
+                })
+    audit.suite(["-p", "redis-twin", "--test", "redis"], {"redis"},
+                mode="live", selected={"redis": TWIN_LIVE})
+
+
+def repeat_live():
+    # Historical two-crate fault repeats. Keep these out of the short trial.
+    shared = fixture("disposable", audit.LIVE_FIXTURE)
+    real = REAL_LIVE | shared | {
+        "another_live_redis_cannot_supply_the_first_run_id", "a_user_a_password_and_a_run_are_checked",
+        "transactions_blocking_reads_and_replicas_work_on_leased_connections",
+    }
+    for _ in range(3):
+        audit.suite(["-p", "redis-transport", "--test", "real"], {"real"},
+                    mode="live", selected={"real": real})
+        audit.suite(["-p", "redis-twin", "--test", "redis"], {"redis"},
+                    mode="live", selected={"redis": shared})
+
+
+def unseeded_live():
+    # Standalone module checks when neither pinned archive is in use.
+    contracts("full")
+    audit.suite(["-p", "redis-transport"], audit.TRANSPORT, mode="full")
+
+
+if __name__ == "__main__":
+    stages = {"doctests": twin_doctests, "offline": offline, "live": live, "repeat-live": repeat_live,
+              "unseeded-live": unseeded_live}
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=stages)
+    args = parser.parse_args()
+    require(os.name == "posix", "review plan requires Unix exit status checks")
+    signal.signal(signal.SIGTERM, audit.interrupted)
+    signal.signal(signal.SIGHUP, audit.interrupted)
+    audit.clean_target()
+    stages[args.stage]()
+    audit.clean_target()
