@@ -1004,22 +1004,54 @@ then a cold start that commits C before pinned peers restart. The older-copy
 test also requires a confirmation above the staged version and an unchanged
 binding and transition through the refusal probes.
 
-For fast rebind, the old authority must keep issuing checkpoints against
-its fixed confirmation during staging, then exit with code 1 and an exact
-run or publication refusal. Check the approved run, both counters and the
-binding even on premature exit. An authority state failure always fails
-the case. The harness reports the [state worker fields](authority.md#diagnose-a-failed-authority-write),
+For fast rebind, take a passive authority checkpoint baseline immediately
+after checking the staged transition and the unchanged run binding. After
+the eight-second watch, require at least one relay to have persisted a
+checkpoint above that baseline. All three saved versions must be within the authority's
+subsequent high water. The confirmation must stay fixed. Check the approved
+run, counters and binding even on premature exit. Require exit code 1 with
+one exact run or publication refusal. An authority state failure always
+fails the case. The harness reports the [state worker fields](authority.md#diagnose-a-failed-authority-write),
 publication counts, status before signalling, final code or signal and
-whether a kill was necessary. Authority and relay writers use distinct
-private directories on the same local filesystem. Their deadlines apply
-unchanged.
+whether a kill was necessary. A requested shutdown requires a successful
+SIGINT to a running child followed by a clean exit. An exit visible before
+or immediately after signalling fails the check because the order is uncertain.
 
 With the old Redis still reachable after an incorrect declaration, the
-first new-owner echo starts a continuous check. Every paired sample must
-refuse the old owner and return the exact new-owner echo for at least 40 s
-and through adoption of two further confirmed rounds. Both Redis processes
-and both TLS paths stay up through explicit authority shutdown. These
-samples cannot establish external fencing or continuity of open streams.
+first exact new-owner echo starts a continuous check. From that pair onward,
+require HTTP 503 with `CLUSTER_UNREADY` and `execution=not_dispatched` from
+the old side and HTTP 200 with the exact echo from the new side. Connection
+errors, timeouts and malformed replies fail. A pre-takeover peer failure with
+unknown execution proves neither service nor refusal before dispatch.
+Sample passive publication and relay state every 100 ms independently of
+in-flight calls. Allow 25 s per adoption from the first echo and then the
+first adoption. Require a final pair sent after two more adopted publications
+and at least 40 s of observation. Keep the eight-second exchange and
+150-second split bounds. Both Redis processes and both TLS paths stay up
+through explicit authority shutdown. These samples cannot establish external
+fencing or continuity of open streams.
+
+For a matched local comparison, keep the same test, authority, relay and
+Redis executables and record their hashes. Run serially, saving each result
+even if another run failed. Leave `TUNNEL_RESTART_STATE_LAYOUT` unset outside
+the comparison. Ordinary runs keep the original per-relay directories.
+Explicit `shared` puts the three version files beside the authority state.
+Explicit `separate` gives each the same filename under its own private
+directory. Both use the same disk. Only the group test fixture reads the
+setting. An invalid value fails setup.
+
+```sh
+cargo test --locked -p tunnel-test-harness --test m6_online_authority -- restart_checks::tests:: authority_exit::tests:: --test-threads=1
+TUNNEL_RESTART_STATE_LAYOUT=shared cargo test --locked -p tunnel-test-harness --test m6_online_authority -- --include-ignored --exact restart::a_fast_rebind_does_not_reuse_the_old_authoritys_confirmation restart::two_live_redis_and_a_wrong_word_end_the_old_owner --test-threads=1 --show-output
+TUNNEL_RESTART_STATE_LAYOUT=separate cargo test --locked -p tunnel-test-harness --test m6_online_authority -- --include-ignored --exact restart::a_fast_rebind_does_not_reuse_the_old_authoritys_confirmation restart::two_live_redis_and_a_wrong_word_end_the_old_owner --test-threads=1 --show-output
+```
+
+Expect ten unit controls and two process results per layout. Repeat the
+matched cases in reverse layout order. Keep failures visible and compare the
+worker cause, file and parent sync times and scheduling delays when present.
+Never infer a disk stall from an unavailable relay or a missing timing field.
+Passing pairs cannot attribute an earlier failure. Keep the one-second
+authority watchdog and two-second relay save limit unchanged.
 
 The locked affected-crate run below also tests exit classification, a
 granted checkpoint delayed beyond the one-second watchdog and an HTTP

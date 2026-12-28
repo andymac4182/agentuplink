@@ -8,7 +8,6 @@ use std::{
     env, fs,
     io::Read,
     net::SocketAddr,
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -61,6 +60,8 @@ mod publication_observer;
 mod recovery;
 #[path = "m6_online_authority/restart.rs"]
 mod restart;
+#[path = "m6_online_authority/restart_checks.rs"]
+mod restart_checks;
 use authority_fault_proxy::FaultProxy;
 use common::{
     FixtureFiles, ProcessConfigFixture, RedisTlsProxy, built_binary_path, free_tcp_addr, jwks_json,
@@ -68,6 +69,7 @@ use common::{
     wait_for_ready,
 };
 use publication_observer::{AdoptionTarget, Observation as PublicationObservation};
+use restart_checks::StateLayout;
 
 type GateResult<T = ()> = Result<T, &'static str>;
 const IO_BOUND: Duration = Duration::from_secs(2);
@@ -189,6 +191,27 @@ impl Fixture {
         password: &str,
         redis_run: String,
         catalog: &RedisCatalog,
+    ) -> GateResult<Self> {
+        Self::create_with_layout(
+            upstream,
+            namespace,
+            username,
+            password,
+            redis_run,
+            catalog,
+            StateLayout::Default,
+        )
+        .await
+    }
+
+    async fn create_with_layout(
+        upstream: SocketAddr,
+        namespace: &str,
+        username: &str,
+        password: &str,
+        redis_run: String,
+        catalog: &RedisCatalog,
+        layout: StateLayout,
     ) -> GateResult<Self> {
         let authority_binary = authority_binary()?;
         let relay_binary =
@@ -370,14 +393,7 @@ impl Fixture {
                     node.peer_certificate.private_key_pem.as_bytes(),
                 )
                 .map_err(|_| "peer key file")?;
-            // Keep the relay renames out of the directory the authority
-            // syncs for each checkpoint. The underlying disk is still shared.
-            let directory = state.with_file_name(format!("{}-state", node.node_id));
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&directory)
-                .map_err(|_| "create private relay state directory")?;
-            let relay_state = directory.join("versions.json");
+            let relay_state = layout.relay_path(&state, &node.node_id)?;
             let consumer = node.addresses.tcp;
             let device = free_tcp_addr();
             let config = ProcessConfigFixture {
@@ -1001,6 +1017,30 @@ impl Fixture {
         token: &str,
         denied: bool,
     ) -> GateResult {
+        self.exchange_at(relay, phase, token, |status, body, expected| {
+            if denied {
+                require(
+                    matches!(status, 403 | 404) && body != expected,
+                    "revoked grant did not produce an authorization denial",
+                )
+            } else {
+                require(status == 200, "non-owner public canary was refused")?;
+                require(
+                    body == expected,
+                    "non-owner public canary differed from exact binary request and device prefix",
+                )
+            }
+        })
+        .await
+    }
+
+    async fn exchange_at<T>(
+        &self,
+        relay: usize,
+        phase: &'static str,
+        token: &str,
+        check: impl FnOnce(u16, &[u8], &[u8]) -> GateResult<T>,
+    ) -> GateResult<T> {
         let started = Instant::now();
         let mut observed = canary_diagnostics::Observation::default();
         observed.stage = "tls_setup";
@@ -1042,7 +1082,9 @@ impl Fixture {
                     .await
                     .map_err(|_| "canary HTTP handshake")?;
             let task = EchoTask(Some(tokio::spawn(async move {
-                let _ = connection.await;
+                connection
+                    .await
+                    .map_err(|_| "canary HTTP connection failed")
             })));
             let result = async {
                 observed.stage = "request_build";
@@ -1072,30 +1114,24 @@ impl Fixture {
                     .map_err(|_| "bounded canary response body")?
                     .to_bytes();
                 observed.stage = "response_assert";
-                if (denied && (!matches!(status, 403 | 404) || body.as_ref() == expected))
-                    || (!denied && (status != 200 || body.as_ref() != expected))
-                {
+                let result = check(status, &body, &expected);
+                if result.is_err() {
                     observed.response(&body);
                 }
-                if denied {
-                    require(
-                        matches!(status, 403 | 404) && body.as_ref() != expected,
-                        "revoked grant did not produce an authorization denial",
-                    )
-                } else {
-                    require(status == 200, "non-owner public canary was refused")?;
-                    require(
-                        body.as_ref() == expected,
-                        "non-owner public canary differed from exact binary request and device prefix",
-                    )
-                }
+                result
             }
             .await;
             if result.is_ok() {
                 observed.stage = "connection_cleanup";
             }
-            let cleanup = task.shutdown().await;
-            result.and(cleanup)
+            match (result, task.shutdown().await) {
+                (Ok(response), Ok(())) => Ok(response),
+                (Err(reason), Ok(())) | (Ok(_), Err(reason)) => Err(reason),
+                (Err(reason), Err(cleanup)) => {
+                    eprintln!("canary cleanup failed: phase={phase} cause={cleanup}");
+                    Err(reason)
+                }
+            }
         };
         let result = timeout(EXCHANGE_BOUND, exchange)
             .await
@@ -1189,7 +1225,7 @@ impl Fixture {
     }
 }
 
-struct EchoTask(Option<tokio::task::JoinHandle<()>>);
+struct EchoTask(Option<tokio::task::JoinHandle<GateResult>>);
 
 impl EchoTask {
     async fn shutdown(mut self) -> GateResult {
@@ -1198,7 +1234,7 @@ impl EchoTask {
         };
         task.abort();
         match timeout(IO_BOUND, task).await {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(result)) => result,
             Ok(Err(error)) if error.is_cancelled() => Ok(()),
             _ => Err("canary connection task did not join"),
         }

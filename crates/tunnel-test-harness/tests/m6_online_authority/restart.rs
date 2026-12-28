@@ -6,6 +6,9 @@
 //! ended here: `TUNNEL_REDIS_SERVER_BIN`, or the one on the path.
 
 use super::*;
+use restart_checks::{
+    Event, SAMPLE_INTERVAL, SplitReply, SplitRounds, observe_pair, staged_checkpoint_progress,
+};
 use std::process::{Child, Command, Stdio};
 
 const ALLOW_RESTART: &str = "--allow-group-redis-restart";
@@ -179,6 +182,8 @@ fn operate(binary: &Path, arguments: &[&str]) -> GateResult<(bool, String)> {
 
 impl Group {
     async fn start(mode: StartMode) -> GateResult<Self> {
+        let layout = StateLayout::select(env::var_os("TUNNEL_RESTART_STATE_LAYOUT").as_deref())?;
+        eprintln!("restart_state_layout={layout:?}");
         let suffix = Uuid::new_v4().simple().to_string();
         let namespace = format!("test-group-restart-{suffix}");
         let username = format!("publisher-{suffix}");
@@ -193,15 +198,30 @@ impl Group {
             .activate_deployment_incarnation()
             .await
             .map_err(|_| "activate the fixture incarnation")?;
-        let mut fixture = Fixture::create(
+        let mut fixture = Fixture::create_with_layout(
             redis.address,
             &namespace,
             &username,
             &password,
             catalog.bound_redis_run_id(),
             &catalog,
+            layout,
         )
         .await?;
+        if let Err(start) = Self::start_members(&mut fixture, mode).await {
+            let cleanup = fixture.cleanup().await;
+            eprintln!("restart startup failed: stage={start} cleanup={cleanup:?}");
+            return Err(start);
+        }
+        Ok(Self {
+            fixture,
+            redis,
+            split: None,
+            catalog,
+        })
+    }
+
+    async fn start_members(fixture: &mut Fixture, mode: StartMode) -> GateResult {
         fixture.start_authority().await?;
         let client = fixture.client(&fixture.relays[0].identity)?;
         fixture.wait_checkpoint(&client).await?;
@@ -230,13 +250,7 @@ impl Group {
             }
         }
         fixture.connect_device().await?;
-        fixture.canary("before-the-restart").await?;
-        Ok(Self {
-            fixture,
-            redis,
-            split: None,
-            catalog,
-        })
+        fixture.canary("before-the-restart").await
     }
 
     fn config(&self) -> String {
@@ -469,8 +483,10 @@ where
         Ok(())
     };
     drop((catalog, redis));
-    outcome.expect("the scenario");
-    ended.and(cleanup).and(other_way).expect("end the group");
+    assert!(
+        outcome.is_ok() && ended.is_ok() && cleanup.is_ok() && other_way.is_ok(),
+        "scenario={outcome:?} relays={ended:?} cleanup={cleanup:?} alternate={other_way:?}",
+    );
 }
 
 /// Every relay ends by itself when it is asked to. One that could not release
@@ -480,12 +496,16 @@ async fn end_relays(fixture: &mut Fixture) -> GateResult {
     fixture.stop_device().await?;
     let mut outcome = Ok(());
     for mut relay in fixture.relay_processes.drain(..) {
-        let _ = relay.request_stop().await;
+        let request = relay.request_stop().await;
         let status = wait_for_exit(&mut relay, PROCESS_BOUND).await;
         let text = String::from_utf8_lossy(&relay.stderr()).into_owned();
-        let _ = relay.shutdown(PROCESS_BOUND).await;
+        let reaped = relay.shutdown(PROCESS_BOUND).await;
         let expected = text.contains("left an owner release unsettled");
-        if !status.is_ok_and(|status| status.success() || (expected && status.code() == Some(1))) {
+        if request.is_err()
+            || reaped.is_err()
+            || !status
+                .is_ok_and(|status| status.success() || (expected && status.code() == Some(1)))
+        {
             outcome = Err("a relay did not end well");
         }
     }
@@ -705,18 +725,43 @@ scenario!(
         let (done, said) = group.rebind(&DECLARED)?;
         require(done && said.contains(&next), "early rebind failed")?;
         let pending = group.transition(&mut admin).await?;
+        let prefix = format!("group:{}:{next}:", group.fixture.redis_run);
         require(
-            pending.0 == group.fixture.redis_run
-                && pending.1.as_deref().is_some_and(|marker| {
-                    marker.starts_with(&format!("group:{}:{next}:", group.fixture.redis_run))
-                }),
+            next != group.fixture.redis_run
+                && pending.0 == group.fixture.redis_run
+                && pending
+                    .1
+                    .as_deref()
+                    .and_then(|marker| marker.strip_prefix(&prefix))
+                    .is_some_and(|floor| {
+                        floor.parse::<u64>().is_ok_and(|value| {
+                            (version..u64::MAX).contains(&value) && value.to_string() == floor
+                        })
+                    }),
             "early rebind did not leave the original run pinned",
         )?;
+        // A checkpoint issued during the restart or command cannot prove
+        // that any relay still fetched one while the transition was pending.
+        let staged = group.fixture.publication(Some(&before))?;
         group
             .stays_out("relay-command-only", Duration::from_secs(8))
             .await?;
         group.all_unready().await?;
-        let during = group.fixture.publication(Some(&before));
+        // The relay saves the verified checkpoint before its Redis read.
+        // Sample those durable fences before sampling the allocator again.
+        let checkpoints = group
+            .fixture
+            .relays
+            .iter()
+            .map(|relay| {
+                group
+                    .fixture
+                    .relay_version(relay)?
+                    .checkpoint_version
+                    .ok_or("missing relay checkpoint during staging")
+            })
+            .collect::<GateResult<Vec<_>>>();
+        let during = group.fixture.publication(Some(&staged));
         let exit = group.authority_ends().await;
         // Check approval and both monotonic counters even on a premature
         // exit. The old authority may spend a reservation on the dead
@@ -731,18 +776,21 @@ scenario!(
                 && group.transition(&mut admin).await? == pending,
             "the unapproved run advanced confirmation or changed the staged binding",
         )?;
+        let checkpoints = checkpoints?;
         eprintln!(
-            "fast rebind: membership {} -> {}, checkpoint {} -> {} -> {}, confirmation {version}",
+            "fast rebind: membership {} -> {}, checkpoint {} -> staged {} -> {} -> {}, relays {checkpoints:?}, confirmation {version}",
             before.membership_high_water,
             after.membership_high_water,
             before.checkpoint_high_water,
+            staged.checkpoint_high_water,
             during.checkpoint_high_water,
             after.checkpoint_high_water,
         );
         exit?;
-        require(
-            during.checkpoint_high_water > before.checkpoint_high_water,
-            "no checkpoint was issued from the previous confirmation during staging",
+        staged_checkpoint_progress(
+            staged.checkpoint_high_water,
+            &checkpoints,
+            during.checkpoint_high_water,
         )?;
         require(
             group.approve(&next, &DECLARED)?.0,
@@ -1138,25 +1186,51 @@ impl Group {
                 self.fixture.relay_processes.push(process);
                 return ready.map_err(|_| "the replacement relay did not become ready");
             }
-            let _ = process.shutdown(PROCESS_BOUND).await;
+            process
+                .shutdown(PROCESS_BOUND)
+                .await
+                .map_err(|_| "reap unready replacement relay")?;
             sleep(Duration::from_secs(1)).await;
         }
     }
 }
 
 /// A second session of the device of the test, at the second relay.
-async fn second_session(fixture: &Fixture, relay: usize) -> Option<ConnectionHandle> {
+async fn second_session(fixture: &Fixture, relay: usize) -> GateResult<Option<ConnectionHandle>> {
+    use tunnel_exit_node::ClientError;
     let mut config = fixture.client_config.clone();
     config.relay_url = control_url(&fixture.relays[relay]);
-    let connected = timeout(PROCESS_BOUND, connect(ConnectOptions::new(config))).await;
-    let mut session = connected.ok()?.ok()?;
-    match timeout(PROCESS_BOUND, session.wait_ready()).await {
-        Ok(Ok(_)) => Some(session),
-        _ => {
-            let _ = timeout(PROCESS_BOUND, session.stop()).await;
-            None
-        }
+    let mut session = match timeout(PROCESS_BOUND, connect(ConnectOptions::new(config)))
+        .await
+        .map_err(|_| "second device connection deadline")?
+    {
+        Ok(session) => session,
+        // Before takeover the copy can refuse the upgrade or still have
+        // the old owner's lease. Neither outcome proves a canary refusal.
+        Err(
+            ClientError::OwnerBusy
+            | ClientError::Transport { .. }
+            | ClientError::RetryAfter { status: 503, .. },
+        ) => return Ok(None),
+        Err(error) => return Err(error.code()),
+    };
+    // connect has already negotiated DATA_READY. Losing the session here
+    // cannot be treated like a refusal to establish it.
+    if !matches!(
+        timeout(PROCESS_BOUND, session.wait_ready()).await,
+        Ok(Ok(_))
+    ) {
+        stop_second(&session).await?;
+        return Err("second device lost readiness");
     }
+    Ok(Some(session))
+}
+
+async fn stop_second(session: &ConnectionHandle) -> GateResult {
+    timeout(PROCESS_BOUND, session.stop())
+        .await
+        .map_err(|_| "second device stop deadline")?
+        .map_err(|_| "stop second device")
 }
 
 fn control_url(relay: &Relay) -> String {
@@ -1246,8 +1320,8 @@ scenario!(
             if group.call(2, "old-relay").await.is_ok() {
                 served = split.elapsed();
             }
-            if let Some(session) = second_session(&group.fixture, 1).await {
-                let _ = session.stop().await;
+            if let Some(session) = second_session(&group.fixture, 1).await? {
+                stop_second(&session).await?;
                 return Err("a relay on the copy took a device without the commands");
             }
             sleep(Duration::from_millis(250)).await;
@@ -1290,16 +1364,18 @@ scenario!(two_live_redis_and_a_wrong_word_end_the_old_owner, |group| {
     let mut session = None;
     let service = group.watch_split(split, &mut session).await;
     let disconnected = if let Some(session) = session {
-        timeout(PROCESS_BOUND, session.stop())
-            .await
-            .map_err(|_| "second device stop deadline")
-            .and_then(|result| result.map_err(|_| "stop second device"))
+        stop_second(&session).await
     } else {
         Ok(())
     };
     // Reap and diagnose the replacement while Redis B and both TLS paths
     // are still live, even if a service or publication assertion failed.
     let stopped = group.fixture.stop_authority().await;
+    if service.is_err() || disconnected.is_err() || stopped.is_err() {
+        eprintln!(
+            "split failure: service={service:?} device={disconnected:?} authority={stopped:?}"
+        );
+    }
     service.and(disconnected).and(stopped)?;
     // Dropping the copy before shutdown used to make a clean stop depend
     // on the publication timer. Both real runs must still answer here.
@@ -1333,81 +1409,78 @@ impl Group {
         split: Instant,
         session: &mut Option<ConnectionHandle>,
     ) -> GateResult {
-        const SPLIT_BOUND: Duration = Duration::from_secs(150);
-        let mut old_served = Duration::ZERO;
-        let new_served = loop {
-            self.replacement_running()?;
-            require(
-                split.elapsed() < SPLIT_BOUND,
-                "the relays on the copy did not serve",
-            )?;
-            if session.is_none() {
-                *session = second_session(&self.fixture, 1).await;
-            }
-            let (old, new) = tokio::join!(self.call(2, "old-owner"), self.call(1, "new-owner"));
-            if old.is_ok() {
-                old_served = split.elapsed();
-            }
-            if session.is_some() && new.is_ok() {
-                require(
-                    old.is_err(),
-                    "two relays served one device in the takeover sample",
-                )?;
-                break split.elapsed();
-            }
-            sleep(Duration::from_millis(100)).await;
-        };
-        require(old_served <= new_served, "two relays served one device")?;
-        eprintln!(
-            "two Redis, wrong word: old owner until {old_served:?}, new one from {new_served:?}"
-        );
+        let deadline = split + Duration::from_secs(150);
+        tokio::time::timeout_at(deadline.into(), self.sample_split(split, session))
+            .await
+            .map_err(|_| "split observation deadline")??;
+        require(Instant::now() < deadline, "split observation deadline")
+    }
 
-        // One successful exchange cannot mask loss of service. Observe two
-        // distinct newer confirmations and verify the new owner's persisted
-        // checkpoint and all three node floors for each. Keep the original
-        // 40-second overlap watch even if the rounds finish early.
-        let mut latest = self.fixture.publication(None)?;
-        require(
-            latest.confirmed.is_some(),
-            "new owner served before confirmation",
-        )?;
-        let mut baseline = latest.clone();
-        let mut target = None;
-        let mut adopted = 0;
-        let mut last = Instant::now();
+    async fn sample_split(
+        &mut self,
+        split: Instant,
+        session: &mut Option<ConnectionHandle>,
+    ) -> GateResult {
+        let mut old_served = Duration::ZERO;
+        let mut rounds: Option<SplitRounds> = None;
+        let mut ticks = tokio::time::interval(SAMPLE_INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            sleep(Duration::from_millis(100)).await;
             self.replacement_running()?;
-            let (old, new) = tokio::join!(self.call(2, "old-owner"), self.call(1, "new-owner"));
-            require(old.is_err(), "old owner answered after takeover")?;
-            new.map_err(|_| "new owner lost service after takeover")?;
-            require(split.elapsed() < SPLIT_BOUND, "split observation deadline")?;
-            latest = self.fixture.publication(Some(&latest))?;
-            if target.is_none() {
-                target = latest.next_target(&baseline)?;
+            if session.is_none() {
+                *session = second_session(&self.fixture, 1).await?;
             }
-            require(
-                last.elapsed() < PUBLISH_BOUND,
-                "new owner did not adopt the next confirmed round",
-            )?;
-            if let Some(round) = &target
-                && round.adopted_by(&self.fixture.relay_version(&self.fixture.relays[1])?)
-            {
-                require(
-                    round.expires_at > Utc::now(),
-                    "split adoption target expired",
-                )?;
-                adopted += 1;
-                eprintln!(
-                    "split: adopted round {adopted}, membership floor {}, checkpoint floor {}",
-                    round.minimum_versions["relay-b"], round.checkpoint_version
-                );
-                target = None;
-                baseline = latest.clone();
-                last = Instant::now();
-            }
-            if adopted >= 2 && split.elapsed() > new_served + Duration::from_secs(40) {
-                return self.replacement_running();
+            let fixture = &self.fixture;
+            let probe = |relay, phase| {
+                fixture.exchange_at(relay, phase, &fixture.consumer_token, SplitReply::parse)
+            };
+            let observe = |event| {
+                match event {
+                    Event::OldEcho => old_served = split.elapsed(),
+                    Event::NewEcho if rounds.is_none() => {
+                        require(
+                            session.is_some(),
+                            "new owner answered without a new session",
+                        )?;
+                        let started = tokio::time::Instant::now();
+                        rounds = Some(SplitRounds::start(started, fixture.publication(None)?)?);
+                        eprintln!(
+                            "two Redis, wrong word: old owner until {old_served:?}, new one from {:?}",
+                            split.elapsed()
+                        );
+                    }
+                    Event::Tick => {
+                        if let Some(watch) = &mut rounds {
+                            watch.sample(fixture)?;
+                        }
+                    }
+                    Event::NewEcho => {}
+                }
+                Ok(())
+            };
+            let sent = tokio::time::Instant::now();
+            let (old, new) = observe_pair(
+                &mut ticks,
+                probe(2, "old-owner"),
+                probe(1, "new-owner"),
+                observe,
+            )
+            .await?;
+            if let Some(watch) = &mut rounds {
+                // This includes the very first new echo. Complete every
+                // in-flight pair even when the second adoption arrives.
+                if watch.check_pair(sent, old, new)? {
+                    return self.replacement_running();
+                }
+                ticks.tick().await;
+                watch.sample(fixture)?;
+            } else {
+                if matches!(old, SplitReply::UnknownExecution)
+                    || matches!(new, SplitReply::UnknownExecution)
+                {
+                    eprintln!("split before takeover: old={old:?} new={new:?}");
+                }
+                sleep(SAMPLE_INTERVAL).await;
             }
         }
     }
