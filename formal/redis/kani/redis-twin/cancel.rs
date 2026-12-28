@@ -34,6 +34,15 @@ fn twin_hint_bounds() {
     );
 }
 
+impl Cancellations {
+    pub(crate) fn proof_word(count: usize) -> Self {
+        let mut hints = Self::new(count);
+        assert!(hints.count == 1);
+        hints.words = OnceLock::from(vec![AtomicUsize::new(0)].into_boxed_slice());
+        hints
+    }
+}
+
 // An under-budget scan must not discard a mark. Duplicate marks coalesce
 // and the sent and waiting positions for the same id remain distinct.
 #[kani::proof]
@@ -45,8 +54,7 @@ fn twin_hint_drain() {
     let both: bool = kani::any();
     // Begin after the lazy bitmap allocation. The std Once initialization
     // slow path uses ptr_mask, which Kani cannot verify on this host.
-    let mut hints = Cancellations::new(32);
-    hints.words = OnceLock::from(vec![AtomicUsize::new(0)].into_boxed_slice());
+    let hints = Cancellations::proof_word(32);
     hints.mark(id, sent);
     hints.mark(id, sent);
     if both {

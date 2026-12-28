@@ -152,3 +152,84 @@ fn twin_hint_owner() {
     kani::cover!(!cancelled && id == 0, "first slot reused by a live caller");
     kani::cover!(cancelled && id == 16_383, "current owner cancelled");
 }
+
+// Request::commit_at is copied from lane.rs. It only reads these fields.
+#[derive(PartialEq, PartialOrd)]
+struct Instant(u8);
+impl Instant {
+    fn now() -> Self {
+        Self(1)
+    }
+}
+struct Request {
+    reply: Producer,
+    deadline: Instant,
+}
+// Exchange::withdraw needs the shared cell and the cache's bitmap only.
+struct Notices {
+    cancellations: Cancellations,
+}
+struct Indexed {
+    ticket: ManuallyDrop<Exchange<Detached>>,
+    cache: Arc<Notices>,
+}
+impl Indexed {
+    fn cell(&self) -> &Cell {
+        self.ticket.cell()
+    }
+}
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/proof-commit.rs"));
+
+// Start at a parked request with an initialized bitmap, no registered task
+// and no producer result. Cross the dispatch point in either order.
+#[kani::proof]
+#[kani::unwind(3)]
+fn twin_indexed() {
+    let ticket = Indexed {
+        ticket: receiver(QUEUED, OnceLock::new()),
+        cache: Arc::new(Notices {
+            cancellations: Cancellations::proof_word(32),
+        }),
+    };
+    let (first, deadline, waiting, active): (bool, u8, usize, usize) = kani::any();
+    kani::assume(waiting < 32 && active < 32);
+    let request = ManuallyDrop::new(Request {
+        reply: attached(&ticket.ticket),
+        deadline: Instant(deadline),
+    });
+    assert!(request.reply.park(waiting));
+    if first {
+        ticket.withdraw();
+    }
+    let sent = request.commit_at(Some(waiting), active);
+    assert!(sent == (!first && deadline > 1), "dispatch crossed cutoff");
+    if !first {
+        ticket.withdraw();
+    }
+    assert!(request.reply.is_closed());
+    assert!(!request.reply.commit_at(Some(waiting), active));
+    let mut hint = None;
+    let mut budget = 64;
+    assert!(
+        ticket
+            .cache
+            .cancellations
+            .drain(0, &mut budget, |i, committed| {
+                assert!(hint.replace((i, committed)).is_none());
+            })
+            == 0
+    );
+    let id = if sent { active } else { waiting };
+    assert!(
+        hint == Some((id, sent)),
+        "withdrawal targeted the wrong index"
+    );
+    assert!(budget == 63);
+    kani::cover!(
+        first && deadline > 1 && waiting != active,
+        "parked withdrawal won"
+    );
+    kani::cover!(!first && deadline == 1, "deadline equality");
+    kani::cover!(!first && deadline == 0, "deadline passed");
+    kani::cover!(sent && waiting != active, "committed before withdrawal");
+}

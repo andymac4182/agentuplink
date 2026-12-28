@@ -38,6 +38,7 @@ PROOFS = {
         "cancel": {"twin_hint_bounds": 2, "twin_hint_drain": 2},
         "handoff": {
             "twin_commit": 4,
+            "twin_indexed": 4,
             "twin_lost_reply": 2,
             "twin_owned_delivery": 1,
             "twin_hint_owner": 2,
@@ -67,6 +68,10 @@ CONTROLS = {
         "self.line.close();", "let _ = &self.line;",
         "line waiters missed shutdown",
     ),
+    "twin_indexed": (
+        ".mark(indexed - 1, before & SENT != 0);", ".mark(indexed - 1, before & SENT == 0);",
+        "withdrawal targeted the wrong index",
+    ),
     "twin_lost_reply": (
         "*cell.state.get_mut() & SENT == 0", "*cell.state.get_mut() & SENT != 0",
         "dispatch ambiguity lost",
@@ -93,6 +98,11 @@ def stage_transitions(crate):
         source = (crate / "src/lane.rs").read_text()
         headers = ("pub(crate) enum Group {", "pub(crate) enum Target {", "impl Target {")
         (crate / "proof-target.rs").write_text("\n\n".join(item(source, h) for h in headers))
+        commit = item(source, "    pub fn commit_at(&self, waiting: Option<usize>, active: usize) -> bool {")
+        withdraw = item((crate / "src/handoff.rs").read_text(), "    fn withdraw(&self) {")
+        (crate / "proof-commit.rs").write_text(
+            "impl Request {\n" + commit + "\n}\nimpl Indexed {\n" + withdraw + "\n}\n"
+        )
     else:
         source = (crate / "src/shared.rs").read_text()
         request = (crate / "src/request.rs").read_text()

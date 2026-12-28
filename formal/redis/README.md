@@ -119,8 +119,8 @@ or recovery across connections.
 temporary workspace in the dedicated target. It preserves `Cargo.toml`, `Cargo.lock`,
 the workspace membership and the path dependencies. In each selected private
 module it appends one child module pointing at a checked-in proof. Nineteen
-harnesses call production methods directly in the two library crates. Eight
-more check the Transport driver, Twin expiry and the Twin deadline index
+harnesses call production methods directly in the two library crates. Nine
+more check the Transport driver, Twin handoff, expiry and the deadline index
 with the abstractions below. The normal build has no proof feature or test
 hook. A local Cargo wrapper supplies `--locked` for Kani's own Cargo invocations.
 
@@ -134,6 +134,7 @@ hook. A local Cargo wrapper supplies `--locked` for Kani's own Cargo invocations
 | [Twin capacity](kani/redis-twin/capacity.rs) | The harness calls `Capacity::claim` with preloaded queue, byte, slot, waiter and closure fields, including up to 65,536 items, 2³² − 1 bytes and 67,585 caller slots. The oracle checks the exact queue or slot wait reason, component limits, rollback of provisional wide credit, separate queue and permit drops and `Waiting` cleanup. Two accumulated reservations refund at once with three older slots held. A new full-size request waits for a caller slot. |
 | [Twin cancellations](kani/redis-twin/cancel.rs) | `Window::callers` and `Cancellations::new` compute a bitmap size covering all indices within the validated queue and batch bounds. Given one initialized word, `mark` and `drain` preserve distinct waiting and active marks, coalesce duplicates and defer when the poll budget is short. |
 | [Twin handoff](kani/redis-twin/handoff.rs) | A pre-index withdrawal or wrong parked position blocks `Producer::commit_at`. After a wrong position the current live owner can still commit. A successful commit resists a second attempt. `Target::withdrawn` on a single reply reports the current owner’s cancellation bit and ignores a detached target. `Exchange::take_result` classifies missing packets using dispatch state and moves an arbitrary owned integer out of a completed packet. |
+| [Twin indexed withdrawal](kani/redis-twin/handoff.rs) | After parking, withdrawal either wins or follows a dispatch attempt. A commit requires a future deadline and no prior cancellation. One complete cancellation scan must produce a single mark for the correct index and the correct waiting or active map. Equality is too late, and a second commit fails. |
 | [Twin expiry](kani/redis-twin/lane.rs) | With the producer and value abstractions below, `Target::expire` detaches a single reply or a pipeline, discards partial values and releases the producer exactly once across two expiries and final drop. The count of 1 through 1,024 and the remaining byte budget survive both expiries. |
 | [Twin scripts](kani/redis-twin/script.rs) | `Call::use_source` permits one source attempt on a hash miss. Cases cover success, unsent, unknown, server `BUSY` and server `NOSCRIPT`, including another miss after fallback. |
 | [Twin bulk replies](kani/redis-twin/wire.rs) | After a validated one-byte bulk, `ArrayLayout::observe` and `following` see an arbitrary seven-byte candidate, then a valid frame. The fast path must stop at a mismatch or truncation for every cut of that suffix. This checks which complete replies qualify for batching. The driver supplies the separate group and byte limits. |
@@ -180,11 +181,17 @@ the unwind bounds in each harness. Kani models atomics sequentially. It can
 warn about unsupported operations present in the program. Verification must
 still rule out reaching those operations. The bitmap check begins **after**
 allocation because Kani does not support the standard library's `ptr_mask`
-path during lazy initialization. The handoff checks use a proof-only cache
-parameter on `Exchange`, seed snapshots around commit or exclusive handoff,
-use an empty waker and stop before cache recycling. They avoid the
-unrelated exchange destructor with `ManuallyDrop`. A cache access from those
-checks would panic and fail verification.
+path during lazy initialization. The handoff checks use an empty waker and stop before
+cache recycling. They use `ManuallyDrop` to exclude exchange destruction.
+An attempted access to the detached cache would fail verification.
+
+The indexed case uses verbatim `Request::commit_at` from
+[lane.rs](../../crates/redis-twin/src/lane.rs) and `Exchange::withdraw` from
+[handoff.rs](../../crates/redis-twin/src/handoff.rs). It uses the actual
+`Producer`, shared cell and signal with no result posted. The partial request
+samples tick 1 against an arbitrary ordered byte deadline. Only the initialized
+bitmap is supplied as cache state. Both indices range independently from 0 to
+31. The real `Cancellations::mark` and `drain` run with a full word of budget.
 
 The runner checks Kani's JSON report against the complete selected inventory.
 Every declared coverage target must be reached. A missing harness, timeout,
@@ -192,10 +199,10 @@ unwind failure, reachable unsupported operation, unresolved check or unreachable
 harness assertion fails the run. With `--negative`, the runner also mutates a
 private copy of one production module at a time. Allowing one extra Transport
 byte, ignoring a failed dispatch claim, skipping abandonment on receipt,
-omitting the line close at shutdown, reversing Twin's sent-bit
-classification and leaving a producer attached at pipeline expiry must each
+omitting the line close at shutdown, marking the opposite Twin cancellation
+map, reversing Twin's sent-bit classification and leaving a producer attached at pipeline expiry must each
 trigger the named assertion failure. The runner regenerates the copied
-transitions after each mutation. Kani prints `FAILED` for all six controls in a full run.
+transitions after each mutation. Kani prints `FAILED` for all seven controls in a full run.
 The runner accepts each only after finding its intended counterexample.
 
 These checks do not explore scheduling, task wakeup races, the Tokio
@@ -228,6 +235,8 @@ A collection trial with a dynamically allocated arrival vector timed out
 at 32 seconds. The one-slot input above preserves the reviewed single
 arrival schedule. It excludes batches of arrivals.
 
+An indexed withdrawal trial constructing the full Twin cache was incomplete
+at 24 seconds. The checked version supplies only its initialized bitmap.
 Trials of the full concrete pipeline type exceeded 120 and 300 seconds.
 Even a detached group exceeded 300 seconds. These timeouts establish no
 result for those concrete paths. The counted producer, deadline index and
