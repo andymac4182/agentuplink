@@ -3260,6 +3260,13 @@ fn signal_writer_barrier(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChargeKind {
+    Control,
+    Writer,
+    BorrowedReplay,
+}
+
 /// A charge held by one outbound queue item.  The socket task normally calls
 /// `release` after the write completes; `Drop` is the bounded cancellation
 /// fallback when a handler disappears while the item is still queued or
@@ -3268,8 +3275,7 @@ fn signal_writer_barrier(
 pub(crate) struct QueueCharge {
     budget: QueueBudget,
     bytes: usize,
-    /// It is a frame for the exit's data socket.
-    for_writer: bool,
+    kind: ChargeKind,
     released: bool,
 }
 
@@ -3278,7 +3284,7 @@ impl QueueCharge {
         Self {
             budget,
             bytes,
-            for_writer: false,
+            kind: ChargeKind::Control,
             released: false,
         }
     }
@@ -3286,17 +3292,24 @@ impl QueueCharge {
     fn for_writer(budget: QueueBudget, bytes: usize) -> Self {
         budget.usage.writer_bytes.fetch_add(bytes, Ordering::AcqRel);
         let mut charge = Self::new(budget, bytes);
-        charge.for_writer = true;
+        charge.kind = ChargeKind::Writer;
         charge
     }
 
     pub(crate) fn release(&mut self) {
         if !self.released {
             self.released = true;
-            if self.for_writer {
+            if self.kind == ChargeKind::BorrowedReplay {
+                let borrowed = self.budget.usage.borrowed_replay.swap(0, Ordering::AcqRel);
+                debug_assert_eq!(borrowed, self.bytes);
                 self.budget.written(self.bytes);
+                self.budget.usage.room.notify_waiters();
+            } else {
+                if self.kind == ChargeKind::Writer {
+                    self.budget.written(self.bytes);
+                }
+                self.budget.release(self.bytes);
             }
-            self.budget.release(self.bytes);
         }
     }
 }
@@ -3654,13 +3667,11 @@ pub(crate) const RESERVED_CONTROL_BYTES: usize =
 /// outbound control/data queue items.  Socket tasks release an item when they
 /// take ownership of it from a bounded channel.
 ///
-/// The budget has one explicit total bound, `limit`, and one carve-out:
-/// `reserve_data` may only charge up to `limit - control_reserved`, while
-/// `reserve_control` may charge up to `limit`.  Data admission can therefore
-/// never consume the reserved control bytes, so a control message always has
-/// at least `control_reserved` bytes of room while data is saturated, and the
-/// total charged by both lanes never exceeds `limit`.  Both lanes release into
-/// the same counter.
+/// Ordinary charges share one counter. DATA stops at `data_limit`. A
+/// recovery writer may borrow one frame entirely from the reserve. Keep
+/// that copy separate so its arrival or release cannot take away the
+/// ordinary receive space already available to a sibling. Both counters
+/// count toward `limit`. Only the actor adds charges, writers only release.
 #[derive(Clone, Debug)]
 pub(crate) struct QueueBudget {
     usage: Arc<QueueUsage>,
@@ -3672,8 +3683,9 @@ pub(crate) struct QueueBudget {
 #[derive(Debug, Default)]
 struct QueueUsage {
     bytes: AtomicUsize,
+    borrowed_replay: AtomicUsize,
     waiting_http_bytes: AtomicUsize,
-    /// The frames in `bytes` that wait for the exit's data socket.
+    /// All frames waiting for the exit's data socket, including borrowed replay.
     writer_bytes: AtomicUsize,
     room: Notify,
 }
@@ -3681,7 +3693,7 @@ struct QueueUsage {
 impl QueueBudget {
     #[cfg(test)]
     pub(crate) fn current(&self) -> usize {
-        self.usage.bytes.load(Ordering::Acquire)
+        self.used()
     }
 
     #[cfg(test)]
@@ -3717,12 +3729,11 @@ impl QueueBudget {
 
     /// Charge a data-lane item (pending request body, retained replay chunk,
     /// encoded data frame or reassembled response payload).  Refused once the
-    /// total charge would exceed `data_limit`, leaving the control reservation
-    /// untouched.
+    /// ordinary charge would exceed `data_limit`, leaving the reserve alone.
     fn reserve_data(&self, bytes: usize) -> bool {
         match self.reserve_up_to(bytes, self.data_limit()) {
             Some(used) => {
-                self.pressure.latch_bytes(used);
+                self.pressure.latch_bytes(used + self.borrowed_replay());
                 self.pressure.latch_data_bytes(used);
                 true
             }
@@ -3734,9 +3745,10 @@ impl QueueBudget {
     /// control replies).  Refused only once the total charge would exceed the
     /// full `limit`.
     fn reserve_control(&self, bytes: usize) -> bool {
-        match self.reserve_up_to(bytes, self.limit) {
+        let borrowed = self.borrowed_replay();
+        match self.reserve_up_to(bytes, self.limit - borrowed) {
             Some(used) => {
-                self.pressure.latch_bytes(used);
+                self.pressure.latch_bytes(used + borrowed);
                 true
             }
             None => false,
@@ -3770,8 +3782,12 @@ impl QueueBudget {
         }
     }
 
+    fn borrowed_replay(&self) -> usize {
+        self.usage.borrowed_replay.load(Ordering::Acquire)
+    }
+
     fn used(&self) -> usize {
-        self.usage.bytes.load(Ordering::Acquire)
+        self.usage.bytes.load(Ordering::Acquire) + self.borrowed_replay()
     }
 
     fn limit(&self) -> usize {
@@ -3783,7 +3799,7 @@ impl QueueBudget {
         self.control_reserved
     }
 
-    /// Greatest total charge at which a data-lane reservation is admitted.
+    /// Greatest ordinary charge at which a data-lane reservation is admitted.
     fn data_limit(&self) -> usize {
         self.limit.saturating_sub(self.control_reserved)
     }
@@ -3791,7 +3807,7 @@ impl QueueBudget {
     /// No data-lane headroom remains: any further data reservation, however
     /// small, is refused.  Read-only; it charges and releases nothing.
     fn data_exhausted(&self) -> bool {
-        self.used() >= self.data_limit()
+        self.usage.bytes.load(Ordering::Acquire) >= self.data_limit()
     }
 
     fn pressure(&self) -> &QueuePressure {
@@ -25578,13 +25594,25 @@ fn queue_replay(
         CARRIER_FEEDBACK_SLOTS * (tunnel_protocol::HEADER_LEN + size_of::<u16>());
     const PROTECTED: usize = tunnel_protocol::MAX_CONTROL_MESSAGE_BYTES + FEEDBACK;
     const _: () = assert!(PROTECTED + tunnel_protocol::MAX_FRAME_LEN <= RESERVED_CONTROL_BYTES);
-    let ceiling = budget.limit().saturating_sub(PROTECTED);
-    if bytes.len() <= tunnel_protocol::MAX_FRAME_LEN
+    // The *whole* copy must fit above the data lane even if the peer
+    // immediately fills every remaining DATA byte. Existing control
+    // charges also count toward the same hard session limit.
+    let len = bytes.len();
+    if len <= tunnel_protocol::MAX_FRAME_LEN
+        && len + PROTECTED <= budget.control_reserved()
         && budget.usage.writer_bytes.load(Ordering::Acquire) == 0
-        && let Some(used) = budget.reserve_up_to(bytes.len(), ceiling)
+        && let Some(total) = budget.used().checked_add(len)
+        && total <= budget.limit() - PROTECTED
+        && budget
+            .usage
+            .borrowed_replay
+            .compare_exchange(0, len, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     {
-        budget.pressure().latch_bytes(used);
-        return enqueue_data(sender, budget, bytes);
+        budget.pressure().latch_bytes(total);
+        let mut queued = QueuedBytes::new(bytes, budget.clone());
+        queued.0.charge.kind = ChargeKind::BorrowedReplay;
+        return enqueue_charged_data(sender, budget, queued);
     }
     budget.pressure().record_data_refusal();
     Err(QueueRefusal::Budget)
@@ -25675,11 +25703,16 @@ fn enqueue_data(
     budget: &QueueBudget,
     bytes: Vec<u8>,
 ) -> Result<(), QueueRefusal> {
-    let length = bytes.len();
-    if let Err(error) = sender.try_send(DataOutbound::Binary(QueuedBytes::new(
-        bytes,
-        budget.clone(),
-    ))) {
+    enqueue_charged_data(sender, budget, QueuedBytes::new(bytes, budget.clone()))
+}
+
+fn enqueue_charged_data(
+    sender: &mpsc::Sender<DataOutbound>,
+    budget: &QueueBudget,
+    queued: QueuedBytes,
+) -> Result<(), QueueRefusal> {
+    let length = queued.as_slice().len();
+    if let Err(error) = sender.try_send(DataOutbound::Binary(queued)) {
         budget.pressure().record_data_refusal();
         return Err(match error {
             mpsc::error::TrySendError::Full(_) => QueueRefusal::Full,

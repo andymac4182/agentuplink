@@ -46,15 +46,69 @@ impl Fixture {
     }
 
     fn attach_http(&mut self) -> http_stream::HttpStreamWatchers {
+        Self::install_http(self.stream_mut())
+    }
+
+    fn install_http(stream: &mut M2Stream) -> http_stream::HttpStreamWatchers {
         let (http, watchers) = HttpStreamState::new(
             false,
             wire::M2_INITIAL_WINDOW_BYTES,
             HTTP_FORWARD_STREAM_OPERATION,
         );
-        let stream = self.stream_mut();
         stream.http = Some(http);
         stream.authorized_until = Some(Instant::now() + Duration::from_secs(30));
         watchers
+    }
+
+    async fn add_http_sibling(
+        &mut self,
+    ) -> (ConsumerStreamRegistration, http_stream::HttpStreamWatchers) {
+        let key = self.data.carrier.session.clone();
+        let first = self.stream_mut();
+        let consumer = first.consumer.clone();
+        let grant = first.grant.clone();
+        let expires = first.consumer_expires_at;
+        let (send, mut reply) = oneshot::channel();
+        self.actor.open_echo_stream(
+            consumer,
+            key.device_id,
+            grant.service_id,
+            grant,
+            expires,
+            send,
+        );
+        let sibling = reply.try_recv().unwrap().unwrap();
+        sibling.claim_admission();
+        let ControlOutbound::Text(open) = self.control.rx.try_recv().unwrap() else {
+            panic!("expected sibling OPEN");
+        };
+        let ControlMessage::Open(sent) = wire::parse_control(open.as_bytes()).unwrap() else {
+            panic!("expected sibling OPEN");
+        };
+        drop(open);
+        self.actor
+            .inbound_control(
+                key.clone(),
+                ControlMessage::Opened(tunnel_protocol::Opened::new(
+                    "sibling-opened",
+                    sent.message_id,
+                    key.session_id.clone(),
+                    key.epoch,
+                    sibling.stream_id,
+                    sibling.operation_id.clone(),
+                    sent.initial_receive_window,
+                    sent.initial_send_window,
+                )),
+            )
+            .await;
+        let stream = self
+            .actor
+            .session_mut(&key)
+            .unwrap()
+            .streams
+            .get_mut(&sibling.stream_id)
+            .unwrap();
+        (sibling, Self::install_http(stream))
     }
 
     fn stream_mut(&mut self) -> &mut M2Stream {
@@ -569,15 +623,19 @@ async fn check_replay_pressure(capacity: usize, reserve: usize) {
 
 /// Supply the peer's final READY pair from the frames it actually saw,
 /// after the real candidate ACK has allowed the actor to send READY.
-async fn activate_after_replay(f: &mut Fixture, peer: &StreamSnapshot, generation: u64) {
+async fn activate_after_replay(f: &mut Fixture, peers: &[StreamSnapshot], generation: u64) {
     let key = f.data.carrier.session.clone();
-    let id = f.stream.stream_id;
-    let plan = f
-        .stream_mut()
-        .sequence
-        .reconcile_ranges(peer)
-        .expect("same history");
-    let verdict = ValidatedRecovery::from_sequence_ranges(&plan).expect("verdict");
+    let session = &f.actor.sessions[&key.scope()];
+    let verdicts = peers
+        .iter()
+        .map(|peer| {
+            let plan = session.streams[&peer.stream_id]
+                .sequence
+                .reconcile_ranges(peer)
+                .expect("same history");
+            ValidatedRecovery::from_sequence_ranges(&plan).expect("verdict")
+        })
+        .collect();
     let recovery = f
         .actor
         .session_mut(&key)
@@ -591,16 +649,161 @@ async fn activate_after_replay(f: &mut Fixture, peer: &StreamSnapshot, generatio
     assert!(recovery.progress.ready_sent());
     for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
         let index = direction_index(direction);
-        let entry =
-            ResumeDirectionState::from_sequence_snapshot(id, peer.direction(direction)).unwrap();
-        recovery.ready_remote_snapshots[index].insert(id, entry);
+        for peer in peers {
+            let id = peer.stream_id;
+            let entry = ResumeDirectionState::from_sequence_snapshot(id, peer.direction(direction))
+                .unwrap();
+            recovery.ready_remote_snapshots[index].insert(id, entry);
+        }
         recovery
             .progress
             .on_event(RecoveryEvent::RemoteReady(index))
             .unwrap();
     }
-    f.actor.activate_recovery(&key, vec![verdict]).await;
+    f.actor.activate_recovery(&key, verdicts).await;
     assert_eq!(f.actor.sessions[&key.scope()].generation, generation);
+}
+
+#[tokio::test]
+async fn borrowed_replay_leaves_the_siblings_advertised_receive_space_available() {
+    const RESPONSE: usize = 4096;
+    let mut f = Fixture::open().await;
+    let _watchers = f.attach_http();
+    let (sibling, _sibling_watchers) = f.add_http_sibling().await;
+    let key = f.data.carrier.session.clone();
+    let id = f.stream.stream_id;
+    let other = sibling.stream_id;
+    let credit = wire::M2_INITIAL_WINDOW_BYTES as u64;
+    let mut peer = StreamState::new(id, credit).unwrap();
+    let mut returning = StreamState::new(other, credit).unwrap();
+    let response = Frame::data(
+        key.epoch,
+        f.data.carrier.generation,
+        other,
+        1,
+        0,
+        vec![0x37; RESPONSE],
+    );
+    returning
+        .send_frame(Direction::ConnectorToRelay, &response)
+        .unwrap();
+    let mut upload = f.write_http(&vec![0x43; tunnel_protocol::MAX_PAYLOAD_LEN]);
+    assert!(matches!(upload.try_recv(), Ok(Ok(HttpWrite::Accepted))));
+    assert_eq!(m6c160_drain_kinds(&mut f.data.rx), [FrameKind::Data]);
+    f.data.close_for_disconnect();
+    f.recover().await;
+    while f.control.rx.try_recv().is_ok() {}
+    let (generation, mut rx) = f.attach_candidate(8, &peer.snapshot());
+    let session = f.actor.session_mut(&key).unwrap();
+    let rotation = session.rotation.as_mut().unwrap();
+    let carrier = CarrierKey {
+        session: key.clone(),
+        generation,
+        connection_id: rotation
+            .candidate
+            .as_ref()
+            .unwrap()
+            .context
+            .connection_id
+            .clone(),
+    };
+    let recovery = rotation.recovery.as_mut().unwrap();
+    let snapshot = returning.snapshot();
+    for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+        recovery.remote_snapshots[direction_index(direction)].insert(
+            other,
+            ResumeDirectionState::from_sequence_snapshot(other, snapshot.direction(direction))
+                .unwrap(),
+        );
+    }
+    RelayActor::begin_recovery_replay(session).unwrap();
+    let budget = session.queue_budget.clone();
+    let held = budget.data_limit() - budget.used() - RESPONSE;
+    assert!(budget.reserve_data(held));
+    f.actor.prepare_recovery_plans(&key).await;
+    let DataOutbound::Binary(outgoing) = rx.try_recv().expect("outgoing replay") else {
+        panic!("expected upload");
+    };
+    let (bytes, charge) = outgoing.into_parts();
+    assert_eq!(bytes.len(), tunnel_protocol::MAX_FRAME_LEN);
+    assert_eq!(budget.used(), budget.data_limit() - RESPONSE + bytes.len());
+    // B's replay has ACK zero. The in-flight A copy must not be paid
+    // for by discarding B's last 4,096 bytes or resetting that stream.
+    f.actor
+        .inbound_data(
+            carrier.clone(),
+            response.encode_for_carrier(key.epoch, generation).unwrap(),
+        )
+        .await;
+    let stream = &f.actor.sessions[&key.scope()].streams[&other];
+    assert!(!stream.terminal);
+    assert!(
+        !stream
+            .sequence
+            .direction(Direction::ConnectorToRelay)
+            .discarding_data()
+    );
+    assert_eq!(stream.budget_bytes, RESPONSE);
+    let DataOutbound::Binary(mut feedback) = rx.try_recv().expect("sibling ACK") else {
+        panic!("expected ACK");
+    };
+    let ack = Frame::decode(feedback.as_slice()).unwrap();
+    assert_eq!(
+        (ack.stream_id, ack.kind, ack.ack),
+        (other, FrameKind::Ack, 1)
+    );
+    returning
+        .receive_frame(Direction::RelayToConnector, &ack)
+        .unwrap();
+    feedback.release();
+    assert_eq!(budget.used(), budget.data_limit() + bytes.len());
+    assert!(!budget.reserve_data(1));
+    let room = budget.limit() - budget.used();
+    assert!(budget.reserve_control(room));
+    assert!(!budget.reserve_control(1));
+    budget.release(room);
+    peer.receive_frame(Direction::RelayToConnector, &Frame::decode(&bytes).unwrap())
+        .unwrap();
+    drop(charge);
+    assert_eq!(budget.used(), budget.data_limit());
+    f.actor
+        .inbound_data(
+            carrier,
+            Frame::ack(key.epoch, generation, id, 1).encode().unwrap(),
+        )
+        .await;
+    activate_after_replay(&mut f, &[peer.snapshot(), returning.snapshot()], generation).await;
+    let (send, mut reply) = oneshot::channel();
+    f.actor
+        .read_http_stream(&key, other, &sibling.operation_id, send);
+    assert_eq!(reply.try_recv(), Ok(HttpRead::Data(response.payload)));
+    while f.control.rx.try_recv().is_ok() {}
+    let _ = m6c160_drain_kinds(&mut rx);
+    budget.release(held);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn refused_or_dropped_borrowed_replay_returns_the_entire_reservation() {
+    let budget = QueueBudget::new(2 * RESERVED_CONTROL_BYTES);
+    let (tx, mut rx) = mpsc::channel(1);
+    let held = budget.data_limit() - 1;
+    assert!(budget.reserve_data(held));
+    tx.try_send(DataOutbound::Close).unwrap();
+    let replay = || queue_replay(&tx, &budget, vec![0x41; tunnel_protocol::MAX_FRAME_LEN]);
+    assert_eq!(replay(), Err(QueueRefusal::Full));
+    assert_eq!(budget.used(), held);
+    assert!(matches!(rx.try_recv(), Ok(DataOutbound::Close)));
+    assert!(replay().is_ok());
+    assert_eq!(budget.used(), held + tunnel_protocol::MAX_FRAME_LEN);
+    assert_eq!(replay(), Err(QueueRefusal::Budget));
+    drop(rx);
+    assert_eq!(budget.used(), held);
+    assert_eq!(replay(), Err(QueueRefusal::Closed));
+    assert_eq!(budget.used(), held);
+    assert_eq!(budget.usage.writer_bytes.load(Ordering::Acquire), 0);
+    budget.release(held);
+    assert_eq!(budget.used(), 0);
 }
 
 #[tokio::test]
@@ -689,7 +892,7 @@ async fn byte_saturated_recovery_replays_data_and_terminals_before_unfreezing() 
                     .unwrap(),
             )
             .await;
-        activate_after_replay(&mut f, &peer.snapshot(), generation).await;
+        activate_after_replay(&mut f, &[peer.snapshot()], generation).await;
         if let Some(reply) = suffix.as_mut() {
             assert!(matches!(reply.try_recv(), Ok(Ok(HttpWrite::Accepted))));
         }
