@@ -2014,7 +2014,155 @@ async fn unread_forwarded_fs_admission_preserves_typed_peer_expiry() {
     check_unread_forwarded_admission(crate::FS_SESSION_OPERATION, false).await;
 }
 
-async fn check_unread_forwarded_admission(operation: &str, wait: bool) {
+async fn forwarded_admission(
+    handle: super::RelayHandle,
+    mut grant: GrantSnapshot,
+    operation: &'static str,
+    admission: super::PeerAdmissionCancellation,
+) -> Result<(), super::RelayError> {
+    grant.permissions.operations = BTreeSet::from([operation.to_owned()]);
+    let expires = grant.valid_until;
+    let consumer = AuthenticatedConsumer {
+        tenant_id: grant.tenant_id,
+        principal_id: grant.principal_id,
+    };
+    let (device, service) = (grant.device_id, grant.service_id);
+    let peer = ("forwarded-before-guard".to_owned(), Some(admission));
+    match operation {
+        crate::FS_SESSION_OPERATION => handle
+            .open_fs_stream(
+                consumer,
+                device,
+                service,
+                grant,
+                expires,
+                Some(peer),
+                "read".into(),
+            )
+            .await
+            .map(drop),
+        crate::ECHO_OPERATION => handle
+            .open_forwarded_echo_stream(consumer, device, service, grant, expires, peer)
+            .await
+            .map(drop),
+        _ => handle
+            .open_http_stream(
+                consumer,
+                device,
+                service,
+                grant,
+                expires,
+                super::HttpRoute::Forwarded(peer.0, super::HttpOpening::Ordinary, peer.1),
+                false,
+            )
+            .await
+            .map(drop),
+    }
+}
+
+async fn confirm_forwarded_admission(fixture: &mut HttpFixture, sent: tunnel_protocol::Open) {
+    fixture
+        .actor
+        .inbound_control(
+            fixture.key.clone(),
+            ControlMessage::Opened(Opened::new(
+                "forwarded-request-opened",
+                sent.message_id,
+                fixture.key.session_id.clone(),
+                EPOCH,
+                sent.stream_id,
+                sent.operation_id,
+                sent.initial_receive_window,
+                sent.initial_send_window,
+            )),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn failed_forwarded_admission_delivery_attributes_expiry_before_opened() {
+    use crate::membership_runtime::PeerInvalidationReason::{MembershipRevoked, TrustExpired};
+    use std::task::{Context, Wake, Waker};
+
+    // Register the actual control receiver's waker. Publishing OPEN drops
+    // the request synchronously, after the actor's is_closed check but
+    // before its registration send. Neither a sleep nor a test hook races it.
+    struct OnOpen<F>(std::sync::Mutex<Option<F>>);
+    impl<F: FnOnce() + Send> Wake for OnOpen<F> {
+        fn wake(self: Arc<Self>) {
+            if let Some(cancel) = self.0.lock().unwrap().take() {
+                cancel();
+            }
+        }
+    }
+
+    for operation in [
+        crate::ECHO_OPERATION,
+        crate::HTTP_FORWARD_OPERATION,
+        crate::FS_SESSION_OPERATION,
+    ] {
+        for reason in [TrustExpired, MembershipRevoked] {
+            let mut fixture = HttpFixture::new(0).await;
+            let handle = fixture.command_handle().await;
+            let admission = super::PeerAdmissionCancellation::from_token(
+                tokio_util::sync::CancellationToken::new(),
+            );
+            let mut open = Box::pin(forwarded_admission(
+                handle.clone(),
+                fixture.grant(Utc::now()),
+                operation,
+                admission.clone(),
+            ));
+            assert!(futures_util::poll!(open.as_mut()).is_pending());
+            let command = fixture.actor.rx.try_recv().expect("queued admission");
+            while handle.tx.try_send(super::Command::Tick).is_ok() {}
+            let on_open = Arc::new(OnOpen(std::sync::Mutex::new(Some(move || {
+                let admission = admission.with_reason_for_test(reason);
+                admission.token().cancel();
+                drop(open);
+            }))));
+            let waker = Waker::from(Arc::clone(&on_open));
+            assert!(
+                fixture
+                    .control_rx
+                    .poll_recv(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            fixture.actor.handle(command).await;
+            assert!(on_open.0.lock().unwrap().is_none());
+            let ControlMessage::Open(sent) = fixture.recv_control().await else {
+                panic!("expected one forwarded OPEN");
+            };
+            let id = sent.stream_id;
+            let expected =
+                (reason == TrustExpired).then_some(StreamTerminalCause::PeerMembershipExpired);
+            let stream = fixture.stream(id);
+            assert!(stream.admission.registration_dropped());
+            assert_eq!(stream.admission.deferred_terminal_cause(), expected);
+            assert!(fixture.actor.terminal_cleanup_rx.is_empty());
+            assert!(fixture.drain_data().is_empty());
+            confirm_forwarded_admission(&mut fixture, sent).await;
+            let event = fixture
+                .actor
+                .stream_terminal_events
+                .back()
+                .expect("terminal evidence");
+            assert_eq!((event.stream_id, event.cause), (id, expected));
+            assert_eq!(event.request_id.as_deref(), Some("forwarded-before-guard"));
+            let terminal = if operation == crate::ECHO_OPERATION {
+                FrameKind::Fin
+            } else {
+                FrameKind::Reset
+            };
+            assert!(
+                matches!(fixture.drain_data().as_slice(), [frame] if frame.kind == terminal && frame.stream_id == id)
+            );
+            assert!(fixture.actor.terminal_cleanup_rx.is_empty());
+        }
+    }
+}
+
+async fn check_unread_forwarded_admission(operation: &'static str, wait: bool) {
     use crate::membership_runtime::PeerInvalidationReason::{MembershipRevoked, TrustExpired};
 
     for reason in [None, Some(TrustExpired), Some(MembershipRevoked)] {
@@ -2025,43 +2173,15 @@ async fn check_unread_forwarded_admission(operation: &str, wait: bool) {
             fixture.registrations.push(first);
         }
         let handle = fixture.command_handle().await;
-        let mut grant = fixture.grant(Utc::now());
-        grant.permissions.operations = BTreeSet::from([operation.to_owned()]);
-        let expires = grant.valid_until;
-        let consumer = AuthenticatedConsumer {
-            tenant_id: grant.tenant_id,
-            principal_id: grant.principal_id,
-        };
         let admission = super::PeerAdmissionCancellation::from_token(
             tokio_util::sync::CancellationToken::new(),
         );
-        let (device, service) = (grant.device_id, grant.service_id);
-        let request_id = "forwarded-before-guard";
-        let peer = Some(admission.clone());
-        let mut open = Box::pin(async {
-            if operation == crate::FS_SESSION_OPERATION {
-                handle
-                    .open_fs_stream(
-                        consumer,
-                        device,
-                        service,
-                        grant,
-                        expires,
-                        Some((request_id.into(), peer)),
-                        "read".into(),
-                    )
-                    .await
-            } else {
-                let route = super::HttpRoute::Forwarded(
-                    request_id.into(),
-                    super::HttpOpening::Ordinary,
-                    peer,
-                );
-                handle
-                    .open_http_stream(consumer, device, service, grant, expires, route, false)
-                    .await
-            }
-        });
+        let mut open = Box::pin(forwarded_admission(
+            handle.clone(),
+            fixture.grant(Utc::now()),
+            operation,
+            admission.clone(),
+        ));
         assert!(futures_util::poll!(open.as_mut()).is_pending());
         let command = fixture.actor.rx.try_recv().expect("forwarded request");
         fixture.actor.handle(command).await;
@@ -2081,22 +2201,8 @@ async fn check_unread_forwarded_admission(operation: &str, wait: bool) {
         let ControlMessage::Open(sent) = fixture.recv_control().await else {
             panic!("expected one forwarded OPEN");
         };
-        fixture
-            .actor
-            .inbound_control(
-                fixture.key.clone(),
-                ControlMessage::Opened(Opened::new(
-                    "forwarded-request-opened",
-                    sent.message_id,
-                    fixture.key.session_id.clone(),
-                    EPOCH,
-                    sent.stream_id,
-                    sent.operation_id,
-                    sent.initial_receive_window,
-                    sent.initial_send_window,
-                )),
-            )
-            .await;
+        let id = sent.stream_id;
+        confirm_forwarded_admission(&mut fixture, sent).await;
         // The edge is invalidated while the successful reply is still
         // unread. Observe its typed reason even before token cancellation.
         while handle.tx.try_send(super::Command::Tick).is_ok() {}
@@ -2118,18 +2224,18 @@ async fn check_unread_forwarded_admission(operation: &str, wait: bool) {
         };
         assert!(matches!(&cleanup, super::TerminalCleanup::EchoStream {
             stream_id, cause, peer_admission, ..
-        } if *stream_id == sent.stream_id && *cause == expected && *peer_admission == edge));
+        } if *stream_id == id && *cause == expected && *peer_admission == edge));
         fixture.actor.handle_terminal_cleanup(cleanup).await;
         let event = fixture
             .actor
             .stream_terminal_events
             .back()
             .expect("terminal evidence");
-        assert_eq!((event.stream_id, event.cause), (sent.stream_id, expected));
-        assert_eq!(event.request_id.as_deref(), Some(request_id));
+        assert_eq!((event.stream_id, event.cause), (id, expected));
+        assert_eq!(event.request_id.as_deref(), Some("forwarded-before-guard"));
         assert!(fixture.actor.terminal_cleanup_rx.is_empty());
         assert!(
-            matches!(fixture.drain_data().as_slice(), [frame] if frame.kind == FrameKind::Reset && frame.stream_id == sent.stream_id)
+            matches!(fixture.drain_data().as_slice(), [frame] if frame.kind == FrameKind::Reset && frame.stream_id == id)
         );
     }
 }
@@ -2164,6 +2270,12 @@ async fn a_dropped_handler_fences_a_refused_cancel_before_the_next_command() {
 
 #[tokio::test]
 async fn handler_cleanup_preserves_a_refused_adapter_reset_and_its_sibling() {
+    for slots in 0..=2 {
+        check_refused_adapter_reset(slots).await;
+    }
+}
+
+async fn check_refused_adapter_reset(slots: usize) {
     let mut fixture = HttpFixture::new(2).await;
     let handle = fixture.command_handle().await;
     let operation = fixture.registration(1).base.operation_id.clone();
@@ -2195,6 +2307,14 @@ async fn handler_cleanup_preserves_a_refused_adapter_reset_and_its_sibling() {
         Some(super::Terminal::Reset(reason))
     );
     assert!(fixture.drain_control().is_empty());
+    // With one slot the ACK can be published, but the RESET cannot.
+    // The request FIN (2) is already acknowledged in every case.
+    for _ in 0..slots {
+        assert!(matches!(
+            fixture.data_rx.try_recv(),
+            Ok(DataOutbound::Close)
+        ));
+    }
     fixture
         .inbound(Frame::reset(
             EPOCH,
@@ -2205,10 +2325,20 @@ async fn handler_cleanup_preserves_a_refused_adapter_reset_and_its_sibling() {
             reset_reason::CANCELLED,
         ))
         .await;
-    assert!(fixture.drain_data().is_empty());
+    assert!(
+        fixture.drain_control().is_empty(),
+        "premature FORGET with {slots} slots"
+    );
+    if slots < 2 {
+        assert_eq!(
+            fixture.stream(1).pending_terminal,
+            Some(super::Terminal::Reset(reason))
+        );
+    }
+    let mut frames = fixture.drain_data();
     fixture.maintain_http().await;
     fixture.maintain_http().await;
-    let frames = fixture.drain_data();
+    frames.extend(fixture.drain_data());
     let [ack, reset] = frames.as_slice() else {
         panic!("expected only the ACK and pending RESET");
     };
@@ -2219,6 +2349,18 @@ async fn handler_cleanup_preserves_a_refused_adapter_reset_and_its_sibling() {
     );
     assert_eq!(reset.reset_reason().unwrap(), Some(reason));
     assert!(!fixture.stream(1).terminal_fin_failure);
+    fixture.inbound(Frame::ack(EPOCH, GENERATION, 1, 2)).await;
+    assert!(fixture.drain_control().is_empty());
+    fixture.inbound(Frame::ack(EPOCH, GENERATION, 1, 3)).await;
+    assert!(matches!(
+        fixture.drain_control().as_slice(),
+        [ControlMessage::StreamForget(forget)] if forget.stream_id == 1
+    ));
+    assert!(
+        !fixture.actor.sessions[&fixture.key.scope()]
+            .streams
+            .contains_key(&1)
+    );
     let chunk = &response_bytes()[..128];
     assert_eq!(fixture.response_data(2, 1, chunk).await.len(), 1);
     assert_eq!(fixture.read_chunk(2).await, chunk);
