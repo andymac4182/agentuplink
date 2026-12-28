@@ -427,13 +427,6 @@ impl Request {
         self.caller.take()
     }
 
-    /// Nothing to send: it asks the connection's task to end.
-    pub(crate) fn end() -> Option<Caller> {
-        let mut caller = Caller::take();
-        caller.parcel_mut()?.commands = 0;
-        Some(caller)
-    }
-
     /// Where all of its commands may run, by their names in any case.
     ///
     /// A command this crate does not know counts as [`Place::Shared`].  The
