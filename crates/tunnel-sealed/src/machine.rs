@@ -10,7 +10,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rcgen::PublicKeyData;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, oneshot, watch},
     time::timeout,
 };
@@ -24,7 +24,7 @@ use tunnel_connector::{Door, LoopbackOrigin};
 use crate::{
     ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, LARGE_FRAME,
     MOST_HERE, PATH, Refusal, Store, ask,
-    direct::{Bounds, Handshake, Inside, Place},
+    direct::{Bounds, Handshake, Inside, Place, Visit},
     invite::MOST_DIRECT,
     link::{self, Io},
     pass::{Expected, PASS, PassKey, whose},
@@ -97,7 +97,27 @@ type Turn = (Place, Option<Handshake>);
 struct Admission {
     app: Fingerprint,
     unpacks: bool,
+    _visit: Option<Visit>,
     direct: Option<Inside>,
+}
+
+/// Reserve a temporary listener before publishing a welcome. A stalled
+/// write holds it for at most one step and earns no idle time on failure.
+async fn send_answer(
+    io: &mut (impl AsyncWrite + Unpin),
+    answer: &Answer,
+    step: Duration,
+    place: Option<&Place>,
+) -> io::Result<Option<Visit>> {
+    let mut visit = match (answer, place) {
+        (Answer::Welcome { .. }, Some(place)) => place.reserve()?,
+        _ => None,
+    };
+    timeout(step, write_frame(io, answer)).await??;
+    if let Some(visit) = &mut visit {
+        visit.admit();
+    }
+    Ok(visit)
 }
 
 /// How a connection ended.
@@ -457,7 +477,7 @@ impl Machine {
         };
         let let_in = tokio::select! {
             () = guest.has_to_leave() => return Ended::Crowded,
-            let_in = self.let_in(io, step, direct.is_none()) => let_in,
+            let_in = self.let_in(io, step, direct.as_ref().map(|(place, _)| place)) => let_in,
         };
         let (mut tls, admitted) = match let_in {
             Ok(found) => found,
@@ -465,9 +485,8 @@ impl Machine {
         };
         let app = admitted.app;
         guest.is(app);
-        // Give back the arrival permits. Only a completed welcome starts
-        // a visit on this listener.
-        let _visit = direct.and_then(|(place, _)| place.entered());
+        // Admission now holds the visit and the inside permits.
+        drop(direct);
         let Ok(host) = HeaderValue::try_from(hostname) else {
             return Ended::Failed(io::ErrorKind::InvalidInput.into());
         };
@@ -536,7 +555,7 @@ impl Machine {
         &self,
         io: S,
         step: Duration,
-        by_relay: bool,
+        place: Option<&Place>,
     ) -> Result<(TlsStream<S>, Admission), Ended> {
         let in_time = |_| Ended::Failed(io::ErrorKind::TimedOut.into());
         let mut tls = timeout(step, self.tls.accept(io))
@@ -552,12 +571,12 @@ impl Machine {
             .1
             .export_keying_material([0; 32], EXPORTER, None)
             .map_err(|error| Ended::Failed(io::Error::other(error)))?;
-        let (unpacks, here) = (hello.zstd, hello.here.take().filter(|_| by_relay));
+        let (unpacks, here) = (hello.zstd, hello.here.take().filter(|_| place.is_none()));
         let app = self.check(&exported, hello).await;
         // A client can retire its working relay after a welcome. Check the
         // existing limits first, keeping the same close on a full machine.
         let inside = match app {
-            Ok(app) if !by_relay => Some(self.bounds.inside(app).ok_or(Ended::Crowded)?),
+            Ok(app) if place.is_some() => Some(self.bounds.inside(app).ok_or(Ended::Crowded)?),
             _ => None,
         };
         let answer = match app {
@@ -573,9 +592,8 @@ impl Machine {
             }
             Err(why) => Answer::Refused { why },
         };
-        timeout(step, write_frame(&mut tls, &answer))
+        let visit = send_answer(&mut tls, &answer, step, place)
             .await
-            .map_err(in_time)?
             .map_err(Ended::Failed)?;
         match app {
             Ok(app) => Ok((
@@ -583,6 +601,7 @@ impl Machine {
                 Admission {
                     app,
                     unpacks,
+                    _visit: visit,
                     direct: inside,
                 },
             )),
@@ -657,11 +676,111 @@ impl Machine {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{copy_bidirectional, duplex};
+    use tokio::io::{BufWriter, copy_bidirectional, duplex};
+    use tokio::sync::Barrier;
     use tokio::time::Instant;
 
     use super::*;
+    use crate::DirectActivity;
     use crate::app::{AppKey, connect};
+
+    fn welcome() -> Answer {
+        Answer::Welcome {
+            zstd: true,
+            tickets: Vec::new(),
+            direct: Vec::new(),
+            passing: false,
+        }
+    }
+
+    async fn tracked_place() -> (Arc<DirectActivity>, Place) {
+        let port = Arc::new(DirectActivity::default());
+        let mut place = Bounds::new().place().await;
+        place.track(&port);
+        (port, place)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_expiry_and_direct_welcome_in_both_orders() {
+        for expiry_first in [true, false] {
+            let (port, place) = tracked_place().await;
+            let at_deadline = Barrier::new(2);
+            let expired = Barrier::new(2);
+            let (mut writer, mut reader) = duplex(1);
+            let publish = async {
+                at_deadline.wait().await;
+                if expiry_first {
+                    expired.wait().await;
+                }
+                let result =
+                    send_answer(&mut writer, &welcome(), STEP_DIRECTLY, Some(&place)).await;
+                drop(writer);
+                result
+            };
+            let expire = async {
+                // The owner's last read found no visit. Stop just before
+                // deciding whether to drop the listener and its tasks.
+                assert!(!port.used_since_last_check());
+                at_deadline.wait().await;
+                let mut bytes = Vec::new();
+                if !expiry_first {
+                    // A single byte proves publication has started. The
+                    // rest of the frame cannot fit until we drain it.
+                    bytes.push(reader.read_u8().await.unwrap());
+                }
+                assert!(!port.used_since_last_check());
+                assert_eq!(port.close_if_idle(), expiry_first);
+                if expiry_first {
+                    expired.wait().await;
+                }
+                reader.read_to_end(&mut bytes).await.unwrap();
+                bytes
+            };
+            let (result, bytes) = tokio::join!(publish, expire);
+            if expiry_first {
+                assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::ConnectionAborted));
+                assert!(bytes.is_empty());
+            } else {
+                let visit = result.unwrap().unwrap();
+                assert_eq!(
+                    read_frame::<Answer>(&mut bytes.as_slice()).await.unwrap(),
+                    welcome()
+                );
+                assert!(port.used_since_last_check());
+                assert!(!port.close_if_idle());
+                drop(visit);
+                assert!(!port.close_if_idle());
+                assert!(port.used_since_last_check());
+                assert!(port.close_if_idle());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unfinished_direct_flush_releases_its_hold_without_a_visit() {
+        for cancel in [true, false] {
+            let (port, place) = tracked_place().await;
+            let (writer, _reader) = duplex(1);
+            let mut writer = BufWriter::new(writer);
+            let answer = welcome();
+            let mut write = Box::pin(send_answer(
+                &mut writer,
+                &answer,
+                STEP_DIRECTLY,
+                Some(&place),
+            ));
+            assert!(futures_util::poll!(&mut write).is_pending());
+            assert!(!port.used_since_last_check());
+            assert!(!port.close_if_idle());
+            if cancel {
+                drop(write);
+            } else {
+                assert!(matches!(write.await, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+            }
+            assert!(!port.used_since_last_check());
+            assert!(port.close_if_idle());
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn direct_close_waits_for_the_carrier_but_only_briefly() {

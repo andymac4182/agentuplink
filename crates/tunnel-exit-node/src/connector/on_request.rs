@@ -37,6 +37,22 @@ struct Port {
     accepting: BoxFuture<'static, ()>,
 }
 
+impl Port {
+    fn keep(&mut self, now: Instant) -> bool {
+        if self.activity.used_since_last_check() {
+            self.until = now + AFTER_THE_LAST;
+        }
+        self.until > now || !self.activity.close_if_idle()
+    }
+}
+
+impl Drop for Port {
+    fn drop(&mut self) {
+        // Stop further admissions before the accept loop aborts its tasks.
+        self.activity.close();
+    }
+}
+
 /// Open ports as apps ask for them, and close them, until it is dropped.
 pub(super) async fn serve(machine: &Arc<Machine>) {
     serve_at(machine, || own_addresses(true)).await;
@@ -68,12 +84,7 @@ pub(super) async fn serve_at(machine: &Arc<Machine>, own_addresses: impl Fn() ->
             offer(&mut ports, request, machine, &own_addresses).await;
         } else if !ports.is_empty() {
             let (now, own) = (Instant::now(), own_addresses());
-            ports.retain_mut(|port| {
-                if port.activity.used_since_last_check() {
-                    port.until = now + AFTER_THE_LAST;
-                }
-                port.until > now && own.contains(&port.at.ip())
-            });
+            ports.retain_mut(|port| own.contains(&port.at.ip()) && port.keep(now));
         }
     }
 }
@@ -378,9 +389,12 @@ mod tests {
             // IPv4-only machines can still exercise the per-listener count.
             [_] => {
                 assert!(TcpListener::bind((both[1], 0)).await.is_err());
-                let other = open(HERE, &desk.machine).await.unwrap();
-                let extra = AbortOnDropHandle::new(tokio::spawn(other.accepting));
-                (other.at.to_string(), Some(extra))
+                let mut other = open(HERE, &desk.machine).await.unwrap();
+                let at = other.at.to_string();
+                let extra = AbortOnDropHandle::new(tokio::spawn(async move {
+                    (&mut other.accepting).await;
+                }));
+                (at, Some(extra))
             }
             _ => panic!("expected one port per loopback interface"),
         };

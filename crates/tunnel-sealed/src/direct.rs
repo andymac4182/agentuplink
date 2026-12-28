@@ -4,9 +4,10 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    io,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -59,15 +60,36 @@ pub struct Place {
 /// two of the listener owner's checks.
 #[derive(Debug, Default)]
 pub struct DirectActivity {
+    // A hold spans the welcome write and the entire visit. Idle expiry
+    // can take the gate only with no holds and no unobserved departure.
+    gate: AtomicUsize,
     connected: AtomicUsize,
-    departed: AtomicBool,
 }
 
 impl DirectActivity {
+    const CLOSED: usize = 1;
+    const DEPARTED: usize = 2;
+    const HOLD: usize = 4;
+
     /// Called by the listener owner. Pending handshakes never count.
     #[must_use]
     pub fn used_since_last_check(&self) -> bool {
-        self.connected.load(Ordering::Acquire) != 0 || self.departed.swap(false, Ordering::Relaxed)
+        self.connected.load(Ordering::Acquire) != 0
+            || self.gate.fetch_and(!Self::DEPARTED, Ordering::AcqRel) & Self::DEPARTED != 0
+    }
+
+    /// At the idle deadline, race a welcome for the same gate. If a visit
+    /// came and went since the check, the owner must observe it first.
+    #[must_use]
+    pub fn close_if_idle(&self) -> bool {
+        self.gate
+            .compare_exchange(0, Self::CLOSED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Address loss, sleep and shutdown override even an active visit.
+    pub fn close(&self) {
+        self.gate.fetch_or(Self::CLOSED, Ordering::AcqRel);
     }
 }
 
@@ -77,20 +99,47 @@ impl Place {
         self.port = Some(port.clone());
     }
 
-    pub(crate) fn entered(self) -> Option<Visit> {
-        let port = self.port?;
-        port.connected.fetch_add(1, Ordering::Relaxed);
-        Some(Visit(port))
+    /// Called with the app's inside permits, before the first welcome byte.
+    pub(crate) fn reserve(&self) -> io::Result<Option<Visit>> {
+        let Some(port) = &self.port else {
+            return Ok(None);
+        };
+        port.gate
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |gate| {
+                (gate & DirectActivity::CLOSED == 0).then_some(gate + DirectActivity::HOLD)
+            })
+            .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+        Ok(Some(Visit {
+            port: port.clone(),
+            admitted: false,
+        }))
     }
 }
 
-pub(crate) struct Visit(Arc<DirectActivity>);
+pub(crate) struct Visit {
+    port: Arc<DirectActivity>,
+    admitted: bool,
+}
+
+impl Visit {
+    pub(crate) fn admit(&mut self) {
+        self.port.connected.fetch_add(1, Ordering::Release);
+        self.admitted = true;
+    }
+}
 
 impl Drop for Visit {
     fn drop(&mut self) {
-        // Publish the departure before the last app can be seen as gone.
-        self.0.departed.store(true, Ordering::Relaxed);
-        self.0.connected.fetch_sub(1, Ordering::Release);
+        if self.admitted {
+            self.port
+                .gate
+                .fetch_or(DirectActivity::DEPARTED, Ordering::Release);
+            self.port.connected.fetch_sub(1, Ordering::Release);
+        }
+        // A failed or cancelled welcome releases only its hold.
+        self.port
+            .gate
+            .fetch_sub(DirectActivity::HOLD, Ordering::Release);
     }
 }
 
@@ -296,16 +345,24 @@ mod tests {
         };
         drop(arriving().await);
         assert!(!port.used_since_last_check());
-        drop(arriving().await.entered());
+        let admitted = async || {
+            let mut visit = arriving().await.reserve().unwrap().unwrap();
+            visit.admit();
+            visit
+        };
+        drop(admitted().await);
+        assert!(!port.close_if_idle());
         assert!(port.used_since_last_check());
         assert!(!port.used_since_last_check());
-        let (first, second) = (arriving().await.entered(), arriving().await.entered());
+        let (first, second) = (admitted().await, admitted().await);
         drop(first);
         assert!(port.used_since_last_check());
         assert!(port.used_since_last_check());
         drop(second);
         assert!(port.used_since_last_check());
         assert!(!port.used_since_last_check());
+        assert!(port.close_if_idle());
+        assert!(arriving().await.reserve().is_err());
     }
 
     #[test]
