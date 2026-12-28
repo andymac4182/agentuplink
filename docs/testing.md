@@ -110,6 +110,11 @@ With positive `--rps`, check `forward_outcomes_including_drain` for positive
 `all`, matching `answered` and zero `failed`. This includes calls offered
 during the final metrics read after the timed measurement ends. The same
 outcomes determine the rolling verdict.
+With `--samples`, sort the rows by completion time (second field) and check
+the last `all` rows. Their fifth fields must reproduce the counts of 200
+and other statuses. Earlier rows belong to warmup. The value of `all`
+must be at least `before.ended` plus `after.ended` because those two
+timed counts omit completions during drain.
 In rolling runs, callers finish their last requests before the harness stops
 its in-process exits. Both steps share the original 20-second limit. A timeout,
 failed task or failed relay update fails verification even when all recorded
