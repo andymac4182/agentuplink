@@ -4013,6 +4013,13 @@ impl M2Actor {
             |recovery| recovery.replay.is_none(),
         ) {
             self.config.limits.max_queue_bytes
+        } else if self.recovery.is_none() && self.streams.totals().replay_bytes > 0 {
+            // Confirmation can win the turn immediately BEFORE a writer
+            // failure. While an older ACK is outstanding, its replay copy
+            // owns the reserve. Require ordinary room for the first encoded
+            // echo frame as well, or keep the original input untouched.
+            // The same threshold drives retries on writer release and ACK.
+            self.bulk_headroom().saturating_add(MAX_FRAME_LEN)
         } else {
             self.fresh_bulk_reserve()
         }

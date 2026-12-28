@@ -1037,11 +1037,15 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
     enum Arrival {
         DuringReplay,
         BeforeSnapshot,
+        ConfirmationFirst,
+        HealthyAck,
         FailureAnnounced,
         WriterClosed,
     }
     for (operation, arrival) in [
         (None, Arrival::DuringReplay),
+        (None, Arrival::ConfirmationFirst),
+        (None, Arrival::HealthyAck),
         (None, Arrival::FailureAnnounced),
         (None, Arrival::WriterClosed),
         (Some(HTTP_FORWARD_OPERATION), Arrival::DuringReplay),
@@ -1050,7 +1054,9 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
         (Some(FS_STREAM_OPERATION), Arrival::BeforeSnapshot),
     ] {
         let early = matches!(arrival, Arrival::BeforeSnapshot);
-        let crossing = matches!(arrival, Arrival::FailureAnnounced | Arrival::WriterClosed);
+        let failure_first = matches!(arrival, Arrival::FailureAnnounced | Arrival::WriterClosed);
+        let crossing =
+            failure_first || matches!(arrival, Arrival::ConfirmationFirst | Arrival::HealthyAck);
         let (mut actor, old, mut active, control) =
             test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
         actor.config.limits.max_queue_bytes = MIN_QUEUE;
@@ -1115,24 +1121,26 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
         peers[last as usize - 1].send_frame(input, &second).unwrap();
         let mut active = Some(active);
         if crossing {
-            // DATA arrived under the original grant challenge. The writer
-            // can fail before the control confirmation wins the actor turn.
-            // Its ordered WriterFailed event has not been processed yet.
+            // DATA arrived under the original grant challenge. Confirmation
+            // and the writer's failure announcement can arrive in either
+            // order before the actor processes the ordered failure event.
             actor
                 .handle_frame(old.clone(), first.clone())
                 .await
                 .unwrap();
             assert_eq!(actor.streams[&2].pending_bytes, MAX_PAYLOAD_LEN);
-            actor
-                .active
-                .writer_failure_announced
-                .store(true, Ordering::Release);
+            if failure_first {
+                actor
+                    .active
+                    .writer_failure_announced
+                    .store(true, Ordering::Release);
+            }
             if matches!(arrival, Arrival::WriterClosed) {
                 drop(active.take());
             }
             actor
                 .handle_authorization_confirmed(AuthorizationConfirmed::new(
-                    "confirm-after-announcement",
+                    "confirm-crossing-writer-loss",
                     "challenge",
                     "session",
                     1,
@@ -1153,6 +1161,44 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
             assert!(actor.pending_outputs.is_empty());
             assert_eq!(actor.pending_echo_growth, Some(1));
             assert_eq!(actor.retained_without_writer(), 2 * MAX_PAYLOAD_LEN);
+            assert_eq!(actor.streams[&2].pending_bytes, MAX_PAYLOAD_LEN);
+            if matches!(arrival, Arrival::HealthyAck) {
+                // A healthy carrier needs only the older ACK. No extra
+                // window update or maintenance tick should be required.
+                actor
+                    .handle_frame(old.clone(), Frame::ack(1, old.generation, 1, 1))
+                    .await
+                    .unwrap();
+                actor.progress_pending_outputs().await.unwrap();
+                let mut reflected = Vec::new();
+                for frame in super::output_progress::drain_frames(active.as_mut().unwrap()) {
+                    if frame.kind != FrameKind::Data {
+                        continue;
+                    }
+                    assert_eq!(frame.stream_id, 2);
+                    peers[1].receive_frame(output, &frame).unwrap();
+                    peers[1].mark_delivered(output, frame.sequence).unwrap();
+                    reflected.extend_from_slice(&frame.payload);
+                    actor
+                        .handle_frame(
+                            old.clone(),
+                            Frame::ack(1, old.generation, 2, frame.sequence),
+                        )
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(reflected.len(), first.payload.len() + 1);
+                assert_eq!(reflected, record(&[b"!".as_slice(), &body].concat()));
+                assert_eq!(actor.pending_echo_growth, None);
+                assert_eq!(actor.aggregate_retained_bytes(), 0);
+                continue;
+            }
+            if matches!(arrival, Arrival::ConfirmationFirst) {
+                actor
+                    .active
+                    .writer_failure_announced
+                    .store(true, Ordering::Release);
+            }
         }
         drop(active);
         actor.mark_carrier_closed(&old, true, true).await.unwrap();
