@@ -2144,6 +2144,14 @@ struct OwnerCleanupCounters {
     aborted_owners: AtomicUsize,
 }
 
+impl OwnerCleanupCounters {
+    fn record_stranded(&self, released: usize, abandoned: usize) {
+        self.stranded_released.fetch_add(released, Ordering::AcqRel);
+        self.stranded_abandoned
+            .fetch_add(abandoned, Ordering::AcqRel);
+    }
+}
+
 impl OwnerBacklog {
     fn new(cap: usize) -> (Self, OwnerBacklogDrain) {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -2527,12 +2535,7 @@ impl StrandedClaimRelease {
         let abandoned = claims
             .unsettled_count()
             .saturating_add(owners.unsettled_count());
-        self.counters
-            .stranded_released
-            .fetch_add(released, Ordering::AcqRel);
-        self.counters
-            .stranded_abandoned
-            .fetch_add(abandoned, Ordering::AcqRel);
+        self.counters.record_stranded(released, abandoned);
         (released, abandoned)
     }
 }
@@ -2630,7 +2633,9 @@ impl Drop for StrandedClaimRelease {
                     }
                 })
                 .await;
-                log_stranded_release(released, total.saturating_sub(released));
+                let abandoned = total.saturating_sub(released);
+                counters.record_stranded(released, abandoned);
+                log_stranded_release(released, abandoned);
             });
         }
     }

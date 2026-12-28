@@ -152,6 +152,8 @@ struct HeldCatalog {
     release_renew: Arc<Notify>,
     hold_renew: Arc<AtomicBool>,
     release_delay_ms: Arc<AtomicU64>,
+    release_attempts: Arc<AtomicUsize>,
+    stall_release: Option<(usize, CancellationToken)>,
     releases_in_flight: Arc<AtomicUsize>,
     max_releases_in_flight: Arc<AtomicUsize>,
     /// M6-C40: `establish_node_fence` writes the fence and then reports a
@@ -173,6 +175,8 @@ impl HeldCatalog {
             release_renew: Arc::new(Notify::new()),
             hold_renew: Arc::new(AtomicBool::new(false)),
             release_delay_ms: Arc::new(AtomicU64::new(0)),
+            release_attempts: Arc::default(),
+            stall_release: None,
             releases_in_flight: Arc::new(AtomicUsize::new(0)),
             max_releases_in_flight: Arc::new(AtomicUsize::new(0)),
             establish_lands_then_errors: Arc::new(AtomicBool::new(false)),
@@ -362,6 +366,15 @@ impl Catalog for HeldCatalog {
     }
 
     async fn release_owner(&self, token: &OwnerToken) -> Result<bool, CatalogError> {
+        let attempt = self.release_attempts.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some((hold, entered)) = &self.stall_release
+            && attempt == *hold
+        {
+            // Stall only this attempt, before the catalog sees it. An
+            // inherited exact-token retry can complete normally.
+            entered.cancel();
+            std::future::pending::<()>().await;
+        }
         let in_flight = self.releases_in_flight.fetch_add(1, Ordering::AcqRel) + 1;
         self.max_releases_in_flight
             .fetch_max(in_flight, Ordering::AcqRel);
@@ -1243,6 +1256,36 @@ async fn close_all_releases_more_live_session_owners_than_the_cleanup_queue_hold
     drop(registrations);
 }
 
+/// The worker and a refill can handle the first 128 sessions. Interrupt
+/// the last direct release before mutation, when the channel is empty.
+#[tokio::test(start_paused = true)]
+async fn close_all_preserves_an_in_flight_live_owner_on_actor_abort() {
+    const LIVE: usize = super::CLEANUP_QUEUE_CAPACITY * 2 + 5;
+    let mut catalog = HeldCatalog::new();
+    let entered = CancellationToken::new();
+    catalog.stall_release = Some((LIVE, entered.clone()));
+    let cancel = CancellationToken::new();
+    let handle = test_handle_with_catalog(
+        cancel.clone(),
+        Arc::new(catalog.clone()),
+        Duration::from_secs(30),
+    );
+    let (tenant, devices, _registrations) = register_live_sessions(&handle, &catalog, LIVE).await;
+    cancel.cancel();
+    timeout(super::CLEANUP_SHUTDOWN_TIMEOUT, entered.cancelled())
+        .await
+        .expect("last release started");
+    assert_eq!(still_claimed(&catalog, tenant, &devices).await, 1);
+    handle.abort_actor_task().await;
+    assert_eq!(wait_released(&catalog, tenant, &devices).await, 0);
+    assert_eq!(catalog.release_attempts.load(Ordering::Acquire), LIVE + 1);
+    assert!(handle.owner_backlog.is_empty());
+    assert!(
+        !handle.owner_release_complete(),
+        "abort cannot announce departure"
+    );
+}
+
 /// A network goes and all its devices with it: every transport is dropped
 /// before the actor runs once.  The relay used to have room for 64 of these
 /// events and ended itself, with every other device, on the next.
@@ -1539,6 +1582,80 @@ fn synthetic_owner(label: &str) -> OwnerToken {
         session_id: label.to_owned(),
         epoch: 1,
     }
+}
+
+/// Abort the supervisor with two inherited releases. Its runtime fallback
+/// sees a timeout for one and a settled lookup for the other.
+#[tokio::test(start_paused = true)]
+async fn aborted_supervisor_counts_only_settled_owner_releases() {
+    let mut catalog = HeldCatalog::new();
+    let started = CancellationToken::new();
+    catalog.stall_release = Some((1, started.clone()));
+    let (backlog, drain) = super::OwnerBacklog::new(2);
+    for label in ["timeout", "settled"] {
+        backlog.push(super::OwnerCleanupItem::Token(synthetic_owner(label)));
+    }
+    drop(super::StrandedClaimRelease::holding(
+        super::ActorCleanupState {
+            claims: super::ClaimHandoffs::default(),
+            backlog: drain,
+        },
+        &backlog,
+        Arc::new(catalog.clone()),
+    ));
+    timeout(Duration::from_secs(1), started.cancelled())
+        .await
+        .expect("fallback release started");
+    tokio::time::sleep(super::CLEANUP_OPERATION_TIMEOUT + Duration::from_millis(50)).await;
+    assert_eq!(catalog.release_attempts.load(Ordering::Acquire), 2);
+    let counters = backlog.counters();
+    assert_eq!(counters.aborted_owners.load(Ordering::Acquire), 2);
+    assert_eq!(
+        (
+            counters.stranded_released.load(Ordering::Acquire),
+            counters.stranded_abandoned.load(Ordering::Acquire),
+        ),
+        (1, 1),
+        "the first operation timed out and must not be reported as released"
+    );
+}
+
+/// Cancel a full wave, then drain it through the supervisor. This also
+/// checks that one still-queued token is neither forgotten nor duplicated.
+#[tokio::test(start_paused = true)]
+async fn kept_owner_release_inherits_all_eight_interrupted_calls() {
+    const WAVE: usize = super::OWNER_RELEASE_CONCURRENCY;
+    let catalog = HeldCatalog::new();
+    let shared: tunnel_catalog::SharedCatalog = Arc::new(catalog.clone());
+    let (backlog, mut drain) = super::OwnerBacklog::new(WAVE + 1);
+    for index in 0..=WAVE {
+        backlog.push(super::OwnerCleanupItem::Token(synthetic_owner(&format!(
+            "wave-{index}"
+        ))));
+    }
+    catalog.release_delay_ms.store(100, Ordering::Release);
+    let deadline = tokio::time::Instant::now() + super::CLEANUP_SHUTDOWN_TIMEOUT;
+    let mut first = Box::pin(super::release_backlog_until(
+        &shared, &mut drain, deadline, false,
+    ));
+    assert!(futures_util::poll!(first.as_mut()).is_pending());
+    assert_eq!(catalog.release_attempts.load(Ordering::Acquire), WAVE);
+    drop(first);
+    assert_eq!(backlog.len(), WAVE + 1, "in-flight owners lost on abort");
+    let mut supervisor = super::StrandedClaimRelease::holding(
+        super::ActorCleanupState {
+            claims: super::ClaimHandoffs::default(),
+            backlog: drain,
+        },
+        &backlog,
+        shared,
+    );
+    assert_eq!(supervisor.release().await, (WAVE + 1, 0));
+    assert_eq!(
+        catalog.release_attempts.load(Ordering::Acquire),
+        2 * WAVE + 1
+    );
+    assert!(backlog.is_empty() && backlog.is_sealed());
 }
 
 /// Wait up to 5 s for every one of `device_ids` to be released.
