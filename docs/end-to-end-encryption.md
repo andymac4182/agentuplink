@@ -180,12 +180,31 @@ tunnel-exit-node apps invite --name desk
 by the relay first and names its local addresses in its encrypted hello. Where the machine finds a
 possible match, it lets the system choose a port and names it in the welcome. That costs no extra round trip.
 
+Rust callers keep `Direct { listen: SocketAddr, from, at }` for a fixed address. The ordinary
+`connector::run` leaves temporary requests off. To opt in, use `connector::run_with_direct_requests`
+with `DirectRequests::On` and sealing enabled with `direct: None`. The command remembers ask mode as
+an explicit null `listen` inside the saved direct setting. A missing direct setting remains off.
+
 - It listens only at the machine's private, link-local and Tailscale addresses, and never at one that the internet knows.
-- Each listener has its own timer, checked once a second. An unused port expires 30 seconds after its last
-  offer. Once an app uses it, it stays open for five minutes after the last app leaves. A visit shorter
-  than one check counts too. A TCP connection alone does not renew it.
+- The machine binds a new port provisionally. After flushing the relay welcome locally, the writer
+  samples the clock and sends that time to the listener owner. The owner starts accepting only after
+  it receives a valid receipt. The 30-second offer runs from the sample. This gives no proof that
+  the app received the welcome. A failed or cancelled write adds no time. The machine waits up to
+  500 ms for addresses and 15 seconds to write a relay welcome.
+- At most 16 offers can await confirmation. The owner fixes one expiry cutoff before scanning the
+  receipts. It rescans without waiting while each pass removes at least one receipt, then processes
+  the collected batch in timestamp order. Each sample must precede its request deadline. A renewal
+  must also precede the listener deadline, including any extension earned earlier in the batch.
+- A writer can pause between sampling the clock and sending the receipt. Sampling alone cannot
+  extend an existing offer or reserve a place in the batch. A later batch can use the sample
+  only while the owner still has the request and the same listener. It cannot reopen an expired
+  listener or make the owner reconsider an earlier rejection.
+- Each listener checks for expiry once a second. An app that wins admission holds the port before the
+  first byte of its direct welcome. If idle expiry wins, the machine sends no welcome on that connection.
+  A successful direct welcome keeps the port open through the visit and for five minutes after the
+  last app leaves. Even a visit between checks counts. TCP alone and a failed welcome earn no idle time.
 - The machine drops the listener when its address disappears and drops all temporary listeners on shutdown
-  or a detected sleep. A canceled request does not keep a port open if the reply can no longer be delivered.
+  or a detected sleep, including those still waiting for a welcome.
 - The fork keeps temporary addresses in memory. It compares local addresses when choosing a route.
   A change during an outstanding request or delayed retry is a separate client case.
 - The machine checks at most 32 hints. It compares the first half of a private IPv4 address or the `/64` of a

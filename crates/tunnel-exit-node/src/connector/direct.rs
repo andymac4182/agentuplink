@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{net::TcpListener, task::JoinSet};
 use tunnel_sealed::{DirectActivity, Machine, is_direct};
 
-use super::{Event, Observer, on_request};
+use super::{Event, Observer};
 
 /// A machine that changes networks has another address then.
 const LOOK_AGAIN: Duration = Duration::from_secs(5);
@@ -41,38 +41,20 @@ pub enum From {
 /// Where this machine takes sealed connections itself.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Direct {
-    /// `None` opens a port only when an app asks for it that is in by the
-    /// relay ([`on_request`]).
-    // A saved ask mode explicitly writes null. A missing field in a
-    // damaged entry must not enable a listener.
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    pub listen: Option<SocketAddr>,
+    pub listen: SocketAddr,
     #[serde(default)]
     pub from: From,
     /// What apps are told besides the addresses this machine finds, such as
     /// the name of a router that leads here.
     #[serde(default)]
     pub at: Vec<String>,
-    /// For the paired test only. Never discover or bind a real interface.
-    #[cfg(feature = "test-hooks")]
-    #[serde(skip)]
-    pub ask_on_loopback: bool,
 }
 
 impl Direct {
     /// From what a person writes: an address and a port, `near` or `anywhere`,
-    /// and addresses with commas between.  Or `ask` alone.
+    /// and addresses with commas between.
     #[must_use]
     pub fn parse(listen: &str, from: Option<&str>, at: Option<&str>) -> Option<Self> {
-        if listen == "ask" {
-            return from.or(at).is_none().then_some(Self {
-                listen: None,
-                from: From::Near,
-                at: Vec::new(),
-                #[cfg(feature = "test-hooks")]
-                ask_on_loopback: false,
-            });
-        }
         let listen: SocketAddr = listen.parse().ok()?;
         let from = match from {
             None | Some("near") => From::Near,
@@ -83,24 +65,22 @@ impl Direct {
             .map(|at| at.split(',').map(str::to_owned).collect())
             .unwrap_or_default();
         (listen.port() > 0 && at.iter().all(|it| is_direct(it))).then_some(Self {
-            listen: Some(listen),
+            listen,
             from,
             at,
-            #[cfg(feature = "test-hooks")]
-            ask_on_loopback: false,
         })
     }
 
     /// What apps are told now.
-    fn addresses(&self, listen: SocketAddr) -> Vec<String> {
+    fn addresses(&self) -> Vec<String> {
         let mut all = self.at.clone();
-        let own = if listen.ip().is_unspecified() {
-            own_addresses(listen.is_ipv6())
+        let own = if self.listen.ip().is_unspecified() {
+            own_addresses(self.listen.is_ipv6())
         } else {
-            vec![listen.ip()]
+            vec![self.listen.ip()]
         };
         for ip in own {
-            let address = SocketAddr::new(ip, listen.port()).to_string();
+            let address = SocketAddr::new(ip, self.listen.port()).to_string();
             if !all.contains(&address) {
                 all.push(address);
             }
@@ -176,21 +156,12 @@ fn is_near(peer: IpAddr, here: IpAddr) -> bool {
 
 /// Take connections until it is dropped, and tell `machine` where.
 pub(super) async fn serve(direct: &Direct, machine: &Arc<Machine>, observer: &dyn Observer) {
-    let Some(listen) = direct.listen else {
-        // Invites are not to name an address that an earlier run had.
-        let _ = machine.at_directly(Vec::new()).await;
-        #[cfg(feature = "test-hooks")]
-        if direct.ask_on_loopback {
-            return on_request::serve_at(machine, || vec![Ipv4Addr::LOCALHOST.into()]).await;
-        }
-        return on_request::serve(machine).await;
-    };
     let mut said = String::new();
     let listener = loop {
-        match TcpListener::bind(listen).await {
+        match TcpListener::bind(direct.listen).await {
             Ok(listener) => break listener,
             Err(error) => {
-                let error = format!("sealed connections at {listen}: {error}");
+                let error = format!("sealed connections at {}: {error}", direct.listen);
                 if said != error {
                     observer.note(&error);
                     said = error;
@@ -203,7 +174,7 @@ pub(super) async fn serve(direct: &Direct, machine: &Arc<Machine>, observer: &dy
         let mut told = None;
         loop {
             let find = direct.clone();
-            let at = tokio::task::spawn_blocking(move || find.addresses(listen)).await;
+            let at = tokio::task::spawn_blocking(move || find.addresses()).await;
             if let Ok(at) = at
                 && told.as_ref() != Some(&at)
                 && machine.at_directly(at.clone()).await.is_ok()
@@ -299,16 +270,15 @@ mod tests {
         .unwrap();
         assert_eq!(named.from, From::Anywhere);
         assert_eq!(
-            named.addresses(named.listen.unwrap()),
+            named.addresses(),
             [
                 "home.example.com:7443",
                 "203.0.113.9:7443",
                 "192.168.1.5:7443"
             ]
         );
-        let asked = Direct::parse("ask", None, None).unwrap();
-        assert_eq!(asked.listen, None);
         for (listen, from, at) in [
+            ("ask", None, None),
             ("ask", Some("anywhere"), None),
             ("ask", None, Some("home.example.com:7443")),
             ("7443", None, None),

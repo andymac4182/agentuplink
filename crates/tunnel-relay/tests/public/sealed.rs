@@ -454,6 +454,7 @@ async fn paired_sealed_client() {
         process::{Child, Command},
         time::timeout,
     };
+    use tunnel_exit_node::connector::DirectRequests;
 
     const DEADLINE: Duration = Duration::from_secs(25);
 
@@ -537,20 +538,16 @@ async fn paired_sealed_client() {
         timeout(DEADLINE, started).await.expect("upload deadline");
         input
     };
-    let start = |direct| {
-        deployment.connect_sealed(
+    let start = |requests| {
+        deployment.connect_with_direct_requests(
             &token,
             "machine",
-            Some(Sealing {
-                direct,
-                ..sealing(&host, false)
-            }),
+            Some(sealing(&host, false)),
+            requests,
         )
     };
     for variant in ["control", "candidate"] {
-        let mut ask = Direct::parse("ask", None, None).unwrap();
-        ask.ask_on_loopback = true;
-        let running = start(Some(ask));
+        let running = start(DirectRequests::Loopback);
         running.ready().await;
         assert_eq!(
             is_proxied(&deployment).await,
@@ -599,7 +596,7 @@ async fn paired_sealed_client() {
         assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
 
         // Keep the watcher key across restart, without another invitation.
-        let running = start(None);
+        let running = start(DirectRequests::Off);
         running.ready().await;
         input.write_all(b"restarted\n").await.unwrap();
         drop(input);

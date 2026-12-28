@@ -38,7 +38,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub use direct::{DirectActivity, Place};
 pub use invite::{Invite, InviteError, is_direct};
-pub use machine::{Asked, Ended, Machine};
+pub use machine::{Asked, Ended, Machine, PortRequest};
 pub use store::{Approved, Store};
 
 /// Where a machine takes these connections.

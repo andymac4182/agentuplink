@@ -22,7 +22,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tunnel_connector::LoopbackOrigin;
-use tunnel_exit_node::connector::{Direct, Event, Observer, Sealing, run_directly};
+use tunnel_exit_node::connector::{
+    ConnectorOptions, Direct, DirectRequests, Event, From, Observer, Sealing, run_directly,
+    run_with_direct_requests,
+};
 use tunnel_sealed::{
     Fingerprint, Invite, Refusal, Store,
     app::{AppKey, Connection, connect_websocket, empty},
@@ -38,6 +41,67 @@ struct Told(mpsc::UnboundedSender<Event>);
 impl Observer for Told {
     fn event(&self, event: &Event) {
         let _ = self.0.send(event.clone());
+    }
+}
+
+/// A downstream caller can still initialize, destructure and serialize all
+/// three fixed-listener fields, including when test hooks are compiled.
+#[test]
+fn fixed_direct_callers_keep_their_socket_address_and_saved_shape() {
+    let listen: SocketAddr = "127.0.0.1:7443".parse().unwrap();
+    let direct = Direct {
+        listen,
+        from: From::Near,
+        at: Vec::new(),
+    };
+    assert_eq!(DirectRequests::default(), DirectRequests::Off);
+    assert_eq!(
+        Direct::parse(&listen.to_string(), None, None),
+        Some(direct.clone())
+    );
+    let saved = serde_json::json!({"listen":"127.0.0.1:7443","from":"near","at":[]});
+    assert_eq!(serde_json::to_value(&direct).unwrap(), saved);
+    let Direct {
+        listen: bound,
+        from,
+        at,
+    } = serde_json::from_value::<Direct>(saved).unwrap();
+    assert_eq!((bound, from), (listen, From::Near));
+    assert!(at.is_empty());
+    assert!(serde_json::from_str::<Direct>(r#"{"listen":null}"#).is_err());
+    assert!(Direct::parse("ask", None, None).is_none());
+}
+
+#[tokio::test]
+async fn direct_requests_require_sealing_and_exclude_a_fixed_listener() {
+    let home = tempfile::tempdir().unwrap();
+    let fixed = Sealing {
+        origin: LoopbackOrigin::new("127.0.0.1", 3000).unwrap(),
+        only: false,
+        direct: Direct::parse("127.0.0.1:7443", None, None),
+    };
+    for sealing in [None, Some(fixed)] {
+        let options = ConnectorOptions {
+            token: String::new(),
+            state_dir: home.path().to_owned(),
+            extra_ca_file: None,
+            proxy: None,
+            allow_file: None,
+            sealing,
+        };
+        let (events, mut seen) = mpsc::unbounded_channel();
+        let run = run_with_direct_requests(
+            options,
+            Arc::new(Told(events)),
+            CancellationToken::new(),
+            DirectRequests::On,
+        );
+        let result = timeout(SOON, run).await.unwrap();
+        assert_eq!(
+            result.unwrap_err(),
+            "direct requests need sealing without a fixed listener"
+        );
+        assert!(seen.try_recv().is_err());
     }
 }
 

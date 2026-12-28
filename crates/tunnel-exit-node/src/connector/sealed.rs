@@ -36,9 +36,10 @@ use tunnel_http_bridge::ChannelBody;
 use tunnel_sealed::{Machine, PATH, Store};
 
 use super::{
-    Event, Observer, Shared,
+    DirectRequests, Event, Observer, Shared,
     direct::{self, Direct},
     handler::dial,
+    on_request,
 };
 use crate::http_forward::HttpBody;
 
@@ -123,14 +124,21 @@ impl Sealed {
 
     /// Take the connections that come to this machine itself, until it is
     /// dropped.
-    pub(super) async fn serve_directly(&self, observer: &dyn Observer) {
-        let Some(direct) = &self.direct else {
-            // Invites are not to name an address that an earlier run had.  An
-            // app that is told of one all the same goes by the relay.
-            let _ = self.machine.at_directly(Vec::new()).await;
-            return std::future::pending().await;
-        };
-        direct::serve(direct, &self.machine, observer).await;
+    pub(super) async fn serve_directly(&self, observer: &dyn Observer, requests: DirectRequests) {
+        if let Some(direct) = &self.direct {
+            return direct::serve(direct, &self.machine, observer).await;
+        }
+        // Invites are not to name an address that an earlier run had.
+        let _ = self.machine.at_directly(Vec::new()).await;
+        match requests {
+            DirectRequests::Off => std::future::pending().await,
+            DirectRequests::On => on_request::serve(&self.machine).await,
+            #[cfg(feature = "test-hooks")]
+            DirectRequests::Loopback => {
+                on_request::serve_at(&self.machine, || vec![std::net::Ipv4Addr::LOCALHOST.into()])
+                    .await
+            }
+        }
     }
 
     /// The machine's public name, from the relay.  An app that is led

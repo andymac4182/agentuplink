@@ -124,14 +124,64 @@ The ordinary public suite needs no local client checkout. Managed settings,
 physical interfaces, OS sleep, the desktop UI and hosted infrastructure
 are outside this gate.
 
-Run the listener checks independently with
-`cargo test --locked -p tunnel-exit-node --lib connector::on_request::tests`.
-They use real loopback sockets and advance Tokio's clock between connections
+### Focused listener reruns
+
+Run these from the integrated checkout with its existing debug target.
+The first group needs no Redis, client checkout or external service.
+
+```sh
+set -eu
+: "${CARGO_TARGET_DIR:?set the existing target for this worktree}"
+export CARGO_TARGET_DIR CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+nice -n 12 cargo fmt --all -- --check
+nice -n 12 cargo test --locked -p tunnel-sealed --lib -- --test-threads=1 \
+  machine::tests:: direct::tests::only_admitted_visits_count_even_if_they_end_between_checks \
+  tests::no_direct_welcome_without_a_place_and_the_relay_keeps_working \
+  tests::the_app_sends_interface_hints_only_on_request_and_within_the_limit
+nice -n 12 cargo test --locked -p tunnel-exit-node --lib -- --test-threads=1 \
+  connector::on_request::tests:: connector::direct::tests::
+nice -n 12 cargo test --locked -p tunnel-exit-node --bin tunnel-exit-node -- --test-threads=1 \
+  connector_command::tests:: join_command::tests:: direct_command::tests::
+nice -n 12 cargo test --locked -p tunnel-exit-node --test connector_cli -- --test-threads=1 \
+  a_new_join_rejects_direct_without_sealing_before_enrolling asking_by_environment_also_requires_sealing
+nice -n 12 cargo test --locked -p tunnel-exit-node --test direct -- --test-threads=1 \
+  fixed_direct_callers_keep_their_socket_address_and_saved_shape \
+  direct_requests_require_sealing_and_exclude_a_fixed_listener \
+  an_app_comes_in_with_no_relay_and_comes_back_after_a_restart
+nice -n 12 cargo test --locked -p tunnel-exit-node --features test-hooks --test direct -- \
+  --exact fixed_direct_callers_keep_their_socket_address_and_saved_shape
+nice -n 12 cargo clippy --locked -p tunnel-sealed -p tunnel-exit-node -p tunnel-relay --all-targets -- -D warnings
+nice -n 12 cargo clippy --locked -p tunnel-relay --features sealed-client-test --test public -- -D warnings
+```
+
+The machine tests order idle expiry before and after the first welcome
+byte. A buffered writer checks cancellation, disconnect, timeout and
+successful flush after address delivery. The owner tests exercise both
+new and renewed ports, overlapping offers and shutdown. Two barrier
+tests pause the owner after selecting a timer tick or a new request.
+They publish a renewal before or after the old deadline and resume the
+owner after that deadline with another writer stalled. A timely renewal
+must keep the same listener. A late one must not revive it. A third test
+queues renewals that flush in the opposite order to their requests.
+
+Another test pauses the scan just after it finds receiver A empty at
+29.90 seconds. It publishes A and B with simulated samples of 29.95 and
+32 seconds before the owner reads B. The rescan must collect A in the
+same batch so the 30-second deadline moves to 59.95 and then 62 seconds.
+A separate test delays publication of A past that batch. B earns no
+extension. A alone can extend the same live listener to 59.95 seconds,
+and a receipt arriving after the listener is removed cannot restore it.
+A stalled third writer crosses its request deadline during the pause.
+The original cutoff keeps that request pending until the next check.
+
+The socket tests use real loopback sockets and advance Tokio's clock between connections
 to cross the production 30-second offer and 300-second idle deadlines.
 On a dual-stack host, one request opens both loopback listeners. The unused
 IPv4 listener expires while the IPv6 connection still carries requests.
 On an IPv4-only host, the test opens a second IPv4 listener separately.
 These checks do not wait five wall-clock minutes or put the computer to sleep.
+Then use the paired command above with the same target and dedicated
+loopback Redis. The focused checks alone do not verify either paired route.
 
 ## Direct device transport checks
 

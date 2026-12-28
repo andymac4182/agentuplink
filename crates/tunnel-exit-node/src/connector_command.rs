@@ -4,12 +4,15 @@
 use std::{
     ffi::OsString,
     io::{Read, Write},
+    net::SocketAddr,
     sync::{Arc, mpsc},
 };
 
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tunnel_exit_node::connector::{
-    ConnectorOptions, Direct, Event, Observer, PROTOCOL, Sealing, run,
+    ConnectorOptions, Direct, DirectRequests, Event, From, Observer, PROTOCOL, Sealing,
+    run_with_direct_requests,
 };
 
 use crate::{Cause, CliError, allow_command, join_command, open_files};
@@ -111,20 +114,62 @@ fn sealing(mode: Option<&str>, origin: Option<&str>) -> Result<Option<Sealing>, 
     }))
 }
 
-/// `listen` as `ADDRESS:PORT`, `from` as `near` or `anywhere`, and `at` as
-/// addresses with commas between.
+/// The command's saved format also represents an explicit `ask`. A
+/// missing listen field must never be interpreted as an explicit null.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct DirectSetting {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    listen: Option<SocketAddr>,
+    #[serde(default)]
+    from: From,
+    #[serde(default)]
+    at: Vec<String>,
+}
+
+impl DirectSetting {
+    pub(crate) fn parse(listen: &str, from: Option<&str>, at: Option<&str>) -> Option<Self> {
+        if listen == "ask" && from.or(at).is_none() {
+            return Some(Self {
+                listen: None,
+                from: From::Near,
+                at: Vec::new(),
+            });
+        }
+        let Direct { listen, from, at } = Direct::parse(listen, from, at)?;
+        Some(Self {
+            listen: Some(listen),
+            from,
+            at,
+        })
+    }
+
+    pub(crate) fn apply(self, sealing: &mut Sealing) -> Result<DirectRequests, CliError> {
+        let Self { listen, from, at } = self;
+        if let Some(listen) = listen {
+            sealing.direct = Some(Direct { listen, from, at });
+            Ok(DirectRequests::Off)
+        } else if from == From::Near && at.is_empty() {
+            Ok(DirectRequests::On)
+        } else {
+            Err(config_error(
+                "a saved direct request cannot specify a fixed listener policy",
+            ))
+        }
+    }
+}
+
 fn direct(
     listen: Option<&str>,
     from: Option<&str>,
     at: Option<&str>,
-) -> Result<Option<Direct>, CliError> {
+) -> Result<Option<DirectSetting>, CliError> {
     let Some(listen) = listen else {
         return match from.or(at) {
             None => Ok(None),
             Some(_) => Err(config_error("RELAY_CONNECTOR_DIRECT is not set")),
         };
     };
-    Direct::parse(listen, from, at).map(Some).ok_or_else(|| {
+    DirectSetting::parse(listen, from, at).map(Some).ok_or_else(|| {
         config_error(
             "RELAY_CONNECTOR_DIRECT is ask, or an address and a port, RELAY_CONNECTOR_DIRECT_FROM near or anywhere, and RELAY_CONNECTOR_DIRECT_AT hosts and ports with commas between",
         )
@@ -155,6 +200,7 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
         return Ok(());
     };
     let missing = |name: &str| config_error(format!("{name} is not set"));
+    let mut requests = DirectRequests::Off;
     let options = ConnectorOptions {
         token: text("RELAY_CONNECTOR_TOKEN")?.ok_or_else(|| missing("RELAY_CONNECTOR_TOKEN"))?,
         state_dir: variable("RELAY_CONNECTOR_STATE_DIR")
@@ -175,13 +221,13 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
                 text("RELAY_CONNECTOR_DIRECT_AT")?.as_deref(),
             )?;
             match (&mut sealing, direct) {
-                (Some(sealing), direct) => sealing.direct = direct,
+                (Some(sealing), Some(direct)) => requests = direct.apply(sealing)?,
                 (None, Some(_)) => {
                     return Err(config_error(
                         "RELAY_CONNECTOR_DIRECT needs RELAY_CONNECTOR_SEALED on or only",
                     ));
                 }
-                (None, None) => {}
+                (_, None) => {}
             }
             sealing
         },
@@ -207,7 +253,9 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
         queue,
         stop: stop.clone(),
     });
-    run(options, lines, stop).await.map_err(config_error)
+    run_with_direct_requests(options, lines, stop, requests)
+        .await
+        .map_err(config_error)
 }
 
 #[cfg(unix)]

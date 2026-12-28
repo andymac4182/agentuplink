@@ -11,12 +11,13 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use futures_util::future::{BoxFuture, join_all};
+use futures_util::future::{BoxFuture, join_all, select_all};
 use tokio::{
     net::TcpListener,
-    time::{Instant, MissedTickBehavior, interval},
+    sync::{mpsc, oneshot},
+    time::{Instant, Interval, MissedTickBehavior, interval, timeout_at},
 };
-use tunnel_sealed::{Asked, DirectActivity, Machine};
+use tunnel_sealed::{Asked, DirectActivity, Machine, PortRequest};
 
 use super::direct::{From, accept, is_shared, own_addresses};
 
@@ -27,14 +28,197 @@ const AFTER_THE_LAST: Duration = Duration::from_secs(300);
 const LOOK: Duration = Duration::from_secs(1);
 /// The computer slept, and may be anywhere now.
 const SLEPT: Duration = Duration::from_secs(10);
+/// Bound outstanding receipts separately from the machine's input queue.
+const MAX_PENDING: usize = 16;
 
 struct Port {
     at: SocketAddr,
-    until: Instant,
+    // Start polling a new socket for accepts only after a valid receipt.
+    // An existing socket keeps its original deadline meanwhile.
+    until: Option<Instant>,
+    pending: usize,
     activity: Arc<DirectActivity>,
     // Dropping the port must close the socket before the owner returns.
     // A spawned task could retain it until cancellation was polled.
     accepting: BoxFuture<'static, ()>,
+}
+
+impl Port {
+    fn keep(&mut self, now: Instant) -> bool {
+        let Some(until) = &mut self.until else {
+            return self.pending != 0;
+        };
+        if self.activity.used_since_last_check() {
+            *until = now + AFTER_THE_LAST;
+        }
+        *until > now || !self.activity.close_if_idle()
+    }
+}
+
+impl Drop for Port {
+    fn drop(&mut self) {
+        // Stop further admissions before the accept loop aborts its tasks.
+        self.activity.close();
+    }
+}
+
+struct Delivery {
+    // Identity, not address. The system can reuse a port after network loss.
+    listeners: Vec<Arc<DirectActivity>>,
+    flushed: Option<Instant>,
+}
+
+impl Delivery {
+    fn settle(self, ports: &mut Vec<Port>) {
+        ports.retain_mut(|port| {
+            if !self
+                .listeners
+                .iter()
+                .any(|id| Arc::ptr_eq(id, &port.activity))
+            {
+                return true;
+            }
+            port.pending -= 1;
+            if let Some(at) = self.flushed
+                && port.until.is_none_or(|until| at < until)
+            {
+                port.until = port.until.max(Some(at + FOR_ONE_THAT_ASKED));
+            }
+            // Drop the last unconfirmed binding immediately. Expire a
+            // committed port only after settling the batch, so a cancellation
+            // cannot discard a successful renewal collected with it.
+            port.until.is_some() || port.pending != 0
+        });
+    }
+}
+
+struct Receipt {
+    listeners: Vec<Arc<DirectActivity>>,
+    flushed: oneshot::Receiver<Instant>,
+    deadline: Instant,
+}
+
+impl Receipt {
+    fn finish(self, flushed: Option<Instant>) -> Delivery {
+        Delivery {
+            listeners: self.listeners,
+            flushed: flushed.filter(|at| *at < self.deadline),
+        }
+    }
+}
+
+/// Keep the receivers directly accessible. A wakeup may still be queued
+/// when the owner has already selected another event.
+#[derive(Default)]
+struct Pending {
+    receipts: Vec<Receipt>,
+    // Simulate a preemption between two receiver reads in the real scan.
+    #[cfg(test)]
+    after_empty: Option<Box<dyn FnOnce(usize) + Send>>,
+}
+
+impl Pending {
+    async fn next(&mut self) -> Option<Delivery> {
+        let (first, deadline) = self
+            .receipts
+            .iter()
+            .enumerate()
+            .map(|(index, receipt)| (index, receipt.deadline))
+            .min_by_key(|&(_, deadline)| deadline)?;
+        let waiting = select_all(self.receipts.iter_mut().map(|receipt| &mut receipt.flushed));
+        let ready = timeout_at(deadline, waiting)
+            .await
+            .ok()
+            .map(|(result, index, _)| (index, result.ok()));
+        let (index, flushed) =
+            ready.unwrap_or_else(|| (first, self.receipts[first].flushed.try_recv().ok()));
+        Some(self.receipts.swap_remove(index).finish(flushed))
+    }
+
+    /// If B is ready, A might have published before B but after we checked
+    /// A. Rescan before settling either. Each extra pass has fewer slots
+    /// and uses the original cutoff. With 16 slots this takes at most 136
+    /// nonblocking reads, even if a writer stalls.
+    fn reconcile(&mut self, ports: &mut Vec<Port>, cutoff: Instant, selected: Option<Delivery>) {
+        let mut ready = Vec::new();
+        ready.extend(selected);
+        while !self.receipts.is_empty() {
+            let before = self.receipts.len();
+            for index in (0..before).rev() {
+                let receipt = &mut self.receipts[index];
+                let flushed = match receipt.flushed.try_recv() {
+                    Ok(at) => Some(at),
+                    Err(oneshot::error::TryRecvError::Empty) if cutoff < receipt.deadline => {
+                        #[cfg(test)]
+                        if let Some(resume) = self.after_empty.take() {
+                            resume(index);
+                        }
+                        continue;
+                    }
+                    Err(_) => None,
+                };
+                ready.push(self.receipts.swap_remove(index).finish(flushed));
+            }
+            if self.receipts.len() == before {
+                break;
+            }
+        }
+        // Order only the receipts collected in this batch. A timestamp
+        // sampled by a preempted writer cannot reserve a place in it.
+        ready.sort_unstable_by_key(|delivery| delivery.flushed);
+        for delivery in ready {
+            delivery.settle(ports);
+        }
+    }
+}
+
+enum Event {
+    Check,
+    Offer(PortRequest),
+    Delivered(Delivery),
+}
+
+impl Event {
+    async fn select(
+        ports: &mut [Port],
+        pending: &mut Pending,
+        look: &mut Interval,
+        asked: &mut mpsc::Receiver<PortRequest>,
+    ) -> Option<Self> {
+        let ready = ports.iter().any(|port| port.until.is_some());
+        let accepting = ports.iter_mut().filter(|port| port.until.is_some());
+        tokio::select! {
+            biased;
+            Some(delivery) = pending.next() => Some(Self::Delivered(delivery)),
+            _ = look.tick() => Some(Self::Check),
+            _ = join_all(accepting.map(|port| &mut port.accepting)), if ready => None,
+            next = asked.recv() => next.map(Self::Offer),
+        }
+    }
+
+    async fn apply(
+        self,
+        ports: &mut Vec<Port>,
+        pending: &mut Pending,
+        machine: &Arc<Machine>,
+        own_addresses: impl Fn() -> Vec<IpAddr>,
+    ) {
+        if let Self::Delivered(delivery) = self {
+            pending.reconcile(ports, Instant::now(), Some(delivery));
+            return;
+        }
+        let own = (matches!(self, Self::Check) && !ports.is_empty()).then(&own_addresses);
+        // A tick and a fresh ask both freeze expiry before the scan.
+        // A writer that has only sampled its clock cannot delay expiry.
+        let now = Instant::now();
+        pending.reconcile(ports, now, None);
+        ports.retain_mut(|port| {
+            own.as_ref().is_none_or(|ips| ips.contains(&port.at.ip())) && port.keep(now)
+        });
+        if let Self::Offer(request) = self {
+            offer(ports, pending, request, machine, own_addresses).await;
+        }
+    }
 }
 
 /// Open ports as apps ask for them, and close them, until it is dropped.
@@ -43,50 +227,48 @@ pub(super) async fn serve(machine: &Arc<Machine>) {
 }
 
 pub(super) async fn serve_at(machine: &Arc<Machine>, own_addresses: impl Fn() -> Vec<IpAddr>) {
-    let mut asked = machine.asked();
+    serve_requests(machine, own_addresses, machine.requested_ports()).await;
+}
+
+async fn serve_requests(
+    machine: &Arc<Machine>,
+    own_addresses: impl Fn() -> Vec<IpAddr>,
+    mut asked: mpsc::Receiver<PortRequest>,
+) {
     let mut ports: Vec<Port> = Vec::new();
+    let mut pending = Pending::default();
     let mut look = interval(LOOK);
     look.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut looked = SystemTime::now();
-    loop {
-        let request = tokio::select! {
-            biased;
-            _ = look.tick() => None,
-            _ = join_all(ports.iter_mut().map(|port| &mut port.accepting)), if !ports.is_empty() => return,
-            next = asked.recv() => match next {
-                Some(request) => Some(request),
-                None => return,
-            },
-        };
+    while let Some(event) = Event::select(&mut ports, &mut pending, &mut look, &mut asked).await {
         // A relay request can arrive before the first timer tick after sleep.
         let now = SystemTime::now();
         if now.duration_since(looked).map_or(true, |gap| gap > SLEPT) {
             ports.clear();
+            pending.receipts.clear();
         }
         looked = now;
-        if let Some(request) = request {
-            offer(&mut ports, request, machine, &own_addresses).await;
-        } else if !ports.is_empty() {
-            let (now, own) = (Instant::now(), own_addresses());
-            ports.retain_mut(|port| {
-                if port.activity.used_since_last_check() {
-                    port.until = now + AFTER_THE_LAST;
-                }
-                port.until > now && own.contains(&port.at.ip())
-            });
-        }
+        event
+            .apply(&mut ports, &mut pending, machine, &own_addresses)
+            .await;
     }
 }
 
-/// A relay connection can stop waiting while a port is being opened.
-/// Only keep or renew listeners if the answer was delivered.
+/// The channel only hands addresses to the writer. Until its receipt
+/// arrives, a request earns no time on either new or existing listeners.
 async fn offer(
     ports: &mut Vec<Port>,
-    Asked { here, answer }: Asked,
+    pending: &mut Pending,
+    request: PortRequest,
     machine: &Arc<Machine>,
     own_addresses: impl FnOnce() -> Vec<IpAddr>,
 ) {
-    if answer.is_closed() {
+    let PortRequest {
+        asked: Asked { here, answer },
+        flushed,
+        deadline,
+    } = request;
+    if answer.is_closed() || pending.receipts.len() >= MAX_PENDING || Instant::now() >= deadline {
         return;
     }
     let before = ports.len();
@@ -102,19 +284,27 @@ async fn offer(
             ports.push(port);
         }
     }
-    if answer
-        .send(at.iter().map(ToString::to_string).collect())
-        .is_err()
+    if Instant::now() >= deadline
+        || answer
+            .send(at.iter().map(ToString::to_string).collect())
+            .is_err()
     {
         ports.truncate(before);
         return;
     }
-    let until = Instant::now() + FOR_ONE_THAT_ASKED;
-    for port in ports {
-        if at.contains(&port.at) {
-            port.until = port.until.max(until);
-        }
+    if at.is_empty() {
+        return;
     }
+    let mut listeners = Vec::new();
+    for port in ports.iter_mut().filter(|port| at.contains(&port.at)) {
+        port.pending += 1;
+        listeners.push(port.activity.clone());
+    }
+    pending.receipts.push(Receipt {
+        listeners,
+        flushed,
+        deadline,
+    });
 }
 
 async fn open(own: IpAddr, machine: &Arc<Machine>) -> Option<Port> {
@@ -127,7 +317,8 @@ async fn open(own: IpAddr, machine: &Arc<Machine>) -> Option<Port> {
     let accepting = async move { accept(&listener, From::Near, &machine, Some(&visits)).await };
     Some(Port {
         at,
-        until: Instant::now() + FOR_ONE_THAT_ASKED,
+        until: None,
+        pending: 0,
         activity,
         accepting: Box::pin(accepting),
     })
@@ -164,6 +355,7 @@ mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
+        sync::Barrier,
     };
     use tokio_util::task::AbortOnDropHandle;
     use tunnel_connector::LoopbackOrigin;
@@ -378,9 +570,12 @@ mod tests {
             // IPv4-only machines can still exercise the per-listener count.
             [_] => {
                 assert!(TcpListener::bind((both[1], 0)).await.is_err());
-                let other = open(HERE, &desk.machine).await.unwrap();
-                let extra = AbortOnDropHandle::new(tokio::spawn(other.accepting));
-                (other.at.to_string(), Some(extra))
+                let mut other = open(HERE, &desk.machine).await.unwrap();
+                let at = other.at.to_string();
+                let extra = AbortOnDropHandle::new(tokio::spawn(async move {
+                    (&mut other.accepting).await;
+                }));
+                (at, Some(extra))
             }
             _ => panic!("expected one port per loopback interface"),
         };
@@ -403,42 +598,453 @@ mod tests {
         assert!(!desk.asks(&[HERE]).await.direct_is_passing());
     }
 
+    fn request() -> (
+        PortRequest,
+        oneshot::Receiver<Vec<String>>,
+        oneshot::Sender<Instant>,
+    ) {
+        let (answer, addresses) = oneshot::channel();
+        let (receipt, flushed) = oneshot::channel();
+        let asked = Asked {
+            here: vec![HERE],
+            answer,
+        };
+        let request = PortRequest {
+            asked,
+            flushed,
+            deadline: Instant::now() + SOON,
+        };
+        (request, addresses, receipt)
+    }
+
+    async fn offered(
+        ports: &mut Vec<Port>,
+        pending: &mut Pending,
+        machine: &Arc<Machine>,
+    ) -> oneshot::Sender<Instant> {
+        let (request, addresses, receipt) = request();
+        offer(ports, pending, request, machine, || vec![HERE]).await;
+        assert_eq!(addresses.await.unwrap(), [ports[0].at.to_string()]);
+        receipt
+    }
+
     #[tokio::test]
     async fn a_cancelled_request_neither_opens_nor_extends_a_port() {
         let desk = Desk::new(false).await;
-        let mut ports = Vec::new();
-        let request = || {
-            let (answer, receiver) = tokio::sync::oneshot::channel();
-            (
-                Asked {
-                    here: vec![HERE],
-                    answer,
-                },
-                receiver,
-            )
-        };
-        let (asked, receiver) = request();
+        let (mut ports, mut pending) = (Vec::new(), Pending::default());
+        let (asked, receiver, _receipt) = request();
         drop(receiver);
-        offer(&mut ports, asked, &desk.machine, || panic!("already gone")).await;
-        let (asked, receiver) = request();
-        offer(&mut ports, asked, &desk.machine, || {
+        offer(&mut ports, &mut pending, asked, &desk.machine, || {
+            panic!("already gone")
+        })
+        .await;
+        let (asked, receiver, _receipt) = request();
+        offer(&mut ports, &mut pending, asked, &desk.machine, || {
             drop(receiver);
             vec![HERE]
         })
         .await;
+        assert!(ports.is_empty() && pending.receipts.is_empty());
+        let receipt = offered(&mut ports, &mut pending, &desk.machine).await;
+        let now = Instant::now();
+        receipt.send(now).unwrap();
+        pending.next().await.unwrap().settle(&mut ports);
+        let (asked, receiver, _receipt) = request();
+        offer(&mut ports, &mut pending, asked, &desk.machine, || {
+            drop(receiver);
+            vec![HERE]
+        })
+        .await;
+        assert_eq!(ports[0].until, Some(now + FOR_ONE_THAT_ASKED));
+        assert!(pending.receipts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_disconnect_after_channel_delivery_does_not_create_or_renew_a_lease() {
+        let desk = Desk::new(false).await;
+        let (mut ports, mut pending) = (Vec::new(), Pending::default());
+        let receipt = offered(&mut ports, &mut pending, &desk.machine).await;
+        let at = ports[0].at.to_string();
+        assert_eq!(ports[0].until, None);
+        drop(receipt);
+        pending.next().await.unwrap().settle(&mut ports);
         assert!(ports.is_empty());
-        let (asked, receiver) = request();
-        offer(&mut ports, asked, &desk.machine, || vec![HERE]).await;
-        assert_eq!(receiver.await.unwrap(), [ports[0].at.to_string()]);
-        let until = Instant::now() + LOOK;
-        ports[0].until = until;
-        let (asked, receiver) = request();
-        offer(&mut ports, asked, &desk.machine, || {
-            drop(receiver);
-            vec![HERE]
+        closed(&at).await;
+
+        let receipt = offered(&mut ports, &mut pending, &desk.machine).await;
+        let flushed = Instant::now();
+        let expires = flushed + FOR_ONE_THAT_ASKED;
+        receipt.send(flushed).unwrap();
+        // Owner scheduling delay must not buy any extra time.
+        tokio::time::pause();
+        tokio::time::advance(LOOK).await;
+        tokio::time::resume();
+        pending.next().await.unwrap().settle(&mut ports);
+        assert_eq!(ports[0].until, Some(expires));
+        let at = ports[0].at.to_string();
+        let renewal = offered(&mut ports, &mut pending, &desk.machine).await;
+        assert_eq!(ports[0].until, Some(expires));
+        drop(renewal);
+        pending.next().await.unwrap().settle(&mut ports);
+        assert_eq!(ports[0].until, Some(expires));
+        ports.retain_mut(|port| port.keep(expires));
+        assert!(ports.is_empty());
+        closed(&at).await;
+    }
+
+    #[tokio::test]
+    async fn overlapping_offers_keep_only_the_longest_committed_deadline() {
+        let desk = Desk::new(false).await;
+        for success_first in [true, false] {
+            let (mut ports, mut pending) = (Vec::new(), Pending::default());
+            let success = offered(&mut ports, &mut pending, &desk.machine).await;
+            let failure = offered(&mut ports, &mut pending, &desk.machine).await;
+            assert_eq!((ports.len(), ports[0].pending), (1, 2));
+            let now = Instant::now();
+            if success_first {
+                success.send(now).unwrap();
+                pending.next().await.unwrap().settle(&mut ports);
+                drop(failure);
+            } else {
+                drop(failure);
+                pending.next().await.unwrap().settle(&mut ports);
+                assert_eq!(ports[0].until, None);
+                success.send(now).unwrap();
+            }
+            pending.next().await.unwrap().settle(&mut ports);
+            assert_eq!(
+                (ports[0].pending, ports[0].until),
+                (0, Some(now + FOR_ONE_THAT_ASKED))
+            );
+
+            let renewal = offered(&mut ports, &mut pending, &desk.machine).await;
+            renewal.send(now + LOOK).unwrap();
+            pending.next().await.unwrap().settle(&mut ports);
+            assert_eq!(ports[0].until, Some(now + LOOK + FOR_ONE_THAT_ASKED));
+
+            ports[0].until = Some(now + AFTER_THE_LAST);
+            let renewal = offered(&mut ports, &mut pending, &desk.machine).await;
+            renewal.send(now + LOOK * 2).unwrap();
+            pending.next().await.unwrap().settle(&mut ports);
+            assert_eq!(ports[0].until, Some(now + AFTER_THE_LAST));
+        }
+    }
+
+    #[tokio::test]
+    async fn outstanding_welcomes_are_bounded_and_a_full_queue_offers_no_port() {
+        let desk = Desk::new(false).await;
+        let (mut ports, mut pending) = (Vec::new(), Pending::default());
+        let mut receipts = Vec::new();
+        for _ in 0..MAX_PENDING {
+            receipts.push(offered(&mut ports, &mut pending, &desk.machine).await);
+        }
+        let (extra, addresses, receipt) = request();
+        offer(&mut ports, &mut pending, extra, &desk.machine, || {
+            panic!("full")
         })
         .await;
-        assert_eq!(ports[0].until, until);
+        assert!(addresses.await.is_err() && receipt.is_closed());
+        assert_eq!((ports.len(), pending.receipts.len()), (1, MAX_PENDING));
+        drop(receipts);
+        while let Some(delivery) = pending.next().await {
+            delivery.settle(&mut ports);
+        }
+        assert!(ports.is_empty());
+    }
+
+    #[tokio::test]
+    async fn renewal_uses_the_flush_time_even_when_the_owner_runs_at_expiry() {
+        let desk = Desk::new(false).await;
+        tokio::time::pause();
+        for flush_first in [true, false] {
+            let (mut ports, mut pending) = (Vec::new(), Pending::default());
+            let first = offered(&mut ports, &mut pending, &desk.machine).await;
+            let expires = Instant::now() + FOR_ONE_THAT_ASKED;
+            first.send(Instant::now()).unwrap();
+            pending.next().await.unwrap().settle(&mut ports);
+            tokio::time::advance(FOR_ONE_THAT_ASKED - LOOK).await;
+            let renewal = offered(&mut ports, &mut pending, &desk.machine).await;
+            if !flush_first {
+                tokio::time::advance(LOOK).await;
+            }
+            let flushed = Instant::now();
+            renewal.send(flushed).unwrap();
+            if flush_first {
+                tokio::time::advance(LOOK).await;
+            }
+            // Both receipts are handled at the old deadline. Only the
+            // one flushed strictly before it earned a renewal.
+            assert_eq!(Instant::now(), expires);
+            pending.next().await.unwrap().settle(&mut ports);
+            ports.retain_mut(|port| port.keep(expires));
+            if flush_first {
+                assert_eq!(ports[0].until, Some(flushed + FOR_ONE_THAT_ASKED));
+            } else {
+                assert!(ports.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tick_reconciles_a_renewal_after_selection() {
+        renewal_after_selection(true).await;
+    }
+
+    #[tokio::test]
+    async fn request_reconciles_a_renewal_after_selection() {
+        renewal_after_selection(false).await;
+    }
+
+    async fn renewal_after_selection(tick: bool) {
+        // Cross expiry within the machine's 500 ms address wait.
+        const GAP: Duration = Duration::from_millis(100);
+        let desk = Desk::new(false).await;
+        tokio::time::pause();
+        for timely in [true, false] {
+            let (mut ports, mut pending) = (Vec::new(), Pending::default());
+            let first = offered(&mut ports, &mut pending, &desk.machine).await;
+            first.send(Instant::now()).unwrap();
+            pending.next().await.unwrap().settle(&mut ports);
+            let original = ports[0].activity.clone();
+            let expires = ports[0].until.unwrap();
+            tokio::time::advance(FOR_ONE_THAT_ASKED - GAP).await;
+
+            // Leave another writer stalled throughout. It must neither
+            // prevent reconciliation nor buy the old port more time.
+            let stalled = offered(&mut ports, &mut pending, &desk.machine).await;
+            let renewal = offered(&mut ports, &mut pending, &desk.machine).await;
+            let (send, mut asked) = mpsc::channel(1);
+            let mut look = interval(LOOK);
+            let mut followup = None;
+            if !tick {
+                look.tick().await;
+                let (ask, addresses, receipt) = request();
+                send.try_send(ask).unwrap();
+                followup = Some((addresses, receipt));
+            }
+
+            let selected = Barrier::new(2);
+            let resume = Barrier::new(2);
+            let owner = async {
+                let event = Event::select(&mut ports, &mut pending, &mut look, &mut asked)
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    (&event, tick),
+                    (Event::Check, true) | (Event::Offer(_), false)
+                ));
+                assert!(Instant::now() < expires);
+                selected.wait().await;
+                resume.wait().await;
+                assert!(Instant::now() > expires);
+                event
+                    .apply(&mut ports, &mut pending, &desk.machine, || vec![HERE])
+                    .await;
+            };
+            let writer = async {
+                selected.wait().await;
+                if !timely {
+                    tokio::time::advance(GAP * 2).await;
+                }
+                let flushed = Instant::now();
+                assert_eq!(flushed < expires, timely);
+                renewal.send(flushed).unwrap();
+                if timely {
+                    tokio::time::advance(GAP * 2).await;
+                }
+                resume.wait().await;
+                flushed
+            };
+            let ((), flushed) =
+                tokio::time::timeout(LOOK * 5, async { tokio::join!(owner, writer) })
+                    .await
+                    .unwrap();
+
+            if timely {
+                assert_eq!(ports.len(), 1);
+                assert!(!stalled.is_closed());
+                assert!(Arc::ptr_eq(&original, &ports[0].activity));
+                assert_eq!(ports[0].until, Some(flushed + FOR_ONE_THAT_ASKED));
+            } else if tick {
+                assert!(ports.is_empty());
+            } else {
+                // The new request gets a fresh provisional binding, even
+                // if the system happens to reuse the same port number.
+                assert_eq!(ports.len(), 1);
+                assert!(!Arc::ptr_eq(&original, &ports[0].activity));
+                assert_eq!(ports[0].until, None);
+            }
+            if let Some((mut addresses, _receipt)) = followup {
+                assert_eq!(addresses.try_recv().unwrap(), [ports[0].at.to_string()]);
+            }
+            drop(pending);
+            assert!(stalled.is_closed());
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_renewals_follow_flush_order_across_the_old_deadline() {
+        let desk = Desk::new(false).await;
+        tokio::time::pause();
+        let (mut ports, mut pending) = (Vec::new(), Pending::default());
+        let first = offered(&mut ports, &mut pending, &desk.machine).await;
+        first.send(Instant::now()).unwrap();
+        pending.next().await.unwrap().settle(&mut ports);
+        tokio::time::advance(FOR_ONE_THAT_ASKED - LOOK).await;
+        // The first writer in the queue is the last to flush. Its offer
+        // qualifies only because the other writer renewed the port first.
+        let later = offered(&mut ports, &mut pending, &desk.machine).await;
+        let earlier = offered(&mut ports, &mut pending, &desk.machine).await;
+        earlier.send(Instant::now()).unwrap();
+        tokio::time::advance(LOOK * 2).await;
+        let flushed = Instant::now();
+        later.send(flushed).unwrap();
+        let event = Event::Delivered(pending.next().await.unwrap());
+        event
+            .apply(&mut ports, &mut pending, &desk.machine, || vec![HERE])
+            .await;
+        assert_eq!(ports[0].until, Some(flushed + FOR_ONE_THAT_ASKED));
+        assert_eq!(ports[0].pending, 0);
+    }
+
+    #[tokio::test]
+    async fn renewals_published_between_receiver_reads_extend_the_same_offer() {
+        let desk = Desk::new(false).await;
+        tokio::time::pause();
+        let (mut ports, mut pending) = (Vec::new(), Pending::default());
+        let first = offered(&mut ports, &mut pending, &desk.machine).await;
+        let start = Instant::now();
+        first.send(start).unwrap();
+        pending.next().await.unwrap().settle(&mut ports);
+        let original = ports[0].activity.clone();
+
+        tokio::time::advance(Duration::from_millis(29_900)).await;
+        // The scan runs backwards. Pause it after the empty read of A,
+        // before it checks B. Model the writers' clocks during the pause.
+        let b = offered(&mut ports, &mut pending, &desk.machine).await;
+        let a = offered(&mut ports, &mut pending, &desk.machine).await;
+        pending.after_empty = Some(Box::new(move |index| {
+            assert_eq!(index, 1);
+            a.send(start + Duration::from_millis(29_950)).unwrap();
+            b.send(start + Duration::from_secs(32)).unwrap();
+        }));
+        Event::Check
+            .apply(&mut ports, &mut pending, &desk.machine, || vec![HERE])
+            .await;
+        assert!(pending.after_empty.is_none());
+        assert!(pending.receipts.is_empty());
+        assert!(Arc::ptr_eq(&original, &ports[0].activity));
+        assert_eq!(ports[0].pending, 0);
+        assert_eq!(ports[0].until, Some(start + Duration::from_secs(62)));
+    }
+
+    #[tokio::test]
+    async fn an_unpublished_sample_cannot_reserve_a_place_in_a_renewal_batch() {
+        let desk = Desk::new(false).await;
+        tokio::time::pause();
+        for expire_first in [false, true] {
+            let (mut ports, mut pending) = (Vec::new(), Pending::default());
+            let first = offered(&mut ports, &mut pending, &desk.machine).await;
+            let start = Instant::now();
+            first.send(start).unwrap();
+            pending.next().await.unwrap().settle(&mut ports);
+            tokio::time::advance(Duration::from_millis(29_900)).await;
+            let b = offered(&mut ports, &mut pending, &desk.machine).await;
+            let a = offered(&mut ports, &mut pending, &desk.machine).await;
+            // This request times out during the pause. Even the second
+            // pass must use the cutoff from before the pause.
+            let stalled = offered(&mut ports, &mut pending, &desk.machine).await;
+            let cutoff = Instant::now();
+            pending.receipts.last_mut().unwrap().deadline = cutoff + LOOK;
+            tokio::time::advance(Duration::from_millis(50)).await;
+            let sampled = Instant::now();
+            // A stalls between sampling and sending. Only B is visible
+            // when the owner resumes, so B misses the 30-second deadline.
+            tokio::time::advance(Duration::from_millis(2_050)).await;
+            b.send(Instant::now()).unwrap();
+            pending.reconcile(&mut ports, cutoff, None);
+            ports.retain_mut(|port| port.keep(cutoff));
+            assert_eq!(ports[0].until, Some(start + FOR_ONE_THAT_ASKED));
+            assert_eq!(ports[0].pending, 2);
+            assert!(!stalled.is_closed());
+
+            if expire_first {
+                Event::Check
+                    .apply(&mut ports, &mut pending, &desk.machine, || vec![HERE])
+                    .await;
+                assert!(ports.is_empty());
+            }
+            a.send(sampled).unwrap();
+            Event::Check
+                .apply(&mut ports, &mut pending, &desk.machine, || vec![HERE])
+                .await;
+            assert!(stalled.is_closed());
+            assert!(pending.receipts.is_empty());
+            if expire_first {
+                assert!(ports.is_empty());
+            } else {
+                // A can still renew the live port. B is never reconsidered.
+                assert_eq!(ports[0].until, Some(sampled + FOR_ONE_THAT_ASKED));
+                assert_eq!(ports[0].pending, 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pending_welcome_cannot_outlive_its_deadline_or_revive_an_expired_port() {
+        let desk = Desk::new(false).await;
+        let (mut ports, mut pending) = (Vec::new(), Pending::default());
+        tokio::time::pause();
+        let receipt = offered(&mut ports, &mut pending, &desk.machine).await;
+        tokio::time::advance(SOON).await;
+        pending.next().await.unwrap().settle(&mut ports);
+        assert!(receipt.is_closed() && ports.is_empty());
+
+        let receipt = offered(&mut ports, &mut pending, &desk.machine).await;
+        receipt.send(Instant::now()).unwrap();
+        pending.next().await.unwrap().settle(&mut ports);
+        tokio::time::advance(FOR_ONE_THAT_ASKED - LOOK).await;
+        let late = offered(&mut ports, &mut pending, &desk.machine).await;
+        tokio::time::advance(LOOK).await;
+        let now = Instant::now();
+        ports.retain_mut(|port| port.keep(now));
+        assert!(ports.is_empty());
+        let replacement = offered(&mut ports, &mut pending, &desk.machine).await;
+        late.send(now).unwrap();
+        pending.next().await.unwrap().settle(&mut ports);
+        assert_eq!((ports[0].pending, ports[0].until), (1, None));
+        drop(replacement);
+        pending.next().await.unwrap().settle(&mut ports);
+        assert!(ports.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_provisional_and_renewing_sockets_before_returning() {
+        let desk = Desk::new(false).await;
+        for renewing in [false, true] {
+            let (send, requests) = mpsc::channel(1);
+            let mut owner = Box::pin(serve_requests(&desk.machine, || vec![HERE], requests));
+            let mut deliver = async || {
+                let (asked, addresses, receipt) = request();
+                send.try_send(asked).unwrap();
+                let addresses = tokio::select! {
+                    _ = &mut owner => panic!("owner stopped early"),
+                    addresses = addresses => addresses.unwrap(),
+                    _ = tokio::time::sleep(LOOK * 2) => panic!("no addresses"),
+                };
+                (addresses[0].clone(), receipt)
+            };
+            let (at, mut receipt) = deliver().await;
+            if renewing {
+                receipt.send(Instant::now()).unwrap();
+                let (again, renewal) = deliver().await;
+                assert_eq!(at, again);
+                receipt = renewal;
+            }
+            drop(owner);
+            assert!(receipt.is_closed());
+            closed(&at).await;
+        }
     }
 
     #[test]
