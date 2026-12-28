@@ -92,7 +92,7 @@ class ReportTests(unittest.TestCase):
                 validate(mutant(other), REASON)
 
     def test_independent_unsupported_list(self):
-        for status in ("FAILURE", "UNDETERMINED", "UNKNOWN", "ERROR"):
+        for status in ("FAILURE", "UNREACHABLE", "UNDETERMINED", "UNKNOWN", "ERROR"):
             for report, reason in ((fixture(), None), (mutant(), REASON)):
                 report["harnesses"][0]["unsupported_constructs"] = [
                     prop("unsupported_construct", "unsupported operation", status=status)]
@@ -170,6 +170,37 @@ class ReportTests(unittest.TestCase):
         report["harnesses"][0]["failure_kind"] = "OTHER"
         with self.assertRaises(SystemExit):
             validate(report, REASON)
+
+    def test_diagnostic_id_cannot_hide_in_another_bucket(self):
+        for diagnostic in ("unwind", "unsupported_construct"):
+            bad = f"driver::end.{diagnostic}.1"
+            for report, reason in ((fixture(), None), (mutant(), REASON)):
+                report["harnesses"][0]["covers"]["satisfied"][0] = bad
+                with self.subTest(diagnostic=diagnostic, reason=reason), self.assertRaises(SystemExit):
+                    validate(report, reason)
+            report = mutant()
+            covers = report["harnesses"][0]["covers"]
+            covers["satisfied"].pop()
+            covers["unreachable"].append(bad)
+            report["summary"]["covers_satisfied"] -= 1
+            with self.subTest(diagnostic=diagnostic), self.assertRaises(SystemExit):
+                validate(report, REASON)
+
+    def test_discharge_requires_a_real_guard_id(self):
+        for report, reason in ((fixture(), None), (mutant(), REASON)):
+            guard = prop("unsupported_construct", "unsupported operation", status="SUCCESS")
+            guard["id"] = "driver::end.unwind.7"
+            report["harnesses"][0]["unsupported_constructs"] = [guard]
+            with self.subTest(reason=reason), self.assertRaises(SystemExit):
+                validate(report, reason)
+
+    def test_ill_formed_diagnostic_lists(self):
+        for name in ("unsupported_constructs", "failed_properties"):
+            for malformed in ("", {}):
+                report = fixture()
+                report["harnesses"][0][name] = malformed
+                with self.subTest(name=name, malformed=malformed), self.assertRaises(SystemExit):
+                    validate(report)
 
     def test_partial_or_inconsistent_run_produces_no_credit(self):
         for key in ("run_state", "summary", "mode", "disabled", "missing", "unexpected"):

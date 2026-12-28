@@ -390,7 +390,9 @@ def check(condition, message):
 # property IDs. An ID alone cannot tell us that a helper was irrelevant.
 # Do not grant a positive result with an unreachable check in any function.
 UNRESOLVED = {"undetermined", "error", "unknown", "other"}
-ORACLE_ID = re.compile(r"(?:^|\.)(assertion|panic)\.[0-9]+$")
+ORACLE_ID = re.compile(r"(?:^|\.)(assertion|panic)\.[0-9]+\Z")
+COVER_ID = re.compile(r"(?:^|\.)cover\.[0-9]+\Z")
+UNSUPPORTED_ID = re.compile(r"(?:^|\.)unsupported_construct\.[0-9]+\Z")
 DIAGNOSTIC = re.compile(
     r"unwind|unsupported|not (?:currently )?supported|undefined function|missing definition",
     re.IGNORECASE,
@@ -427,15 +429,17 @@ def validate_harness(h, expected, negative):
 
     # A SUCCESS here means the guard against an unsupported operation
     # held. A failed, inconclusive or missing guard invalidates both modes.
-    guards = h["unsupported_constructs"]
+    guards, failures = h["unsupported_constructs"], h["failed_properties"]
+    check(isinstance(guards, list) and isinstance(failures, list), f"Malformed diagnostics in {name}")
     for guard in guards:
-        check(guard["class"] == "unsupported_construct" and guard["status"] == "SUCCESS",
+        check(guard["class"] == "unsupported_construct" and UNSUPPORTED_ID.search(guard["id"])
+              and guard["status"] == "SUCCESS",
               f"Unsupported operation in {name}: {guard['id']} ({guard['status']})")
     guard_ids = [p["id"] for p in guards]
     unique_ids(guard_ids + dead + failed + cover_ids, name)
+    check(all(COVER_ID.search(i) for i in cover_ids), f"Non-cover diagnostic in coverage for {name}")
     check(checks["success"] >= len(guards), f"Missing unsupported-operation guard in {name}")
 
-    failures = h["failed_properties"]
     check(h["n_failed"] == len(failures) == len(failed)
           and {p["id"] for p in failures} == set(failed), f"Inconsistent failures in {name}")
     for p in failures:

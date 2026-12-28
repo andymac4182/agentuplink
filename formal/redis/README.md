@@ -331,7 +331,10 @@ the selected inventory, status buckets, failure IDs, counts and summary.
 It requires **zero unreachable checks** for a positive run, including in
 helpers, nested modules and standalone timer functions. It cannot infer
 from a function name that an unreachable check is immaterial. Each declared
-cover needs a distinct satisfied ID.
+cover needs a distinct satisfied `.cover.N` ID. The validator checks each
+unsupported-operation guard against its `.unsupported_construct.N` ID and
+rejects non-list diagnostics. A misplaced unwind or unsupported ID cannot
+supply coverage or a successful guard.
 
 Both modes reject incomplete runs, caveats, warnings including truncation,
 unresolved statuses, failed or unresolved unsupported-operation guards and
