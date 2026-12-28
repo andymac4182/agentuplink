@@ -364,6 +364,8 @@ pub(crate) struct MetricsInput<'a> {
     /// Why sessions, streams and relay hops use it or not.
     pub(crate) body_zstd_outcomes: crate::body_zstd::OutcomeTotals,
     pub(crate) consumer_refusals: BTreeMap<(&'static str, &'static str), u64>,
+    #[cfg(feature = "tls-refusal-diagnostics")]
+    pub(crate) tls_refusals: Vec<(&'static str, &'static str, u64)>,
     /// What came of checks for managed devices, by outcome.
     pub(crate) managed_devices: Vec<(&'static str, u64)>,
     pub(crate) public_edge: Vec<(&'static str, u64)>,
@@ -1578,6 +1580,24 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         );
     }
 
+    #[cfg(feature = "tls-refusal-diagnostics")]
+    {
+        out.family(
+            "tunnel_relay_tls_handshakes_refused_total",
+            "counter",
+            "Classified TLS handshake refusals on public listeners, including suppressed log lines (process-wide).",
+        );
+        for &(listener, reason, count) in &input.tls_refusals {
+            if let Some(listener) = listener_label(listener) {
+                out.sample(
+                    "tunnel_relay_tls_handshakes_refused_total",
+                    &[("listener", listener), ("reason", reason)],
+                    count,
+                );
+            }
+        }
+    }
+
     out.family(
         "tunnel_relay_late_resets_total",
         "counter",
@@ -1759,6 +1779,8 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         body_zstd: tunnel_http_bridge::body_zstd_totals(),
         body_zstd_outcomes: state.handle.http_forward_diagnostics().body_zstd().totals(),
         consumer_refusals: consumer_refusals(),
+        #[cfg(feature = "tls-refusal-diagnostics")]
+        tls_refusals: tunnel_transport::tls_refusals(),
         managed_devices: managed_devices(),
         public_edge: public_edge(),
         public_refusals: public_refusals(),

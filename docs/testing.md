@@ -141,9 +141,9 @@ cargo test --locked -j 1 -p tunnel-transport --test quiet_tls_listener --test or
 cargo clippy --locked -j 1 -p tunnel-transport --all-targets -- -D warnings
 ```
 
-When combining with item 8, use the [fixture patch and four refusal
-cases](quiet-tls-refusals.md) before repeating these checks with
-`tls-refusal-diagnostics`. That feature comes from `e25b7849`.
+Use the [combined listener checks](quiet-tls-refusals.md) for AU-IDLE-08
+and DEP-25. Run the buffered and quiet cases with diagnostics enabled and
+repeat the default listener and metrics checks without the feature.
 
 The `serve` and `check-serve-config` commands both use
 [`ServeFile::parse`](../crates/tunnel-relay/src/config.rs). Library callers

@@ -1,5 +1,6 @@
 //! Task row M6-C154: the consumer listener's over-capacity refusals reach
-//! `/metrics` from a real over-limit connection.
+//! `/metrics` from a real over-limit connection. DEP-25 also checks that
+//! TLS refusals on both listeners reach only the opt-in series.
 //!
 //! The render of `tunnel_relay_listener_capacity_refusals_total{listener}` is
 //! tested from a synthetic snapshot in `src/metrics_tests.rs`.  This test
@@ -168,10 +169,10 @@ async fn over_limit_consumer_connections_are_counted_in_the_scraped_series() -> 
         consumer_key.as_bytes(),
         None,
     )?;
-    let device_tls = tunnel_transport::load_server_config_from_pem(
+    let device_tls = tunnel_transport::load_direct_device_server_config_from_pem(
         device_cert.as_bytes(),
         device_key.as_bytes(),
-        Some(device_ca.as_bytes()),
+        device_ca.as_bytes(),
     )?;
     let mut client_config = rustls::ClientConfig::builder_with_provider(
         rustls::crypto::aws_lc_rs::default_provider().into(),
@@ -187,6 +188,7 @@ async fn over_limit_consumer_connections_are_counted_in_the_scraped_series() -> 
     let consumer_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let consumer = consumer_listener.local_addr()?;
     let device_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let device = device_listener.local_addr()?;
     let metrics_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let metrics = metrics_listener.local_addr()?;
 
@@ -274,6 +276,14 @@ async fn over_limit_consumer_connections_are_counted_in_the_scraped_series() -> 
     );
 
     drop(held);
+    // A successful TLS handshake followed by a capacity 503 is not a
+    // handshake refusal. Only the next group of connections should count.
+    assert!(!after.lines().any(|line| line.starts_with(TLS_REFUSALS)));
+    timeout(
+        BUDGET,
+        check_tls_refusals(consumer, device, metrics, &device_cert),
+    )
+    .await??;
     timeout(BUDGET, running.shutdown())
         .await
         .map_err(|_| "the relay did not shut down")??;
@@ -281,4 +291,63 @@ async fn over_limit_consumer_connections_are_counted_in_the_scraped_series() -> 
         .await
         .map_err(|_| "the metrics listener did not stop with the relay")???;
     Ok(())
+}
+
+const TLS_REFUSALS: &str = "tunnel_relay_tls_handshakes_refused_total";
+
+/// Cross the log burst with genuine TLS failures. An older client's
+/// classical group cannot negotiate with the direct device listener.
+async fn check_tls_refusals(
+    consumer: SocketAddr,
+    device: SocketAddr,
+    metrics: SocketAddr,
+    certificate: &str,
+) -> TestResult {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+    let client = Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider.into())
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_root_certificates(tunnel_transport::require_root_certificates(
+                certificate.as_bytes(),
+            )?)
+            .with_no_client_auth(),
+    );
+    let attempts = tunnel_transport::log_limit::DEFAULT_REFUSAL_LOG_BURST + 2;
+    for _ in 0..attempts {
+        assert!(handshake(device, client.clone()).await.is_err());
+    }
+    // The consumer listener supports this client's group but presents
+    // a different certificate. Only the device certificate is trusted.
+    assert!(handshake(consumer, client).await.is_err());
+    let device_sample = format!(
+        r#"{TLS_REFUSALS}{{listener="device",reason="no_common_key_exchange"}} {attempts}"#
+    );
+    let consumer_sample = format!(
+        r#"{TLS_REFUSALS}{{listener="consumer",reason="peer_refused_server_certificate_unknown_ca"}} 1"#
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let text = scrape(metrics).await?;
+        if !cfg!(feature = "tls-refusal-diagnostics") {
+            assert!(!text.contains(TLS_REFUSALS));
+            return Ok(());
+        }
+        // The peer may receive the last alert before the server task
+        // observes the failed handshake. Wait only within the test budget.
+        let samples: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with(TLS_REFUSALS))
+            .collect();
+        if samples.len() == 2
+            && samples.contains(&device_sample.as_str())
+            && samples.contains(&consumer_sample.as_str())
+        {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("unexpected TLS refusal samples: {samples:?}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

@@ -1880,6 +1880,14 @@ relay built before that accepted RSA and ECDSA. Without this check the first
 sign is a relay that exits on every start. `check-serve-config` does not
 cover it, because it reads no credential.
 
+**Older exit nodes (DEP-25).** A client built before the direct listener
+required the hybrid key exchange can retry with only `TRANSPORT_ERROR` and
+`websocket handshake failed`. Upgrade that client and check its credentials
+against section 2.1. Reissue old RSA or ECDSA credentials for the direct
+listener. A key exchange mismatch can happen before any certificate is
+checked. Changing the trusted CA alone cannot add a missing key exchange.
+For relay-side evidence, see the optional TLS diagnostics in section 5.
+
 With [public addresses](public-services.md), also run the new binary's
 `tunnel-relay public check --config PATH`. A tenant's settings are kept in
 Redis, and a newer relay may know one of them no longer. It then starts without
@@ -2374,8 +2382,20 @@ a deliberate leak). Counters restart from zero with the process.
 This covers only part of the metrics list in
 [runtime.md](runtime.md#debugging-and-deployment-contract): rotation duration,
 overlap time, credit stalls, peer RTT and request latency are not measured
-yet, device TLS and session refusals are logged but not counted, and the
-peer-fault series count only what the relay's diagnostics already record.
+yet. Device session refusals are logged only. The peer-fault series count
+only what the relay's diagnostics already record.
+
+**Optional TLS diagnostics (DEP-25).** Build `tunnel-relay` with
+`--features tls-refusal-diagnostics` to include
+`tunnel_relay_tls_handshakes_refused_total{listener,reason}` on the private
+scrape. The default build omits this family. Each classified TLS failure on
+`device` or `consumer` increments one process-wide counter, even when the
+listener is full or the log line is suppressed. Series appear on first use.
+Bare closes, timeouts and failures without a classified reason are excluded.
+Viewer TLS terminated upstream is outside this count.
+The [listener acceptance notes](quiet-tls-refusals.md) explain how to
+distinguish a handshake failure from an HTTP capacity refusal and how to
+check the separate `device_quiet_tls` file setting.
 
 ### Compressed HTTP bodies
 
@@ -2447,8 +2467,16 @@ refused` lines come after authentication and are not limited:
   `..._expired`, `..._not_yet_valid`, `..._unknown_issuer`,
   `..._bad_signature`, `..._revoked`, `..._wrong_purpose`, `..._invalid`, or
   `peer_refused_server_certificate` (with `_unknown_ca` or `_expired` when the
-  peer's alert says so). Other handshake failures, such as a bare TCP close,
-  stay at `debug`.
+  peer's alert says so). With `tls-refusal-diagnostics` the same rate-limited
+  `info` log also reports `no_common_key_exchange`, `no_common_signature_scheme`,
+  `no_common_cipher_suite`, `no_common_tls_version` and `required_extension_missing`
+  when the relay detects those problems. A `peer_protocol_version_alert` or
+  `peer_handshake_alert` records an alert from the peer. A generic alert
+  cannot identify the failed algorithm or diagnose a certificate. The metric
+  uses the same labels as the log. The log budget for each reason is shared
+  across listeners. Other failures, such as a bare TCP close, stay at
+  `debug`. The optional build also limits these rejection lines and omits
+  the underlying error text.
 - `connector rejected an OPEN` (`phase="connector_rejected"`, M7-C160), one
   line per connector `REJECTED` for a live session, which is what a consumer
   sees as `503 DEVICE_REJECTED` (or `RESOURCE_EXHAUSTED`, or for a unary
