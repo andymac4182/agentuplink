@@ -1088,18 +1088,22 @@ class Fleet:
                 self.report("calls", spread=spread, **result, lost=after["losses"] - counted["losses"],
                             **self.compare(before, snapshot))
 
+    def _reap_caller(self, child):
+        # On cancellation leave the caller registered. Fleet shutdown must
+        # signal the relay and all other children before spending any wait time.
+        if self._cancel_signal is not None:
+            return
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=TRANSPORT_TIMEOUT)
+        self.children.remove(child)
+
     def call_beside(self, held, primary, rate):
         """Require concurrent checked calls in this spread, even if both summaries look good."""
         seconds = self.options.call_seconds
         private = [word for kind in KINDS if kind != "t3" for word in (f"--{kind}", held[kind])]
         other = [*private, "--other", "true", "--rate", self.options.beside,
                  "--seconds", seconds, "--callers", 32]
-
-        def reap(child):
-            if child.poll() is None:
-                child.kill()
-                child.wait(timeout=TRANSPORT_TIMEOUT)
-            self.children.remove(child)
 
         with contextlib.ExitStack() as resources:
             def launch(name, words, offered):
@@ -1108,7 +1112,7 @@ class Fleet:
                 stream = resources.enter_context(tempfile.TemporaryFile(dir=self.directory))
                 traffic = SwitchTraffic(stream, offered * seconds)
                 child = self.spawn(name, self.program("call", *words, "--switch-progress", "true"), stdout=stream)
-                resources.callback(reap, child)
+                resources.callback(self._reap_caller, child)
                 return child, traffic
 
             secondary, side = launch("beside", other, self.options.beside)
@@ -1292,10 +1296,7 @@ class Fleet:
             try:
                 windows = self.switch_under_calls(calls, traffic, requested, path, "".join(lines))
             finally:
-                if calls.poll() is None:
-                    calls.kill()
-                    calls.wait(timeout=TRANSPORT_TIMEOUT)
-                self.children.remove(calls)
+                self._reap_caller(calls)
             after, snapshot = self.counts(), self.snapshot()
             result, overlap = traffic.finish(windows)
         self.transport.mode = which

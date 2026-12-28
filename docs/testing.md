@@ -291,6 +291,20 @@ primary, an early secondary, touching request endpoints and disjoint calls
 inside overlapping workloads. Each report needs its own positive intersection.
 The tests also check timeouts, cleanup and the ordinary one-summary path.
 
+### Fleet caller cancellation
+
+The [cleanup regressions](../scripts/test_relay_fleet_cleanup.py) simulate
+SIGTERM during the first `--beside` wait and during the first Redis switch
+traffic poll. Both callers in the first case and the single caller in the
+second case remain stuck after the stop signal. The driver must signal all
+children, including the relay, before waiting for any of them. All waits
+share five seconds. An unconfirmed exit fails the run and preserves the
+trial directory. Ordinary caller timeouts still use their own cleanup path.
+
+```sh
+python3 -IB -W error scripts/test_relay_fleet_cleanup.py -k test_cancel_beside -k test_cancel_switch
+```
+
 ### Redis transport changes during `--faults`
 
 The switch tests use a controlled clock and appended logs. They cover startup

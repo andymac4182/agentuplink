@@ -31,9 +31,13 @@ class FleetCleanup(unittest.TestCase):
         self.enterContext(patch.dict(
             Fleet.spawn.__globals__,
             time=SimpleNamespace(monotonic=lambda: self.now),
-            tempfile=SimpleNamespace(mkdtemp=lambda prefix: tempfile.mkdtemp(prefix=prefix, dir=root)),
+            switch_time_ns=lambda: self.now * driver["SECOND_NS"],
+            tempfile=SimpleNamespace(mkdtemp=lambda prefix: tempfile.mkdtemp(prefix=prefix, dir=root),
+                                     TemporaryFile=tempfile.TemporaryFile,
+                                     NamedTemporaryFile=tempfile.NamedTemporaryFile),
             signal=SimpleNamespace(signal=self.install, **{kind.name: kind for kind in SIGNALS}),
             subprocess=SimpleNamespace(Popen=self.popen, PIPE=subprocess.PIPE,
+                                       TimeoutExpired=subprocess.TimeoutExpired,
                                        CompletedProcess=subprocess.CompletedProcess),
         ))
 
@@ -47,7 +51,7 @@ class FleetCleanup(unittest.TestCase):
 
     def popen(self, command, **options):
         index = len(self.processes)
-        child = Mock(args=command, returncode=None, stdout=None, stderr=None)
+        child = Mock(args=command, returncode=None, stdout=None, stderr=None, stalled=False)
         self.processes.append(child)
 
         def event(action):
@@ -60,11 +64,13 @@ class FleetCleanup(unittest.TestCase):
 
         def kill():
             event("kill")
-            child.returncode = -signal.SIGKILL
+            if not child.stalled:
+                child.returncode = -signal.SIGKILL
 
         def wait(*, timeout):
             event("wait")
             if child.returncode is None:
+                self.now += timeout
                 raise subprocess.TimeoutExpired(command, timeout)
             return child.returncode
 
@@ -142,6 +148,56 @@ class FleetCleanup(unittest.TestCase):
         self.assert_clean(fleet)
         self.assertTrue(self.processes[0].stdout.closed and self.processes[0].stderr.closed)
         fleet.transport.verify.assert_not_called()
+
+    def check_stalled_callers(self, *args, cancel_at, callers):
+        with patch.object(sys, "argv", ["relay-fleet.py", "--ws", "1", *args]):
+            options = driver["arguments"]()
+
+        def interrupt(action, index):
+            if action == "spawn":
+                self.processes[index].stalled = True
+            elif action == cancel_at:
+                # Interrupt the first live wait or progress poll. Record only
+                # shutdown events from here, including any local caller waits.
+                self.interrupt = lambda *_: None
+                self.events.clear()
+                self.send(signal.SIGTERM)
+
+        start = self.now
+        with self.assertRaisesRegex(SystemExit, "exit unconfirmed"), managed_fleet(options) as fleet:
+            fleet.redis = fleet.spawn("redis", ["redis"])
+            fleet.relay = fleet.spawn("relay", ["relay"])
+            fleet.transport = Mock(mode="off")
+            fleet.snapshot = Mock(return_value={})
+            fleet.counts = Mock(return_value=dict(ws=1, ready=1, losses=0))
+            fleet.report = Mock()
+            self.interrupt = interrupt
+            if options.beside:
+                fleet.call(dict(ws=1, h2=0, h3=0, t3=0))
+            else:
+                (fleet.directory / "relay.toml").write_text('redis_transport = "off"\n')
+                fleet.fault(options.faults)
+
+        self.assertEqual(self.now - start, 5)
+        self.assertEqual(fleet._cancel_signal, signal.SIGTERM)
+        self.assertEqual(self.handlers, self.original)
+        self.assertEqual(len(self.processes), 2 + callers)
+        self.assertEqual(fleet.children, self.processes[2:])
+        self.assertTrue(fleet.directory.is_dir())
+        fleet.report.assert_not_called()
+        fleet.transport.verify.assert_not_called()
+        phases = [event for event, _ in self.events if event in ("kill", "wait")]
+        self.assertEqual(phases, ["kill"] * (2 + callers) + ["wait"] * (2 + callers))
+        for child in self.processes:
+            child.kill.assert_called_once()
+        self.assertEqual([child.wait.call_args.kwargs["timeout"] for child in fleet.children],
+                         [driver["CLEANUP_TIMEOUT"]] + [0] * (callers - 1))
+
+    def test_cancel_beside_does_not_wait_for_either_stalled_caller_before_stopping_relay(self):
+        self.check_stalled_callers("--calls", "1x0/16", "--beside", "1", cancel_at="wait", callers=2)
+
+    def test_cancel_switch_does_not_wait_for_stalled_caller_before_stopping_relay(self):
+        self.check_stalled_callers("--faults", "redis-transport:maintenance", cancel_at="poll", callers=1)
 
     def test_completed_capture_and_already_exited_child_are_never_killed(self):
         with managed_fleet(self.options) as fleet:
