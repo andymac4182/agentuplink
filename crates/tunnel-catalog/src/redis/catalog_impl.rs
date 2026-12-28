@@ -315,6 +315,10 @@ impl Catalog for RedisCatalog {
             .await
     }
 
+    fn tracks_group_restart(&self) -> bool {
+        self.lane_group.binding().operator_only()
+    }
+
     async fn device_changes(
         &self,
         after: Option<&crate::DeviceChangeMark>,

@@ -390,6 +390,56 @@ fn historical_node_slots_survive_replacements_and_incarnation_changes() {
 }
 
 #[test]
+fn a_redis_that_restarted_in_place_is_approved_by_naming_both_runs() {
+    let fixture = Fixture::new();
+    let mut engine = fixture.engine();
+    let round = engine.reserve_round().unwrap();
+    engine.confirm(round).unwrap();
+    let version = engine.state.membership_high_water;
+    let prior = checkpoint(&mut engine);
+    let held = fs::read(&fixture.config.state_path).unwrap();
+    assert!(approve_restart(&fixture.config, RUN_A, RUN_B).is_err());
+    assert_eq!(fs::read(&fixture.config.state_path).unwrap(), held);
+    drop(engine);
+    let before = fs::read(&fixture.config.state_path).unwrap();
+    for (previous, next) in [
+        (RUN_B, RUN_A),
+        (RUN_A, RUN_A),
+        (RUN_A, "short"),
+        ("short", RUN_B),
+        (RUN_A, &RUN_B.to_ascii_uppercase()),
+    ] {
+        assert!(approve_restart(&fixture.config, previous, next).is_err());
+        assert_eq!(fs::read(&fixture.config.state_path).unwrap(), before);
+    }
+    let mut wrong = fixture.config.clone();
+    wrong.signing_key_path = fixture.write(
+        "another.der",
+        &MembershipIssuer::generate("another").unwrap().1,
+    );
+    assert!(approve_restart(&wrong, RUN_A, RUN_B).is_err());
+    let mut wrong = fixture.config.clone();
+    wrong.endpoint_policy.allowed_ports = vec![8445];
+    assert!(approve_restart(&wrong, RUN_A, RUN_B).is_err());
+    assert_eq!(fs::read(&fixture.config.state_path).unwrap(), before);
+    approve_restart(&fixture.config, RUN_A, RUN_B).unwrap();
+    let mut engine = fixture.engine();
+    assert_eq!(engine.expected_run(), RUN_B);
+    assert_eq!(engine.state.membership_high_water, version);
+    assert_eq!(engine.state.checkpoint_high_water, prior.checkpoint_version);
+    assert_eq!(engine.inventory().revision, 1);
+    assert!(matches!(engine.publication, Publication::Unpublished));
+    assert!(engine.checkpoint(NONCE.into()).is_err());
+    assert_eq!(confirm_next(&mut engine), version + 1);
+    let next = checkpoint(&mut engine);
+    assert_eq!(next.checkpoint_version, prior.checkpoint_version + 1);
+    assert_eq!(next.minimum_versions["relay-a"], version + 1);
+    drop(engine);
+    // The same command again finds another run approved and changes nothing.
+    assert!(approve_restart(&fixture.config, RUN_A, RUN_B).is_err());
+}
+
+#[test]
 fn same_inventory_abandoned_refresh_cannot_extend_confirmed_authorization() {
     let fixture = Fixture::new();
     let mut engine = fixture.engine();
@@ -739,6 +789,62 @@ async fn late_state_write_keeps_the_version_spent_and_the_timeout_latched() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn granted_checkpoint_timeout_is_not_a_redis_restart_refusal() {
+    let fixture = Fixture::new();
+    let mut engine = fixture.engine();
+    let confirmed = confirm_next(&mut engine);
+    let prior = checkpoint(&mut engine);
+    let fatal = Arc::clone(&engine.fatal);
+    let coordinator = Coordinator::new(engine, fatal);
+    let caller = coordinator.clone();
+    let (entered, started) = oneshot::channel();
+    let (release, blocked) = mpsc::channel();
+    let release = ReleaseOnDrop(Some(release));
+    let operation = tokio::spawn(async move {
+        caller
+            .call(StateWork::Checkpoint, move |engine| {
+                // Hold a granted job across the real watchdog. As with a late
+                // fsync the worker can still spend a version after refusal.
+                let _ = entered.send(());
+                blocked
+                    .recv_timeout(STATE_IO_BUDGET * 5)
+                    .map_err(|_| "checkpoint fixture stuck")?;
+                engine.checkpoint(NONCE.into())
+            })
+            .await
+    });
+    tokio::time::timeout(STATE_IO_BUDGET, started)
+        .await
+        .unwrap()
+        .unwrap();
+    let result = tokio::time::timeout(STATE_IO_BUDGET * 3, operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, Err(PERSISTENCE_UNAVAILABLE));
+    let failure = coordinator.failure.get().unwrap();
+    assert_eq!(failure.work, StateWork::Checkpoint);
+    assert_eq!(failure.fault, StateFault::Timeout);
+    assert!(coordinator.operating());
+    assert!(approve_restart(&fixture.config, RUN_A, RUN_B).is_err());
+    release.release();
+    eventually(|| !coordinator.operating()).await;
+    assert_eq!(
+        coordinator
+            .call(StateWork::Reserve, |engine| engine
+                .reserve_round()
+                .map(|r| r.version))
+            .await,
+        Err(PERSISTENCE_UNAVAILABLE)
+    );
+    let saved = State::decode(&fs::read(&fixture.config.state_path).unwrap()).unwrap();
+    assert_eq!(saved.expected_redis_run_id, RUN_A);
+    assert_eq!(saved.membership_high_water, confirmed);
+    assert_eq!(saved.confirmed.unwrap().membership_version, confirmed);
+    assert_eq!(saved.checkpoint_high_water, prior.checkpoint_version + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_slow_caller_keeps_its_watchdog_and_real_serializer_permit() {
     // The serializer is the engine's single owner: while the slow operation
     // runs it holds the engine, so nothing else can.
@@ -1032,6 +1138,13 @@ async fn publisher_survives_three_admitted_durable_checkpoint_operations() {
     assert!(poll_once(publisher.as_mut()).await.is_none());
     assert_eq!(coordinator.admission.available_permits(), 29);
     assert!(coordinator.operating());
+    // Same 1.2 s wait as the publisher, but an ungranted HTTP request
+    // must leave its queue after one second without tripping the watchdog.
+    let mut waiting = Box::pin(coordinator.call(StateWork::Checkpoint, |_| -> Result<()> {
+        panic!("an expired queue entry reached the engine")
+    }));
+    assert!(poll_once(waiting.as_mut()).await.is_none());
+    assert_eq!(coordinator.admission.available_permits(), 28);
 
     let mut real_io_times = vec![first_io];
     let mut responses = Vec::new();
@@ -1054,6 +1167,11 @@ async fn publisher_survives_three_admitted_durable_checkpoint_operations() {
             // one-second publisher budget must expire here, never win a race
             // with the subsequent engine return despite being overdue.
             publisher_result = poll_once(publisher.as_mut()).await;
+            assert_eq!(
+                real_wait(waiting.as_mut(), "HTTP queue-only timeout").await,
+                Err("state allocator is busy")
+            );
+            assert!(coordinator.failure.get().is_none());
         }
         releases.pop_front().unwrap().release();
         responses.push(real_wait(&mut task.0, "HTTP completion").await.unwrap());
@@ -1091,12 +1209,12 @@ async fn publisher_survives_three_admitted_durable_checkpoint_operations() {
     assert!(!coordinator.fatal.load(Ordering::SeqCst));
     assert_eq!(coordinator.admission.available_permits(), 32);
     assert!(!coordinator.operating());
-    assert_eq!(
-        State::decode(&fs::read(&fixture.config.state_path).unwrap())
-            .unwrap()
-            .checkpoint_high_water,
-        3
-    );
+    let saved = State::decode(&fs::read(&fixture.config.state_path).unwrap()).unwrap();
+    assert_eq!(saved.expected_redis_run_id, RUN_A);
+    assert_eq!(saved.checkpoint_high_water, 3);
+    assert_eq!(saved.membership_high_water, 2);
+    assert_eq!(saved.confirmed.unwrap().membership_version, 1);
+    assert!(coordinator.failure.get().is_none());
     assert_eq!(
         publisher_result.expect(
             "publisher must retain its fair queue position behind admitted bounded HTTP writes"

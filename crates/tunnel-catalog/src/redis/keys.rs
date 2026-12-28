@@ -184,6 +184,12 @@ impl RedisCatalog {
         format!("{}meta:redis_run_id", self.prefix)
     }
 
+    /// Never reuse the single-relay witness key. Old cluster binaries
+    /// unconditionally remove it at startup.
+    pub(super) fn group_restart_key(&self) -> String {
+        format!("{}meta:group_restart", self.prefix)
+    }
+
     /// The single relay's continuity token (M6-C65): a random value the
     /// serving relay rewrites periodically and remembers, so that after a
     /// Redis restart it can tell whether Redis still holds its last

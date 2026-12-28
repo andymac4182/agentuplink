@@ -214,9 +214,17 @@ impl Bed {
         records
     }
 
+    async fn generation(&mut self) -> String {
+        let key = format!("{}meta:catalog_generation", self.prefix);
+        self.raw("GET", &[&key]).await
+    }
+
     /// Compare what the operation did with what a relay hears of it.
     async fn check(&mut self, before: &Records, what: &str) -> DeviceChanges {
         self.compared.insert(what.to_owned());
+        let number = self.generation().await;
+        let value: u64 = number.parse().expect("a generation");
+        assert_eq!(number, value.to_string(), "{what}");
         let after = self.records().await;
         let known: BTreeSet<_> = before
             .iter()
@@ -391,6 +399,35 @@ async fn every_writer_names_the_devices_it_changed_and_no_other_moves_the_number
     for (script, operation) in RUN_BY {
         assert!(bed.compared.contains(*operation), "{script} did not run");
     }
+    bed.end().await;
+}
+
+/// The restart decision requires a canonical decimal generation even at the
+/// top of the u64 range. Writers must normalize older padded values too.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL"]
+async fn the_number_is_written_without_a_zero_in_front() {
+    let mut bed = Bed::new().await;
+    let catalog = Arc::clone(&bed.catalog);
+    let key = format!("{}meta:catalog_generation", bed.prefix);
+    let mut service = bed.services[0].clone();
+    for (from, to) in [
+        ("9", "10"),
+        ("99", "100"),
+        ("0009", "10"),
+        ("00", "1"),
+        ("999999999999999", "1000000000000000"),
+        ("18446744073709551614", "18446744073709551615"),
+    ] {
+        let _: String = bed.raw("SET", &[&key, from]).await;
+        service.service_id = Uuid::new_v4();
+        catalog.add_service(&service).await.expect("add_service");
+        assert_eq!(bed.generation().await, to);
+    }
+    // At the end of its range it stands still instead of going back.
+    service.service_id = Uuid::new_v4();
+    assert!(catalog.add_service(&service).await.is_err());
+    assert_eq!(bed.generation().await, "18446744073709551615");
     bed.end().await;
 }
 

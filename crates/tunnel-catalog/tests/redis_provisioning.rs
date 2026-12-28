@@ -1092,3 +1092,201 @@ async fn m6c65_run_binding_classes_operator_rebind_and_continuity_token() {
     println!("m6c65-catalog ok namespace={namespace}");
     delete_namespace(&namespace).await;
 }
+
+/// Exercise only the Redis gate. The process suite checks the actual signed
+/// records and checkpoints, which are still required after this gate opens.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn m6c950_group_requires_an_explicit_transition_and_a_new_publication() {
+    use tunnel_catalog::RedisGroupRestart;
+
+    let namespace = fresh_namespace();
+    let catalog = RedisCatalog::connect_for_recovery(&url(), &namespace, INCARNATION)
+        .await
+        .unwrap();
+    assert!(
+        catalog
+            .rebind_restarted_redis_run_for_group()
+            .await
+            .is_err()
+    );
+    assert!(keys(&namespace).await.is_empty());
+    catalog
+        .activate_first_deployment_incarnation()
+        .await
+        .unwrap();
+    let run = catalog.bound_redis_run_id();
+    let previous = "a".repeat(40);
+    let directory = format!("tunnel-catalog:{namespace}:membership:operator:directory");
+    let mut admin = redis::Client::open(url())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let entry = |version: &str| serde_json::json!({"version":version,"bytes":[]}).to_string();
+    let rebind = || catalog.rebind_restarted_redis_run_for_group();
+    for invalid in ["", "not-a-run", &"X".repeat(40)] {
+        set(&namespace, "meta:redis_run_id", invalid).await;
+        assert!(rebind().await.is_err());
+        assert_eq!(
+            get(&namespace, "meta:redis_run_id").await.as_deref(),
+            Some(invalid)
+        );
+        assert!(get(&namespace, "meta:group_restart").await.is_none());
+    }
+    set(&namespace, "meta:redis_run_id", &previous).await;
+    assert!(rebind().await.is_err());
+    assert!(get(&namespace, "meta:group_restart").await.is_none());
+    set(&namespace, "meta:fixture_seeded", "1").await;
+    for invalid in ["01", "0", "18446744073709551615", "18446744073709551616"] {
+        let _: usize = admin
+            .hset(&directory, "relay-b", entry(invalid))
+            .await
+            .unwrap();
+        assert!(rebind().await.is_err());
+        assert_eq!(
+            get(&namespace, "meta:redis_run_id").await,
+            Some(previous.clone())
+        );
+        assert!(get(&namespace, "meta:group_restart").await.is_none());
+    }
+
+    // The latest publication may have stopped after just one node. Keep
+    // its higher floor and compare adjacent versions above 2^53 exactly.
+    let _: usize = admin.hset(&directory, "relay-a", entry("9")).await.unwrap();
+    let _: usize = admin
+        .hset(&directory, "relay-b", entry("9007199254740992"))
+        .await
+        .unwrap();
+    assert_eq!(
+        rebind().await.unwrap(),
+        RedisGroupRestart::Pending {
+            previous_run_id: previous.clone(),
+            run_id: run.clone(),
+            newly_staged: true,
+        }
+    );
+    let proof = format!("group:{previous}:{run}:9007199254740992");
+    assert_eq!(
+        get(&namespace, "meta:group_restart").await,
+        Some(proof.clone())
+    );
+    assert_eq!(
+        get(&namespace, "meta:redis_run_id").await,
+        Some(previous.clone())
+    );
+    assert!(catalog.rebind_restarted_redis_run().await.is_err());
+    // The same run check used by a pinned or older binary must still fail.
+    assert!(
+        RedisCatalog::connect_with_deployment_incarnation(&url(), &namespace, INCARNATION)
+            .await
+            .is_err()
+    );
+    let serving = RedisCatalog::connect_for_recovery(&url(), &namespace, INCARNATION)
+        .await
+        .unwrap();
+    assert!(!serving.tracks_group_restart());
+    assert!(
+        serving
+            .enable_operator_rebinding("unpublished-node")
+            .await
+            .is_err()
+    );
+    assert!(serving.enable_operator_rebinding("relay-a").await.is_err());
+    // A failed startup check must not install a group scope or silently
+    // treat a damaged transition as an ordinary startup.
+    for invalid in [
+        "group:truncated".to_owned(),
+        format!("group:{previous}:{run}:00"),
+        format!("group:{run}:{run}:0"),
+        format!("group:{previous}:{run}:18446744073709551616"),
+    ] {
+        set(&namespace, "meta:group_restart", &invalid).await;
+        assert!(serving.enable_operator_rebinding("relay-a").await.is_err());
+        assert!(!serving.tracks_group_restart());
+        assert!(rebind().await.is_err());
+        assert_eq!(get(&namespace, "meta:group_restart").await, Some(invalid));
+        assert_eq!(
+            get(&namespace, "meta:redis_run_id").await,
+            Some(previous.clone())
+        );
+    }
+    set(&namespace, "meta:group_restart", &proof).await;
+    let _: usize = admin
+        .hset(&directory, "relay-a", entry("9007199254740992"))
+        .await
+        .unwrap();
+    assert!(serving.enable_operator_rebinding("relay-a").await.is_err());
+    let _: usize = admin
+        .hset(&directory, "relay-a", entry("9007199254740993"))
+        .await
+        .unwrap();
+    assert_eq!(
+        rebind().await.unwrap(),
+        RedisGroupRestart::Pending {
+            previous_run_id: previous.clone(),
+            run_id: run.clone(),
+            newly_staged: false,
+        }
+    );
+    // The first cold opted-in relay can finish a correctly staged restart.
+    // Repeating the command above must not have raised the version floor.
+    serving.enable_operator_rebinding("relay-a").await.unwrap();
+    assert!(serving.tracks_group_restart());
+    assert_eq!(
+        get(&namespace, "meta:redis_run_id").await,
+        Some(run.clone())
+    );
+    assert_eq!(
+        rebind().await.unwrap(),
+        RedisGroupRestart::AlreadyCurrent { run_id: run }
+    );
+    let pinned = RedisCatalog::connect_with_deployment_incarnation(&url(), &namespace, INCARNATION)
+        .await
+        .unwrap();
+    assert!(!pinned.tracks_group_restart());
+    pinned.clear_restart_continuity().await.unwrap();
+    assert_eq!(
+        get(&namespace, "meta:group_restart").await,
+        Some(proof.clone())
+    );
+    assert!(pinned.enable_operator_rebinding("relay-b").await.is_err());
+    assert!(!pinned.tracks_group_restart());
+    pinned.enable_operator_rebinding("relay-a").await.unwrap();
+    assert!(serving.enable_run_rebinding().is_err());
+    assert!(serving.enable_operator_rebinding("relay-b").await.is_err());
+    assert!(matches!(
+        serving
+            .enable_restart_continuity(std::time::Duration::from_secs(1))
+            .await,
+        Err(CatalogError::InvalidInput(_))
+    ));
+    assert_eq!(get(&namespace, "meta:group_restart").await, Some(proof));
+    delete_namespace(&namespace).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn m6c950_a_second_interruption_cannot_replace_an_unfinished_transition() {
+    let namespace = fresh_namespace();
+    let catalog = RedisCatalog::connect_for_recovery(&url(), &namespace, INCARNATION)
+        .await
+        .unwrap();
+    catalog
+        .activate_first_deployment_incarnation()
+        .await
+        .unwrap();
+    let old = "a".repeat(40);
+    let pending = format!("group:{old}:{}:9", "b".repeat(40));
+    set(&namespace, "meta:redis_run_id", &old).await;
+    set(&namespace, "meta:group_restart", &pending).await;
+    assert!(matches!(
+        catalog.rebind_restarted_redis_run_for_group().await,
+        Err(CatalogError::Conflict(reason)) if reason.contains("fenced recovery")
+    ));
+    assert!(catalog.enable_operator_rebinding("relay-a").await.is_err());
+    assert!(!catalog.tracks_group_restart());
+    assert_eq!(get(&namespace, "meta:group_restart").await, Some(pending));
+    assert_eq!(get(&namespace, "meta:redis_run_id").await, Some(old));
+    delete_namespace(&namespace).await;
+}

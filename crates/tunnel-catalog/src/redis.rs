@@ -52,7 +52,7 @@ mod witness;
 use crate::error::{CatalogConnectionError, CatalogConnectionStage};
 pub use addresses::{AddressAccess, AddressAddition, MAX_ADDRESS_NAME, PublicAddress};
 pub(crate) use connect::connection_config;
-pub use connect::{RedisRunRebind, RedisTlsOptions, RedisTransport};
+pub use connect::{RedisGroupRestart, RedisRunRebind, RedisTlsOptions, RedisTransport};
 #[cfg(test)]
 use connect::{build_catalog_client, connect_within, verify_connection_identity};
 use connect::{

@@ -44,6 +44,8 @@ use tunnel_test_harness::{
 use tunnel_transport::load_server_config_from_pem;
 use uuid::Uuid;
 
+#[path = "m6_online_authority/authority_exit.rs"]
+mod authority_exit;
 #[path = "common/authority_fault_proxy.rs"]
 mod authority_fault_proxy;
 #[path = "common/authority_canary_diagnostics.rs"]
@@ -56,6 +58,12 @@ mod mixed;
 mod publication_observer;
 #[path = "m6_online_authority/recovery.rs"]
 mod recovery;
+#[path = "m6_online_authority/restart.rs"]
+mod restart;
+#[path = "m6_online_authority/restart_checks.rs"]
+mod restart_checks;
+#[path = "m6_online_authority/restart_device.rs"]
+mod restart_device;
 use authority_fault_proxy::FaultProxy;
 use common::{
     FixtureFiles, ProcessConfigFixture, RedisTlsProxy, built_binary_path, free_tcp_addr, jwks_json,
@@ -63,6 +71,7 @@ use common::{
     wait_for_ready,
 };
 use publication_observer::{AdoptionTarget, Observation as PublicationObservation};
+use restart_checks::{CanaryReply, StateLayout};
 
 type GateResult<T = ()> = Result<T, &'static str>;
 const IO_BOUND: Duration = Duration::from_secs(2);
@@ -184,6 +193,27 @@ impl Fixture {
         password: &str,
         redis_run: String,
         catalog: &RedisCatalog,
+    ) -> GateResult<Self> {
+        Self::create_with_layout(
+            upstream,
+            namespace,
+            username,
+            password,
+            redis_run,
+            catalog,
+            StateLayout::Default,
+        )
+        .await
+    }
+
+    async fn create_with_layout(
+        upstream: SocketAddr,
+        namespace: &str,
+        username: &str,
+        password: &str,
+        redis_run: String,
+        catalog: &RedisCatalog,
+        layout: StateLayout,
     ) -> GateResult<Self> {
         let authority_binary = authority_binary()?;
         let relay_binary =
@@ -365,7 +395,7 @@ impl Fixture {
                     node.peer_certificate.private_key_pem.as_bytes(),
                 )
                 .map_err(|_| "peer key file")?;
-            let relay_state = state.with_file_name(format!("{}-versions.json", node.node_id));
+            let relay_state = layout.relay_path(&state, &node.node_id)?;
             let consumer = node.addresses.tcp;
             let device = free_tcp_addr();
             let config = ProcessConfigFixture {
@@ -647,7 +677,7 @@ impl Fixture {
             .map_err(|_| "decode independent state")
     }
 
-    async fn start_authority(&mut self) -> GateResult {
+    async fn spawn_authority(&mut self) -> GateResult {
         require(self.authority.is_none(), "authority process already owned")?;
         self.authority = Some(
             ManagedProcess::spawn(
@@ -660,6 +690,11 @@ impl Fixture {
             .await
             .map_err(|_| "start authority process")?,
         );
+        Ok(())
+    }
+
+    async fn start_authority(&mut self) -> GateResult {
+        self.spawn_authority().await?;
         let process = self.authority.as_mut().ok_or("owned authority missing")?;
         timeout(PROCESS_BOUND, async {
             loop {
@@ -681,22 +716,17 @@ impl Fixture {
     }
 
     async fn stop_authority(&mut self) -> GateResult {
-        let Some(mut process) = self.authority.take() else {
-            return Ok::<(), &'static str>(());
+        let Some(process) = self.authority.take() else {
+            return Ok(());
         };
-        let signal = process
-            .request_stop()
-            .await
-            .map_err(|_| "signal authority stop");
-        let status = process
-            .shutdown(PROCESS_BOUND)
-            .await
-            .map_err(|_| "authority stop/reap")?;
-        signal?;
-        require(status.success(), "authority did not stop successfully")
+        authority_exit::finish(process, authority_exit::Expected::RequestedStop).await
     }
 
     async fn start_relays(&mut self) -> GateResult {
+        self.start_relays_with(&[]).await
+    }
+
+    async fn start_relays_with(&mut self, extra: &[&str]) -> GateResult {
         for relay in &self.relays {
             command(
                 &self.relay_binary,
@@ -707,22 +737,49 @@ impl Fixture {
                 ],
             )
             .await?;
-            let process = ManagedProcess::spawn(
-                "m6-authority-relay",
-                common::relay_serve_process_spec(&self.relay_binary)
-                    .arg("--config")
-                    .arg(relay.config.display().to_string()),
-            )
-            .await
-            .map_err(|_| "start real relay")?;
+            let mut spec = common::relay_serve_process_spec(&self.relay_binary)
+                .arg("--config")
+                .arg(relay.config.display().to_string());
+            for arg in extra {
+                spec = spec.arg(*arg);
+            }
+            let process = ManagedProcess::spawn("m6-authority-relay", spec)
+                .await
+                .map_err(|_| "start real relay")?;
             self.relay_processes.push(process);
         }
         // Required peer-route readiness depends on every approved node. All
         // three listeners must be running before any readiness wait starts.
         for (relay, process) in self.relays.iter().zip(&mut self.relay_processes) {
-            wait_for_ready(process, relay.consumer, &self.pki.server_ca.certificate_der)
-                .await
-                .map_err(|_| "real relay failed mTLS authority readiness")?;
+            if let Err(error) =
+                wait_for_ready(process, relay.consumer, &self.pki.server_ca.certificate_der).await
+            {
+                // Keep diagnostics bounded. Never print the configuration,
+                // raw child output, checkpoint or request contents.
+                // A dead child's final diagnostic may still be in the pipe.
+                let status = process
+                    .try_wait_with_output()
+                    .await
+                    .map_err(|_| "read initial relay status")?;
+                let output = process.stderr();
+                let diagnostic = String::from_utf8_lossy(&output);
+                let cause = if diagnostic.contains("class=run_changed") {
+                    "relay refused the initial Redis run"
+                } else if diagnostic.contains("address already in use")
+                    || diagnostic.contains("Address already in use")
+                {
+                    "relay listener address was in use"
+                } else if matches!(error, HarnessError::Timeout(_)) {
+                    "relay did not reach initial readiness by the deadline"
+                } else {
+                    "relay process failed before initial readiness"
+                };
+                eprintln!(
+                    "initial authority readiness: node={} status={status:?} reason={cause}",
+                    relay.node_id
+                );
+                return Err(cause);
+            }
         }
         require(
             self.relay_processes.len() == 3,
@@ -815,38 +872,42 @@ impl Fixture {
         })
     }
 
-    fn relays_adopted(&self, target: &AdoptionTarget) -> GateResult<bool> {
+    fn relay_version(&self, relay: &Relay) -> GateResult<MembershipVersionState> {
         const MAX_BYTES: usize =
             tunnel_relay::membership_version_state::MAX_MEMBERSHIP_VERSION_STATE_BYTES;
+        // The running relay owns the exclusive writer lock. Read only
+        // its atomically replaced, bounded public version envelope.
+        let mut bytes = Vec::new();
+        fs::File::open(&relay.version_state)
+            .map_err(|_| "open relay version evidence")?
+            .take((MAX_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "read relay version evidence")?;
+        require(
+            bytes.len() <= MAX_BYTES,
+            "relay version evidence exceeded its byte bound",
+        )?;
+        let envelope: RelayVersionEnvelope =
+            serde_json::from_slice(&bytes).map_err(|_| "relay version evidence schema")?;
+        require(
+            envelope.schema_version == 1
+                && envelope.deployment_id == self.deployment
+                && envelope.deployment_incarnation == self.incarnation
+                && envelope.node_id == relay.node_id,
+            "relay version evidence identity mismatch",
+        )?;
+        Ok(envelope.state)
+    }
+
+    fn relays_adopted(&self, target: &AdoptionTarget) -> GateResult<bool> {
         require(target.expires_at > Utc::now(), "adoption target expired")?;
-        let mut states = Vec::with_capacity(3);
-        for relay in &self.relays {
-            // The running relay owns the exclusive writer lock. Read only
-            // its atomically replaced, bounded public version envelope.
-            let mut bytes = Vec::new();
-            fs::File::open(&relay.version_state)
-                .map_err(|_| "open relay version evidence")?
-                .take((MAX_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)
-                .map_err(|_| "read relay version evidence")?;
-            require(
-                bytes.len() <= MAX_BYTES,
-                "relay version evidence exceeded its byte bound",
-            )?;
-            let envelope: RelayVersionEnvelope =
-                serde_json::from_slice(&bytes).map_err(|_| "relay version evidence schema")?;
-            require(
-                envelope.schema_version == 1
-                    && envelope.deployment_id == self.deployment
-                    && envelope.deployment_incarnation == self.incarnation
-                    && envelope.node_id == relay.node_id,
-                "relay version evidence identity mismatch",
-            )?;
-            // A checkpoint fence is saved before the Redis records are read.
-            // Requiring every node fence too proves verified record adoption,
-            // rather than merely a successful new checkpoint fetch.
-            states.push(envelope.state);
-        }
+        // A checkpoint fence is saved before the Redis records are read.
+        // Require every node fence too, so a checkpoint alone cannot pass.
+        let states = self
+            .relays
+            .iter()
+            .map(|relay| self.relay_version(relay))
+            .collect::<GateResult<Vec<_>>>()?;
         Ok(target.adopted(&states))
     }
 
@@ -947,6 +1008,44 @@ impl Fixture {
         token: &str,
         denied: bool,
     ) -> GateResult {
+        self.canary_at(0, phase, token, denied).await
+    }
+
+    /// A call that enters through this relay.
+    async fn canary_at(
+        &self,
+        relay: usize,
+        phase: &'static str,
+        token: &str,
+        denied: bool,
+    ) -> GateResult {
+        self.exchange_at(relay, phase, token, |status, body, expected| {
+            if denied {
+                require(
+                    matches!(status, 403 | 404) && body != expected,
+                    "revoked grant did not produce an authorization denial",
+                )?;
+                Ok(CanaryReply::GrantDenied)
+            } else {
+                require(status == 200, "non-owner public canary was refused")?;
+                require(
+                    body == expected,
+                    "non-owner public canary differed from exact binary request and device prefix",
+                )?;
+                Ok(CanaryReply::Echo)
+            }
+        })
+        .await
+        .map(|_| ())
+    }
+
+    async fn exchange_at(
+        &self,
+        relay: usize,
+        phase: &'static str,
+        token: &str,
+        check: impl FnOnce(u16, &[u8], &[u8]) -> GateResult<CanaryReply>,
+    ) -> GateResult<CanaryReply> {
         let started = Instant::now();
         let mut observed = canary_diagnostics::Observation::default();
         observed.stage = "tls_setup";
@@ -955,6 +1054,9 @@ impl Fixture {
         payload.extend_from_slice(Uuid::new_v4().as_bytes());
         let mut expected = CANARY.as_bytes().to_vec();
         expected.extend_from_slice(&payload);
+        // Keep the checked response outside the timed future. Even cancellation
+        // during the final join must retain evidence of a completed dispatch.
+        let mut reply = None;
         let exchange = async {
             let mut roots = RootCertStore::empty();
             roots
@@ -971,7 +1073,7 @@ impl Fixture {
             .with_no_client_auth();
             tls.alpn_protocols = vec![b"http/1.1".to_vec()];
             observed.stage = "tcp_connect";
-            let socket = tokio::net::TcpStream::connect(self.relays[0].consumer)
+            let socket = tokio::net::TcpStream::connect(self.relays[relay].consumer)
                 .await
                 .map_err(|_| "non-owner consumer TCP")?;
             observed.stage = "tls_connect";
@@ -988,7 +1090,9 @@ impl Fixture {
                     .await
                     .map_err(|_| "canary HTTP handshake")?;
             let task = EchoTask(Some(tokio::spawn(async move {
-                let _ = connection.await;
+                connection
+                    .await
+                    .map_err(|_| "canary HTTP connection failed")
             })));
             let result = async {
                 observed.stage = "request_build";
@@ -1018,35 +1122,29 @@ impl Fixture {
                     .map_err(|_| "bounded canary response body")?
                     .to_bytes();
                 observed.stage = "response_assert";
-                if (denied && (!matches!(status, 403 | 404) || body.as_ref() == expected))
-                    || (!denied && (status != 200 || body.as_ref() != expected))
-                {
+                let result = check(status, &body, &expected);
+                if result.is_err() {
                     observed.response(&body);
                 }
-                if denied {
-                    require(
-                        matches!(status, 403 | 404) && body.as_ref() != expected,
-                        "revoked grant did not produce an authorization denial",
-                    )
-                } else {
-                    require(status == 200, "non-owner public canary was refused")?;
-                    require(
-                        body.as_ref() == expected,
-                        "non-owner public canary differed from exact binary request and device prefix",
-                    )
-                }
+                result
             }
             .await;
             if result.is_ok() {
                 observed.stage = "connection_cleanup";
             }
-            let cleanup = task.shutdown().await;
-            result.and(cleanup)
+            reply = Some(result);
+            drop(sender);
+            task.shutdown().await
         };
-        let result = timeout(EXCHANGE_BOUND, exchange)
+        // A completed future can win the same poll as its timeout. Even a
+        // successful join must finish strictly inside the exchange bound.
+        let expired = "non-owner public canary exceeded exchange deadline";
+        let finished = timeout(EXCHANGE_BOUND, exchange)
             .await
-            .map_err(|_| "non-owner public canary exceeded exchange deadline")
-            .and_then(|result| result);
+            .map_err(|_| expired)
+            .and_then(|result| result)
+            .and_then(|()| require(started.elapsed() < EXCHANGE_BOUND, expired));
+        let result = finish_exchange(phase, reply, finished);
         if let Err(reason) = result {
             // Failure-only local reads. No new canary, retry, healthy-path
             // checkpoint fetch or changed survival predicate is introduced.
@@ -1135,19 +1233,47 @@ impl Fixture {
     }
 }
 
-struct EchoTask(Option<tokio::task::JoinHandle<()>>);
+// Keep closed test labels, never peer text or the response body.
+fn finish_exchange(
+    phase: &'static str,
+    reply: Option<GateResult<CanaryReply>>,
+    finished: GateResult,
+) -> GateResult<CanaryReply> {
+    match (reply, finished) {
+        (Some(result), Ok(())) => result,
+        (None, Ok(())) => Err("canary ended without a response"),
+        (None, Err(error)) => Err(error),
+        (Some(result), Err(cleanup)) => {
+            eprintln!("canary cleanup failed: phase={phase} observed={result:?} cause={cleanup}");
+            match result {
+                Ok(CanaryReply::Echo) => Err("canary cleanup failed after exact echo"),
+                Ok(CanaryReply::ClusterUnready) => {
+                    Err("canary cleanup failed after cluster refusal")
+                }
+                _ => Err(cleanup),
+            }
+        }
+    }
+}
+
+struct EchoTask(Option<tokio::task::JoinHandle<GateResult>>);
 
 impl EchoTask {
     async fn shutdown(mut self) -> GateResult {
-        let Some(task) = self.0.take() else {
-            return Ok::<(), &'static str>(());
-        };
-        task.abort();
-        match timeout(IO_BOUND, task).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) if error.is_cancelled() => Ok(()),
-            _ => Err("canary connection task did not join"),
-        }
+        // The sender is gone. Allow Hyper to finish and surface an error even
+        // after an exact echo. Drop still aborts the task on either deadline.
+        let task = self.0.as_mut().ok_or("missing canary connection task")?;
+        let started = tokio::time::Instant::now();
+        let result = timeout(IO_BOUND, task)
+            .await
+            .map_err(|_| "canary connection join deadline")?
+            .map_err(|_| "canary connection task did not join")?;
+        self.0 = None;
+        result?;
+        require(
+            started.elapsed() < IO_BOUND,
+            "canary connection join deadline",
+        )
     }
 }
 

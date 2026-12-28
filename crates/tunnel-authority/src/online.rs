@@ -357,7 +357,7 @@ async fn publish_loop(
                     if connected.bound_redis_run_id() != expected_run {
                         return fatal_publisher(
                             &application,
-                            "Redis run differs from independent durable approval; recovery required",
+                            "Redis run differs from independent durable approval; recovery required. Use approve-redis-restart only after an in-place restart with the old run unreachable",
                         );
                     }
                     publisher = Some(connected);

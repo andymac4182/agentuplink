@@ -1831,9 +1831,162 @@ is one payload-free line naming both run identifiers and the per-command outcome
 sequence. This is the process-level counterpart to `redis_lane_reconnect`, which
 severs the socket without changing the primary.
 
-That gate's catalog never calls `enable_run_rebinding`, so it still proves the
-pre-M6-C65 refusal for every catalog that does not opt in, including every
-`[cluster]` relay's.
+That gate's catalog never enables either re-binding policy. A catalog with
+neither policy stays pinned to its first run. A standalone `[cluster]` relay
+can opt into the operator-only policy below. Its default remains pinned.
+
+### Group Redis restart (M6-C950)
+
+Run the two `restart.rs` suites on Linux or macOS with a local Redis 8
+`redis-server` on the path. Set `TUNNEL_OLDER_RELAY_BIN` to an executable
+built **before** the change, such as the relay from `9fc1ca3f`. Keep that
+executable separate from the debug binary the build will replace. Both mixed
+cases require it. They check refusal before approval and calls through the
+restarted older binary after approval. Both suites start
+their own loopback Redis processes with temporary data directories. The
+group split tests need a second loopback address (`::1` on macOS and
+`127.0.0.2` on Linux).
+
+```sh
+test -x "$TUNNEL_OLDER_RELAY_BIN" || exit 1
+cargo build --locked -p tunnel-relay -p tunnel-authority -p tunnel-exit-node -p tunnel-test-harness --bins
+export TUNNEL_RELAY_BIN="${CARGO_TARGET_DIR:-target}/debug/tunnel-relay"
+export TUNNEL_AUTHORITY_BIN="${CARGO_TARGET_DIR:-target}/debug/tunnel-authority"
+export TUNNEL_REDIS_SERVER_BIN="$(command -v redis-server)"
+TUNNEL_DOCS_BIN_DIR="${CARGO_TARGET_DIR:-target}/debug" PYTHONPATH=scripts python3 -m unittest test_docs_inventory.DocsInventory test_docs_inventory.RestartGuide test_release_artifact_cli
+cargo test --locked -p tunnel-test-harness --test m6_online_authority restart:: -- --include-ignored --test-threads=1
+cargo test --locked -p tunnel-relay --test public restart:: -- --include-ignored --test-threads=1
+```
+
+The Python checks invoke the built programs with absent configuration
+paths to verify the guide's argument vocabulary, including malformed group
+commands. They also compare the relay help and check the explicit serve flag.
+They exercise no deployment or release archive.
+
+Expect 16 group cases and seven single-relay cases, with none ignored
+within either filter. The group tests use three real relays and the
+membership authority. They check the default processes stay pinned after
+both commands. Participating relays use `--allow-group-redis-restart`. One
+case also selects `redis_transport = "authorization"` and requires each
+process to confirm the selection. The other cases cover partial and
+repeated commands, early legacy startup, mixed versions before and after
+restart, a second interruption before and after offline approval, consecutive
+completed restarts, revocation, older copies, an authority restart and a
+split between two Redis processes. One loopback proxy drops all successful
+A to B adoption replies to the sole participating relay. After a confirmed
+publication on C the test requires a refusal from the relay still on A,
+then a cold start that commits C before pinned peers restart. The older-copy
+test also requires a confirmation above the staged version and an unchanged
+binding and transition through the refusal probes.
+
+During a negative watch, require a pair of explicit refusals within the
+original time limit. The consumer must get HTTP 503 with `CLUSTER_UNREADY`
+and `execution=not_dispatched`. The pinned third relay must give this reply
+on its single probe. Initial `AUTHORIZATION_UNAVAILABLE` replies before
+dispatch can precede a cluster refusal. They earn no credit and fail once
+the cluster refusal has been observed. An echo, an offline device, a peer
+outage, an unknown execution outcome or a failed HTTP exchange fails the
+watch. Record the checked response before joining the connection task.
+Failed cleanup fails the test even after a valid reply.
+
+Attempt a real device connection on the second relay. A returned handle
+or a failed control ping after `DATA_READY` proves acceptance. Either
+fails the watch, including when subsequent shutdown fails. The exact
+`OWNER_BUSY` close proves refusal before welcome. A generic upgrade error
+needs a separate mTLS control request with the same credentials and the
+exact pre-upgrade 503 above. An untyped close before welcome earns no
+credit. Check the Redis run and the durable tenant/device owner epoch
+before the first attempt, after every attempt and at the end. This catches
+a claim released before the next read. During the 75-second split without
+commands, check that the copy starts with the original session's epoch
+on a different run. Require an exact echo from the original side with
+HTTP cleanup complete before 75 s. Later echoes cannot supply that
+evidence or erase an earlier timely echo. A failed exchange still fails
+the watch.
+When the cluster is serving, the revoked credential must instead receive
+the relay's explicit identity rejection. A local credential error fails
+that probe.
+
+For fast rebind, take a passive authority checkpoint baseline immediately
+after checking the staged transition and the unchanged run binding. After
+the eight-second watch, require at least one relay to have persisted a
+checkpoint above that baseline. All three saved versions must be within the authority's
+subsequent high water. The confirmation must stay fixed. Check the approved
+run, counters and binding even on premature exit. Require exit code 1 with
+one exact Redis-run mismatch diagnostic. A publication conflict can also
+come from a failed worker. Any such conflict or authority state failure
+fails the case. The harness reports the [state worker fields](authority.md#diagnose-a-failed-authority-write),
+publication counts, status before signalling, final code or signal and
+whether a kill was necessary. A requested shutdown requires a successful
+SIGINT to a running child followed by a clean exit. An exit visible before
+or immediately after signalling fails the check because the order is uncertain.
+
+With the old Redis still reachable after an incorrect declaration, the
+first exact new-owner echo starts a continuous check. Record the time and
+the passive authority publication baseline when the bounded body matches,
+before joining the HTTP connection task. From that pair onward,
+require HTTP 503 with `CLUSTER_UNREADY` and `execution=not_dispatched` from
+the old side and HTTP 200 with the exact echo from the new side. Connection
+errors, timeouts and malformed replies fail. A pre-takeover peer failure with
+unknown execution proves neither service nor refusal before dispatch.
+Sample passive publication and relay state every 100 ms independently of
+in-flight calls, including while the first join is pending. Observe the
+first adoption less than 25 s after the checked echo and the next less
+than 25 s after the first adoption. A successful join cannot restart
+either clock. A failed join fails the pair even if an adoption was observed.
+Require a final pair sent after both adoptions and at least 40 s from the
+checked echo. Keep the eight-second exchange and 150-second split bounds.
+Both Redis processes and both TLS paths stay up through explicit authority
+shutdown. These samples cannot establish external fencing or continuity of
+open streams.
+
+For a matched local comparison, keep the same test, authority, relay and
+Redis executables and record their hashes. Run serially, saving each result
+even if another run failed. Leave `TUNNEL_RESTART_STATE_LAYOUT` unset outside
+the comparison. Ordinary runs keep the original per-relay directories.
+Explicit `shared` puts the three version files beside the authority state.
+Explicit `separate` gives each the same filename under its own private
+directory. Both use the same disk. Only the group test fixture reads the
+setting. An invalid value fails setup.
+
+```sh
+cargo test --locked -p tunnel-test-harness --test m6_online_authority -- restart_checks::tests:: authority_exit::tests:: --test-threads=1
+TUNNEL_RESTART_STATE_LAYOUT=shared cargo test --locked -p tunnel-test-harness --test m6_online_authority -- --include-ignored --exact restart::a_fast_rebind_does_not_reuse_the_old_authoritys_confirmation restart::two_live_redis_and_a_wrong_word_end_the_old_owner --test-threads=1 --show-output
+TUNNEL_RESTART_STATE_LAYOUT=separate cargo test --locked -p tunnel-test-harness --test m6_online_authority -- --include-ignored --exact restart::a_fast_rebind_does_not_reuse_the_old_authoritys_confirmation restart::two_live_redis_and_a_wrong_word_end_the_old_owner --test-threads=1 --show-output
+```
+
+Expect 14 restart controls, three authority exit controls and two process
+results per layout. On a paused clock, one control checks an echo at T,
+joins successfully at T+1.5 s and rejects adoption at T+25.5 s. Another
+rejects a first original-side echo completed at the 75 s cutoff. Repeat
+the matched cases in reverse layout order. Keep failures visible and
+compare the worker cause, file and parent sync times and scheduling
+delays when present.
+Never infer a disk stall from an unavailable relay or a missing timing field.
+Passing pairs cannot attribute an earlier failure. Keep the one-second
+authority watchdog and two-second relay save limit unchanged.
+
+The locked affected-crate run below also tests exit classification, a
+granted checkpoint delayed beyond the one-second watchdog and an HTTP
+request that times out in the queue without touching the allocator.
+
+For the catalog cases, export `TUNNEL_CATALOG_REDIS_URL` for a **disposable**
+local Redis primary. These checks include interrupted transitions, exact
+u64 comparisons, cold starts and both ordinary and fleet recovery from
+empty and truncated group records. The [operator procedure](operator.md#a-group-after-a-redis-restart)
+requires both declarations on both commands.
+
+```sh
+cargo test --locked -p tunnel-catalog --test redis_provisioning --test redis_recovery m6c950_ -- --include-ignored --test-threads=1
+cargo test --locked -p tunnel-authority -p tunnel-catalog -p tunnel-relay -p tunnel-test-harness --no-fail-fast
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked --no-fail-fast
+```
+
+The ordinary workspace run skips the process cases. Keep each run's
+attributed log outside the checkout and check the individual case names,
+especially after an interruption.
 
 ### Single-relay Redis restart (M6-C65)
 

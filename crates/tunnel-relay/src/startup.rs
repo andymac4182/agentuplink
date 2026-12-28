@@ -300,6 +300,65 @@ pub async fn open_catalog(config: &ServeConfig) -> Result<RedisCatalog, StartupE
     Ok(catalog)
 }
 
+/// Open the catalog for a standalone cluster relay explicitly started
+/// with `--allow-group-redis-restart`. A cold start may be the first
+/// process to see a fresh publication. Only the exact staged transition
+/// can advance the binding. Reopen through the normal provisioning and
+/// incarnation checks before exposing any catalog to the relay.
+///
+/// # Errors
+/// Refuses an unapproved restart, a stale publication or a non-cluster host.
+pub async fn open_group_catalog(config: &ServeConfig) -> Result<RedisCatalog, StartupError> {
+    if config.cluster.is_none() || config.embedded.is_some() {
+        return Err("group Redis restart requires a standalone cluster relay".into());
+    }
+    let catalog = match open_catalog(config).await {
+        Ok(catalog) => catalog,
+        Err(error) if binding_changed(&error) => {
+            let candidate = redis_connection::connect_for_first_activation(
+                &config.redis_endpoint()?,
+                &config.redis_namespace,
+                &config.deployment_incarnation,
+                &tls_material(config),
+            )
+            .await?;
+            candidate
+                .ensure_provisioned()
+                .await
+                .map_err(restart_failure)?;
+            candidate
+                .enable_operator_rebinding(&config.node_id)
+                .await
+                .map_err(restart_failure)?;
+            open_catalog(config).await?
+        }
+        Err(error) => return Err(error),
+    };
+    catalog
+        .enable_operator_rebinding(&config.node_id)
+        .await
+        .map_err(restart_failure)?;
+    Ok(catalog)
+}
+
+fn restart_failure(error: tunnel_catalog::CatalogError) -> RedisConnectionError {
+    RedisConnectionError::CatalogConnectionFailed {
+        stage: RedisConnectionStage::AuthorityIdentity,
+        lane: None,
+        failure: CatalogConnectionFailure::classify(&error),
+    }
+}
+
+fn binding_changed(error: &StartupError) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(RedisConnectionError::CatalogConnectionFailed {
+            failure: CatalogConnectionFailure::RunChanged,
+            ..
+        })
+    )
+}
+
 /// [`open_catalog`] for a single relay that is about to serve.  If Redis
 /// restarted while no relay was running, the token this machine kept decides
 /// whether it came back with everything (T3C-47).
@@ -312,13 +371,7 @@ pub async fn open_serving_catalog(config: &ServeConfig) -> Result<RedisCatalog, 
         Err(error) => error,
         opened => return opened,
     };
-    let run_changed = matches!(
-        refused.downcast_ref(),
-        Some(RedisConnectionError::CatalogConnectionFailed {
-            failure: CatalogConnectionFailure::RunChanged,
-            ..
-        })
-    );
+    let run_changed = binding_changed(&refused);
     let Some(witness) = config.redis_restart_witness().filter(|_| run_changed) else {
         return Err(refused);
     };
@@ -330,14 +383,10 @@ pub async fn open_serving_catalog(config: &ServeConfig) -> Result<RedisCatalog, 
         &tls_material(config),
     )
     .await?;
-    if let Err(error) = catalog.adopt_restarted_run(&witness).await {
-        return Err(RedisConnectionError::CatalogConnectionFailed {
-            stage: RedisConnectionStage::AuthorityIdentity,
-            lane: None,
-            failure: CatalogConnectionFailure::classify(&error),
-        }
-        .into());
-    }
+    catalog
+        .adopt_restarted_run(&witness)
+        .await
+        .map_err(restart_failure)?;
     eprintln!(
         "tunnel-relay: Redis restarted with everything this relay last wrote; namespace re-bound to the new Redis run"
     );

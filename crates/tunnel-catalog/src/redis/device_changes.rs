@@ -159,7 +159,12 @@ impl RedisCatalog {
             .await?;
         match reply.as_slice() {
             [status, run, generation, kept, entries @ ..] if status == "ok" => {
-                let number = parse_u64_decimal(generation)?
+                let generation = parse_u64_decimal(generation)?;
+                self.lane_group
+                    .binding()
+                    .saw_generation(run, generation)
+                    .await?;
+                let number = generation
                     .checked_sub(parse_u64_decimal(kept)?)
                     .ok_or_else(invalid)?;
                 let entries = entries
@@ -310,6 +315,7 @@ mod tests {
             ("SCRIPT_ACTIVATE_RECOVERY", Nothing),
             ("SCRIPT_OPERATOR_REBIND_RUN", Nothing),
             ("SCRIPT_REBIND_RUN", Nothing),
+            ("SCRIPT_GROUP_RESTART", Nothing),
             ("SCRIPT_ADVANCE_CONTINUITY", Nothing),
             ("SCRIPT_CLEAR_CONTINUITY", Nothing),
             // Owners, tickets, relays and the group index. A renewal writes
@@ -443,6 +449,19 @@ mod tests {
                     }),
                 };
                 assert!(holds, "{name} does not do what WRITERS says: {writes:?}");
+                // Group restart expects canonical u64 generations.
+                for call in &commits {
+                    let value = call.split(',').nth(1).map(str::trim);
+                    assert_eq!(value, Some("next_generation"), "{name}");
+                }
+                for line in body.lines().map(str::trim_start) {
+                    let set = ["local next_generation", "next_generation"];
+                    if commits.is_empty() || !set.iter().any(|set| line.starts_with(set)) {
+                        continue;
+                    }
+                    let counted = ["= decimal_increment(", "= advance_generation("];
+                    assert!(counted.iter().any(|by| line.contains(by)), "{name}: {line}");
+                }
             }
         }
         for (name, _) in WRITERS {

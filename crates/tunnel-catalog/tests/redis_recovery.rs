@@ -277,6 +277,92 @@ fn assert_catalog_schema_error(error: tunnel_catalog::CatalogError, expected: &s
 
 #[tokio::test]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn m6c950_fenced_recovery_retires_damaged_restart_records_only_on_commit() {
+    for fleet in [false, true] {
+        for (suffix, damaged) in [
+            ("group_restart", ""),
+            ("group_restart", "group:truncated"),
+            ("continuity", "group:truncated"),
+        ] {
+            let fixture = fixture().await;
+            let key = format!("tunnel-catalog:{}:meta:{suffix}", fixture.namespace);
+            let mut admin = raw_connection(&fixture.url).await;
+            let _: () = admin.set(&key, damaged).await.unwrap();
+            assert!(
+                fixture
+                    .catalog
+                    .enable_operator_rebinding("relay-a")
+                    .await
+                    .is_err()
+            );
+            assert!(!fixture.catalog.tracks_group_restart());
+            assert!(
+                fixture
+                    .catalog
+                    .rebind_restarted_redis_run_for_group()
+                    .await
+                    .is_err()
+            );
+            let next = "restart-recovery-incarnation";
+            let recovered =
+                RedisCatalog::connect_for_recovery(&fixture.url, &fixture.namespace, next)
+                    .await
+                    .unwrap();
+            let recovered = if fleet {
+                recovered.with_fleet_recovery()
+            } else {
+                recovered
+            };
+            let observation = recovered.observe_durable_catalog().await.unwrap();
+            let rejected = signed_approval(
+                &fixture,
+                &"0".repeat(64),
+                observation.redis_run_id(),
+                next,
+                Utc::now(),
+                101,
+            );
+            assert!(matches!(
+                recovered
+                    .activate_deployment_incarnation_with_approval(&rejected)
+                    .await,
+                Err(tunnel_catalog::CatalogError::Conflict(
+                    "recovery approval catalog digest"
+                ))
+            ));
+            assert_eq!(admin.get::<_, String>(&key).await.unwrap(), damaged);
+            assert_eq!(
+                active_incarnation(&fixture.url, &fixture.namespace).await,
+                INITIAL_INCARC
+            );
+            let approval = signed_approval(
+                &fixture,
+                observation.catalog_digest(),
+                observation.redis_run_id(),
+                next,
+                Utc::now(),
+                102,
+            );
+            recovered
+                .activate_deployment_incarnation_with_approval(&approval)
+                .await
+                .unwrap();
+            assert!(!admin.exists::<_, bool>(&key).await.unwrap());
+            let serving = RedisCatalog::connect_with_deployment_incarnation(
+                &fixture.url,
+                &fixture.namespace,
+                next,
+            )
+            .await
+            .unwrap();
+            serving.enable_operator_rebinding("relay-a").await.unwrap();
+            cleanup(&fixture).await;
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn recovery_fleet_profile_preserves_digest_and_accepts_ordinary_approval() {
     let fixture = fixture().await;
     let ordinary = fixture

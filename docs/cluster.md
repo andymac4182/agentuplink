@@ -174,7 +174,48 @@ Configure AOF/fsync and backup retention for the deployment's durability objecti
 
 On restart, restore, rollback or any ambiguous primary identity, stop admission, enter fail-closed/unready service state, fence the old writer and relay processes, and do not serve new authorization from local catalog caches. Require operator quiescence and a newly supplied, externally approved deployment_incarnation, persist that approval outside Redis, load and verify the durable catalog and signed checkpoint, and require fresh relay/device sessions. If the old writer cannot be fenced or the restore cannot be verified, remain unavailable. There is no automatic promotion, dual-write compatibility path, or retained alternate storage dependency in this profile. The durable catalog does not make stream buffers persistent.
 
-A single relay without `[cluster]` has a narrower path for one case, an in-place restart of its own Redis (task row M6-C65, [operator.md](operator.md) section 4): the namespace keeps its incarnation and moves its `meta:redis_run_id` binding to the new run, either by the serving relay itself when Redis still holds the last continuity token that relay wrote and Redis acknowledged (`redis_restart_continuity_seconds`; the relay requires `appendonly yes`, `appendfsync always` and `no-appendfsync-on-rewrite no` through `CONFIG GET`), or by `tunnel-relay rebind-redis-run` on the operator's declaration that Redis was not restored or replaced. An empty namespace or an older continuity token stays refused. The token proves only that Redis is not older than that token, so it is no evidence across replica promotion or a restore taken shortly before the loss. A `[cluster]` relay never enables the lane re-binding at all (its catalog refuses every other run, as before), and the recovery above applies unchanged.
+A single relay without `[cluster]` has a narrower path for one case, an in-place restart of its own Redis (task row M6-C65, [operator.md](operator.md) section 4): the namespace keeps its incarnation and moves its `meta:redis_run_id` binding to the new run, either by the serving relay itself when Redis still holds the last continuity token that relay wrote and Redis acknowledged (`redis_restart_continuity_seconds`; the relay requires `appendonly yes`, `appendfsync always` and `no-appendfsync-on-rewrite no` through `CONFIG GET`), or by `tunnel-relay rebind-redis-run` on the operator's declaration that Redis was not restored or replaced. An empty namespace or an older continuity token stays refused. The token proves only that Redis is not older than that token, so it is no evidence across replica promotion or a restore taken shortly before the loss.
+
+For a group, a running relay stays pinned to its Redis run by default.
+Only standalone `serve --config PATH --allow-group-redis-restart` processes
+enable group adoption and the extra idle generation poll. Embedded hosts
+stay pinned. The [two operator commands](operator.md#a-group-after-a-redis-restart)
+(M6-C950) apply only to an in-place restart with the old writer fenced,
+every acknowledged write intact and the same incarnation.
+
+1. The relay stages `group:OLD:NEW:VERSION` in `meta:group_restart` using the
+   highest version in the bounded directory, including a partial round.
+   The binding stays on OLD, so an older process starting early refuses NEW.
+   Repeating the command cannot raise the floor or replace an unfinished
+   transition. Another Redis restart before commit requires fenced recovery.
+2. With the authority stopped, approval compares OLD against its locked
+   state, preserves the inventory and both counters and clears the previous
+   confirmation. Only a new confirmed round can restore checkpoints.
+3. A participating relay checks the verified Redis identity, incarnation,
+   staged transition, observed generation and its own newer directory
+   publication in one script. The first qualifying relay commits the run
+   binding. A cold process checks provisioning and reopens through normal
+   startup before serving. All members still need signed membership and
+   checkpoints. Legacy startup can clear `meta:continuity` without deleting
+   the group record. Restart pinned members after the binding commits.
+4. The binding owner checks its source run and highest observed generation
+   again before local adoption. A superseded reply cannot authorize work.
+   A dispatched write with an unusable reply retains an unknown outcome.
+   Redis may commit B while a relay still remembers A. That process cannot
+   skip to C on a B to C transition. If no participant observed B, the
+   [operator procedure](operator.md#a-group-after-a-redis-restart) requires
+   independent verification of both restarts before a cold start with the
+   saved membership state. Any uncertainty requires fenced recovery.
+5. Approved recovery into another incarnation retires the group record
+   and obsolete witness. An empty or truncated group record may be observed
+   for this purpose and cannot authorize adoption. A
+   refused approval leaves the records intact. Use an upgraded recovery
+   tool for namespaces with group metadata.
+
+These checks can detect a copy older than a relay's observed generation.
+They cannot detect every lost write, establish that the old writer is
+unreachable, or reconstruct a stopped process's observations. Any uncertainty
+requires the fenced recovery above.
 
 ## Relay trust bootstrap and Redis key distribution
 
@@ -972,7 +1013,7 @@ Typed internal errors include `PEER_UNTRUSTED`, `PEER_UNAVAILABLE`, `OWNER_CHANG
 
 Redis replication is asynchronous and acknowledged writes can be lost across failover. `WAIT` improves acknowledgment of replication but does not turn Redis into a strongly consistent coordinator. A larger epoch from a failed primary can disappear, and two partitions can each appear authoritative. Do not describe CAS scripts, Redlock, replica acknowledgments, or Redis Cluster as a complete fencing proof. [Redis consistency limitations](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/), [WAIT guarantees](https://redis.io/docs/latest/commands/wait/)
 
-The initial supported deployment therefore disables automatic Redis promotion for ownership. Persist Redis state and monitor primary process identity/role, but treat restart, restore, promotion, or ambiguous authority as a cluster-wide recovery event. All relay instances stop admitting work, disconnect/fence their device sessions, and become unready. A Redis topology change cannot automatically resume old leases.
+The initial supported deployment therefore disables automatic Redis promotion for ownership. Persist Redis state and monitor primary process identity/role, but treat restart, restore, promotion, or ambiguous authority as a cluster-wide recovery event. (A restart in place, declared by an operator, has [a shorter way](operator.md#a-group-after-a-redis-restart).) All relay instances stop admitting work, disconnect/fence their device sessions, and become unready. A Redis topology change cannot automatically resume old leases.
 
 The operator fences access to the old primary and quiesces every old relay incarnation before restarting service. Wait at least the maximum owner/device permission and membership trust lifetimes, including allowed clock skew, after fencing. If any old writer/relay cannot be fenced, remain unavailable. Issue a new deployment incarnation through the external membership authority, persist it outside Redis, obtain fresh checkpoints, and require all devices to establish fresh sessions. Restore only a verified durable catalog/signed-directory backup; do not restore live leases, presence, tickets or replay buffers. If the backup is incomplete or its role/incarnation is ambiguous, keep every service unready.
 

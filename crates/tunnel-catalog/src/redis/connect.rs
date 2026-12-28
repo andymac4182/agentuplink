@@ -13,14 +13,14 @@ use super::{
     AUTHORIZATION_CONNECTIONS, AuthorityLane, CONTINUITY_MISMATCH, Connector,
     DEFAULT_MAX_LIST_ITEMS, LANE_CONNECTIONS, LaneGroup, MAINTENANCE_CONNECTIONS,
     MAX_IDENTIFIER_BYTES, MAX_REDIS_TLS_PEM_BYTES, MAX_SEED_SCAN_KEYS, NAMESPACE_UNBOUND,
-    OWNER_CONNECTIONS, PERSISTENCE_UNSOUND, REDIS_CONNECT_TIMEOUT, REDIS_OPERATION_TIMEOUT,
-    RUN_BINDING_CHANGED, RebindScope, RedisCatalog, RestartWitness,
+    NAMESPACE_UNPROVISIONED, OWNER_CONNECTIONS, PERSISTENCE_UNSOUND, REDIS_CONNECT_TIMEOUT,
+    REDIS_OPERATION_TIMEOUT, RUN_BINDING_CHANGED, RebindScope, RedisCatalog, RestartWitness,
     SCRIPT_ACTIVATE_FIRST_INCARNATION, SCRIPT_ACTIVATE_INCARNATION, SCRIPT_ADVANCE_CONTINUITY,
     SCRIPT_CLEAR_CONTINUITY, SCRIPT_ENSURE_INCARNATION, SCRIPT_OPERATOR_REBIND_RUN, bound_run_id,
     lane, renewals, validate_identifier, validate_redis_namespace,
 };
 use crate::{
-    CatalogError,
+    CatalogError, MAX_SIGNED_MEMBERSHIP_RECORDS, cluster,
     error::{
         CatalogConnectionError, CatalogConnectionFailure, CatalogConnectionLane,
         CatalogConnectionStage,
@@ -36,6 +36,20 @@ pub enum RedisRunRebind {
     /// The binding moved from `previous_run_id` to `run_id`.
     Rebound {
         previous_run_id: String,
+        run_id: String,
+    },
+}
+
+/// Group restart staging never claims that the Redis binding has moved.
+/// A relay may commit the transition only after a later publication.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RedisGroupRestart {
+    Pending {
+        previous_run_id: String,
+        run_id: String,
+        newly_staged: bool,
+    },
+    AlreadyCurrent {
         run_id: String,
     },
 }
@@ -500,18 +514,68 @@ impl RedisCatalog {
     /// Single relay only (M6-C65): let this catalog's lanes adopt a new Redis
     /// run the namespace allows -- one an operator re-attested with
     /// `rebind-redis-run`, or, with a continuity witness, one holding this
-    /// process's last acknowledged token.  A catalog that never calls this,
-    /// including every `[cluster]` relay's, refuses any run but the one it
-    /// connected to, as before M6-C65.  Calling it again is a no-op; after the
+    /// process's last acknowledged token.  A catalog that never calls this
+    /// refuses any run but the one it connected to, as before M6-C65; a relay
+    /// of a group calls [`Self::enable_operator_rebinding`] instead.  Calling
+    /// it again is a no-op; after the
     /// configured incarnation changed it is a `Conflict` and the first scope
     /// is kept.
     pub fn enable_run_rebinding(&self) -> Result<(), CatalogError> {
+        self.lane_group
+            .binding()
+            .set_scope(self.rebind_scope(None)?)
+    }
+
+    /// A relay of a group (M6-C950): let this catalog's lanes adopt a new
+    /// Redis run only after the operator staged the transition and the
+    /// authority published for this node on that run.
+    ///
+    /// The operator's word is what says that Redis came back in place and that
+    /// nothing reaches the old one.  Two mistakes are caught here all the
+    /// same: a Redis whose catalog is older than what this process has read is
+    /// refused (`continuity`), and one this process has left is never taken
+    /// back.  Neither proves that the word was right.
+    ///
+    /// # Errors
+    /// Refuses a different scope, an unavailable catalog, or a pending
+    /// restart without a new membership publication for this node.
+    pub async fn enable_operator_rebinding(&self, node_id: &str) -> Result<(), CatalogError> {
+        cluster::validate_identifier(node_id, MAX_IDENTIFIER_BYTES)?;
+        let scope = self.rebind_scope(Some(lane::GroupRestart {
+            transition_key: self.group_restart_key(),
+            generation_key: self.catalog_generation_key(),
+            directory_key: self.signed_membership_directory_key(),
+            node_id: node_id.to_owned(),
+        }))?;
+        let binding = self.lane_group.binding();
+        let keys = scope.keys();
+        let run = binding.run_id();
+        let args = [
+            scope.incarnation.clone(),
+            run.clone(),
+            String::new(),
+            node_id.to_owned(),
+            "0".to_owned(),
+        ];
+        binding.check_scope(&scope)?;
+        let reply: Vec<String> = self
+            .eval_durable_write(lane::SCRIPT_GROUP_RESTART, &keys, &args)
+            .await?;
+        let (generation, approved) = lane::group_decision(&reply)?;
+        if !approved {
+            return Err(CatalogError::Conflict(RUN_BINDING_CHANGED));
+        }
+        binding.start_group(scope, run, generation).await
+    }
+
+    fn rebind_scope(&self, group: Option<lane::GroupRestart>) -> Result<RebindScope, CatalogError> {
         let incarnation = self.configured_incarnation()?;
-        self.lane_group.binding().set_scope(RebindScope {
+        Ok(RebindScope {
             incarnation: incarnation.to_owned(),
             incarnation_key: self.active_incarnation_key(),
             run_key: self.redis_run_id_key(),
             continuity_key: self.continuity_key(),
+            group,
         })
     }
 
@@ -620,14 +684,16 @@ impl RedisCatalog {
     /// instead with its continuity witness
     /// ([`Self::enable_restart_continuity`]).
     pub async fn rebind_restarted_redis_run(&self) -> Result<RedisRunRebind, CatalogError> {
-        let incarnation = self.configured_incarnation()?;
-        let reply: Vec<String> = self
-            .eval(
-                SCRIPT_OPERATOR_REBIND_RUN,
-                &[self.active_incarnation_key(), self.redis_run_id_key()],
-                &[incarnation.to_owned(), bound_run_id().to_owned()],
-            )
-            .await?;
+        let keys = [
+            self.active_incarnation_key(),
+            self.redis_run_id_key(),
+            self.group_restart_key(),
+        ];
+        let args = [
+            self.configured_incarnation()?.to_owned(),
+            bound_run_id().to_owned(),
+        ];
+        let reply: Vec<String> = self.eval(SCRIPT_OPERATOR_REBIND_RUN, &keys, &args).await?;
         match reply.as_slice() {
             [status, current] if status == "current" => Ok(RedisRunRebind::AlreadyCurrent {
                 run_id: current.clone(),
@@ -637,11 +703,69 @@ impl RedisCatalog {
                 run_id: current.clone(),
             }),
             [status] if status == "unbound" => Err(CatalogError::Conflict(NAMESPACE_UNBOUND)),
+            [status] if status == "group" => Err(CatalogError::Conflict(
+                "group restart in progress or in use. Use the group procedure or fenced recovery",
+            )),
             [status] if status == "incarnation" => {
                 Err(CatalogError::Conflict("active deployment incarnation"))
             }
             _ => Err(CatalogError::Serialization(
                 "invalid Redis run binding reply".into(),
+            )),
+        }
+    }
+
+    /// Stage the exact transition and its publication floor. An older
+    /// binary still sees the old run until an opted-in member confirms a
+    /// fresh publication. A retry cannot replace an unfinished transition.
+    ///
+    /// # Errors
+    /// Refuses missing or inconsistent metadata and other incarnations.
+    pub async fn rebind_restarted_redis_run_for_group(
+        &self,
+    ) -> Result<RedisGroupRestart, CatalogError> {
+        let keys = [
+            self.active_incarnation_key(),
+            self.redis_run_id_key(),
+            self.group_restart_key(),
+            self.signed_membership_directory_key(),
+            self.continuity_key(),
+            self.fixture_seed_guard_key(),
+        ];
+        let args = [
+            self.configured_incarnation()?.to_owned(),
+            bound_run_id().to_owned(),
+            MAX_SIGNED_MEMBERSHIP_RECORDS.to_string(),
+        ];
+        let reply: Vec<String> = self
+            .eval_durable_write(SCRIPT_OPERATOR_REBIND_RUN, &keys, &args)
+            .await?;
+        match reply.as_slice() {
+            [status, previous, current] if status == "staged" || status == "pending" => {
+                Ok(RedisGroupRestart::Pending {
+                    previous_run_id: previous.clone(),
+                    run_id: current.clone(),
+                    newly_staged: status == "staged",
+                })
+            }
+            [status, current] if status == "current" => Ok(RedisGroupRestart::AlreadyCurrent {
+                run_id: current.clone(),
+            }),
+            [status] if status == "unbound" => Err(CatalogError::Conflict(NAMESPACE_UNBOUND)),
+            [status] if status == "incarnation" => {
+                Err(CatalogError::Conflict("active deployment incarnation"))
+            }
+            [status] if status == "unprovisioned" => {
+                Err(CatalogError::Conflict(NAMESPACE_UNPROVISIONED))
+            }
+            [status] if status == "interrupted" => Err(CatalogError::Conflict(
+                "another Redis restart interrupted group approval. Stop and use fenced recovery",
+            )),
+            [status] if status == "invalid" => Err(CatalogError::Conflict(
+                "inconsistent group restart metadata. Stop and use fenced recovery",
+            )),
+            _ => Err(CatalogError::WriteOutcomeUnknown(
+                crate::UnknownWriteCause::InvalidReply,
             )),
         }
     }
@@ -664,9 +788,9 @@ impl RedisCatalog {
     /// `lane.rs`).
     pub async fn enable_restart_continuity(&self, interval: Duration) -> Result<(), CatalogError> {
         self.configured_incarnation()?;
-        if !self.lane_group.binding().has_scope() {
+        if !self.lane_group.binding().has_scope() || self.lane_group.binding().operator_only() {
             return Err(CatalogError::InvalidInput(
-                "restart continuity requires run re-binding",
+                "restart continuity requires single-relay run re-binding",
             ));
         }
         if !self.bound_persistence_is_sound().await? {
@@ -733,6 +857,11 @@ impl RedisCatalog {
     /// (another token: an older or another Redis), `persistence` or `unbound`
     /// (an empty Redis).  Nothing is written then.
     pub async fn adopt_restarted_run(&self, witness: &RestartWitness) -> Result<(), CatalogError> {
+        if self.lane_group.binding().operator_only() {
+            return Err(CatalogError::InvalidInput(
+                "a group cannot use a restart witness",
+            ));
+        }
         let incarnation = self.configured_incarnation()?.to_owned();
         // A file that cannot be read proves as little as one that is not there.
         let tokens = witness.load().ok().flatten();

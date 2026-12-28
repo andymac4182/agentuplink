@@ -258,17 +258,54 @@ redis.call('SET', KEYS[3], ARGV[3])
 return {'ok'}
 "#;
 
-/// Operator re-attestation after a Redis restart (M6-C65).  KEYS[1] active
-/// incarnation, [2] run binding; ARGV[1] configured incarnation, [2] the run
-/// the connection verified.  Writes only the run binding.
+/// KEYS: incarnation, run, group transition, then (groups only) directory
+/// legacy continuity and provisioning guard. ARGV: incarnation, verified run, node limit.
+/// The group command only stages the transition. Keeping the old binding
+/// also keeps a restarted, unmodified relay out until the authority publishes.
 pub(super) const SCRIPT_OPERATOR_REBIND_RUN: &str = r#"
 local incarnation = redis.call('GET', KEYS[1])
 local run = redis.call('GET', KEYS[2])
 if not incarnation or not run then return {'unbound'} end
 if incarnation ~= ARGV[1] then return {'incarnation'} end
+local proof = redis.call('GET', KEYS[3])
+if not ARGV[3] then
+  if run == ARGV[2] then return {'current', run} end
+  if proof then return {'group'} end
+  redis.call('SET', KEYS[2], ARGV[2])
+  return {'rebound', run, ARGV[2]}
+end
+if #run ~= 40 or not run:match('^[a-f0-9]+$') or
+   #ARGV[2] ~= 40 or not ARGV[2]:match('^[a-f0-9]+$') or
+   (redis.call('GET', KEYS[5]) or ''):match('^group:') then return {'invalid'} end
+if proof then
+  local previous, target, floor = proof:match('^group:([a-f0-9]+):([a-f0-9]+):(%d+)$')
+  if not previous or #previous ~= 40 or #target ~= 40 or previous == target or
+     (#floor > 1 and floor:sub(1, 1) == '0') or #floor > 20 or
+     (#floor == 20 and floor >= '18446744073709551615') then return {'invalid'} end
+  if target ~= run then
+    if previous == run and target == ARGV[2] then return {'pending', previous, target} end
+    -- A second interruption before a member committed the first transition.
+    -- Never suggest a source run the authority may not have approved.
+    return {'interrupted'}
+  end
+end
 if run == ARGV[2] then return {'current', run} end
-redis.call('SET', KEYS[2], ARGV[2])
-return {'rebound', run, ARGV[2]}
+if redis.call('GET', KEYS[6]) ~= '1' then return {'unprovisioned'} end
+if redis.call('HLEN', KEYS[4]) > tonumber(ARGV[3]) then return {'invalid'} end
+local floor = '0'
+local entries = redis.call('HGETALL', KEYS[4])
+for i = 2, #entries, 2 do
+  local ok, value = pcall(cjson.decode, entries[i])
+  if not ok or type(value) ~= 'table' or type(value.version) ~= 'string' then
+    return {'invalid'}
+  end
+  local version = value.version
+  if not version:match('^[1-9]%d*$') or #version > 20 or
+     (#version == 20 and version >= '18446744073709551615') then return {'invalid'} end
+  if #version > #floor or (#version == #floor and version > floor) then floor = version end
+end
+redis.call('SET', KEYS[3], 'group:' .. run .. ':' .. ARGV[2] .. ':' .. floor)
+return {'staged', run, ARGV[2]}
 "#;
 
 /// A single relay's continuity token (M6-C65).  KEYS[1] active incarnation,

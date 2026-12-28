@@ -127,6 +127,7 @@ state_dir = "{at}/state"
             assert!(started.elapsed() < SOON, "Redis did not start");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        assert!(started.elapsed() < SOON, "Redis started too late");
     }
 
     async fn command(&self, parts: &[&str]) {
@@ -218,9 +219,11 @@ state_dir = "{at}/state"
             assert!(head.starts_with("HTTP/1.1 503 "), "{head}");
             Some(body["reason"].as_str()?.to_owned())
         };
-        tokio::time::timeout(Duration::from_secs(5), ask)
-            .await
-            .ok()?
+        let started = Instant::now();
+        let bound = Duration::from_secs(5);
+        let reply = tokio::time::timeout(bound, ask).await.ok()??;
+        assert!(started.elapsed() < bound, "late health response");
+        Some(reply)
     }
 
     /// Wait until the same relay process says so, and for a refusal that it
@@ -242,6 +245,10 @@ state_dir = "{at}/state"
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        assert!(
+            started.elapsed() < SOON,
+            "late health result for {expected}"
+        );
         if expected != "ok" {
             // It may be out of reach for a moment while it tries to start.
             let mut answers = Vec::new();
@@ -460,6 +467,12 @@ async fn without_proof_an_operator_decides_and_the_relay_goes_on() {
     machine.stop_redis();
     machine.copy_data("before");
     machine.start_redis(DURABLE).await;
+    // Using the group command with a single relay's file must not silently
+    // perform a different recovery.
+    assert!(!machine.operate(
+        &["rebind-redis-run"],
+        &["--redis-restarted-in-place", "--old-redis-unreachable"]
+    ));
     assert!(machine.operate(&["rebind-redis-run"], &["--redis-restarted-in-place"]));
     assert!(machine.operate(&["public", "list"], &[]));
     assert!(machine.witness().exists(), "looking changes nothing");
@@ -644,6 +657,7 @@ async fn redis_transport_switch_survives_restart_and_returns_to_default() {
             .unwrap()
             .success()
     );
+    let started = Instant::now();
     tokio::time::timeout(SOON, async {
         while !fs::read_to_string(&log)
             .unwrap()
@@ -654,5 +668,6 @@ async fn redis_transport_switch_survives_restart_and_returns_to_default() {
     })
     .await
     .expect("relay did not confirm return to redis-rs");
+    assert!(started.elapsed() < SOON, "late return to redis-rs");
     machine.until("ok").await;
 }

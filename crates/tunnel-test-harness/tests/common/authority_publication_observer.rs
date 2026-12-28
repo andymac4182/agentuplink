@@ -143,17 +143,18 @@ impl From<&SignedMembershipCheckpoint> for AdoptionTarget {
 
 impl AdoptionTarget {
     pub fn adopted(&self, states: &[MembershipVersionState]) -> bool {
-        states.len() == 3
-            && states.iter().all(|state| {
+        states.len() == 3 && states.iter().all(|state| self.adopted_by(state))
+    }
+
+    pub fn adopted_by(&self, state: &MembershipVersionState) -> bool {
+        state
+            .checkpoint_version
+            .is_some_and(|version| version >= self.checkpoint_version)
+            && self.minimum_versions.iter().all(|(node, minimum)| {
                 state
-                    .checkpoint_version
-                    .is_some_and(|version| version >= self.checkpoint_version)
-                    && self.minimum_versions.iter().all(|(node, minimum)| {
-                        state
-                            .node_versions
-                            .get(node)
-                            .is_some_and(|version| version >= minimum)
-                    })
+                    .node_versions
+                    .get(node)
+                    .is_some_and(|version| version >= minimum)
             })
     }
 }

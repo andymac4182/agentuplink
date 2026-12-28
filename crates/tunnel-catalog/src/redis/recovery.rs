@@ -58,6 +58,17 @@ repeat
   end
 until cursor == '0'
 if current and current == ARGV[2] and current_run == ARGV[3] then return {'ok'} end
+-- An approved change of incarnation retires even a truncated group
+-- transition, including the early format in the single-relay key. Check
+-- DEL permission before the only fallible write. Never remove evidence
+-- on an owner, time, generation or incarnation refusal above.
+if redis.call('EXISTS', KEYS[5]) == 1 or
+   (redis.call('GET', KEYS[6]) or ''):match('^group:') then
+  if not redis.acl_check_cmd('DEL', KEYS[5], KEYS[6]) then return {'restart_acl'} end
+  redis.call('MSET', KEYS[1], ARGV[2], KEYS[3], ARGV[3])
+  redis.call('DEL', KEYS[5], KEYS[6])
+  return {'ok'}
+end
 redis.call('SET', KEYS[1], ARGV[2])
 redis.call('SET', KEYS[3], ARGV[3])
 return {'ok'}
@@ -299,23 +310,28 @@ async fn activate_once(
 
     let not_before = datetime_micros(approval.not_before())?;
     let expires_at = datetime_micros(approval.expires_at())?;
+    let keys: [String; recovery_fleet::ACTIVATION_KEYS] = [
+        catalog.active_incarnation_key(),
+        catalog.tenants_index(),
+        catalog.redis_run_id_key(),
+        catalog.catalog_generation_key(),
+        catalog.group_restart_key(),
+        catalog.continuity_key(),
+    ];
     let mut command = redis::cmd("EVAL");
     if let Some(check) = &fleet_check {
         command
             .arg(format!(
-                "{}\nif not fleet_unchanged(4, 6) then return {{'generation_mismatch'}} end\n{}",
+                "{}\nif not fleet_unchanged({}, 6) then return {{'generation_mismatch'}} end\n{}",
                 recovery_fleet::check_script(),
+                keys.len(),
                 SCRIPT_ACTIVATE_RECOVERY
             ))
-            .arg(4 + check.len());
+            .arg(keys.len() + check.len());
     } else {
-        command.arg(SCRIPT_ACTIVATE_RECOVERY).arg(4_i64);
+        command.arg(SCRIPT_ACTIVATE_RECOVERY).arg(keys.len());
     }
-    command
-        .arg(catalog.active_incarnation_key())
-        .arg(catalog.tenants_index())
-        .arg(catalog.redis_run_id_key())
-        .arg(catalog.catalog_generation_key());
+    command.arg(keys.as_slice());
     if let Some(check) = &fleet_check {
         check.keys(&mut command);
     }
@@ -360,6 +376,9 @@ async fn activate_once(
     match reply.first().map(String::as_str) {
         Some("ok") => Ok(ActivationResult::Committed),
         Some("busy") => Err(CatalogError::OwnerBusy),
+        Some("restart_acl") => Err(CatalogError::Conflict(
+            "cannot retire Redis group restart metadata",
+        )),
         Some("bound") => Err(CatalogError::Conflict("owner lease scan bound")),
         Some("mismatch") => Err(CatalogError::Conflict("active deployment incarnation")),
         Some("generation_mismatch") => Ok(ActivationResult::WatchConflict),
@@ -391,6 +410,8 @@ pub(super) fn recovery_root_keys(catalog: &RedisCatalog) -> Vec<String> {
     let mut keys = vec![
         catalog.active_incarnation_key(),
         catalog.redis_run_id_key(),
+        catalog.group_restart_key(),
+        catalog.continuity_key(),
         catalog.catalog_generation_key(),
         format!("{}meta:exit_node_group_index", catalog.prefix),
         catalog.tenants_index(),

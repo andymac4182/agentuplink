@@ -350,10 +350,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
         {
             check_credentials(Path::new(path))?;
         }
-        [command, flag, path]
+        [command, flag, path, extra @ ..]
             if command == OsStr::new("serve") && flag == OsStr::new("--config") =>
         {
-            serve(Path::new(path)).await?;
+            let restart = GroupRestart::parse(extra)?;
+            serve(Path::new(path), restart).await?;
         }
         [command, flag, path]
             if command == OsStr::new("initialize") && flag == OsStr::new("--config") =>
@@ -492,7 +493,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
         _ => {
             return Err(
-                "usage: tunnel-relay [--help | --version | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | recheck-devices --config PATH | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | set-body-zstd --config PATH --tenant UUID --device UUID --service UUID --state on|off [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]".into(),
+                "usage: tunnel-relay [--help | --version | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place [--old-redis-unreachable] | rebuild-exit-node-group-index --config PATH --writers-stopped | recheck-devices --config PATH | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | set-body-zstd --config PATH --tenant UUID --device UUID --service UUID --state on|off [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH [--allow-group-redis-restart] | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]".into(),
             );
         }
     }
@@ -975,7 +976,25 @@ async fn recover(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
+/// Only the standalone cluster process can opt into M6-C950. An ordinary
+/// serve, an embedded host and a previous release all keep their pinned run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupRestart {
+    Pinned,
+    OptedIn,
+}
+
+impl GroupRestart {
+    fn parse(extra: &[OsString]) -> Result<Self, &'static str> {
+        match extra {
+            [] => Ok(Self::Pinned),
+            [flag] if flag == "--allow-group-redis-restart" => Ok(Self::OptedIn),
+            _ => Err("usage: tunnel-relay serve --config PATH [--allow-group-redis-restart]"),
+        }
+    }
+}
+
+async fn serve(path: &Path, restart: GroupRestart) -> Result<(), Box<dyn Error>> {
     // Armed first: a stop request during startup (reading files, the Redis
     // connection, the membership bootstrap, binding) abandons startup with a
     // diagnostic instead of taking the default action. Startup work is
@@ -984,7 +1003,7 @@ async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
     // completes, because dropping the runtime waits for blocking tasks.
     let mut stop = StopSignals::install()?;
     let serving = tokio::select! {
-        started = start_serving(path) => started?,
+        started = start_serving(path, restart) => started?,
         signal = stop.recv() => {
             return Err(ServeInterrupted { signal: signal?, phase: ServePhase::Startup }.into());
         }
@@ -1065,11 +1084,12 @@ async fn start_when_redis_can_be_used(
     file: &ServeFile,
     public: &tunnel_public::ServiceConfig,
     oidc: Option<Oidc>,
+    restart: GroupRestart,
 ) -> Result<Serving, Box<dyn Error>> {
     let mut waiting: Option<tunnel_public::health::Waiting> = None;
     let mut said = None;
     loop {
-        let error = match open_authority(&file.config).await {
+        let error = match open_authority(&file.config, restart).await {
             Ok(authority) => {
                 // The relay needs the address now.
                 if let Some(waiting) = waiting.take() {
@@ -1193,19 +1213,22 @@ fn cannot_keep_witness(config: &ServeConfig) -> String {
     )
 }
 
-async fn open_authority(config: &ServeConfig) -> Result<Authority, Box<dyn Error>> {
+async fn open_authority(
+    config: &ServeConfig,
+    restart: GroupRestart,
+) -> Result<Authority, Box<dyn Error>> {
     // M6-C34: `open_catalog` refuses a namespace that was activated but never
     // provisioned, before anything below (continuity token, cluster records,
     // listeners) can write to it and make `provision-catalog` refuse it as
     // occupied.
     let catalog = if config.cluster.is_none() {
         startup::open_serving_catalog(config).await
+    } else if restart == GroupRestart::OptedIn {
+        startup::open_group_catalog(config).await
     } else {
         startup::open_catalog(config).await
     }
     .map_err(boxed)?;
-    // M6-C65: a single relay may adopt a restarted Redis run the namespace
-    // allows; a cluster relay never does (recovery stays the cluster's path).
     if config.cluster.is_none() {
         catalog.enable_run_rebinding()?;
     }
@@ -1239,6 +1262,8 @@ async fn open_authority(config: &ServeConfig) -> Result<Authority, Box<dyn Error
             .forget()
             .map_err(|error| format!("could not remove {}: {error}", unused.path().display()))?;
     }
+    // The M6-C950 transition has its own key. Even an older process
+    // clearing this single-relay witness cannot remove that transition.
     if continuity.is_none() {
         let cleared = catalog.clear_restart_continuity().await;
         cleared.map_err(ContinuityRefused)?;
@@ -1258,7 +1283,7 @@ fn memory_mib() -> Option<u64> {
     Some((all / 1024).min(own.map_or(u64::MAX, |own| own / 1024 / 1024)))
 }
 
-async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
+async fn start_serving(path: &Path, restart: GroupRestart) -> Result<Serving, Box<dyn Error>> {
     // First, so a relay that then fails to start has still said which code
     // refused: a deploy of the wrong commit is found in the first log line.
     eprintln!("{} starting", tunnel_relay::build_identity::line());
@@ -1269,6 +1294,9 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
             "this configuration has an [embedded] table: it is for a relay embedded in a host process and opens no public listener; `serve` cannot run it"
                 .into(),
         );
+    }
+    if restart == GroupRestart::OptedIn && config.cluster.is_none() {
+        return Err("--allow-group-redis-restart requires a [cluster] configuration".into());
     }
     // M6-C155: an open-file limit below what the listeners can hold turns a
     // connection flood into EMFILE at accept; say so before serving.
@@ -1286,9 +1314,9 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     };
     #[cfg(feature = "public")]
     if let Some(public) = &config.public {
-        return start_when_redis_can_be_used(path, &file, public, oidc).await;
+        return start_when_redis_can_be_used(path, &file, public, oidc, restart).await;
     }
-    let authority = open_authority(config).await?;
+    let authority = open_authority(config, restart).await?;
     start_with(path, &file, oidc, authority).await
 }
 
@@ -1861,7 +1889,7 @@ const RELAY_SUBCOMMANDS: [&str; 23] = [
 fn print_help() {
     println!(
         "tunnel-relay — authenticated multi-user Agent Tunnel relay\n\n\
-         Usage: tunnel-relay [--help | --version | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | recheck-devices --config PATH | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | set-body-zstd --config PATH --tenant UUID --device UUID --service UUID --state on|off [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]\n\n\
+         Usage: tunnel-relay [--help | --version | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place [--old-redis-unreachable] | rebuild-exit-node-group-index --config PATH --writers-stopped | recheck-devices --config PATH | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | set-body-zstd --config PATH --tenant UUID --device UUID --service UUID --state on|off [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH [--allow-group-redis-restart] | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]\n\n\
          --version                 Print the version and the source commit this binary was built from.\n\
          demo-enrollment --settings PATH\n\
                                   Handle one HTTP demo approval over the private service socket.\n\
@@ -1884,9 +1912,12 @@ fn print_help() {
                                   Consume one approval and activate the candidate.\n\
          activate-first-incarnation --config PATH\n\
                                   Bind the configured incarnation to an empty namespace.\n\
-         rebind-redis-run --config PATH --redis-restarted-in-place\n\
+         rebind-redis-run --config PATH --redis-restarted-in-place [--old-redis-unreachable]\n\
                                   After Redis restarted from its own persistence, bind\n\
-                                  the namespace to the new Redis run (single relay).\n\
+                                  the namespace to the new Redis run. A [cluster] relay\n\
+                                  needs both flags: if a relay can still reach the old\n\
+                                  Redis, two relays can own the same device and a revoked\n\
+                                  one can stay connected. Never after a restore.\n\
          rebuild-exit-node-group-index --config PATH --writers-stopped\n\
                                   Rebuild group membership with relays and writers stopped.\n\
          recheck-devices --config PATH\n\
@@ -1912,7 +1943,10 @@ fn print_help() {
          revoke-credential --config PATH --tenant UUID --device UUID --credential UUID [--dry-run]\n\
                                   Revoke a grant, a device (its credentials, grants and\n\
                                   live session) or one device credential.\n\
-         serve --config PATH      Start consumer HTTPS and device mTLS WSS listeners.\n\
+         serve --config PATH [--allow-group-redis-restart]\n\
+                                  Start consumer HTTPS and device mTLS WSS listeners.\n\
+                                  Only the flag enables a [cluster] member to follow an\n\
+                                  explicitly staged and approved in-place Redis restart.\n\
          public COMMAND           Public addresses for the tenants of [public]\n\
                                   (docs/public-services.md):\n\
            init --config PATH     Create its keys and, for a relay that serves\n\
@@ -1987,6 +2021,19 @@ mod tests {
     const RSA_2048_MODULUS: &str = "wpzxK4YhVbeIGQkBFuC8Lwc5iX4NpKHeWN6c1zg6xBCJ2oDK-KD_Q19VR-_OeOcQvzeWHPnHM1c6Mg2vrBm-6obc5R4gNQd-CZz9H4QS6SUQ-S2rjWVzCWpx0SWIzS4Uw7_yu_qHsoUWQVBVZIBQ49AUBNLg6pCr-r6dwkxcr67-m5Jjw1-E9-Vq54tgGMzRocZWU79N75jXzLRzDOLbOJex-CrCcek2owQ-Cv5f61-5gacszQjnu8kjt2Zsmnr0PVzNcaBwvbt66qJLAnXLZghu6JmWEGoeGYpG7XjX9S_A8n_9pA58xDnrsxSNnlRTy3LQMUtlDcDCd0jLvBLw3w";
     /// JWK `n` of a throwaway 1024-bit RSA key: too small to approve.
     const RSA_1024_MODULUS: &str = "0bud3ILQKZXasKMJB10Q-QJZ1O9Ru63NITg3Zt2opp9wK5I985oc65LYKTCmIKPkFGNSa7CZyTbUbqyKoaz8E0nGY0ZoZj8G301LpcSbCV3wE9bE_dVjqvdUqapSDIxzsiCFKojsDnDai1YQnxGnMGeQ8yaJhadKAC9QpMFRaxE";
+
+    #[test]
+    fn group_redis_restart_requires_one_explicit_serve_flag() {
+        use super::GroupRestart;
+        let flag = std::ffi::OsString::from("--allow-group-redis-restart");
+        assert_eq!(GroupRestart::parse(&[]), Ok(GroupRestart::Pinned));
+        assert_eq!(
+            GroupRestart::parse(std::slice::from_ref(&flag)),
+            Ok(GroupRestart::OptedIn)
+        );
+        assert!(GroupRestart::parse(&[flag.clone(), flag]).is_err());
+        assert!(GroupRestart::parse(&["--redis-restarted-in-place".into()]).is_err());
+    }
 
     #[test]
     fn redis_fallback_before_subscription_is_reported_once() {

@@ -490,8 +490,8 @@ fn move_to_candidate(fixture: &mut Fixture) -> GateResult {
             old.matches(&old_identity).count() == 1 && old.matches(&old_path).count() == 1,
             "candidate fixture config replacement is ambiguous",
         )?;
-        let state = fixture
-            .state
+        let state = relay
+            .version_state
             .with_file_name(format!("{}-recovered-versions.json", relay.node_id));
         require(!state.exists(), "candidate membership state already exists")?;
         let config = old
@@ -636,15 +636,24 @@ fn fence_bytes(path: &Path, highest: Option<u64>) -> GateResult<Vec<u8>> {
     Ok(bytes)
 }
 
-struct Revocations {
+pub(super) struct Revocations {
     config: ConnectConfig,
     credential: tunnel_catalog::CredentialRecord,
     principal: Uuid,
     token: String,
 }
 
+pub(super) fn relay_refused_identity(error: &tunnel_exit_node::ClientError) -> bool {
+    matches!(
+        error,
+        tunnel_exit_node::ClientError::Credential(
+            tunnel_exit_node::credentials::CredentialError::RelayRefusedIdentity
+        )
+    )
+}
+
 impl Revocations {
-    fn new(fixture: &Fixture) -> GateResult<Self> {
+    pub(super) fn new(fixture: &Fixture) -> GateResult<Self> {
         let device = fixture
             .topology
             .devices_a
@@ -706,7 +715,11 @@ impl Revocations {
         })
     }
 
-    async fn credential_probe(&self, denied: bool) -> GateResult {
+    pub(super) fn device_config(&self) -> ConnectConfig {
+        self.config.clone()
+    }
+
+    pub(super) async fn credential_probe(&self, denied: bool) -> GateResult {
         let connected = timeout(
             PROCESS_BOUND,
             connect(ConnectOptions::new(self.config.clone())),
@@ -714,23 +727,35 @@ impl Revocations {
         .await
         .map_err(|_| "credential probe deadline")?;
         match connected {
-            Err(tunnel_exit_node::ClientError::Credential(_)) if denied => Ok(()),
+            Err(error) if denied && relay_refused_identity(&error) => Ok(()),
             Err(_) => Err("credential probe did not reach required authenticated outcome"),
             Ok(mut handle) => {
-                let ready = timeout(PROCESS_BOUND, handle.wait_ready()).await;
-                timeout(PROCESS_BOUND, handle.stop())
+                let ready = if denied {
+                    Err("revoked credential established a session")
+                } else {
+                    timeout(PROCESS_BOUND, handle.wait_ready())
+                        .await
+                        .map_err(|_| "credential probe readiness deadline")
+                        .and_then(|result| {
+                            result.map(|_| ()).map_err(|_| "credential probe readiness")
+                        })
+                };
+                let cleanup = timeout(PROCESS_BOUND, handle.stop())
                     .await
-                    .map_err(|_| "credential probe stop deadline")?
-                    .map_err(|_| "credential probe stop")?;
-                require(
-                    !denied && ready.is_ok_and(|result| result.is_ok()),
-                    "revoked credential established or valid credential failed",
-                )
+                    .map_err(|_| "credential probe stop deadline")
+                    .and_then(|result| result.map_err(|_| "credential probe stop"));
+                if ready.is_err() || cleanup.is_err() {
+                    eprintln!(
+                        "credential probe: accepted=true ready={ready:?} cleanup={cleanup:?}"
+                    );
+                }
+                cleanup?;
+                ready
             }
         }
     }
 
-    async fn revoke(&self, fixture: &Fixture, operator_config: &Path) -> GateResult {
+    pub(super) async fn revoke(&self, fixture: &Fixture, operator_config: &Path) -> GateResult {
         let base = [
             "--config".into(),
             operator_config.display().to_string(),
@@ -759,7 +784,7 @@ impl Revocations {
         command(&fixture.relay_binary, &grant).await
     }
 
-    async fn raw_flags(
+    pub(super) async fn raw_flags(
         &self,
         fixture: &Fixture,
         admin: &mut redis::aio::MultiplexedConnection,
@@ -786,7 +811,7 @@ impl Revocations {
         Ok(())
     }
 
-    async fn denied(&self, fixture: &Fixture) -> GateResult {
+    pub(super) async fn denied(&self, fixture: &Fixture) -> GateResult {
         // Positive traffic immediately adjacent to the negatives rules out
         // dependency unavailability masquerading as authorization denial.
         fixture.canary("revocation-positive-control").await?;
