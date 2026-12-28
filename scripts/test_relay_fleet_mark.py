@@ -215,7 +215,7 @@ class RestartChecks(unittest.TestCase):
                 if sig == signal.SIGHUP:
                     append(ack)
 
-            def wait():
+            def wait(*, timeout=None):
                 self.wait_for_exit()
                 if number == fallback_on_exit:
                     append("tunnel-relay: 1 lane changes so far back to redis-rs, until SIGHUP or a restart")

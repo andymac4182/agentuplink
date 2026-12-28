@@ -250,8 +250,9 @@ of `4642aa7a` and `634a94ff` for good, on main `e68a99de` (task row M6-C939).
 ## Redis transport checks for fleet measurements
 
 Run the [switch](../scripts/test_relay_fleet_transport.py),
-[fleet measurement](../scripts/test_relay_fleet_mark.py) and
-[idle](../scripts/test_relay_fleet_idle.py) tests with Python
+[fleet measurement](../scripts/test_relay_fleet_mark.py),
+[idle](../scripts/test_relay_fleet_idle.py) and
+[child cleanup](../scripts/test_relay_fleet_cleanup.py) tests with Python
 3.11 or later. The [relay tests](../crates/tunnel-relay/tests/public/restart.rs)
 start a dedicated loopback `redis-server` per test on Unix.
 
@@ -276,8 +277,11 @@ observation, conflicting actor counts and dispatch or rotation activity.
 They require exact live and peak device ingress permits at each level,
 including when a rotation ends between scrapes before its freeze counters
 are published. Replayed or regressing authority checks fail the sample.
-They establish the driver's rejection behavior only. Rerun with the matching
-native workers before reporting any memory figure.
+The cleanup tests simulate cancellation during launch, after the final
+report and during shutdown, including an unconfirmed child exit. They use
+fake processes and signal handlers. These checks establish the driver's
+rejection behavior only. Rerun with the matching native workers before
+reporting any memory figure.
 
 ### Concurrent callers during `--calls`
 

@@ -50,6 +50,7 @@ POLL_NS = SECOND_NS // 4
 IDLE_GRACE_NS = 2 * SECOND_NS
 TICK = os.sysconf("SC_CLK_TCK")
 TRANSPORT_TIMEOUT = 10
+CLEANUP_TIMEOUT = 5
 SWITCH_RATE = 500
 SWITCH_POLL = 0.005
 # glibc's own threshold grows, and then the large and mostly unused receive
@@ -743,22 +744,57 @@ class Fleet:
         self.mark_files = {}
         self.logs.mkdir(parents=True, exist_ok=True)
         self.children = []
+        self._starting = None
+        self._launching = False
+        self._interruptible = False
+        self._cancel_signal = None
         self.exits = []
         self.strict = StrictIdle() if getattr(options, "strict_idle", False) else None
         self.relay = None
         self.transport = None
 
-    def spawn(self, name, command, **more):
-        log = open(self.logs / f"{name}.log", "ab")
-        child = subprocess.Popen([str(it) for it in command], stderr=log, stdout=more.pop("stdout", log), **more)
-        self.children.append(child)
+    def _on_interrupt(self, number, _frame):
+        if self._cancel_signal is None:
+            self._cancel_signal = number
+            if self._interruptible and not self._launching:
+                self._check_interrupt()
+
+    def _check_interrupt(self):
+        if self._cancel_signal is not None:
+            raise SystemExit(128 + self._cancel_signal)
+
+    def _launch(self, command, **options):
+        # A signal may arrive after the fork but before Popen returns. Defer
+        # cancellation through registration without masking signals in the child.
+        self._launching = True
+        try:
+            self._check_interrupt()
+            if self._starting is not None:
+                raise SystemExit("Previous fleet child registration was interrupted")
+            self._starting = subprocess.Popen([str(it) for it in command], **options)
+            child = self._starting
+            self.children.append(child)
+            self._starting = None
+        finally:
+            self._launching = False
+        self._check_interrupt()
         return child
+
+    def spawn(self, name, command, **more):
+        with open(self.logs / f"{name}.log", "ab") as log:
+            return self._launch(command, stderr=log, stdout=more.pop("stdout", log), **more)
+
+    def _capture(self, command):
+        child = self._launch(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out, err = child.communicate()
+        self.children.remove(child)
+        return subprocess.CompletedProcess(command, child.returncode, out, err)
 
     def program(self, *words, **more):
         return [self.options.program, words[0], "--dir", self.directory, *words[1:]]
 
     def run(self, *words):
-        done = subprocess.run([str(it) for it in self.program(*words)], capture_output=True, text=True)
+        done = self._capture(self.program(*words))
         if done.returncode:
             raise SystemExit(f"{words[0]}: {done.stderr[-2000:]}")
         return done.stdout
@@ -1135,9 +1171,9 @@ class Fleet:
                         **self.compare(joined, self.snapshot()))
             if sum(held.values()):
                 self.call(held)
-            self.children.remove(child)
             child.kill()
             child.wait()
+            self.children.remove(child)
             time.sleep(5)
             after = self.counts()
             self.report("attack over", mode=mode, seconds=round(time.monotonic() - at, 1),
@@ -1148,9 +1184,9 @@ class Fleet:
         child, kind, path = self.exits.pop(0)
         gone = json.loads(open(path, "rb").read().split(b"\n")[-2])["ready"]
         before, counted = self.snapshot(), self.counts()
-        self.children.remove(child)
         child.kill()
         child.wait()
+        self.children.remove(child)
         time.sleep(10)
         after = self.counts()
         self.report("dropped", gone=gone, kind=kind, exits=after, lost=after["losses"] - counted["losses"],
@@ -1168,9 +1204,9 @@ class Fleet:
         if self.options.fault_calls:
             counts = [word for kind in KINDS for word in
                       (f"--{kind}", min(getattr(self.options, kind), self.options.few))]
-            calls = subprocess.Popen([str(it) for it in self.program(
+            calls = self._launch(self.program(
                 "call", *counts, "--rate", self.options.fault_calls, "--up", 64, "--down", 64,
-                "--seconds", round(amount) + 8, "--callers", self.options.callers)],
+                "--seconds", round(amount) + 8, "--callers", self.options.callers),
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
             time.sleep(2)
         if name in ("redis-pause", "relay-pause"):
@@ -1187,9 +1223,9 @@ class Fleet:
                 self.redis.send_signal(signal.SIGCONT)
                 time.sleep(0.3)
         elif name == "redis-restart":
-            self.children.remove(self.redis)
             self.redis.kill()
             self.redis.wait()
+            self.children.remove(self.redis)
             time.sleep(amount if ":" in what else 0)
             self.redis = self.spawn("redis", ["redis-server", self.directory / "redis/redis.conf"], env=self.redis_env)
             self.until(lambda: self.redis_command("PING") == "PONG", 60, "Redis")
@@ -1222,7 +1258,9 @@ class Fleet:
             time.sleep(0.25)
         after = self.counts()
         if calls:
-            result = json.loads(calls.communicate()[0])
+            output, _ = calls.communicate()
+            self.children.remove(calls)
+            result = json.loads(output)
             more["calls"] = {name: result[name] for name in ("asked", "answered", "failures")}
         self.report("fault", what=what, lost=after["losses"] - counted["losses"], lowest=lowest, target=target,
                     ready=after["ready"], seconds=round(time.monotonic() - started, 1), **more,
@@ -1250,13 +1288,14 @@ class Fleet:
         # A private file keeps a stalled driver from backpressuring the callers.
         with tempfile.NamedTemporaryFile(dir=self.directory) as output, open(output.name, "rb") as stream:
             traffic = SwitchTraffic(stream, SWITCH_RATE * seconds)
-            calls = subprocess.Popen([str(it) for it in command], stdout=output)
+            calls = self._launch(command, stdout=output)
             try:
                 windows = self.switch_under_calls(calls, traffic, requested, path, "".join(lines))
             finally:
                 if calls.poll() is None:
                     calls.kill()
                     calls.wait(timeout=TRANSPORT_TIMEOUT)
+                self.children.remove(calls)
             after, snapshot = self.counts(), self.snapshot()
             result, overlap = traffic.finish(windows)
         self.transport.mode = which
@@ -1337,8 +1376,8 @@ return table.concat(names, ' ')
         binary = self.options.revoke_with or self.options.relay
         for _, tenant, device in self.devices(count):
             since = (self.logs / "relay.log").stat().st_size
-            done = subprocess.run([str(binary), "revoke-device", "--config", str(self.directory / "relay.toml"),
-                                   "--tenant", tenant, "--device", device], capture_output=True, text=True)
+            done = self._capture([binary, "revoke-device", "--config", self.directory / "relay.toml",
+                                  "--tenant", tenant, "--device", device])
             at = time.time()
             if done.returncode:
                 raise SystemExit(f"revoke-device: {done.stderr[-500:]}")
@@ -1377,9 +1416,9 @@ return 'done'
         They are those whose leases are the newest, so the relay confirms them
         last. The times count from when it can reach Redis again.
         """
-        self.children.remove(self.far)
         self.far.kill()
         self.far.wait()
+        self.children.remove(self.far)
         cut = time.monotonic()
         time.sleep(0.5)
         more = self.revoke_many(200, "newest", lambda: (
@@ -1466,22 +1505,89 @@ return 'done'
             if verify and self.transport:
                 self.transport.verify(self.relay)
         finally:
-            for child in reversed(self.children):
-                if child.poll() is None:
-                    child.kill()
-            for child in self.children:
-                child.wait()
+            self._stop_children()
         if verify and self.transport:
             self.transport.expect([])
+
+    def _stop_children(self):
+        # Even an exception during list insertion must leave us the handle.
+        if self._starting is not None:
+            if not any(child is self._starting for child in self.children):
+                self.children = [*self.children, self._starting]
+            self._starting = None
+
+        deadline = time.monotonic() + CLEANUP_TIMEOUT
+        error = None
+
+        def attempt(action, child):
+            nonlocal error
+            for _ in range(2):
+                try:
+                    action(child)
+                    return True
+                except BaseException as exc:
+                    if error is None:
+                        error = exc
+                    if not isinstance(exc, (InterruptedError, KeyboardInterrupt, SystemExit)):
+                        break
+            return False
+
+        def kill(child):
+            if child.poll() is None:
+                child.kill()
+
+        def reap(child):
+            child.wait(timeout=max(0, deadline - time.monotonic()))
+            for pipe in (getattr(child, "stdout", None), getattr(child, "stderr", None)):
+                if pipe is not None:
+                    pipe.close()
+
+        # Signal every child before waiting. One stalled child can spend only
+        # the shared budget. Keep unconfirmed handles and their files together.
+        for child in reversed(self.children):
+            attempt(kill, child)
+        self.children = [child for child in self.children if not attempt(reap, child)]
+        if self.children:
+            raise SystemExit(f"fleet child exit unconfirmed, retaining {self.directory}") from error
+        if error is not None:
+            raise error
+
+
+@contextlib.contextmanager
+def managed_fleet(options):
+    with contextlib.ExitStack() as handlers:
+        directory = Path(tempfile.mkdtemp(prefix="relay-fleet-"))
+        fleet = None
+        verify = False
+        try:
+            fleet = Fleet(options, directory)
+            for kind in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                previous = signal.signal(kind, fleet._on_interrupt)
+                handlers.callback(signal.signal, kind, previous)
+            try:
+                fleet._interruptible = True
+                fleet._check_interrupt()
+                yield fleet
+                verify = True
+            finally:
+                # Keep the outer cleanup active even at this transition.
+                fleet._interruptible = False
+        finally:
+            try:
+                if fleet is not None:
+                    fleet.stop(verify=verify and fleet._cancel_signal is None)
+            finally:
+                if fleet is None or (not fleet.children and fleet._starting is None):
+                    shutil.rmtree(directory)
+    # A signal first received during cleanup also invalidates the run.
+    fleet._check_interrupt()
 
 
 def main():
     options = arguments()
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
-    directory = Path(tempfile.mkdtemp(prefix="relay-fleet-"))
-    fleet = Fleet(options, directory)
-    try:
+    with managed_fleet(options) as fleet:
         fleet.report("start", files_each=hard, cores=os.cpu_count(),
                      **{kind: getattr(options, kind) for kind in KINDS})
         fleet.prepare()
@@ -1509,11 +1615,6 @@ def main():
                 fleet.restart(held, again=True)
             fleet.restart(held)
             fleet.idle()
-    finally:
-        try:
-            fleet.stop(verify=sys.exc_info()[0] is None)
-        finally:
-            shutil.rmtree(directory)
 
 
 if __name__ == "__main__":

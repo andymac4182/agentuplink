@@ -117,7 +117,7 @@ class TransportChanges(unittest.TestCase):
         child = Mock()
         child.poll.return_value = None
         child.send_signal.side_effect = self.signal
-        child.wait.side_effect = lambda: self.append(self.on_wait)
+        child.wait.side_effect = lambda *, timeout=None: self.append(self.on_wait)
         self.fleet.children.append(child)
         if self.startup is not None:
             self.append(self.startup)

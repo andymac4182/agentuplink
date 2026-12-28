@@ -435,8 +435,15 @@ The ordinary idle report keeps its current timing and fields. Strict runs
 use only private WebSocket, HTTP/2 or HTTP/3 exits. Omit calls, faults,
 drops, restarts and T3. Use a fresh log directory for each trial.
 
-For a short Linux trial once local process tests are authorized, use the
-matching release binaries and the driver's dedicated loopback Redis.
+The Linux driver uses the ordinary `catalog` fixture. Even with zero T3
+exits, it provisions a public tenant and can trigger provider discovery.
+For a device-only loopback trial, use a fixture that omits the generated
+`[public]` table and runs `prepare --step private-catalog` with zero T3
+exits. This needs a generator that supports that step. Never fall back to
+`catalog` for such a trial.
+
+For an authorized Linux trial with the ordinary fixture, the strict idle
+options below use matching release binaries and dedicated loopback Redis.
 
 ```sh
 python3 -IB scripts/relay-fleet.py --strict-idle --ws 512 --steps 0.25,1 \
@@ -450,6 +457,14 @@ Require a successful process exit and exactly two `idle` rows with
 readings. For an end-of-interval estimate, subtract the first row's final
 RSS from the second row's final RSS and divide by 384 additional exits.
 The difference includes allocator and other process-wide effects.
+
+Discard all rows if the driver fails or is interrupted, even after the
+last row. The driver defers SIGINT, SIGTERM and SIGHUP while registering
+a child and during teardown. It stops its own children before waiting for
+them to exit, with a shared five-second wait budget. If it cannot confirm
+an exit, it fails and reports the retained temporary directory. Preserve
+the directory until the child is gone. An external supervisor must handle
+an uncatchable kill of the driver itself.
 
 Use one of `--ws`, `--h2` or `--h3` for a single-transport comparison.
 With `--steps 0.25,1`, set the final count to 256 for 64 then 256 exits,
