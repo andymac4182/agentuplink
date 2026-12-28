@@ -4,9 +4,14 @@
 //! receives only its own row.  Snapshots are never reused across batches,
 //! and requests from different isolation scopes never share a command.
 
+use tokio::time::Instant;
+
 use crate::{
+    error::{Error, Kind, Stage, Violation},
     pipeline::{self, command_len},
     reply::{Value, Values},
+    request::Request,
+    shared::Shared,
 };
 
 /// Isolation that must match before two reads may share a snapshot.
@@ -267,6 +272,106 @@ pub fn shared_cost(plan: &Plan) -> (usize, usize) {
             (acc.0 + next.0, acc.1 + next.1)
         }),
     }
+}
+
+/// Execute a planned snapshot over `shared` within one absolute `deadline`.
+///
+/// Shared groups send one atomic `MGET` and project each caller's own slots.
+/// Split groups run sequentially under the same `deadline`. Independent
+/// groups fall back to one `MGET` per non-cancelled caller.
+pub async fn execute_snapshot(
+    shared: &Shared,
+    reads: &[SnapshotRead],
+    limits: SnapshotLimits,
+    deadline: Instant,
+) -> Vec<Result<Projected, Error>> {
+    let planned = plan(reads, limits);
+    let mut out = Vec::new();
+    execute_plan(shared, reads, &planned, deadline, &mut out).await;
+    out
+}
+
+async fn execute_plan(
+    shared: &Shared,
+    reads: &[SnapshotRead],
+    planned: &Plan,
+    deadline: Instant,
+    out: &mut Vec<Result<Projected, Error>>,
+) {
+    let mut stack = vec![planned];
+    while let Some(step) = stack.pop() {
+        match step {
+            Plan::Split(parts) => {
+                for part in parts.iter().rev() {
+                    stack.push(part);
+                }
+            }
+            Plan::Shared { keys, members, .. } => {
+                let request = Request::new("MGET").args(keys.iter().map(Vec::as_slice));
+                match shared.run(request, deadline).await {
+                    Ok(reply) => match project(reply.wire_bytes(), members, &[]) {
+                        Ok(rows) => {
+                            for row in rows {
+                                out.push(Ok(row));
+                            }
+                        }
+                        Err(SnapshotError::Malformed) => {
+                            let error = Error::unanswered(Kind::Protocol(Violation::Framing));
+                            for _ in members {
+                                out.push(Err(error.clone()));
+                            }
+                        }
+                        Err(SnapshotError::Cancelled) => {}
+                    },
+                    Err(error) => {
+                        for _ in members {
+                            out.push(Err(error.clone()));
+                        }
+                    }
+                }
+            }
+            Plan::Independent(indices) => {
+                for &index in indices {
+                    let Some(read) = reads.get(index) else {
+                        continue;
+                    };
+                    if read.cancelled {
+                        continue;
+                    }
+                    let total = read.common_keys.len() + read.row_keys.len();
+                    let request = Request::new("MGET").args(
+                        read.common_keys
+                            .iter()
+                            .chain(read.row_keys.iter())
+                            .map(Vec::as_slice),
+                    );
+                    match shared.run(request, deadline).await {
+                        Ok(reply) => {
+                            let member = Member {
+                                index,
+                                slots: (0..total).collect(),
+                            };
+                            match project(reply.wire_bytes(), &[member], &[]) {
+                                Ok(mut rows) => {
+                                    if let Some(row) = rows.pop() {
+                                        out.push(Ok(row));
+                                    }
+                                }
+                                Err(SnapshotError::Malformed) => {
+                                    out.push(Err(Error::unanswered(Kind::Protocol(
+                                        Violation::Framing,
+                                    ))));
+                                }
+                                Err(SnapshotError::Cancelled) => {}
+                            }
+                        }
+                        Err(error) => out.push(Err(error)),
+                    }
+                }
+            }
+        }
+    }
+    let _ = Stage::Reply;
 }
 
 #[cfg(test)]

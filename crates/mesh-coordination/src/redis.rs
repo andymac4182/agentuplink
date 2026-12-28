@@ -682,3 +682,120 @@ fn redis_error(operation: BackendOperation, cause: &RedisError, write: bool) -> 
     };
     error(operation, certainty, BackendErrorKind::Unavailable)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use redis_transport::{SharedConfig, share_verified};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+
+    async fn read_command(peer: &mut DuplexStream) -> Vec<Vec<u8>> {
+        let mut head = [0u8; 1];
+        peer.read_exact(&mut head).await.unwrap();
+        assert_eq!(head[0], b'*');
+        let mut line = Vec::new();
+        loop {
+            let mut b = [0u8; 1];
+            peer.read_exact(&mut b).await.unwrap();
+            line.push(b[0]);
+            if line.ends_with(b"\r\n") {
+                break;
+            }
+        }
+        let count: usize = std::str::from_utf8(&line[..line.len() - 2])
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut words = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut marker = [0u8; 1];
+            peer.read_exact(&mut marker).await.unwrap();
+            assert_eq!(marker[0], b'$');
+            let mut len_line = Vec::new();
+            loop {
+                let mut b = [0u8; 1];
+                peer.read_exact(&mut b).await.unwrap();
+                len_line.push(b[0]);
+                if len_line.ends_with(b"\r\n") {
+                    break;
+                }
+            }
+            let len: usize = std::str::from_utf8(&len_line[..len_line.len() - 2])
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut body = vec![0u8; len + 2];
+            peer.read_exact(&mut body).await.unwrap();
+            body.truncate(len);
+            words.push(body);
+        }
+        words
+    }
+
+    #[tokio::test]
+    async fn default_backend_sends_eval() {
+        let (ours, mut peer) = duplex(64 * 1024);
+        let shared = share_verified(ours, SharedConfig::default());
+        let backend = RedisBackend::new(shared);
+        let key = LeaseKey::new("ns", "k").unwrap();
+        let task = tokio::spawn(async move { backend.holder_advertisement(&key).await });
+        let cmd = read_command(&mut peer).await;
+        assert_eq!(cmd[0], b"EVAL");
+        peer.write_all(b"$-1\r\n").await.unwrap();
+        assert!(task.await.unwrap().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn prepared_scripts_send_evalsha_then_fallback_once_on_noscript() {
+        let (ours, mut peer) = duplex(64 * 1024);
+        let shared = share_verified(ours, SharedConfig::default());
+        let backend = RedisBackend::new(shared).with_prepared_scripts();
+        let key = LeaseKey::new("ns", "k").unwrap();
+        let task = tokio::spawn(async move { backend.holder_advertisement(&key).await });
+        let first = read_command(&mut peer).await;
+        assert_eq!(first[0], b"EVALSHA");
+        peer.write_all(b"-NOSCRIPT not cached\r\n").await.unwrap();
+        let second = read_command(&mut peer).await;
+        assert_eq!(second[0], b"EVAL");
+        assert_eq!(second[1], HOLDER);
+        peer.write_all(b"$-1\r\n").await.unwrap();
+        assert!(task.await.unwrap().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn prepared_scripts_do_not_fallback_on_other_error_or_lost_reply() {
+        let (ours, mut peer) = duplex(64 * 1024);
+        let shared = share_verified(ours, SharedConfig::default());
+        let backend = RedisBackend::new(shared.clone()).with_prepared_scripts();
+        let key = LeaseKey::new("ns", "k").unwrap();
+        let task = tokio::spawn(async move {
+            backend
+                .acquire(&key, LeaseToken::new(), Duration::from_secs(5))
+                .await
+        });
+        assert_eq!(read_command(&mut peer).await[0], b"EVALSHA");
+        peer.write_all(b"-NOPERM denied\r\n").await.unwrap();
+        let err = task.await.unwrap().unwrap_err();
+        assert_eq!(err.certainty, OperationCertainty::Unknown);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), peer.read_u8())
+                .await
+                .is_err()
+        );
+        drop(shared);
+
+        let (ours, mut peer) = duplex(64 * 1024);
+        let shared = share_verified(ours, SharedConfig::default());
+        let backend = RedisBackend::new(shared).with_prepared_scripts();
+        let key = LeaseKey::new("ns", "k").unwrap();
+        let task = tokio::spawn(async move {
+            backend
+                .acquire(&key, LeaseToken::new(), Duration::from_secs(5))
+                .await
+        });
+        assert_eq!(read_command(&mut peer).await[0], b"EVALSHA");
+        drop(peer);
+        let err = task.await.unwrap().unwrap_err();
+        assert_eq!(err.certainty, OperationCertainty::Unknown);
+    }
+}

@@ -25,8 +25,11 @@ use tokio::{
 };
 
 use crate::{
+    batch_reads::{BatchLimits, OpKind, QueuedOp, drain_reads},
     connect::{Dial, Factory, Verify},
-    error::{Error, Kind, Sent, Stage},
+    diagnostics::Diagnostics,
+    error::{Error, Kind, Sent, Stage, Violation},
+    reply::{Scan, Scanner, Value, Values},
     request::{Place, Reply, Request},
     script::Script,
     shared::{Shared, SharedConfig},
@@ -89,7 +92,9 @@ enum Mail {
 
 struct Call {
     seq: u64,
+    kind: OpKind,
     request: Request,
+    script_fallback: Option<Request>,
     deadline: Instant,
     policy: RetryPolicy,
     attempts: usize,
@@ -167,12 +172,30 @@ struct Inner {
     connect: Arc<dyn ConnectNow>,
     config: OwnerConfig,
     mail: crate::inbox::Outbox<Mail>,
+    diagnostics: Diagnostics,
     closed: AtomicBool,
     connections: AtomicU64,
     recoveries: AtomicU64,
     last_recovery_ms: AtomicU64,
     next_seq: AtomicU64,
     waiting: AtomicU64,
+}
+
+/// Decrements [`Inner::waiting`] on every exit path, including cancellation.
+struct WaitingGuard<'a> {
+    inner: &'a Inner,
+    finished: bool,
+}
+
+impl Drop for WaitingGuard<'_> {
+    fn drop(&mut self) {
+        self.inner.waiting.fetch_sub(1, Ordering::AcqRel);
+        let diag = self.inner.diagnostics.inner();
+        diag.finished_active();
+        if !self.finished {
+            diag.cancellation();
+        }
+    }
 }
 
 /// Persistent shared connections of one [`Factory`].
@@ -204,6 +227,10 @@ impl Owner {
             ..config
         };
         let (mail, incoming) = crate::inbox::channel(config.waiting);
+        let diagnostics = Diagnostics::new(SharedConfig {
+            queue_commands: config.waiting,
+            ..config.shared
+        });
         let inner = Arc::new(Inner {
             connect: Arc::new(FactoryConnect {
                 factory,
@@ -211,6 +238,7 @@ impl Owner {
             }),
             config,
             mail,
+            diagnostics,
             closed: AtomicBool::new(false),
             connections: AtomicU64::new(0),
             recoveries: AtomicU64::new(0),
@@ -222,47 +250,112 @@ impl Owner {
         Self { inner }
     }
 
+    /// Lock-free observer of owner queue occupancy, peaks, and overload reasons.
+    #[must_use]
+    pub fn diagnostics(&self) -> Diagnostics {
+        self.inner.diagnostics.clone()
+    }
+
     /// Send `request` once, until `deadline`.  Mutations are never retried.
     pub async fn run(&self, request: Request, deadline: Instant) -> Result<Reply, Error> {
-        self.run_with(request, deadline, RetryPolicy::Never).await
+        self.run_op(request, OpKind::Unknown, deadline, RetryPolicy::Never)
+            .await
     }
 
     /// Send `request` under `policy`, keeping `deadline` across reconnects.
     pub async fn run_with(
         &self,
-        mut request: Request,
+        request: Request,
         deadline: Instant,
         policy: RetryPolicy,
     ) -> Result<Reply, Error> {
+        self.run_op(request, OpKind::Unknown, deadline, policy)
+            .await
+    }
+
+    /// Send `request` with explicit read/barrier classification (`#327`).
+    ///
+    /// Contiguous queued [`OpKind::Read`] calls may share a single pipelined
+    /// flush on the lane without crossing [`OpKind::Write`], [`OpKind::Affine`]
+    /// or [`OpKind::Unknown`] barriers.
+    pub async fn run_op(
+        &self,
+        request: Request,
+        kind: OpKind,
+        deadline: Instant,
+        policy: RetryPolicy,
+    ) -> Result<Reply, Error> {
+        self.run_call(request, kind, deadline, policy, None).await
+    }
+
+    async fn run_call(
+        &self,
+        mut request: Request,
+        kind: OpKind,
+        deadline: Instant,
+        policy: RetryPolicy,
+        mut script_fallback: Option<Request>,
+    ) -> Result<Reply, Error> {
+        let diag = self.inner.diagnostics.inner();
+        let entered_at = Instant::now();
         if request.place() != Place::Shared {
-            return Err(Error::unsent(
+            let error = Error::unsent(
                 Kind::Refused("the command needs a connection of its own"),
                 Stage::Check,
-            ));
+            );
+            diag.note_admission_error(&error);
+            return Err(error);
         }
         if self.inner.closed.load(Ordering::Acquire) {
-            return Err(Error::unsent(Kind::Closed, Stage::Queue));
+            let error = Error::unsent(Kind::Closed, Stage::Queue);
+            diag.note_admission_error(&error);
+            return Err(error);
         }
-        if deadline <= Instant::now() {
-            return Err(Error::unsent(Kind::TimedOut, Stage::Queue));
+        if deadline <= entered_at {
+            let error = Error::unsent(Kind::TimedOut, Stage::Queue);
+            diag.note_admission_error(&error);
+            return Err(error);
         }
         let waiting = self.inner.waiting.fetch_add(1, Ordering::AcqRel);
         if waiting >= self.inner.config.waiting as u64 {
             self.inner.waiting.fetch_sub(1, Ordering::AcqRel);
-            return Err(Error::unsent(
+            let error = Error::unsent(
                 Kind::Refused("too many callers wait for Redis"),
                 Stage::Queue,
-            ));
+            );
+            diag.note_admission_error(&error);
+            return Err(error);
         }
+        diag.admitted();
+        let mut guard = WaitingGuard {
+            inner: &self.inner,
+            finished: false,
+        };
         let Some(held) = request.duplicate() else {
-            self.inner.waiting.fetch_sub(1, Ordering::AcqRel);
-            return Err(Error::unsent(Kind::Closed, Stage::Check));
+            guard.finished = true;
+            let error = Error::unsent(Kind::Closed, Stage::Check);
+            diag.note_admission_error(&error);
+            return Err(error);
+        };
+        let held_fallback = match script_fallback.as_mut() {
+            Some(fallback) => match fallback.duplicate() {
+                Some(dup) => Some(dup),
+                None => {
+                    guard.finished = true;
+                    let error = Error::unsent(Kind::Closed, Stage::Check);
+                    diag.note_admission_error(&error);
+                    return Err(error);
+                }
+            },
+            None => None,
         };
         let (reply, answer) = oneshot::channel();
         let seq = self.inner.next_seq.fetch_add(1, Ordering::Relaxed);
         let call = Call {
             seq,
+            kind,
             request: held,
+            script_fallback: held_fallback,
             deadline,
             policy,
             attempts: 0,
@@ -274,6 +367,8 @@ impl Owner {
         } else {
             false
         };
+        diag.admission_wait(entered_at.elapsed().as_nanos() as u64);
+        let redis_at = Instant::now();
         let outcome = if published {
             answer
                 .await
@@ -281,12 +376,17 @@ impl Owner {
         } else {
             Err(Error::unsent(Kind::Closed, Stage::Queue))
         };
-        self.inner.waiting.fetch_sub(1, Ordering::AcqRel);
+        guard.finished = true;
+        diag.redis_wait(redis_at.elapsed().as_nanos() as u64);
+        if let Err(error) = &outcome {
+            diag.note_admission_error(error);
+            diag.note_result(&Err(error.clone()));
+        }
         outcome
     }
 
     /// Run a script by its name.  `NOSCRIPT` still uses the original deadline
-    /// for the one `EVAL` that follows.  A script is never retried.
+    /// for the one `EVAL` on the same connection.  A script is never retried.
     pub async fn script<K: AsRef<[u8]>, A: AsRef<[u8]>>(
         &self,
         script: Script<'_>,
@@ -294,19 +394,27 @@ impl Owner {
         arguments: &[A],
         deadline: Instant,
     ) -> Result<Reply, Error> {
-        let request = |command, script| {
+        if !script.paired() {
+            return Err(Error::unsent(
+                Kind::Refused("script hash does not match its source"),
+                Stage::Check,
+            ));
+        }
+        let request = |command, body| {
             Request::new(command)
-                .arg(script)
+                .arg(body)
                 .number(keys.len() as i64)
                 .args(keys)
                 .args(arguments)
         };
-        match self.run(request("EVALSHA", script.hash), deadline).await {
-            Err(error) if error.is_noscript() => {
-                self.run(request("EVAL", script.source), deadline).await
-            }
-            answer => answer,
-        }
+        self.run_call(
+            request("EVALSHA", script.hash),
+            OpKind::Unknown,
+            deadline,
+            RetryPolicy::Never,
+            Some(request("EVAL", script.source)),
+        )
+        .await
     }
 
     /// Stop admission, drop the sockets and release pending callers.
@@ -359,13 +467,21 @@ impl Drop for Owner {
     }
 }
 
+type CallOutcome = (Call, Result<Reply, Error>);
+type BatchOutcome = (OpKind, Vec<CallOutcome>);
+
 struct Work {
     inner: Arc<Inner>,
     incoming: crate::inbox::Inbox<Mail>,
     lanes: Vec<Lane>,
     queued: VecDeque<Call>,
-    inflight: JoinSet<(Call, Result<Reply, Error>)>,
+    inflight: JoinSet<BatchOutcome>,
     making: JoinSet<(usize, u64, Result<Shared, Error>)>,
+    /// Tracks explicit `#327` read batches and write/affine/unknown barriers
+    /// so reads never cross writes or unclassified commands.
+    read_batches_inflight: usize,
+    explicit_barriers_inflight: usize,
+    unknown_inflight: usize,
     generation: u64,
     shutting: Option<oneshot::Sender<Result<(), Error>>>,
     next_lane: usize,
@@ -382,6 +498,9 @@ async fn run(inner: Arc<Inner>, incoming: crate::inbox::Inbox<Mail>) {
         queued: VecDeque::new(),
         inflight: JoinSet::new(),
         making: JoinSet::new(),
+        read_batches_inflight: 0,
+        explicit_barriers_inflight: 0,
+        unknown_inflight: 0,
         generation: 1,
         shutting: None,
         next_lane: 0,
@@ -423,13 +542,24 @@ impl Work {
                     }
                 }
                 Some(done) = self.inflight.join_next(), if !self.inflight.is_empty() => {
-                    if let Ok((call, outcome)) = done {
-                        self.complete(call, outcome);
+                    if let Ok((kind, results)) = done {
+                        self.complete_batch(kind, results);
                     }
                 }
                 () = sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {}
             }
         }
+    }
+
+    fn sync_diagnostics(&mut self) {
+        let bytes = self
+            .queued
+            .iter_mut()
+            .map(|call| call.request.encoded_len())
+            .sum();
+        let diag = self.inner.diagnostics.inner();
+        diag.set_queued(self.queued.len(), bytes);
+        diag.set_batches(self.inflight.len());
     }
 
     fn admit(&mut self, call: Call) {
@@ -441,6 +571,7 @@ impl Work {
             return;
         }
         self.insert_ordered(call);
+        self.sync_diagnostics();
     }
 
     fn insert_ordered(&mut self, call: Call) {
@@ -467,6 +598,7 @@ impl Work {
             }
         }
         self.queued = kept;
+        self.sync_diagnostics();
     }
 
     fn start_connects(&mut self) {
@@ -522,6 +654,7 @@ impl Work {
                     self.inner
                         .last_recovery_ms
                         .store((took.as_millis() as u64).max(1), Ordering::Release);
+                    self.inner.diagnostics.inner().add_reconnect();
                 }
                 slot.shared = Some(shared);
                 slot.backoff = self.inner.config.backoff;
@@ -537,36 +670,278 @@ impl Work {
     }
 
     fn dispatch(&mut self) {
+        let now = Instant::now();
         while let Some(front) = self.queued.front() {
             if front.gone() {
                 self.queued.pop_front();
                 continue;
             }
-            if front.expired(Instant::now()) {
+            if front.expired(now) {
                 if let Some(call) = self.queued.pop_front() {
                     call.finish(Err(Error::unsent(Kind::TimedOut, Stage::Queue)));
                 }
                 continue;
             }
-            let Some(lane) = self.pick_lane() else {
-                break;
-            };
-            let Some(mut call) = self.queued.pop_front() else {
-                break;
-            };
-            let Some(request) = call.request.duplicate() else {
-                call.finish(Err(Error::unsent(Kind::Closed, Stage::Check)));
-                continue;
-            };
-            let shared = self.lanes[lane]
-                .shared
-                .clone()
-                .expect("a live lane has a connection");
-            self.inflight.spawn(async move {
-                let outcome = shared.run(request, call.deadline).await;
-                (call, outcome)
-            });
+            match front.kind {
+                OpKind::Read => {
+                    if self.explicit_barriers_inflight > 0 || self.unknown_inflight > 0 {
+                        break;
+                    }
+                    let Some(lane) = self.pick_lane() else {
+                        break;
+                    };
+                    let mut read_prefix = VecDeque::new();
+                    while let Some(head) = self.queued.front() {
+                        if head.kind != OpKind::Read {
+                            break;
+                        }
+                        let mut call = self.queued.pop_front().expect("front");
+                        let request_bytes = call.request.encoded_len();
+                        let commands = call.request.command_count();
+                        let cancelled = call.gone();
+                        let deadline = call.deadline;
+                        read_prefix.push_back(QueuedOp {
+                            kind: OpKind::Read,
+                            ready: true,
+                            cancelled,
+                            commands,
+                            request_bytes,
+                            expected_reply_bytes: 0,
+                            deadline,
+                            payload: call,
+                        });
+                    }
+                    let limits = BatchLimits {
+                        commands: self.inner.config.shared.batch_commands,
+                        request_bytes: self.inner.config.shared.batch_bytes,
+                        reply_bytes: self.inner.config.shared.reply.bytes,
+                        request_limit: self.inner.config.shared.queue_bytes,
+                    };
+                    let (taken, _) = drain_reads(&mut read_prefix, limits, now);
+                    // Put any unbatched tail reads back ahead of queued barriers.
+                    while let Some(rest) = read_prefix.pop_back() {
+                        if !rest.cancelled {
+                            self.queued.push_front(rest.payload);
+                        }
+                    }
+                    if taken.is_empty() {
+                        continue;
+                    }
+                    let shared = self.lanes[lane]
+                        .shared
+                        .clone()
+                        .expect("a live lane has a connection");
+                    if taken.len() == 1 {
+                        let mut call = taken.into_iter().next().expect("one").payload;
+                        let Some(request) = call.request.duplicate() else {
+                            call.finish(Err(Error::unsent(Kind::Closed, Stage::Check)));
+                            continue;
+                        };
+                        self.read_batches_inflight += 1;
+                        self.inflight.spawn(async move {
+                            let outcome = shared.run(request, call.deadline).await;
+                            (OpKind::Read, vec![(call, outcome)])
+                        });
+                    } else {
+                        let mut calls = Vec::with_capacity(taken.len());
+                        let mut merged: Option<Request> = None;
+                        let mut max_deadline = now;
+                        let mut frame_offset = 0usize;
+                        let mut failed = false;
+                        for item in taken {
+                            let mut call = item.payload;
+                            max_deadline = max_deadline.max(call.deadline);
+                            let count = call.request.command_count();
+                            let Some(mut dup) = call.request.duplicate() else {
+                                call.finish(Err(Error::unsent(Kind::Closed, Stage::Check)));
+                                failed = true;
+                                continue;
+                            };
+                            match merged.as_mut() {
+                                None => merged = Some(dup),
+                                Some(target) => {
+                                    if !target.append_request(&mut dup) {
+                                        call.finish(Err(Error::unsent(Kind::Closed, Stage::Check)));
+                                        failed = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                            calls.push((call, frame_offset, count));
+                            frame_offset += count;
+                        }
+                        if failed && calls.is_empty() {
+                            continue;
+                        }
+                        let Some(merged) = merged else {
+                            continue;
+                        };
+                        let total_commands = frame_offset;
+                        self.read_batches_inflight += 1;
+                        self.inflight.spawn(async move {
+                            let reply_limits = shared.config().reply;
+                            let run_fut = shared.run(merged, max_deadline);
+                            tokio::pin!(run_fut);
+                            let mut active = calls;
+                            let outcome = loop {
+                                let earliest = active.iter().map(|(c, _, _)| c.deadline).min();
+                                let Some(deadline) = earliest else {
+                                    break Err(Error::unsent(Kind::Closed, Stage::Queue));
+                                };
+                                tokio::select! {
+                                    res = &mut run_fut => break res,
+                                    () = sleep_until(deadline) => {
+                                        let tick = Instant::now();
+                                        let mut still = Vec::with_capacity(active.len());
+                                        for (call, offset, count) in active {
+                                            if call.deadline <= tick {
+                                                call.finish(Err(Error::unanswered(Kind::TimedOut)));
+                                            } else {
+                                                still.push((call, offset, count));
+                                            }
+                                        }
+                                        active = still;
+                                    }
+                                }
+                            };
+                            let mut results = Vec::new();
+                            match outcome {
+                                Ok(reply) => {
+                                    match split_frames(
+                                        reply.wire_bytes(),
+                                        total_commands,
+                                        reply_limits,
+                                    ) {
+                                        Some(frames) => {
+                                            for (call, offset, count) in active {
+                                                let slice = &frames[offset..offset + count];
+                                                let start_byte = slice[0].0;
+                                                let end_byte = slice[count - 1].1;
+                                                let raw = &reply.wire_bytes()[start_byte..end_byte];
+                                                let res = if count == 1
+                                                    && raw.first() == Some(&b'-')
+                                                    && let Some(Value::Error(line)) =
+                                                        Values::new(raw, 1).next()
+                                                {
+                                                    Err(Error::answered(line))
+                                                } else {
+                                                    Ok(Reply::from_wire(raw.to_vec(), count))
+                                                };
+                                                results.push((call, res));
+                                            }
+                                        }
+                                        None => {
+                                            let error = Error::unanswered(Kind::Protocol(
+                                                Violation::Framing,
+                                            ));
+                                            for (call, _, _) in active {
+                                                results.push((call, Err(error.clone())));
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    for (call, _, _) in active {
+                                        results.push((call, Err(error.clone())));
+                                    }
+                                }
+                            }
+                            (OpKind::Read, results)
+                        });
+                    }
+                }
+                OpKind::Write | OpKind::Affine => {
+                    if self.read_batches_inflight > 0
+                        || self.explicit_barriers_inflight > 0
+                        || self.unknown_inflight > 0
+                    {
+                        break;
+                    }
+                    let Some(lane) = self.pick_lane() else {
+                        break;
+                    };
+                    let Some(mut call) = self.queued.pop_front() else {
+                        break;
+                    };
+                    let Some(request) = call.request.duplicate() else {
+                        call.finish(Err(Error::unsent(Kind::Closed, Stage::Check)));
+                        continue;
+                    };
+                    let barrier_kind = call.kind;
+                    let shared = self.lanes[lane]
+                        .shared
+                        .clone()
+                        .expect("a live lane has a connection");
+                    self.explicit_barriers_inflight += 1;
+                    self.inflight.spawn(async move {
+                        let outcome = shared.run(request, call.deadline).await;
+                        (barrier_kind, vec![(call, outcome)])
+                    });
+                }
+                OpKind::Unknown => {
+                    if self.read_batches_inflight > 0 || self.explicit_barriers_inflight > 0 {
+                        break;
+                    }
+                    let Some(lane) = self.pick_lane() else {
+                        break;
+                    };
+                    let Some(mut call) = self.queued.pop_front() else {
+                        break;
+                    };
+                    let Some(request) = call.request.duplicate() else {
+                        call.finish(Err(Error::unsent(Kind::Closed, Stage::Check)));
+                        continue;
+                    };
+                    let fallback = match call.script_fallback.as_mut() {
+                        Some(fb) => match fb.duplicate() {
+                            Some(dup) => Some(dup),
+                            None => {
+                                call.finish(Err(Error::unsent(Kind::Closed, Stage::Check)));
+                                continue;
+                            }
+                        },
+                        None => None,
+                    };
+                    let shared = self.lanes[lane]
+                        .shared
+                        .clone()
+                        .expect("a live lane has a connection");
+                    self.unknown_inflight += 1;
+                    self.inflight.spawn(async move {
+                        let outcome = match shared.run(request, call.deadline).await {
+                            Err(ref error) if error.is_noscript() => {
+                                if let Some(fb) = fallback {
+                                    shared.run(fb, call.deadline).await
+                                } else {
+                                    Err(error.clone())
+                                }
+                            }
+                            other => other,
+                        };
+                        (OpKind::Unknown, vec![(call, outcome)])
+                    });
+                }
+            }
         }
+        self.sync_diagnostics();
+    }
+
+    fn complete_batch(&mut self, kind: OpKind, results: Vec<CallOutcome>) {
+        match kind {
+            OpKind::Read => {
+                self.read_batches_inflight = self.read_batches_inflight.saturating_sub(1);
+            }
+            OpKind::Write | OpKind::Affine => {
+                self.explicit_barriers_inflight = self.explicit_barriers_inflight.saturating_sub(1);
+            }
+            OpKind::Unknown => {
+                self.unknown_inflight = self.unknown_inflight.saturating_sub(1);
+            }
+        }
+        for (call, outcome) in results {
+            self.complete(call, outcome);
+        }
+        self.sync_diagnostics();
     }
 
     fn pick_lane(&mut self) -> Option<usize> {
@@ -596,6 +971,12 @@ impl Work {
                         Error::unanswered(Kind::TimedOut).with_completed(error.completed())
                     ));
                 }
+            }
+            Err(error)
+                if error.stage() == Stage::Check
+                    || matches!(error.kind(), Kind::TooLarge | Kind::Refused(_)) =>
+            {
+                call.finish(Err(error))
             }
             Err(error) if error.sent() == Sent::No => {
                 self.insert_ordered(call);
@@ -651,15 +1032,40 @@ impl Work {
             call.finish(Err(Error::unsent(Kind::Closed, Stage::Queue)));
         }
         while let Some(done) = self.inflight.join_next().await {
-            if let Ok((call, outcome)) = done
-                && !call.gone()
-            {
-                call.finish(outcome);
+            if let Ok((_, results)) = done {
+                for (call, outcome) in results {
+                    if !call.gone() {
+                        call.finish(outcome);
+                    }
+                }
             }
         }
         while self.making.join_next().await.is_some() {}
+        self.sync_diagnostics();
         if let Some(reply) = self.shutting.take() {
             let _ = reply.send(Ok(()));
         }
     }
+}
+
+fn split_frames(
+    bytes: &[u8],
+    expected: usize,
+    limits: crate::reply::ReplyLimits,
+) -> Option<Vec<(usize, usize)>> {
+    let mut scanner = Scanner::new(limits);
+    let mut out = Vec::with_capacity(expected);
+    let mut offset = 0usize;
+    for _ in 0..expected {
+        let rest = bytes.get(offset..)?;
+        match scanner.scan(rest, 1).ok()? {
+            Scan::Whole(len) if len > 0 => {
+                out.push((offset, offset + len));
+                offset += len;
+                scanner.renew();
+            }
+            _ => return None,
+        }
+    }
+    (offset == bytes.len()).then_some(out)
 }

@@ -37,7 +37,7 @@ pub use error::{Error, ErrorLine, Kind, Sent, ServerError, Stage, TlsFailure, Vi
 pub use lease::{LeaseConfig, Leased, Leases};
 pub use mget_snapshot::{
     Isolation, Member, Plan, Projected, SnapshotError, SnapshotLimits, SnapshotRead, encode_shared,
-    plan, project, shared_cost, unshared_cost,
+    execute_snapshot, plan, project, shared_cost, unshared_cost,
 };
 pub use owner::{Owner, OwnerConfig, OwnerStats, RetryPolicy};
 pub use pipeline::{

@@ -408,6 +408,43 @@ impl Request {
         Some(copy)
     }
 
+    pub(crate) fn command_count(&self) -> usize {
+        self.caller
+            .as_ref()
+            .and_then(|caller| caller.parcel.as_deref())
+            .map_or(0, |parcel| parcel.commands)
+    }
+
+    pub(crate) fn encoded_len(&mut self) -> usize {
+        self.finish();
+        self.caller
+            .as_ref()
+            .and_then(|caller| caller.parcel.as_deref())
+            .map_or(0, |parcel| parcel.bytes.len())
+    }
+
+    /// Append all finished commands from `other` into `self` for pipelining.
+    pub(crate) fn append_request(&mut self, other: &mut Self) -> bool {
+        self.finish();
+        other.finish();
+        let Some(other_parcel) = other.caller.as_ref().and_then(|c| c.parcel.as_deref()) else {
+            return false;
+        };
+        let other_place = other.place;
+        let other_look = other.look;
+        let other_commands = other_parcel.commands;
+        let other_bytes = other_parcel.bytes.clone();
+        let Some(dest) = self.caller.as_mut().and_then(Caller::parcel_mut) else {
+            return false;
+        };
+        dest.bytes.extend_from_slice(&other_bytes);
+        dest.commands = dest.commands.saturating_add(other_commands);
+        self.place = self.place.max(other_place);
+        self.look |= other_look;
+        self.short_get = false;
+        true
+    }
+
     fn begin(&mut self, name: &str) {
         match place_by_name(name.as_bytes()) {
             Some(place) => self.place = self.place.max(place),
@@ -826,6 +863,23 @@ impl Reply {
             .as_ref()
             .and_then(|caller| caller.parcel.as_deref())
             .map_or(0, |parcel| parcel.bytes.len())
+    }
+
+    pub(crate) fn wire_bytes(&self) -> &[u8] {
+        self.caller
+            .as_ref()
+            .and_then(|caller| caller.parcel.as_deref())
+            .map_or(&[], |parcel| parcel.bytes.as_slice())
+    }
+
+    pub(crate) fn from_wire(bytes: Vec<u8>, commands: usize) -> Self {
+        let mut caller = Caller::take();
+        if let Some(parcel) = caller.parcel_mut() {
+            parcel.bytes = bytes;
+            parcel.commands = commands;
+            parcel.outcome = Ok(());
+        }
+        Self::new(caller)
     }
 
     #[allow(dead_code)]

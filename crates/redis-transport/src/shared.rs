@@ -73,9 +73,6 @@ pub struct SharedConfig {
     pub queue_commands: usize,
     /// Bytes of the commands that wait here, and the largest request.
     pub queue_bytes: usize,
-    /// Reply slots a caller may retain. Observations report this limit;
-    /// admission still follows the queue bounds.
-    pub reply_slots: usize,
     /// How long Redis may owe an answer without completing one.
     pub silence: Duration,
     /// So long before that nobody new should use the connection, see
@@ -97,7 +94,6 @@ impl Default for SharedConfig {
             batch_bytes: 16 * 1024,
             queue_commands: 1024,
             queue_bytes: 4 * 1024 * 1024,
-            reply_slots: 1024,
             silence: Duration::from_secs(2),
             handover: Duration::from_millis(50),
             reply: ReplyLimits::default(),
@@ -166,7 +162,6 @@ impl Shared {
             queue_bytes: config.queue_bytes.clamp(1, Taken::BYTES),
             retained_replies: config.retained_replies.max(1),
             retained_bytes: config.retained_bytes.max(1),
-            reply_slots: config.reply_slots.max(1),
             ..config
         };
         let (shared, driver) = Driver::pair(stream, config);
@@ -347,6 +342,10 @@ impl Shared {
     #[must_use]
     pub fn diagnostics(&self) -> Diagnostics {
         self.diagnostics.clone()
+    }
+
+    pub(crate) fn config(&self) -> SharedConfig {
+        self.config
     }
 
     /// Whether the connection is draining, ended or nearly too long silent.

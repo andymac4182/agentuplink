@@ -9,8 +9,8 @@ use std::{
 };
 
 use redis_transport::{
-    ConnectConfig, Dial, Error, Factory, Fresh, Kind, Login, Owner, OwnerConfig, Request,
-    RetryPolicy, Script, Sent, SharedConfig, Value, Verify,
+    ConnectConfig, Dial, Error, Factory, Fresh, Kind, Login, OpKind, Owner, OwnerConfig, Request,
+    RetryPolicy, Sent, SharedConfig, Value, Verify,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
@@ -491,12 +491,17 @@ async fn one_deadline_covers_queue_setup_write_reply_reconnect_and_script() {
 
     // Script fallback keeps the first deadline.
     let (owner, mut peers, _, _) = make_owner();
+    let prepared = redis_transport::PreparedScript::new("return 7");
+    let expected_sha = format!(
+        "*3\r\n$7\r\nEVALSHA\r\n${}\r\n{}\r\n$1\r\n0\r\n",
+        prepared.hash().len(),
+        prepared.hash()
+    );
     tokio::spawn(async move {
         let mut peer = peers.recv().await.unwrap();
         expect(&mut peer, "*1\r\n$4\r\nPING\r\n").await;
         peer.write_all(b"+PONG\r\n").await.unwrap();
-        let sha = "*3\r\n$7\r\nEVALSHA\r\n$3\r\nabc\r\n$1\r\n0\r\n";
-        expect(&mut peer, sha).await;
+        expect(&mut peer, &expected_sha).await;
         sleep(SECOND * 6 / 10).await;
         peer.write_all(b"-NOSCRIPT none\r\n").await.unwrap();
         let eval = read_command(&mut peer).await.unwrap();
@@ -504,10 +509,7 @@ async fn one_deadline_covers_queue_setup_write_reply_reconnect_and_script() {
         sleep(SECOND).await;
     });
     let start = Instant::now();
-    let script = Script {
-        source: "return 7",
-        hash: "abc",
-    };
+    let script = prepared.as_script();
     let error = owner
         .script(script, &[] as &[&str], &[] as &[&str], start + SECOND)
         .await
@@ -854,4 +856,195 @@ async fn reservations_return_after_every_caller_cancels() {
     }
     redis.write_all(b"$1\r\n3\r\n").await.unwrap();
     assert_eq!(bulk(live.await.unwrap().unwrap()), "3");
+}
+
+#[tokio::test(start_paused = true)]
+async fn merged_read_batch_expiry_delivers_remaining_caller_its_own_reply() {
+    let (owner, mut peers, _, _) = owner_with(Ready, Duration::from_millis(40), None);
+    tokio::spawn(async move {
+        let mut peer = peers.recv().await.unwrap();
+        expect(&mut peer, "*1\r\n$4\r\nPING\r\n").await;
+        peer.write_all(b"+PONG\r\n").await.unwrap();
+        let first = read_command(&mut peer).await.unwrap();
+        let second = read_command(&mut peer).await.unwrap();
+        assert_eq!(first, "GET a");
+        assert_eq!(second, "GET b");
+        sleep(Duration::from_millis(300)).await;
+        peer.write_all(b"$1\r\na\r\n$1\r\nb\r\n").await.unwrap();
+        let _ = peer.read_u8().await;
+    });
+    let short = {
+        let owner = owner.clone();
+        tokio::spawn(async move {
+            owner
+                .run_op(
+                    Request::new("GET").arg("a"),
+                    OpKind::Read,
+                    Instant::now() + Duration::from_millis(120),
+                    RetryPolicy::SafeRead,
+                )
+                .await
+        })
+    };
+    let long = {
+        let owner = owner.clone();
+        tokio::spawn(async move {
+            owner
+                .run_op(
+                    Request::new("GET").arg("b"),
+                    OpKind::Read,
+                    far(),
+                    RetryPolicy::SafeRead,
+                )
+                .await
+        })
+    };
+    let err = short.await.unwrap().unwrap_err();
+    assert!(err.timed_out());
+    assert_eq!(bulk(long.await.unwrap().unwrap()), "b");
+    let _ = owner.shutdown(far()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn oversized_request_through_owner_fails_immediately_without_retry() {
+    let (sender, peers) = unbounded_channel();
+    let dials = Arc::new(AtomicUsize::new(0));
+    let fail = Arc::new(AtomicBool::new(false));
+    let factory = Arc::new(Factory::new(
+        Door {
+            peers: sender,
+            dials,
+            delay: Duration::ZERO,
+            hold: None,
+            fail,
+        },
+        Login::default(),
+        Ready,
+        ConnectConfig::default(),
+    ));
+    let owner = Owner::new(
+        factory,
+        OwnerConfig {
+            shared: SharedConfig {
+                queue_bytes: 64,
+                ..SharedConfig::default()
+            },
+            ..OwnerConfig::default()
+        },
+    );
+    tokio::spawn(serve_ready(peers));
+    let start = Instant::now();
+    let err = owner
+        .run(
+            Request::new("SET").arg("k").arg("x".repeat(128)),
+            start + 30 * SECOND,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), &Kind::TooLarge);
+    assert_eq!(err.sent(), Sent::No);
+    assert!(start.elapsed() < SECOND, "must not retry until deadline");
+    let _ = owner.shutdown(far()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_unknown_read_preserves_barrier_order() {
+    let (owner, mut peers, _, _) = owner_with(Ready, Duration::from_millis(40), None);
+    tokio::spawn(async move {
+        let mut peer = peers.recv().await.unwrap();
+        expect(&mut peer, "*1\r\n$4\r\nPING\r\n").await;
+        peer.write_all(b"+PONG\r\n").await.unwrap();
+        let mut state = "old";
+        loop {
+            let Some(command) = read_command(&mut peer).await else {
+                break;
+            };
+            let reply = if command == "GET k" {
+                format!("${}\r\n{state}\r\n", state.len())
+            } else if command == "SET k new" {
+                state = "new";
+                "+OK\r\n".to_owned()
+            } else {
+                "-ERR unexpected\r\n".to_owned()
+            };
+            if peer.write_all(reply.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+    });
+    let r1 = {
+        let owner = owner.clone();
+        tokio::spawn(async move {
+            owner
+                .run_op(
+                    Request::new("GET").arg("k"),
+                    OpKind::Read,
+                    far(),
+                    RetryPolicy::SafeRead,
+                )
+                .await
+        })
+    };
+    sleep(Duration::from_millis(5)).await;
+    let unknown_write = {
+        let owner = owner.clone();
+        tokio::spawn(async move {
+            owner
+                .run_op(
+                    Request::new("SET").arg("k").arg("new"),
+                    OpKind::Unknown,
+                    far(),
+                    RetryPolicy::Never,
+                )
+                .await
+        })
+    };
+    sleep(Duration::from_millis(5)).await;
+    let r2 = {
+        let owner = owner.clone();
+        tokio::spawn(async move {
+            owner
+                .run_op(
+                    Request::new("GET").arg("k"),
+                    OpKind::Read,
+                    far(),
+                    RetryPolicy::SafeRead,
+                )
+                .await
+        })
+    };
+    assert_eq!(bulk(r1.await.unwrap().unwrap()), "old");
+    assert!(unknown_write.await.unwrap().is_ok());
+    assert_eq!(bulk(r2.await.unwrap().unwrap()), "new");
+    let _ = owner.shutdown(far()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn owner_diagnostics_tracks_live_gauges_and_returns_to_baseline() {
+    let (owner, mut peers, _, _) = owner_with(Ready, Duration::from_millis(40), None);
+    tokio::spawn(async move {
+        let mut peer = peers.recv().await.unwrap();
+        expect(&mut peer, "*1\r\n$4\r\nPING\r\n").await;
+        peer.write_all(b"+PONG\r\n").await.unwrap();
+        expect(&mut peer, "*2\r\n$3\r\nGET\r\n$1\r\na\r\n").await;
+        sleep(Duration::from_millis(20)).await;
+        peer.write_all(b"$1\r\na\r\n").await.unwrap();
+        let _ = peer.read_u8().await;
+    });
+    let diag = owner.diagnostics();
+    let res = owner
+        .run(Request::new("GET").arg("a"), far())
+        .await
+        .unwrap();
+    assert_eq!(bulk(res), "a");
+    let _ = owner.shutdown(far()).await;
+    let snap = diag.snapshot();
+    assert!(snap.active_requests.peak >= 1);
+    assert!(snap.queued_commands.peak >= 1);
+    assert!(snap.queued_bytes.peak >= 1);
+    assert!(snap.in_flight_batches.peak >= 1);
+    assert_eq!(snap.active_requests.current, 0);
+    assert_eq!(snap.queued_commands.current, 0);
+    assert_eq!(snap.queued_bytes.current, 0);
+    assert_eq!(snap.in_flight_batches.current, 0);
 }

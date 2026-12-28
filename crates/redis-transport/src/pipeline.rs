@@ -114,12 +114,11 @@ pub fn prefixed_command_len(
     if index == 0 || index >= fields.len() {
         return None;
     }
-    let mut owned: Vec<&[u8]> = fields.to_vec();
     let joined_len = prefix.len().checked_add(fields[index].len())?;
-    // Size the joined field without allocating its bytes.
+    // Size the joined field without allocating its bytes or copying the slice.
     let mut count = 0usize;
     let mut size = 0usize;
-    for (at, field) in owned.iter().enumerate() {
+    for (at, field) in fields.iter().enumerate() {
         count += 1;
         let len = if at == index { joined_len } else { field.len() };
         size = size.checked_add(5 + digits(len) + len)?;
@@ -127,7 +126,6 @@ pub fn prefixed_command_len(
             return None;
         }
     }
-    let _ = &mut owned;
     size = size.checked_add(3 + digits(count))?;
     (count > 0 && size <= limit).then_some(size)
 }

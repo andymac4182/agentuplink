@@ -124,7 +124,7 @@ impl Diagnostics {
                 queue_commands: config.queue_commands,
                 queue_bytes: config.queue_bytes,
                 batches: config.far_batches.max(config.batches).max(1),
-                reply_slots: config.reply_slots.max(1),
+                reply_slots: config.retained_replies.max(1),
             }),
         }
     }
@@ -240,6 +240,10 @@ impl Inner {
         if !self.ended.swap(true, Ordering::AcqRel) {
             self.reconnects.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub(crate) fn add_reconnect(&self) {
+        self.reconnects.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn uncertain(&self) {

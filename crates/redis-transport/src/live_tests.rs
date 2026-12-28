@@ -304,7 +304,7 @@ async fn diagnostics_saturate_limits_and_return_to_baseline() {
         batch_commands: 1,
         queue_commands: 2,
         queue_bytes: 4096,
-        reply_slots: 4,
+        retained_replies: 4,
         silence: Duration::from_millis(200),
         ..SharedConfig::default()
     });
