@@ -45,6 +45,8 @@ mod races;
 #[cfg(unix)]
 #[path = "public/restart.rs"]
 mod restart;
+#[path = "public/returning.rs"]
+mod returning;
 #[path = "public/sealed.rs"]
 mod sealed;
 #[path = "public/sealed_push.rs"]

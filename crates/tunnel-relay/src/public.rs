@@ -26,7 +26,7 @@ use tunnel_http_forward::Profile;
 use tunnel_protocol::HttpWindow;
 use tunnel_public::{
     Adapter, Operator, RelayAccess, Service, ServiceConfig, State, Store, StoreTls, Whereabouts,
-    adapter::BoxFuture, process_name,
+    adapter::BoxFuture, process_name, returning::Returning,
 };
 use uuid::Uuid;
 
@@ -35,6 +35,7 @@ use crate::{
     HTTP_OPEN_SMALL_256_PENDING_PER_OWNER, HTTP_OPEN_SMALL_256_STREAMS, HttpForwardExport,
     HttpForwardExports, HttpOpenProfile, PeerRuntime, Relay, RelayLimits, RelayOptions,
     RunningRelay, ServeConfig,
+    actor::{Comings, SessionKey},
     config::PublicEdge,
     health::ReadinessChecks,
     http,
@@ -125,6 +126,36 @@ impl Whereabouts for Owners {
             let route = self.0.resolve(scope, Utc::now()).await.ok()?;
             (!route.is_local()).then(|| process_name(route.node_id(), route.boot_id()))
         })
+    }
+
+    fn remote_owner(
+        &self,
+        tenant: Uuid,
+        device: Uuid,
+    ) -> BoxFuture<'_, Option<tunnel_catalog::OwnerToken>> {
+        Box::pin(async move {
+            let scope = OwnerScope::new(tenant, device);
+            // A cached route can still point to the ready predecessor.
+            let route = self.0.resolve_fresh(scope, Utc::now()).await.ok()?;
+            (!route.is_local()).then(|| route.owner_token().clone())
+        })
+    }
+}
+
+struct Returns(Arc<Returning>);
+
+impl Comings for Returns {
+    fn came(&self, session: &SessionKey) {
+        self.0.came_on(
+            session.tenant_id,
+            session.device_id,
+            session.epoch,
+            &session.session_id,
+        );
+    }
+
+    fn left(&self, tenant_id: Uuid, device_id: Uuid) {
+        self.0.left(tenant_id, device_id);
     }
 }
 
@@ -258,13 +289,23 @@ pub async fn start_with_store(
         None,
         Some(key_proof(public, &state)?),
     )?;
+    let returning = public.http_forward.returning(config.max_devices);
+    if let Some(returning) = &returning {
+        // Before a device can connect: the public listener is not there yet.
+        let watch = Arc::new(Returns(returning.clone()));
+        running.handle.watch_devices(watch);
+    }
     let relay = RelayAccess {
         catalog,
+        returning,
         consumer,
         proxy,
         devices,
         cluster: running.peer_runtime().map(|peer| {
-            let name = process_name(&config.node_id, &config.boot_id);
+            // Cluster configuration leaves boot_id empty. Advertise the same
+            // process that actually claims ownership and signs peer requests.
+            let source = peer.source();
+            let name = process_name(&source.node_id, &source.boot_id);
             (name, Arc::new(Owners(peer)) as Arc<dyn Whereabouts>)
         }),
         // A relay's other devices keep a quarter of the places.

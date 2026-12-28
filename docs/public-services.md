@@ -433,6 +433,7 @@ optional, and these are the defaults:
 open_timeout_seconds = 7   # 1 to 60
 idle_timeout_seconds = 4   # 1 to 300
 idle_connections = 8       # 0 to 16
+device_return_seconds = 0  # 0 to 10
 ```
 
 | Setting | What it does | When to change it |
@@ -440,6 +441,7 @@ idle_connections = 8       # 0 to 16
 | `open_timeout_seconds` | How long a device has to connect to its service. After it, the answer is 504 `device_timeout`. | Raise it for devices far from the relay. A device gives up on its service after five seconds, so below six a service that does not answer shows as 504 and not 502. |
 | `idle_timeout_seconds` | How long a connection to a service stays open for the next request. | Keep it below the time after which the service closes an idle connection: five seconds for Node. Above it, more requests meet a closed connection, and a POST that does gets 502. |
 | `idle_connections` | How many idle connections each relay keeps for one device. With 0, every request opens one. | Lower it for a service that takes few connections. |
+| `device_return_seconds` | How long an app that opens a WebSocket waits for a device that is on its way back. With 0 it is refused at once. | Set it to 5 for T3 Code, whose app otherwise waits longer each time it is refused. See [Apps that are faster than their device](#apps-that-are-faster-than-their-device). |
 
 The first request on a connection goes along with what opens the connection and
 takes two trips to the device: one for its check of the request, one for the
@@ -458,6 +460,65 @@ These limits are fixed:
 | A TLS handshake, 10 seconds, a request's headers, 30 seconds, and 4,096 connections | They protect the listener that all tenants share |
 | The numbers under [Shares](#shares) | They add up to what a relay and a device admit |
 | A webhook's times and sizes | A waiting webhook is claimed for 30 seconds, which must outlast its delivery |
+
+### Apps that are faster than their device
+
+After a restart of the relay, or a break in the network, a device is back within
+about three seconds. Its app asks sooner, hears `device_offline`, and waits
+before it asks again. With `device_return_seconds = 5` the relay keeps the app's
+request until the device is there.
+
+- **What waits:** the opening of a WebSocket, and with T3 Connect an app's
+  request for a credential, which comes before it. A page, a webhook and an
+  environment's status are answered at once, as without the setting.
+- **For which device:** one that left this relay in the last 5 seconds, or, in
+  the relay's own first 5 seconds, any that has not been here yet. For a device
+  that is off the answer is as fast as ever.
+- **How long:** until 5 seconds after the device left or the relay started,
+  whenever the request came. After that it goes on as it would have.
+- **How many:** 16 for a device, 512 for a tenant and 1,024 for the relay.
+  Overflow skips the return wait and continues through ordinary routing.
+  A request that waits holds its connection and none of the places under
+  [Shares](#shares). The separate cloud readiness option can still apply.
+
+For WebSockets, only an opening with no request body is eligible. The relay wakes
+its waiters once it hands the active writer to a socket task. If that handoff
+fails, an activated recovery socket can still wake them. Failed joins and
+replacing an active socket do not restart the clock.
+
+The relay remembers at most `max_devices` recent departures and as many
+devices seen during startup. When the startup list fills, only known recent
+departures can make a request wait. Each device event removes up to 256
+expired records. The deadline applies even before a record is removed.
+
+Stopping the relay or ending a tenant's streams cancels its pending waits.
+Before sending a delayed request, the relay checks the address and access
+again. The same device can register a new local port. For a delayed credential
+request the relay also checks the client grant, sign-out, device enrollment,
+account, machine, link and key again before signing one mint request.
+
+A T3 Connect request has up to five seconds from API entry for readiness, even
+if the device return setting is longer. When the separate [cloud machine
+check](cloud-machines.md#opening-a-machine-during-startup) is enabled, the
+return wait uses at most the first four seconds of those five. That leaves
+time for signed health even if a peer report never arrives. The next three
+seconds cover access checks and the single mint. A lost mint reply is
+ambiguous and the relay does not repeat the request. Status and ordinary
+connections keep their own answer timeouts.
+
+In a cluster each relay remembers its own recent departures. Concurrent
+waiters share a lookup, with a second between unsuccessful checks while the
+lookup stays active. Taking over a cancelled lookup can start one sooner.
+Ownership alone cannot wake them. A relay with returning enabled reports a
+successful data handoff for the same tenant, device, process, epoch and
+session. One bounded writer holds up to 1,024 reports and a Redis record
+lasts at most ten seconds. A stale or missing record, an older peer or a full
+queue leaves the wait on its existing deadline. Routing and admission still
+check ownership. A request cannot wait at a relay that is not listening yet.
+
+`tunnel_relay_public_edge_total{outcome="device_waited_for"}` counts the
+requests whose device came. An older relay refuses a file with this setting, so
+take the line out before you go back to one.
 
 ### As a service of the HTTP proxy
 

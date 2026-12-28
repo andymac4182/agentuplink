@@ -142,11 +142,11 @@ fn ended() -> Response {
 }
 
 /// Let a request through to an address that wants people signed in, or answer
-/// it.
+/// it. The caller removes the visitor cookies after the final check.
 pub async fn admit(
     tenant: &Tenant,
     address: &PublicAddress,
-    request: &mut Parts,
+    request: &Parts,
 ) -> Result<(), Response> {
     if request.uri.path() == CALLBACK {
         return Err(returned(tenant, address, request).await);
@@ -175,10 +175,7 @@ pub async fn admit(
         ));
     }
     match may_enter(tenant, address, &session.account, session.signed_in_at).await {
-        Ok(true) => {
-            hide_cookies(&mut request.headers);
-            Ok(())
-        }
+        Ok(true) => Ok(()),
         // They may enter, and have been signed out since.
         Ok(false)
             if may_enter(tenant, address, &session.account, i64::MAX)

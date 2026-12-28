@@ -761,6 +761,7 @@ async fn link_t3chat(_: User) -> Failure {
 async fn connect(
     State(app): AppState,
     Extension(budget): Extension<environment::ConnectBudget>,
+    Extension(trace): Extension<TraceId>,
     client: Client,
     Path(environment_id): Path<String>,
     Payload(request): Payload<ConnectRequest>,
@@ -778,6 +779,7 @@ async fn connect(
             &app,
             &client,
             budget,
+            &trace.0,
             &environment_id,
             request.device_id.map(String::from),
         )

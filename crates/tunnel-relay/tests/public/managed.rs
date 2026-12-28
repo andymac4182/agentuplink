@@ -309,3 +309,49 @@ async fn no_app_gets_around_it_by_its_name() {
     refused(&exchange(&home, &phone, &Dpop::new()).await, "not_enrolled");
     deployment.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_phone_removed_during_a_return_cannot_mint() {
+    use crate::{
+        links::{connector, link},
+        returning::{address_lookup, disconnected},
+        support::{ENVIRONMENT_ID, Host},
+    };
+    let deployment = Deployment::forwarding("device_return_seconds = 5").await;
+    deployment.add("home", MANAGED).await;
+    let home = deployment.tenant("home");
+    let session = phone_session(&home, "ann").await;
+    let token = deployment.device_token("home", "C39X").await;
+    let key = Dpop::new();
+    enroll(&home, &session, &key, &token).await.ok();
+    let app = App::sign_in_with(&home, &session, "t3-mobile", MOBILE_SCOPES, key).await;
+    let host = Host::start(&home.relay_url).await;
+    let linked = link(&home, &session, &host).await;
+    let running = connector(&home, &linked);
+    running.ready().await;
+    disconnected(&deployment, running).await;
+    let read = address_lookup(&deployment).await;
+    let path = format!("/v1/environments/{ENVIRONMENT_ID}/connect");
+    let revoke = async {
+        read.await;
+        // Remove the enrollment before the operator's separate put-out
+        // notification. The access recheck itself must reject this phone.
+        let removed = deployment
+            .store_of("home")
+            .await
+            .remove_managed_device("C39X")
+            .await
+            .expect("store");
+        assert!(removed.is_some());
+        let running = connector(&home, &linked);
+        running.ready().await;
+        running
+    };
+    let (answer, running) = tokio::join!(app.call(&home, "POST", &path, json!({})), revoke);
+    refused(&answer, "not_enrolled");
+    assert_eq!(*host.calls.borrow(), (0, 0));
+    running.stop().await;
+    host.stop();
+    deployment.stop().await;
+}

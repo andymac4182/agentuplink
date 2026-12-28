@@ -42,6 +42,7 @@ mod passkeys;
 pub mod provider;
 pub mod refusals;
 mod registry;
+pub mod returning;
 mod routes;
 mod service;
 pub mod settings;

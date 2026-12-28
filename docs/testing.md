@@ -45,7 +45,8 @@ Configuration tests must preserve these defaults and reject invalid values:
 
 ### Cloud machine first Open
 
-[T3C-61-BROWSER](tasks.md) tracks the [opt-in readiness check](cloud-machines.md#opening-a-machine-during-startup).
+[T3C-72 and T3C-61-BROWSER](tasks.md) cover [device return](public-services.md#apps-that-are-faster-than-their-device)
+and the [opt-in readiness check](cloud-machines.md#opening-a-machine-during-startup).
 The [paused clock tests](../crates/t3-connect/src/environment.rs) script
 a missing tunnel, an unreachable origin, then a signed health success at
 the boundary of the polling code. They also cover time consumed before
@@ -58,6 +59,21 @@ trace subscriber must see the first offline probe before the test registers a
 new port on the same device and starts its connector. After a successful
 connect, a synthetic WebSocket host requires the credential from that response.
 It checks the subject of each probe and mint and counts both operations.
+The manager report and completed link must identify the signed-in account.
+
+To identify one held Open, give its POST a fresh W3C `traceparent`. Filter
+the `t3_connect::environment` debug events by `fields.trace_id` from that
+header. The relay adds a fresh `fields.open_id` for each opted-in POST.
+Both are 32 lowercase hexadecimal digits. Require the same pair on the
+`TunnelDown` health wait, prepared mint and verified mint. A retry can
+reuse a trace, so a second Open ID makes the observation ambiguous. Only
+release a live, already blocked connector after the selected POST is in
+flight and a new matching wait event arrives. Exclude other requests and
+old log entries. Do not record request bodies, credentials or account names.
+The browser harness at `2ad931f9` still counts events across the whole
+relay. It checks for a live stream but ignores the trace and Open IDs.
+Its positive release cannot yet establish that the selected POST caused it.
+The relay IDs are available from `d594885c`. Keep them in memory only.
 
 Separate tests hold the health reply until the test has transferred the link,
 signed out the account or removed the calling device. Each requires zero
@@ -66,30 +82,67 @@ body after issuance must fail that request without another mint. The
 WebSocket check uses a synthetic host contract. Only the pinned browser
 trial can check the fork's own retries and authorization sequence.
 
-Use a dedicated disposable loopback Redis only, with
-`TUNNEL_CATALOG_REDIS_URL` set to that instance. Leave
-`T3_CONNECT_TEST_DEVICE_RETURN` unset on this branch alone.
+A separate case enables both settings, ages the relay past startup, connects
+a cloud machine and waits for the relay to observe its departure. The first
+caller closes its TLS connection while the machine is away. A second Open
+must wait for the device, complete one signed health check and one mint, then
+open the authenticated socket. Status must still answer offline during the
+wait. The test checks the return counter and rejects an offline health retry
+that could conceal a skipped return wait.
+
+The host can hold signed health headers, the remainder of a health body or
+the remainder of a credential reply after issuance. The first two must reach
+the five-second cutoff with zero mints. The third must reach the eight-second
+cutoff with exactly one. Each must return HTTP 504 with
+`environment_endpoint_timed_out`. A nine-second
+`relay_request_deadline_exceeded` fails this check. Repeat with the caller
+closing its TLS connection at each hold. Release the host after the error or
+observed closure and require a fresh signed status exchange without another
+mint. Releasing the incomplete bodies in time must succeed. Compare the two
+fixed debug messages with actual host counts. Only a verified reply counts as
+a success. Probe the transport after the exercise to avoid warming the device.
+
+Use a dedicated disposable loopback Redis primary with
+`TUNNEL_CATALOG_REDIS_URL` set to its `redis://127.0.0.1:PORT` address.
+The two switches below are enabled by presence, even if set to zero. The
+cold-link case tries cloud readiness off and on in every run. The last two
+runs set `device_return_seconds = 1` and age the relay past startup before
+linking. The departure case always uses a five-second return window.
 
 ```sh
-cargo test --locked -p tunnel-public --lib waiting_for_a_cloud_machine_is_opt_in
-cargo test --locked -p t3-connect --lib environment::tests
-cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open::
-T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open::
+unset T3_CONNECT_TEST_DEVICE_RETURN T3_CONNECT_TEST_BYTE_STREAMS
+cargo test --locked -p tunnel-public -p t3-connect --lib -- --test-threads=1
+cargo test --locked -p tunnel-public -p t3-connect --lib -- --ignored store::batch:: records::activity:: --test-threads=1
+cargo test --locked -p tunnel-relay --lib
+cargo test --locked -p tunnel-relay --test public -- machines::first_open::a_different_open
+cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open:: returning:: a_remote_control_owner a_phone_removed_during --test-threads=1
+T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open:: returning:: a_remote_control_owner a_phone_removed_during --test-threads=1
+T3_CONNECT_TEST_DEVICE_RETURN=1 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open:: --test-threads=1
+T3_CONNECT_TEST_DEVICE_RETURN=1 T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open:: --test-threads=1
+cargo clippy --locked -p tunnel-public -p t3-connect -p tunnel-relay --all-targets -- -D warnings
 ```
 
-On a combined build with item 7, run the two commands above and the two below.
-The first-Open test switches machine readiness off and on in each mode. The
-additional runs set `[public.http_forward] device_return_seconds = 1` and
-advance the test relay's clock past startup before adding the tenant. Thus an
-unknown machine cannot rely on the relay's grace period. A return hint must
-not replace signed health or reset the five-second cutoff. The separate
-two-relay test with delayed data attachment is still required for remote
-ownership. This branch does not implement device return.
+The [two-relay test](../crates/tunnel-relay/tests/public/cluster.rs) starts
+two live relay instances in **one test process**. It supplies test boot IDs to
+their peer runtimes and clears the configured ID before public startup.
+It holds data attachment after control ownership, checks the capability key
+and requires two ingress reads of a stale session. After attachment, the
+owner must publish this session and ingress must read the key again. The
+host holds its reply until the test observes issuance before both the
+ten-second departure window and the five-second API return cutoff.
 
-```sh
-T3_CONNECT_TEST_DEVICE_RETURN=1 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open::
-T3_CONNECT_TEST_DEVICE_RETURN=1 T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open::
-```
+A separate check must start two relay processes with generated boot IDs
+and repeat the delayed attachment and successful Open across them. The
+`accept.mjs --cluster` fixture also shares one test process. Neither it nor
+the single-relay browser trial covers independent process startup.
+
+Also measure a healthy remote machine whose readiness report is missing.
+With a ten-second return setting and signed health enabled, time the credential
+request and subsequent WebSocket separately. The former can spend four
+seconds waiting before probing and the latter can wait until the original
+return window ends. Record those timings separately from cold first Open.
+A new client request after uncertain issuance can mint again. The single
+mint guarantee applies to one relay request.
 
 These Rust checks await execution. They do not replace the
 [headless trial](../scripts/t3-connect/browser-trial.md), the full public and
@@ -100,12 +153,19 @@ The Node tests cover a temporary synthetic Git repository, read-only fixture
 checks, isolated connections, a held connector and label-scoped disposal
 against a simulated inventory. Synthetic page events exercise the
 [step 6 observer](../scripts/t3-connect/browser-trial.md#reading-step-6),
-including selected-machine identity, trusted click order, both 504 codes,
-retries, transient error detection, mint counts and device socket ordering.
-Run the pinned controls on a combined relay with both mint events to
-establish actual browser behavior. Point `TRIAL_INPUTS` at the
-[four staged inputs](../scripts/t3-connect/browser-trial.md#inputs-for-the-execution-pass).
-The preflight exits 2 for missing inputs and performs no installs.
+including trusted click order, both 504 codes, connect retries and selected
+UI transitions. At `2ad931f9` a passing result can still hide a failed
+ticket request followed by a retry or a second socket. Check machine
+ownership against the signed-in subject, reject stale machine versions and
+changed link generations, and recheck the UI before positive release.
+
+Run the pinned controls on a combined relay after correcting the observer.
+Point `TRIAL_INPUTS` at the [four staged inputs](../scripts/t3-connect/browser-trial.md#inputs-for-the-execution-pass).
+A hosted web build and connector alone cannot exercise a machine. The guest
+also needs the executable `t3/t3` and its Linux ARM64 runtime. The host
+resolves Playwright Core 1.64.1 from `work/browser-driver` in the integrated
+checkout, independently of the input directory. The preflight exits 2 for
+missing inputs and performs no installs.
 
 ```sh
 node --test --test-timeout=5000 scripts/t3-connect/trial-*.test.mjs
@@ -1162,6 +1222,142 @@ These component checks leave the relay setting off by default. They do
 not close AU-FORMAL-01. The existing [word tests](../crates/redis-transport/loom/tests/words.rs)
 assume both callers are visible to the sweep and check hand-off without
 a competing withdrawal. Wider network acceptance and hosted CI remain separate.
+
+### Shared Redis drain schedules
+
+Use the [client checks above](#shared-redis-driver-schedules) and this
+filter for the paused-clock [driver schedules](../crates/redis-transport/src/shared/schedules.rs)
+and [public client cases](../crates/redis-transport/tests/shared.rs).
+
+```sh
+cargo test --locked -j 1 -p redis-transport --lib --test shared --no-fail-fast -- drain
+```
+
+On `129be2e4` with Rust 1.100.1 on macOS 27.0 arm64, the filter passed
+11 driver tests and two public client tests. The full client run passed
+85 tests (33 unit, 4 connect, 12 lease, 30 shared and 6 disposable
+loopback Redis 8.10.3 cases). The default run on the same code passed
+79 with the six Redis cases ignored. Workspace and client formatting,
+the default client library check and strict library and all-target client
+Clippy passed. This covers local client behavior. AU-FORMAL-01, wider
+relay acceptance and hosted CI remain separate.
+
+**AU-REDIS-DRIVER-04** orders commands by publication in the driver's
+FIFO mailbox. The first polled drain closes admission. A command that
+already reserved space can still race the first drain notice. A command
+ahead of that notice remains eligible under its own deadline and the
+drain deadline. A command behind it fails at the queue with `Sent::No`.
+No drain writes a Redis command.
+
+At `d9e25628` with the regressions added, one surviving caller and 1,024
+cancelled callers left 1,025 messages behind an unanswered `INCR`. A
+second drain after collection and a drain interrupted by driver loss
+both returned success. A late publication sent 35 bytes instead of the
+14-byte `PING` alone.
+
+The driver now retains one deadline, at most one pending drain notice
+and one final result. Waits live in the callers' futures. Cancellation
+keeps the earliest deadline in force, even if the driver already collected
+the notice. The tests check one queued notice, 49 ms still pending and
+expiry at 50 ms, a wake for a shorter 20 ms deadline after collection,
+and a shared error after driver loss. After an in-flight write and the
+first drain both lose their callers, eight other drains and `ended()`
+must wait for the reply. A later drain observes the recorded result.
+
+**AU-REDIS-DRIVER-05** checks expiry before any further dispatch. With
+the tests added to `d9e25628`, a queued `INCR` reached the peer at 11 ms
+on a 10 ms drain. A ready reply at 10 ms produced drain success. Both
+failures persisted at `afe6c5a2`. That version also wrote a second byte
+when a one-byte socket became writable at expiry, dispatched after a
+shorter deadline arrived during gathering, and accepted an overdue reply
+after the write caller left.
+
+The driver checks the shared deadline even when ready I/O keeps it from
+polling the timer. It samples the earlier of the request and drain deadlines
+before each claim and each reply delivery. It also checks before writing
+or flushing and when recording success. A shorter deadline applies as soon
+as it is published, even before the driver receives its wake.
+
+- An expired queued write produces zero bytes and `TimedOut / Queue / No`.
+  The partial write stops at one byte with `TimedOut / Reply / Unknown`.
+  The next command stays unsent. The driver retries neither.
+- A ready reply succeeds one nanosecond before the cutoff. At equality
+  and one nanosecond after it, the command stays uncertain and the drain
+  times out. A cancelled or timed-out caller leaves a reply outstanding.
+  A late reply cannot turn that debt into a successful drain.
+- When the first delivery from one read shortens the drain, only that
+  timely result succeeds. The test uses both the shared input buffer
+  and a request's own buffer. In both cases the drain times out.
+
+**AU-REDIS-DRIVER-06** drops the driver while its last mailbox receive
+is pending. Run the three cases with the same environment as above.
+
+```sh
+cargo test --locked -j 1 -p redis-transport --lib shared::schedules::drain_drop_during_cleanup
+```
+
+The peer receives one `INCR`. Waking the command caller consumes the
+remaining Tokio budget for that turn. This makes the real `poll_last`
+yield after the driver has closed the mailbox and recorded its decision.
+The test drops the driver before it can poll again. It checks the same
+pending receive as a stalled publication without relying on thread timing.
+
+At `4343c13c` with the regressions added, a timeout and a malformed reply
+both reached the command with `Reply / Unknown`, but the drain lost the
+cause and reported `Closed`. The fixed driver preserves `TimedOut` and
+`Protocol(Syntax)` for the original drain, a second caller joining during
+cleanup and a later caller. Both waiting drains and `ended()` wake on drop.
+The protocol flag agrees with the result. A valid reply remains valid for
+the command, but interrupted cleanup without an established error returns
+`Closed` to the drains. The peer sees EOF without a retry.
+
+On macOS 27.0 arm64 with Rust 1.100.1, the `crates/redis-transport` tree
+`01561630232988327806088c4200daa004c328c7` passed the three cases above,
+all 16 drain tests and all 82 default client tests. The run including
+six disposable loopback Redis 8.10.3 cases passed all 88 tests. Client
+and workspace formatting, the default library check and strict library
+and all-target client Clippy also passed. No workspace build, formal
+verification or hosted checks were run.
+
+**AU-REDIS-DRIVER-07** compares normal and interrupted mailbox cleanup.
+Use the same client environment and checks as above, plus this filter.
+
+```sh
+cargo test --locked -j 1 -p redis-transport --lib -- drain_cleanup_rejects driver_drop_ drain_drop_during_cleanup
+```
+
+While the driver gathers A, the test publishes B (two commands),
+reserves room for C, polls a drain due now and publishes C. A's timeout
+uses up the Tokio budget and the final mailbox receive yields. At
+`abaa4ddc`, resuming cleanup returned `TimedOut / Queue / No` to B.
+Dropping the driver changed that to `Closed / Queue / No`, discarded
+C's return path and left queue credit charged. Ordinary shutdown also
+leaked credit with one request waiting and one still in the mailbox.
+
+The driver now rejects ready mail in FIFO order on either path. B gets
+`TimedOut / Queue / No` and C gets `Closed / Queue / No`. Neither reaches
+the socket. If a send is still publishing, the driver leaves the receiver
+and its position relative to the cutoff for the last active sender.
+Drain observers can receive the established failure immediately. Mail
+behind a publication gap waits for the senders to finish.
+
+The first yield uses the real Tokio receive. A test hook separately
+simulates a pending publication before B, at the marker and after it.
+Two publication guards outlive driver destruction on the same thread.
+The tests check exact command and byte credit before and after the last
+guard leaves. A synchronous wake inside each real command, sweep and
+drain send checks the guard lifetime. Other cases cover cancellation
+before the first driver poll, cleanup after the runtime stops, and
+`Sent::Unknown` for a dispatched write alongside a queued command.
+
+On macOS 27.0 arm64 with Rust 1.100.1, the `crates/redis-transport` tree
+`245f698cf59db9f0019b2a33c5f331a25abad173` passed all eight filtered
+checks and all 17 drain tests. The default client run passed 86 tests.
+Including six disposable loopback Redis 8.10.3 cases brought the total
+to 92. Client and workspace formatting, the default library check and
+strict library and all-target client Clippy passed. The specific pause
+inside Tokio's send is simulated. These checks exclude workspace builds,
+formal proofs, throughput measurements and hosted CI.
 
 ## Frame parsing and transport conformance
 

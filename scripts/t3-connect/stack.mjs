@@ -55,6 +55,36 @@ function join(one, other) {
   other.on("error", () => one.destroy());
 }
 
+// Retry the connection only until this test listener has handed it off.
+// A reset after handoff must never open another upstream for the same client.
+export function holdForRelay(client, dial) {
+  let relay;
+  let retry;
+  client.on("error", () => client.destroy());
+  client.once("close", () => {
+    clearTimeout(retry);
+    relay?.destroy();
+  });
+  const knock = (tries) => {
+    if (client.destroyed) return;
+    relay = dial();
+    const refused = () => {
+      relay.destroy();
+      if (client.destroyed) return;
+      if (tries === 1_500) client.destroy();
+      else retry = setTimeout(knock, 20, tries + 1);
+    };
+    relay.once("error", refused);
+    relay.once("connect", () => {
+      relay.off("error", refused);
+      if (client.destroyed) return relay.destroy();
+      join(client, relay);
+      relay.once("close", () => client.destroy());
+    });
+  };
+  knock(0);
+}
+
 /** An HTTP proxy that takes a client to where `route` says its target is. */
 export const tunnelsTo = (route) =>
   net.createServer((client) => {
@@ -62,6 +92,7 @@ export const tunnelsTo = (route) =>
       const relay = net.connect(route(String(head).match(/^CONNECT (\S+):(\d+) /)), () => {
         client.write("HTTP/1.1 200 OK\r\n\r\n");
         join(client, relay);
+        client.once("close", () => relay.destroy());
       });
       relay.on("error", () => client.destroy());
     });
@@ -179,6 +210,8 @@ export class Stack extends Server {
   #issuer;
   /** As T3 Connect's machines are unless a tenant's file says no. */
   proxied = !process.env.T3_CONNECT_TEST_BYTE_STREAMS;
+  /** With `cloudfront`: a relay that is away keeps requests waiting. */
+  held = false;
   /** The file says that bodies stay as they are in the tunnel. */
   plain = Boolean(process.env.T3_CONNECT_TEST_PLAIN_BODIES);
 
@@ -186,7 +219,7 @@ export class Stack extends Server {
    * `relay` is more of the relay's configuration, above its tables, `tables` more tables, and
    * `tenant` more tables of the tenant.
    */
-  constructor({ directory, binaries, redis, provider, cloudfront = false, relay = process.env.T3_CONNECT_TEST_RELAY_SETTINGS ?? "", tables = "", tenant = "" }) {
+  constructor({ directory, binaries, redis, provider, cloudfront = false, relay = process.env.T3_CONNECT_TEST_RELAY_SETTINGS ?? "", tables = process.env.T3_CONNECT_TEST_RELAY_TABLES ?? "", tenant = "" }) {
     super();
     Object.assign(this, { directory, binaries, redis, provider, cloudfront, relay, tables, tenant });
     this.namespace = `t3-connect-check-${crypto.randomUUID()}`;
@@ -240,11 +273,21 @@ export class Stack extends Server {
   async #distribute() {
     const read = (name) => fs.readFileSync(path.join(this.directory, name));
     const server = distribution(this.#tls, {
-      ...{ host: "127.0.0.1", port: this.bind, servername: `t3-origin.${DOMAIN}` },
+      ...{ host: "127.0.0.1", port: this.held ? await this.#door() : this.bind },
+      servername: `t3-origin.${DOMAIN}`,
       ...{ ca: read("ca.pem"), cert: read("origin.pem"), key: read("origin-key.pem") },
     });
     this.#servers.push(server);
     await new Promise((resolve) => server.listen(this.port, "127.0.0.1", resolve));
+  }
+
+  /** A listener that stays when the relay goes, as a socket of systemd's does: who knocks waits. */
+  async #door() {
+    return await this.#serve(
+      net.createServer({ pauseOnConnect: true }, (client) => {
+        holdForRelay(client, () => net.connect(this.bind, "127.0.0.1"));
+      }),
+    );
   }
 
   #cloudfrontTable() {

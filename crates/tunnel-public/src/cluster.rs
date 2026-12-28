@@ -9,12 +9,15 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+use tunnel_catalog::OwnerToken;
 use tunnel_http_bridge::Relays;
 use uuid::Uuid;
 
 use crate::{
     adapter::BoxFuture,
+    config::HttpForward,
+    returning::Ready,
     store::{Store, StoreError},
 };
 
@@ -30,6 +33,12 @@ const MAX_KNOWN: usize = 1024;
 /// The name of a relay's process, which is never used again.
 #[must_use]
 pub fn process_name(node_id: &str, boot_id: &str) -> String {
+    // Keep the existing discovery key for ordinary identifiers. Cluster
+    // identifiers may themselves include '/', so ambiguous pairs need a
+    // separate, slash-free namespace. Older peers fall back to byte streams.
+    if node_id.contains('/') || boot_id.contains('/') {
+        return format!("pair:{}", crate::store::digest(&[node_id, boot_id]));
+    }
     format!("{node_id}/{boot_id}")
 }
 
@@ -39,6 +48,12 @@ pub trait Whereabouts: Send + Sync {
     /// gives itself.  `None` for one that is connected here or nowhere, and
     /// when that cannot be told: the request then meets the same trouble.
     fn elsewhere(&self, tenant: Uuid, device: Uuid) -> BoxFuture<'_, Option<String>>;
+
+    /// A fresh routing hint for a returning device. Older implementations
+    /// cannot confirm its session and must not wake a held opening.
+    fn remote_owner(&self, _tenant: Uuid, _device: Uuid) -> BoxFuture<'_, Option<OwnerToken>> {
+        Box::pin(async { None })
+    }
 }
 
 pub struct Cluster {
@@ -51,6 +66,48 @@ pub struct Cluster {
 }
 
 impl Cluster {
+    fn ready_key(&self, relay: &str, tenant: Uuid, device: Uuid) -> String {
+        self.store.key(
+            "http-ready",
+            &[relay, &tenant.to_string(), &device.to_string()],
+        )
+    }
+
+    /// The control socket obtains ownership before its data socket is usable.
+    /// A report is a wakeup only for that process, tenant, device and session.
+    /// Normal routing, admission and owner fencing still apply on dispatch.
+    pub(crate) async fn ready_elsewhere(&self, tenant: Uuid, device: Uuid) -> bool {
+        let Some(owner) = self.whereabouts.remote_owner(tenant, device).await else {
+            return false;
+        };
+        if (owner.tenant_id, owner.device_id) != (tenant, device) {
+            return false;
+        }
+        let relay = process_name(&owner.node_id, &owner.boot_id);
+        let mut get = redis::cmd("GET");
+        get.arg(self.ready_key(&relay, tenant, device));
+        let seen: Result<Option<String>, _> = self.store.query(&get).await;
+        matches!(seen, Ok(Some(value)) if value == format!("{}:{}", owner.epoch, owner.session_id))
+    }
+
+    /// One short-lived record per device on this process. Lost reports,
+    /// rolling upgrades and Redis failures fall back to the return deadline.
+    pub(crate) async fn announce(self: Arc<Self>, mut reports: mpsc::Receiver<Ready>) {
+        while let Some(ready) = reports.recv().await {
+            let lifetime = Duration::from_secs(*HttpForward::DEVICE_RETURN.end());
+            let left = lifetime.saturating_sub(ready.arrived.elapsed());
+            if left.as_millis() == 0 {
+                continue;
+            }
+            let mut set = redis::cmd("SET");
+            set.arg(self.ready_key(&self.name, ready.tenant, ready.device))
+                .arg(format!("{}:{}", ready.epoch, ready.session_id))
+                .arg("PX")
+                .arg(u64::try_from(left.as_millis()).unwrap_or(u64::MAX));
+            let _: Result<(), StoreError> = self.store.query(&set).await;
+        }
+    }
+
     pub fn new(store: Store, name: String, whereabouts: Arc<dyn Whereabouts>) -> Self {
         Self {
             store,
@@ -133,5 +190,23 @@ impl Relays for Connections {
     fn take_it(&self, node_id: &str, boot_id: &str) -> BoxFuture<'_, bool> {
         let relay = process_name(node_id, boot_id);
         Box::pin(self.0.knows(relay, CONNECTIONS))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::process_name;
+
+    #[test]
+    fn process_reports_distinguish_boot_and_node_boundaries() {
+        assert_eq!(process_name("relay", "first"), "relay/first");
+        assert_ne!(
+            process_name("relay", "first"),
+            process_name("relay", "second")
+        );
+        let a = process_name("relay/east", "first");
+        let b = process_name("relay", "east/first");
+        assert_ne!(a, b);
+        assert!(!a.contains('/') && !b.contains('/'));
     }
 }

@@ -110,13 +110,16 @@ impl Tenant {
     /// An adapter waiting to open a stream must stop when this tenant is
     /// replaced or closed, even if the device later comes back.
     pub async fn streams_ended(&self) {
-        self.streams.cancelled().await;
+        tokio::select! {
+            () = self.streams.cancelled() => {}
+            () = self.service.relay.stopping.cancelled() => {}
+        }
     }
 
     /// Check again at the point of forwarding a request after a wait.
     #[must_use]
     pub fn streams_are_closed(&self) -> bool {
-        self.streams.is_cancelled()
+        self.streams.is_cancelled() || self.service.relay.stopping.is_cancelled()
     }
 
     /// The host, and the port if clients need one, of an address.

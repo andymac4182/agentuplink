@@ -121,23 +121,29 @@ async fn proxy_to(mut to: impl FnMut() -> u16 + Send + 'static) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("address");
     tokio::spawn(async move {
-        while let Ok((mut client, _)) = listener.accept().await {
-            let to = to();
-            tokio::spawn(async move {
-                let mut head = Vec::new();
-                while !head.ends_with(b"\r\n\r\n") {
-                    head.push(client.read_u8().await?);
-                }
-                assert!(head.starts_with(b"CONNECT "));
-                let mut relay = TcpStream::connect(("127.0.0.1", to)).await?;
-                client.set_nodelay(true)?;
-                relay.set_nodelay(true)?;
-                client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
-                tokio::io::copy_bidirectional(&mut client, &mut relay).await
-            });
+        while let Ok((client, _)) = listener.accept().await {
+            tokio::spawn(proxy_connection(client, to()));
         }
     });
     format!("http://{address}")
+}
+
+/// Forward one accepted connector socket. A cluster test holds the data
+/// socket here while the relay already owns the control session.
+pub(crate) async fn proxy_connection(
+    mut client: TcpStream,
+    to: u16,
+) -> std::io::Result<(u64, u64)> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(client.read_u8().await?);
+    }
+    assert!(head.starts_with(b"CONNECT "));
+    let mut relay = TcpStream::connect(("127.0.0.1", to)).await?;
+    client.set_nodelay(true)?;
+    relay.set_nodelay(true)?;
+    client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
+    tokio::io::copy_bidirectional(&mut client, &mut relay).await
 }
 
 async fn open(redis: &str, namespace: &str) -> (RedisCatalog, Store) {
@@ -823,6 +829,8 @@ pub struct Host {
     pub hooks: watch::Sender<Vec<String>>,
     /// Health and mint requests that reached this host, independent of other tests.
     pub calls: watch::Receiver<(u32, u32)>,
+    /// Hold a completed mint so the connector can be lost before its reply.
+    pub hold_mint: watch::Sender<bool>,
     relay_url: String,
     task: tokio::task::JoinHandle<()>,
 }
@@ -832,8 +840,63 @@ pub struct Host {
 #[derive(Clone)]
 pub struct FirstOpen {
     pub account: String,
-    pub health_ready: watch::Receiver<bool>,
+    pub hold: Option<ReplyGate>,
     pub lose_mint_reply: bool,
+}
+
+/// A response can stall before its headers, or after its first body byte.
+/// A held mint has already been signed and counted at the host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HoldAt {
+    HealthHeaders,
+    HealthBody,
+    MintBody,
+}
+
+#[derive(Clone)]
+pub struct ReplyGate {
+    at: HoldAt,
+    pub blocked: CancellationToken,
+    pub release: CancellationToken,
+    pub finished: CancellationToken,
+}
+
+impl ReplyGate {
+    pub fn new(at: HoldAt) -> Self {
+        Self {
+            at,
+            blocked: CancellationToken::new(),
+            release: CancellationToken::new(),
+            finished: CancellationToken::new(),
+        }
+    }
+
+    async fn wait(&self) {
+        // The transport may discard a pending response when its caller leaves.
+        // Let the test join that path as well as a normal late release.
+        let _done = self.finished.clone().drop_guard();
+        self.blocked.cancel();
+        self.release.cancelled().await;
+    }
+
+    /// Return the same signed JSON as a normal response. Only the final
+    /// bytes wait, so a deadline around just the headers cannot pass.
+    fn hold_body(self, answer: Value) -> Response {
+        let mut tail = Bytes::from(answer.to_string());
+        let len = tail.len();
+        let prefix = tail.split_to(1);
+        let body = futures_util::stream::iter([Ok::<_, std::io::Error>(prefix)]).chain(
+            futures_util::stream::once(async move {
+                self.wait().await;
+                Ok(tail)
+            }),
+        );
+        http::Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, len)
+            .body(axum::body::Body::from_stream(body))
+            .expect("held response")
+    }
 }
 
 #[derive(Clone)]
@@ -843,6 +906,8 @@ struct HostState {
     hooks: watch::Sender<Vec<String>>,
     calls: watch::Sender<(u32, u32)>,
     first: Option<FirstOpen>,
+    hold_mint: watch::Receiver<bool>,
+    minted_for: watch::Sender<Option<String>>,
 }
 
 impl Host {
@@ -865,10 +930,13 @@ impl Host {
         let port = listener.local_addr().expect("address").port();
         let hooks = watch::Sender::new(Vec::new());
         let (counts, calls) = watch::channel((0, 0));
+        let (hold_mint, held) = watch::channel(false);
         let state = HostState {
             hooks: hooks.clone(),
             calls: counts,
             first,
+            hold_mint: held,
+            minted_for: watch::Sender::new(None),
             key: key.clone(),
             relay_url: relay_url.to_owned(),
         };
@@ -876,6 +944,7 @@ impl Host {
             .route("/api/t3-connect/health", post(health))
             .route("/api/t3-connect/mint-credential", post(mint))
             .route("/ws", any(socket))
+            .route("/first-open", any(first_open))
             .route("/seen", any(seen))
             .route("/large", post(|body: Bytes| async move { body }))
             .route("/api/hooks/{hook}/{token}", any(hook))
@@ -891,6 +960,7 @@ impl Host {
             port,
             hooks,
             calls,
+            hold_mint,
             relay_url: relay_url.to_owned(),
             task,
         }
@@ -986,18 +1056,9 @@ fn answer(state: &HostState, typ: &str, mut claims: Value, exp: i64) -> String {
     state.key.sign(typ, &claims).expect("sign")
 }
 
-async fn health(State(mut state): State<HostState>, body: Bytes) -> Json<Value> {
+async fn health(State(state): State<HostState>, body: Bytes) -> Response {
     let request = relay_claims(&state, &body, HEALTH_REQUEST_TYP);
     state.calls.send_modify(|(health, _)| *health += 1);
-    if let Some(first) = &mut state.first {
-        drop(
-            first
-                .health_ready
-                .wait_for(|ready| *ready)
-                .await
-                .expect("health released"),
-        );
-    }
     let checked_at = iso(Utc::now());
     let proof = answer(
         &state,
@@ -1006,11 +1067,19 @@ async fn health(State(mut state): State<HostState>, body: Bytes) -> Json<Value> 
             "descriptor": Host::descriptor(), "checkedAt": checked_at}),
         Utc::now().timestamp() + 120,
     );
-    Json(json!({"environmentId": ENVIRONMENT_ID, "status": "online",
-        "descriptor": Host::descriptor(), "checkedAt": checked_at, "proof": proof}))
+    let answer = json!({"environmentId": ENVIRONMENT_ID, "status": "online",
+        "descriptor": Host::descriptor(), "checkedAt": checked_at, "proof": proof});
+    if let Some(gate) = state.first.and_then(|first| first.hold) {
+        match gate.at {
+            HoldAt::HealthHeaders => gate.wait().await,
+            HoldAt::HealthBody => return gate.hold_body(answer),
+            HoldAt::MintBody => {}
+        }
+    }
+    Json(answer).into_response()
 }
 
-async fn mint(State(state): State<HostState>, body: Bytes) -> Response {
+async fn mint(State(mut state): State<HostState>, body: Bytes) -> Response {
     let request = relay_claims(&state, &body, MINT_REQUEST_TYP);
     let expires_at = Utc::now() + chrono::Duration::minutes(5);
     let thumbprint = &request["clientProofKeyThumbprint"];
@@ -1021,7 +1090,11 @@ async fn mint(State(state): State<HostState>, body: Bytes) -> Response {
             "credential": "minted"}),
         expires_at.timestamp(),
     );
+    state
+        .minted_for
+        .send_replace(Some(thumbprint.as_str().expect("client key").to_owned()));
     state.calls.send_modify(|(_, mint)| *mint += 1);
+    drop(state.hold_mint.wait_for(|held| !*held).await);
     if state
         .first
         .as_ref()
@@ -1035,8 +1108,40 @@ async fn mint(State(state): State<HostState>, body: Bytes) -> Response {
         ]);
         return Response::new(axum::body::Body::from_stream(interrupted));
     }
-    Json(json!({"credential": "minted", "expiresAt": iso(expires_at), "proof": proof}))
-        .into_response()
+    let answer = json!({"credential": "minted", "expiresAt": iso(expires_at), "proof": proof});
+    if let Some(gate) = state.first.and_then(|first| first.hold)
+        && gate.at == HoldAt::MintBody
+    {
+        return gate.hold_body(answer);
+    }
+    Json(answer).into_response()
+}
+
+/// Only a client that received this host's fixture credential and holds its
+/// bound key can use the second half of the sequential first-Open test.
+async fn first_open(
+    State(state): State<HostState>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    use t3_connect::contract::dpop::{ProofRequest, verify};
+    let get = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let Some(thumbprint) = state.minted_for.borrow().clone() else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let url = format!("https://{}/first-open", get("host").unwrap_or_default());
+    let request = ProofRequest {
+        proof: get("dpop"),
+        method: "GET",
+        url: &url,
+        now_seconds: Utc::now().timestamp(),
+        thumbprint: Some(&thumbprint),
+        access_token: Some("minted"),
+    };
+    if get("authorization") != Some("DPoP minted") || verify(&request).is_err() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    socket(State(state), headers, upgrade).await
 }
 
 async fn socket(

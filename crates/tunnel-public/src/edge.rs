@@ -33,6 +33,7 @@ use hyper_util::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
+use tunnel_catalog::PublicAddress;
 use tunnel_connector::TunnelIo;
 use tunnel_http_bridge::{DEFAULT_DEADLINE, PASSED_ERROR};
 use uuid::Uuid;
@@ -54,6 +55,15 @@ const REQUEST_ID: [&str; 2] = ["x-agent-uplink-request", "x-t3-relay-request"];
 /// On an answer the relay gives in a service's place, and only there.  Named
 /// twice for the same reason.
 const ERROR: [&str; 2] = ["agent-uplink-error", "x-t3-relay-error"];
+
+/// A device may re-register a dynamically chosen port on return. A held
+/// request must still be for exactly the same address in every other respect.
+#[must_use]
+pub fn same_destination(original: &PublicAddress, current: &PublicAddress) -> bool {
+    let mut expected = original.clone();
+    expected.origin_port = current.origin_port;
+    expected == *current
+}
 
 /// Say that a request came through a public address.  Without a usable `id` it
 /// still says so.
@@ -82,8 +92,8 @@ fn unmark_error(headers: &mut HeaderMap) {
 }
 
 /// What the edge did other than pass on the service's answer, by fixed names.
-/// All but the last two are also what [`mark_error`] says.
-const OUTCOMES: [&str; 7] = [
+/// All but the last three are also what [`mark_error`] says.
+const OUTCOMES: [&str; 8] = [
     "device_offline",
     "service_unreachable",
     "device_timeout",
@@ -91,11 +101,13 @@ const OUTCOMES: [&str; 7] = [
     STALLED,
     "sent_again",
     "place_taken_back",
+    "device_waited_for",
 ];
 /// A client that kept the service waiting lost its place to somebody else.
 pub const STALLED: &str = "client_stalled";
 const SENT_AGAIN: usize = 5;
 const TAKEN_BACK: usize = 6;
+const WAITED_FOR: usize = 7;
 static COUNTS: [AtomicU64; OUTCOMES.len()] = [const { AtomicU64::new(0) }; OUTCOMES.len()];
 
 fn count(outcome: usize) {
@@ -109,6 +121,11 @@ pub fn count_stalled() {
 /// An app that a machine knows came when there was no place left.
 pub fn count_taken_back() {
     count(TAKEN_BACK);
+}
+
+/// A request waited for its device, and the device came back.
+pub(crate) fn count_waited_for() {
+    count(WAITED_FOR);
 }
 
 /// How often each came about in this process, by a fixed label.
@@ -145,6 +162,17 @@ impl Edge {
                 .pool_max_idle_per_host(0)
                 .build(connector),
         }
+    }
+
+    /// Wait for a device that is probably on its way back, if the relay's
+    /// settings say so.  For a request that opens something an app stays with:
+    /// it would otherwise come again only when its device has long been back.
+    /// Returns true if the request waited and must check access again.
+    ///
+    /// # Errors
+    /// The relay stopped or this tenant's streams were ended while waiting.
+    pub async fn wait_for_return(&self, tunnel_id: Uuid) -> Result<bool, TunnelError> {
+        self.tunnels.wait_for_return(tunnel_id, &self.streams).await
     }
 
     /// Send a request to the service behind a tunnel as it stands.
@@ -795,6 +823,40 @@ impl tokio::io::AsyncWrite for TunnelConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_opening_allows_only_a_fresh_port_on_its_original_address() {
+        use tunnel_catalog::AddressAccess;
+        let original = PublicAddress {
+            tenant_id: Uuid::new_v4(),
+            device_id: Uuid::new_v4(),
+            name: "machine".into(),
+            account: "ann".into(),
+            origin_host: "127.0.0.1".into(),
+            origin_port: 8000,
+            access: AddressAccess::Service,
+            hold: String::new(),
+            generation: 1,
+        };
+        let mut fresh = original.clone();
+        fresh.origin_port = 8001;
+        assert!(same_destination(&original, &fresh));
+        let replacements: [fn(&mut PublicAddress); 8] = [
+            |a| a.tenant_id = Uuid::new_v4(),
+            |a| a.device_id = Uuid::new_v4(),
+            |a| a.name = "other".into(),
+            |a| a.account = "bob".into(),
+            |a| a.origin_host = "::1".into(),
+            |a| a.access = AddressAccess::Members,
+            |a| a.hold = "/hooks".into(),
+            |a| a.generation += 1,
+        ];
+        for change in replacements {
+            let mut replaced = fresh.clone();
+            change(&mut replaced);
+            assert!(!same_destination(&original, &replaced));
+        }
+    }
 
     #[test]
     fn only_a_reused_connection_without_an_answer_allows_a_repeat() {

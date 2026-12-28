@@ -121,7 +121,7 @@ impl App {
         tenant.send(request, &body).await
     }
 
-    fn request(&self, method: &str, path: &str) -> http::request::Builder {
+    pub(super) fn request(&self, method: &str, path: &str) -> http::request::Builder {
         // A proof leaves out the query.
         let url = format!(
             "{}{}",

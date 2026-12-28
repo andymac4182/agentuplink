@@ -5380,6 +5380,9 @@ struct DeviceSession {
     /// The exit was sent the `DATA_READY` of its first data socket. Until then
     /// it knows no other word, and [`RelayActor::close_session`] says none.
     told_ready: bool,
+    /// A public listener saw this session with a usable data writer. A
+    /// queued DATA_READY alone does not prove the handoff succeeded.
+    return_announced: bool,
     generation: u64,
     connection_id: String,
     profile: RuntimeProfile,
@@ -6180,6 +6183,24 @@ pub(crate) enum HttpGroupAvailability {
     Ready,
 }
 
+/// Is told which devices come to this relay and which leave it.  The actor
+/// calls it, so it must not wait for anything.
+pub(crate) trait Comings: Send + Sync {
+    /// The device's first data socket is ready.
+    fn came(&self, session: &SessionKey);
+    fn left(&self, tenant_id: Uuid, device_id: Uuid);
+}
+
+/// What is told to a relay only once it runs.  One allocation of the handle's,
+/// because every idle device socket keeps a copy of the handle.
+#[derive(Default)]
+struct ToldLater {
+    /// Where the consumer routes count the calls of each exit, so that the
+    /// calls which other relays forward are counted with them.
+    exit_counts: std::sync::OnceLock<Arc<crate::http::ScopedAdmission>>,
+    comings: std::sync::OnceLock<Arc<dyn Comings>>,
+}
+
 /// A cloneable, bounded command handle used by HTTP and WebSocket tasks.
 #[derive(Clone)]
 pub struct RelayHandle {
@@ -6194,9 +6215,8 @@ pub struct RelayHandle {
     peer_fault_diagnostics: PeerFaultDiagnostics,
     http_forward_diagnostics: HttpForwardDiagnostics,
     http_hop_aggregates: crate::http::forward::HopAggregates,
-    /// Where the consumer routes count the calls of each exit, so that the
-    /// calls which other relays forward are counted with them.
-    exit_counts: Arc<std::sync::OnceLock<Arc<crate::http::ScopedAdmission>>>,
+    /// Shared with the actor.
+    told_later: Arc<ToldLater>,
     actor_completion: ActorCompletion,
     maintenance_completion: ActorCompletion,
     /// See [`RelayActor::fault`].
@@ -6584,7 +6604,7 @@ impl RelayHandle {
             peer_fault_diagnostics: PeerFaultDiagnostics::default(),
             http_forward_diagnostics: HttpForwardDiagnostics::default(),
             http_hop_aggregates: crate::http::forward::HopAggregates::default(),
-            exit_counts: Arc::default(),
+            told_later: Arc::default(),
             actor_completion: actor_completion.clone(),
             maintenance_completion: maintenance_completion.clone(),
             background_failure: background_failure.clone(),
@@ -6609,6 +6629,7 @@ impl RelayHandle {
             local_tickets: cfg!(feature = "relay-local-tickets"),
             #[cfg(test)]
             dispatch_race_delay: None,
+            told_later: handle.told_later.clone(),
             options,
             catalog,
             command_tx: tx.clone(),
@@ -7391,8 +7412,15 @@ impl RelayHandle {
         &self.http_forward_diagnostics
     }
 
+    /// Tell `watch` of every device that can be called from now on, and of
+    /// every one that leaves.  The first one that asks is told.
+    #[cfg(feature = "public")]
+    pub(crate) fn watch_devices(&self, watch: Arc<dyn Comings>) {
+        let _ = self.told_later.comings.set(watch);
+    }
+
     pub(crate) fn exit_counts(&self) -> &std::sync::OnceLock<Arc<crate::http::ScopedAdmission>> {
-        &self.exit_counts
+        &self.told_later.exit_counts
     }
 
     /// The per-peer aggregate bounds shared by this relay's HTTP peer hops.
@@ -8006,6 +8034,7 @@ const TICKET_CHECK_PAUSE: Duration = Duration::from_millis(100);
 struct RelayActor {
     // Fixed for the actor's lifetime. Cluster owner fencing is independent.
     local_tickets: bool,
+    told_later: Arc<ToldLater>,
     options: RelayOptions,
     catalog: SharedCatalog,
     command_tx: mpsc::Sender<Command>,
@@ -8899,6 +8928,13 @@ impl RelayActor {
         session.wake_http_admission();
         if !session.closed {
             self.remove_active_session_for_user(&session.identity);
+        }
+        // An unsuccessful control-only connection must not start a new
+        // waiting period for a device that never became callable.
+        if session.return_announced
+            && let Some(watch) = self.told_later.comings.get()
+        {
+            watch.left(scope.tenant_id, scope.device_id);
         }
         Some(session)
     }
@@ -9829,6 +9865,7 @@ impl RelayActor {
                 silence_check: silence_check.clone(),
                 active_carrier: None,
                 told_ready: false,
+                return_announced: false,
                 generation: 1,
                 connection_id: data_connection_id.clone(),
                 profile,
@@ -10361,11 +10398,37 @@ impl RelayActor {
         response: oneshot::Sender<Result<DataRegistration, RelayError>>,
         result: Result<DataRegistration, RelayError>,
     ) {
+        // Keep the identity only when the public listener is watching.
+        let watched = result
+            .as_ref()
+            .ok()
+            .filter(|_| self.told_later.comings.get().is_some())
+            .map(|registration| registration.carrier.clone());
         if let Some(registration) = send_registration(response, result) {
             // The carrier was installed before the reply crossed the oneshot.
             // Reclaim that immutable carrier identity immediately; a later
             // generation cannot match this disconnect.
             self.disconnect_data(registration.carrier).await;
+        } else if let Some(carrier) = watched {
+            self.announce_return(&carrier.session, carrier.generation, &carrier.connection_id);
+        }
+    }
+
+    /// A rejected handoff cannot wake an app. A candidate cannot wake one
+    /// until it becomes active, and a session is announced only once.
+    fn announce_return(&mut self, key: &SessionKey, generation: u64, connection_id: &str) {
+        if let Some(watch) = self.told_later.comings.get()
+            && let Some(session) = self.sessions.get_mut(&key.scope())
+            && session.key == *key
+            && session.generation == generation
+            && session.connection_id == connection_id
+            && !session.return_announced
+            && session.told_ready
+            && !session.closed
+            && session.data_tx().is_some_and(|tx| !tx.is_closed())
+        {
+            session.return_announced = true;
+            watch.came(key);
         }
     }
 
@@ -18968,6 +19031,9 @@ impl RelayActor {
             rotation.fences.clear();
             session.last_rotation = Instant::now();
         }
+        // A first data handoff can fail after DATA_READY and recover
+        // through this candidate before a writer was ever announced.
+        self.announce_return(key, attempt.new_generation, &attempt.new_connection_id);
         for (carrier, frame, charged) in deferred {
             if let Some(session) = self.session_mut(key)
                 && let Some(stream) = session.streams.get_mut(&frame.frame().stream_id)
@@ -27899,6 +27965,7 @@ mod stream_identity_tests {
             active_carrier: None,
             // Most tests go on as if the exit had its data socket.
             told_ready: true,
+            return_announced: false,
             generation: 1,
             connection_id: "test-data".to_owned(),
             profile: super::RuntimeProfile::M1,
@@ -27966,6 +28033,7 @@ mod stream_identity_tests {
             local_tickets: false,
             #[cfg(test)]
             dispatch_race_delay: None,
+            told_later: Arc::default(),
             options,
             catalog: Arc::new(MemoryCatalog::new()) as SharedCatalog,
             command_tx,
@@ -28049,6 +28117,77 @@ mod stream_identity_tests {
                 place: None,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn only_a_session_that_became_callable_can_start_a_return_wait() {
+        struct Watch(mpsc::Sender<(Uuid, Uuid, bool)>);
+        impl super::Comings for Watch {
+            fn came(&self, session: &SessionKey) {
+                self.0
+                    .try_send((session.tenant_id, session.device_id, true))
+                    .expect("one arrival");
+            }
+
+            fn left(&self, tenant: Uuid, device: Uuid) {
+                self.0
+                    .try_send((tenant, device, false))
+                    .expect("one departure");
+            }
+        }
+
+        for (ready, delivered) in [(false, false), (true, false), (true, true)] {
+            let key = SessionKey {
+                tenant_id: Uuid::from_u128(11),
+                device_id: Uuid::from_u128(12),
+                session_id: "return-wait".to_owned(),
+                epoch: 1,
+            };
+            let (mut actor, _control) =
+                admitted_control_actor(ec061_identity(&key, Utc::now()), key.clone());
+            let (tx, mut rx) = mpsc::channel(2);
+            assert!(actor.told_later.comings.set(Arc::new(Watch(tx))).is_ok());
+            let session = actor.session_mut(&key).unwrap();
+            session.told_ready = ready;
+            let (send, reply) = oneshot::channel();
+            let mut reply = Some(reply);
+            if ready {
+                let (data_tx, data_rx) = mpsc::channel(1);
+                session.attach_data_for_test(data_tx);
+                let carrier = CarrierKey {
+                    session: key.clone(),
+                    generation: session.generation,
+                    connection_id: session.connection_id.clone(),
+                };
+                let registration = DataRegistration {
+                    carrier: carrier.clone(),
+                    rx: data_rx,
+                    disconnecting: Default::default(),
+                    ended: Default::default(),
+                    draining: Default::default(),
+                    warm: None,
+                    place: None,
+                };
+                if !delivered {
+                    drop(reply.take());
+                }
+                actor.send_data_registration(send, Ok(registration)).await;
+                if delivered {
+                    // A repeated notification for the same session has no second arrival.
+                    actor.announce_return(&key, carrier.generation, &carrier.connection_id);
+                    assert_eq!(rx.try_recv().unwrap(), (key.tenant_id, key.device_id, true));
+                }
+            }
+            let _ = actor.remove_session(&key.scope());
+            if delivered {
+                assert_eq!(
+                    rx.try_recv().unwrap(),
+                    (key.tenant_id, key.device_id, false)
+                );
+            }
+            assert!(rx.try_recv().is_err());
+            drop(reply);
+        }
     }
 
     /// M3-16 (review of #173): a revoked watch sends `PRINCIPAL_SESSIONS_END`
@@ -30127,6 +30266,7 @@ mod stream_identity_tests {
                     silence_check: Default::default(),
                     active_carrier: None,
                     told_ready: true,
+                    return_announced: false,
                     generation: 1,
                     connection_id: "successor-data".to_owned(),
                     profile: super::RuntimeProfile::M1,
@@ -34497,6 +34637,7 @@ mod stream_identity_tests {
             silence_check: Default::default(),
             active_carrier: None,
             told_ready: true,
+            return_announced: false,
             generation: 1,
             connection_id: "test-data".to_owned(),
             profile: super::RuntimeProfile::M1,

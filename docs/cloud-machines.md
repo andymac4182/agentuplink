@@ -147,8 +147,13 @@ Ordinary connects and status retain their per-call timeouts.
 If the host goes away after it answered, the mint can still fail. The relay
 does not replay it. A lost reply leaves issuance uncertain, and the app can
 start another connect. The opt-in path adds a signed round trip and access
-checks even for a healthy machine. See the
-[focused checks](testing.md#cloud-machine-first-open) and the
+checks even for a healthy machine. When [waiting for a returning
+device](public-services.md#apps-that-are-faster-than-their-device) is enabled,
+the relay allows that wait up to four of the five readiness seconds. The
+cloud check remains independent and can cover a new machine on a relay
+that has been running for a long time.
+
+See the [focused checks](testing.md#cloud-machine-first-open) and the
 [browser trial](../scripts/t3-connect/browser-trial.md).
 
 ## Its repository
