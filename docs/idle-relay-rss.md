@@ -1,6 +1,6 @@
 # Small macOS idle relay RSS trial
 
-AU-IDLE-TRIAL-01 and AU-IDLE-TRIAL-02 are open. Only synthetic Python checks
+AU-IDLE-TRIAL-01 through AU-IDLE-TRIAL-03 are open. Only synthetic Python checks
 have run. This trial estimates the resident memory of **one relay process**
 on loopback. It gives no fleet capacity, CPU, swap, application response,
 rotation or acceptance result.
@@ -9,6 +9,10 @@ rotation or acceptance result.
 
 Wait for review and an approved quiet window. Use a local macOS host with
 Python 3.11+, Git, a TLS-capable Redis server and a matched release build.
+The Rust `relay_fleet` example must support `prepare --step private-catalog`
+from `988de660` or a compatible later revision. The example on the wrapper's
+`1da52f95` base lacks this step. Supply a prebuilt idle-lab generator or build
+from a checkout containing the fixture change after authorization.
 Keep the exact generator executable for every relay comparison. Record the
 source revisions, features, allocator, Rust version and host alongside the
 result. The JSON includes the checkout HEAD, executable SHA-256 digests,
@@ -30,7 +34,7 @@ private target containing the prebuilt tools, use the following command.
 Keep each run directory, including failures, outside the checkout.
 
 ```sh
-set -eu
+set -euC
 bin="${CARGO_TARGET_DIR:?set the private target path}/release"
 redis="$(command -v redis-server)"
 run="$(mktemp -d /private/tmp/idle-rss.XXXXXXXX)"
@@ -57,55 +61,66 @@ a control. The only larger pair is `--levels 128,512`.
 
 ## What the wrapper checks
 
-* [Fleet preparation](../scripts/relay-fleet.py) generates synthetic
-  credentials and a loopback TLS Redis configuration. The wrapper checks
-  the Redis PID over that TLS connection. It starts no external services.
-* At `4eaec5c4` and `1a5de4c1`, even zero
-  T3 exits would call [the public operator](../crates/tunnel-public/src/operator.rs)
-  and attempt discovery for `people.fleet.test`. The wrapper removes the
-  generated trailing `[public]` table first. [Preparation](../crates/tunnel-test-harness/examples/relay_fleet/prepare.rs)
-  writes the private catalog and three exit manifests before requiring that
-  table. The wrapper checks the three manifest lengths and requires the
-  exact `prepared` counts followed by `Error: "no [public] table"` and
-  exit code 1. It records that outcome under `private_catalog`.
-  Any other result stops the trial. This version-specific
-  boundary still needs a live check. Prefer a dedicated private-only
-  success path when available.
+* [Fleet preparation](../scripts/relay-fleet.py) runs `prepare --step files`.
+  The wrapper removes the generated trailing `[public]` table and checks the
+  loopback endpoints, Redis namespace and deployment incarnation against
+  the plan. It checks the Redis PID over the fixture's TLS connection.
+* Only the driver's catalog invocation changes to `prepare --step private-catalog`
+  with `--t3 0`. This skips public tenant discovery. Both preparation
+  processes must exit zero. Require exactly four `prepared N KIND` lines
+  in WS, H2, H3, T3 order and all four matching manifests. The last line
+  must be `prepared 0 t3` and `exits-t3.jsonl` must be empty. Older binaries
+  fail here. There is no fallback to public setup or a nonzero exit.
 * The relay announces its own listener addresses and ephemeral loopback
   metrics port. Each second while settling and sampling, a fresh private
   [scrape](../crates/tunnel-relay/src/metrics.rs) must return HTTP 200 with
   a complete body and unique integer series. Require relay and authority
-  readiness, N live sessions, 2N attached sockets and 2N slots, zero
-  rotating sessions, streams, unknown owner writes, dispatches, rotation
-  fences and commits. Missing series invalidate the run.
+  readiness, advancing Redis checks, N active sessions, 2N attached sockets,
+  2N slots and exactly 2N current and peak device ingress permits. The peak
+  catches a temporary third socket before freeze counters update. Require
+  zero other rotation phases, completed or unfinished freezes, streams,
+  replay bytes, unknown owner writes, control conflicts, capacity refusals
+  and application dispatches. Record queued bytes because control replies
+  use the same budget. Reject any reported Redis authority or TLS refusal.
+  The TLS family is optional and reports only nonzero failures. Missing
+  required series invalidate the run.
 * The first generator stays alive as a second starts the remaining exits
   at 100 per second. Each process must reach its own ready and connection
   count. Losses, ended exits and reported retries invalidate the trial.
-  At `4eaec5c4` there is no separate retry counter. The newer generator
-  at `1a5de4c1` supplies `attempts`, `failed`, `waited` and `answered`.
+  The generator at `988de660` has no separate retry counter. Pipit's
+  generator changes add `attempts`, `failed`, `waited` and `answered`.
   When present, these must all be zero and appear in the result.
   Both readers require advancing 500 ms reports and a heartbeat produced
   strictly after each RSS read, including the last one. The lower bound
   uses monotonic time before launch plus the producer's elapsed time.
   A slow startup can fail this conservative check.
-* `start.reader` identifies the reader. With Pipit's `1a5de4c1` joined,
+* `start.reader` identifies the reader. With Pipit's `96f72f28` joined,
   `IdleGenerator` also checks the preceding record and partial bytes for
   truncation and regrowth, report size and gaps between observations.
   Earlier drivers use `LocalProgress`. The wrapper owns the macOS sampler,
   per-second relay checks, timing and arithmetic on both paths. No sibling
   checkout is loaded at runtime.
 * Each preparation command has 60 seconds, each join has 45 polls and the
-  trial has a 360-second alarm. Cleanup kills and waits only for owned
-  children and removes only this run's temporary fixture. Keep only the
-  redacted JSONL. An interruption, changed binary or missing final summary
-  invalidates the trial.
+  trial has a 360-second alarm. File preparation runs in its own process
+  group. Redis leads a fresh group for the remaining fixture and samplers.
+  The wrapper defers interruptions during child registration and shutdown.
+  It checks the original child handles and process group around each read.
+* Shutdown signals the dedicated group only with a confirmed live member,
+  falls back to owned handles and gives all waits three seconds combined.
+  Only a clean stop and unchanged binaries permit a summary. If a child
+  cannot be reaped, the failure lists the PIDs and the private fixture
+  stays under `/private/tmp/` with the name in `start.fixture_id`. Confirm
+  ownership and termination before removing that fixture. Never publish
+  its contents. An interrupted run is invalid.
 
 ## Reading the result
 
-Require exit code zero and matching `nonce` and `head` on the first
+All rows are provisional until the wrapper exits. Require exit code zero
+and matching `nonce` and `head` on the first
 `start` and final `summary` lines. At zero, low and high counts, wait
 30 seconds and take 30 one-second samples with
-`/bin/ps -p PID -o pid=,rss=`. Each `plateau` keeps the integer KiB
+`/bin/ps -p PID -o pid=,ppid=,pgid=,rss=`. The relay PID, wrapper PID
+and group must all match. Each `plateau` keeps the integer KiB
 readings, median and final check. For median RSS M in KiB at N exits,
 `total_bytes_per_exit` is 1024 × M / N and `above_empty_bytes_per_exit`
 subtracts the empty median before dividing. `slope_bytes_per_exit` is
@@ -115,21 +130,23 @@ and the work of scraping the relay.
 
 ## Checks and builds
 
-The following test uses synthetic files, clocks and child handles only.
+The following test uses an in-memory filesystem, clocks and child handles.
 
 ```sh
 python3 -IB -W error scripts/test_idle_relay_rss.py
 ```
 
 Only after separate authorization, use one private target per worktree
-and run the following commands serially if new builds are needed.
+and run the following commands serially in a checkout containing the Rust
+fixture change if new builds are needed.
 
 ```sh
 set -eu
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:?set one private target for this worktree}"
-cargo +1.100.1 fmt --all -- --check
+cargo +1.100.1 --locked fmt --all -- --check
 cargo +1.100.1 clippy --workspace --all-targets --locked -j 1 -- -D warnings
 cargo +1.100.1 clippy --locked -j 1 -p tunnel-test-harness --features fleet --example relay_fleet -- -D warnings
+cargo +1.100.1 test --locked -j 1 -p tunnel-test-harness --features fleet --example relay_fleet private_tests:: -- --test-threads=1
 cargo +1.100.1 test --workspace --locked -j 1
 cargo +1.100.1 build --release --locked -j 1 --bins -p tunnel-relay -p tunnel-authority
 cargo +1.100.1 build --release --locked -j 1 -p tunnel-test-harness --features fleet --example relay_fleet

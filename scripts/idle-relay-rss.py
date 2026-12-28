@@ -53,7 +53,7 @@ def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--run", action="store_true", required=True, help="launch one disposable local trial")
     parser.add_argument("--relay", type=executable, required=True, help="tunnel-relay")
-    parser.add_argument("--program", type=executable, required=True, help="relay_fleet for preparation and both exit groups")
+    parser.add_argument("--program", type=executable, required=True, help="relay_fleet with prepare --step private-catalog")
     parser.add_argument("--redis-server", type=executable, required=True, help="local TLS-capable Redis server")
     parser.add_argument("--authority", type=executable, help="tunnel-authority for build identification only")
     parser.add_argument("--transport", choices=("ws", "h2", "h3"), required=True)
@@ -92,23 +92,35 @@ def preflight():
                 darwin=os.uname().release, arch=os.uname().machine)
 
 
-def rss_kib(pid):
-    ps = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "pid=,rss="], timeout=2,
-                        capture_output=True, env={"LC_ALL": "C"})
-    match = re.fullmatch(rb"\s*([0-9]+)[ \t]+([0-9]+)\s*", ps.stdout)
-    require(ps.returncode == 0 and match and int(match[1]) == pid and int(match[2]) > 0,
+def rss_kib(pid, group):
+    ps = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "pid=,ppid=,pgid=,rss="], timeout=2,
+                        capture_output=True, env={"LC_ALL": "C"}, process_group=group)
+    match = re.fullmatch(rb"\s*([0-9]+)[ \t]+([0-9]+)[ \t]+([0-9]+)[ \t]+([0-9]+)\s*", ps.stdout)
+    require(ps.returncode == 0 and match and tuple(map(int, match.groups()[:3])) == (pid, os.getpid(), group)
+            and int(match[4]) > 0,
             "missing or invalid relay PID RSS")
-    return int(match[2])
+    return int(match[4])
 
 
 def metrics(port, target):
-    expected = dict(ready=1, authority_ready=1, device_sessions=target,
+    # Rotation timings can lag a completed switch. The lifetime peak also
+    # catches a transient third socket between two ordinary snapshots.
+    # The queue can briefly include a normal control pong. Record the gauge.
+    expected = dict(ready=1, authority_ready=1, authority_checks_total=None, device_sessions=target,
                     device_sockets=2 * target, device_socket_slots=2 * target,
+                    device_ingress_permits_in_use=2 * target, device_ingress_permits_high_water=2 * target,
                     sessions_rotating=0, streams=0, sessions_owner_write_unknown=0,
-                    application_dispatches_total=0)
-    # A rotation can begin and finish between two instantaneous gauges.
-    for part in ("fence", "commit"):
+                    application_dispatches_total=0, control_registration_conflicts_total=0,
+                    queue_bytes=None, replay_bytes=0)
+    for phase in ("active", "preparing", "quiescing", "draining", "committing", "retiring",
+                  "aborting", "recovering", "closed"):
+        expected[f'sessions_by_rotation_phase{{phase="{phase}"}}'] = target if phase == "active" else 0
+    for part in ("fence", "drain", "commit", "first_reply"):
         expected[f'rotation_freeze_parts_total{{part="{part}"}}'] = 0
+    for outcome in ("aborted", "recovery", "session_ended"):
+        expected[f'rotation_freeze_unfinished_total{{outcome="{outcome}"}}'] = 0
+    for listener in ("consumer", "device"):
+        expected[f'listener_capacity_refusals_total{{listener="{listener}"}}'] = 0
     connection = http.client.HTTPConnection(LOOPBACK, port, timeout=2)
     try:
         connection.request("GET", "/metrics", headers={"Connection": "close"})
@@ -120,20 +132,29 @@ def metrics(port, target):
     finally:
         connection.close()
     observed = {}
+    families = {key.partition("{")[0] for key in expected}
     for line in body.decode().splitlines():
         parts = line.split()
         if not parts or not parts[0].startswith("tunnel_relay_"):
             continue
         key = parts[0].removeprefix("tunnel_relay_")
         if key in expected:
-            require(key not in observed and len(parts) == 2 and re.fullmatch("[0-9]{1,20}", parts[1]),
+            require(key not in observed and len(parts) == 2 and re.fullmatch("[0-9]{1,20}", parts[1])
+                    and int(parts[1]) < 1 << 64,
                     f"invalid metric {key}")
             observed[key] = int(parts[1])
-        elif key.partition("{")[0] in expected:
-            raise InvalidTrial("unexpected labels on relay gauge")
+        elif key.partition("{")[0] in families:
+            raise InvalidTrial("unexpected labels on relay metric")
+        elif key.partition("{")[0] == "tls_handshakes_refused_total":
+            # Optional diagnostics emit a series only for a nonzero counter.
+            raise InvalidTrial("TLS refusal during idle trial")
+        elif key.partition("{")[0] == "authority_check_failures_total":
+            raise InvalidTrial("Redis authority failure during idle trial")
     for key, wanted in expected.items():
         require(key in observed, f"missing metric {key}")
-        require(observed[key] == wanted, f"{key} expected {wanted}, saw {observed[key]}")
+        require(wanted is None or observed[key] == wanted, f"{key} expected {wanted}, saw {observed[key]}")
+    require(observed["authority_checks_total"] > 0, "no Redis authority checks")
+    observed["tls_refusal_diagnostics"] = b"# TYPE tunnel_relay_tls_handshakes_refused_total counter\n" in body
     return observed
 
 
@@ -191,12 +212,25 @@ Progress = fleet.get("IdleGenerator", LocalProgress)
 class Trial(fleet["Fleet"]):
     """Reuse the fleet's Rust preparation, Redis TLS client and command layout."""
 
-    interrupted = False
+    def __init__(self, options, directory):
+        super().__init__(options, directory)
+        # Fleet.until iterates child handles. Pin each handle to its launch PID.
+        self.children = {}
+        self.group = 0
+        self.interrupted = None
+        self.protected = False
+        self.authority_checks = 0
+
+    def interrupt(self, reason):
+        self.interrupted = reason
+        if not self.protected:
+            raise InvalidTrial(reason)
 
     def alive(self):
-        require(not self.interrupted, "trial interrupted")
-        for child in self.children:
-            require(child.poll() is None, f"child PID {child.pid} exited")
+        require(not self.interrupted, self.interrupted)
+        for child, pid in self.children.items():
+            require(child.pid == pid and child.poll() is None, f"child PID {pid} exited or changed")
+            require(os.getpgid(pid) == self.group, "child left the trial process group")
 
     def until(self, ready, seconds, what):
         try:
@@ -211,40 +245,56 @@ class Trial(fleet["Fleet"]):
         # Never propagate inherited proxies, logging destinations or credentials.
         environment = {"HOME": str(self.directory), "TMPDIR": str(self.directory), "LC_ALL": "C"}
         with (self.logs / f"{name}.log").open("xb") as log:
-            child = subprocess.Popen(list(map(str, command)), cwd=self.directory, env=environment,
-                                     stdin=subprocess.DEVNULL, stdout=stdout, stderr=log)
-            self.children.append(child)
+            # Defer signals through registration. Files runs alone, then Redis
+            # leads a fresh group containing all remaining fixture processes.
+            self.protected = True
+            try:
+                child = subprocess.Popen(list(map(str, command)), cwd=self.directory, env=environment,
+                                         stdin=subprocess.DEVNULL, stdout=stdout, stderr=log, process_group=self.group)
+                self.children[child] = child.pid
+                if not self.group:
+                    self.group = child.pid
+            finally:
+                self.protected = False
+        require(not self.interrupted, self.interrupted)
         return child
 
     def run(self, *words):
-        step = words[2]
-        if step == "catalog":
+        require(words[:2] == ("prepare", "--step") and words[2] in ("files", "catalog"),
+                "unexpected fleet preparation command")
+        if words[2] == "catalog":
             info = self.redis_command("INFO", "server")
             require(f"process_id:{self.redis.pid}" in info.splitlines(), "wrong disposable Redis PID")
+            words = (*words[:2], "private-catalog", *words[3:])
+        step = words[2]
         worker = self.spawn(step, self.program(*words))
         status = worker.wait(timeout=60)
-        self.children.remove(worker)
+        del self.children[worker]
+        if not self.children:
+            self.group = 0
+        require(status == 0, f"fleet {step} failed")
         if step == "files":
-            require(status == 0, "fleet files failed")
             self.check_fixture()
-        else:
-            # The stock example unconditionally starts public setup *after* seeding
-            # all three private manifests. Require this precise stopping point.
-            counts = {k: getattr(self.options, k) for k in ("ws", "h2", "h3")}
-            prepared = [f"prepared {n} {k}" for k, n in counts.items()]
-            lines = (self.logs / "catalog.log").read_text().splitlines()
-            require(status == 1 and lines == [*prepared, 'Error: "no [public] table"'],
-                    "private catalog boundary not confirmed")
-            for kind, count in counts.items():
-                with (self.directory / f"exits-{kind}.jsonl").open("rb") as manifest:
-                    require(sum(1 for _ in manifest) == count, "wrong private exit manifest count")
-            self.report("private_catalog", status=status, public_table_absent=True, manifests=counts)
+            return
+        counts = {k: getattr(self.options, k) for k in ("ws", "h2", "h3", "t3")}
+        prepared = "".join(f"prepared {n} {k}\n" for k, n in counts.items())
+        require((self.logs / "private-catalog.log").read_bytes() == prepared.encode(),
+                "wrong private preparation lines")
+        for kind, count in counts.items():
+            path = self.directory / f"exits-{kind}.jsonl"
+            require(path.is_file(), "missing private exit manifest")
+            with path.open("rb") as manifest:
+                for _ in range(count):
+                    line = manifest.readline(65536)
+                    require(line.startswith(b"{") and line.endswith(b"}\n"), "wrong private exit manifest count")
+                require(not manifest.read(1), "wrong private exit manifest count")
+        self.report("private_catalog", status=status, public_table_absent=True, manifests=counts)
 
     def check_fixture(self):
-        redis = json.loads((self.directory / "plan.json").read_bytes())["redis_port"]
+        plan = json.loads((self.directory / "plan.json").read_bytes())
+        redis = plan["redis_port"]
         ports = json.loads((self.directory / "fleet.json").read_bytes())
-        # Even with zero T3 exits Operator::add probes people.fleet.test. Exclude
-        # the generated public table before catalog preparation or relay startup.
+        # The private-catalog step refuses a public listener, even with zero T3 exits.
         path = self.directory / "relay.toml"
         private, _, _ = path.read_text().partition("\n[public]\n")
         config = tomllib.loads(private)
@@ -253,6 +303,8 @@ class Trial(fleet["Fleet"]):
                 and config["device_bind"] == f"{LOOPBACK}:{ports['device_port']}"
                 and config["consumer_bind"] == f"{LOOPBACK}:{ports['consumer_port']}"
                 and config["metrics_bind"] == METRICS
+                and config["redis_namespace"] == plan["namespace"]
+                and config["deployment_incarnation"] == plan["incarnation"]
                 and config["redis_url"] == f"rediss://localhost:{redis}/0", "unexpected fleet endpoint")
         self.listeners = f"tunnel-relay listening: consumer={config['consumer_bind']} device={config['device_bind']}\n"
         path.write_text(private + "\n")
@@ -262,7 +314,7 @@ class Trial(fleet["Fleet"]):
                     "unexpected Redis configuration")
 
     def start_relay(self):
-        # prepare catalog parses ServeConfig. Only the relay CLI's ServeFile accepts the opt-in.
+        # Keep the generator inputs identical across relay comparisons.
         config = self.directory / "relay.toml"
         if self.options.device_quiet_tls is not None:
             config.write_text(f"device_quiet_tls = {self.options.device_quiet_tls}\n" + config.read_text())
@@ -283,25 +335,54 @@ class Trial(fleet["Fleet"]):
         self.generators = []
 
     def stop(self):
-        failed = False
-        for child in reversed(self.children):
+        # A still-owned, live member must vouch for the group before we signal
+        # it. Never use an old PGID after the last member has been reaped.
+        deadline = time.monotonic() + 3
+        members = set()
+        for child, pid in self.children.items():
             try:
-                if child.poll() is None:
-                    child.kill()
-            except OSError:
-                failed = True
+                if (self.group > 1 and self.group != os.getpgrp() and child.pid == pid
+                        and child.poll() is None and os.getpgid(pid) == self.group):
+                    members.add(child)
+            except (OSError, KeyboardInterrupt):
+                pass
+        if members:
+            try:
+                os.killpg(self.group, signal.SIGKILL)
+            except (OSError, KeyboardInterrupt):
+                members.clear()
+        # Still try every known handle if group signalling failed or a child
+        # left the group. Either case invalidates the trial.
+        clean = len(members) == len(self.children)
+        for child, pid in self.children.items():
+            if child not in members and child.pid == pid:
+                try:
+                    if child.poll() is None:
+                        child.kill()
+                except (OSError, KeyboardInterrupt):
+                    clean = False
+        unreaped = []
         for child in self.children:
             try:
-                child.wait(timeout=3)
-            except (OSError, subprocess.TimeoutExpired):
-                failed = True
-        require(not failed, "could not stop all owned children")
+                try:
+                    status = child.wait(timeout=max(0, deadline - time.monotonic()))
+                except (InterruptedError, KeyboardInterrupt):
+                    clean = False
+                    status = child.wait(timeout=max(0, deadline - time.monotonic()))
+                if status != -signal.SIGKILL:
+                    clean = False
+            except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt):
+                unreaped.append(self.children[child])
+        require(not unreaped, f"could not stop all owned children {unreaped}")
+        return clean
 
     def check(self, target, joining=False, cutoff=None):
         self.alive()
         counts = []
         require(sum(g.count for g in self.generators) == target, "missing generator group")
-        require(len({child.pid for child in self.children}) == len(self.children), "duplicate child PID")
+        expected = [self.redis, self.origin, self.relay, *(g.entry[0] for g in self.generators)]
+        require(set(self.children) == set(expected) and len(set(self.children.values())) == len(expected),
+                "missing, replaced or duplicate child PID")
         for group in self.generators:
             previous = group.earliest
             try:
@@ -320,8 +401,17 @@ class Trial(fleet["Fleet"]):
         started = clock_ns()
         observed = metrics(self.port, target)
         now = clock_ns()
+        checks = observed["authority_checks_total"]
+        if checks > self.authority_checks:
+            self.authority_checks, self.last_probe = checks, now
+        else:
+            # The single relay probes every second. Its maximum READY_FOR
+            # window is seven seconds including the five-second check bound.
+            require(checks == self.authority_checks and now - self.last_probe <= 7 * SECOND,
+                    "stale Redis authority counter")
         require(now - started <= 2 * SECOND and all(now - g.earliest <= 2 * SECOND for g in self.generators),
                 "late relay metrics")
+        require(cutoff is None or now - cutoff <= 2 * SECOND, "late post-RSS check")
         self.alive()
         return dict(generators=counts, relay=observed)
 
@@ -350,7 +440,7 @@ class Trial(fleet["Fleet"]):
             status = self.check(target, cutoff=cutoff)
             # One last fresh report after the final sample, before adding or stopping exits.
             if SETTLE <= tick < SETTLE + SAMPLES:
-                rss = rss_kib(self.relay.pid)
+                rss = rss_kib(self.relay.pid, self.group)
                 cutoff = clock_ns()
                 self.alive()
                 elapsed = time.monotonic() - start
@@ -387,28 +477,31 @@ def main(argv):
                                                 timeout=5, text=True, stderr=subprocess.DEVNULL).strip()
         host = preflight()
         hashes = binaries(options)
-        with tempfile.TemporaryDirectory(dir="/private/tmp", prefix="idle-relay-") as directory:
-            trial = Trial(options, Path(directory))
-
-            def interrupt(*_):
-                trial.interrupted = True
-
-            def expired(*_):
-                raise InvalidTrial("360 second trial deadline")
-
+        directory = Path(tempfile.mkdtemp(dir="/private/tmp", prefix="idle-relay-"))
+        trial = None
+        try:
+            trial = Trial(options, directory)
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-                signal.signal(sig, interrupt)
-            signal.signal(signal.SIGALRM, expired)
-            trial.report("start", **stamp, **host, sha256=hashes, transport=options.transport,
+                signal.signal(sig, lambda *_: trial.interrupt("trial interrupted"))
+            signal.signal(signal.SIGALRM, lambda *_: trial.interrupt("360 second trial deadline"))
+            trial.report("start", **stamp, **host, fixture_id=directory.name, sha256=hashes, transport=options.transport,
                          levels=options.levels, device_quiet_tls=QUIET[options.device_quiet_tls],
                          reader=Progress.__name__, rate=RATE, settle_s=SETTLE, samples=SAMPLES)
-            try:
-                signal.alarm(360)
-                result = measure(trial)
-            finally:
-                signal.alarm(0)
-                trial.stop()
-        require(not trial.interrupted and hashes == binaries(options), "interrupted or binaries changed")
+            signal.alarm(360)
+            result = measure(trial)
+        finally:
+            if trial is not None:
+                try:
+                    trial.protected = True
+                    signal.alarm(0)
+                finally:
+                    clean = trial.stop()
+            # Do not unlink a fixture underneath a child we could not reap.
+            shutil.rmtree(directory)
+        trial.protected = False
+        require(not trial.interrupted, trial.interrupted)
+        require(clean, "unexpected child exit or incomplete group cleanup")
+        require(hashes == binaries(options), "binaries changed")
         trial.report("summary", **stamp, **result)
         return 0
     except (Exception, SystemExit, KeyboardInterrupt) as error:

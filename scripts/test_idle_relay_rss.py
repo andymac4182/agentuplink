@@ -1,13 +1,12 @@
-"""Only synthetic files, child handles, metrics, time and ps output. No sockets or processes."""
+"""In-memory fixture, child handles, metrics, time and ps output. No sockets or processes."""
 
 import contextlib
 import io
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import runpy
 import signal
 import subprocess
-import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -20,13 +19,69 @@ InvalidTrial = script["InvalidTrial"]
 CANARY = "synthetic-private-marker"
 
 
+class MemoryPath(PurePosixPath):
+    """Only the path operations the fleet and this wrapper use."""
+
+    files = {}
+
+    def mkdir(self, **_):
+        pass
+
+    def is_file(self):
+        return self in self.files
+
+    exists = is_file
+
+    def resolve(self, **_):
+        return self
+
+    def write_bytes(self, data):
+        self.files[self] = data
+
+    def read_bytes(self):
+        if not self.exists():
+            raise FileNotFoundError(self)
+        return self.files[self]
+
+    def write_text(self, text):
+        self.write_bytes(text.encode())
+
+    def read_text(self):
+        return self.read_bytes().decode()
+
+    @contextlib.contextmanager
+    def open(self, mode):
+        if mode == "xb" and self.exists():
+            raise FileExistsError(self)
+        with io.BytesIO(self.read_bytes() if mode == "rb" else b"") as stream:
+            stream.name = str(self)
+            stream.fileno = lambda: self
+            yield stream
+            if mode == "xb":
+                self.write_bytes(stream.getvalue())
+            elif mode == "ab":
+                self.write_bytes(self.read_bytes() + stream.getvalue())
+
+
 def gauges(n):
-    return {
-        "ready": 1, "authority_ready": 1, "device_sessions": n, "device_sockets": 2 * n,
+    values = {
+        "ready": 1, "authority_ready": 1, "authority_checks_total": 1,
+        "device_sessions": n, "device_sockets": 2 * n,
         "device_socket_slots": 2 * n, "sessions_rotating": 0, "streams": 0, "sessions_owner_write_unknown": 0,
-        "application_dispatches_total": 0, 'rotation_freeze_parts_total{part="fence"}': 0,
-        'rotation_freeze_parts_total{part="commit"}': 0,
+        "device_ingress_permits_in_use": 2 * n, "device_ingress_permits_high_water": 2 * n,
+        "application_dispatches_total": 0, "control_registration_conflicts_total": 0,
+        "queue_bytes": 0, "replay_bytes": 0,
+        'listener_capacity_refusals_total{listener="consumer"}': 0,
+        'listener_capacity_refusals_total{listener="device"}': 0,
+        'sessions_by_rotation_phase{phase="active"}': n,
     }
+    for label in "preparing quiescing draining committing retiring aborting recovering closed".split():
+        values[f'sessions_by_rotation_phase{{phase="{label}"}}'] = 0
+    for label in ("fence", "commit", "drain", "first_reply"):
+        values[f'rotation_freeze_parts_total{{part="{label}"}}'] = 0
+    for label in ("aborted", "recovery", "session_ended"):
+        values[f'rotation_freeze_unfinished_total{{outcome="{label}"}}'] = 0
+    return values
 
 
 def response(values):
@@ -41,18 +96,20 @@ def heartbeat(seconds, n, **extra):
 
 class Inputs(unittest.TestCase):
     def test_rss_is_one_positive_kib_reading_for_the_requested_pid(self):
-        result = SimpleNamespace(stdout=b"   71   7115\n", returncode=0)
-        with patch.object(subprocess, "run", return_value=result) as run:
-            self.assertEqual(script["rss_kib"](71), 7115)
-            run.assert_called_once_with(["/bin/ps", "-p", "71", "-o", "pid=,rss="],
-                                        timeout=2, capture_output=True, env={"LC_ALL": "C"})
-            for bad in (b"", b"72 1", b"71 0", b"71 -2", b"71 1.5", b"71 1\n72 1", b"71 1 KiB"):
+        result = SimpleNamespace(stdout=b"   71   11  41   7115\n", returncode=0)
+        with (patch.object(subprocess, "run", return_value=result) as run,
+              patch.dict(main.__globals__, os=SimpleNamespace(getpid=lambda: 11))):
+            self.assertEqual(script["rss_kib"](71, 41), 7115)
+            run.assert_called_once_with(["/bin/ps", "-p", "71", "-o", "pid=,ppid=,pgid=,rss="],
+                                        timeout=2, capture_output=True, env={"LC_ALL": "C"}, process_group=41)
+            for bad in (b"", b"72 11 41 1", b"71 10 41 1", b"71 11 55 1", b"71 11 41 0", b"71 11 41 -2",
+                        b"71 11 41 1.5", b"71 11 41 1\n72 11 41 1", b"71 11 41 1 KiB"):
                 result.stdout = bad
                 with self.subTest(bad=bad), self.assertRaises(InvalidTrial):
-                    script["rss_kib"](71)
-            result.stdout, result.returncode = b"71 7115", 1
+                    script["rss_kib"](71, 41)
+            result.stdout, result.returncode = b"71 11 41 7115", 1
             with self.assertRaises(InvalidTrial):
-                script["rss_kib"](71)
+                script["rss_kib"](71, 41)
 
     def test_every_gauge_is_required_unique_and_exact(self):
         good = gauges(64)
@@ -61,14 +118,15 @@ class Inputs(unittest.TestCase):
             reply.status = 200
             reply.getheader.side_effect = lambda _: str(len(reply.read.return_value))
             reply.read.return_value = response(good)
-            self.assertEqual(script["metrics"](3210, 64), good)
+            self.assertEqual(script["metrics"](3210, 64), good | {"tls_refusal_diagnostics": False})
             connect.assert_called_once_with("127.0.0.1", 3210, timeout=2)
             connect.return_value.request.assert_called_once_with("GET", "/metrics", headers={"Connection": "close"})
             for key in good:
                 missing = good.copy()
                 del missing[key]
+                wrong = 1 << 64 if key == "queue_bytes" else good[key] ^ 1
                 for bad in (response(missing), response(good) + response({key: good[key]}),
-                            response({**good, key: good[key] ^ 1}), response({**good, key: "NaN"})):
+                            response({**good, key: wrong}), response({**good, key: "NaN"})):
                     reply.read.return_value = bad
                     with self.subTest(key=key, bad=bad), self.assertRaises(InvalidTrial):
                         script["metrics"](3210, 64)
@@ -76,7 +134,13 @@ class Inputs(unittest.TestCase):
             with self.assertRaises(InvalidTrial):
                 script["metrics"](3210, 64)
             reply.status = 200
-            for bad in (response(good)[:-1], response(good) + b'tunnel_relay_ready{x="a"} 1\n'):
+            enabled = response(good) + b"# TYPE tunnel_relay_tls_handshakes_refused_total counter\n"
+            reply.read.return_value = enabled
+            self.assertIs(script["metrics"](3210, 64)["tls_refusal_diagnostics"], True)
+            for bad in (response(good)[:-1], response(good) + b'tunnel_relay_ready{x="a"} 1\n',
+                        response(good) + b'tunnel_relay_rotation_freeze_parts_total{part="other"} 0\n',
+                        response(good) + b'tunnel_relay_authority_check_failures_total{class="timeout"} 1\n',
+                        enabled + b'tunnel_relay_tls_handshakes_refused_total{listener="device",reason="x"} 1\n'):
                 reply.read.return_value = bad
                 with self.assertRaises(InvalidTrial):
                     script["metrics"](3210, 64)
@@ -88,8 +152,9 @@ class Inputs(unittest.TestCase):
     def test_preflight_observes_limits_and_never_changes_them(self):
         namespace = main.__globals__
         resource = namespace["resource"]
-        with (patch.dict(namespace, sys=SimpleNamespace(platform="darwin")),
-              patch.dict("os.environ", SSLKEYLOGFILE=""),
+        system = SimpleNamespace(environ={}, sysconf=lambda _: 16384,
+                                 uname=lambda: SimpleNamespace(release="26.0", machine="arm64"))
+        with (patch.dict(namespace, sys=SimpleNamespace(platform="darwin"), os=system),
               patch("socket.getaddrinfo") as resolve,
               patch.object(resource, "getrlimit") as limit,
               patch.object(resource, "setrlimit") as change,
@@ -112,14 +177,13 @@ class Inputs(unittest.TestCase):
 
 class LocalTrial(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name).resolve()
+        self.enterContext(patch.object(MemoryPath, "files", {}))
+        self.root = MemoryPath("/synthetic")
+        self.directory = self.root / "trial"
         self.args = ["--run", "--transport", "ws"]
         for role in ("relay", "program", "authority", "redis-server"):
             binary = self.root / f"other build {role}"
             binary.write_text(role)
-            binary.chmod(0o700)
             self.args.extend(["--" + role, str(binary)])
         self.now = 0
         self.children = {}
@@ -131,14 +195,21 @@ class LocalTrial(unittest.TestCase):
         self.kind = "ws"
         self.high = 256
         self.handlers = {}
+        self.removed = False
+        self.pgids = {}
+        self.killed = []
+        self.system = SimpleNamespace(getpid=lambda: 11, getpgrp=lambda: 12, getpgid=self.pgids.__getitem__,
+                                      killpg=self.killpg, fstat=lambda fd: SimpleNamespace(st_dev=1, st_ino=str(fd)),
+                                      access=lambda path, mode: path.is_file(), X_OK=1, environ={})
         self.http = Mock()
         self.http.return_value.getresponse.side_effect = self.scrape
         self.clock = SimpleNamespace(monotonic=lambda: self.now, sleep=self.advance, CLOCK_MONOTONIC=1,
                                      clock_gettime_ns=lambda _: round(self.now * 1e9))
-        self.enterContext(patch.dict(main.__globals__, time=self.clock,
+        self.enterContext(patch.dict(main.__globals__, time=self.clock, Path=MemoryPath, os=self.system,
                                      http=SimpleNamespace(client=SimpleNamespace(HTTPConnection=self.http)),
-                                     preflight=lambda: {}, tempfile=SimpleNamespace(TemporaryDirectory=self.temporary)))
-        self.enterContext(patch.dict(Trial.prepare.__globals__, time=self.clock))
+                                     preflight=lambda: {}, tempfile=SimpleNamespace(mkdtemp=self.temporary),
+                                     shutil=SimpleNamespace(rmtree=self.remove)))
+        self.enterContext(patch.dict(Trial.prepare.__globals__, time=self.clock, os=self.system))
         self.enterContext(patch("subprocess.Popen", side_effect=self.spawn))
         self.enterContext(patch("subprocess.check_output", return_value="a" * 40 + "\n"))
         self.enterContext(patch("subprocess.run", side_effect=self.ps))
@@ -148,7 +219,24 @@ class LocalTrial(unittest.TestCase):
 
     def temporary(self, *, dir, prefix):
         self.assertEqual(dir, "/private/tmp")
-        return tempfile.TemporaryDirectory(dir=self.root, prefix=prefix)
+        return str(self.directory)
+
+    def remove(self, directory):
+        self.assertEqual(directory, self.directory)
+        self.assertTrue(all(child.wait.called for child in self.children.values()))
+        self.removed = True
+
+    def killpg(self, pgid, sig):
+        self.assertGreater(pgid, 1)
+        self.assertNotEqual(pgid, self.system.getpgrp())
+        self.assertEqual(pgid, self.children.get("redis", self.children["files"]).pid)
+        self.assertEqual(sig, signal.SIGKILL)
+        self.killed.append(pgid)
+        if self.fault == "interrupt cleanup":
+            self.handlers[signal.SIGINT]()
+            self.handlers[signal.SIGHUP]()
+        if self.fault == "group failed":
+            raise PermissionError(CANARY)
 
     def redis_command(self, *words):
         if words == ("PING",):
@@ -160,29 +248,33 @@ class LocalTrial(unittest.TestCase):
         (self.directory / "redis").mkdir()
         (self.directory / "redis/redis.conf").write_text(
             f"bind 127.0.0.1\nport 0\ntls-port 9001\ndir {self.directory}/redis\n")
-        (self.directory / "plan.json").write_text('{"redis_port":9001}')
+        (self.directory / "plan.json").write_text('{"redis_port":9001,"namespace":"trial","incarnation":"one"}')
         ports = dict(device_port=9002, consumer_port=9003, public_port=9004, token=CANARY)
         (self.directory / "fleet.json").write_text(json.dumps(ports))
         host = "0.0.0.0" if self.fault == "wildcard" else "127.0.0.1"
+        namespace = "other" if self.fault == "wrong plan" else "trial"
         (self.directory / "relay.toml").write_text(
             settings + f'device_masque = true\ndevice_bind = "{host}:9002"\nconsumer_bind = "127.0.0.1:9003"\n'
+            f'redis_namespace = "{namespace}"\ndeployment_incarnation = "one"\n'
             'redis_url = "rediss://localhost:9001/0"\n[public]\nbind = "127.0.0.1:9004"\n')
 
-    def spawn(self, args, *, cwd, env, stdin, stdout, stderr):
-        self.directory = cwd
+    def spawn(self, args, *, cwd, env, stdin, stdout, stderr, process_group):
+        self.assertEqual(cwd, self.directory)
         self.assertEqual(set(env), {"HOME", "TMPDIR", "LC_ALL"})
         self.assertEqual(stdin, subprocess.DEVNULL)
+        self.assertEqual(process_group, self.children["redis"].pid if "redis" in self.children else 0)
         child = Mock(pid=40 + len(self.children), args=args)
+        self.pgids[child.pid] = process_group or child.pid
         child.poll.return_value = None
-        child.wait.return_value = 0
-        if "catalog" not in args:
+        child.wait.return_value = 0 if "prepare" in args else -signal.SIGKILL
+        if "private-catalog" not in args:
             stderr.write((CANARY + "\n").encode())
         if args[0] == self.args[self.args.index("--redis-server") + 1]:
             name = "redis"
         elif args[1] == "serve":
             name = "relay"
             self.assertEqual(args[0], self.args[self.args.index("--relay") + 1])
-            self.config = Path(args[-1]).read_text()
+            self.config = MemoryPath(args[-1]).read_text()
             if self.fault != "listener":
                 stderr.write(b"tunnel-relay metrics listening: metrics=127.0.0.1:9123\n"
                              b"tunnel-relay listening: consumer=127.0.0.1:9003 device=127.0.0.1:9002\n")
@@ -197,32 +289,52 @@ class LocalTrial(unittest.TestCase):
                 if name == "files":
                     self.assertNotIn("quiet_tls", flags["--settings"])
                     self.files(flags["--settings"])
+                    if self.fault == "files failed":
+                        child.wait.return_value = 1
                 else:
+                    self.assertEqual(name, "private-catalog")
                     self.assertNotIn("quiet_tls", (cwd / "relay.toml").read_text())
                     self.assertNotIn("[public]", (cwd / "relay.toml").read_text())
-                    quantities = [self.high if self.kind == k else 0 for k in ("ws", "h2", "h3")]
-                    for kind, count in zip(("ws", "h2", "h3"), quantities, strict=True):
-                        stderr.write(f"prepared {count} {kind}\n".encode())
+                    kinds = ("ws", "h2", "h3", "t3")
+                    for kind in kinds:
+                        count = self.high if self.kind == kind else 0
+                        self.assertEqual(flags["--" + kind], str(count))
+                        if kind != "t3" or self.fault not in ("missing line", "legacy"):
+                            stderr.write(f"prepared {count} {kind}\n".encode())
                         if self.fault == "short manifest" and count:
                             count -= 1
+                        if kind == "t3" and self.fault == "missing t3":
+                            continue
+                        if kind == "t3" and self.fault == "nonempty t3":
+                            count += 1
                         (cwd / f"exits-{kind}.jsonl").write_bytes(b"{}\n" * count)
-                    stderr.write(b'Error: "no [public] table"\n')
-                    child.wait.return_value = 1 if self.fault != "unexpected success" else 0
+                    if self.fault in ("legacy", "nonzero"):
+                        child.wait.return_value = 1
+                    if self.fault == "unsupported":
+                        stderr.seek(0)
+                        stderr.truncate()
+                        stderr.write(b'Error: "--step files or --step catalog"\n')
+                        child.wait.return_value = 1
+                    if self.fault == "legacy":
+                        stderr.write(b'Error: "no [public] table"\n')
                     if self.fault == "catalog error":
                         stderr.write(CANARY.encode())
-                    self.assertEqual([flags["--" + k] for k in ("ws", "h2", "h3", "t3")],
-                                     list(map(str, quantities)) + ["0"])
                     if self.fault == "timeout":
-                        child.wait.side_effect = [subprocess.TimeoutExpired(CANARY, 60), 0]
+                        child.wait.side_effect = [subprocess.TimeoutExpired(CANARY, 60), -signal.SIGKILL]
             if name == "exits":
                 name += flags["--from"]
                 self.assertEqual(flags["--kind"], self.kind)
                 self.assertEqual(flags["--rate"], "100")
                 self.assertEqual(int(flags["--from"]), self.population)
                 count = int(flags["--count"])
-                self.groups.append((Path(stdout.name), count, self.now))
+                self.groups.append((MemoryPath(stdout.name), count, self.now))
                 self.population += count
         self.children[name] = child
+        if name == "exits64" and self.fault in ("launch deadline", "launch signal"):
+            self.handlers[signal.SIGALRM if self.fault == "launch deadline" else signal.SIGTERM]()
+        if name == "files" and self.fault == "first launch":
+            child.wait.return_value = -signal.SIGKILL
+            self.handlers[signal.SIGALRM]()
         return child
 
     def advance(self, seconds):
@@ -263,23 +375,44 @@ class LocalTrial(unittest.TestCase):
         if self.fault == "delayed metrics":
             self.now += 2.1
         values = gauges(self.population)
+        if self.fault != "frozen authority":
+            values["authority_checks_total"] = 1 + int(self.now)
+        if self.fault == "authority reset" and self.ps_calls == 89:
+            values["authority_checks_total"] = 1
+        if self.population and self.ps_calls == 88:
+            values["queue_bytes"] = 96
         if self.fault == "stale relay" and self.ps_calls == 85:
             values["device_sessions"] -= 1
+        if self.fault == "overlap" and self.ps_calls == 90:
+            values["device_ingress_permits_high_water"] += 1
         body = response(values)
         return SimpleNamespace(status=200, read=lambda _: body, getheader=lambda _: str(len(body)))
 
-    def ps(self, command, **_):
+    def ps(self, command, *, process_group, **_):
         pid = self.children["relay"].pid
         self.assertEqual(command[2], str(pid))
+        self.assertEqual(process_group, self.children["redis"].pid)
         self.ps_calls += 1
         if self.fault == "relay ended" and self.ps_calls == 90:
             self.children["relay"].poll.return_value = 0
         if self.fault == "changed binary" and self.ps_calls == 90:
-            Path(self.children["relay"].args[0]).write_text(CANARY)
+            MemoryPath(self.children["relay"].args[0]).write_text(CANARY)
+        if self.fault == "changed group" and self.ps_calls == 90:
+            self.pgids[pid] = self.system.getpgrp()
+        if self.fault == "exited before stop" and self.ps_calls == 90:
+            self.children["relay"].wait.return_value = 0
         if self.fault == "cleanup timeout" and self.ps_calls == 90:
-            self.children["redis"].wait.side_effect = subprocess.TimeoutExpired(CANARY, 3)
+            def timeout(*, timeout):
+                self.now += timeout
+                raise subprocess.TimeoutExpired(CANARY, timeout)
+            self.children["redis"].wait.side_effect = timeout
+        if self.fault == "interrupted wait" and self.ps_calls == 90:
+            self.children["redis"].wait.side_effect = [KeyboardInterrupt(), -signal.SIGKILL]
+        if self.fault == "all gone" and self.ps_calls == 90:
+            for child in self.children.values():
+                child.poll.return_value = 0
         rss = 1000 + 3 * self.population + self.ps_calls % 2
-        return SimpleNamespace(returncode=0, stdout=f"{pid} {rss}\n".encode())
+        return SimpleNamespace(returncode=0, stdout=f"{pid} 11 {process_group} {rss}\n".encode())
 
     def simulate(self, *args):
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -287,12 +420,26 @@ class LocalTrial(unittest.TestCase):
         self.assertEqual([args.args for args in self.alarm.call_args_list], [(360,), (0,)])
         self.assertNotIn(CANARY, out.getvalue())
         self.assertNotIn(str(self.root), out.getvalue())
-        self.assertFalse(self.directory.exists())
+        self.assertEqual(self.removed, self.fault != "cleanup timeout")
         for name, child in self.children.items():
             self.assertTrue(child.wait.called, name)
-            if name not in ("files", "catalog") and child.poll.return_value is None:
+            if self.fault == "group failed" and name not in ("files", "private-catalog"):
                 child.kill.assert_called_once()
+        if self.fault == "all gone":
+            self.assertEqual(self.killed, [])
+        elif "redis" in self.children or self.fault == "first launch":
+            self.assertTrue(self.killed)
+        if self.fault == "cleanup timeout":
+            self.assertEqual(self.children["redis"].wait.call_args.kwargs["timeout"], 3)
+            for name in ("origin", "relay", "exits0", "exits64"):
+                self.children[name].wait.assert_called_once_with(timeout=0)
+        if self.fault == "interrupted wait":
+            self.assertEqual(self.children["redis"].wait.call_count, 2)
+        if self.fault in ("nonzero", "legacy", "unsupported", "missing line", "short manifest",
+                          "nonempty t3", "missing t3", "catalog error"):
+            self.assertNotIn("relay", self.children)
         rows = list(map(json.loads, out.getvalue().splitlines()))
+        self.assertEqual(rows[0]["fixture_id"], self.directory.name)
         self.assertEqual(rows[0]["nonce"], rows[-1]["nonce"])
         self.assertEqual(rows[0]["head"], rows[-1]["head"])
         self.assertEqual(code, int(self.fault is not None), rows[-1])
@@ -303,12 +450,14 @@ class LocalTrial(unittest.TestCase):
         self.assertTrue(self.config.startswith("device_quiet_tls = true\n"))
         self.assertNotIn("[public]", self.config)
         self.assertEqual(rows[1]["step"], "private_catalog")
-        self.assertEqual(rows[1]["manifests"], {"ws": 256, "h2": 0, "h3": 0})
+        self.assertEqual(rows[1]["status"], 0)
+        self.assertEqual(rows[1]["manifests"], {"ws": 256, "h2": 0, "h3": 0, "t3": 0})
         self.assertIs(rows[0]["device_quiet_tls"], True)
         self.assertEqual([count for _, count, _ in self.groups], [64, 192])
         self.assertEqual(self.now, 3 * 60 + 1 + 3)
         self.assertEqual(set(rows[0]["sha256"]), {"relay", "program", "redis_server", "authority"})
         samples = [row for row in rows if row["step"] == "sample"]
+        self.assertEqual(samples[88]["relay"]["queue_bytes"], 96)
         self.assertEqual([len(row["generators"]) for row in samples], [0] * 30 + [1] * 30 + [2] * 30)
         self.assertNotIn("attempts", samples[-1]["generators"][0])
         self.assertEqual(len({r["generators"][0]["pid"] for r in samples[30:]}), 1)
@@ -369,8 +518,16 @@ def failed_case(fault, reason):
 for failure, why in {
     "pid": "wrong disposable Redis PID", "wildcard": "unexpected fleet endpoint", "timeout": "TimeoutExpired",
     "listener": "relay listeners", "silent": "stopped reporting", "exit": "PID .* exited", "late": "generator",
-    "pending": "join timeout", "stale relay": "device_sessions", "catalog error": "catalog boundary",
-    "unexpected success": "catalog boundary", "deadline": "360 second", "signal": "interrupted",
+    "pending": "join timeout", "stale relay": "device_sessions", "catalog error": "preparation lines",
+    "nonzero": "private-catalog failed", "legacy": "private-catalog failed", "files failed": "files failed",
+    "unsupported": "private-catalog failed", "all gone": "PID .* exited", "interrupted wait": "cleanup",
+    "missing line": "preparation lines", "missing t3": "manifest", "nonempty t3": "manifest",
+    "deadline": "360 second", "signal": "interrupted", "first launch": "360 second",
+    "launch deadline": "360 second", "launch signal": "interrupted", "interrupt cleanup": "interrupted",
+    "group failed": "cleanup", "changed group": "process group", "exited before stop": "cleanup",
+    "overlap": "device_ingress_permits_high_water",
+    "wrong plan": "unexpected fleet endpoint", "frozen authority": "stale Redis authority",
+    "authority reset": "stale Redis authority",
     "buffered": "heartbeat produced after RSS", "partial": "incomplete final", "relay ended": "PID .* exited",
     "attempts": "generator", "ended": "generator", "losses": "generator", "connects": "generator",
     "failed": "generator", "waited": "generator", "answered": "generator",
