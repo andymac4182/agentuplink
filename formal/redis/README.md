@@ -337,6 +337,7 @@ cargo run --locked --manifest-path tests/redis-transport-contract/Cargo.toml --f
 cargo --locked fmt --manifest-path crates/redis-transport/loom/Cargo.toml -- --check
 cargo clippy --locked --manifest-path crates/redis-transport/loom/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path crates/redis-transport/loom/Cargo.toml --tests -- --test-threads=1
+python3 -I -B formal/redis/verify-loom.py --negative
 ```
 
 Clippy covers the normal crate targets. Kani compiles the injected proof
@@ -353,3 +354,13 @@ and a separate notification. It models the driver's decisions around the
 real `Left`, `Taken` and `Gone` words. Tokio's mailbox and scheduling are
 outside Loom. See [AU-FORMAL-01 in the task tracker](../../docs/tasks.md)
 for local evidence and the revisions checked.
+
+[verify-loom.py](verify-loom.py) runs both claim models on the original
+source, then with `--negative` tests two private copies of `words.rs`.
+The first replaces the dispatch compare-and-exchange with a load and
+a conditional store. Both the caller and driver must report winning in
+one execution. The second changes `Left::tell` from `AcqRel` to `Acquire`.
+The sweep must then miss a cancelled caller in one execution. The runner
+requires each specific test and assertion to fail, then runs both original
+models again. Each Cargo invocation has a 45-second limit. Run the ordinary
+Loom suite first to populate the build cache.
