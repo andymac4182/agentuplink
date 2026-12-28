@@ -18,6 +18,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::mpsc,
+    task::{JoinError, JoinSet},
     time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -104,9 +105,35 @@ pub const MOST_WAITING: usize = 8_192;
 pub struct Waiting {
     now: AtomicUsize,
     pub most: AtomicUsize,
+    failed_tasks: AtomicUsize,
 }
 
 impl Waiting {
+    // A caller can join cleanly even if one of its requests never produced
+    // a sample. Count those failures separately from HTTP responses.
+    fn joined(&self, result: Result<(), JoinError>) {
+        if result.is_err() {
+            self.failed_tasks.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn collect_ready(&self, asked: &mut JoinSet<()>) {
+        while let Some(result) = asked.try_join_next() {
+            self.joined(result);
+        }
+    }
+
+    async fn finish(&self, mut asked: JoinSet<()>) {
+        while let Some(result) = asked.join_next().await {
+            self.joined(result);
+        }
+    }
+
+    pub fn task_failure(&self) -> Option<String> {
+        let failed = self.failed_tasks.load(Relaxed);
+        (failed > 0).then(|| format!("{failed} forward request tasks failed to join"))
+    }
+
     fn begin(self: &Arc<Self>) -> Option<OneWaiting> {
         // The guard gives the place back, also when there was none.
         let place = OneWaiting(self.clone());
@@ -192,10 +219,10 @@ impl Caller {
         sleep(self.interval.mul_f64((seed % 1_000) as f64 / 1_000.0)).await;
         let caller = Arc::new(self);
         let (idle, mut returned) = mpsc::unbounded_channel::<(usize, Sender)>();
-        let mut asked = tokio::task::JoinSet::new();
+        let mut asked = JoinSet::new();
         while !stop.is_cancelled() {
             ticks.tick().await;
-            while asked.try_join_next().is_some() {}
+            caller.waiting.collect_ready(&mut asked);
             let relay = caller.relay_now();
             let connection = std::iter::from_fn(|| returned.try_recv().ok())
                 .find(|(at, sender)| *at == relay && !sender.is_closed());
@@ -225,7 +252,7 @@ impl Caller {
             });
         }
         // What still waits is counted as it ends, up to the caller's limit.
-        while asked.join_next().await.is_some() {}
+        caller.waiting.finish(asked).await;
     }
 
     async fn once(
@@ -301,4 +328,45 @@ pub fn reasons(body: &serde_json::Value) -> Vec<String> {
             .map(|value| value.chars().take(64).collect())
     });
     own.chain(fields.values().flat_map(reasons)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rolling_reports_lost_requests_during_load_and_final_drain() {
+        let waiting = Waiting::default();
+        let mut asked = JoinSet::new();
+        asked.spawn(async {});
+        let interrupted = asked.spawn(std::future::pending::<()>());
+        interrupted.abort();
+        timeout(Duration::from_secs(2), async {
+            while !asked.is_empty() {
+                tokio::task::yield_now().await;
+                waiting.collect_ready(&mut asked);
+            }
+        })
+        .await
+        .expect("collect completed requests during load");
+        assert_eq!(waiting.failed_tasks.load(Relaxed), 1);
+        assert!(waiting.task_failure().is_some());
+
+        let late = asked.spawn(std::future::pending::<()>());
+        late.abort();
+        asked.spawn(async {});
+        timeout(Duration::from_secs(2), waiting.finish(asked))
+            .await
+            .expect("final request drain");
+        assert_eq!(waiting.failed_tasks.load(Relaxed), 2);
+        assert!(waiting.task_failure().is_some());
+
+        let clean = Waiting::default();
+        let mut asked = JoinSet::new();
+        asked.spawn(async {});
+        timeout(Duration::from_secs(2), clean.finish(asked))
+            .await
+            .expect("completed request drain");
+        assert_eq!(clean.task_failure(), None);
+    }
 }

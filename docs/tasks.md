@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T12:16:14+10:00
+Last updated: 2026-12-28T12:17:43+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5883,3 +5883,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T12:06:30+10:00 | M7-C261 through M7-C269 | coordinator results on `935b4dea` | The coordinator reports 212 focused passes including four new actor tests and 7/7 opt-in persistence. Two default persistence tests failed under pressure, including a PersistenceTimeout, then three serial reruns passed 7/7 each. These results predate the latest readiness corrections. Tern reports a peer response still flushing at departure and a late first refusal exhausting the unchanged-owner retry schedule. Both remain open pending fixes and a full rerun. |
 | 2026-12-28T12:13:42+10:00 | M7-C266 | queued peer responses, awaiting tests | codex-heron added opt-in tracking before owner OPEN through peer writer completion. A final FORGET can precede DATA and FIN on the peer link. Departure waits only within the original window. Added a real forwarded-call test that stalls DATA through FORGET and a paused deadline test. Coordinator reruns of both modes and the rolling controls are pending. |
 | 2026-12-28T12:16:14+10:00 | M7-C266 / M7-C263 | bounded pause retry, awaiting tests | codex-heron reproduced the timing gap by tracing refusals at 175, 225 and 325 ms against the pause ending at 425 ms. An opt-in ingress can retry a proven owner-not-ready refusal once at 480 ms within the original unchanged-owner wait. Deterministic schedule tests cover both feature modes, no repeat at the limit and no extra try after ambiguous failures. Coordinator reruns pending. |
+| 2026-12-28T12:17:43+10:00 | M7-C266 | rolling request accounting, awaiting tests | codex-heron retained failed individual request joins during load and final drain so a missing sample cannot pass rolling verification. Caller cadence, normal trial policy and the 20-second drain budget are unchanged. A bounded harness regression covers both interrupted joins and successful completions. Coordinator reruns pending. |

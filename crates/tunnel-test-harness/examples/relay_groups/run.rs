@@ -1050,6 +1050,9 @@ pub async fn run() -> Outcome {
         if !drained {
             failures.push("traffic tasks timed out or failed".to_owned());
         }
+        if let Some(error) = waiting.task_failure() {
+            failures.push(error);
+        }
         // Include late outcomes of calls offered during the run.
         let failed = samples
             .iter()
