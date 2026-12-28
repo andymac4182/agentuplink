@@ -4802,6 +4802,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunnel-sealed-app"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tunnel-connector",
+ "tunnel-sealed",
+ "webpki-roots",
+ "zeroize",
+]
+
+[[package]]
 name = "tunnel-tcp-start"
 version = "0.1.0"
 dependencies = [

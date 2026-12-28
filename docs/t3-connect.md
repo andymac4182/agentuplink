@@ -303,8 +303,10 @@ T3_CONNECT_TEST_CLOUDFRONT=1 cargo test --locked -p tunnel-relay --test public -
 T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --locked -p tunnel-relay --test public -- --ignored
 ```
 
-The last puts every test behind a stand-in for CloudFront. The `cloudfront`
-module checks missing and wrong client certificates, both pins, forged address
+`T3_CONNECT_TEST_CLOUDFRONT=1` puts the relay behind a local stand-in for
+CloudFront. `T3_CONNECT_TEST_BYTE_STREAMS=1` disables the HTTP proxy for
+T3 Connect tenants so the tests use byte streams. The `cloudfront` module
+checks missing and wrong client certificates, both pins, forged address
 headers and idle sockets in any case.
 
 `scripts/t3-connect/verify.mjs` runs a checkout of our T3 Code against the
