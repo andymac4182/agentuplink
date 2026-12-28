@@ -1096,26 +1096,49 @@ a competing withdrawal. Wider network acceptance and hosted CI remain separate.
 
 ### Disposable Redis startup
 
-The [opt-in Redis cases](../crates/redis-transport/tests/real.rs) start a
-separate child for each plain or TLS endpoint on `127.0.0.1`. The
-[launcher](../crates/redis-transport/tests/support/disposable.rs) checks
-that the child is running and reads its private startup log. It waits for
-Redis to report readiness after binding. Only a logged bind conflict
-allows another attempt, with a limit of five attempts. No readiness check
-connects to the port.
+The opt-in [Transport](../crates/redis-transport/tests/real.rs) and
+[Twin](../crates/redis-twin/tests/redis.rs) tests start their own
+`redis-server` children on IPv4 loopback. Twin ignores
+`REDIS_TWIN_TEST_ADDRESS`. No running Redis or endpoint settings are needed.
 
-The two `occupied_` cases keep a synthetic listener open while Redis tries
-to bind its address. Each attempt must report a conflict and nonblocking
-`accept` must return `WouldBlock`. The certificate tests vary the server
-certificate and dial the bound IPv4 address even for the name mismatch.
-The refusal check targets the local port of a client connected to the
-fixture. This reserves the port for the test without opening a listener.
+The [launcher](../crates/redis-transport/tests/support/disposable.rs)
+waits for the live child's private log to report readiness after binding.
+It reads at most 128 KiB of log plus one overflow byte and waits up to
+three seconds for readiness within a five-second startup attempt. Only a
+logged bind conflict permits retry, up to five attempts. Held plain and
+TLS listeners must see no connection and return `WouldBlock` on accept.
+Certificate checks vary the server certificate against the bound IPv4
+address. The refusal case reserves the local port of a client connected
+to the fixture without opening another listener.
 
-Run from a fresh worktree with the pinned toolchain, cached dependencies,
-a TLS-capable `redis-server` and GNU `timeout`. The first test command runs
-just the two collisions. The `--include-ignored` run covers the whole
-client crate. The final loop repeats both collisions and the refusal
-check. The temporary directory is private to this run.
+Each new TCP connection has a deadline and checks the supervisor's child
+handle before and after connecting. The TLS endpoint uses a test-owned
+loopback listener to forward the handshake over that checked socket.
+Login can require `AUTH` and `SELECT` before Redis permits `INFO`. Before
+any test mutation, the same session must return the child's `process_id`
+and a unique 40-hex-digit `run_id` from `INFO server`. Every new session
+must match the pinned run. Twin uses a single five-second budget for each
+connect and identity check. The raw RESP2 reader caps the bulk at 64 KiB.
+The replica connects only to a reserved bridge. Its command and snapshot
+channels use two already verified primary sockets and never redial the
+original port.
+
+A supervisor in the same test binary owns the Redis process and a fresh
+private directory. On Unix it runs in a separate process group. Closing
+the control pipe, including on owner death, triggers kill, a one-second
+reap budget and directory removal. Explicit `close()` checks the supervisor
+exit and directory removal within three seconds for a started fixture.
+Cancellation during startup allows another five seconds. Cleanup errors
+fail the test. The forced-exit case kills only its own test owner and
+checks that the previously occupied port and directory are released.
+This does not cover simultaneous loss of the supervisor or the host.
+
+Run in a fresh worktree with no existing `target`, the pinned toolchain,
+cached dependencies, a TLS-capable `redis-server` on PATH and GNU
+`timeout`. The two crate suites run serially with live tests off, then on.
+The last loop repeats the collision, replacement, login, replication and
+cleanup checks. Run the cleanup lines only after all commands finish and
+only for the private target created by this trial.
 
 ```sh
 (
@@ -1125,21 +1148,25 @@ export CARGO_TARGET_DIR="$PWD/target" TMPDIR="$PWD/target"
 export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=1
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 unset TEST_REDIS_URL REDIS_URL TUNNEL_CATALOG_REDIS_URL REDIS_TWIN_TEST_ADDRESS
+unset REDIS_TEST_SUPERVISOR_ROLE
 mkdir -m 700 "$CARGO_TARGET_DIR"
-cargo --locked fmt -p redis-transport -- --check
+cargo --locked fmt -p redis-transport -p redis-twin -- --check
 cargo --locked fmt --all -- --check
-timeout -k 5s 240s cargo test --locked -j 1 -p redis-transport --test real occupied_ -- --ignored --test-threads=1
-timeout -k 5s 120s cargo clippy --locked -j 1 -p redis-transport --all-targets -- -D warnings
-timeout -k 5s 120s cargo test --locked -j 1 -p redis-transport
-timeout -k 5s 120s cargo test --locked -j 1 -p redis-transport -- --include-ignored --test-threads=1
+timeout -k 5s 180s cargo clippy --locked -j 1 -p redis-transport -p redis-twin --all-targets -- -D warnings
+timeout -k 5s 180s cargo test --locked -j 1 -p redis-transport -p redis-twin -- --test-threads=1
+test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
+timeout -k 5s 180s cargo test --locked -j 1 -p redis-transport -p redis-twin -- --include-ignored --test-threads=1
 test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
 for trial in 1 2 3; do
-  timeout -k 5s 60s cargo test --locked -j 1 -p redis-transport --test real -- --ignored --test-threads=1 occupied_ a_user_a_password_and_a_run_are_checked
+  timeout -k 5s 60s cargo test --locked -j 1 -p redis-transport --test real -p redis-twin --test redis -- --ignored --test-threads=1 occupied_ replacement_ another_live_redis loss_during_dial primary_loss transactions_blocking a_user_a_password forced_owner_exit teardown_reports
   test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
 done
 cargo clean --locked
+test ! -e "$CARGO_TARGET_DIR"
 )
 ```
+
+#### Earlier startup evidence
 
 On macOS 27.0 arm64 with Rust 1.100.1 and Redis 8.10.3, `ad476e40`
 passed both formatting checks and strict all-target client Clippy. The
