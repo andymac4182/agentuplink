@@ -132,6 +132,16 @@ name. Expect two separate one-pass summaries. Stop on any mismatch.
 The [offline stage](#offline-fixture-checks) includes this check.
 The [live stage](#live-plan-after-independent-review) stays on hold.
 
+At `50416592741babcfc255dc2bedd92cac30336a5e` on macOS arm64 with
+Python 3.14.5, all 32 in-process tests passed, including 16 for runner
+isolation. The [Python block below](#static-review-of-the-joined-fixtures)
+disabled child launches. Synthetic results covered ambiguous suffixes,
+zero matches, incorrect names, residue, wrong client features and a
+same-size executable replacement after listing. Mocked commands still
+selected 422 distinct offline cases and all 35 short live cases.
+Neither Cargo nor Rust tests, Redis or an upstream audit ran. Confirm
+both real doctest selections and binary checks after clearance.
+
 #### Offline fixture checks
 
 Run this stage only when builds and local subprocesses are allowed.

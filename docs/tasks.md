@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T14:02:23+10:00
+Last updated: 2026-12-28T14:03:28+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5959,3 +5959,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T13:44:42+10:00 | AU-REDIS-FIXTURE-05 | static review | At `dff0668f` the [isolated runner](testing.md#static-review-of-the-joined-fixtures) passed 22 in-process Python checks with child launches disabled. The two local decision sets reconcile with 222 Transport and 139 Twin contract declarations each. Mocked selections preserved the 35 short live cases and all prior focused coverage. No Cargo, Redis, native builds, upstream audits or process tests ran. Keep open for the coordinator's staged trial after clearance. |
 | 2026-12-28T13:54:04+10:00 | AU-REDIS-FIXTURE-05 | runner review | At `114acbb4` a full Twin doctest name passed to `--exact` can select zero tests. Require a unique whitespace-free filter per example and check the full listed name. Both clients expose the ten Twin short live names. Verify Cargo features and keep the selected binary's identity through listing and execution before crediting any result. |
 | 2026-12-28T14:02:23+10:00 | AU-REDIS-FIXTURE-05 | runner implementation | The Twin-only stage checks both filter suffixes for uniqueness before dispatch and still requires each full result name. Both contract clients check feature and listing identity. Selected executables are checked before and after each listing and case, including the later repeat build. [Short runner commands](testing.md#coordinator-runner-check). |
+| 2026-12-28T14:03:28+10:00 | AU-REDIS-FIXTURE-05 | runner verification | At `50416592741babcfc255dc2bedd92cac30336a5e` the [coordinator checks](testing.md#coordinator-runner-check) passed 32 in-process Python tests including 16 for runner isolation. Synthetic listings and results preserved all 35 short live selections and the two local mappings. No Cargo, native tests, Redis, subprocess tests or full source audits ran. Confirm both doctests on Rust 1.100.1 and the actual client artifacts after clearance. |
