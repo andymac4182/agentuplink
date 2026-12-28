@@ -99,9 +99,13 @@ share one key-rotation budget, at most four simultaneous replacements and
 possibly fewer when the link reserve is smaller. Before removing a usable
 predecessor the pool reserves a connection permit for that exact link.
 If both carriers together fill the pool, an approved predecessor keeps
-serving until a permit becomes available or its key retires. Closing a
-link frees its idle directory entry. A reservation passes to one dial or
-returns when the predecessor finishes draining. When a handshake
+serving until a permit becomes available or its key retires. Idle expiry
+wakes the owning pool to release unused capacity, even after calls stop
+using HTTP/2. Both pools also remove ended links before rotation. Only
+one dial at a time can use a link's reservation. If that dial fails or
+is cancelled, the same link can retry while its predecessor drains.
+The successor takes ownership when the pool accepts it. An unused
+reservation returns when the predecessor finishes draining. When a handshake
 holds the final inbound place, both listeners leave new arrivals in their
 existing backlogs until the admission decision frees or fills that place.
 After one second continuously full, the listener cancels unfinished

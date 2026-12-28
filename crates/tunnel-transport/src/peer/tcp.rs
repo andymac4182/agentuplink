@@ -1726,7 +1726,11 @@ mod tests {
                 local_generation: 0,
                 carrier: 0,
                 runs_over: PeerCarrier::Http2,
-                _connection_permit: connection_permits.clone().try_acquire_owned().unwrap(),
+                connection_permit: connection_permits
+                    .clone()
+                    .try_acquire_owned()
+                    .unwrap()
+                    .into(),
             };
             let mut probe = sender.clone();
             let phase = c.phase.clone();
@@ -1823,7 +1827,7 @@ mod tests {
             limits: &PeerTransportLimits,
             destination: PeerDestination,
             local_generation: u64,
-            permit: tokio::sync::OwnedSemaphorePermit,
+            permit: super::super::ConnectionPermit,
         ) -> Arc<super::super::ClientConnection> {
             use super::super::{ClientConnection, PeerLink, RequestSender};
             Arc::new(ClientConnection {
@@ -1852,7 +1856,7 @@ mod tests {
                 local_generation,
                 carrier: 0,
                 runs_over: PeerCarrier::Http2,
-                _connection_permit: permit,
+                connection_permit: permit,
             })
         }
 
@@ -1860,16 +1864,36 @@ mod tests {
             for link in 0..count {
                 let key = primary.clone().on_link(link);
                 let permit = pool.permits.clone().try_acquire_owned().unwrap();
-                let connection = self.connection(&pool.limits, key.clone(), 0, permit);
+                let connection = self.connection(&pool.limits, key.clone(), 0, permit.into());
                 pool.dials.insert(key.clone(), super::super::DialSlot::Idle);
                 pool.connections.insert(key, connection);
             }
         }
 
+        fn granted_successor(
+            &self,
+            pool: &mut super::super::PeerPool,
+            destination: &PeerDestination,
+        ) -> super::super::DialTurn {
+            use super::super::{Checkout, PoolCommand};
+
+            let (reply, mut answer) = tokio::sync::oneshot::channel();
+            pool.handle(PoolCommand::Checkout {
+                destination: destination.clone(),
+                spread: false,
+                pins: self.pins.snapshot(),
+                local_identity: None,
+                reply,
+            });
+            let Ok(Checkout::Dial { turn, .. }) = answer.try_recv().unwrap() else {
+                panic!("expected successor dial");
+            };
+            turn
+        }
+
         // Only the wire is simulated. Let the actual directory grant and
         // finish the dial turn, and put its reserved permit in the successor.
         async fn reopen(&self, pool: &mut super::super::PeerPool) -> usize {
-            use super::super::{Checkout, PoolCommand};
             let links: Vec<_> = pool
                 .draining
                 .iter()
@@ -1882,24 +1906,18 @@ mod tests {
                 .collect();
             let count = links.len();
             for destination in links {
-                let (reply, mut answer) = tokio::sync::oneshot::channel();
-                pool.handle(PoolCommand::Checkout {
-                    destination: destination.clone(),
-                    spread: false,
-                    patient: true,
-                    pins: self.pins.snapshot(),
-                    local_identity: None,
-                    reply,
-                });
-                let Ok(Checkout::Dial { mut turn, .. }) = answer.try_recv().unwrap() else {
-                    panic!("expected successor dial");
-                };
+                let mut turn = self.granted_successor(pool, &destination);
                 let permit = turn
                     .capacity
                     .reserved
                     .take()
                     .expect("exact successor permit");
-                let replacement = self.connection(&pool.limits, destination.clone(), 1, permit);
+                let replacement = self.connection(
+                    &pool.limits,
+                    destination.clone(),
+                    1,
+                    super::super::ConnectionPermit::Successor(permit),
+                );
                 let mut accepted = turn.connected(replacement);
                 let (key, outcome) =
                     tokio::time::timeout(Duration::from_secs(1), pool.turn_ended())
@@ -1914,13 +1932,73 @@ mod tests {
         }
     }
 
+    /// No idle notification is available for a link opened before the
+    /// companion was attached. Then cancel after the dial takes its permit
+    /// and check that a retry uses that exact permit, once.
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_turn_can_retry_its_shared_successor_permit() {
+        use super::super::{PeerPool, PeerPoolShared, PoolCommand, RotationBudget, choice};
+        use tokio::sync::{Semaphore, mpsc};
+
+        let limits = PeerTransportLimits::default().spreading_over(16);
+        let permits = Arc::new(Semaphore::new(16));
+        let rotation: RotationBudget = Arc::default();
+        rotation.get_or_init(|| Arc::new(Semaphore::new(limits.rotation_budget_size())));
+        let mut pool = PeerPool::new(
+            limits.clone(),
+            CancellationToken::new(),
+            &PeerPoolShared::new(),
+            permits.clone(),
+            rotation,
+            choice::Choices::new(&[choice::Dialer::Quic], &limits),
+        );
+        let (stream, _other) = tokio::io::duplex(4096);
+        let (sender, _driver) = h2::client::handshake(stream).await.unwrap();
+        let (joins, _requests) = mpsc::channel(1);
+        let fixture = TestLinks::new(sender, joins);
+        let primary = PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test");
+        fixture.fill(&mut pool, &primary, 2);
+        let predecessor = pool.connections[&primary].clone();
+        let _stream = predecessor.stream_permits.try_acquire().unwrap();
+        let _others = permits.clone().try_acquire_many_owned(14).unwrap();
+        let ended = primary.clone().on_link(1);
+        pool.connections[&ended].cancel.cancel();
+        assert_eq!(permits.available_permits(), 0);
+        pool.handle(PoolCommand::AdvanceRotation {
+            generation: 1,
+            drain_timeout: limits.drain_timeout,
+        });
+        assert!(!pool.connections.contains_key(&ended));
+        assert!(pool.dials.get(&ended).is_none());
+        assert_eq!(pool.draining.len(), 1);
+        assert_eq!(permits.available_permits(), 0);
+
+        let mut granted = fixture.granted_successor(&mut pool, &primary);
+        let dialing = granted.capacity.reserved.take().unwrap();
+        let reservation = Arc::downgrade(&dialing);
+        drop((dialing, granted));
+        let (link, outcome) = tokio::time::timeout(Duration::from_secs(1), pool.turn_ended())
+            .await
+            .unwrap();
+        assert_eq!(link, primary);
+        assert!(outcome.is_none());
+        pool.finish_turn(link, outcome);
+        assert!(permits.clone().try_acquire_owned().is_err());
+        assert_eq!(reservation.strong_count(), 1);
+        assert_eq!(fixture.reopen(&mut pool).await, 1);
+        assert!(pool.draining[0].successor.is_none());
+        assert_eq!(reservation.strong_count(), 1);
+        assert_eq!(permits.available_permits(), 0);
+        pool.cancel.cancel();
+    }
+
     /// Keep every predecessor busy until its timer expires. Charge a
     /// replacement as soon as each drain starts, and answer driver joins
     /// only at the next tick. Both pools must finish before hard retirement.
     #[tokio::test(start_paused = true)]
     async fn two_busy_pools_rotate_96_and_512_links_within_one_overlap() {
         use super::super::{PeerPool, PoolCommand, RotationBudget, choice};
-        use tokio::sync::{Semaphore, mpsc, watch};
+        use tokio::sync::{Semaphore, mpsc};
 
         let tick = Duration::from_secs(1);
         let overlap = Duration::from_secs(600);
@@ -1946,7 +2024,7 @@ mod tests {
                 let mut pool = PeerPool::new(
                     limits.clone(),
                     CancellationToken::new(),
-                    watch::Sender::new(Vec::new()),
+                    &super::super::PeerPoolShared::new(),
                     permits.clone(),
                     rotation.clone(),
                     choice::Choices::new(&[choice::Dialer::Quic], &limits),
@@ -2003,7 +2081,7 @@ mod tests {
     #[tokio::test]
     async fn dial_pool_checks_silence_on_the_requested_link_after_primary_lookup() {
         use super::super::{Checkout, PeerPool, PoolCommand, choice};
-        use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+        use tokio::sync::{Semaphore, mpsc, oneshot};
 
         let limits = PeerTransportLimits {
             max_connections: 2,
@@ -2015,7 +2093,7 @@ mod tests {
         let mut pool = PeerPool::new(
             limits.clone(),
             CancellationToken::new(),
-            watch::Sender::new(Vec::new()),
+            &super::super::PeerPoolShared::new(),
             Arc::new(Semaphore::new(2)),
             Arc::default(),
             choice::Choices::new(&[choice::Dialer::Quic], &limits),
@@ -2032,7 +2110,6 @@ mod tests {
             pool.handle(PoolCommand::Checkout {
                 destination: primary.clone().on_link(link),
                 spread: true,
-                patient: true,
                 pins: pins.snapshot(),
                 local_identity: None,
                 reply,

@@ -1135,6 +1135,9 @@ fn record_connection_use(uses: &AtomicU64) -> bool {
 /// no request stream, on which no request has been opened for
 /// `idle_timeout`, is closed by this side.
 struct ConnectionIdleEviction {
+    /// Both automatic pools draw on the same semaphore. An idle
+    /// companion may never be checked out again after deselection.
+    reap: Option<Arc<tokio::sync::Notify>>,
     /// Checkouts and opens counted on the connection;
     /// [`CONNECTION_EVICTED`] once claimed.
     uses: Arc<AtomicU64>,
@@ -1297,6 +1300,9 @@ fn spawn_pin_watcher(
                         );
                         cancel.cancel();
                         connection.close(0, b"peer connection idle");
+                        if let Some(reap) = &idle.reap {
+                            reap.notify_one();
+                        }
                         tracing::debug!("closed an unused pooled peer connection");
                         break;
                     }
@@ -2046,7 +2052,21 @@ struct ClientConnection {
     /// Which of the client's carriers it runs over, by its place in the list.
     carrier: usize,
     runs_over: PeerCarrier,
-    _connection_permit: OwnedSemaphorePermit,
+    connection_permit: ConnectionPermit,
+}
+
+/// Ordinary connections own one permit directly. A reserved successor
+/// shares its one permit with the pool only until the pool accepts it.
+/// There is at most one outstanding dial turn for any particular link.
+enum ConnectionPermit {
+    Direct { _permit: OwnedSemaphorePermit },
+    Successor(Arc<OwnedSemaphorePermit>),
+}
+
+impl From<OwnedSemaphorePermit> for ConnectionPermit {
+    fn from(permit: OwnedSemaphorePermit) -> Self {
+        Self::Direct { _permit: permit }
+    }
 }
 
 /// How a client connection opens a request stream.
@@ -3050,6 +3070,8 @@ struct PeerPoolShared {
     /// first asynchronous use of the client, which is where the task is
     /// spawned: constructing a client needs no runtime.
     commands: OnceLock<mpsc::Sender<PoolCommand>>,
+    /// One coalescing notification for idle closures and completed drains.
+    reap: Arc<tokio::sync::Notify>,
     /// The connections draining under a superseded local identity, as last
     /// published by the pool task, its only writer.  Read synchronously by
     /// [`PeerClient::draining_connection_count`].
@@ -3060,6 +3082,7 @@ impl PeerPoolShared {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             commands: OnceLock::new(),
+            reap: Arc::default(),
             draining: watch::Sender::new(Vec::new()),
         })
     }
@@ -3075,9 +3098,9 @@ struct RotationWindow {
 }
 
 struct DrainingConnection {
-    /// Until handoff or drain completion, nobody in the other pool can
-    /// take the place reserved for this particular successor.
-    successor: Option<(PeerDestination, OwnedSemaphorePermit)>,
+    /// Keep the reservation until installation or drain completion.
+    /// Granting a turn alone is insufficient: it can still be cancelled.
+    successor: Option<(PeerDestination, Arc<OwnedSemaphorePermit>)>,
     connection: std::sync::Weak<ClientConnection>,
     local_generation: u64,
     /// Replaced because its peer was silent, and not because of its key.
@@ -3230,7 +3253,7 @@ struct DialTurn {
 struct DialCapacity {
     /// The predecessor may still be draining after a failed first dial.
     replaces_draining: bool,
-    reserved: Option<OwnedSemaphorePermit>,
+    reserved: Option<Arc<OwnedSemaphorePermit>>,
 }
 
 impl DialTurn {
@@ -3498,8 +3521,8 @@ struct PeerPool {
     permits: Arc<Semaphore>,
     rotation_budget: RotationBudget,
     secondary: bool,
-    /// Reap unused reservations even if this pool gets no more checkouts.
-    drain_finished: Arc<tokio::sync::Notify>,
+    /// Reap unused permits even if this pool gets no more checkouts.
+    reap: Arc<tokio::sync::Notify>,
     /// Only predecessors of this generation use the shorter wave budget.
     rotation_window: Option<RotationWindow>,
     /// The retirement pass can finish before an outstanding dial does.
@@ -3514,7 +3537,7 @@ impl PeerPool {
     fn new(
         limits: PeerTransportLimits,
         cancel: CancellationToken,
-        draining_view: watch::Sender<Vec<std::sync::Weak<ClientConnection>>>,
+        state: &PeerPoolShared,
         permits: Arc<Semaphore>,
         rotation_budget: RotationBudget,
         choices: choice::Choices,
@@ -3524,7 +3547,7 @@ impl PeerPool {
             permits,
             rotation_budget,
             secondary: false,
-            drain_finished: Arc::default(),
+            reap: state.reap.clone(),
             rotation_window: None,
             retired_before: 0,
             choices,
@@ -3534,7 +3557,7 @@ impl PeerPool {
             dials: DialDirectory::default(),
             active_dials: 0,
             draining: Vec::new(),
-            draining_view,
+            draining_view: state.draining.clone(),
         }
     }
 
@@ -3555,6 +3578,21 @@ impl PeerPool {
             self.dials.remove(destination);
         }
         Some(connection)
+    }
+
+    /// Sweep the bounded pool once per group of idle closures. Keep
+    /// in-flight turns and their waiters even when an old link has ended.
+    fn reap_ended_connections(&mut self) {
+        let dials = &mut self.dials;
+        self.connections.retain(|destination, connection| {
+            if !connection.has_ended() {
+                return true;
+            }
+            if matches!(dials.get(destination), Some(DialSlot::Idle)) {
+                dials.remove(destination);
+            }
+            false
+        });
     }
 
     fn handle(&mut self, command: PoolCommand) {
@@ -3602,6 +3640,9 @@ impl PeerPool {
                 drain_timeout,
             } => {
                 if !self.cancel.is_cancelled() && generation >= self.retired_before {
+                    // Also cover connections opened before the companion
+                    // was attached, without an idle notification.
+                    self.reap_ended_connections();
                     if self
                         .rotation_window
                         .is_none_or(|window| generation > window.generation)
@@ -3974,6 +4015,18 @@ impl PeerPool {
             } else if self.cancel.is_cancelled() || connection.has_ended() {
                 connection.close_for_shutdown();
             } else {
+                if let ConnectionPermit::Successor(permit) = &connection.connection_permit
+                    && let Some(entry) = self.draining.iter_mut().find(|entry| {
+                        entry
+                            .successor
+                            .as_ref()
+                            .is_some_and(|(_, reserved)| Arc::ptr_eq(reserved, permit))
+                    })
+                {
+                    // A failed, cancelled or retired turn never reaches
+                    // this handoff. Its retry keeps the original place.
+                    entry.successor = None;
+                }
                 self.choices.connected(&connection);
                 self.connections.insert(destination.clone(), connection);
                 connected = true;
@@ -4115,11 +4168,12 @@ impl PeerPool {
         // relay that is closing.
         let mut peer_closes = false;
         let mut capacity = DialCapacity::default();
-        for entry in &mut self.draining {
+        for entry in &self.draining {
             if capacity.reserved.is_none()
-                && let Some((_, permit)) = entry.successor.take_if(|(link, _)| link == destination)
+                && let Some((link, permit)) = &entry.successor
+                && link == destination
             {
-                capacity.reserved = Some(permit);
+                capacity.reserved = Some(permit.clone());
             }
             if let Some(old) = entry.connection.upgrade()
                 && old.destination == *destination
@@ -4246,11 +4300,14 @@ impl PeerPool {
                 self.publish_draining();
                 return false;
             };
-            (Some(slot), Some((connection.destination.clone(), permit)))
+            (
+                Some(slot),
+                Some((connection.destination.clone(), Arc::new(permit))),
+            )
         } else {
             (None, None)
         };
-        let finished = successor.as_ref().map(|_| self.drain_finished.clone());
+        let finished = successor.as_ref().map(|_| self.reap.clone());
         self.draining.push(DrainingConnection {
             successor,
             connection: Arc::downgrade(connection),
@@ -4378,11 +4435,12 @@ impl PeerPool {
 /// caller, or anyone it wakes, sends afterwards.  The task ends when the
 /// last clone of its client is dropped.
 async fn run_peer_pool(mut commands: mpsc::Receiver<PoolCommand>, mut pool: PeerPool) {
-    let finished = pool.drain_finished.clone();
+    let reap = pool.reap.clone();
     loop {
         tokio::select! {
             biased;
-            () = finished.notified(), if !pool.draining.is_empty() => {
+            () = reap.notified(), if pool.rotation_budget.get().is_some() => {
+                pool.reap_ended_connections();
                 pool.reap_drains();
                 pool.publish_draining();
             }
@@ -4489,7 +4547,7 @@ impl PeerClient {
             let mut pool = PeerPool::new(
                 self.limits.clone(),
                 self.cancel.clone(),
-                self.state.draining.clone(),
+                &self.state,
                 self.connections.clone(),
                 self.rotation_budget.clone(),
                 choice::Choices::new(&self.dialers, &self.limits),
@@ -4822,12 +4880,13 @@ impl PeerClient {
         // that stays well inside a probe's budget, and report exhaustion as
         // typed capacity either way.
         let connection_permit = if let Some(permit) = capacity.reserved {
-            permit
+            ConnectionPermit::Successor(permit)
         } else if self.secondary || (self.nearby.is_some() && destination.link != 0) {
             self.limits
                 .secondary_permit(&self.connections, capacity.replaces_draining)?
+                .into()
         } else {
-            self.connection_permit(deadline).await?
+            self.connection_permit(deadline).await?.into()
         };
         self.dial_with(
             connection_permit,
@@ -4856,7 +4915,7 @@ impl PeerClient {
     /// [`Self::dial`] with a connection permit in hand.
     async fn dial_with(
         &self,
-        connection_permit: OwnedSemaphorePermit,
+        connection_permit: ConnectionPermit,
         destination: PeerDestination,
         local_generation: u64,
         deadline: Instant,
@@ -4887,6 +4946,7 @@ impl PeerClient {
             &connection,
             connection_cancel.clone(),
             Some(ConnectionIdleEviction {
+                reap: self.rotation_budget.get().map(|_| self.state.reap.clone()),
                 uses: uses.clone(),
                 handles: handles.clone(),
                 stream_permits: driver_stream_permits.clone(),
@@ -4925,7 +4985,7 @@ impl PeerClient {
             local_generation,
             carrier,
             runs_over: self.dialers[carrier].carrier(),
-            _connection_permit: connection_permit,
+            connection_permit,
         });
         Ok(pooled)
     }
@@ -7181,13 +7241,12 @@ mod tests {
         };
         let choices = || choice::Choices::new(&[], &limits);
         for links in [32_usize, 128, 448] {
-            let (view, _) = watch::channel(Vec::new());
             let stop = CancellationToken::new();
             let permits = Arc::new(Semaphore::new(links));
             let mut pool = PeerPool::new(
                 limits.clone(),
                 stop,
-                view,
+                &PeerPoolShared::new(),
                 permits,
                 Arc::default(),
                 choices(),
@@ -7426,7 +7485,7 @@ mod tests {
                 ..PeerTransportLimits::default()
             },
             CancellationToken::new(),
-            watch::Sender::new(Vec::new()),
+            &PeerPoolShared::new(),
             Arc::new(Semaphore::new(4)),
             Arc::default(),
             choice::Choices::new(&[choice::Dialer::Quic], &PeerTransportLimits::default()),
@@ -8151,6 +8210,7 @@ mod tests {
     /// stream out, for the E1-23 claim/checkout races.
     fn idle_eviction_fixture(idle_timeout: Duration) -> ConnectionIdleEviction {
         ConnectionIdleEviction {
+            reap: None,
             uses: Arc::new(AtomicU64::new(0)),
             handles: Arc::new(AtomicUsize::new(0)),
             stream_permits: Arc::new(Semaphore::new(4)),

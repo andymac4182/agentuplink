@@ -350,7 +350,13 @@ impl PeerClient {
         // That leaves the last free one for others.
         drop(permits);
         let connection = match self
-            .dial_with(permit, destination, local_generation, deadline, earlier)
+            .dial_with(
+                permit.into(),
+                destination,
+                local_generation,
+                deadline,
+                earlier,
+            )
             .await
         {
             Ok(connection) => connection,

@@ -2111,9 +2111,122 @@ async fn a_ninth_relay_keeps_its_inbound_first_link_across_carriers() -> TestRes
     server.stop().await
 }
 
+async fn rotation_peers(
+    pki: &Pki,
+    owner: &Leaf,
+    approved: &[&Leaf],
+    count: usize,
+) -> TestResult<Vec<(Server, PeerDestination)>> {
+    let mut peers = Vec::new();
+    for _ in 0..count {
+        let server = Server::start_with(
+            at_one_port().await?,
+            pki,
+            owner,
+            pins(approved),
+            PeerTransportLimits::default().spreading_over(16),
+            &[PeerCarrier::Http2],
+        )?;
+        let dest = PeerDestination::new(server.udp, SERVER_NAME);
+        peers.push((server, dest));
+    }
+    Ok(peers)
+}
+
+/// A deselected calls pool can go idle without ever getting another
+/// checkout. The nine primaries must be able to use those seven places.
+#[tokio::test]
+async fn expired_companions_return_capacity_before_primary_rotation() -> TestResult {
+    use PeerCarrier::{Http2, Http3};
+    let pki = Pki::new();
+    let (a, next, b) = (
+        pki.relay("relay-a"),
+        pki.relay("relay-a"),
+        pki.relay("relay-b"),
+    );
+    let peers = rotation_peers(&pki, &b, &[&a, &next], 9).await?;
+    let limits = PeerTransportLimits {
+        idle_timeout: Duration::from_secs(1),
+        ..PeerTransportLimits::default()
+    }
+    .spreading_over(16);
+    let (client, identity) = client(&pki, &a, pins(&[&b]), limits, Http3)?;
+    let client = client.with_nearby(Http2, identity.tcp_client_config(pki.ca.pem().as_bytes())?)?;
+    let mut primaries = Vec::new();
+    let mut companions = Vec::new();
+    for (index, (_, dest)) in peers.iter().enumerate() {
+        primaries.push(client.connect(dest.clone()).await?);
+        if index < 7 {
+            client.go_nearby(dest, approve_relay_b).await?;
+            let call = client.connect_for_call(dest.clone()).await?;
+            assert_eq!(call.carrier(), Http2);
+            companions.push(call);
+        }
+    }
+    // Keep every lease until all sixteen places are accounted for.
+    assert_eq!(client.pool_stats().await.available_connection_permits, 0);
+    for (_, dest) in &peers[..7] {
+        client.leave_nearby(dest);
+    }
+    drop(companions);
+    // Wait for the actual eviction signal, without closing or checking
+    // out another companion. Reading statistics cannot evict anything.
+    let stats = timeout(PATIENCE, async {
+        loop {
+            let stats = client.pool_stats().await;
+            // A List reply can briefly own the last reference to an
+            // evicted companion. Wait for a consistent post-eviction view.
+            if stats.available_connection_permits == 7 && stats.pooled_connections.len() == 9 {
+                break stats;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert!(
+        stats
+            .pooled_connections
+            .iter()
+            .all(|link| link.carrier == Http3 && !link.closed)
+    );
+    let mut held = Vec::new();
+    for primary in &primaries {
+        let mut stream = primary.open(post("/echo")).await?;
+        timeout(PATIENCE, stream.recv_response()).await??;
+        held.push(stream);
+    }
+    let generation = identity.install(StagedPeerIdentity::from_pem(
+        next.chain.as_bytes(),
+        next.key.as_bytes(),
+        pki.ca.pem().as_bytes(),
+    )?)?;
+    client.advance_nearby_rotation(Duration::from_secs(600), Duration::from_secs(1));
+    assert_eq!(client.pool_stats().await.available_connection_permits, 6);
+    assert_eq!(client.draining_connection_count(), 1);
+    let mut changed = 0;
+    for (index, (_, dest)) in peers.iter().enumerate() {
+        let link = client.connect(dest.clone()).await?;
+        if link.incarnation() != primaries[index].incarnation() {
+            changed += 1;
+            let mut fresh = link.open(post("/echo")).await?;
+            timeout(PATIENCE, fresh.recv_response()).await??;
+            echoes(&mut fresh, b"after idle eviction").await?;
+            echoes(&mut held[index], b"still draining").await?;
+        }
+    }
+    assert_eq!(changed, 1);
+    timeout(PATIENCE, client.retire_local_generations_before(generation)).await?;
+    drop((held, primaries));
+    timeout(PATIENCE, client.shutdown()).await??;
+    for (server, _) in peers {
+        server.stop().await?;
+    }
+    Ok(())
+}
+
 /// Exercise a genuinely full shared semaphore, then release exactly one
 /// place. A stale idle directory entry must not prevent the next rotation.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn full_dual_and_primary_pools_rotate_only_after_one_place_is_free() -> TestResult {
     use PeerCarrier::{Http2, Http3};
     let pki = Pki::new();
@@ -2123,19 +2236,7 @@ async fn full_dual_and_primary_pools_rotate_only_after_one_place_is_free() -> Te
         pki.relay("relay-b"),
     );
     let limits = PeerTransportLimits::default().spreading_over(16);
-    let mut peers = Vec::new();
-    for _ in 0..16 {
-        let server = Server::start_with(
-            at_one_port().await?,
-            &pki,
-            &b,
-            pins(&[&a, &next]),
-            limits.clone(),
-            &[Http2],
-        )?;
-        let dest = PeerDestination::new(server.udp, SERVER_NAME);
-        peers.push((server, dest));
-    }
+    let peers = rotation_peers(&pki, &b, &[&a, &next], 16).await?;
     for (primaries, secondaries) in [(9, 7), (16, 0)] {
         let (client, identity) = client(&pki, &a, pins(&[&b]), limits.clone(), Http3)?;
         let client =
@@ -2175,6 +2276,27 @@ async fn full_dual_and_primary_pools_rotate_only_after_one_place_is_free() -> Te
         // first link cannot win a race for it before the dial starts.
         assert_eq!(client.pool_stats().await.available_connection_permits, 0);
         assert_eq!(client.draining_connection_count(), 1);
+        if primaries == 16 {
+            let mut displaced = None;
+            for (_, dest) in &peers[..primaries - 1] {
+                if client.pool_stats_for(dest).await.is_none() {
+                    assert!(displaced.replace(dest.clone()).is_none());
+                }
+            }
+            let displaced = displaced.expect("one primary was set aside");
+            // On this single-thread runtime, the first poll submits the
+            // checkout. The following List command is a FIFO barrier:
+            // the grant is in the reply channel and cannot be polled
+            // again before the caller drops it. No new dial has started.
+            {
+                let cancelled = tokio::task::unconstrained(client.connect(displaced.clone()));
+                tokio::pin!(cancelled);
+                assert!(futures_util::poll!(&mut cancelled).is_pending());
+                assert_eq!(client.pool_stats().await.available_connection_permits, 0);
+            }
+            assert_eq!(client.pool_stats().await.available_connection_permits, 0);
+            assert!(client.pool_stats_for(&displaced).await.is_none());
+        }
         assert!(matches!(
             client.connect(closing.clone()).await,
             Err(PeerTransportError::Capacity)
