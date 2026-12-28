@@ -143,6 +143,10 @@ impl Scanner {
     /// the same request. Nested elements and later callers do not count.
     pub(crate) fn scan(&mut self, input: &[u8], owed: usize) -> Result<Scan, Violation> {
         debug_assert!(owed > 0);
+        // An invalid byte outside this request's budget must not change
+        // the error just because it arrived in the same read. Bound both
+        // whole_value and the incremental path before either looks ahead.
+        let input = &input[..input.len().min(self.bytes)];
         let mut state = self.state;
         let mut at = 0;
         while let Some(&byte) = input.get(at) {
@@ -240,7 +244,10 @@ impl Scanner {
                         }
                         (Of::Bulk | Of::Array, true, 1) => true,
                         (Of::Bulk, false, _) => {
-                            let left = self.fits(value, 1, at)?;
+                            // A non-null bulk needs a trailing CRLF even
+                            // when empty. Check it before waiting for a body.
+                            let overhead = at.checked_add(2).ok_or(Violation::Limit)?;
+                            let left = self.fits(value, 1, overhead)?;
                             state = if left == 0 {
                                 State::BodyReturn
                             } else {
@@ -326,10 +333,10 @@ impl Scanner {
         Ok(Scan::More)
     }
 
-    /// `count` things of `size` each still fit after `at` bytes of this
-    /// piece, before any of them has come.
-    fn fits(&self, count: u64, size: usize, at: usize) -> Result<usize, Violation> {
-        let left = self.bytes.checked_sub(at).ok_or(Violation::Limit)?;
+    /// Check the declared items against the bytes left after this piece's
+    /// prefix and any mandatory trailer. Charge bytes only as they arrive.
+    fn fits(&self, count: u64, size: usize, overhead: usize) -> Result<usize, Violation> {
+        let left = self.bytes.checked_sub(overhead).ok_or(Violation::Limit)?;
         usize::try_from(count)
             .ok()
             .filter(|count| count.checked_mul(size).is_some_and(|size| size <= left))
@@ -825,7 +832,7 @@ mod tests {
     fn incomplete_value_cannot_wait_after_using_the_last_byte() {
         for prefix in [
             &b":00000000000000000000"[..],
-            b"$3\r\nabc\r",
+            b"$3\r",
             b"*2\r\n:3\r\n:4\r",
             b"+done\r",
         ] {

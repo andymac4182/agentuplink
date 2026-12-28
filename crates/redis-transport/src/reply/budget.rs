@@ -1,4 +1,4 @@
-//! A peer that stays open and sends exactly the allowed bytes, then nothing.
+//! A peer that stays open after sending a scripted reply or prefix.
 //! Use the production shared driver and the same Line::run as a leased caller.
 
 use std::time::Duration;
@@ -106,6 +106,98 @@ async fn check_prefix(
     }
 }
 
+// The first decisive byte must give the same native violation whether
+// the rest of the read has arrived or not. Repeat after a previous reply
+// so a scan using the original limit instead of the balance also fails.
+async fn reject_at_every_split(wire: &[u8], cap: usize, decisive: usize, why: Violation) {
+    for split in 1..=wire.len() {
+        let (first, rest) = wire.split_at(split);
+        let mut scanner = Scanner::new(limits(FIRST.len() + cap));
+        assert_eq!(scanner.scan(FIRST, 2), Ok(Scan::Whole(FIRST.len())));
+        let mut result = scanner.scan(first, 1);
+        if split < decisive {
+            assert_eq!(result, Ok(Scan::More), "premature failure at {split}");
+            result = scanner.scan(rest, 1);
+        }
+        assert_eq!(result, Err(why), "limit {cap}, split {split}");
+
+        for leased in [false, true] {
+            // The first read cannot cross the split. The second stream
+            // stays open even for an empty suffix. No EOF or clock advance
+            // can turn a missing decision into a passing assertion.
+            let (io, mut peer) = duplex(128);
+            let (read, write) = tokio::io::split(io);
+            let (tail, mut sender) = duplex(128);
+            sender.write_all(rest).await.unwrap();
+            let io = tokio::io::join(read.take(split as u64).chain(tail), write);
+            let request = Request::new("PING");
+            let deadline = Instant::now() + WAIT;
+            let reply = limits(cap);
+            let error = if leased {
+                let mut line = Line::new(io, reply);
+                let query = line.run(request, Place::Leased, deadline, Stage::Reply);
+                let error = exchange(query, &mut peer, 1, first).await.unwrap_err();
+                assert!(!line.is_clean());
+                error
+            } else {
+                let shared = share_verified(
+                    io,
+                    SharedConfig {
+                        reply,
+                        ..SharedConfig::default()
+                    },
+                );
+                let query = shared.run(request, deadline);
+                let error = exchange(query, &mut peer, 1, first).await.unwrap_err();
+                assert!(shared.protocol_failed());
+                error
+            };
+            assert_eq!(error.sent(), Sent::Unknown);
+            assert_eq!(error.stage(), Stage::Reply);
+            assert_eq!(
+                error.kind(),
+                &Kind::Protocol(why),
+                "limit {cap}, split {split}"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_bytes_inside_the_cap_can_determine_the_violation() {
+    for (wire, why) in [
+        (b":123x".as_slice(), Violation::Syntax),
+        (b"+abc\n", Violation::Framing),
+        (b"-abc\n", Violation::Framing),
+        (b":12\rx", Violation::Framing),
+        (b"*1\r\n:123x", Violation::Syntax),
+    ] {
+        let cap = wire.len() - 1;
+        reject_at_every_split(wire, cap, cap, Violation::Limit).await;
+        reject_at_every_split(&wire[..cap], cap, cap, Violation::Limit).await;
+        reject_at_every_split(wire, wire.len(), wire.len(), why).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bulk_header_must_leave_room_for_the_body_and_both_trailer_bytes() {
+    for (header, length) in [
+        (b"$3\r\n".as_slice(), 3),
+        (b"$0\r\n", 0),
+        (b"$003\r\n", 3),
+        (b"*1\r\n$3\r\n", 3),
+    ] {
+        for spare in 0..=1 {
+            let cap = header.len() + length + spare;
+            reject_at_every_split(header, cap, header.len(), Violation::Limit).await;
+        }
+    }
+    // A body already in the buffer cannot postpone or mask the decision.
+    reject_at_every_split(b"$3\r\nabc\r", 8, 4, Violation::Limit).await;
+    reject_at_every_split(b"$3\r\nabc!", 8, 4, Violation::Limit).await;
+    reject_at_every_split(b"$3\r\nabc!", 9, 8, Violation::Framing).await;
+}
+
 #[test]
 fn only_the_last_reply_can_fill_the_budget_at_every_split() {
     for frame in [
@@ -117,6 +209,7 @@ fn only_the_last_reply_can_fill_the_budget_at_every_split() {
         b"-ERR x\r\n",
         b"$0\r\n\r\n",
         b"$3\r\nxyz\r\n",
+        b"$003\r\nxyz\r\n",
         b"$-1\r\n",
         b"*-1\r\n",
         b"*0\r\n",
@@ -127,6 +220,9 @@ fn only_the_last_reply_can_fill_the_budget_at_every_split() {
             for owed in 1..=3 {
                 let mut scanner = Scanner::new(limits);
                 assert_eq!(scanner.scan(&frame[..split], owed), Ok(Scan::More));
+                // The trailer must fit at the header, but the budget is
+                // debited only for the portion actually read.
+                assert_eq!(scanner.bytes, frame.len() - split);
                 let result = scanner.scan(&frame[split..], owed);
                 if owed == 1 {
                     assert_eq!(result, Ok(Scan::Whole(frame.len() - split)));
