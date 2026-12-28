@@ -22,6 +22,7 @@ use std::{
 };
 
 use bytes::Bytes;
+#[cfg(any(test, feature = "test-support"))]
 #[cfg(test)]
 use chrono::Duration as ChronoDuration;
 use chrono::{DateTime, Utc};
@@ -175,7 +176,7 @@ impl SurrenderBounds {
         let local_record_below_minimum = membership_record_lifetime.saturating_add(max_clock_skew);
         Self {
             local_record_below_minimum,
-            prolonged_unready: crate::config::MAX_OWNER_LEASE
+            prolonged_unready: crate::clock::MAX_OWNER_LEASE
                 .saturating_add(local_record_below_minimum),
         }
     }
@@ -962,7 +963,7 @@ const UNCLASSIFIED_REASON: u8 = 0;
 
 /// The state of one admission's invalidation edge.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AdmissionEdgeState {
+pub enum AdmissionEdgeState {
     /// Admitted: no reason latched, token live.
     Live,
     /// The dispatcher latched its reason and has not cancelled the token
@@ -1082,6 +1083,12 @@ impl SharedAdmissionExpiry {
     }
 }
 
+/// Whether a peer admission has been cancelled, invalidated, or expired.
+#[must_use]
+pub fn peer_admission_lost(admission: &PeerAdmissionCancellation) -> bool {
+    admission.is_cancelled() || admission.reason().is_some() || admission.trust_expired()
+}
+
 impl PeerAdmissionCancellation {
     /// Construct an unclassified cancellation edge for providers that only
     /// expose the legacy token. MembershipRuntime uses the private reason
@@ -1109,8 +1116,8 @@ impl PeerAdmissionCancellation {
 
     /// Model the reason-CAS-before-token-cancel interval without dispatching
     /// cancellation. Only receive-path tests may construct this intermediate state.
-    #[cfg(test)]
-    pub(crate) fn with_reason_for_test(self, reason: PeerInvalidationReason) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_reason_for_test(self, reason: PeerInvalidationReason) -> Self {
         assert!(
             self.edge.latch(reason),
             "test admission reason is not already latched"
@@ -1141,7 +1148,7 @@ impl PeerAdmissionCancellation {
 
     /// The edge's state: live, invalidating, or cancelled with its reason.
     #[must_use]
-    pub(crate) fn state(&self) -> AdmissionEdgeState {
+    pub fn state(&self) -> AdmissionEdgeState {
         self.edge.state()
     }
 
@@ -2220,10 +2227,7 @@ impl MembershipRuntime {
 
     /// One node of [`Self::snapshot`], without copying the others.
     #[must_use]
-    pub(crate) fn membership_snapshot_of(
-        &self,
-        node_id: &str,
-    ) -> Option<RedactedMembershipSnapshot> {
+    pub fn membership_snapshot_of(&self, node_id: &str) -> Option<RedactedMembershipSnapshot> {
         let published = self.published();
         // As for a whole snapshot: tell the owner of an expiry seen here.
         let _ = self.expiry_view(&published, Utc::now(), Instant::now());
@@ -2249,13 +2253,13 @@ impl MembershipRuntime {
 
     /// Observe membership interruptions without changing admissions or
     /// keeping the peer listener alive. Installed once before startup.
-    pub(crate) fn track_settling(&self, readiness: &Arc<PeerReadiness>) {
+    pub fn track_settling(&self, readiness: &Arc<PeerReadiness>) {
         let _ = self.shared.settling.set(Arc::downgrade(readiness));
     }
 
     /// A failed pin publication also prevents serving, even if no
     /// membership admission was invalidated.
-    pub(crate) fn interrupt_settling(&self) {
+    pub fn interrupt_settling(&self) {
         if let Some(readiness) = self.shared.settling.get().and_then(Weak::upgrade) {
             readiness.interrupt_settling();
         }
@@ -4161,7 +4165,7 @@ fn membership_snapshot(
         checkpoint_version: checkpoint.map(|checkpoint| checkpoint.version),
         checkpoint_expires_at: checkpoint.map(|checkpoint| checkpoint.expires_at),
         trust_expires_at: trust.map(|trust| trust.expires_at),
-        trust_deadline_ms: trust.map(|trust| crate::runtime::monotonic_millis_at(trust.deadline)),
+        trust_deadline_ms: trust.map(|trust| crate::clock::monotonic_millis_at(trust.deadline)),
         last_verified_at: checkpoint.map(|checkpoint| checkpoint.verified_at),
         membership_count: memberships.len(),
         active_peer_count,

@@ -22,23 +22,23 @@ use tunnel_catalog::{
 };
 use uuid::Uuid;
 
-use super::*;
+use crate::authority_readiness::*;
 
 #[test]
 fn a_failed_check_withdraws_readiness_and_a_success_restores_it() {
-    let readiness = AuthorityReadiness::new();
+    let readiness = AuthorityReadiness::new_for_test();
     assert!(readiness.is_ready(), "a relay starts ready");
-    readiness.mark_unready();
+    readiness.mark_unready_for_test();
     assert!(!readiness.is_ready());
-    readiness.mark_ready();
+    readiness.mark_ready_for_test();
     assert!(readiness.is_ready());
 }
 
 #[test]
 fn readiness_lapses_without_a_fresh_check() {
-    let readiness = AuthorityReadiness::new();
+    let readiness = AuthorityReadiness::new_for_test();
     // A success whose window already closed: a probe task that stopped.
-    readiness.ready_until_ms.store(1, Ordering::Release);
+    readiness.set_ready_until_ms_for_test(1);
     std::thread::sleep(Duration::from_millis(5));
     assert!(!readiness.is_ready());
 }
@@ -323,20 +323,4 @@ async fn m6c67_readyz_follows_a_lost_and_a_stalled_authority_and_recovers() {
     cancel.cancel();
     let (after, _) = until_readyz(&app, 503, READY_FOR + Duration::from_secs(2)).await;
     assert!(after <= READY_FOR + Duration::from_secs(1), "{after:?}");
-}
-
-#[test]
-fn every_failure_class_has_its_own_counter_slot() {
-    for (slot, class) in FAILURE_CLASSES.iter().enumerate() {
-        assert_eq!(failure_slot(*class), slot, "{}", class.as_str());
-    }
-    let readiness = AuthorityReadiness::new();
-    assert!(readiness.failures().is_empty());
-    readiness.count_failure(CatalogConnectionFailure::RunChanged);
-    readiness.count_failure(CatalogConnectionFailure::RunChanged);
-    readiness.count_failure(CatalogConnectionFailure::Timeout);
-    assert_eq!(
-        readiness.failures(),
-        BTreeMap::from([("run_changed", 2), ("timeout", 1)])
-    );
 }

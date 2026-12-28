@@ -129,7 +129,8 @@ PROVIDER_SRC = PROVIDER / "src" / "provider.rs"
 METADATA = CRATE / "src" / "metadata.rs"
 RELAY = REPO / "crates" / "tunnel-relay"
 RELAY_FS = RELAY / "src" / "http" / "fs.rs"
-RELAY_ACTOR = RELAY / "src" / "actor.rs"
+RELAY_ACTOR_INBOUND = RELAY / "src" / "actor" / "inbound.rs"
+RELAY_ACTOR_TEARDOWN = RELAY / "src" / "actor" / "teardown.rs"
 CLIENT = REPO / "crates" / "tunnel-exit-node"
 CLIENT_FS = CLIENT / "src" / "fs_export.rs"
 
@@ -2090,7 +2091,7 @@ GATE4_CASES: list[tuple[str, list[Edit]]] = [
         "publish the authorization reset before cancelling the consumer",
         [
             (
-                RELAY_ACTOR,
+                RELAY_ACTOR_INBOUND,
                 """            let reset_reason = match reason {
                 "authorization expired" | "authorization changed" | "grant unavailable" => {
                     Some(tunnel_protocol::reset_reason::AUTHORIZATION_EXPIRED)
@@ -2128,7 +2129,7 @@ GATE4_CASES: list[tuple[str, list[Edit]]] = [
         "publish a reset only for an invalidation, never for an unavailable authority",
         [
             (
-                RELAY_ACTOR,
+                RELAY_ACTOR_INBOUND,
                 """                "authorization stale" => Some(tunnel_protocol::reset_reason::AUTHORIZATION_STALE),
                 _ => None,
             };
@@ -2144,7 +2145,7 @@ GATE4_CASES: list[tuple[str, list[Edit]]] = [
         "return the bytes the invalidation discarded to the session budget",
         [
             (
-                RELAY_ACTOR,
+                RELAY_ACTOR_INBOUND,
                 "            release_m2_bytes(&session.queue_budget, stream, discarded);",
                 "            let _ = discarded;",
             )
@@ -2161,7 +2162,7 @@ GATE4_CASES: list[tuple[str, list[Edit]]] = [
         "publish the device-gone cause when the data socket is the half that went first",
         [
             (
-                RELAY_ACTOR,
+                RELAY_ACTOR_TEARDOWN,
                 """        let terminal_cause = (reason == CONTROL_CLOSED_REASON
             || (reason == REVERSE_CHANNEL_UNAVAILABLE_REASON && data_carrier_closed))
             .then_some(StreamTeardownCause::DeviceGone);""",
@@ -2181,7 +2182,7 @@ GATE4_CASES: list[tuple[str, list[Edit]]] = [
         "publish it only for a carrier that is gone, never for a queue that refused",
         [
             (
-                RELAY_ACTOR,
+                RELAY_ACTOR_TEARDOWN,
                 """            || (reason == REVERSE_CHANNEL_UNAVAILABLE_REASON && data_carrier_closed))""",
                 """            || reason == REVERSE_CHANNEL_UNAVAILABLE_REASON)""",
             )
@@ -2195,7 +2196,7 @@ GATE4_CASES: list[tuple[str, list[Edit]]] = [
         "keep a dead carrier from naming the device under every other reason",
         [
             (
-                RELAY_ACTOR,
+                RELAY_ACTOR_TEARDOWN,
                 """            || (reason == REVERSE_CHANNEL_UNAVAILABLE_REASON && data_carrier_closed))""",
                 """            || data_carrier_closed)""",
             )

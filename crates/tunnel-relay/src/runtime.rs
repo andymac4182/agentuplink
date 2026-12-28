@@ -7,7 +7,7 @@
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{sync::OnceLock, time::Instant};
+use std::time::Instant;
 use tunnel_protocol::rotation::{RecoveryReason, RotationPhase};
 use tunnel_protocol::rotation_control::RotationAttemptIdentity;
 
@@ -763,26 +763,12 @@ pub(crate) fn protocol_rotation_config_ms(
         .map_err(|_| "invalid rotation policy")
 }
 
-/// Process-local monotonic origin shared by actor and membership diagnostics.
-/// A deadline sampled by the membership runtime and a terminal event emitted
-/// by the actor can therefore be compared without converting wall-clock time
-/// in a harness.
-static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
-
 pub(crate) fn monotonic_millis() -> u64 {
-    MONOTONIC_ORIGIN
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64
+    tunnel_cluster_runtime::monotonic_millis()
 }
 
 pub(crate) fn monotonic_millis_at(instant: Instant) -> u64 {
-    let origin = *MONOTONIC_ORIGIN.get_or_init(Instant::now);
-    instant
-        .saturating_duration_since(origin)
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64
+    tunnel_cluster_runtime::monotonic_millis_at(instant)
 }
 
 /// Keep the digest implementation centralized for callers that need to bind

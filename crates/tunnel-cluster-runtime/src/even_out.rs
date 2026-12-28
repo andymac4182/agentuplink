@@ -16,15 +16,15 @@
 
 use std::time::{Duration, Instant};
 
-use axum::http::HeaderValue;
+use http::HeaderValue;
 
 use crate::PeerRouteTarget;
 
 /// The header of the health answer between relays that carries a [`RelayLoad`].
-pub(crate) const LOAD_HEADER: &str = "x-agent-tunnel-relay-load";
+pub const LOAD_HEADER: &str = "x-agent-tunnel-relay-load";
 
 /// How often the relay looks, and lets some go.
-pub(crate) const LOOK: Duration = Duration::from_secs(1);
+pub const LOOK: Duration = Duration::from_secs(1);
 
 /// How long every relay must have been ready before any lets exits go.
 const SETTLED: Duration = Duration::from_secs(30);
@@ -34,27 +34,29 @@ const FRESH: Duration = Duration::from_secs(12);
 
 /// How long an exit has been here at least before it is let go, so none is
 /// sent around again and again.
-pub(crate) const STAYED: Duration = Duration::from_secs(60);
+pub const STAYED: Duration = Duration::from_secs(60);
 
 /// How long a relay waits after it found that its exits only come back to it.
 const PAUSE: Duration = Duration::from_secs(3_600);
 
 /// What a relay says about itself.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct RelayLoad {
+pub struct RelayLoad {
     /// How many exits it holds.
-    pub(crate) held: u32,
+    pub held: u32,
     /// For how many seconds it has been ready.
-    pub(crate) ready_for: u32,
+    pub ready_for: u32,
 }
 
 impl RelayLoad {
-    pub(crate) fn header(self) -> HeaderValue {
+    #[must_use]
+    pub fn header(self) -> HeaderValue {
         let text = format!("{} {}", self.held, self.ready_for);
         HeaderValue::from_str(&text).unwrap_or(HeaderValue::from_static(""))
     }
 
-    pub(crate) fn from_header(value: &HeaderValue) -> Option<Self> {
+    #[must_use]
+    pub fn from_header(value: &HeaderValue) -> Option<Self> {
         let (held, ready_for) = value.to_str().ok()?.split_once(' ')?;
         let number = |text: &str| {
             let digits =
@@ -70,35 +72,37 @@ impl RelayLoad {
 
 /// One load and the time it was observed. The route proof owns this
 /// sample, so it cannot outlive the corresponding signed route.
-pub(crate) type LoadSample = (RelayLoad, Instant);
+pub type LoadSample = (RelayLoad, Instant);
 
 /// Only a fresh count from a settled peer can continue a release round.
-pub(crate) fn usable((load, at): LoadSample, now: Instant) -> bool {
+#[must_use]
+pub fn usable((load, at): LoadSample, now: Instant) -> bool {
     now.saturating_duration_since(at) <= FRESH && u64::from(load.ready_for) >= SETTLED.as_secs()
 }
 
 /// The actor calls this immediately before releasing each idle exit.
-pub(crate) type ReleaseCheck = Box<dyn Fn() -> bool + Send + Sync>;
+pub type ReleaseCheck = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// Limit a queued decision using the actor's live count, including exits
 /// that have disconnected on their own since the last poll.
-pub(crate) fn release_count(held: usize, most: usize, keep: usize) -> usize {
+#[must_use]
+pub fn release_count(held: usize, most: usize, keep: usize) -> usize {
     most.min(held.saturating_sub(keep))
 }
 
 /// Each count belongs to one route in this exact signed target set.
 #[derive(Default)]
-pub(crate) struct PeerLoads {
+pub struct PeerLoads {
     /// Changes when this relay loses readiness, even between two polls.
-    pub(crate) ready_period: u64,
+    pub ready_period: u64,
     /// Changes if a peer's count disappeared and returned between ticks.
-    pub(crate) generation: u64,
-    pub(crate) targets: Vec<PeerRouteTarget>,
-    pub(crate) samples: Vec<Option<LoadSample>>,
+    pub generation: u64,
+    pub targets: Vec<PeerRouteTarget>,
+    pub samples: Vec<Option<LoadSample>>,
 }
 
 /// One relay's share in it.
-pub(crate) struct EvenOut {
+pub struct EvenOut {
     per_second: u32,
     /// Since when this relay has been ready without a break.
     ready_since: Option<Instant>,
@@ -123,7 +127,7 @@ struct Round {
 }
 
 impl EvenOut {
-    pub(crate) fn new(per_second: u32) -> Self {
+    pub fn new(per_second: u32) -> Self {
         Self {
             per_second,
             ready_since: None,
@@ -140,7 +144,7 @@ impl EvenOut {
 
     /// A change in the number or identity of peers invalidates the old
     /// average. Wait for every current peer to answer after the change.
-    pub(crate) fn may_go_for(&mut self, now: Instant, ready: bool, peers: &PeerLoads) -> u32 {
+    pub fn may_go_for(&mut self, now: Instant, ready: bool, peers: &PeerLoads) -> u32 {
         // Losing a count always invalidates the budget. Only an actual
         // readiness interruption restarts this relay's settling interval.
         if self.ready_period != peers.ready_period {
@@ -260,12 +264,12 @@ impl EvenOut {
     }
 
     /// Keep this share even if some exits leave on their own between polls.
-    pub(crate) fn keep(&self) -> usize {
+    pub fn keep(&self) -> usize {
         self.held.saturating_sub(self.budget) as usize
     }
 
     /// `gone` went, and this relay holds `held` now.
-    pub(crate) fn went(&mut self, held: usize, gone: usize) {
+    pub fn went(&mut self, held: usize, gone: usize) {
         let gone = u32::try_from(gone).unwrap_or(u32::MAX);
         let keep = self.held.saturating_sub(self.budget);
         self.held = u32::try_from(held).unwrap_or(u32::MAX);
@@ -279,7 +283,7 @@ impl EvenOut {
     }
 
     /// What this relay tells the others, or nothing while it is not ready.
-    pub(crate) fn load(&self, now: Instant) -> Option<RelayLoad> {
+    pub fn load(&self, now: Instant) -> Option<RelayLoad> {
         let ready_for = now.saturating_duration_since(self.ready_since?).as_secs();
         Some(RelayLoad {
             held: self.held,

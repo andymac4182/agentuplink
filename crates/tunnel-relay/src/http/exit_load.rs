@@ -49,33 +49,7 @@ const TRY_MORE: usize = 8;
 /// Never fewer entries than this before a walk over all of them.
 const SWEEP: usize = 256;
 
-/// What an owner says of its exit on an answer to another relay.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Told {
-    pub(crate) unanswered: u32,
-    pub(crate) open: u32,
-}
-
-impl Told {
-    /// Two plain numbers, or nothing.
-    pub(crate) fn read(value: &str) -> Option<Self> {
-        let number = |text: &str| {
-            let plain = !text.is_empty() && text.bytes().all(|it| it.is_ascii_digit());
-            plain.then(|| text.parse().ok()).flatten()
-        };
-        let (unanswered, open) = value.split_once(',')?;
-        Some(Self {
-            unanswered: number(unanswered)?,
-            open: number(open)?,
-        })
-    }
-}
-
-impl std::fmt::Display for Told {
-    fn fmt(&self, to: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(to, "{},{}", self.unanswered, self.open)
-    }
-}
+pub(crate) use tunnel_cluster_runtime::Told;
 
 /// One service at one exit. A service that is slow or fails says nothing of
 /// the exit's others.

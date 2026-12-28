@@ -10,7 +10,7 @@
 #![deny(unsafe_code)]
 
 mod actor;
-mod authority_readiness;
+pub(crate) use tunnel_cluster_runtime::authority_readiness;
 mod body_zstd;
 pub mod build_identity;
 mod busy;
@@ -22,36 +22,41 @@ mod config;
 mod consumer_framing;
 mod consumer_write_diagnostics;
 pub mod device_credentials;
-mod even_out;
-mod file_identity;
+pub(crate) use tunnel_cluster_runtime::even_out;
 mod health;
 mod http;
 pub mod http_forward_diagnostics;
-pub mod membership_runtime;
-pub mod membership_version_state;
+pub use tunnel_cluster_runtime::membership_runtime;
+pub use tunnel_cluster_runtime::membership_version_state;
 mod metrics;
-pub mod node_fence;
-mod owner_task;
-pub mod ownership_surrender;
-mod peer_consumer_transport_diagnostics;
-pub mod peer_fault_diagnostics;
-pub mod peer_rekey;
-pub mod peer_runtime;
-mod peer_transport_diagnostics;
+pub use tunnel_cluster_runtime::node_fence;
+pub use tunnel_cluster_runtime::ownership_surrender;
+pub(crate) use tunnel_cluster_runtime::peer_consumer_transport_diagnostics;
+pub use tunnel_cluster_runtime::peer_fault_diagnostics;
+pub use tunnel_cluster_runtime::peer_rekey;
+pub use tunnel_cluster_runtime::peer_runtime;
+pub(crate) use tunnel_cluster_runtime::peer_transport_diagnostics;
 pub mod provisioning;
 #[cfg(feature = "public")]
 pub mod public;
-pub mod recovery;
-pub mod redis_connection;
+pub use tunnel_cluster_runtime::recovery;
+pub use tunnel_cluster_runtime::redis_connection;
 pub mod redis_transport;
-pub mod relay_beacon;
+pub use tunnel_cluster_runtime::relay_beacon;
 mod round_trip;
-pub mod routing;
+pub use tunnel_cluster_runtime::routing;
 mod runtime;
 mod silence;
 pub mod startup;
 pub mod threads;
 mod wire;
+
+#[cfg(test)]
+mod authority_readiness_tests;
+#[cfg(test)]
+mod node_fence_tests;
+#[cfg(test)]
+mod peer_runtime_probe_tests;
 
 /// Whether these calls come from the public addresses of this relay or of
 /// another one, where one catalog user stands for all clients of a tenant.

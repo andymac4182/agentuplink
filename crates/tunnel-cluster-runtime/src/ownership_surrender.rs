@@ -36,15 +36,31 @@
 //!
 //! [`OWN_KEY_SURRENDER_CONFIRMATIONS`]: crate::membership_runtime::OWN_KEY_SURRENDER_CONFIRMATIONS
 
-use std::{sync::Arc, time::Duration};
+use std::{fmt, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    RelayError,
-    actor::RelayHandle,
-    membership_runtime::{MembershipRuntime, OwnershipSurrenderCause},
-};
+use crate::membership_runtime::{MembershipRuntime, OwnershipSurrenderCause};
+
+/// Re-evaluation callback executed inside the owning relay actor right before
+/// it closes owned sessions for an ownership surrender.
+pub type OwnershipSurrenderCheck = Box<dyn FnOnce() -> Option<OwnershipSurrenderCause> + Send>;
+
+/// Future returned by [`OwnershipSurrenderTarget::surrender_ownership`].
+pub type OwnershipSurrenderFuture<'a, E> =
+    Pin<Box<dyn Future<Output = Result<Option<(OwnershipSurrenderCause, usize)>, E>> + Send + 'a>>;
+
+/// Minimal relay-actor seam driven by the ownership-surrender watcher.
+pub trait OwnershipSurrenderTarget: Send + Sync {
+    type Error: fmt::Debug;
+
+    fn surrender_ownership<'a>(
+        &'a self,
+        recheck: OwnershipSurrenderCheck,
+    ) -> OwnershipSurrenderFuture<'a, Self::Error>;
+
+    fn is_shutdown_error(error: &Self::Error) -> bool;
+}
 
 /// How often the watcher reads the retained surrender condition. It reads
 /// only in-process state, never Redis. With the 1..=5 s reconcile interval
@@ -56,10 +72,10 @@ pub const OWNERSHIP_SURRENDER_POLL: Duration = Duration::from_secs(1);
 /// Surrender once if a surrender cause holds now, re-checked inside the
 /// actor. Returns the cause and the number of sessions closed, or `None`
 /// when no cause holds (either here or at the actor's re-check).
-pub async fn surrender_if_required(
+pub async fn surrender_if_required<T: OwnershipSurrenderTarget>(
     membership: &Arc<MembershipRuntime>,
-    relay: &RelayHandle,
-) -> Result<Option<(OwnershipSurrenderCause, usize)>, RelayError> {
+    relay: &T,
+) -> Result<Option<(OwnershipSurrenderCause, usize)>, T::Error> {
     // A cheap pre-check keeps an entitled relay from queuing a command every
     // poll; the authoritative check is the one the actor runs.
     if membership.ownership_surrender_cause().is_none() {
@@ -73,9 +89,9 @@ pub async fn surrender_if_required(
 
 /// Poll the surrender condition until `shutdown` is cancelled or the relay
 /// actor has stopped.
-pub async fn ownership_surrender_loop(
+pub async fn ownership_surrender_loop<T: OwnershipSurrenderTarget>(
     membership: Arc<MembershipRuntime>,
-    relay: RelayHandle,
+    relay: T,
     poll: Duration,
     shutdown: CancellationToken,
 ) {
@@ -87,7 +103,7 @@ pub async fn ownership_surrender_loop(
             _ = ticker.tick() => {
                 match surrender_if_required(&membership, &relay).await {
                     Ok(_) => {}
-                    Err(RelayError::Shutdown) => break,
+                    Err(ref error) if T::is_shutdown_error(error) => break,
                     Err(error) => {
                         tracing::warn!(?error, "ownership surrender failed");
                     }

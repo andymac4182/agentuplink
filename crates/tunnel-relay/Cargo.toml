@@ -44,6 +44,7 @@ uuid = { version = "1.29.3", features = ["v4", "serde"] }
 tunnel-core.workspace = true
 tunnel-catalog = { path = "../tunnel-catalog" }
 tunnel-cluster = { path = "../tunnel-cluster" }
+tunnel-cluster-runtime = { path = "../tunnel-cluster-runtime" }
 tunnel-connect = { path = "../tunnel-connect" }
 tunnel-connector = { path = "../tunnel-connector" }
 tunnel-http-bridge = { path = "../tunnel-http-bridge" }
@@ -74,7 +75,7 @@ tls-refusal-diagnostics = ["tunnel-transport/tls-refusal-diagnostics"]
 compact-quic-events = ["tunnel-masque/compact-quic-events"]
 # Keep one-use data tickets on the owner. Redis still decides admission.
 relay-local-tickets = []
-rolling-update = ["tunnel-cluster/rolling-update"]
+rolling-update = ["tunnel-cluster/rolling-update", "tunnel-cluster-runtime/rolling-update"]
 # Trial for authenticated HTTP/2 device connections on a listener that makes room.
 h2-release-router = ["tunnel-transport/h2-release-router"]
 # Opt-in global allocators for idle RSS trials. Default remains the system allocator.
@@ -90,7 +91,7 @@ t3-connect = ["public", "dep:t3-connect"]
 # publication that the harness gate uses to sample what is true at the marker
 # (`src/relay_beacon.rs`).  Enabled only by `tunnel-test-harness`; never by a
 # shipped build, which builds `-p tunnel-relay` (or the addon) on its own.
-test-hooks = []
+test-hooks = ["tunnel-cluster-runtime/test-hooks"]
 # Minutes in place of hours and days, for `accept.mjs limits` alone
 # (docs/t3-connect-acceptance.md).
 # A build without debug assertions refuses it.
@@ -113,6 +114,7 @@ winapi-util = "0.1.11"
 
 [dev-dependencies]
 async-trait = "0.1.92"
+tunnel-cluster-runtime = { path = "../tunnel-cluster-runtime", features = ["test-support"] }
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
 http-body-util = "0.1.5"

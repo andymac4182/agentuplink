@@ -197,7 +197,7 @@ impl fmt::Display for RedisConnectionError {
 impl RedisConnectionError {
     /// The bounded `stage=... [lane=N/M] class=...` detail of a catalog
     /// connection failure, for callers that keep their own message prefix.
-    pub(crate) fn stage_detail(&self) -> Option<StageDetail> {
+    pub fn stage_detail(&self) -> Option<StageDetail> {
         match *self {
             Self::CatalogConnectionFailed {
                 stage,
@@ -214,7 +214,7 @@ impl RedisConnectionError {
 }
 
 /// Displays as `stage=... [lane=N/M] class=...`, fixed words only.
-pub(crate) struct StageDetail {
+pub struct StageDetail {
     stage: RedisConnectionStage,
     lane: Option<CatalogConnectionLane>,
     failure: CatalogConnectionFailure,
@@ -265,7 +265,7 @@ impl From<CatalogConnectionStage> for RedisConnectionStage {
 }
 
 /// Keep the catalog's stage, lane and failure class; never its source text.
-pub(crate) fn map_catalog_connection_error(error: &CatalogConnectionError) -> RedisConnectionError {
+pub fn map_catalog_connection_error(error: &CatalogConnectionError) -> RedisConnectionError {
     RedisConnectionError::CatalogConnectionFailed {
         stage: error.stage().into(),
         lane: error.lane(),
@@ -489,7 +489,7 @@ fn reject_insecure_tls_url(redis_url: &str) -> Result<(), RedisConnectionError> 
 
 // Also used for checkpoint client material; that boundary maps these internal
 // field-labelled failures to its own payload-free authority error.
-pub(crate) fn read_material(
+pub fn read_material(
     path: &Path,
     kind: RedisTlsMaterialKind,
     private: bool,

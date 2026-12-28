@@ -1084,7 +1084,8 @@ HARNESS_CASES: list[Case] = [
 #: Separate from the other suites because it names a different package, for
 #: the same M3-19 reason as `m0c03-classifier`.
 RELAY = REPO / "crates" / "tunnel-relay"
-RECOVERY = RELAY / "src" / "recovery.rs"
+CLUSTER_RUNTIME = REPO / "crates" / "tunnel-cluster-runtime"
+RECOVERY = CLUSTER_RUNTIME / "src" / "recovery.rs"
 
 RELAY_RECOVERY_TEST = [
     "cargo",

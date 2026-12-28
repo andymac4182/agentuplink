@@ -81,7 +81,9 @@ async fn a_request_that_finds_every_link_full_leaves_the_route_reachable() {
     let runtime = &fixture.client_runtime;
     let mut held = Vec::new();
     let full = loop {
-        let connection = runtime.client.connect_for_request(fixture.destination());
+        let connection = runtime
+            .client_for_test()
+            .connect_for_request(fixture.destination());
         match connection.await {
             Ok(connection) => {
                 let stream = connection.open(H3Fixture::customer_request()).await;
@@ -125,7 +127,10 @@ async fn one_link_does_not_speak_for_the_others() {
     let readiness = &fixture.client_readiness;
     let mut held = Vec::new();
     for _ in 0..3 {
-        let first = runtime.client.connect(fixture.destination()).await;
+        let first = runtime
+            .client_for_test()
+            .connect(fixture.destination())
+            .await;
         let first = first.expect("link");
         let stream = first.open(H3Fixture::customer_request());
         held.push(stream.await.expect("a stream of the first link"));
@@ -150,12 +155,15 @@ async fn one_link_does_not_speak_for_the_others() {
         .record_probe(&fixture.target, reachable)
         .await
         .expect("probe");
-    let hook = second.route_hook.clone().expect("a hook");
-    hook.observe(&silent).await;
+    let hook = second.route_hook_for_test().expect("a hook");
+    hook.observe_for_test(&silent).await;
     assert_eq!(state(), PeerProbeState::Reachable);
-    let first = runtime.client.connect(fixture.destination()).await;
+    let first = runtime
+        .client_for_test()
+        .connect(fixture.destination())
+        .await;
     first.expect("link").shutdown().await.expect("closed");
-    hook.observe(&silent).await;
+    hook.observe_for_test(&silent).await;
     assert_eq!(state(), PeerProbeState::Unreachable);
     drop((held, second));
     fixture.shutdown().await;
@@ -312,11 +320,7 @@ fn within(
     bindings: Arc<dyn PeerBindingProvider>,
     total: &TotalBytes,
 ) -> PeerRuntime {
-    let mut runtime = PeerRuntime::clone(runtime);
-    runtime.bindings = bindings;
-    runtime.budgets = Arc::new(DestinationBudgets::new(LINKS, Some(total.clone())));
-    runtime.records = Some(total.clone());
-    runtime
+    runtime.with_test_budgets(bindings, LINKS, total.clone())
 }
 
 /// Two requests on two links, each with two chunks for a side that keeps what

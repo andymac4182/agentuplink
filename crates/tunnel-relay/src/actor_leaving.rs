@@ -403,7 +403,7 @@ mod tests {
     #[tokio::test]
     async fn even_out_rechecks_a_queued_release_after_withdrawal() {
         use crate::even_out::{LOOK, RelayLoad};
-        use crate::peer_runtime::peer_runtime_probe_tests::peer_route_parts;
+        use crate::peer_runtime_probe_tests::peer_route_parts;
 
         let key = SessionKey {
             tenant_id: Uuid::from_u128(1),

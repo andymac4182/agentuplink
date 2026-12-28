@@ -139,8 +139,8 @@ impl fmt::Debug for PeerRouteTarget {
 }
 
 impl PeerRouteTarget {
-    #[cfg(test)]
-    pub(crate) fn for_test(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(
         node_id: impl Into<String>,
         peer_endpoint: impl Into<String>,
         server_name: impl Into<String>,
@@ -191,8 +191,8 @@ impl PeerRouteTarget {
     }
 
     /// The same with another relay's name, for tests with one real peer.
-    #[cfg(test)]
-    pub(crate) fn named(mut self, node_id: &str) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn named(mut self, node_id: &str) -> Self {
         node_id.clone_into(&mut self.node_id);
         self
     }
@@ -1186,7 +1186,7 @@ const WAY_LOST_LATELY: Duration = Duration::from_secs(12);
 
 /// What this relay knows of the way to a peer that it refuses requests for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum WayTo {
+pub enum WayTo {
     /// Nothing speaks against another try.
     Open,
     /// The peer answered a moment ago and may do so again.
@@ -1696,7 +1696,7 @@ impl PeerReadiness {
 
     /// Publish the optional load with the route evidence, behind the same
     /// revision, pin and withdrawal checks. A discarded probe changes neither.
-    pub(crate) async fn record_probe_with_load_at(
+    pub async fn record_probe_with_load_at(
         &self,
         revision: PeerReadinessRevision,
         target: &PeerRouteTarget,
@@ -1875,7 +1875,7 @@ impl PeerReadiness {
 
     /// The routes whose last probe or request failed, with the revision to
     /// record what a new probe of them finds.
-    pub(crate) fn lost_routes(&self) -> (PeerReadinessRevision, Vec<PeerRouteTarget>) {
+    pub fn lost_routes(&self) -> (PeerReadinessRevision, Vec<PeerRouteTarget>) {
         let table = self.current_table();
         let lost = table.routes.values().filter(|route| {
             matches!(
@@ -1890,13 +1890,13 @@ impl PeerReadiness {
     }
 
     /// Tells of every published change to the routes.
-    pub(crate) fn route_changes(&self) -> watch::Receiver<impl Sized + use<>> {
+    pub fn route_changes(&self) -> watch::Receiver<impl Sized + use<>> {
         self.shared.table.subscribe()
     }
 
     /// Whether this relay serves and a peer that it misses answered a moment
     /// ago.
-    pub(crate) fn lost_a_way_lately(&self) -> bool {
+    pub fn lost_a_way_lately(&self) -> bool {
         let Some((PeerListenerState::Bound, table)) = self.admission_sample() else {
             return false;
         };
@@ -1908,7 +1908,7 @@ impl PeerReadiness {
     }
 
     /// The way to `node_id`, for a request that was refused for want of one.
-    pub(crate) fn way_to(&self, node_id: &str) -> WayTo {
+    pub fn way_to(&self, node_id: &str) -> WayTo {
         let table = self.current_table();
         table
             .routes
@@ -2185,7 +2185,7 @@ impl PeerReadiness {
     }
 
     /// Arm interruption tracking only for a relay sampling its load.
-    pub(super) fn ready_period(&self) -> u64 {
+    pub fn ready_period(&self) -> u64 {
         let period = &self.shared.withdrawals.ready_period;
         match period.load(SeqCst) {
             0 => period.fetch_max(1, SeqCst).max(1),
@@ -2193,13 +2193,13 @@ impl PeerReadiness {
         }
     }
 
-    pub(crate) fn interrupt_settling(&self) {
+    pub fn interrupt_settling(&self) {
         self.shared.withdrawals.interrupt_settling();
     }
 
     /// One snapshot for the entire decision. Missing, changed or withdrawn
     /// routes withhold their loads, including those tolerated for admission.
-    pub(crate) fn peer_loads(&self, targets: Vec<PeerRouteTarget>) -> PeerLoads {
+    pub fn peer_loads(&self, targets: Vec<PeerRouteTarget>) -> PeerLoads {
         let ready_period = self.ready_period();
         let table = self.current_table();
         let samples = targets
@@ -2216,7 +2216,7 @@ impl PeerReadiness {
 
     /// Check an earlier observation at the point of release. Include
     /// withdrawals still waiting for the route-table owner to fold them in.
-    pub(crate) fn confirms_loads(&self, expected: &PeerLoads) -> bool {
+    pub fn confirms_loads(&self, expected: &PeerLoads) -> bool {
         let Some((listener, table)) = self.admission_sample() else {
             return false;
         };

@@ -368,7 +368,7 @@ async fn even_out_follows_readyz_through_clock_and_fence_interruptions() {
     use crate::{
         even_out::{EvenOut, LOOK, RelayLoad},
         node_fence::{NodeFence, NodeFenceEvidence},
-        peer_runtime::peer_runtime_probe_tests::peer_route_parts,
+        peer_runtime_probe_tests::peer_route_parts,
     };
     use std::time::Instant;
 

@@ -25,14 +25,10 @@ use std::{
 #[path = "peer_readiness.rs"]
 pub mod peer_readiness;
 
-#[cfg(test)]
-#[path = "peer_runtime_probe_tests.rs"]
-pub(crate) mod peer_runtime_probe_tests;
-
-use axum::http::{Request, Response, StatusCode};
 use bytes::Bytes;
 use chrono::{DateTime, TimeZone, Utc};
 use futures_util::stream::{self, StreamExt};
+use http::{Request, Response, StatusCode};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     time::{Instant as TokioInstant, timeout_at},
@@ -63,17 +59,13 @@ use self::peer_readiness::{
     PeerListenerState, PeerProbeState, PeerReadiness, PeerReadinessError, PeerReadinessRevision,
     PeerRouteTarget, ProbeFailure, RETURNED_PEER_PROBE_TIMEOUT, RouteRefusal, WayTo,
 };
-use crate::actor::{HttpDispatch, HttpOpening};
-use crate::http::exit_load::Told;
+use crate::barrier::{PeerAdmissionBarrier, PeerAdmissionScope};
+use crate::clock::{Custody, HttpDispatch, HttpOpening, LocalReadinessCheck, Told};
+use crate::even_out::{LOAD_HEADER, LOOK, LoadSample, PeerLoads, RelayLoad, ReleaseCheck};
+use crate::membership_runtime::{PeerAdmissionCancellation, peer_admission_lost};
 use crate::owner_task::OwnerTask;
 use crate::relay_beacon::{PeerBeaconObservation, RelayLiveness};
-use crate::{
-    actor::Custody,
-    even_out::{LOAD_HEADER, LOOK, LoadSample, PeerLoads, RelayLoad, ReleaseCheck},
-    http::{PeerAdmissionBarrier, PeerAdmissionScope},
-    membership_runtime::PeerAdmissionCancellation,
-    routing::{OwnerRoute, OwnerRouter, OwnerRoutingError, OwnerScope},
-};
+use crate::routing::{OwnerRoute, OwnerRouter, OwnerRoutingError, OwnerScope};
 
 impl PeerBindingProvider for crate::MembershipRuntime {
     fn binding<'a>(
@@ -170,14 +162,14 @@ const PEER_RETRY_AFTER_MS_HEADER: &str = "x-agent-tunnel-retry-after-ms";
 /// On a forwarded HTTP request: the ingress can handle BODY_ZSTD records.
 /// On the owner's answer: this stream uses them. An older relay ignores it,
 /// so the stream then stays plain.
-pub(crate) const PEER_BODY_ZSTD_HEADER: &str = "x-agent-tunnel-body-zstd";
+pub const PEER_BODY_ZSTD_HEADER: &str = "x-agent-tunnel-body-zstd";
 const PEER_BODY_ZSTD_V1: &str = "v1";
 /// On the owner's acceptance of a forwarded HTTP request: the calls that its
 /// exit has not answered yet and all that it runs, whichever relay they came
 /// through, as `unanswered,open`. A hint for the choice of an exit in a
 /// group, which an older relay ignores. It ends here: only
 /// [`PeerExchangeRecv::accept_response`] reads it, and takes it off.
-pub(crate) const PEER_EXIT_LOAD_HEADER: &str = "x-agent-tunnel-exit-load";
+pub const PEER_EXIT_LOAD_HEADER: &str = "x-agent-tunnel-exit-load";
 /// On a forwarded HTTP request: what the request will be, so that the owner
 /// can open it on an exit's offer without waiting for the head
 /// ([`HttpOpening::peer_value`]). It grants nothing. An older relay ignores
@@ -187,18 +179,18 @@ const PEER_HTTP_OPENING_HEADER: &str = "x-agent-tunnel-http-opening";
 /// the owner may tell it that (task row WAIT-05).
 const PEER_HTTP_REOPEN_HEADER: &str = "x-agent-tunnel-http-reopen";
 const PEER_HTTP_REOPEN_V1: &str = "v1";
-pub(crate) const OWNER_NOT_READY_RETRY_AFTER_MS: u64 = 250;
+pub const OWNER_NOT_READY_RETRY_AFTER_MS: u64 = 250;
 /// Retry hint for a request whose owner relay is excused as absent
 /// (E1-14).  One route refresh interval: the soonest a returned peer can be
 /// probed, and about when a dead owner's lease lets a successor claim.
-pub(crate) const ABSENT_PEER_RETRY_AFTER_MS: u64 = 5_000;
-pub(crate) const STREAM_LIMIT_RETRY_AFTER_MS: u64 = 250;
+pub const ABSENT_PEER_RETRY_AFTER_MS: u64 = 5_000;
+pub const STREAM_LIMIT_RETRY_AFTER_MS: u64 = 250;
 const MAX_OWNER_NOT_READY_RETRY_AFTER_MS: u64 = 5_000;
 const MAX_STREAM_LIMIT_RETRY_AFTER_MS: u64 = 5_000;
 const CONSUMER_RECORD_PREFIX_LEN: usize = 4;
 const MAX_ECHO_CANARY_BYTES: usize = 256;
-const MAX_CONSUMER_UNARY_BODY: usize = crate::wire::MAX_BODY_BYTES;
-const MAX_CONSUMER_RESPONSE_BODY: usize = crate::wire::MAX_BODY_BYTES + MAX_ECHO_CANARY_BYTES;
+const MAX_CONSUMER_UNARY_BODY: usize = crate::clock::MAX_BODY_BYTES;
+const MAX_CONSUMER_RESPONSE_BODY: usize = crate::clock::MAX_BODY_BYTES + MAX_ECHO_CANARY_BYTES;
 const MAX_CONSUMER_RESPONSE_RECORD: usize = CONSUMER_RECORD_PREFIX_LEN + MAX_CONSUMER_RESPONSE_BODY;
 
 /// The maximum body record used for the initial envelope.
@@ -361,7 +353,7 @@ where
         let runtime = Arc::clone(&self.runtime);
         let handler = Arc::clone(&self.handler);
         Box::pin(async move {
-            if request.method() == axum::http::Method::GET && request.uri().path() == HEALTH_PATH {
+            if request.method() == http::Method::GET && request.uri().path() == HEALTH_PATH {
                 runtime
                     .accept_probe(identity, request, stream)
                     .await
@@ -911,7 +903,7 @@ pub struct PeerRuntime {
     load: watch::Sender<Option<(LoadSample, u64)>>,
     /// Shared with the probe listener even if it cloned this runtime
     /// before public readiness was configured.
-    load_checks: Arc<OnceLock<crate::health::ReadinessChecks>>,
+    load_checks: Arc<OnceLock<Arc<dyn LocalReadinessCheck>>>,
 }
 
 /// Only a successful, authenticated probe ending at empty EOF can
@@ -937,7 +929,7 @@ const DESTINATION_BUDGET_COMMANDS: usize = 64;
 
 /// Whose requests share a record budget.
 #[derive(Clone, Eq, Hash, PartialEq)]
-enum BudgetOf {
+pub enum BudgetOf {
     /// The one link to this destination, and the one that replaces it.
     Destination(PeerDestination),
     /// One of several links ([`PeerConnectionHandle::incarnation`]).  The
@@ -957,7 +949,7 @@ struct BudgetCheckout {
 /// The bounded table of record budgets.  One task owns the
 /// table, so each checkout (evict when full, then find or create) is applied
 /// whole; clones of the runtime share the task.
-struct DestinationBudgets {
+pub struct DestinationBudgets {
     owner: OwnerTask<BudgetCheckout>,
     /// As many as the transport keeps connections for.  Links that drain and
     /// records that outlive their link need entries too, so there may be twice
@@ -967,13 +959,13 @@ struct DestinationBudgets {
     total: Option<TotalBytes>,
 }
 
-pub(crate) fn names(carriers: &[tunnel_transport::PeerCarrier]) -> String {
+pub fn names(carriers: &[tunnel_transport::PeerCarrier]) -> String {
     let names: Vec<_> = carriers.iter().map(|carrier| carrier.as_str()).collect();
     names.join(",")
 }
 
 impl DestinationBudgets {
-    const fn new(most: usize, total: Option<TotalBytes>) -> Self {
+    pub const fn new(most: usize, total: Option<TotalBytes>) -> Self {
         Self {
             owner: OwnerTask::new(),
             most,
@@ -1005,7 +997,7 @@ impl DestinationBudgets {
 
     /// The budget that the requests of `of` share.  A table whose task is gone
     /// (the runtime is shutting down) refuses the open.
-    async fn checkout(&self, of: BudgetOf) -> Result<ConnectionBudget, PeerRuntimeError> {
+    pub async fn checkout(&self, of: BudgetOf) -> Result<ConnectionBudget, PeerRuntimeError> {
         let (most, total) = (self.most, self.total.clone());
         self.owner
             .request(
@@ -1250,7 +1242,7 @@ fn stream_limit_retry_after(response: &Response<()>) -> Option<u64> {
 /// that refuses the probe by finishing the stream without response headers.
 /// Neither can produce an excuse by itself.  The running peer keeps its
 /// beacon, and the beacon must be absent on consecutive passes.
-fn probe_failure_may_be_absence(error: &PeerRuntimeError) -> bool {
+pub fn probe_failure_may_be_absence(error: &PeerRuntimeError) -> bool {
     matches!(
         error,
         PeerRuntimeError::Transport(
@@ -1308,7 +1300,7 @@ fn log_lost_route(target: &PeerRouteTarget, error: &(dyn Error + Sync)) {
 /// A relay that refuses unreachable peers their requests (M7-C225) would else
 /// refuse a busy one until the next probe.  A deadline that ends on an open
 /// link was spent waiting for a stream; a peer that is gone closes its link.
-fn says_nothing_of_peer(error: &PeerTransportError, connected: bool) -> bool {
+pub fn says_nothing_of_peer(error: &PeerTransportError, connected: bool) -> bool {
     match error {
         PeerTransportError::Capacity => true,
         PeerTransportError::Timeout => connected,
@@ -1334,7 +1326,7 @@ const DEPARTURE_LOOK_PAUSES: [Duration; 6] = [
 /// stopping one a last request lost its own readiness here, and refused all
 /// its callers until its next refresh pass, up to five seconds later plus
 /// that pass's probe.
-async fn withdraw_failed_route(
+pub async fn withdraw_failed_route(
     readiness: &Arc<PeerReadiness>,
     liveness: Option<&Arc<RelayLiveness>>,
     target: &PeerRouteTarget,
@@ -1403,7 +1395,7 @@ async fn look_for_departure(
 }
 
 /// An owner read by the caller, and when that read was started.
-pub(crate) type OwnerReadAt = (
+pub type OwnerReadAt = (
     tunnel_catalog::OwnerRead,
     crate::routing::AuthorityReadStart,
 );
@@ -1461,8 +1453,8 @@ impl PeerRuntime {
     }
 
     /// This runtime with a table of its peers, for a fixture made without one.
-    #[cfg(test)]
-    pub(crate) fn watching(&self, readiness: Arc<PeerReadiness>) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn watching(&self, readiness: Arc<PeerReadiness>) -> Self {
         Self {
             readiness: Some(readiness),
             ..self.clone()
@@ -1735,7 +1727,7 @@ impl PeerRuntime {
     }
 
     /// How many connections take new requests over each listed transport.
-    pub(crate) async fn connections_by_transport(&self) -> Vec<(&'static str, usize)> {
+    pub async fn connections_by_transport(&self) -> Vec<(&'static str, usize)> {
         let open = self.client.pool_stats().await.pooled_connections;
         let over = |carrier| {
             let mut count = 0;
@@ -1789,7 +1781,7 @@ impl PeerRuntime {
 
     /// Whether the owner that `route` names is a peer that does not answer,
     /// where such peers are tolerated.
-    pub(crate) fn misses(&self, route: &OwnerRoute) -> bool {
+    pub fn misses(&self, route: &OwnerRoute) -> bool {
         let OwnerRoute::Remote {
             peer: Some(binding),
             ..
@@ -2120,8 +2112,8 @@ impl PeerRuntime {
 
     /// Probe one route within `deadline`, returning the approved SPKI digest
     /// the peer proved.
-    #[cfg(test)]
-    async fn probe_route_with_deadline(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn probe_route_with_deadline(
         &self,
         target: &PeerRouteTarget,
         deadline: Duration,
@@ -2169,7 +2161,7 @@ impl PeerRuntime {
         // request dispatch, and the response path are exercised as one
         // bounded round trip.  The probe carries no application payload.
         let request = Request::builder()
-            .method(axum::http::Method::GET)
+            .method(http::Method::GET)
             .uri(format!("https://{}{HEALTH_PATH}", target.server_name()))
             .body(())
             .map_err(|_| PeerRuntimeError::Closed)?;
@@ -2209,7 +2201,26 @@ impl PeerRuntime {
         }
     }
 
-    async fn accept_probe(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn client_for_test(&self) -> &PeerClient {
+        &self.client
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_test_budgets(
+        &self,
+        bindings: Arc<dyn PeerBindingProvider>,
+        links: usize,
+        total: TotalBytes,
+    ) -> Self {
+        let mut runtime = Self::clone(self);
+        runtime.bindings = bindings;
+        runtime.budgets = Arc::new(DestinationBudgets::new(links, Some(total.clone())));
+        runtime.records = Some(total);
+        runtime
+    }
+
+    pub async fn accept_probe(
         &self,
         identity: TlsIdentity,
         request: Request<()>,
@@ -2254,7 +2265,7 @@ impl PeerRuntime {
                 "peer probe admission rejected".to_owned(),
             ));
         }
-        if request.method() != axum::http::Method::GET
+        if request.method() != http::Method::GET
             || request.uri().path() != HEALTH_PATH
             || request.uri().query().is_some()
         {
@@ -2305,9 +2316,8 @@ impl PeerRuntime {
         |identity: &TlsIdentity, request: &Request<()>| {
             identity.role().is_peer()
                 && request.uri().query().is_none()
-                && ((request.method() == axum::http::Method::GET
-                    && request.uri().path() == HEALTH_PATH)
-                    || (request.method() == axum::http::Method::POST
+                && ((request.method() == http::Method::GET && request.uri().path() == HEALTH_PATH)
+                    || (request.method() == http::Method::POST
                         && matches!(
                             request.uri().path(),
                             DEVICE_CONTROL_PATH
@@ -2344,7 +2354,7 @@ impl PeerRuntime {
     /// `known` is an owner that the caller has just read together with its
     /// grant.  It takes the place of the first resolution and counts as what
     /// it is, a read.
-    pub(crate) async fn locate<F>(
+    pub async fn locate<F>(
         &self,
         scope: OwnerScope,
         known: Option<OwnerReadAt>,
@@ -2394,29 +2404,29 @@ impl PeerRuntime {
     }
 
     /// This relay just refused a request because the session of `owner` ended.
-    pub(crate) async fn left(&self, owner: &tunnel_catalog::OwnerToken) {
+    pub async fn left(&self, owner: &tunnel_catalog::OwnerToken) {
         self.router.leave(owner).await;
     }
 
-    #[cfg(test)]
-    pub(crate) async fn invalidate_routes_for_test(&self, scope: OwnerScope) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn invalidate_routes_for_test(&self, scope: OwnerScope) {
         self.router.invalidate(scope).await;
     }
 
     /// See [`OwnerRouter::stall`].
-    #[cfg(test)]
-    pub(crate) async fn stall_routes(&self, full: bool) -> oneshot::Sender<()> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn stall_routes(&self, full: bool) -> oneshot::Sender<()> {
         self.router.stall(full).await
     }
 
     /// See [`OwnerRouter::whereabouts`].
-    pub(crate) async fn whereabouts(&self, scope: OwnerScope) -> crate::routing::Whereabouts {
+    pub async fn whereabouts(&self, scope: OwnerScope) -> crate::routing::Whereabouts {
         self.router.whereabouts(scope).await
     }
 
     /// A place among the requests that wait for a device on its way from one
     /// relay to another.  They hold no relay-wide permit meanwhile.
-    pub(crate) fn waiting_place(&self) -> Option<OwnedSemaphorePermit> {
+    pub fn waiting_place(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.waiting_places).try_acquire_owned().ok()
     }
 
@@ -2426,7 +2436,7 @@ impl PeerRuntime {
         self.leaving.store(true, Ordering::Release);
     }
 
-    pub(crate) fn track_load_readiness(&self, checks: crate::health::ReadinessChecks) {
+    pub fn track_load_readiness(&self, checks: Arc<dyn LocalReadinessCheck>) {
         self.load_checks.get_or_init(|| {
             if let Some(readiness) = &self.readiness {
                 checks.track_settling(readiness);
@@ -2438,24 +2448,24 @@ impl PeerRuntime {
     fn local_checks_ready(&self) -> bool {
         self.load_checks
             .get()
-            .is_none_or(crate::health::ReadinessChecks::is_ready)
+            .is_none_or(|checks| checks.is_ready())
     }
 
-    pub(crate) fn ready_for_load(&self) -> bool {
+    pub fn ready_for_load(&self) -> bool {
         self.reports_ready() && self.local_checks_ready()
     }
 
     /// Tell the other relays how many exits this one holds, or nothing.
     /// Use the readiness period at the original observation. An actor
     /// reply that crosses a withdrawal must not revive a settled sample.
-    pub(crate) fn set_load(&self, load: Option<(RelayLoad, u64)>) {
+    pub fn set_load(&self, load: Option<(RelayLoad, u64)>) {
         self.load
             .send_replace(load.map(|(it, period)| ((it, std::time::Instant::now()), period)));
     }
 
     /// What each other relay that signed membership requires said last, with
     /// nothing for one that did not answer its last health request.
-    pub(crate) fn peer_loads(&self) -> Option<PeerLoads> {
+    pub fn peer_loads(&self) -> Option<PeerLoads> {
         let readiness = self.readiness.as_ref()?;
         let targets = self.required_route_targets()?;
         Some(readiness.peer_loads(targets))
@@ -2464,7 +2474,7 @@ impl PeerRuntime {
     /// Recheck the exact signed routes and counts after waiting in the
     /// relay actor's queue and before each removal in a batch. No network
     /// or catalog work runs on the actor. A queued check owns no runtime.
-    pub(crate) fn release_check(
+    pub fn release_check(
         self: &Arc<Self>,
         observed: PeerLoads,
         sampled: std::time::Instant,
@@ -2492,13 +2502,13 @@ impl PeerRuntime {
 
     /// Resolves once this relay stops.  A request that only waits must not
     /// hold that up.
-    pub(crate) async fn stops(&self) {
+    pub async fn stops(&self) {
         self.stopping.cancelled().await;
     }
 
     /// [`Self::waiting_place`] for a request whose way to the owner's relay
     /// broke.  Half of the places stay free for devices on their way.
-    pub(crate) fn waiting_place_for_a_way(&self) -> Option<OwnedSemaphorePermit> {
+    pub fn waiting_place_for_a_way(&self) -> Option<OwnedSemaphorePermit> {
         // Take the place before checking the reserve. Checking first lets
         // concurrent callers all observe the same final available place.
         let place = self.waiting_place()?;
@@ -2507,7 +2517,7 @@ impl PeerRuntime {
 
     /// Whether this relay may serve again, once that is known: true when it
     /// reaches enough peers, and false when it did not a moment ago either.
-    pub(crate) async fn ready_again(&self) -> bool {
+    pub async fn ready_again(&self) -> bool {
         let Some(readiness) = &self.readiness else {
             return false;
         };
@@ -2528,7 +2538,7 @@ impl PeerRuntime {
 
     /// What is known of the way to this relay, once it is not
     /// [`WayTo::LostLately`] any more.
-    pub(crate) async fn way_to(&self, node_id: &str) -> WayTo {
+    pub async fn way_to(&self, node_id: &str) -> WayTo {
         let Some(readiness) = &self.readiness else {
             return WayTo::Open;
         };
@@ -2546,14 +2556,14 @@ impl PeerRuntime {
 
     /// Drop the cached route to a device, so that the next look for its owner
     /// reads the directory.
-    pub(crate) async fn forget_route(&self, scope: OwnerScope) {
+    pub async fn forget_route(&self, scope: OwnerScope) {
         self.router.invalidate(scope).await;
     }
 
     /// Route to the owner that the caller's own authority read returned,
     /// `since` the wall time it was started at.  The same checks and epoch
     /// fence apply as to a read made here.
-    pub(crate) async fn resolve_read(
+    pub async fn resolve_read(
         &self,
         scope: OwnerScope,
         owner: tunnel_catalog::OwnerRead,
@@ -2570,7 +2580,7 @@ impl PeerRuntime {
     /// Recheck the directory before a device attachment or a new filesystem
     /// session. A handover can supersede the ingress's cached local or remote
     /// epoch even if the cached claim has time left.
-    pub(crate) async fn resolve_fresh(
+    pub async fn resolve_fresh(
         &self,
         scope: OwnerScope,
         now: DateTime<Utc>,
@@ -2608,7 +2618,7 @@ impl PeerRuntime {
     }
 
     /// Whether this relay goes on serving while a peer does not answer.
-    pub(crate) fn tolerates_unreachable(&self) -> bool {
+    pub fn tolerates_unreachable(&self) -> bool {
         self.readiness
             .as_ref()
             .is_some_and(|readiness| readiness.tolerates_unreachable())
@@ -2628,7 +2638,7 @@ impl PeerRuntime {
     /// optionally holding immediately before pooled HTTP/3 admission. The
     /// barrier is a fixture-only seam; all runtime checks remain in
     /// `open_inner`.
-    pub(crate) async fn open_with_admission_barrier(
+    pub async fn open_with_admission_barrier(
         &self,
         route: &OwnerRoute,
         envelope: RequestEnvelope,
@@ -2670,7 +2680,7 @@ impl PeerRuntime {
 
     /// The same for a forwarded HTTP request, with what this relay already
     /// knows about it.
-    pub(crate) async fn open_forwarded_http(
+    pub async fn open_forwarded_http(
         &self,
         route: &OwnerRoute,
         envelope: RequestEnvelope,
@@ -2961,8 +2971,8 @@ impl PeerRuntime {
     }
 
     /// The owner router this runtime resolves and caches routes through.
-    #[cfg(test)]
-    pub(crate) fn owner_router(&self) -> &Arc<OwnerRouter<dyn Catalog>> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn owner_router(&self) -> &Arc<OwnerRouter<dyn Catalog>> {
         &self.router
     }
 
@@ -3034,7 +3044,7 @@ impl PeerRuntime {
         request: Request<()>,
         stream: PeerServerStream,
     ) -> Result<InboundPeerRequest, PeerRuntimeError> {
-        if request.method() != axum::http::Method::POST || request.uri().query().is_some() {
+        if request.method() != http::Method::POST || request.uri().query().is_some() {
             return Err(PeerRuntimeError::Closed);
         }
         let expected_path = request.uri().path();
@@ -3148,7 +3158,7 @@ impl PeerRuntime {
 /// at the envelope-send or response boundary, and that peer is equally not a
 /// viable route until it is re-probed.  The hook carries only the bounded route
 /// target already validated for this request.
-struct RouteUnreachableHook {
+pub struct RouteUnreachableHook {
     readiness: Option<(Arc<PeerReadiness>, PeerRouteTarget)>,
     /// The peer, and who knows whether its first link answers.
     link: (PeerClient, PeerDestination),
@@ -3177,6 +3187,11 @@ impl RouteUnreachableHook {
         let (router, owner) = &self.owner_route;
         router.offer_leave(owner);
     }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn observe_for_test(&self, error: &PeerRuntimeError) {
+        self.observe(error).await;
+    }
 }
 
 async fn observe_route_error(hook: Option<&Arc<RouteUnreachableHook>>, error: &PeerRuntimeError) {
@@ -3196,6 +3211,10 @@ pub struct PeerExchange {
 }
 
 impl PeerExchange {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn route_hook_for_test(&self) -> Option<Arc<RouteUnreachableHook>> {
+        self.route_hook.clone()
+    }
     async fn new(
         stream: PeerClientStream,
         envelope: RequestEnvelope,
@@ -3319,7 +3338,7 @@ impl PeerExchangeSend {
     }
 
     /// [`Self::send_message`] for a body the caller holds in pieces.
-    pub(crate) async fn send_parts(
+    pub async fn send_parts(
         &mut self,
         kind: PeerRecordKind,
         parts: &[&[u8]],
@@ -3358,7 +3377,7 @@ impl PeerExchangeSend {
 /// Where the response half of an exchange is: records are read only after
 /// the owner's response head was accepted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ResponsePhase {
+pub enum ResponsePhase {
     /// The owner's response head has not been accepted.
     AwaitingHead,
     /// A successful head was accepted; body records follow.
@@ -3388,12 +3407,37 @@ pub struct PeerExchangeRecv {
 }
 
 impl PeerExchangeRecv {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_for_test(
+        recv: PeerClientRecv,
+        budget: StreamBudget,
+        admission_context: Option<PeerAdmissionCancellation>,
+    ) -> Self {
+        Self {
+            recv,
+            decoder: PeerRecordDecoder::new(budget.clone()),
+            unread: None,
+            response: ResponsePhase::Body,
+            budget,
+            admission_cancellation: admission_context
+                .as_ref()
+                .map(PeerAdmissionCancellation::token),
+            admission_context,
+            route_hook: None,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn budget_for_test(&self) -> StreamBudget {
+        self.budget.clone()
+    }
+
     /// Check the same peer trust edge as the receive path after a public
     /// admission paused for an authority read.
-    pub(crate) fn admission_lost(&self) -> bool {
+    pub fn admission_lost(&self) -> bool {
         self.admission_context
             .as_ref()
-            .is_some_and(crate::actor::peer_admission_lost)
+            .is_some_and(peer_admission_lost)
             || self
                 .admission_cancellation
                 .as_ref()
@@ -3554,7 +3598,7 @@ pub struct InboundPeerRequest {
 }
 
 impl InboundPeerRequest {
-    pub(crate) fn admission_cancellation_context(&self) -> Option<PeerAdmissionCancellation> {
+    pub fn admission_cancellation_context(&self) -> Option<PeerAdmissionCancellation> {
         self.admission_cancellation.clone()
     }
 
@@ -3721,7 +3765,7 @@ impl InboundPeerRequest {
 
 /// What the other relay said about BODY_ZSTD records.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PeerBodyZstd {
+pub enum PeerBodyZstd {
     Absent,
     V1,
     /// Repeated, or not a value this relay knows. It counts as absent.
@@ -3729,7 +3773,7 @@ pub(crate) enum PeerBodyZstd {
 }
 
 impl PeerBodyZstd {
-    pub(crate) fn read(headers: &axum::http::HeaderMap) -> Self {
+    pub fn read(headers: &http::HeaderMap) -> Self {
         let mut values = headers.get_all(PEER_BODY_ZSTD_HEADER).iter();
         match (values.next(), values.next()) {
             (None, _) => Self::Absent,
@@ -3761,49 +3805,49 @@ fn take_exit_load(response: &mut Response<()>) {
 /// What an ingress relay tells the owner about a forwarded HTTP request.
 /// Every part is optional, and an older owner ignores each of them.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ForwardHints {
+pub struct ForwardHints {
     /// The ingress can handle BODY_ZSTD records on this stream.
-    pub(crate) body_zstd: bool,
-    pub(crate) opening: HttpOpening,
+    pub body_zstd: bool,
+    pub opening: HttpOpening,
     /// The ingress can open this call once more.
-    pub(crate) reopens: bool,
+    pub reopens: bool,
 }
 
 impl ForwardHints {
     /// For a request that is not a forwarded HTTP one.
-    pub(crate) const NONE: Self = Self {
+    pub const NONE: Self = Self {
         body_zstd: false,
         opening: HttpOpening::Ordinary,
         reopens: false,
     };
 
-    fn write(self, headers: &mut axum::http::HeaderMap) {
+    fn write(self, headers: &mut http::HeaderMap) {
         if self.body_zstd {
             set_body_zstd(headers);
         }
         if let Some(value) = self
             .opening
             .peer_value()
-            .and_then(|value| axum::http::HeaderValue::try_from(value).ok())
+            .and_then(|value| http::HeaderValue::try_from(value).ok())
         {
             headers.insert(PEER_HTTP_OPENING_HEADER, value);
         }
         if self.reopens {
             headers.insert(
                 PEER_HTTP_REOPEN_HEADER,
-                axum::http::HeaderValue::from_static(PEER_HTTP_REOPEN_V1),
+                http::HeaderValue::from_static(PEER_HTTP_REOPEN_V1),
             );
         }
     }
 
     /// Whether the ingress said that it can open this call once more.
-    pub(crate) fn reopens(headers: &axum::http::HeaderMap) -> bool {
+    pub fn reopens(headers: &http::HeaderMap) -> bool {
         let mut values = headers.get_all(PEER_HTTP_REOPEN_HEADER).iter();
         matches!((values.next(), values.next()), (Some(value), None) if value == PEER_HTTP_REOPEN_V1)
     }
 
     /// The opening counts only once. Repeated or unknown, it is ordinary.
-    pub(crate) fn opening(headers: &axum::http::HeaderMap) -> HttpOpening {
+    pub fn opening(headers: &http::HeaderMap) -> HttpOpening {
         let mut values = headers.get_all(PEER_HTTP_OPENING_HEADER).iter();
         match (values.next(), values.next()) {
             (Some(value), None) => value
@@ -3814,10 +3858,10 @@ impl ForwardHints {
     }
 }
 
-fn set_body_zstd(headers: &mut axum::http::HeaderMap) {
+fn set_body_zstd(headers: &mut http::HeaderMap) {
     headers.insert(
         PEER_BODY_ZSTD_HEADER,
-        axum::http::HeaderValue::from_static(PEER_BODY_ZSTD_V1),
+        http::HeaderValue::from_static(PEER_BODY_ZSTD_V1),
     );
 }
 
@@ -3829,7 +3873,7 @@ pub struct InboundPeerSend {
 }
 
 impl InboundPeerSend {
-    pub(crate) async fn respond_with_headers(
+    pub async fn respond_with_headers(
         &mut self,
         response: Response<()>,
     ) -> Result<(), PeerRuntimeError> {
@@ -3838,7 +3882,7 @@ impl InboundPeerSend {
 
     /// Accept a forwarded HTTP stream, telling the ingress whether it uses
     /// BODY_ZSTD records.
-    pub(crate) async fn accept_http_stream(
+    pub async fn accept_http_stream(
         &mut self,
         body_zstd: bool,
         exit: Option<Told>,
@@ -3877,7 +3921,7 @@ impl InboundPeerSend {
     }
 
     /// [`Self::send_message`] for a body the caller holds in pieces.
-    pub(crate) async fn send_parts(
+    pub async fn send_parts(
         &mut self,
         kind: PeerRecordKind,
         parts: &[&[u8]],
@@ -3924,6 +3968,40 @@ pub struct InboundPeerRecv {
 }
 
 impl InboundPeerRecv {
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_test(
+        identity: TlsIdentity,
+        request: Request<()>,
+        envelope: RequestEnvelope,
+        binding: VerifiedPeerBinding,
+        recv: PeerServerRecv,
+        budget: StreamBudget,
+        admission_context: Option<PeerAdmissionCancellation>,
+        connection_budget: ConnectionBudget,
+        envelope_record: PeerRecord,
+    ) -> Self {
+        Self {
+            identity,
+            request,
+            envelope,
+            binding,
+            recv,
+            decoder: PeerRecordDecoder::new(budget),
+            unread: None,
+            admission_cancellation: admission_context
+                .as_ref()
+                .map(PeerAdmissionCancellation::token),
+            admission_context,
+            _connection_budget: connection_budget,
+            _envelope_record: envelope_record,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn decoder_budget_for_test(&self) -> StreamBudget {
+        self.decoder.stream_budget().clone()
+    }
     /// Configured peer idle bound. Control heartbeats use a shorter cadence
     /// while retaining this bound for a peer that stops sending anything.
     #[must_use]
@@ -4498,7 +4576,7 @@ mod tests {
     /// this point can pass it on. Anything odd counts as no hint.
     #[test]
     fn exit_load_is_taken_off_an_owners_answer() {
-        let told = crate::http::exit_load::Told {
+        let told = crate::clock::Told {
             unanswered: 3,
             open: 17,
         };
@@ -4534,13 +4612,13 @@ mod tests {
             (&["v1", "v1"], Unexpected),
             (&["v1", "v2"], Unexpected),
         ] {
-            let mut headers = axum::http::HeaderMap::new();
+            let mut headers = http::HeaderMap::new();
             for value in values {
                 headers.append(PEER_BODY_ZSTD_HEADER, value.parse().unwrap());
             }
             assert_eq!(PeerBodyZstd::read(&headers), expected, "{values:?}");
         }
-        let mut headers = axum::http::HeaderMap::new();
+        let mut headers = http::HeaderMap::new();
         set_body_zstd(&mut headers);
         assert_eq!(PeerBodyZstd::read(&headers), V1);
     }
@@ -4565,7 +4643,7 @@ mod tests {
             (&["post=18446744073709551616"], Ordinary),
             (&["upload=1"], Ordinary),
         ] {
-            let mut headers = axum::http::HeaderMap::new();
+            let mut headers = http::HeaderMap::new();
             for value in values {
                 headers.append(PEER_HTTP_OPENING_HEADER, value.parse().unwrap());
             }
@@ -4578,7 +4656,7 @@ mod tests {
             (WebSocket, WebSocket),
             (FixedPost(7), FixedPost(7)),
         ] {
-            let mut headers = axum::http::HeaderMap::new();
+            let mut headers = http::HeaderMap::new();
             ForwardHints {
                 body_zstd: false,
                 opening,
@@ -4593,7 +4671,7 @@ mod tests {
 
     #[test]
     fn an_owner_believes_only_the_one_spelling_of_reopens() {
-        let mut headers = axum::http::HeaderMap::new();
+        let mut headers = http::HeaderMap::new();
         ForwardHints {
             reopens: true,
             ..ForwardHints::NONE

@@ -4373,6 +4373,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunnel-cluster-runtime"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "tunnel-catalog",
+ "tunnel-cluster",
+ "tunnel-protocol",
+ "tunnel-transport",
+ "uuid",
+ "winapi-util",
+ "zeroize",
+]
+
+[[package]]
 name = "tunnel-connect"
 version = "0.1.0"
 dependencies = [
@@ -4798,6 +4830,7 @@ dependencies = [
  "tunnel-acp",
  "tunnel-catalog",
  "tunnel-cluster",
+ "tunnel-cluster-runtime",
  "tunnel-connect",
  "tunnel-connector",
  "tunnel-core",

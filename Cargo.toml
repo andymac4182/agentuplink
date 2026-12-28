@@ -21,6 +21,7 @@ members = [
     "crates/tunnel-catalog",
     "crates/tunnel-child-process",
     "crates/tunnel-cluster",
+    "crates/tunnel-cluster-runtime",
     "crates/tunnel-connect",
     "crates/tunnel-connector",
     "crates/tunnel-core",

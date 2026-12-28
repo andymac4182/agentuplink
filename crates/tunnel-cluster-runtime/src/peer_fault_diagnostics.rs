@@ -134,7 +134,7 @@ impl TaskClosureCause {
 /// Bounded correlation identifiers for one task closure.
 ///
 /// The fields are the same owner-registration identifiers
-/// [`crate::runtime::OwnerUnregisterEvent`] carries, so a closure record and
+/// Owner unregister events carry the same reason labels so a closure record and
 /// the tombstone for the state it refers to can be matched without any
 /// request-derived content passing through.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -358,14 +358,10 @@ impl PeerFaultCause {
             },
             PeerRuntimeError::Envelope(_) => Self::Envelope,
             PeerRuntimeError::Frame(_) => Self::Frame,
-            PeerRuntimeError::RemoteStatus(status)
-                if *status == axum::http::StatusCode::UNAUTHORIZED =>
-            {
+            PeerRuntimeError::RemoteStatus(status) if *status == http::StatusCode::UNAUTHORIZED => {
                 Self::RemoteUnauthorized
             }
-            PeerRuntimeError::RemoteStatus(status)
-                if *status == axum::http::StatusCode::FORBIDDEN =>
-            {
+            PeerRuntimeError::RemoteStatus(status) if *status == http::StatusCode::FORBIDDEN => {
                 Self::RemoteForbidden
             }
             PeerRuntimeError::RemoteStatus(_) => Self::RemoteStatus,
@@ -627,7 +623,7 @@ fn add(counts: &mut BTreeMap<&'static str, u64>, label: &'static str, count: u64
 
 /// Cloneable bounded state for peer fault tuples.
 #[derive(Clone, Default)]
-pub(crate) struct PeerFaultDiagnostics {
+pub struct PeerFaultDiagnostics {
     state: Arc<PeerFaultDiagnosticState>,
 }
 
@@ -643,7 +639,7 @@ impl PeerFaultDiagnostics {
     /// words it changes (8 to 10 blocks) plus the tuple encoded twice, for
     /// the ring and for the stage (4 or 5 blocks each), whatever the size
     /// of the cell matrix.
-    pub(crate) fn record(
+    pub fn record(
         &self,
         context: &PeerFaultContext,
         role: PeerFaultRole,
@@ -728,7 +724,7 @@ impl PeerFaultDiagnostics {
     /// lifecycle end can never be misread as a peer fault.  The call takes
     /// no session state and performs no I/O, so it cannot change when the
     /// close it attributes actually lands.
-    pub(crate) fn record_closure(
+    pub fn record_closure(
         &self,
         scope: &TaskClosureScope,
         stage: TaskClosureStage,
@@ -777,7 +773,7 @@ impl PeerFaultDiagnostics {
     /// retains nothing and is not itself a fault: no counter, ring or
     /// per-stage latch is touched.
     #[must_use]
-    pub(crate) fn stamp(&self) -> DiagnosticStamp {
+    pub fn stamp(&self) -> DiagnosticStamp {
         DiagnosticStamp {
             sequence: bump(&self.state.sequence),
             at_ms: diagnostic_now_ms(),
@@ -821,7 +817,7 @@ impl PeerFaultDiagnostics {
     /// too many reads are already in progress the snapshot says it is
     /// unavailable instead of reporting counts it did not read.
     #[must_use]
-    pub(crate) fn snapshot(&self) -> PeerFaultDiagnosticSnapshot {
+    pub fn snapshot(&self) -> PeerFaultDiagnosticSnapshot {
         let state = &*self.state;
         let (Some(faults), Some(closures)) = (
             state.faults.read(&state.arena),
@@ -948,11 +944,7 @@ impl PeerFaultObserver {
     /// An owner admission decision observed while the ingress was waiting for
     /// the response head is attributed to the `owner` stage: the transport
     /// completed and the owner itself refused the request.
-    pub(crate) fn record_error(
-        &self,
-        diagnostics: &PeerFaultDiagnostics,
-        error: &PeerRuntimeError,
-    ) {
+    pub fn record_error(&self, diagnostics: &PeerFaultDiagnostics, error: &PeerRuntimeError) {
         let cause = PeerFaultCause::from_error(error);
         let stage = match self.stage() {
             PeerOpenDiagnosticStage::Head if cause.is_owner_decision() => {
@@ -964,7 +956,7 @@ impl PeerFaultObserver {
     }
 
     /// Record an explicit tuple at a caller-selected stage, once.
-    pub(crate) fn record_tuple(
+    pub fn record_tuple(
         &self,
         diagnostics: &PeerFaultDiagnostics,
         stage: PeerOpenDiagnosticStage,
@@ -1118,15 +1110,15 @@ mod tests {
                 PeerFaultCause::TransportOther,
             ),
             (
-                PeerRuntimeError::RemoteStatus(axum::http::StatusCode::UNAUTHORIZED),
+                PeerRuntimeError::RemoteStatus(http::StatusCode::UNAUTHORIZED),
                 PeerFaultCause::RemoteUnauthorized,
             ),
             (
-                PeerRuntimeError::RemoteStatus(axum::http::StatusCode::FORBIDDEN),
+                PeerRuntimeError::RemoteStatus(http::StatusCode::FORBIDDEN),
                 PeerFaultCause::RemoteForbidden,
             ),
             (
-                PeerRuntimeError::RemoteStatus(axum::http::StatusCode::BAD_GATEWAY),
+                PeerRuntimeError::RemoteStatus(http::StatusCode::BAD_GATEWAY),
                 PeerFaultCause::RemoteStatus,
             ),
             (
@@ -1238,7 +1230,7 @@ mod tests {
         observer.mark(PeerOpenDiagnosticStage::Head);
         observer.record_error(
             &diagnostics,
-            &PeerRuntimeError::RemoteStatus(axum::http::StatusCode::UNAUTHORIZED),
+            &PeerRuntimeError::RemoteStatus(http::StatusCode::UNAUTHORIZED),
         );
         let snapshot = diagnostics.snapshot();
         let event = snapshot

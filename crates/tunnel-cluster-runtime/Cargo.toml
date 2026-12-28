@@ -1,0 +1,56 @@
+[package]
+name = "tunnel-cluster-runtime"
+description = "Cluster control plane, membership, peer routing, and recovery runtime for Agent Tunnel relays"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait = { version = "0.1.92", optional = true }
+base64 = "0.23.1"
+bytes = "1.12.2"
+chrono = { version = "0.4.46", features = ["clock"] }
+futures-util = "0.3.34"
+http = "1.6.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["http1", "client"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+libc = "0.2.191"
+rustls.workspace = true
+serde.workspace = true
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls.workspace = true
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tracing = "0.1.45"
+tunnel-catalog = { path = "../tunnel-catalog" }
+tunnel-cluster = { path = "../tunnel-cluster" }
+tunnel-protocol = { path = "../tunnel-protocol" }
+tunnel-transport = { path = "../tunnel-transport" }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+zeroize = "1.9.2"
+
+[features]
+rolling-update = ["tunnel-cluster/rolling-update"]
+# E1-33: compiles in `DepartureBarrier`, a hold inside the graceful-departure
+# publication that the harness gate uses to sample what is true at the marker
+# (`src/relay_beacon.rs`). Enabled only by `tunnel-test-harness`.
+test-hooks = []
+# Test-only helpers used by `tunnel-relay`'s own unit tests (enabled only via
+# `tunnel-relay`'s `[dev-dependencies]`, never in shipped builds).
+test-support = ["dep:async-trait"]
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+
+[dev-dependencies]
+async-trait = "0.1.92"
+hyper = { version = "1.13.1", features = ["http1", "server", "client"] }
+rcgen.workspace = true
+time = "0.3.55"
+tokio = { version = "1.54.2", features = ["test-util"] }
+
+[lints]
+workspace = true

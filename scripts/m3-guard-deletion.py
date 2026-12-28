@@ -690,7 +690,8 @@ PIN_WAIT_CASES: list[Case] = [
 #: `PeerRuntime::is_ready`, with every other readiness input held true, and
 #: shows the transport refusing a real dial with the same empty set.
 RELAY = REPO / "crates" / "tunnel-relay"
-PEER_RUNTIME = RELAY / "src" / "peer_runtime.rs"
+CLUSTER_RUNTIME = REPO / "crates" / "tunnel-cluster-runtime"
+PEER_RUNTIME = CLUSTER_RUNTIME / "src" / "peer_runtime.rs"
 
 READINESS_PINS_TEST = [
     "cargo",
@@ -725,7 +726,7 @@ READINESS_PINS_CASES: list[Case] = [
 #: that still approves the proven key.**  Defeated, a staged overlap key
 #: resets the route to `Pending` and withdraws public readiness until the
 #: next probe pass -- the window `verify-m8-acp-cluster` refused requests in.
-PEER_READINESS = RELAY / "src" / "peer_readiness.rs"
+PEER_READINESS = CLUSTER_RUNTIME / "src" / "peer_readiness.rs"
 ROUTE_PROOF_TEST = [
     "cargo",
     "test",
@@ -793,7 +794,7 @@ ROUTE_PROOF_CASES: list[Case] = [
 #: The witnesses drive the real `MembershipRuntime` and the library
 #: `PeerPinPublisher` / `peer_trust_tick` that the serving relay and the
 #: production-cluster fixture both install, so no Redis is needed.
-MEMBERSHIP_RUNTIME = RELAY / "src" / "membership_runtime.rs"
+MEMBERSHIP_RUNTIME = CLUSTER_RUNTIME / "src" / "membership_runtime.rs"
 MEMBERSHIP_RESIGN_TEST = [
     "cargo",
     "test",
@@ -912,6 +913,12 @@ MEMBERSHIP_REBIND_UNIT_CASES: list[Case] = [
 #: (`m7c92_...` and `m7c93_...` in `m6_provisioning_process.rs`) need Redis
 #: and are run by `scripts/m6-provisioning-verify.sh`, not here.
 ACTOR = RELAY / "src" / "actor.rs"
+ACTOR_COMPLETION = RELAY / "src" / "actor" / "completion.rs"
+ACTOR_DISPATCH = RELAY / "src" / "actor" / "dispatch.rs"
+ACTOR_INBOUND = RELAY / "src" / "actor" / "inbound.rs"
+ACTOR_ROTATION = RELAY / "src" / "actor" / "rotation.rs"
+ACTOR_SESSION = RELAY / "src" / "actor" / "session.rs"
+ACTOR_TEARDOWN = RELAY / "src" / "actor" / "teardown.rs"
 UNARY_ECHO_TEST = [
     "cargo",
     "test",
@@ -932,7 +939,7 @@ UNARY_ECHO_CASES: list[Case] = [
         "a completed unary echo is retained for its owner STREAM_FORGET",
         [
             (
-                ACTOR,
+                ACTOR_INBOUND,
                 "                    if let Some(tombstone) = completed_tombstone\n"
                 "                        && let Some(session) = self.session_mut(&key)\n"
                 "                    {\n"
@@ -956,7 +963,7 @@ UNARY_ECHO_CASES: list[Case] = [
         "the unary FORGET waits for the connector's ACK of the relay's FIN",
         [
             (
-                ACTOR,
+                ACTOR_SESSION,
                 "                if identity.peer_acked < UNARY_ECHO_FIN_SEQUENCE {\n"
                 "                    return None;\n"
                 "                }\n",
@@ -973,7 +980,7 @@ UNARY_ECHO_CASES: list[Case] = [
         "a REJECTED unary OPEN is forgotten only when it answers that OPEN",
         [
             (
-                ACTOR,
+                ACTOR_INBOUND,
                 "                        && pending.forget.open_message_id == rejected.reply_to\n",
                 "",
             )
@@ -990,7 +997,7 @@ UNARY_ECHO_CASES: list[Case] = [
         "a late ACK below the watermark still reaches its unary tombstone",
         [
             (
-                ACTOR,
+                ACTOR_INBOUND,
                 "            || (frame.kind == FrameKind::Ack\n"
                 "                && session.unary_tombstones.contains_key(&frame.stream_id));",
                 ";",
@@ -1009,7 +1016,7 @@ UNARY_ECHO_CASES: list[Case] = [
         "a unary echo is fenced at the last sequence it emitted",
         [
             (
-                ACTOR,
+                ACTOR_ROTATION,
                 "                let last_emitted = pending.relay_last_emitted();\n"
                 "                entries.push(StreamFence::new(*stream_id, direction, last_emitted));",
                 "                let last_emitted = pending.send_sequence;\n"
@@ -1029,7 +1036,7 @@ UNARY_ECHO_CASES: list[Case] = [
         "a unary echo authorized while frozen is held until the writer resumes",
         [
             (
-                ACTOR,
+                ACTOR_INBOUND,
                 "        if Self::rotation_frozen(session) {\n"
                 "            // A frozen writer emits no sequenced frame (docs/protocol.md\n",
                 "        if false {\n"
@@ -1046,7 +1053,7 @@ UNARY_ECHO_CASES: list[Case] = [
         "a unary echo completed during the freeze stays in that roster's fence",
         [
             (
-                ACTOR,
+                ACTOR_ROTATION,
                 "            if tombstone.frozen_snapshot_id.as_deref() == Some(snapshot_id) {",
                 "            if false {",
             )
@@ -1288,6 +1295,7 @@ WIRE_CASES: list[Case] = [
 #: going red (measured: the first form of the case timed out).
 FREEZE_HOLD = RELAY / "src" / "actor_freeze_hold.rs"
 RELAY_HTTP = RELAY / "src" / "http.rs"
+RELAY_HTTP_ERRORS = RELAY / "src" / "http" / "errors.rs"
 RELAY_FS = RELAY / "src" / "http" / "fs.rs"
 FREEZE_HOLD_TEST = [
     "cargo",
@@ -1320,7 +1328,7 @@ FREEZE_HOLD_CASES: list[Case] = [
         "an OPEN in a scheduled rotation freeze is held rather than refused",
         [
             (
-                ACTOR,
+                ACTOR_DISPATCH,
                 "            if !freeze_hold::attempt_frozen(session) {\n"
                 "                let _ = response.send(Err(RelayError::OwnerNotReady));",
                 "            {\n"
@@ -1372,7 +1380,7 @@ FREEZE_HOLD_CASES: list[Case] = [
         "a session's end answers its held OPENs",
         [
             (
-                ACTOR,
+                ACTOR_TEARDOWN,
                 "        // dispatched; answer them now rather than at their deadline.\n"
                 "        self.service_held_scope(&key.scope(), tokio::time::Instant::now());\n",
                 "        // dispatched; answer them now rather than at their deadline.\n",
@@ -1384,7 +1392,7 @@ FREEZE_HOLD_CASES: list[Case] = [
         "a local ROTATION_FREEZE refusal keeps its distinct consumer body",
         [
             (
-                RELAY_HTTP,
+                RELAY_HTTP_ERRORS,
                 "        RelayError::RotationFreeze => {\n"
                 "            rotation_freeze_response(crate::actor::ROTATION_FREEZE_RETRY_AFTER_MS)\n"
                 "        }\n",
@@ -1420,7 +1428,7 @@ FREEZE_HOLD_CASES: list[Case] = [
         "a unary echo in a scheduled rotation freeze is held rather than refused",
         [
             (
-                ACTOR,
+                ACTOR_DISPATCH,
                 "            if !freeze_hold::attempt_frozen(session) {\n"
                 "                let _ = response.send(EchoOutcome::Failure {",
                 "            {\n"
@@ -1433,7 +1441,7 @@ FREEZE_HOLD_CASES: list[Case] = [
         "the unary echo route answers a held echo's bound refusal as ROTATION_FREEZE",
         [
             (
-                RELAY_HTTP,
+                RELAY_HTTP_ERRORS,
                 "    if code == crate::actor::ROTATION_FREEZE_ECHO_CODE {\n"
                 "        return rotation_freeze_response(crate::actor::ROTATION_FREEZE_RETRY_AFTER_MS);\n"
                 "    }\n",
@@ -1511,7 +1519,7 @@ FREEZE_HOLD_CASES: list[Case] = [
     ),
     Case(
         "a commit flushes the frozen writes before it admits the held requests",
-        [(ACTOR, COMMIT_FLUSH + COMMIT_CREDIT, COMMIT_CREDIT)],
+        [(ACTOR_ROTATION, COMMIT_FLUSH + COMMIT_CREDIT, COMMIT_CREDIT)],
         frozenset({HOLD + "an_open_during_a_freeze_is_admitted_after_commit"}),
     ),
     Case(
@@ -1521,7 +1529,7 @@ FREEZE_HOLD_CASES: list[Case] = [
         "a commit releases the hold only after it flushes the frozen writes",
         [
             (
-                ACTOR,
+                ACTOR_ROTATION,
                 COMMIT_FLUSH + COMMIT_CREDIT + COMMIT_ADMIT,
                 COMMIT_ADMIT + COMMIT_FLUSH + COMMIT_CREDIT,
             )
@@ -1610,7 +1618,7 @@ M7_CONNECTOR_RELAY_TEST = [
     "http::peer_cleanup_tests::peer_cleanup_h3_tests::",
 ]
 PEER_H3 = "http::peer_cleanup_tests::peer_cleanup_h3_tests::"
-PEER_RUNTIME = RELAY / "src" / "peer_runtime.rs"
+PEER_RUNTIME = CLUSTER_RUNTIME / "src" / "peer_runtime.rs"
 RELAY_HTTP = RELAY / "src" / "http.rs"
 M7_CONNECTOR_RELAY_CASES: list[Case] = [
     Case(
@@ -1618,7 +1626,7 @@ M7_CONNECTOR_RELAY_CASES: list[Case] = [
         "a closed stream keeps its connector slot until the connector's terminal",
         [
             (
-                ACTOR,
+                ACTOR_DISPATCH,
                 "        if !stream.terminal || stream.admission.open_pending() {\n"
                 "            return true;\n"
                 "        }\n",
@@ -1685,7 +1693,7 @@ M7_CONNECTOR_RELAY_CASES: list[Case] = [
         "a unary echo that fails is abandoned and driven to its forget, not dropped",
         [
             (
-                ACTOR,
+                ACTOR_TEARDOWN,
                 "        if forgets_unary {\n"
                 "            self.abandon_pending(key, stream_id, code, execution);\n"
                 "            return;\n"
@@ -1708,7 +1716,7 @@ M7_CONNECTOR_RELAY_CASES: list[Case] = [
         "a connector RESET on a unary echo is recorded as its terminal",
         [
             (
-                ACTOR,
+                ACTOR_INBOUND,
                 # The terminal also proves admission; only the terminal half
                 # is dropped, as before.
                 "                        pending.connector.apply(UnaryConnectorEvent::Terminal);\n",
@@ -1727,7 +1735,7 @@ M7_CONNECTOR_RELAY_CASES: list[Case] = [
         "an abandoned undispatched unary echo is ended with the relay's RESET",
         [
             (
-                ACTOR,
+                ACTOR_TEARDOWN,
                 "            let owes_reset = !pending.exchange.dispatched()\n"
                 "                && !pending.exchange.relay_reset()\n"
                 "                && pending.connector.admitted();",
@@ -1750,7 +1758,7 @@ M7_CONNECTOR_RELAY_CASES.append(
         "the frozen fence binds the old carrier, not the new one while retiring",
         [
             (
-                ACTOR,
+                ACTOR_INBOUND,
                 "                && !on_new_carrier\n",
                 "",
             )
@@ -1792,7 +1800,7 @@ M7_CONNECTOR_RELAY_CASES.append(
         "a relay handle reply wait ends when its actor has ended",
         [
             (
-                ACTOR,
+                ACTOR_COMPLETION,
                 "            () = self.wait() => receiver.try_recv().ok(),\n",
                 "            () = std::future::pending::<()>() => receiver.try_recv().ok(),\n",
             )
@@ -1824,7 +1832,7 @@ M7_CONNECTOR_RELAY_CASES.append(
         "a relay handle reply sent before its actor ended is still returned",
         [
             (
-                ACTOR,
+                ACTOR_COMPLETION,
                 "            () = self.wait() => receiver.try_recv().ok(),\n",
                 "            () = self.wait() => None,\n",
             )
@@ -1838,7 +1846,7 @@ M7_CONNECTOR_RELAY_CASES.append(
         "an aborted relay actor or maintenance task records its completion",
         [
             (
-                ACTOR,
+                ACTOR_COMPLETION,
                 "        if self.abort_is_failure {\n"
                 "            self.completion.mark_aborted();\n"
                 "        } else {\n"
@@ -1857,7 +1865,7 @@ M7_CONNECTOR_RELAY_CASES.append(
         "an aborted relay maintenance task is not recorded as a failure",
         [
             (
-                ACTOR,
+                ACTOR_COMPLETION,
                 "            completion,\n            abort_is_failure: false,\n",
                 "            completion,\n            abort_is_failure: true,\n",
             )
@@ -1872,7 +1880,7 @@ M7_CONNECTOR_RELAY_CASES.append(
         "aborting the relay maintenance task keeps its recorded failure",
         [
             (
-                ACTOR,
+                ACTOR_COMPLETION,
                 # "A recorded outcome is final" is now the completion's own
                 # transition table (56c5e6a6): `mark_stopped` and
                 # `mark_done(false)` are both refused there, so swapping one
@@ -2321,7 +2329,7 @@ OWNER_WATCH_CASES: list[Case] = [
         "a revoked watch sends PRINCIPAL_SESSIONS_END",
         [
             (
-                ACTOR,
+                ACTOR_INBOUND,
                 "        let sent = self\n"
                 "            .send_control(\n"
                 "                key,\n"
@@ -2349,7 +2357,7 @@ OWNER_WATCH_CASES: list[Case] = [
         "a connector that did not advertise the feature is never sent it",
         [
             (
-                ACTOR,
+                ACTOR_INBOUND,
                 "        if !self\n"
                 "            .session_for(key)\n"
                 "            .is_some_and(|session| session.principal_sessions_end)\n",
@@ -2370,7 +2378,7 @@ OWNER_WATCH_CASES: list[Case] = [
         "a request held across a freeze is refused when its grant is revoked",
         [
             (
-                ACTOR,
+                ACTOR_INBOUND,
                 "        let _ = self.freeze_hold.refuse_revoked(\n"
                 "            key,\n"
                 "            service_id,\n"

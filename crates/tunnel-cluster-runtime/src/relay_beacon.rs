@@ -235,7 +235,7 @@ impl Default for RelayBeaconTiming {
 
 /// What one bounded beacon read said about a peer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PeerBeaconObservation {
+pub enum PeerBeaconObservation {
     /// The authority answered and holds no unexpired beacon for the peer.
     Absent,
     /// The authority answered and the peer's beacon is live: the peer is
@@ -252,12 +252,12 @@ pub(crate) enum PeerBeaconObservation {
 /// One successful or failed read of a peer's beacon and marker, with the
 /// boot identifiers the route table compares.  Never logged.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct PeerPresenceObservation {
-    pub(crate) state: PeerBeaconObservation,
+pub struct PeerPresenceObservation {
+    pub state: PeerBeaconObservation,
     /// The live beacon's boot identifier.
-    pub(crate) beacon_boot: Option<String>,
+    pub beacon_boot: Option<String>,
     /// The marker's boot identifier, only when `state` is `Departed`.
-    pub(crate) departed_boot: Option<String>,
+    pub departed_boot: Option<String>,
 }
 
 /// Attempts a starting relay makes to delete its node's departure marker
@@ -316,7 +316,7 @@ pub async fn clear_departure_marker_before_start(
 impl PeerBeaconObservation {
     /// The decision table over one successful read of a peer's beacon and
     /// departure marker.  A live beacon wins whatever else is there.
-    pub(crate) fn from_presence(presence: &tunnel_catalog::RelayPresence) -> Self {
+    pub fn from_presence(presence: &tunnel_catalog::RelayPresence) -> Self {
         match (&presence.beacon, &presence.departed) {
             (Some(_), _) => Self::Present,
             (None, Some(_)) => Self::Departed,
@@ -657,13 +657,13 @@ impl RelayLiveness {
     }
 
     /// The verdict alone of [`Self::observe_peer_presence`].
-    #[cfg(test)]
-    pub(crate) async fn observe_peer(&self, node_id: &str) -> PeerBeaconObservation {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn observe_peer(&self, node_id: &str) -> PeerBeaconObservation {
         self.observe_peer_presence(node_id).await.state
     }
 
     /// [`Self::observe_peer`] with the boot identifiers read.
-    pub(crate) async fn observe_peer_presence(&self, node_id: &str) -> PeerPresenceObservation {
+    pub async fn observe_peer_presence(&self, node_id: &str) -> PeerPresenceObservation {
         match tokio::time::timeout(
             RELAY_BEACON_OPERATION_DEADLINE,
             self.catalog
@@ -693,12 +693,16 @@ impl RelayLiveness {
     }
 
     /// Count one route excused by its peer's departure marker.
-    pub(crate) fn note_peer_departure_excuse(&self) {
+    pub fn note_peer_departure_excuse(&self) {
         self.peer_departures_observed
             .fetch_add(1, Ordering::Relaxed);
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[path = "relay_beacon_test_support.rs"]
+pub mod test_support;
+
 #[cfg(test)]
 #[path = "relay_beacon_tests.rs"]
-pub(crate) mod tests;
+pub mod tests;

@@ -114,8 +114,8 @@ impl Receiver {
 
     fn budget(&self) -> StreamBudget {
         match self {
-            Self::Response(recv) => recv.budget.clone(),
-            Self::Request(recv) => recv.decoder.stream_budget().clone(),
+            Self::Response(recv) => recv.budget_for_test(),
+            Self::Request(recv) => recv.decoder_budget_for_test(),
         }
     }
 }
@@ -238,7 +238,7 @@ async fn run_cases(
     .await;
     let connection = fixture
         .client_runtime
-        .client
+        .client_for_test()
         .connect(fixture.destination())
         .await
         .expect("real mTLS connection");
@@ -272,18 +272,7 @@ async fn run_cases(
                             .open_stream()
                             .expect("stream budget");
                         let context = admission.context();
-                        let receiver = PeerExchangeRecv {
-                            recv,
-                            decoder: PeerRecordDecoder::new(budget.clone()),
-                            unread: None,
-                            response: ResponsePhase::Body,
-                            budget,
-                            admission_cancellation: context
-                                .as_ref()
-                                .map(PeerAdmissionCancellation::token),
-                            admission_context: context,
-                            route_hook: None,
-                        };
+                        let receiver = PeerExchangeRecv::new_for_test(recv, budget, context);
                         observe(Receiver::Response(Box::new(receiver)), case).await
                     }
                     Direction::Request => {
@@ -438,19 +427,17 @@ fn inbound_receiver(
         )
         .expect("charged envelope");
     let context = admission.context();
-    Receiver::Request(Box::new(InboundPeerRecv {
+    Receiver::Request(Box::new(InboundPeerRecv::new_for_test(
         identity,
         request,
         envelope,
         binding,
         recv,
-        decoder: PeerRecordDecoder::new(budget),
-        unread: None,
-        admission_cancellation: context.as_ref().map(PeerAdmissionCancellation::token),
-        admission_context: context,
-        _connection_budget: connection_budget,
-        _envelope_record: envelope_record,
-    }))
+        budget,
+        context,
+        connection_budget,
+        envelope_record,
+    )))
 }
 
 fn signed_binding(identity: &TlsIdentity) -> VerifiedPeerBinding {
@@ -572,7 +559,7 @@ async fn a_forwarded_device_that_sends_too_many_early_messages_is_not_admitted()
     let fixture = H3Fixture::new_with_handler(Arc::new(EarlyHandler { kept: kept_tx })).await;
     let connection = fixture
         .client_runtime
-        .client
+        .client_for_test()
         .connect(fixture.destination())
         .await
         .expect("real mTLS connection");

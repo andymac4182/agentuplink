@@ -90,22 +90,22 @@ pub const NODE_FENCE_ESTABLISH_BACKOFF: Duration = Duration::from_millis(250);
 
 const _: () = assert!(
     NODE_FENCE_TTL.as_secs()
-        >= crate::config::MAX_OWNER_LEASE.as_secs()
+        >= crate::clock::MAX_OWNER_LEASE.as_secs()
             + MAX_CLUSTER_CLOCK_SKEW.as_secs()
             + 4 * NODE_FENCE_REFRESH.as_secs()
 );
 
 /// Typed session close reason when this relay ends a device session because
 /// a newer process of its node holds the node's boot fence.
-pub(crate) const NODE_FENCED: &str = "NODE_FENCED";
+pub const NODE_FENCED: &str = "NODE_FENCED";
 
 /// What a fenced relay answers a device registration with.  Untyped to the
 /// device, so its reconnect loop retries and reaches the newer process.
-pub(crate) const NODE_FENCED_REFUSAL: &str = "relay node fence is held by a newer process";
+pub const NODE_FENCED_REFUSAL: &str = "relay node fence is held by a newer process";
 
 /// Where the relay learned that it is fenced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NodeFenceEvidence {
+pub enum NodeFenceEvidence {
     /// The catalog refused an owner claim.
     Claim,
     /// The catalog refused an owner lease renewal.
@@ -136,7 +136,7 @@ pub enum NodeFencePhase {
 
 /// One observation of the fence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NodeFenceEvent {
+pub enum NodeFenceEvent {
     /// The catalog confirmed, in answer to this relay's own check, that
     /// this boot holds the fence (extended, or taken because none existed)
     /// or, for a relay that takes no fence, that no other boot holds one.
@@ -149,14 +149,14 @@ impl NodeFencePhase {
     /// The whole table.  A loss is believed from any source; only the
     /// catalog's answer to this relay's own check ends it, and the catalog
     /// gives that answer only when no other boot's fence exists.
-    pub(crate) const fn on_event(self, event: NodeFenceEvent) -> Self {
+    pub const fn on_event(self, event: NodeFenceEvent) -> Self {
         match (self, event) {
             (Self::Held | Self::Fenced, NodeFenceEvent::Confirmed) => Self::Held,
             (Self::Held | Self::Fenced, NodeFenceEvent::Lost) => Self::Fenced,
         }
     }
 
-    const fn decode(value: u8) -> Self {
+    pub const fn decode(value: u8) -> Self {
         // A byte no phase encodes to decodes to the fail-closed phase.
         if value == Self::Held as u8 {
             Self::Held
@@ -256,13 +256,13 @@ pub struct NodeFenceDiagnostics {
 /// The fence's lifetime and check period.  Production uses
 /// [`NodeFenceTiming::PRODUCTION`]; tests shorten both.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct NodeFenceTiming {
-    pub(crate) ttl: Duration,
-    pub(crate) refresh: Duration,
+pub struct NodeFenceTiming {
+    pub ttl: Duration,
+    pub refresh: Duration,
 }
 
 impl NodeFenceTiming {
-    pub(crate) const PRODUCTION: Self = Self {
+    pub const PRODUCTION: Self = Self {
         ttl: NODE_FENCE_TTL,
         refresh: NODE_FENCE_REFRESH,
     };
@@ -277,14 +277,14 @@ pub struct NodeFence {
     takes_fence: AtomicBool,
     /// The encoded [`NodeFencePhase`].
     phase: AtomicU8,
-    pub(crate) settling: crate::health::SettlingObserver,
+    pub settling: crate::clock::SettlingObserver,
     refreshes: AtomicU64,
     refresh_failures: AtomicU64,
     recoveries: AtomicU64,
 }
 
 impl NodeFence {
-    pub(crate) fn new(deployment_incarnation: &str, node_id: &str, boot_id: &str) -> Arc<Self> {
+    pub fn new(deployment_incarnation: &str, node_id: &str, boot_id: &str) -> Arc<Self> {
         Self::with_timing(
             deployment_incarnation,
             node_id,
@@ -293,7 +293,7 @@ impl NodeFence {
         )
     }
 
-    pub(crate) fn with_timing(
+    pub fn with_timing(
         deployment_incarnation: &str,
         node_id: &str,
         boot_id: &str,
@@ -395,11 +395,7 @@ impl NodeFence {
 
     /// Record that the catalog refused an owner write as fenced.  Returns
     /// whether `error` was that refusal.
-    pub(crate) fn observe_refusal(
-        &self,
-        error: &CatalogError,
-        evidence: NodeFenceEvidence,
-    ) -> bool {
+    pub fn observe_refusal(&self, error: &CatalogError, evidence: NodeFenceEvidence) -> bool {
         let fenced = error.is_node_fenced();
         if fenced {
             self.apply(NodeFenceEvent::Lost, evidence);
@@ -420,10 +416,7 @@ impl NodeFence {
     /// relay then does not start.  An attempt that timed out may still
     /// reach the catalog afterwards; the caller releases the fence
     /// ([`Self::release`]) and what that misses lapses with its lifetime.
-    pub(crate) async fn establish(
-        &self,
-        catalog: &SharedCatalog,
-    ) -> Result<(), NodeFenceNotEstablished> {
+    pub async fn establish(&self, catalog: &SharedCatalog) -> Result<(), NodeFenceNotEstablished> {
         // From the first attempt on a write may have landed.
         self.takes_fence.store(true, Ordering::Release);
         let mut backoff = NODE_FENCE_ESTABLISH_BACKOFF;
@@ -457,7 +450,7 @@ impl NodeFence {
     ///
     /// A relay that took no fence never writes one: while it is fenced it
     /// reads, and is confirmed once no other boot's fence exists.
-    pub(crate) async fn check_once(&self, catalog: &SharedCatalog) {
+    pub async fn check_once(&self, catalog: &SharedCatalog) {
         let takes_fence = self.takes_fence();
         if !takes_fence && !self.is_fenced() {
             return;
@@ -495,7 +488,7 @@ impl NodeFence {
     /// Bounded and best effort: a failure leaves the fence to lapse.  A
     /// relay that took no fence deletes nothing.  Returns whether a fence
     /// was deleted.
-    pub(crate) async fn release(&self, catalog: &SharedCatalog) -> bool {
+    pub async fn release(&self, catalog: &SharedCatalog) -> bool {
         if !self.takes_fence() {
             return false;
         }
@@ -518,11 +511,7 @@ impl NodeFence {
     }
 
     /// Check every period until `cancel` fires, fenced or not.
-    pub(crate) fn spawn_checks(
-        self: &Arc<Self>,
-        catalog: SharedCatalog,
-        cancel: CancellationToken,
-    ) {
+    pub fn spawn_checks(self: &Arc<Self>, catalog: SharedCatalog, cancel: CancellationToken) {
         let fence = Arc::clone(self);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(fence.timing.refresh);
@@ -538,8 +527,14 @@ impl NodeFence {
             }
         });
     }
-}
 
-#[cfg(test)]
-#[path = "node_fence_tests.rs"]
-mod tests;
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn apply_for_test(&self, event: NodeFenceEvent, evidence: NodeFenceEvidence) {
+        self.apply(event, evidence);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn check_once_for_test(&self, catalog: &tunnel_catalog::SharedCatalog) {
+        self.check_once(catalog).await;
+    }
+}

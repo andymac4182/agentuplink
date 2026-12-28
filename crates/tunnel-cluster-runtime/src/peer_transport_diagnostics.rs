@@ -9,12 +9,12 @@ use std::sync::{Arc, atomic::AtomicU64};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::actor::CarrierKey;
+use crate::clock::CarrierDiagnosticKey;
 
 /// The shared wait-free cells every relay diagnostic in this crate records
 /// into; see the module for the consistency each reader gets.
 #[path = "diagnostics_cells.rs"]
-pub(crate) mod cells;
+pub mod cells;
 
 use cells::{Arena, Entry, Ledger, Order, Place, WordReader, WordWriter, code_of, variant};
 
@@ -59,7 +59,7 @@ pub enum PeerTransportDiagnosticOutcome {
 
 impl PeerTransportDiagnosticOutcome {
     /// Every outcome, for decoding a recorded event.
-    pub(crate) const ALL: [Self; 9] = [
+    pub const ALL: [Self; 9] = [
         Self::TimedOut,
         Self::GoAway,
         Self::H3Error,
@@ -163,7 +163,7 @@ fn decode_event(
 
 /// Cloneable, bounded state for forwarded device transport diagnostics.
 #[derive(Clone, Default)]
-pub(crate) struct PeerTransportDiagnostics {
+pub struct PeerTransportDiagnostics {
     state: Arc<PeerTransportDiagnosticState>,
 }
 
@@ -174,20 +174,20 @@ impl PeerTransportDiagnostics {
     /// the sequence is drawn by the step that installs them, so the latest
     /// event is the one with the highest sequence and a snapshot never
     /// shows a count without the event it counted.
-    pub(crate) fn record(
+    pub fn record(
         &self,
         device_id: Uuid,
-        carrier: &CarrierKey,
+        carrier: CarrierDiagnosticKey<'_>,
         role: PeerTransportDiagnosticRole,
         outcome: PeerTransportDiagnosticOutcome,
     ) {
         let state = &*self.state;
         let mut event = WordWriter::new();
         event.uuid(device_id);
-        event.text(&carrier.session.session_id);
-        event.u64(carrier.session.epoch);
+        event.text(carrier.session_id);
+        event.u64(carrier.epoch);
         event.u64(carrier.generation);
-        event.text(&carrier.connection_id);
+        event.text(carrier.connection_id);
         let index = code_of(&PeerTransportDiagnosticRole::ALL, &role);
         event.u64(index);
         event.u64(code_of(&PeerTransportDiagnosticOutcome::ALL, &outcome));
@@ -206,7 +206,7 @@ impl PeerTransportDiagnostics {
 
     /// Return the bounded redacted view used by a relay snapshot.
     #[must_use]
-    pub(crate) fn snapshot(&self) -> PeerTransportDiagnosticSnapshot {
+    pub fn snapshot(&self) -> PeerTransportDiagnosticSnapshot {
         let Some(view) = self.state.ledger.read(&self.state.arena) else {
             return PeerTransportDiagnosticSnapshot {
                 unavailable: true,

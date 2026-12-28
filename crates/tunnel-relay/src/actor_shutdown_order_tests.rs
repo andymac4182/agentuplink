@@ -26,11 +26,11 @@ use crate::{
     peer_runtime::{
         PeerRuntimeError,
         peer_readiness::{PeerListenerState, PeerReadiness, PeerRouteTarget},
-        peer_runtime_probe_tests::{DESTINATION_NODE, PeerRouteParts, peer_route_parts},
     },
+    peer_runtime_probe_tests::{DESTINATION_NODE, PeerRouteParts, peer_route_parts},
     relay_beacon::{
         RELAY_BEACON_OPERATION_DEADLINE, RelayLiveness,
-        tests::{BeaconFault, SwitchableBeacons, liveness_for},
+        test_support::{BeaconFault, SwitchableBeacons, liveness_for},
     },
 };
 
@@ -83,10 +83,7 @@ impl StopFixture {
             PeerRuntime::clone(&server_runtime).with_relay_liveness(Arc::clone(&stopping_liveness)),
         );
         let survivor = Arc::new(PeerRuntime::clone(&client_runtime).with_relay_liveness(
-            liveness_for(
-                &beacons,
-                crate::peer_runtime::peer_runtime_probe_tests::SOURCE_NODE,
-            ),
+            liveness_for(&beacons, crate::peer_runtime_probe_tests::SOURCE_NODE),
         ));
         assert!(
             stopping_liveness.refresh_once().await,

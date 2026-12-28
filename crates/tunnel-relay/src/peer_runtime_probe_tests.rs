@@ -1,4 +1,4 @@
-use super::*;
+use crate::peer_runtime::*;
 
 #[path = "peer_runtime_absence_tests.rs"]
 mod absence_tests;
@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::http::{Request, Response};
+use axum::http::{Request, Response, StatusCode};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use rcgen::{
@@ -25,19 +25,29 @@ use rcgen::{
 };
 use tokio::{task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
-use tunnel_catalog::{Catalog, MemoryCatalog};
-use tunnel_transport::{
-    ApprovedPeerPins, PeerClient, PeerDestination, PeerRequestHandler, PeerServer,
-    PeerServerStream, PeerTransportError, PeerTransportLimits, TlsIdentity,
-    load_peer_client_config_from_pem, load_peer_server_config_from_pem, spki_sha256_from_der,
+use tunnel_catalog::{Catalog, MemoryCatalog, OwnerToken};
+use tunnel_cluster::{
+    envelope::{Destination, InternalRoute, PeerIdentity, RequestEnvelope},
+    membership::VerifiedPeerBinding,
+    peer_frame::{
+        ConnectionBudget, PeerFrameError, PeerRecord, PeerRecordKind, StreamBudget, TotalBytes,
+    },
 };
+use tunnel_transport::{
+    ApprovedPeerPins, PeerClient, PeerDestination, PeerHandlerFuture, PeerRequestHandler,
+    PeerServer, PeerServerRecv, PeerServerStream, PeerTransportError, PeerTransportLimits,
+    TlsIdentity, load_peer_client_config_from_pem, load_peer_server_config_from_pem,
+    spki_sha256_from_der,
+};
+use uuid::Uuid;
 
 use crate::{
+    membership_runtime::PeerAdmissionCancellation,
     peer_runtime::{
         PeerBindingFuture, PeerRuntime, PeerRuntimeError,
         peer_readiness::{
-            ABSENT_PEER_CONFIRMATIONS, PeerListenerState, PeerProbeState, PeerReadiness,
-            PeerRouteTarget,
+            ABSENT_PEER_CONFIRMATIONS, PEER_PROBE_TIMEOUT, PeerListenerState, PeerProbeState,
+            PeerReadiness, PeerRouteTarget, RouteRefusal,
         },
     },
     routing::{OwnerRouter, RelayIdentity},
@@ -1126,7 +1136,7 @@ async fn the_log_names_the_peer_whose_link_stopped_and_came_back() {
     let mut log = crate::actor::CapturedLog::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(log.writer())
-        .with_env_filter("tunnel_relay=info")
+        .with_env_filter("tunnel_relay=info,tunnel_cluster_runtime=info")
         .with_ansi(false)
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
@@ -1208,7 +1218,7 @@ async fn real_h3_stream_capacity_failure_withdraws_and_recovers_readiness() {
     let fixture = H3Fixture::new(ProbeMode::Runtime, 1).await;
     let connection = fixture
         .client_runtime
-        .client
+        .client_for_test()
         .connect(fixture.destination())
         .await
         .expect("cached connection");
@@ -1292,7 +1302,7 @@ async fn real_h3_full_stream_checkout_is_typed_capacity() {
     assert!(fixture.client_readiness.is_ready());
     let connection = fixture
         .client_runtime
-        .client
+        .client_for_test()
         .connect(fixture.destination())
         .await
         .expect("cached connection");
@@ -1379,11 +1389,14 @@ async fn real_h3_probe_that_gets_no_stream_does_not_make_the_peer_unreachable() 
         )
         .await;
         // Nobody has ever written a beacon there.
-        let beacons = crate::relay_beacon::tests::SwitchableBeacons::new();
+        let beacons = crate::relay_beacon::test_support::SwitchableBeacons::new();
         let runtime = PeerRuntime::clone(&fixture.client_runtime).with_relay_liveness(
-            crate::relay_beacon::tests::liveness_for(&beacons, SOURCE_NODE),
+            crate::relay_beacon::test_support::liveness_for(&beacons, SOURCE_NODE),
         );
-        let connection = runtime.client.connect(fixture.destination()).await;
+        let connection = runtime
+            .client_for_test()
+            .connect(fixture.destination())
+            .await;
         let held = connection
             .expect("connection")
             .open(H3Fixture::customer_request())
@@ -1456,7 +1469,7 @@ async fn real_h3_probe_failure_does_not_close_active_customer_stream() {
     let fixture = H3Fixture::new(ProbeMode::Body, 2).await;
     let connection = fixture
         .client_runtime
-        .client
+        .client_for_test()
         .connect(fixture.destination())
         .await
         .expect("cached connection");
@@ -1496,7 +1509,7 @@ async fn real_h3_probe_failure_does_not_close_active_customer_stream() {
     let replacement_result = timeout(Duration::from_secs(1), async {
         let replacement = fixture
             .client_runtime
-            .client
+            .client_for_test()
             .connect(fixture.destination())
             .await?;
         let mut replacement_stream = replacement.open(H3Fixture::health_request()).await?;
@@ -1577,7 +1590,7 @@ async fn real_h3_stale_capacity_error_is_returned_without_overwriting_current_he
 
     let connection = fixture
         .client_runtime
-        .client
+        .client_for_test()
         .connect(fixture.destination())
         .await
         .expect("cached connection");
@@ -1656,7 +1669,7 @@ async fn real_h3_health_request_body_is_rejected_before_response() {
     let fixture = H3Fixture::new(ProbeMode::Runtime, 2).await;
     let connection = fixture
         .client_runtime
-        .client
+        .client_for_test()
         .connect(fixture.destination())
         .await
         .expect("health connection");
@@ -1691,7 +1704,7 @@ async fn real_h3_dropped_admission_stream_cancels_without_poisoning_connection()
     .await;
     let connection = fixture
         .client_runtime
-        .client
+        .client_for_test()
         .connect(fixture.destination())
         .await
         .expect("admission connection");
@@ -2082,7 +2095,11 @@ impl PeerBindingProvider for SignedBindingProvider {
         boot_id: &'a str,
         now: DateTime<Utc>,
     ) -> PeerBindingFuture<'a> {
-        Box::pin(async move { Ok(crate::routing::tests::remote_binding(node_id, boot_id, now)) })
+        Box::pin(async move {
+            Ok(crate::routing::remote_binding_for_test(
+                node_id, boot_id, now,
+            ))
+        })
     }
 
     fn is_ready(&self) -> bool {

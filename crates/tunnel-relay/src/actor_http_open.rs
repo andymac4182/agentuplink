@@ -29,88 +29,41 @@ pub(crate) enum HttpRoute<'a> {
 /// One OPEN attempt, borrowed by its future. A timeout before posting
 /// the actor command or attempting the peer envelope is unambiguous.
 /// Only an explicit no-OPEN reply can return a local attempt to Preparing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum HttpDispatch {
-    Preparing,
-    Submitted,
-}
+pub(crate) use tunnel_cluster_runtime::{HttpDispatch, HttpOpening};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum HttpOpening {
-    Ordinary,
-    Proxy,
-    /// Opens a WebSocket: open for hours, and mostly quiet.
-    WebSocket,
-    BodylessRead,
-    FixedPost(u64),
-    /// A connection, which takes a grant of its own.
-    Connect,
-}
-
-impl HttpOpening {
-    /// What an ingress relay tells the owner about a forwarded request, or
-    /// `None` when there is nothing the owner could use.
-    pub(crate) fn peer_value(self) -> Option<String> {
-        match self {
-            Self::BodylessRead => Some("read".to_owned()),
-            Self::FixedPost(len) => Some(format!("post={len}")),
-            Self::WebSocket => Some("websocket".to_owned()),
-            Self::Ordinary | Self::Proxy | Self::Connect => None,
+/// Only the busy profile has enough guaranteed credit to allow an
+/// entire bounded POST. Leave every other write on ordinary admission.
+fn set_http_opening_hint(
+    opening: HttpOpening,
+    open: &mut Open,
+    profile: impl Into<http_open::Profile>,
+) -> Option<http_open::InitialRequest> {
+    let profile = profile.into();
+    match opening {
+        HttpOpening::BodylessRead => {
+            open.metadata.insert(
+                http_open::BODYLESS_READ_KEY.into(),
+                http_open::BODYLESS_READ.into(),
+            );
         }
+        HttpOpening::FixedPost(len)
+            if profile.small_256()
+                && (1..=http_open::MAX_POST_BODY as u64).contains(&len)
+                && open.initial_receive_window >= http_open::POST_EARLY_BYTES as u64 =>
+        {
+            open.metadata
+                .insert(http_open::POST_BYTES_KEY.into(), len.to_string());
+        }
+        HttpOpening::FixedPost(len)
+            if profile == http_open::Profile::Small256Uploads
+                && len > http_open::MAX_POST_BODY as u64 =>
+        {
+            open.metadata
+                .insert(http_open::UPLOAD_BYTES_KEY.into(), len.to_string());
+        }
+        _ => return None,
     }
-
-    /// The opposite of [`Self::peer_value`]. Anything else is an ordinary
-    /// opening, which is always correct and only slower.
-    pub(crate) fn from_peer_value(value: &str) -> Self {
-        match value {
-            "read" => return Self::BodylessRead,
-            "websocket" => return Self::WebSocket,
-            _ => {}
-        }
-        let Some(len) = value.strip_prefix("post=") else {
-            return Self::Ordinary;
-        };
-        match len.parse::<u64>() {
-            // One spelling for each length, so no sign and no leading zero.
-            Ok(parsed @ 1..) if parsed.to_string() == len => Self::FixedPost(parsed),
-            _ => Self::Ordinary,
-        }
-    }
-
-    /// Only the busy profile has enough guaranteed credit to allow an
-    /// entire bounded POST. Leave every other write on ordinary admission.
-    fn set_hint(
-        self,
-        open: &mut Open,
-        profile: impl Into<http_open::Profile>,
-    ) -> Option<http_open::InitialRequest> {
-        let profile = profile.into();
-        match self {
-            Self::BodylessRead => {
-                open.metadata.insert(
-                    http_open::BODYLESS_READ_KEY.into(),
-                    http_open::BODYLESS_READ.into(),
-                );
-            }
-            Self::FixedPost(len)
-                if profile.small_256()
-                    && (1..=http_open::MAX_POST_BODY as u64).contains(&len)
-                    && open.initial_receive_window >= http_open::POST_EARLY_BYTES as u64 =>
-            {
-                open.metadata
-                    .insert(http_open::POST_BYTES_KEY.into(), len.to_string());
-            }
-            Self::FixedPost(len)
-                if profile == http_open::Profile::Small256Uploads
-                    && len > http_open::MAX_POST_BODY as u64 =>
-            {
-                open.metadata
-                    .insert(http_open::UPLOAD_BYTES_KEY.into(), len.to_string());
-            }
-            _ => return None,
-        }
-        http_open::InitialRequest::from_open(open, profile)
-    }
+    http_open::InitialRequest::from_open(open, profile)
 }
 
 /// Stop speculating well before the ordinary two-second challenge timeout.
@@ -467,7 +420,7 @@ impl DeviceSession {
         }
         // The ordinary first OPEN also needs this hint so its OPENED can
         // offer slots. Other routes and unbounded uploads get no hint.
-        let shape = opening.set_hint(open, self.http_openings.profile())?;
+        let shape = set_http_opening_hint(opening, open, self.http_openings.profile())?;
         let now = Instant::now();
         // Before the nonce below, which hashes all the metadata.
         if self.http_openings.called(open.stream_id, now) && warm.ask(&self.key, now) {
@@ -800,7 +753,7 @@ mod tests {
                 window,
             );
             open.metadata.insert("body_length".into(), "0".into());
-            let shape = HttpOpening::FixedPost(len).set_hint(&mut open, large);
+            let shape = set_http_opening_hint(HttpOpening::FixedPost(len), &mut open, large);
             assert_eq!(
                 shape,
                 allowed.then_some(http_open::InitialRequest::FixedPost(len as usize))
@@ -825,7 +778,7 @@ mod tests {
         ] {
             let mut open = Open::new("id", "s", 1, 2, "op", "svc", "http_forward", window, window);
             open.metadata.insert("body_length".into(), "0".into());
-            let shape = HttpOpening::FixedPost(len).set_hint(&mut open, profile);
+            let shape = set_http_opening_hint(HttpOpening::FixedPost(len), &mut open, profile);
             assert_eq!(shape.is_some(), allowed);
             assert_eq!(
                 open.metadata.contains_key(http_open::UPLOAD_BYTES_KEY),

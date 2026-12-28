@@ -71,13 +71,13 @@ impl PeerConsumerDiagnosticH3Code {
 
 /// Authenticated bounded identity for one forwarded consumer request.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct PeerConsumerDiagnosticContext {
-    pub(crate) tenant_id: Uuid,
-    pub(crate) device_id: Uuid,
-    pub(crate) session_id: String,
-    pub(crate) epoch: u64,
-    pub(crate) service_id: Uuid,
-    pub(crate) request_id: String,
+pub struct PeerConsumerDiagnosticContext {
+    pub tenant_id: Uuid,
+    pub device_id: Uuid,
+    pub session_id: String,
+    pub epoch: u64,
+    pub service_id: Uuid,
+    pub request_id: String,
 }
 
 impl PeerConsumerDiagnosticRole {
@@ -187,7 +187,7 @@ fn decode_event(
 
 /// Cloneable bounded state for the consumer peer route.
 #[derive(Clone, Default)]
-pub(crate) struct PeerConsumerDiagnostics {
+pub struct PeerConsumerDiagnostics {
     state: Arc<PeerConsumerDiagnosticState>,
 }
 
@@ -197,7 +197,7 @@ impl PeerConsumerDiagnostics {
     /// The role's count and its latest event change in one atomic step, and
     /// the sequence is drawn by the step that installs them, so the latest
     /// event is the one with the highest sequence.
-    pub(crate) fn record(
+    pub fn record(
         &self,
         context: &PeerConsumerDiagnosticContext,
         role: PeerConsumerDiagnosticRole,
@@ -232,7 +232,7 @@ impl PeerConsumerDiagnostics {
 
     /// Return the bounded typed view used by the relay snapshot.
     #[must_use]
-    pub(crate) fn snapshot(&self) -> PeerConsumerDiagnosticSnapshot {
+    pub fn snapshot(&self) -> PeerConsumerDiagnosticSnapshot {
         let Some(view) = self.state.ledger.read(&self.state.arena) else {
             return PeerConsumerDiagnosticSnapshot {
                 unavailable: true,
@@ -277,7 +277,7 @@ fn diagnostic_now_ms() -> u64 {
 ///
 /// The input is inspected transiently at the relay boundary and is never
 /// copied into a snapshot or emitted as a diagnostic string.
-pub(crate) fn classify_h3_code(message: &str) -> PeerConsumerDiagnosticH3Code {
+pub fn classify_h3_code(message: &str) -> PeerConsumerDiagnosticH3Code {
     if message.contains("H3_FRAME_UNEXPECTED") {
         PeerConsumerDiagnosticH3Code::FrameUnexpected
     } else if message.contains("H3_REQUEST_CANCELLED") {

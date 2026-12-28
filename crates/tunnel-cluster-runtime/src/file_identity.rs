@@ -22,7 +22,7 @@ use std::{fs, io, ops::Deref, path::Path};
 
 /// A file's metadata together with an identity taken from the same object.
 #[derive(Debug)]
-pub(crate) struct Observed {
+pub struct Observed {
     metadata: fs::Metadata,
     identity: FileIdentity,
 }
@@ -35,19 +35,20 @@ struct FileIdentity {
 
 impl Observed {
     /// Observe `path` without following a final symbolic link.
-    pub(crate) fn path_no_follow(path: &Path) -> io::Result<Self> {
+    pub fn path_no_follow(path: &Path) -> io::Result<Self> {
         observe_path_no_follow(path)
     }
 
     /// Observe an open file or directory handle.
-    pub(crate) fn file(file: &fs::File) -> io::Result<Self> {
+    pub fn file(file: &fs::File) -> io::Result<Self> {
         let metadata = file.metadata()?;
         let identity = identity_of_file(file, &metadata)?;
         Ok(Self { metadata, identity })
     }
 
     /// Whether both observations are of the same file.
-    pub(crate) fn same_file(&self, other: &Self) -> bool {
+    #[must_use]
+    pub fn same_file(&self, other: &Self) -> bool {
         self.identity == other.identity
     }
 }

@@ -20,11 +20,11 @@ use tunnel_catalog::{
 use tunnel_protocol::ControlMessage;
 use uuid::Uuid;
 
-use super::*;
+use crate::node_fence::*;
 use crate::{
     RelayError, RelayOptions,
     actor::{ControlOutbound, ControlRegistration, RelayHandle},
-    relay_beacon::tests::{BeaconFault, SwitchableBeacons},
+    relay_beacon::test_support::{BeaconFault, SwitchableBeacons},
 };
 
 const INCARNATION: &str = "c40-incarnation";
@@ -253,13 +253,13 @@ fn m6c40_the_transition_table_and_the_shared_cell_agree() {
     assert_eq!(NodeFencePhase::decode(7), Fenced);
 
     let fence = NodeFence::new(INCARNATION, NODE_ID, EARLIER_BOOT);
-    fence.apply(Confirmed, NodeFenceEvidence::Refresh);
+    fence.apply_for_test(Confirmed, NodeFenceEvidence::Refresh);
     assert_eq!(fence.phase(), Held);
-    fence.apply(Lost, NodeFenceEvidence::Renew);
-    fence.apply(Lost, NodeFenceEvidence::Claim);
+    fence.apply_for_test(Lost, NodeFenceEvidence::Renew);
+    fence.apply_for_test(Lost, NodeFenceEvidence::Claim);
     assert_eq!(fence.phase(), Fenced);
     assert_eq!(fence.diagnostics().recoveries, 0);
-    fence.apply(Confirmed, NodeFenceEvidence::Refresh);
+    fence.apply_for_test(Confirmed, NodeFenceEvidence::Refresh);
     assert_eq!(fence.phase(), Held);
     assert_eq!(fence.diagnostics().recoveries, 1);
 }
@@ -318,11 +318,11 @@ async fn m6c40_a_fenced_relay_stays_fenced_and_writes_nothing_while_another_boot
     let shared: SharedCatalog = catalog.clone();
     let fence = NodeFence::new(INCARNATION, NODE_ID, EARLIER_BOOT);
     fence.establish(&shared).await.expect("establish");
-    fence.check_once(&shared).await;
+    fence.check_once_for_test(&shared).await;
     catalog.set_writes(BeaconFault::Fail);
-    fence.check_once(&shared).await;
+    fence.check_once_for_test(&shared).await;
     catalog.set_writes(BeaconFault::Hang);
-    fence.check_once(&shared).await;
+    fence.check_once_for_test(&shared).await;
     catalog.set_writes(BeaconFault::None);
     assert_eq!(
         fence.diagnostics(),
@@ -339,14 +339,14 @@ async fn m6c40_a_fenced_relay_stays_fenced_and_writes_nothing_while_another_boot
         .establish_node_fence(&boot(LATER_BOOT), NODE_FENCE_TTL)
         .await
         .expect("the later boot takes the fence");
-    fence.check_once(&shared).await;
+    fence.check_once_for_test(&shared).await;
     assert!(fence.is_fenced());
     // A failed check while fenced is not a recovery.
     catalog.set_writes(BeaconFault::Fail);
-    fence.check_once(&shared).await;
+    fence.check_once_for_test(&shared).await;
     catalog.set_writes(BeaconFault::None);
     for _ in 0..5 {
-        fence.check_once(&shared).await;
+        fence.check_once_for_test(&shared).await;
     }
     assert_eq!(
         fence.diagnostics(),
@@ -391,11 +391,11 @@ async fn m6c40_a_fenced_relay_recovers_once_the_holders_fence_has_lapsed() {
         .establish_node_fence(&boot(LATER_BOOT), short)
         .await
         .expect("the later boot takes the fence, and then dies");
-    fence.check_once(&shared).await;
+    fence.check_once_for_test(&shared).await;
     assert!(fence.is_fenced());
 
     tokio::time::sleep(short + Duration::from_millis(200)).await;
-    fence.check_once(&shared).await;
+    fence.check_once_for_test(&shared).await;
     assert_eq!(
         fence.diagnostics(),
         NodeFenceDiagnostics {

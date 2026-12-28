@@ -95,18 +95,18 @@ const INDEX_MASK: u64 = (1 << INDEX_BITS) - 1;
 const NIL: u64 = INDEX_MASK;
 /// Nodes in one pool chunk: 90 KB of blocks, built by whoever first needs
 /// it.
-pub(crate) const CHUNK_NODES: usize = 1024;
+pub const CHUNK_NODES: usize = 1024;
 /// Reader cells in one arena: how many snapshots of it may be in progress
 /// at once before one is refused.  Recorders scan this many cells.
-pub(crate) const READER_CELLS: usize = 32;
+pub const READER_CELLS: usize = 32;
 /// Parked blocks one reclamation examines.  Larger than the blocks one
 /// record unlinks, so reclamation outpaces parking.
-pub(crate) const RECLAIM_BATCH: usize = 64;
+pub const RECLAIM_BATCH: usize = 64;
 /// Payload words per record block.
 const BLOCK_WORDS: usize = 7;
 
 /// Add one to a counter without wrapping and return the new value.
-pub(crate) fn bump(counter: &AtomicU64) -> u64 {
+pub fn bump(counter: &AtomicU64) -> u64 {
     match counter.try_update(ORD, ORD, |value| value.checked_add(1)) {
         Ok(previous) => previous + 1,
         Err(_) => u64::MAX,
@@ -114,19 +114,19 @@ pub(crate) fn bump(counter: &AtomicU64) -> u64 {
 }
 
 /// The current value of a counter.
-pub(crate) fn read(counter: &AtomicU64) -> u64 {
+pub fn read(counter: &AtomicU64) -> u64 {
     counter.load(ORD)
 }
 
 /// The position of `value` in a closed vocabulary table.
-pub(crate) fn code_of<T: PartialEq>(all: &[T], value: &T) -> u64 {
+pub fn code_of<T: PartialEq>(all: &[T], value: &T) -> u64 {
     all.iter()
         .position(|candidate| candidate == value)
         .map_or(u64::MAX, |position| position as u64)
 }
 
 /// The vocabulary entry a recorded code names.
-pub(crate) fn variant<T: Copy>(all: &[T], code: u64) -> Option<T> {
+pub fn variant<T: Copy>(all: &[T], code: u64) -> Option<T> {
     all.get(usize::try_from(code).ok()?).copied()
 }
 
@@ -141,9 +141,9 @@ fn next_tag(word: u64) -> u64 {
 
 /// One pool node: a link used by the free list (and by record chains) and a
 /// body made only of atomics.
-pub(crate) struct Node<B> {
+pub struct Node<B> {
     link: AtomicU64,
-    pub(crate) body: B,
+    pub body: B,
 }
 
 impl<B: Default> Default for Node<B> {
@@ -166,7 +166,7 @@ type Chunk<B> = OnceLock<Box<[Node<B>]>>;
 /// every existing node is then retained, parked or held by a recorder in
 /// flight -- and never past its cap; nodes are never returned to the
 /// allocator while the pool lives.
-pub(crate) struct Pool<B> {
+pub struct Pool<B> {
     chunks: Box<[Chunk<B>]>,
     /// The cap: no index at or above it is ever handed out.
     limit: u64,
@@ -186,7 +186,7 @@ impl<B> fmt::Debug for Pool<B> {
 
 impl<B: Default> Pool<B> {
     /// An empty pool that will never hold more than `limit` nodes.
-    pub(crate) fn new(limit: usize) -> Self {
+    pub fn new(limit: usize) -> Self {
         let limit = limit.min(usize::try_from(NIL).unwrap_or(usize::MAX));
         Self {
             chunks: (0..limit.div_ceil(CHUNK_NODES))
@@ -199,7 +199,7 @@ impl<B: Default> Pool<B> {
     }
 
     /// The node at `index`, if that index has been allocated.
-    pub(crate) fn node(&self, index: u64) -> Option<&Node<B>> {
+    pub fn node(&self, index: u64) -> Option<&Node<B>> {
         if index >= self.limit {
             return None;
         }
@@ -208,13 +208,13 @@ impl<B: Default> Pool<B> {
     }
 
     /// One more than the highest index ever handed out.
-    pub(crate) fn allocated(&self) -> u64 {
+    pub fn allocated(&self) -> u64 {
         self.allocated.load(ORD)
     }
 
     /// Take exclusive ownership of a node.  `None` only when every node the
     /// cap allows is in use.
-    pub(crate) fn acquire(&self) -> Option<u64> {
+    pub fn acquire(&self) -> Option<u64> {
         let mut head = self.free.load(ORD);
         loop {
             let index = head & INDEX_MASK;
@@ -251,7 +251,7 @@ impl<B: Default> Pool<B> {
     /// Take `want` nodes, appending them to `taken`: as many as the free
     /// list holds in one compare-and-swap, the rest newly allocated.  On
     /// exhaustion nothing is kept and `false` is returned.
-    pub(crate) fn acquire_many(&self, want: usize, taken: &mut Vec<u64>) -> bool {
+    pub fn acquire_many(&self, want: usize, taken: &mut Vec<u64>) -> bool {
         let start = taken.len();
         let mut head = self.free.load(ORD);
         loop {
@@ -291,7 +291,7 @@ impl<B: Default> Pool<B> {
     }
 
     /// Give exclusively owned nodes back in one compare-and-swap.
-    pub(crate) fn release_many(&self, indices: &[u64]) {
+    pub fn release_many(&self, indices: &[u64]) {
         let (Some(first), Some(last)) = (indices.first(), indices.last()) else {
             return;
         };
@@ -319,7 +319,7 @@ impl<B: Default> Pool<B> {
     }
 
     /// Give an exclusively owned node back.
-    pub(crate) fn release(&self, index: u64) {
+    pub fn release(&self, index: u64) {
         let Some(node) = self.node(index) else {
             return;
         };
@@ -340,7 +340,7 @@ impl<B: Default> Pool<B> {
 /// One block: its payload words, and three words used only while it is
 /// parked between being unlinked and being reused.
 #[derive(Default)]
-pub(crate) struct WordBlock {
+pub struct WordBlock {
     words: [AtomicU64; BLOCK_WORDS],
     /// The arena epoch at which the block was unlinked.
     retired_at: AtomicU64,
@@ -371,19 +371,19 @@ static READS_REFUSED: AtomicU64 = AtomicU64::new(0);
 /// while it is stalled, so under a sustained hundred thousand records a
 /// second the cap is reached in well under a second; records are then
 /// refused and counted here until the reader resumes.
-pub(crate) fn records_dropped() -> u64 {
+pub fn records_dropped() -> u64 {
     read(&RECORDS_DROPPED)
 }
 
 /// How many reads were refused, and reported as unavailable, because
 /// [`READER_CELLS`] reads of the same arena were already in progress.
-pub(crate) fn reads_refused() -> u64 {
+pub fn reads_refused() -> u64 {
     read(&READS_REFUSED)
 }
 
 /// The blocks records and ledger states are written into, the blocks
 /// parked until no reader can still reach them, and the announced readers.
-pub(crate) struct Arena {
+pub struct Arena {
     blocks: Pool<WordBlock>,
     /// The first block of the list recorders park onto, or [`NIL`].
     parked: AtomicU64,
@@ -408,7 +408,7 @@ impl fmt::Debug for Arena {
 }
 
 /// A reader's announcement, withdrawn when dropped.
-pub(crate) struct Reading<'a> {
+pub struct Reading<'a> {
     arena: &'a Arena,
     cell: usize,
 }
@@ -425,7 +425,7 @@ impl Drop for Reading<'_> {
 impl Arena {
     /// An arena that will never hold more than `blocks` blocks (88 bytes
     /// each).
-    pub(crate) fn new(blocks: usize) -> Self {
+    pub fn new(blocks: usize) -> Self {
         Self {
             blocks: Pool::new(blocks),
             parked: AtomicU64::new(NIL),
@@ -443,26 +443,26 @@ impl Arena {
     }
 
     /// Records this arena refused for want of blocks.
-    #[cfg(test)]
-    pub(crate) fn dropped(&self) -> u64 {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn dropped(&self) -> u64 {
         read(&self.dropped)
     }
 
     /// Take every reader cell that is free, so the next read is refused.
-    #[cfg(test)]
-    pub(crate) fn occupy_readers(&self) -> Vec<Reading<'_>> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn occupy_readers(&self) -> Vec<Reading<'_>> {
         std::iter::from_fn(|| self.announce()).collect()
     }
 
     /// Blocks ever allocated.
-    #[cfg(test)]
-    pub(crate) fn allocated(&self) -> u64 {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn allocated(&self) -> u64 {
         self.blocks.allocated()
     }
 
     /// Whether any block is parked awaiting a reader.
-    #[cfg(test)]
-    pub(crate) fn has_parked(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_parked(&self) -> bool {
         self.parked.load(ORD) != NIL || self.set_aside.load(ORD) & INDEX_MASK != NIL
     }
 
@@ -827,7 +827,7 @@ const SLOT_READ_ATTEMPTS: usize = 4;
 /// up after a fixed number of attempts and reports it empty -- which it
 /// was, between two of those changes, only for a slot being cleared.
 /// Callers use it for a record set once and cleared once.
-pub(crate) struct Slot(AtomicU64);
+pub struct Slot(AtomicU64);
 
 impl Default for Slot {
     fn default() -> Self {
@@ -853,7 +853,7 @@ impl Slot {
     }
 
     /// Replace the held record and recycle the one displaced.
-    pub(crate) fn set(&self, arena: &Arena, record: WordWriter) {
+    pub fn set(&self, arena: &Arena, record: WordWriter) {
         match arena.store(&record.0) {
             Some(head) => self.replace(arena, head),
             None => arena.refuse_record(),
@@ -861,12 +861,12 @@ impl Slot {
     }
 
     /// Empty the slot and recycle what it held.
-    pub(crate) fn clear(&self, arena: &Arena) {
+    pub fn clear(&self, arena: &Arena) {
         self.replace(arena, NIL);
     }
 
     /// The held record, read whole or not at all.
-    pub(crate) fn read(&self, arena: &Arena) -> Option<WordReader> {
+    pub fn read(&self, arena: &Arena) -> Option<WordReader> {
         for _ in 0..SLOT_READ_ATTEMPTS {
             let word = self.0.load(ORD);
             if word & INDEX_MASK == NIL {
@@ -882,7 +882,7 @@ impl Slot {
 
 /// Where an entry's record is kept.
 #[derive(Clone, Copy)]
-pub(crate) enum Place {
+pub enum Place {
     /// The next position of a group used as a ring: the newest commits are
     /// retained, the oldest displaced.
     Push(usize),
@@ -892,7 +892,7 @@ pub(crate) enum Place {
 
 /// The order reported for an entry, assigned by the commit that installs it.
 #[derive(Clone, Copy)]
-pub(crate) enum Order {
+pub enum Order {
     /// The commit's draw from the clock it was given.  A commit that loses
     /// the race to install draws again, so within one ledger a later
     /// commit always carries a later sequence.
@@ -902,43 +902,43 @@ pub(crate) enum Order {
 }
 
 /// One record offered to a ledger.
-pub(crate) struct Entry {
-    pub(crate) place: Place,
-    pub(crate) order: Order,
-    pub(crate) record: WordWriter,
+pub struct Entry {
+    pub place: Place,
+    pub order: Order,
+    pub record: WordWriter,
 }
 
 /// What a commit installed.
-pub(crate) struct Committed {
+pub struct Committed {
     /// The clock draw the installed state carries; zero without a clock.
-    pub(crate) sequence: u64,
+    pub sequence: u64,
     /// The bumped counters' new values, in the order they were named.
-    pub(crate) counts: Vec<u64>,
+    pub counts: Vec<u64>,
 }
 
 /// One retained record of a ledger state.
-pub(crate) struct Retained {
-    pub(crate) group: usize,
-    pub(crate) order: u64,
-    pub(crate) record: WordReader,
+pub struct Retained {
+    pub group: usize,
+    pub order: u64,
+    pub record: WordReader,
 }
 
 /// One state of a ledger.
-pub(crate) struct LedgerView {
-    pub(crate) counts: Vec<u64>,
+pub struct LedgerView {
+    pub counts: Vec<u64>,
     /// Sorted by group, then by order, lowest first.
-    pub(crate) retained: Vec<Retained>,
+    pub retained: Vec<Retained>,
 }
 
 impl LedgerView {
-    pub(crate) fn count(&self, index: usize) -> u64 {
+    pub fn count(&self, index: usize) -> u64 {
         self.counts.get(index).copied().unwrap_or(0)
     }
 }
 
 /// A test-only pause point inside [`Ledger::commit`].
-#[cfg(test)]
-pub(crate) type CommitHook = Box<dyn Fn(&'static str) + Send + Sync>;
+#[cfg(any(test, feature = "test-support"))]
+pub type CommitHook = Box<dyn Fn(&'static str) + Send + Sync>;
 
 /// One diagnostic family's whole reported state, replaced atomically.
 ///
@@ -951,7 +951,7 @@ pub(crate) type CommitHook = Box<dyn Fn(&'static str) + Send + Sync>;
 /// rebuilds from that one.  The commit that installs a root parks the nodes
 /// and records its root no longer names, so each is recycled once, and only
 /// after no reader can reach it.
-pub(crate) struct Ledger {
+pub struct Ledger {
     /// A version above the index of the root node.
     cell: AtomicU64,
     counters: usize,
@@ -961,16 +961,16 @@ pub(crate) struct Ledger {
     total: usize,
     /// Words under each child of the root.
     top_span: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     hook: OnceLock<CommitHook>,
     /// Passes a reader made over a state, to show a read is one pass.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     passes: AtomicU64,
 }
 
 impl Ledger {
     /// A ledger of `counters` counters and one group per capacity given.
-    pub(crate) fn new(counters: usize, capacities: &[usize]) -> Self {
+    pub fn new(counters: usize, capacities: &[usize]) -> Self {
         let mut total = counters;
         let mut groups = Vec::with_capacity(capacities.len());
         for capacity in capacities {
@@ -987,27 +987,27 @@ impl Ledger {
             groups,
             total,
             top_span,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             hook: OnceLock::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             passes: AtomicU64::new(0),
         }
     }
 
     /// Call `hook` at each step of every later commit.
-    #[cfg(test)]
-    pub(crate) fn park_commits(&self, hook: CommitHook) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn park_commits(&self, hook: CommitHook) {
         let _ = self.hook.set(hook);
     }
 
     /// Passes readers have made over a state of this ledger.
-    #[cfg(test)]
-    pub(crate) fn read_passes(&self) -> u64 {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn read_passes(&self) -> u64 {
         read(&self.passes)
     }
 
     fn at(&self, _step: &'static str) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(hook) = self.hook.get() {
             hook(_step);
         }
@@ -1048,7 +1048,7 @@ impl Ledger {
     /// change, drawing the sequence from `clock` if one is given.  `None`
     /// only if the arena is at its cap: nothing was recorded and the
     /// refusal is counted in [`records_dropped`].
-    pub(crate) fn commit(
+    pub fn commit(
         &self,
         arena: &Arena,
         clock: Option<&AtomicU64>,
@@ -1182,12 +1182,12 @@ impl Ledger {
     /// the state and its records, none of which can be recycled until it is
     /// done.  No recorder can make it repeat anything.  When it finishes it
     /// helps reclaim at most one bounded batch of parked blocks.
-    pub(crate) fn read(&self, arena: &Arena) -> Option<LedgerView> {
+    pub fn read(&self, arena: &Arena) -> Option<LedgerView> {
         let Some(_reading) = arena.announce() else {
             bump(&READS_REFUSED);
             return None;
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         bump(&self.passes);
         let mut words = vec![0_u64; self.total];
         let mut retained = Vec::new();
@@ -1219,42 +1219,42 @@ impl Ledger {
 }
 
 /// Encodes one record's fields as words.
-pub(crate) struct WordWriter(Vec<u64>);
+pub struct WordWriter(Vec<u64>);
 
 impl WordWriter {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self(Vec::new())
     }
 
-    pub(crate) fn u64(&mut self, value: u64) {
+    pub fn u64(&mut self, value: u64) {
         self.0.push(value);
     }
 
-    pub(crate) fn size(&mut self, value: usize) {
+    pub fn size(&mut self, value: usize) {
         self.0.push(value as u64);
     }
 
-    pub(crate) fn flag(&mut self, value: bool) {
+    pub fn flag(&mut self, value: bool) {
         self.0.push(u64::from(value));
     }
 
-    pub(crate) fn opt_u64(&mut self, value: Option<u64>) {
+    pub fn opt_u64(&mut self, value: Option<u64>) {
         self.flag(value.is_some());
         self.0.push(value.unwrap_or(0));
     }
 
-    pub(crate) fn uuid(&mut self, value: Uuid) {
+    pub fn uuid(&mut self, value: Uuid) {
         let (high, low) = value.as_u64_pair();
         self.0.push(high);
         self.0.push(low);
     }
 
-    pub(crate) fn opt_uuid(&mut self, value: Option<Uuid>) {
+    pub fn opt_uuid(&mut self, value: Option<Uuid>) {
         self.flag(value.is_some());
         self.uuid(value.unwrap_or_default());
     }
 
-    pub(crate) fn text(&mut self, value: &str) {
+    pub fn text(&mut self, value: &str) {
         self.0.push(value.len() as u64);
         for chunk in value.as_bytes().chunks(8) {
             let mut bytes = [0_u8; 8];
@@ -1265,16 +1265,16 @@ impl WordWriter {
         }
     }
 
-    pub(crate) fn opt_text(&mut self, value: Option<&str>) {
+    pub fn opt_text(&mut self, value: Option<&str>) {
         self.flag(value.is_some());
         self.text(value.unwrap_or(""));
     }
 
-    pub(crate) fn label<const N: usize>(&mut self, table: &LabelTable<N>, value: &'static str) {
+    pub fn label<const N: usize>(&mut self, table: &LabelTable<N>, value: &'static str) {
         self.0.push(table.index(value));
     }
 
-    pub(crate) fn opt_label<const N: usize>(
+    pub fn opt_label<const N: usize>(
         &mut self,
         table: &LabelTable<N>,
         value: Option<&'static str>,
@@ -1284,46 +1284,52 @@ impl WordWriter {
     }
 }
 
+impl Default for WordWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Decodes one record's fields in the order they were written.
-pub(crate) struct WordReader {
+pub struct WordReader {
     words: Vec<u64>,
     at: usize,
 }
 
 impl WordReader {
-    pub(crate) fn u64(&mut self) -> Option<u64> {
+    pub fn u64(&mut self) -> Option<u64> {
         let value = self.words.get(self.at).copied()?;
         self.at += 1;
         Some(value)
     }
 
-    pub(crate) fn size(&mut self) -> Option<usize> {
+    pub fn size(&mut self) -> Option<usize> {
         usize::try_from(self.u64()?).ok()
     }
 
-    pub(crate) fn flag(&mut self) -> Option<bool> {
+    pub fn flag(&mut self) -> Option<bool> {
         Some(self.u64()? != 0)
     }
 
-    pub(crate) fn opt_u64(&mut self) -> Option<Option<u64>> {
+    pub fn opt_u64(&mut self) -> Option<Option<u64>> {
         let present = self.flag()?;
         let value = self.u64()?;
         Some(present.then_some(value))
     }
 
-    pub(crate) fn uuid(&mut self) -> Option<Uuid> {
+    pub fn uuid(&mut self) -> Option<Uuid> {
         let high = self.u64()?;
         let low = self.u64()?;
         Some(Uuid::from_u64_pair(high, low))
     }
 
-    pub(crate) fn opt_uuid(&mut self) -> Option<Option<Uuid>> {
+    pub fn opt_uuid(&mut self) -> Option<Option<Uuid>> {
         let present = self.flag()?;
         let value = self.uuid()?;
         Some(present.then_some(value))
     }
 
-    pub(crate) fn text(&mut self) -> Option<String> {
+    pub fn text(&mut self) -> Option<String> {
         let length = self.size()?;
         let mut bytes = Vec::with_capacity(length);
         for _ in 0..length.div_ceil(8) {
@@ -1333,17 +1339,17 @@ impl WordReader {
         String::from_utf8(bytes).ok()
     }
 
-    pub(crate) fn opt_text(&mut self) -> Option<Option<String>> {
+    pub fn opt_text(&mut self) -> Option<Option<String>> {
         let present = self.flag()?;
         let value = self.text()?;
         Some(present.then_some(value))
     }
 
-    pub(crate) fn label<const N: usize>(&mut self, table: &LabelTable<N>) -> Option<&'static str> {
+    pub fn label<const N: usize>(&mut self, table: &LabelTable<N>) -> Option<&'static str> {
         table.label(self.u64()?)
     }
 
-    pub(crate) fn opt_label<const N: usize>(
+    pub fn opt_label<const N: usize>(
         &mut self,
         table: &LabelTable<N>,
     ) -> Option<Option<&'static str>> {
@@ -1358,7 +1364,7 @@ impl WordReader {
 }
 
 /// The label reported for a static label that did not fit a table.
-pub(crate) const OVERFLOW_LABEL: &str = "other";
+pub const OVERFLOW_LABEL: &str = "other";
 
 /// A set-once table giving each distinct static label a small index.
 ///
@@ -1367,13 +1373,13 @@ pub(crate) const OVERFLOW_LABEL: &str = "other";
 /// reported as [`OVERFLOW_LABEL`] and counted in [`Self::overflowed`]; a
 /// debug build asserts instead, because it means the table is too small for
 /// the vocabulary.
-pub(crate) struct LabelTable<const N: usize> {
+pub struct LabelTable<const N: usize> {
     labels: [OnceLock<&'static str>; N],
     overflowed: AtomicU64,
 }
 
 impl<const N: usize> LabelTable<N> {
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             labels: [const { OnceLock::new() }; N],
             overflowed: AtomicU64::new(0),
@@ -1381,7 +1387,7 @@ impl<const N: usize> LabelTable<N> {
     }
 
     /// The index of `label`, assigning the next free one on first use.
-    pub(crate) fn index(&self, label: &'static str) -> u64 {
+    pub fn index(&self, label: &'static str) -> u64 {
         match self.assign(label) {
             Some(index) => index,
             None => {
@@ -1402,7 +1408,7 @@ impl<const N: usize> LabelTable<N> {
     }
 
     /// The label an index names.
-    pub(crate) fn label(&self, index: u64) -> Option<&'static str> {
+    pub fn label(&self, index: u64) -> Option<&'static str> {
         let index = usize::try_from(index).ok()?;
         if index == N {
             return Some(OVERFLOW_LABEL);
@@ -1411,14 +1417,20 @@ impl<const N: usize> LabelTable<N> {
     }
 
     /// One more than the largest index, counting the overflow index.
-    pub(crate) const fn indices(&self) -> usize {
+    pub const fn indices(&self) -> usize {
         N + 1
     }
 
     /// How many times a label did not fit and was reported as
     /// [`OVERFLOW_LABEL`].
-    pub(crate) fn overflowed(&self) -> u64 {
+    pub fn overflowed(&self) -> u64 {
         read(&self.overflowed)
+    }
+}
+
+impl<const N: usize> Default for LabelTable<N> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

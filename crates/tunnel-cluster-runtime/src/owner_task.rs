@@ -11,8 +11,16 @@ use std::{fmt, future::Future, sync::OnceLock};
 use tokio::sync::{mpsc, oneshot};
 
 /// The command channel of one owning task, started on first use.
-pub(crate) struct OwnerTask<C> {
+pub struct OwnerTask<C> {
     sender: OnceLock<mpsc::Sender<C>>,
+}
+
+impl<C> Default for OwnerTask<C> {
+    fn default() -> Self {
+        Self {
+            sender: OnceLock::new(),
+        }
+    }
 }
 
 impl<C> fmt::Debug for OwnerTask<C> {
@@ -25,7 +33,8 @@ impl<C> fmt::Debug for OwnerTask<C> {
 }
 
 impl<C: Send + 'static> OwnerTask<C> {
-    pub(crate) const fn new() -> Self {
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             sender: OnceLock::new(),
         }
@@ -48,7 +57,7 @@ impl<C: Send + 'static> OwnerTask<C> {
 
     /// Queue one command that needs no answer.  `false` means the owning
     /// task is gone (its runtime shut down) and the command was dropped.
-    pub(crate) async fn send<F, Fut>(&self, capacity: usize, run: F, command: C) -> bool
+    pub async fn send<F, Fut>(&self, capacity: usize, run: F, command: C) -> bool
     where
         F: FnOnce(mpsc::Receiver<C>) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
@@ -57,7 +66,7 @@ impl<C: Send + 'static> OwnerTask<C> {
     }
 
     /// [`Self::send`] for a command that may be lost: a full queue drops it.
-    pub(crate) fn offer<F, Fut>(&self, capacity: usize, run: F, command: C)
+    pub fn offer<F, Fut>(&self, capacity: usize, run: F, command: C)
     where
         F: FnOnce(mpsc::Receiver<C>) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
@@ -66,14 +75,14 @@ impl<C: Send + 'static> OwnerTask<C> {
     }
 
     /// The way into the queue, once a command has used it.
-    #[cfg(test)]
-    pub(crate) fn queue(&self) -> mpsc::Sender<C> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn queue(&self) -> mpsc::Sender<C> {
         self.sender.get().expect("a command was sent").clone()
     }
 
     /// Queue one command and wait for the owner's answer.  `None` means the
     /// owning task is gone and nothing answered.
-    pub(crate) async fn request<R, F, Fut>(
+    pub async fn request<R, F, Fut>(
         &self,
         capacity: usize,
         run: F,

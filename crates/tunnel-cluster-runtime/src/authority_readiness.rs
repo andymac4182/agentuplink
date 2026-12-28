@@ -38,22 +38,22 @@ use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{CatalogConnectionFailure, SharedCatalog};
 
 /// How often the authority is checked.
-pub(crate) const PROBE_INTERVAL: Duration = Duration::from_secs(1);
+pub const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The bound on one check: the lane's own verification deadline (2 s) plus
 /// its reply deadline (2 s), and one second of margin.  A check still
 /// pending at this bound counts as failed.
-pub(crate) const PROBE_DEADLINE: Duration = Duration::from_secs(5);
+pub const PROBE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How long one successful check keeps the relay ready.  It covers the next
 /// check's interval and deadline, so a healthy authority never flaps, and it
 /// is the longest a stopped probe task can leave a stale `ready`.
-pub(crate) const READY_FOR: Duration = PROBE_INTERVAL
+pub const READY_FOR: Duration = PROBE_INTERVAL
     .saturating_add(PROBE_DEADLINE)
     .saturating_add(Duration::from_secs(1));
 
 /// The published authority state of one single relay.
-pub(crate) struct AuthorityReadiness {
+pub struct AuthorityReadiness {
     origin: Instant,
     /// Milliseconds since `origin` until which the relay is ready; `0` is
     /// never ready.
@@ -148,18 +148,21 @@ impl AuthorityReadiness {
     }
 
     /// Whether the last check succeeded recently enough.  Reads one atomic.
-    pub(crate) fn is_ready(&self) -> bool {
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
         self.now_ms() < self.ready_until_ms.load(Ordering::Acquire)
     }
 
     /// Checks run so far.
-    pub(crate) fn checks(&self) -> u64 {
+    #[must_use]
+    pub fn checks(&self) -> u64 {
         self.checks.load(Ordering::Relaxed)
     }
 
     /// Failed checks by fixed failure class; a class that never failed is
     /// absent.
-    pub(crate) fn failures(&self) -> BTreeMap<&'static str, u64> {
+    #[must_use]
+    pub fn failures(&self) -> BTreeMap<&'static str, u64> {
         FAILURE_CLASSES
             .iter()
             .zip(&self.failures)
@@ -181,7 +184,7 @@ impl AuthorityReadiness {
     }
 
     /// Start the check loop for `catalog`; it stops when `cancel` fires.
-    pub(crate) fn spawn(catalog: SharedCatalog, cancel: CancellationToken) -> Arc<Self> {
+    pub fn spawn(catalog: SharedCatalog, cancel: CancellationToken) -> Arc<Self> {
         let readiness = Arc::new(Self::new());
         let state = readiness.clone();
         tokio::spawn(async move {
@@ -191,6 +194,31 @@ impl AuthorityReadiness {
             }
         });
         readiness
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_for_test() -> Self {
+        Self::new()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn mark_ready_for_test(&self) {
+        self.mark_ready();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn mark_unready_for_test(&self) {
+        self.mark_unready();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_ready_until_ms_for_test(&self, ms: u64) {
+        self.ready_until_ms.store(ms, Ordering::Release);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn count_failure_for_test(&self, class: CatalogConnectionFailure) {
+        self.count_failure(class);
     }
 }
 
@@ -233,5 +261,22 @@ async fn check_loop(catalog: SharedCatalog, state: Arc<AuthorityReadiness>) {
 }
 
 #[cfg(test)]
-#[path = "authority_readiness_tests.rs"]
-mod tests;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_failure_class_has_its_own_counter_slot() {
+        for (slot, class) in FAILURE_CLASSES.iter().enumerate() {
+            assert_eq!(failure_slot(*class), slot, "{}", class.as_str());
+        }
+        let readiness = AuthorityReadiness::new();
+        assert!(readiness.failures().is_empty());
+        readiness.count_failure(CatalogConnectionFailure::RunChanged);
+        readiness.count_failure(CatalogConnectionFailure::RunChanged);
+        readiness.count_failure(CatalogConnectionFailure::Timeout);
+        assert_eq!(
+            readiness.failures(),
+            BTreeMap::from([("run_changed", 2), ("timeout", 1)])
+        );
+    }
+}

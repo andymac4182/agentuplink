@@ -33,7 +33,7 @@ pub const MAX_OWNER_ROUTE_CACHE: Duration = Duration::from_secs(5);
 
 /// How long after a device left its relay a request waits for it to come to
 /// another.  A device that moves needs about a third of a second.
-pub(crate) const MAX_MOVE_WAIT: Duration = Duration::from_secs(2);
+pub const MAX_MOVE_WAIT: Duration = Duration::from_secs(2);
 
 /// The delays between two looks for a device that is on its way, one look at
 /// a time for each device.
@@ -244,13 +244,13 @@ pub fn resolve_echo_service(
     services: &[ServiceRecord],
     target: ServiceTarget<'_>,
 ) -> Result<Uuid, ServiceResolutionError> {
-    resolve_service(services, target, crate::ECHO_SERVICE_TYPE)
+    resolve_service(services, target, crate::clock::ECHO_SERVICE_TYPE)
 }
 
 /// Resolve one service target to an active service of exactly
 /// `service_type`, under the same identifier, label and ambiguity rules as
 /// [`resolve_echo_service`].  The HTTP forwarding routes use this with
-/// [`crate::HTTP_FORWARD_SERVICE_TYPE`], so an echo service can never be
+/// [`crate::clock::HTTP_FORWARD_SERVICE_TYPE`], so an echo service can never be
 /// reached through an HTTP route or the reverse.
 pub fn resolve_service(
     services: &[ServiceRecord],
@@ -394,7 +394,7 @@ struct CachedOwner {
 }
 
 /// What this router knows of a device that a request could not reach.
-pub(crate) enum Whereabouts {
+pub enum Whereabouts {
     /// It did not know the device a moment ago, or the device has been away
     /// for longer than [`MAX_MOVE_WAIT`].
     Unknown,
@@ -463,10 +463,10 @@ enum RouteCacheCommand {
     Invalidate(OwnerScope),
     Clear,
     /// Answer nothing from the next [`Self::Leave`] or [`Self::Unowned`] on.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     Stall(Stall),
     /// The stored entry, untouched.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     Peek {
         scope: OwnerScope,
         reply: oneshot::Sender<Option<CachedOwner>>,
@@ -474,14 +474,14 @@ enum RouteCacheCommand {
 }
 
 /// A test's hold on the route-cache task.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 struct Stall {
     /// Fill the queue as well.
     queue: Option<mpsc::Sender<RouteCacheCommand>>,
     until: oneshot::Receiver<()>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Stall {
     async fn over(self, scope: OwnerScope) {
         if let Some(queue) = self.queue {
@@ -507,10 +507,10 @@ impl RouteCache {
 
     async fn run(mut commands: mpsc::Receiver<RouteCacheCommand>) {
         let mut cache: HashMap<OwnerScope, CachedOwner> = HashMap::new();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let mut stall: Option<Stall> = None;
         while let Some(command) = commands.recv().await {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if let RouteCacheCommand::Leave(_) | RouteCacheCommand::Unowned { .. } = command
                 && let Some(stall) = stall.take()
             {
@@ -568,9 +568,9 @@ impl RouteCache {
                     cache.remove(&scope);
                 }
                 RouteCacheCommand::Clear => cache.clear(),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 RouteCacheCommand::Stall(next) => stall = Some(next),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 RouteCacheCommand::Peek { scope, reply } => {
                     let _ = reply.send(cache.get(&scope).cloned());
                 }
@@ -603,7 +603,7 @@ impl RouteCache {
             .await;
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     async fn peek(&self, scope: OwnerScope) -> Option<CachedOwner> {
         self.owner
             .request(ROUTE_CACHE_COMMANDS, Self::run, |reply| {
@@ -784,7 +784,7 @@ where
     /// caller that binds a remote read afterwards ([`Self::bind_remote`]) must
     /// cache it from that time, not from before the lookup, or a slow read
     /// would receive a cache lifetime its lease no longer covers.
-    pub(crate) async fn resolve_observed(
+    pub async fn resolve_observed(
         &self,
         scope: OwnerScope,
         now: DateTime<Utc>,
@@ -799,7 +799,7 @@ where
     /// Read ownership from the directory even when this ingress was the local
     /// owner a moment ago. A device may already hold a new data ticket from
     /// another relay. Preserve the cache's epoch fence across the lookup.
-    pub(crate) async fn lookup_observed(
+    pub async fn lookup_observed(
         &self,
         scope: OwnerScope,
         now: DateTime<Utc>,
@@ -820,7 +820,7 @@ where
     /// Route to the owner a directory read returned, and cache it through the
     /// same epoch fence whichever read it was.  `lookup_now` is the caller's
     /// wall time before the read plus the monotonic time since.
-    pub(crate) async fn route_read(
+    pub async fn route_read(
         &self,
         scope: OwnerScope,
         owner: Option<OwnerClaim>,
@@ -871,7 +871,7 @@ where
     /// earlier clock, so only a route this router produced can be bound and
     /// its cache lifetime starts from the read.  A local route is returned
     /// unchanged.
-    pub(crate) async fn bind_remote(
+    pub async fn bind_remote(
         &self,
         scope: OwnerScope,
         route: OwnerRoute,
@@ -909,14 +909,14 @@ where
     /// an authenticated `OWNER_CHANGED`/`NOT_DISPATCHED` admission result, and
     /// when this relay finds that a session of its own has ended.  A route to a
     /// newer owner stays.
-    pub(crate) async fn leave(&self, owner: &OwnerToken) {
+    pub async fn leave(&self, owner: &OwnerToken) {
         let owner = Box::new(owner.clone());
         self.cache.send(RouteCacheCommand::Leave(owner)).await;
     }
 
     /// [`Self::leave`] for a caller that must not wait.  The router may not
     /// learn it then, and the next refusal says it again.
-    pub(crate) fn offer_leave(&self, owner: &OwnerToken) {
+    pub fn offer_leave(&self, owner: &OwnerToken) {
         let command = RouteCacheCommand::Leave(Box::new(owner.clone()));
         self.cache
             .owner
@@ -925,7 +925,7 @@ where
 
     /// The device registers here, and this owner has no session.  False if
     /// that owner may be an earlier one, so its claim must be read again.
-    pub(crate) async fn comes_as(&self, owner: &OwnerToken, read: bool) -> bool {
+    pub async fn comes_as(&self, owner: &OwnerToken, read: bool) -> bool {
         let owner = Box::new(owner.clone());
         self.cache
             .owner
@@ -937,7 +937,7 @@ where
     }
 
     /// A read that began at `asked` found the device at no relay.
-    pub(crate) async fn unowned(&self, scope: OwnerScope, asked: Instant) {
+    pub async fn unowned(&self, scope: OwnerScope, asked: Instant) {
         self.cache
             .send(RouteCacheCommand::Unowned { scope, asked })
             .await;
@@ -945,7 +945,7 @@ where
 
     /// What is known of a device that a request could not reach.  All requests
     /// that wait for a device share one task that looks for it.
-    pub(crate) async fn whereabouts(&self, scope: OwnerScope) -> Whereabouts
+    pub async fn whereabouts(&self, scope: OwnerScope) -> Whereabouts
     where
         D: 'static,
     {
@@ -967,8 +967,8 @@ where
 
     /// Once a device is seen to have left, answer nothing until the sender
     /// is dropped, and take no more commands either if `full`.
-    #[cfg(test)]
-    pub(crate) async fn stall(&self, full: bool) -> oneshot::Sender<()> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn stall(&self, full: bool) -> oneshot::Sender<()> {
         self.invalidate(OwnerScope::new(Uuid::nil(), Uuid::nil()))
             .await;
         let (release, until) = oneshot::channel();
@@ -979,8 +979,8 @@ where
     }
 
     /// The owner epoch this router currently goes by for `scope`, if any.
-    #[cfg(test)]
-    pub(crate) async fn cached_owner_epoch(&self, scope: OwnerScope) -> Option<u64> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn cached_owner_epoch(&self, scope: OwnerScope) -> Option<u64> {
         let entry = self.cache.peek(scope).await?;
         (entry.expires_at > Instant::now()).then_some(entry.owner.token.epoch)
     }
@@ -1136,13 +1136,13 @@ fn binding_matches(owner: &OwnerToken, binding: &VerifiedPeerBinding) -> bool {
 /// When an authority read was started, by the wall clock and by one that
 /// never steps.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct AuthorityReadStart {
+pub struct AuthorityReadStart {
     wall: DateTime<Utc>,
     monotonic: Instant,
 }
 
 impl AuthorityReadStart {
-    pub(crate) fn here() -> Self {
+    pub fn here() -> Self {
         Self {
             wall: Utc::now(),
             monotonic: Instant::now(),
@@ -1151,12 +1151,12 @@ impl AuthorityReadStart {
 
     /// The start plus the time since, so a read that waited is judged as old
     /// as it is.
-    pub(crate) fn now(self) -> DateTime<Utc> {
+    pub fn now(self) -> DateTime<Utc> {
         wall_after(self.wall, self.monotonic.elapsed())
     }
 
     /// The start by the clock that never steps.
-    pub(crate) const fn asked(self) -> Instant {
+    pub const fn asked(self) -> Instant {
         self.monotonic
     }
 }
@@ -1184,6 +1184,80 @@ fn bounded_cache_lifetime(
     };
     let ttl = lease.min(trust).min(configured);
     (!ttl.is_zero()).then_some(ttl)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// A signed membership binding for one remote node, from a synthetic key
+/// digest: routing only compares the binding's node, boot and validity.
+pub fn remote_binding_for_test(
+    node_id: &str,
+    boot_id: &str,
+    now: DateTime<Utc>,
+) -> VerifiedPeerBinding {
+    use chrono::Duration as ChronoDuration;
+    use std::collections::BTreeMap;
+    use tunnel_cluster::membership::{
+        MEMBERSHIP_SCHEMA_VERSION, MembershipCheckpoint, MembershipIssuer, MembershipPolicy,
+        MembershipRecord, MembershipVerifier, PrivateEndpointPolicy, RELAY_PEER_ROLE, RelayKey,
+        TrustedPublisherKey,
+    };
+    const DEPLOYMENT: &str = "routing-test";
+    const NONCE: &str = "routing-test-nonce";
+    let spki = "ab".repeat(32);
+    let endpoint_policy = PrivateEndpointPolicy::allowlisted(["127.0.0.1"], ["localhost"], [4433])
+        .expect("endpoint policy");
+    let policy =
+        MembershipPolicy::new(DEPLOYMENT, "inc-1", endpoint_policy).expect("membership policy");
+    let (issuer, _) = MembershipIssuer::generate("routing-test-publisher").expect("issuer");
+    let trusted = TrustedPublisherKey::new(
+        "routing-test-publisher",
+        issuer.public_key().expect("publisher key"),
+    )
+    .expect("trusted publisher");
+    let mut verifier = MembershipVerifier::new(policy, [trusted]).expect("verifier");
+    let checkpoint = issuer
+        .sign_checkpoint_bytes(MembershipCheckpoint {
+            schema_version: MEMBERSHIP_SCHEMA_VERSION,
+            deployment_id: DEPLOYMENT.to_owned(),
+            deployment_incarnation: "inc-1".to_owned(),
+            checkpoint_version: 1,
+            nonce: NONCE.to_owned(),
+            minimum_versions: BTreeMap::from([(node_id.to_owned(), 1)]),
+            issued_at: now - ChronoDuration::seconds(1),
+            not_before: now - ChronoDuration::seconds(1),
+            expires_at: now + ChronoDuration::seconds(30),
+        })
+        .expect("signed checkpoint");
+    verifier
+        .verify_checkpoint(&checkpoint, NONCE, now)
+        .expect("verified checkpoint");
+    let record = issuer
+        .sign_membership_bytes(MembershipRecord {
+            schema_version: MEMBERSHIP_SCHEMA_VERSION,
+            deployment_id: DEPLOYMENT.to_owned(),
+            deployment_incarnation: "inc-1".to_owned(),
+            node_id: node_id.to_owned(),
+            record_version: 1,
+            roles: vec![RELAY_PEER_ROLE.to_owned()],
+            peer_endpoint: "127.0.0.1:4433".to_owned(),
+            server_name: "localhost".to_owned(),
+            keys: vec![RelayKey {
+                key_id: format!("{node_id}-key"),
+                spki_sha256: spki.clone(),
+                not_before: now - ChronoDuration::seconds(1),
+                expires_at: now + ChronoDuration::seconds(30),
+                revoked: false,
+            }],
+            issued_at: now - ChronoDuration::seconds(1),
+            not_before: now - ChronoDuration::seconds(1),
+            expires_at: now + ChronoDuration::seconds(30),
+        })
+        .expect("signed membership");
+    verifier
+        .verify_membership(&record, now)
+        .expect("verified membership")
+        .bind_peer(node_id, boot_id, &spki, now)
+        .expect("peer binding")
 }
 
 #[cfg(test)]

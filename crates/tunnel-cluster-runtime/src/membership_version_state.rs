@@ -41,25 +41,25 @@ const FILE_MODE_MASK: u32 = 0o777;
 /// Timings for a single membership save. A missing value means the
 /// corresponding stage did not run or the writer could not return it.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct SaveTiming {
-    pub(crate) writer_queue_ms: Option<u64>,
-    pub(crate) read_ms: Option<u64>,
-    pub(crate) file_write_ms: Option<u64>,
-    pub(crate) file_sync_ms: Option<u64>,
-    pub(crate) rename_ms: Option<u64>,
-    pub(crate) parent_sync_ms: Option<u64>,
+pub struct SaveTiming {
+    pub writer_queue_ms: Option<u64>,
+    pub read_ms: Option<u64>,
+    pub file_write_ms: Option<u64>,
+    pub file_sync_ms: Option<u64>,
+    pub rename_ms: Option<u64>,
+    pub parent_sync_ms: Option<u64>,
     writer_finished: Option<Instant>,
 }
 
 impl SaveTiming {
     /// From the writer's completion through both the blocking task and the
     /// async runtime waking up to collect its result.
-    pub(crate) fn completion_scheduling_ms(&self) -> Option<u64> {
+    pub fn completion_scheduling_ms(&self) -> Option<u64> {
         self.writer_finished.map(elapsed_ms)
     }
 }
 
-pub(crate) fn elapsed_ms(started: Instant) -> u64 {
+pub fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -353,7 +353,7 @@ impl MembershipVersionStateStore {
     }
 
     /// The timing travels back on the same bounded channel as the outcome.
-    pub(crate) fn save_with_timing(
+    pub fn save_with_timing(
         &self,
         state: &MembershipVersionState,
         timing: &mut SaveTiming,

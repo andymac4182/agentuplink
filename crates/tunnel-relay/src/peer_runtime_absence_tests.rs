@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::relay_beacon::{
     RELAY_BEACON_OPERATION_DEADLINE,
-    tests::{BeaconFault, SwitchableBeacons, liveness_for},
+    test_support::{BeaconFault, SwitchableBeacons, liveness_for},
 };
 use crate::routing::OwnerRoute;
 
@@ -123,7 +123,7 @@ impl AbsenceFixture {
         let result = self.pass().await;
         let error = result.expect_err("control: a stopped listener answered a probe");
         assert!(
-            super::super::probe_failure_may_be_absence(&error),
+            crate::peer_runtime::probe_failure_may_be_absence(&error),
             "control: a stopped listener's probe failure was typed as an answer: {error:?}"
         );
     }
@@ -450,7 +450,7 @@ async fn e1_14_peer_that_refuses_the_probe_is_not_excused_while_its_beacon_is_li
 /// failure is not.
 #[test]
 fn e1_14_only_unanswered_transport_failures_may_be_absence() {
-    use super::super::probe_failure_may_be_absence as may_be_absence;
+    use crate::peer_runtime::probe_failure_may_be_absence as may_be_absence;
     for error in [
         PeerRuntimeError::Transport(PeerTransportError::Timeout),
         PeerRuntimeError::Transport(PeerTransportError::Quic("synthetic".to_owned())),
@@ -684,7 +684,7 @@ async fn a_request_that_finds_nobody_was_not_sent() {
     let binding = destination_binding(&fixture.h3.target);
     fixture.stop_peer_listener().await;
     timeout(Duration::from_secs(5), async {
-        let client = &fixture.runtime.client;
+        let client = &fixture.runtime.client_for_test();
         let open = |stats: tunnel_transport::PeerPoolStats| {
             stats.pooled_connections.iter().any(|one| !one.closed)
         };
@@ -965,7 +965,7 @@ async fn e1_33_a_hung_boot_read_does_not_delay_a_reachable_result() {
 /// **M7-C225.** A full link is no lost relay, and a lost one is not full.
 #[test]
 fn only_what_the_peer_did_not_answer_makes_it_unreachable() {
-    use super::super::says_nothing_of_peer;
+    use crate::peer_runtime::says_nothing_of_peer;
     assert!(says_nothing_of_peer(&PeerTransportError::Capacity, false));
     assert!(says_nothing_of_peer(&PeerTransportError::Capacity, true));
     assert!(says_nothing_of_peer(&PeerTransportError::Timeout, true));
