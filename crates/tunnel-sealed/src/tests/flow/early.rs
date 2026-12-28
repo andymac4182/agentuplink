@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod completion;
+
 const EMPTY: &[u8] = b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n";
 
 /// Read the head only. The test decides when the service reads any body.
