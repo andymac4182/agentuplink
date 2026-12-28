@@ -24,7 +24,7 @@ use tunnel_connector::{Door, LoopbackOrigin};
 use crate::{
     ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, LARGE_FRAME,
     MOST_HERE, PATH, Refusal, Store, ask,
-    direct::{Bounds, Handshake, Place},
+    direct::{Bounds, Handshake, Inside, Place},
     invite::MOST_DIRECT,
     link::{self, Io},
     pass::{Expected, PASS, PassKey, whose},
@@ -79,6 +79,12 @@ const OPENS: Duration = Duration::from_millis(500);
 
 /// What a connection that came directly holds until its app is in.
 type Turn = (Place, Option<Handshake>);
+
+struct Admission {
+    app: Fingerprint,
+    unpacks: bool,
+    _direct: Option<Inside>,
+}
 
 /// How a connection ended.
 #[derive(Debug)]
@@ -439,21 +445,19 @@ impl Machine {
             () = guest.has_to_leave() => return Ended::Crowded,
             let_in = self.let_in(io, step, direct.is_none()) => let_in,
         };
-        let (tls, app, unpacks) = match let_in {
+        let (tls, admitted) = match let_in {
             Ok(found) => found,
             Err(ended) => return ended,
         };
+        let app = admitted.app;
         guest.is(app);
-        // It gives back what it had to arrive with, and is counted here.
-        let inside =
-            direct.map(|(place, _)| self.bounds.inside(app).map(|held| (held, place.entered())));
-        if matches!(inside, Some(None)) {
-            return Ended::Crowded;
-        }
+        // Give back the arrival permits. Only a completed welcome starts
+        // a visit on this listener.
+        let _visit = direct.and_then(|(place, _)| place.entered());
         let Ok(host) = HeaderValue::try_from(hostname) else {
             return Ended::Failed(io::ErrorKind::InvalidInput.into());
         };
-        let service = Service::new(self.origin, host, unpacks, self.shares.of(app));
+        let service = Service::new(self.origin, host, admitted.unpacks, self.shares.of(app));
         let _guard = service.guard();
         let mut http = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
         http.timer(TokioTimer::new())
@@ -513,7 +517,7 @@ impl Machine {
         io: S,
         step: Duration,
         by_relay: bool,
-    ) -> Result<(TlsStream<S>, Fingerprint, bool), Ended> {
+    ) -> Result<(TlsStream<S>, Admission), Ended> {
         let in_time = |_| Ended::Failed(io::ErrorKind::TimedOut.into());
         let mut tls = timeout(step, self.tls.accept(io))
             .await
@@ -530,6 +534,12 @@ impl Machine {
             .map_err(|error| Ended::Failed(io::Error::other(error)))?;
         let (unpacks, here) = (hello.zstd, hello.here.take().filter(|_| by_relay));
         let app = self.check(&exported, hello).await;
+        // A client can retire its working relay after a welcome. Check the
+        // existing limits first, keeping the same close on a full machine.
+        let inside = match app {
+            Ok(app) if !by_relay => Some(self.bounds.inside(app).ok_or(Ended::Crowded)?),
+            _ => None,
+        };
         let answer = match app {
             Ok(app) => {
                 let (tickets, (direct, passing)) =
@@ -548,7 +558,14 @@ impl Machine {
             .map_err(in_time)?
             .map_err(Ended::Failed)?;
         match app {
-            Ok(app) => Ok((tls, app, unpacks)),
+            Ok(app) => Ok((
+                tls,
+                Admission {
+                    app,
+                    unpacks,
+                    _direct: inside,
+                },
+            )),
             Err(why) => {
                 // An end that leaves while the app still writes can take the
                 // answer with it.

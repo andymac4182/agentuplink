@@ -385,6 +385,49 @@ async fn an_approved_app_reaches_the_service_and_who_carries_it_reads_nothing() 
 }
 
 #[tokio::test]
+async fn no_direct_welcome_without_a_place_and_the_relay_keeps_working() {
+    let home = Home::new().await;
+    let (key, mut relay, _serving) = home.entered().await;
+    ask(&mut relay, "before").await.unwrap();
+    let direct = async || {
+        let (app, machine) = duplex(1 << 16);
+        let place = home.machine.place().await;
+        let serving = home.machine.serve_directly(place, machine, HOST.to_owned());
+        let ended = tokio::spawn(serving);
+        let opened = open(app, home.machine.fingerprint(), &key, None).await;
+        (opened, ended)
+    };
+
+    let mut held = Vec::new();
+    for _ in 0..crate::direct::INSIDE_OF_ONE {
+        let (opened, ended) = direct().await;
+        let mut app = opened.unwrap();
+        ask(&mut app, "direct").await.unwrap();
+        assert!(app.direct().is_some());
+        held.push((app, ended));
+    }
+    assert_eq!(home.machine.inside_directly(), held.len());
+    let (another, ended) = direct().await;
+    if let Ok(mut another) = another {
+        assert!(ask(&mut another, "unavailable").await.is_err());
+        assert!(another.direct().is_none(), "got a welcome without a place");
+    }
+    assert!(matches!(ended.await.unwrap(), Ended::Crowded));
+    assert!(ask(&mut relay, "after").await.unwrap().ends_with("after"));
+    assert_eq!(home.requests(), held.len() + 2);
+
+    let (leaving, ended) = held.pop().unwrap();
+    drop(leaving);
+    let finished = tokio::time::timeout(Duration::from_secs(3), ended)
+        .await
+        .unwrap();
+    assert!(matches!(finished.unwrap(), Ended::Closed));
+    let mut again = direct().await.0.unwrap();
+    ask(&mut again, "returned").await.unwrap();
+    assert_eq!(home.machine.inside_directly(), held.len() + 1);
+}
+
+#[tokio::test]
 async fn a_websocket_works_inside() {
     let home = Home::new().await;
     let key = home.approved().await;

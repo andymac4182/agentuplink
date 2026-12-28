@@ -217,8 +217,9 @@ second try.
 of them together after a quiet while. Nobody waits longer than a second for a turn: the machine closes the connection
 instead, and the app goes by the relay or asks again. Who leaves while waiting gives the turn back. An app that takes
 a turn and says nothing loses it after 5 seconds, so it takes 16 such apps or links to hold all turns. Once inside,
-one app has at most 8 of the 64 places. An app needs two. Beyond that its new connections are closed, and it goes by
-the relay.
+one app has at most 8 of the 64 places. An app needs two. The machine reserves both the app's place and a
+machine-wide place before it sends a direct welcome. If either is unavailable, it closes the new connection.
+An app should keep its working relay until direct admission succeeds.
 
 **What an app gives away by looking.** Each time it connects or changes networks it asks at all addresses it knows for
 the machine. In a café somebody else can have `192.168.1.5`, or listen. They learn that address and port, and that

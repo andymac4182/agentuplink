@@ -133,6 +133,10 @@ pub(crate) struct Handshake {
     _of_all: OwnedSemaphorePermit,
 }
 
+/// A direct connection reserves its app's place and a machine-wide place
+/// before the machine promises it can serve requests.
+pub(crate) type Inside = [OwnedSemaphorePermit; 2];
+
 /// So many a time, and some at once after a quiet while.
 #[derive(Clone, Debug)]
 struct Pace {
@@ -223,7 +227,7 @@ impl Bounds {
 
     /// `None` when `app` has all that it may have, or all are taken.  Such an
     /// app goes by the relay.
-    pub(crate) fn inside(&self, app: Fingerprint) -> Option<[OwnedSemaphorePermit; 2]> {
+    pub(crate) fn inside(&self, app: Fingerprint) -> Option<Inside> {
         let of_one = self.inside_of_one.of(app).try_acquire_owned().ok()?;
         let of_all = self.inside.clone().try_acquire_owned().ok()?;
         Some([of_one, of_all])
