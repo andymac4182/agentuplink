@@ -30,8 +30,25 @@ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/proof-mail.rs"));
 // One receiver per harness. A pending receive cannot return a lost parcel
 // until the production destructor has actually signalled None.
 static CLOSED: AtomicBool = AtomicBool::new(false);
-static ATTEMPTS: AtomicU8 = AtomicU8::new(0);
 static SIGNAL: AtomicBool = AtomicBool::new(false);
+
+// Record what actually happened at the two mutually exclusive callbacks.
+// Each harness checks its own expected event, including the absence of
+// either callback before a held parcel is dropped. Invalid is absorbing.
+const PENDING: u8 = 0;
+const LOSS: u8 = 1;
+const KEPT: u8 = 2;
+const INVALID: u8 = 3;
+static RETURN: AtomicU8 = AtomicU8::new(PENDING);
+
+fn observe(event: u8) {
+    if RETURN
+        .compare_exchange(PENDING, event, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        RETURN.store(INVALID, Ordering::Relaxed);
+    }
+}
 
 struct UnboundedSender<T>(PhantomData<T>);
 impl<T> Clone for UnboundedSender<T> {
@@ -44,11 +61,7 @@ impl UnboundedSender<Answer> {
         CLOSED.load(Ordering::Acquire)
     }
     fn send(&self, answer: Answer) -> Result<(), ()> {
-        assert!(answer.is_none(), "unexpected success during loss");
-        assert!(
-            ATTEMPTS.fetch_add(1, Ordering::Relaxed) == 0,
-            "second loss signal"
-        );
+        observe(if answer.is_none() { LOSS } else { INVALID });
         if self.is_closed() {
             return Err(());
         }
@@ -77,11 +90,11 @@ impl<T> Drop for UnboundedReceiver<T> {
 
 impl Caller {
     fn keep(self) {
-        assert!(self.parcel.is_some(), "lost the rejected parcel");
-        assert!(
-            self.parcel.as_ref().unwrap().back.is_none(),
-            "refusal retained a sender"
-        );
+        let clean = self
+            .parcel
+            .as_ref()
+            .is_some_and(|parcel| parcel.back.is_none());
+        observe(if clean { KEPT } else { INVALID });
     }
 }
 
@@ -123,7 +136,7 @@ struct Mailbox {
     claimed: bool,
     pending: bool,
     held: Cell<Option<Box<Parcel>>>,
-    notifications: AtomicU8,
+    sweep: Cell<Option<bool>>,
     publications: AtomicU8,
 }
 impl Mailbox {
@@ -134,11 +147,10 @@ impl Mailbox {
         );
         let parcel = match mail {
             Mail::Sweep => {
-                assert!(
-                    self.pending && CLOSED.load(Ordering::Acquire),
-                    "notification before receiver close"
-                );
-                self.notifications.fetch_add(1, Ordering::Relaxed);
+                // A second sweep or one before receiver close stays invalid.
+                let valid =
+                    self.sweep.get().is_none() && self.pending && CLOSED.load(Ordering::Acquire);
+                self.sweep.set(Some(valid));
                 return Ok(());
             }
             Mail::Command(parcel) => parcel,
@@ -150,15 +162,15 @@ impl Mailbox {
         );
         assert!(!parcel.abandoned() && !parcel.sent.get() && parcel.deadline == 2);
         assert!(!self.room.taken.enter(Taken::share(1, PING.len())));
+        assert!(self.held.take().is_none());
+        let won = self.accepts && self.claimed && parcel.sent.set();
+        assert!(won == self.claimed && parcel.sent.get() == won);
         if !self.accepts {
             self.room.close(false);
             return Err(Refused(Mail::Command(parcel)));
         }
-        if self.claimed {
-            assert!(parcel.sent.set());
-        }
         if self.pending {
-            assert!(self.held.replace(Some(parcel)).is_none());
+            self.held.set(Some(parcel));
         } else {
             self.room.close(false);
             drop(parcel);
@@ -187,7 +199,7 @@ fn prepare(accepts: bool, claimed: bool, pending: bool) -> (Shared, Request, Arc
             claimed,
             pending,
             held: Cell::new(None),
-            notifications: AtomicU8::new(0),
+            sweep: Cell::new(None),
             publications: AtomicU8::new(0),
         },
     };
@@ -209,17 +221,19 @@ fn prepare(accepts: bool, claimed: bool, pending: bool) -> (Shared, Request, Arc
     (shared, request, sent)
 }
 
-pub(crate) fn loss(accepts: bool) -> bool {
-    let claimed = accepts && kani::any();
+fn loss(accepts: bool, claimed: bool) -> Arc<Room> {
     let (shared, request, sent) = prepare(accepts, claimed, false);
-    let future = pin!(shared.run(request, 2));
-    let Poll::Ready(Err(error)) = future.poll(&mut Context::from_waker(Waker::noop())) else {
-        panic!("missing explicit loss signal")
+    let error = {
+        let future = pin!(shared.run(request, 2));
+        let Poll::Ready(Err(error)) = future.poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("missing explicit loss signal")
+        };
+        error
     };
     assert!(shared.mailbox.publications.load(Ordering::Relaxed) == 1);
     assert!(Arc::strong_count(&shared.mailbox.guard) == 1);
-    assert!(ATTEMPTS.load(Ordering::Relaxed) == u8::from(accepts));
-    assert!(!SIGNAL.load(Ordering::Acquire));
+    assert!(shared.mailbox.sweep.get().is_none());
+    assert!(CLOSED.load(Ordering::Acquire));
     assert!(sent.get() == claimed && matches!(error.kind(), Kind::Closed));
     let expected = if claimed {
         (Stage::Reply, Sent::Unknown)
@@ -230,19 +244,35 @@ pub(crate) fn loss(accepts: bool) -> bool {
         (error.stage(), error.sent()) == expected,
         "caller lost dispatch ambiguity"
     );
-    if !accepts {
-        // The unrelated reservation remains, even though admission is closed.
-        let taken = &shared.room.taken;
-        let share = Taken::share(1, PING.len());
-        assert!(
-            taken.enter(share),
-            "failed publication kept its reservation"
-        );
-        assert!(!taken.enter(Taken::share(1, 0)), "excess command refund");
-        assert!(!taken.enter(Taken::share(0, 1)), "excess byte refund");
-        assert!(!taken.enter(share), "unrelated charge was lost");
-    }
+    shared.room
+}
+
+pub(crate) fn accepted_loss() -> bool {
+    let claimed = kani::any();
+    loss(true, claimed);
+    assert!(
+        RETURN.load(Ordering::Relaxed) == LOSS,
+        "expected one loss signal"
+    );
+    assert!(!SIGNAL.load(Ordering::Acquire));
     claimed
+}
+
+pub(crate) fn refusal() {
+    let room = loss(false, false);
+    let event = RETURN.load(Ordering::Relaxed);
+    assert!(event != PENDING, "refused caller was not kept");
+    assert!(event == KEPT, "refusal retained a sender");
+    assert!(!SIGNAL.load(Ordering::Acquire));
+    // The unrelated reservation remains, even though admission is closed.
+    let taken = &room.taken;
+    let share = Taken::share(1, PING.len());
+    let refunded = taken.enter(share);
+    assert!(refunded, "failed publication kept its reservation");
+    assert!(!taken.enter(Taken::share(1, 0)), "excess command refund");
+    assert!(!taken.enter(Taken::share(0, 1)), "excess byte refund");
+    assert!(!taken.enter(share), "unrelated charge was lost");
+    kani::cover!(event == KEPT && refunded, "failed publication");
 }
 
 pub(crate) fn cancel(claimed: bool) -> bool {
@@ -263,19 +293,18 @@ pub(crate) fn cancel(claimed: bool) -> bool {
     assert!(CLOSED.load(Ordering::Acquire));
     assert!(shared.mailbox.publications.load(Ordering::Relaxed) == 1);
     assert!(sent.get() == claimed && !sent.set() && !sent.withdraw());
-    let wakes = shared.mailbox.notifications.load(Ordering::Relaxed);
     assert!(
-        wakes == u8::from(!claimed && !earlier),
+        shared.mailbox.sweep.get() == (!claimed && !earlier).then_some(true),
         "incorrect cancellation wake count"
     );
     assert!(shared.room.left.tell() == (claimed && !earlier));
     assert!(
-        ATTEMPTS.load(Ordering::Relaxed) == 0,
+        RETURN.load(Ordering::Relaxed) == PENDING,
         "premature parcel destruction"
     );
     let parcel = shared.mailbox.held.take().unwrap();
     assert!(parcel.back.is_some() && parcel.abandoned() && parcel.sent.get() == claimed);
     drop(parcel);
-    assert!(ATTEMPTS.load(Ordering::Relaxed) == 1 && !SIGNAL.load(Ordering::Acquire));
+    assert!(RETURN.load(Ordering::Relaxed) == LOSS && !SIGNAL.load(Ordering::Acquire));
     earlier
 }

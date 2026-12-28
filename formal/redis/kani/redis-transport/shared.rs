@@ -30,7 +30,7 @@ mod mailbox {
 #[kani::proof]
 #[kani::unwind(3)]
 fn transport_caller_loss() {
-    let claimed = mailbox::caller::loss(true);
+    let claimed = mailbox::caller::accepted_loss();
     kani::cover!(!claimed, "driver gone before claim");
     kani::cover!(claimed, "driver gone after claim before first write");
 }
@@ -38,8 +38,7 @@ fn transport_caller_loss() {
 #[kani::proof]
 #[kani::unwind(3)]
 fn transport_caller_refusal() {
-    let claimed = mailbox::caller::loss(false);
-    kani::cover!(!claimed, "failed publication");
+    mailbox::caller::refusal();
 }
 
 #[kani::proof]
@@ -297,20 +296,7 @@ fn transport_dispatch_swap() {
 
 // Keep the initial queue shape fixed for each proof. Only a sent timeout
 // leaves a physical position to inspect again on a later sweep.
-fn expiry(committed: bool, deadline: u8, now: u8, again: bool) {
-    let (mut driver, sent) = waiting(false, deadline, false);
-    if committed {
-        // Seed the dispatched snapshot independently of the gather proof.
-        let mut parcel = driver.waiting.pop_front().unwrap();
-        assert!(parcel.sent.set());
-        parcel.bytes.clear();
-        driver.owed.push_back(Owed {
-            parcel: Some(parcel),
-            left: 1,
-            ends_batch: Some(Instant::now()),
-        });
-        driver.batches = 1;
-    }
+fn expiry(driver: &mut Driver, sent: &Gone, committed: bool, deadline: u8, now: u8, again: bool) {
     driver.expire(Instant(u64::from(now)));
     let expired = deadline <= now;
     if expired && again {
@@ -326,11 +312,6 @@ fn expiry(committed: bool, deadline: u8, now: u8, again: bool) {
     assert!(driver.room.refunded == refund, "wrong expiry refund");
     assert!(driver.waiting.len() == usize::from(!committed && !expired));
     assert!(driver.owed.len() == usize::from(committed));
-    if committed {
-        let owed = &driver.owed[0];
-        assert!(owed.left == 1 && owed.ends_batch == Some(Instant::now()));
-        assert!(owed.parcel.is_some() != expired);
-    }
     assert!(driver.earliest == (!expired).then_some(Instant(u64::from(deadline))));
     let expected = if refused {
         UNSENT
@@ -349,7 +330,8 @@ fn expiry(committed: bool, deadline: u8, now: u8, again: bool) {
 #[kani::unwind(5)]
 fn transport_queued_expiry() {
     let (deadline, now): (u8, u8) = kani::any();
-    expiry(false, deadline, now, false);
+    let (mut driver, sent) = waiting(false, deadline, false);
+    expiry(&mut driver, &sent, false, deadline, now, false);
     kani::cover!(deadline == now, "queued at cutoff");
     kani::cover!(deadline < now, "overdue refund");
     kani::cover!(deadline > now, "still queued");
@@ -360,7 +342,22 @@ fn transport_queued_expiry() {
 fn transport_owed_expiry() {
     let (deadline, now, again): (u8, u8, bool) = kani::any();
     kani::assume(deadline > 1 && now >= 1);
-    expiry(true, deadline, now, again);
+    let (mut driver, sent) = waiting(false, deadline, false);
+    // Only a dispatched snapshot has debt to inspect. Keep both the
+    // setup and its oracle out of the queued-only harness.
+    let mut parcel = driver.waiting.pop_front().unwrap();
+    assert!(parcel.sent.set());
+    parcel.bytes.clear();
+    driver.owed.push_back(Owed {
+        parcel: Some(parcel),
+        left: 1,
+        ends_batch: Some(Instant::now()),
+    });
+    driver.batches = 1;
+    expiry(&mut driver, &sent, true, deadline, now, again);
+    let owed = &driver.owed[0];
+    assert!(owed.left == 1 && owed.ends_batch == Some(Instant::now()));
+    assert!(owed.parcel.is_some() == (deadline > now));
     kani::cover!(deadline == now && !again, "expired after dispatch");
     kani::cover!(deadline < now && again, "repeat after detachment");
     kani::cover!(deadline > now, "waiting for reply");

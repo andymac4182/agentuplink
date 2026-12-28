@@ -192,8 +192,10 @@ the surrounding channels, clock and observers. They do not start a runtime.
   Dispatch and delivery sample tick 1 against independent request and
   optional drain deadlines in 0 through 255. Expiry samples the request
   deadline at a symbolic tick, at or after dispatch for sent work. Its
-  optional second sent sweep repeats that tick. These snapshots exclude
-  timer scheduling and concurrent withdrawal.
+  optional second sent sweep repeats that tick. Only the sent harness
+  seeds and inspects an owed entry. Both run the common refund, deadline
+  and outcome checks. These snapshots exclude timer scheduling and
+  concurrent withdrawal.
 - **Drain clock.** The copied `Room::shorten`, `drain_deadline`,
   `decode_deadline`, `until`, `check_drain` and `finish` use the real
   atomic minimum, zero and maximum sentinels and `Left` word. Nanoseconds
@@ -210,7 +212,12 @@ the surrounding channels, clock and observers. They do not start a runtime.
   consumes one loss signal or remains pending. The mailbox retains pending
   parcels through caller drop, checks receiver closure before a sweep,
   then drops its parcel and checks that the closed channel accepted no
-  notification. Refusal must clear the sender before pool return. Decoding
+  notification. The observer starts empty and records either a single
+  `None` send or a single pool return with a parcel and no sender. A
+  duplicate, a mixed return, an actual answer or a dirty parcel makes the
+  observation permanently invalid. Each caller harness checks its expected
+  event. Only refusal runs the exact refund and independent excess probes.
+  Its cover requires both a clean return and the measured refill. Decoding
   an answer fails these loss-only checks. They exclude blocking admission,
   full reply decoding, the thread-local pool and refunds of accepted work
   by the driver.
@@ -497,6 +504,31 @@ the reproduction environment above and run
 python3 -I -B formal/redis/verify-kani.py "$work/tools" --negative \
   --harness transport_resume
 ```
+
+A separate native check exercised the caller and expiry harnesses with
+the two proof-side scanner modules excluded. In a private stage it supplied
+concrete inputs in place of symbolic values, logged the cover labels and
+recorded entry to each explicit `assert!` in the selected functions before
+evaluating it. The counts below are per harness. They include shared send,
+setup and result checks in the respective caller or expiry model. They
+exclude production assertions, compiler checks, panic paths, dependencies
+and any other helpers. They cannot certify Kani reachability.
+
+| Harness | Inputs | Distinct cover labels | Selected assertion sites visited |
+| --- | --- | --- | --- |
+| `transport_caller_loss` | both claim states | 2 | 16/16 |
+| `transport_caller_refusal` | one refused send | 1 | 21/21 |
+| `transport_caller_drop` | both prior notice states | 2 | 19/19 |
+| `transport_sent_drop` | both prior notice states | 2 | 19/19 |
+| `transport_queued_expiry` | deadline and tick (2,2), (1,2), (2,1) | 3 | 10/10 |
+| `transport_owed_expiry` | deadline, tick and repeat (2,2,0), (2,3,1), (2,1,0), (2,2,1) | 3 | 13/13 |
+
+All six registered caller mutations failed at the named assertion in
+these samples. Three additional local mutations duplicated the loss
+signal, published a sweep before receiver close or skipped the pool
+return on refusal. Each was detected. An earlier draft detected a retained
+sender only at the later signal check. Testing the return event first
+restored the named failure without dropping either check.
 
 A new solver run is pending. The results below predate both the new
 harness and the stricter checks on helpers and collateral diagnostics.
