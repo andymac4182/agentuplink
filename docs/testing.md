@@ -1040,16 +1040,49 @@ WINDOW_UPDATE, then one of each on the maintenance tick. The
 requires the last held ACK ahead of the barrier even after queue pressure.
 It also checks 9P on a growth-enabled session.
 
-Run these commands from this worktree root in the serial unit slot.
-Use one dedicated target directory throughout. The five
-[leaving-device checks](../crates/tunnel-relay/src/http/leaving_device_tests.rs)
-use synthetic loopback sockets and have a separate filter so their results
-can be compared with the source report.
+The following two schedules came from static review of `58aea153`. Their
+expected outcomes still need a unit run.
+
+- **AU-KERNEL-01.** Receive a small response DATA with room in the writer.
+  Fill the writer before the tick transfers the held receipt to the owed
+  table. Free one slot for a FIN carrying ACK 1 and keep the writer full
+  through the five-second deadline using the M6-C160 clock override.
+  Repeat with DATA and cancellation RESET. Only a successful covering
+  enqueue pays that stream's debt. Actual progress restarts the window
+  for a remaining sibling. A repeat on the paid stream leaves that window
+  alone. An empty write and a refused FIN still allow a stuck writer to
+  close with `FLOW_CONTROL_UNDELIVERABLE`.
+- **AU-KERNEL-02.** Fill the connector's 128 replay slots with 32-byte
+  responses before feedback and park write 129. Send one request DATA per
+  four responses. The 4 KiB total stays below the credit threshold. With
+  Tokio time paused, ACK 8 should let write 129 proceed and 16 standalone
+  ACKs should cover all 128 responses. The fixture uses real sequence
+  state and models the [exit's retry trigger](../crates/tunnel-exit-node/src/m2_runtime.rs)
+  on ACK or WINDOW_UPDATE. It does not run an exit process or measure
+  latency. The exit's 100 ms maintenance poll never runs in the fixture.
+
+From this worktree root, use one dedicated target directory throughout.
+The short serial checks for the review findings and the feature gate are
+pending a build slot.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/work/target-bellbird-6a"
 export CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 export CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true RUST_TEST_THREADS=1
+cargo test --locked -j 1 -p tunnel-relay --lib --features relay-confirmation-batching -- --test-threads=1 \
+  actor::confirm::tests:: actor::data_budget_boundary_tests::confirm_tests:: \
+  waiting_acks_leave_before_the_barrier_of_a_rotation response_growth_never_delays_filesystem_acks_or_credit \
+  m6c160_ m2_ack_
+cargo test --locked -j 1 -p tunnel-relay --lib -- --test-threads=1 \
+  batching_requires_both_the_build_feature_and_negotiated_growth m6c160_ m2_ack_
+```
+
+Keep the same environment for broader acceptance and strict Clippy when
+scheduled. The five [leaving-device checks](../crates/tunnel-relay/src/http/leaving_device_tests.rs)
+use synthetic loopback sockets and have a separate filter for comparison
+with the source report.
+
+```sh
 cargo test --locked -j 1 -p tunnel-relay --lib -- --test-threads=1 \
   actor::data_budget_boundary_tests:: actor::rotation_freeze_tests:: \
   m2_ack_ m6c160_ recovery_activation_reissues_credit a_refused_recovery_credit_reissue
@@ -1078,6 +1111,16 @@ comparison at the control task size assertion. It reports no hosted CI.
 
 On the joined relay tree `750ba2e88b98` (macOS arm64, Rust 1.100.1),
 `cargo fmt --all -- --check` and `git diff --cached --check` passed.
+For the two review fixes on relay tree `8d04caf9512e`, only static
+checks have run. Targeted formatting and the staged diff passed with
+
+```sh
+rustfmt +1.100.1 --edition 2024 --config skip_children=true --check \
+  crates/tunnel-relay/src/actor.rs crates/tunnel-relay/src/actor_confirm.rs \
+  crates/tunnel-relay/src/actor_confirm_tests.rs crates/tunnel-relay/src/actor_http_stream.rs
+git diff --cached --check
+```
+
 The serial checks above are pending. A unit pass would still leave the
 full locked workspace, [M1 and M2 acceptance](m2-verification.md#validation-commands),
 HTTP forwarding, filesystem recovery, [M7 edge cases](m7-edge-cases.md)

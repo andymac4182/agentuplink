@@ -919,6 +919,7 @@ pub(super) enum HttpQueueError {
 /// One raw HTTP write is bounded by one DATA payload. Reserve both charges
 /// and the writer slot first, so no failed handoff can advance a sequence
 /// cursor or clone the stream's retained replay and fingerprint maps (EC-030).
+/// Return the ACK actually handed to the writer. An empty write sends nothing.
 pub(super) fn enqueue_http_chunk(
     stream: &mut M2Stream,
     epoch: u64,
@@ -926,12 +927,12 @@ pub(super) fn enqueue_http_chunk(
     data_tx: &mpsc::Sender<DataOutbound>,
     budget: &QueueBudget,
     body: Vec<u8>,
-) -> Result<(), HttpQueueError> {
+) -> Result<Option<u64>, HttpQueueError> {
     use HttpQueueError::{Refused, WriterFull};
 
     const { assert!(wire::MAX_BODY_BYTES <= tunnel_protocol::MAX_PAYLOAD_LEN) };
     if body.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let sequence = stream
         .sequence
@@ -998,15 +999,11 @@ pub(super) fn enqueue_http_chunk(
         encoded,
         budget.clone(),
     )));
-    #[cfg(feature = "relay-confirmation-batching")]
-    if let Some(http) = stream.http.as_mut() {
-        http.pending_ack.settle(ack);
-    }
     budget.pressure().record_data_enqueue(bytes);
     budget
         .pressure()
         .latch_data_depth(data_occupancy(data_tx).depth);
-    Ok(())
+    Ok(Some(ack))
 }
 
 impl HttpStreamState {

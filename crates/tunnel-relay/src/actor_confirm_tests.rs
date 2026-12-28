@@ -77,8 +77,73 @@ async fn batching_requires_both_the_build_feature_and_negotiated_growth() {
 
 #[cfg(feature = "relay-confirmation-batching")]
 mod batching {
-    use super::super::{ControlMessage, EPOCH, GENERATION, HttpRead, reset_reason};
+    use super::super::{
+        ControlMessage, DataOutbound, EPOCH, GENERATION, HttpRead, SequenceError, oneshot,
+        pending_upload, reset_reason,
+    };
     use super::*;
+
+    impl HttpFixture {
+        /// Leave the request half open so DATA, FIN and RESET can carry receipts.
+        async fn duplex(count: usize) -> Self {
+            let mut f = Self::new(0).await;
+            set_growth(&mut f, true);
+            for index in 0..count {
+                let registration = f.admit_http(index).await;
+                f.registrations.push(registration);
+            }
+            f
+        }
+
+        async fn held_responses(count: usize) -> Self {
+            let mut f = Self::duplex(count).await;
+            for index in 0..count {
+                let frame = Frame::data(EPOCH, GENERATION, index as u64 + 1, 1, 0, PIECE.to_vec());
+                f.connectors[index]
+                    .send_frame(Direction::ConnectorToRelay, &frame)
+                    .unwrap();
+                f.inbound(frame).await;
+            }
+            assert!(f.data_rx.is_empty(), "writer had room at receipt");
+            f
+        }
+
+        async fn blocked_acks(count: usize) -> Self {
+            let mut f = Self::held_responses(count).await;
+            f.fill_data_writer();
+            f.actor.tick().await;
+            let session = &f.actor.sessions[&f.key.scope()];
+            assert_eq!(session.owed_acks.len(), count);
+            assert!(session.owed_acks.values().all(|owed| owed.sequence == 1));
+            assert!(session.flow_control_owed_deadline.is_armed());
+            f
+        }
+
+        fn free_writer_slot(&mut self) {
+            assert_eq!(self.data_rx.capacity(), 0);
+            assert!(matches!(self.data_rx.try_recv(), Ok(DataOutbound::Close)));
+            assert_eq!(self.data_rx.capacity(), 1);
+        }
+
+        /// Use the same monotonic deadline override as M6-C160. A cleared
+        /// deadline stays idle even when the original window elapses.
+        fn expire_owed_window(&mut self) {
+            let session = self.actor.session_mut(&self.key).unwrap();
+            if session.flow_control_owed_deadline.is_armed() {
+                session
+                    .flow_control_owed_deadline
+                    .set(Some(std::time::Instant::now()));
+            }
+        }
+
+        fn upload_chunk(&mut self, body: &[u8]) {
+            let operation = self.registration(1).base.operation_id.clone();
+            let (tx, mut rx) = oneshot::channel();
+            self.actor
+                .write_echo_stream(self.key.clone(), 1, operation, body.to_vec(), tx);
+            assert!(rx.try_recv().expect("immediate write reply").is_ok());
+        }
+    }
 
     #[tokio::test]
     async fn small_pieces_are_confirmed_together() {
@@ -220,7 +285,8 @@ mod batching {
             assert_eq!(owed[&1].sequence, sequence);
         }
         assert!(f.drain_data().is_empty());
-        f.maintain_http().await;
+        // Flush the ACKs before the tick also returns the earlier read credit.
+        assert_eq!(f.actor.flush_batched_acks(&f.key), Ok(true));
         let replies = f.drain_data();
         assert!(matches!(replies.as_slice(), [ack] if ack.kind == FrameKind::Ack && ack.ack == 9));
         f.connectors[0]
@@ -264,22 +330,7 @@ mod batching {
 
     #[tokio::test]
     async fn an_outbound_frame_carries_only_its_own_streams_waiting_ack() {
-        let mut f = HttpFixture::new(0).await;
-        set_growth(&mut f, true);
-        for index in 0..2 {
-            let registration = f.admit_http(index).await;
-            f.registrations.push(registration);
-            f.inbound(Frame::data(
-                EPOCH,
-                GENERATION,
-                index as u64 + 1,
-                1,
-                0,
-                PIECE.to_vec(),
-            ))
-            .await;
-        }
-        assert!(f.drain_data().is_empty());
+        let mut f = HttpFixture::held_responses(2).await;
         f.write_request(1).await;
         assert!(matches!(
             f.drain_data().as_slice(),
@@ -290,6 +341,165 @@ mod batching {
             f.drain_data().as_slice(),
             [ack] if ack.kind == FrameKind::Ack && ack.stream_id == 2 && ack.ack == 1
         ));
+    }
+
+    #[tokio::test]
+    async fn a_receipt_in_the_only_writer_slot_clears_the_owed_ack_before_timeout() {
+        for kind in [FrameKind::Fin, FrameKind::Data, FrameKind::Reset] {
+            let mut f = HttpFixture::blocked_acks(1).await;
+            let operation = f.registration(1).base.operation_id.clone();
+            f.free_writer_slot();
+            match kind {
+                FrameKind::Fin => assert!(f.actor.finish_http_stream(&f.key, 1, &operation)),
+                FrameKind::Data => f.write_request(1).await,
+                FrameKind::Reset => assert!(
+                    f.actor
+                        .reset_http_stream(&f.key, 1, &operation, reset_reason::CANCELLED)
+                        .accepted
+                ),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                f.data_rx.capacity(),
+                0,
+                "keep the queue full through expiry"
+            );
+            let disarmed_at_handoff = f.actor.sessions[&f.key.scope()]
+                .flow_control_owed_deadline
+                .is_idle();
+            f.expire_owed_window();
+            f.actor.tick().await;
+            let session = f
+                .actor
+                .session_for(&f.key)
+                .expect("covered ACK cannot fence the session");
+            assert!(disarmed_at_handoff, "the next tick must not be needed");
+            assert!(session.owed_acks.is_empty());
+            assert!(session.flow_control_owed_deadline.is_idle());
+            let frames = f.drain_data();
+            let [sent] = frames.as_slice() else {
+                panic!("expected just the frame carrying the receipt");
+            };
+            assert_eq!((sent.kind, sent.stream_id, sent.ack), (kind, 1, 1));
+            if kind == FrameKind::Reset {
+                assert_eq!(sent.reset_reason().unwrap(), Some(reset_reason::CANCELLED));
+            }
+            f.connectors[0]
+                .receive_frame(Direction::RelayToConnector, sent)
+                .unwrap();
+            assert_eq!(unconfirmed(&f), (0, 0));
+            f.actor.tick().await;
+            assert!(f.drain_data().is_empty(), "no duplicate receipt");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_paying_real_debt_restarts_the_window_for_an_owed_sibling() {
+        let mut f = HttpFixture::blocked_acks(2).await;
+        f.expire_owed_window();
+        f.free_writer_slot();
+        f.write_request(1).await;
+        let session = &f.actor.sessions[&f.key.scope()];
+        assert_eq!(session.owed_acks.len(), 1);
+        assert_eq!(session.owed_acks[&2].sequence, 1);
+        let deadline = session.flow_control_owed_deadline.deadline().unwrap();
+        assert!(deadline > std::time::Instant::now());
+
+        // Another frame on stream 1 pays nothing. Stream 2 still gets its
+        // original receipt on the next free slot, with no extra extension.
+        f.free_writer_slot();
+        let operation = f.registration(1).base.operation_id.clone();
+        assert!(f.actor.finish_http_stream(&f.key, 1, &operation));
+        assert_eq!(
+            f.actor.sessions[&f.key.scope()]
+                .flow_control_owed_deadline
+                .deadline(),
+            Some(deadline)
+        );
+        f.free_writer_slot();
+        f.actor.tick().await;
+        let session = &f.actor.sessions[&f.key.scope()];
+        assert!(session.owed_acks.is_empty());
+        assert!(session.flow_control_owed_deadline.is_idle());
+        assert!(matches!(f.drain_data().as_slice(), [data, fin, ack]
+            if data.kind == FrameKind::Data && fin.kind == FrameKind::Fin
+                && ack.kind == FrameKind::Ack && ack.stream_id == 2 && ack.ack == 1));
+    }
+
+    #[tokio::test]
+    async fn an_empty_write_and_a_refused_fin_cannot_cancel_the_owed_ack_timeout() {
+        let mut f = HttpFixture::blocked_acks(1).await;
+        f.upload_chunk(&[]);
+        let operation = f.registration(1).base.operation_id.clone();
+        assert!(!f.actor.finish_http_stream(&f.key, 1, &operation));
+        assert_eq!(f.actor.sessions[&f.key.scope()].owed_acks[&1].sequence, 1);
+        f.expire_owed_window();
+        f.actor.tick().await;
+        assert!(f.actor.session_for(&f.key).is_none());
+        assert_eq!(
+            f.actor
+                .session_terminal_events
+                .back()
+                .map(|event| event.reason),
+            Some(super::super::super::FLOW_CONTROL_UNDELIVERABLE)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_duplex_ack_wakes_write_129_before_the_exit_poll() {
+        let mut f = HttpFixture::duplex(1).await;
+        let start = tokio::time::Instant::now();
+        let response = Direction::ConnectorToRelay;
+        let request = Direction::RelayToConnector;
+        let data = |seq| Frame::data(EPOCH, GENERATION, 1, seq, 0, vec![7; 32]);
+        for seq in 1..=128 {
+            f.connectors[0].send_frame(response, &data(seq)).unwrap();
+        }
+        let write = data(129);
+        assert!(matches!(
+            f.connectors[0].send_frame(response, &write),
+            Err(SequenceError::ReplayBufferFull { frames: 128, .. })
+        ));
+        let mut parked = Some(write);
+
+        // Only 4 KiB of response credit used. The existing exit applies all
+        // receipts, but only ACK or WINDOW_UPDATE retries a parked HTTP write.
+        let upload = pending_upload(4096);
+        let mut chunks = upload.chunks_exact(128);
+        let mut acks = Vec::new();
+        for seq in 1..=128 {
+            f.inbound(data(seq)).await;
+            assert_eq!(f.take_chunk(1).await, [7; 32]);
+            if seq.is_multiple_of(4) {
+                f.upload_chunk(chunks.next().unwrap());
+            }
+            for frame in f.drain_data() {
+                let exit = &mut f.connectors[0];
+                assert_eq!(frame.ack, seq);
+                exit.receive_frame(request, &frame).unwrap();
+                match frame.kind {
+                    FrameKind::Data => exit.mark_delivered(request, frame.sequence).unwrap(),
+                    FrameKind::Ack => {
+                        acks.push(seq);
+                        if let Some(write) = parked.take() {
+                            exit.send_frame(response, &write).unwrap();
+                        }
+                    }
+                    _ => panic!("unexpected feedback: {:?}", frame.kind),
+                }
+            }
+            if seq == 4 {
+                assert_eq!(f.connectors[0].direction(response).peer_acked(), 4);
+                assert!(parked.is_some());
+            }
+            if seq == 8 {
+                assert_eq!(f.connectors[0].direction(response).last_emitted(), 129);
+            }
+        }
+        assert_eq!(acks, (8u64..=128).step_by(8).collect::<Vec<_>>());
+        assert_eq!(f.connectors[0].direction(request).recv_contiguous(), 32);
+        assert_eq!(unconfirmed(&f), (1, 32));
+        assert_eq!(tokio::time::Instant::now(), start);
     }
 
     #[tokio::test]

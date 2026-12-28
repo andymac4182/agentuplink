@@ -4,10 +4,33 @@
 use super::{DeviceSession, Direction, Frame, M2Stream, RelayActor, RotationPhase, SessionKey};
 use tunnel_protocol::{MAX_PAYLOAD_LEN, rotation_control::StreamAck};
 
-const FRAMES: usize = 8;
+const FRAMES: u8 = 8;
 const BYTES: usize = 64 * 1024;
 
 impl DeviceSession {
+    pub(super) fn pending_http_ack(&mut self, id: u64) -> Option<&mut PendingAck> {
+        if !self.http_response_growth {
+            return None;
+        }
+        let http = self.streams.get_mut(&id)?.http.as_mut()?;
+        http.is_http_forward().then_some(&mut http.pending_ack)
+    }
+
+    /// Only called after the writer accepts DATA, FIN or RESET. A receipt
+    /// can already have moved from the batch to the session's retry table.
+    pub(super) fn http_ack_carried(&mut self, id: u64, through: u64) {
+        if through == 0 && self.owed_acks.is_empty() {
+            return;
+        }
+        let Some(pending) = self.pending_http_ack(id) else {
+            return;
+        };
+        pending.cover(through);
+        if self.take_covered_ack(id, through) {
+            self.update_owed_ack_deadline(true);
+        }
+    }
+
     /// The existing small-256 response-growth negotiation gives HTTP exports
     /// 128 replay slots. An ordinary exit or a 9P export can have just four.
     pub(super) fn can_batch_confirmations(&self) -> bool {
@@ -26,29 +49,34 @@ impl DeviceSession {
     }
 }
 
-/// The contiguous DATA prefix deliberately held for the next ACK. A full
-/// writer transfers responsibility to the existing bounded owed-ACK table.
+/// A piggyback frees replay space, but existing exits retry parked writes
+/// only on a standalone ACK or WINDOW_UPDATE. Count toward the next ACK
+/// even when the receipt was carried or handed to the owed-ACK table.
 #[derive(Debug, Default)]
 pub(super) struct PendingAck {
     through: u64,
-    frames: usize,
+    frames: u8,
     bytes: usize,
+    held: bool,
 }
 
 impl PendingAck {
     fn defer(&mut self, sequence: u64, len: usize, window: usize) -> bool {
-        let bytes = self.bytes.saturating_add(len);
-        if self.frames + 1 >= FRAMES || bytes >= BYTES.min(window / 8) {
-            return false;
-        }
         self.through = sequence;
-        self.frames += 1;
-        self.bytes = bytes;
-        true
+        self.frames = self.frames.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(len);
+        self.held = self.frames < FRAMES && self.bytes < BYTES.min(window / 8);
+        self.held
     }
 
-    /// Only a queued frame carrying this ACK or a recorded debt covers it.
-    pub(super) fn settle(&mut self, through: u64) {
+    pub(super) fn cover(&mut self, through: u64) {
+        if through >= self.through {
+            self.held = false;
+        }
+    }
+
+    /// Only a successfully queued standalone ACK restarts the cadence.
+    pub(super) fn queued(&mut self, through: u64) {
         if self.through != 0 && through >= self.through {
             *self = Self::default();
         }
@@ -72,16 +100,6 @@ impl M2Stream {
 }
 
 impl RelayActor {
-    pub(super) fn settle_batched_ack(&mut self, key: &SessionKey, id: u64, through: u64) {
-        if let Some(http) = self
-            .session_mut(key)
-            .and_then(|session| session.streams.get_mut(&id))
-            .and_then(|stream| stream.http.as_mut())
-        {
-            http.pending_ack.settle(through);
-        }
-    }
-
     /// Flush on the maintenance tick, on recovery activation and before
     /// QUIESCE. A full writer must still accept the ACK before its barrier.
     pub(super) fn flush_batched_acks(&mut self, key: &SessionKey) -> Result<bool, &'static str> {
@@ -95,8 +113,8 @@ impl RelayActor {
             .streams
             .iter()
             .filter_map(|(&id, stream)| {
-                let through = stream.http.as_ref()?.pending_ack.through;
-                (through != 0).then_some(StreamAck::new(id, through))
+                let pending = &stream.http.as_ref()?.pending_ack;
+                pending.held.then_some(StreamAck::new(id, pending.through))
             })
             .collect::<Vec<_>>();
         if waiting.is_empty() && session.owed_acks.is_empty() {
@@ -143,14 +161,32 @@ mod tests {
         for sequence in 1..=7 {
             assert!(pending.defer(sequence, 1, 1 << 20));
         }
-        pending.settle(6);
+        pending.queued(6);
         assert!(!pending.defer(8, 1, 1 << 20));
-        pending.settle(8);
+        pending.queued(8);
         assert!(pending.defer(9, BYTES - 1, 1 << 20));
         assert!(!pending.defer(10, 1, 1 << 20));
-        pending.settle(10);
+        pending.queued(10);
         assert!(!pending.defer(11, 16_384, 128 << 10));
         assert!(!pending.defer(11, 1, 0));
+    }
+
+    #[test]
+    fn coverage_keeps_the_cadence_until_a_standalone_ack_is_queued() {
+        let mut pending = PendingAck::default();
+        assert!(pending.defer(1, BYTES - 1, 1 << 20));
+        pending.cover(0);
+        assert!(pending.held);
+        pending.cover(1);
+        assert!(!pending.held);
+        assert!(!pending.defer(2, 1, 1 << 20));
+        // The writer refused ACK 2. Carrying it pays the receipt but the
+        // next DATA still needs to wake an exit waiting on replay space.
+        pending.cover(2);
+        pending.queued(1);
+        assert!(!pending.defer(3, 1, 1 << 20));
+        pending.queued(3);
+        assert!(pending.defer(4, 1, 1 << 20));
     }
 
     #[test]

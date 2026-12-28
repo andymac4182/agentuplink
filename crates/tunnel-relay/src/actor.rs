@@ -4448,6 +4448,39 @@ impl DataCarrier {
 }
 
 impl DeviceSession {
+    /// Cumulative receipt supersedes an older refusal for this stream on
+    /// any carrier. Do not walk or retry unrelated streams on a DATA write.
+    fn take_covered_ack(&mut self, stream_id: u64, through: u64) -> bool {
+        if !self.owed_acks.is_empty()
+            && let std::collections::btree_map::Entry::Occupied(entry) =
+                self.owed_acks.entry(stream_id)
+            && entry.get().sequence <= through
+        {
+            entry.remove();
+            return true;
+        }
+        false
+    }
+
+    fn update_owed_ack_deadline(&mut self, progressed: bool) {
+        if self.owed_acks.is_empty() {
+            self.flow_control_owed_deadline.clear();
+        } else if progressed {
+            self.flow_control_owed_deadline
+                .set(Some(Instant::now() + OWNER_FORGET_FAILURE_TIMEOUT));
+        }
+    }
+
+    fn standalone_ack_queued(&mut self, stream_id: u64, through: u64) {
+        if self.take_covered_ack(stream_id, through) && self.owed_acks.is_empty() {
+            self.flow_control_owed_deadline.clear();
+        }
+        #[cfg(feature = "relay-confirmation-batching")]
+        if let Some(pending) = self.pending_http_ack(stream_id) {
+            pending.queued(through);
+        }
+    }
+
     fn owner_id(&self) -> &str {
         self.owner_id
             .get_or_init(|| runtime::owner_id(&self.owner).into_boxed_str())
@@ -11799,18 +11832,8 @@ impl RelayActor {
         let sequence = ack.acknowledged;
         match queue_flow_control(data_tx, budget, bytes) {
             Ok(()) => {
-                // A later cumulative ACK for the stream supersedes the owed
-                // one, whichever carrier took it (review of #199).
-                if let Some(session) = self.session_mut(key)
-                    && session
-                        .owed_acks
-                        .get(&stream_id)
-                        .is_some_and(|owed| owed.sequence <= sequence)
-                {
-                    session.owed_acks.remove(&stream_id);
-                    if session.owed_acks.is_empty() {
-                        session.flow_control_owed_deadline.clear();
-                    }
+                if let Some(session) = self.session_mut(key) {
+                    session.standalone_ack_queued(stream_id, sequence);
                 }
             }
             Err(QueueRefusal::Closed) if !self.disconnect_pending(key, stream_id, data_tx) => {
@@ -11841,10 +11864,12 @@ impl RelayActor {
                 session
                     .flow_control_owed_deadline
                     .arm_once(|| Instant::now() + OWNER_FORGET_FAILURE_TIMEOUT);
+                #[cfg(feature = "relay-confirmation-batching")]
+                if let Some(pending) = session.pending_http_ack(stream_id) {
+                    pending.cover(sequence);
+                }
             }
         }
-        #[cfg(feature = "relay-confirmation-batching")]
-        self.settle_batched_ack(key, stream_id, sequence);
         Ok(())
     }
 
@@ -12025,7 +12050,7 @@ impl RelayActor {
             };
             match queue_flow_control(&owed.tx, &budget, bytes) {
                 Ok(()) => {
-                    session.owed_acks.remove(&stream_id);
+                    session.standalone_ack_queued(stream_id, owed.sequence);
                     progressed = true;
                 }
                 Err(QueueRefusal::Closed) => {
@@ -12035,13 +12060,7 @@ impl RelayActor {
                 Err(QueueRefusal::Budget) => break,
             }
         }
-        if session.owed_acks.is_empty() {
-            session.flow_control_owed_deadline.clear();
-        } else if progressed {
-            session
-                .flow_control_owed_deadline
-                .set(Some(Instant::now() + OWNER_FORGET_FAILURE_TIMEOUT));
-        }
+        session.update_owed_ack_deadline(progressed);
     }
 
     /// Publish staged owner FORGETs and newly eligible terminal tombstones.
@@ -12558,9 +12577,9 @@ impl RelayActor {
             return false;
         }
         if let Some(http) = stream.http.as_mut() {
-            #[cfg(feature = "relay-confirmation-batching")]
-            http.pending_ack.settle(ack);
             http.note_terminal_sequenced(terminal, sequence, generation);
+            #[cfg(feature = "relay-confirmation-batching")]
+            session.http_ack_carried(stream_id, ack);
         }
         true
     }
@@ -12970,7 +12989,11 @@ impl RelayActor {
                 &queue_budget,
                 body,
             ) {
-                Ok(()) => {
+                Ok(_carried_ack) => {
+                    #[cfg(feature = "relay-confirmation-batching")]
+                    if let Some(through) = _carried_ack {
+                        session.http_ack_carried(stream_id, through);
+                    }
                     if starts_early {
                         let count = &mut self.http_maintenance.openings[2];
                         *count = count.saturating_add(1);
@@ -22360,6 +22383,10 @@ impl RelayActor {
                 && let Some(stream) = session.streams.get_mut(&received_stream_id)
             {
                 stream.sequence = sequence;
+                #[cfg(feature = "relay-confirmation-batching")]
+                if let Some((_, through)) = ack_owed_as {
+                    session.http_ack_carried(received_stream_id, through);
+                }
             }
         }
         if let Some(operation) = overloaded_operation {
