@@ -54,6 +54,7 @@ pub struct Group {
     redis_port: u16,
     authority: Child,
     binaries: PathBuf,
+    shard_samples: bool,
 }
 
 /// The certificates every group shares, and where the files are.
@@ -212,6 +213,7 @@ impl Group {
                 .spawn()
                 .map_err(|error| error.to_string())?,
             binaries: options.binaries.clone(),
+            shard_samples: options.shard_samples(),
             directory,
         };
         let names = Names {
@@ -538,8 +540,14 @@ allowed_ports = [{ports}]
             command(&binary, &["initialize", "--config", text(&relay.config)])?;
         }
         let output = self.directory.join(format!("{}.log", relay.name));
+        let mut command = Command::new(&binary);
+        if self.shard_samples {
+            command.env("TUNNEL_RELAY_SHARD_SAMPLES", "1");
+        } else {
+            command.env_remove("TUNNEL_RELAY_SHARD_SAMPLES");
+        }
         relay.process = Some(
-            Command::new(&binary)
+            command
                 .args(["serve", "--config", text(&relay.config)])
                 .env(
                     "RUST_LOG",

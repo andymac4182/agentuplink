@@ -62,6 +62,10 @@ pub struct Options {
 }
 
 impl Options {
+    pub(super) fn shard_samples(&self) -> bool {
+        self.shard.is_some()
+    }
+
     fn read() -> Outcome<Self> {
         Self::parse(std::env::args().skip(1))
     }
@@ -437,6 +441,7 @@ pub async fn run() -> Outcome {
 
     let witness = Witness::to(&options.witness)?;
     let (origin, recorder) = if let Some(config) = options.shard {
+        shard::require_observer(&groups[0]).await?;
         let (port, listener) = shard::Origin::bind().await?;
         (port, Some((config, listener)))
     } else {
@@ -567,7 +572,7 @@ pub async fn run() -> Outcome {
         recorder.as_ref().map(|(trial, _)| trial.clone()),
     ));
     if let Some((trial, _)) = &recorder {
-        trial.begin(&options, callers)?;
+        trial.begin(&options, callers, &all_exits[0])?;
     }
     let exits_running = running.len();
     for n in 0..callers {

@@ -9,7 +9,10 @@
 //! failed_after_submit`. `uncertain` counts submitted calls lost without an
 //! answer. At each boundary, `pending = pre_submit_pending + in_flight`,
 //! including warmup. `late` marks outcomes outside the offer bucket.
+//! `sessions_min` uses the relay's test-hooks admission-ready gauge.
 //! `shard_drain.controls_ok` covers only this sampled loopback workload.
+//! A holder reports changes on the parent observation clock. Changes
+//! wholly between reports can still escape observation.
 
 use std::{
     collections::BTreeMap,
@@ -25,7 +28,7 @@ use tokio::{
 };
 
 use super::{Exit, Group, Options, Outcome, Sample, say};
-use crate::group::{CALLER_TTL, metrics_response};
+use crate::group::{CALLER_TTL, metrics, metrics_response};
 
 #[path = "shard/accounting.rs"]
 mod accounting;
@@ -35,6 +38,7 @@ mod observations;
 mod origin;
 
 pub(super) use accounting::fixed_ports;
+pub(crate) use observations::SessionChanges;
 pub(super) use origin::Origin;
 
 use accounting::{Answer, Ledger, RELAYS, SECOND_US, TOTAL, Traffic, Window};
@@ -145,6 +149,25 @@ impl Config {
     }
 }
 
+/// Fail before registering exits if the relay binary lacks the opt-in
+/// observation. These setup scrapes never contribute to a measured slot.
+pub(super) async fn require_observer(group: &Group) -> Outcome {
+    let replies = join_all(group.relays.iter().map(metrics)).await;
+    for (relay, reply) in replies.into_iter().enumerate() {
+        let series =
+            reply.ok_or_else(|| format!("relay {relay} metrics unavailable before shard trial"))?;
+        if !series
+            .iter()
+            .any(|(name, _)| name == observations::ADMISSION_READY)
+        {
+            return Err(format!(
+                "relay {relay} lacks the shard observation, build tunnel-relay with --features test-hooks"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub struct Trial {
     config: Config,
     start: Instant,
@@ -161,7 +184,7 @@ impl Trial {
         (self.start + Duration::from_millis(ms)).into()
     }
 
-    pub(super) fn begin(&self, options: &Options, callers: usize) -> Outcome {
+    pub(super) fn begin(&self, options: &Options, callers: usize, exits: &[Arc<Exit>]) -> Outcome {
         let window = Window {
             start_ms: self.now_ms() + WARMUP as u64 * 1_000,
             seconds: options.seconds as usize,
@@ -176,6 +199,11 @@ impl Trial {
         self.window
             .set(window)
             .map_err(|_| "shard trial already started")?;
+        if !exits.iter().all(|exit| exit.shard_changes.arm(window))
+            || self.now_ms() >= window.start_ms
+        {
+            return Err("could not arm all shard observers before the window".into());
+        }
         say("shard_window", self.config.facts(window, options, callers));
         Ok(())
     }
@@ -319,21 +347,14 @@ pub(super) async fn measure(
         }
         sleep_until(trial.deadline(window.end_ms())).await;
         let callers_joined = drain(callers, drain_timeout(options)).await;
-        let session_changes = exits
-            .iter()
-            .filter(|exit| {
-                observations::changed_during(
-                    window.start_ms,
-                    window.end_ms(),
-                    exit.ready_at.load(Relaxed),
-                    exit.lost_at.load(Relaxed),
-                )
-            })
-            .count();
-        (callers_joined, session_changes, stop_exits.await)
+        (callers_joined, stop_exits.await)
     };
-    let ((callers_joined, session_changes, exits_joined), origin_joined) =
-        origin.during(&trial, work).await;
+    let ((callers_joined, exits_joined), origin_joined) = origin.during(&trial, work).await;
+    // Read only after both kinds of transition writer have joined.
+    let session_changes = exits
+        .iter()
+        .filter(|exit| exit.shard_changes.seen())
+        .count();
     let joined = callers_joined && exits_joined && origin_joined;
     // Require exclusive access too. A detached writer cannot silently race
     // final accounting even if a join is accidentally removed in the future.

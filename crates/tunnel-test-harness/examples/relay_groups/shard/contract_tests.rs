@@ -9,11 +9,14 @@ fn parse(args: &str) -> Outcome<Options> {
 
 const SCALED: &str = "--shard-samples true --seconds 5 --processes 3 --placement fixed \
     --exits 9 --rps 60 --target-exits-per-host 3 --target-rps-per-host 10";
+const SCALED_OFFSETS: &str = "--shard-samples true --seconds 5 --processes 3 --placement fixed \
+    --exits 15 --rps 60 --target-exits-per-host 5 --target-rps-per-host 10";
 
 #[test]
 fn opt_in_leaves_legacy_and_script_defaults_alone() {
     let defaults = parse("").unwrap();
-    assert!(defaults.shard.is_none());
+    assert!(!defaults.shard_samples());
+    assert!(!parse("--shard-samples false").unwrap().shard_samples());
     assert_eq!(
         (defaults.seconds, defaults.rps, defaults.exits),
         (60, 0, 100)
@@ -46,22 +49,34 @@ fn opt_in_leaves_legacy_and_script_defaults_alone() {
 
 #[test]
 fn declared_targets_are_separate_from_the_offered_rate_and_always_loopback() {
-    let options = parse(SCALED).unwrap();
-    let window = Window {
-        start_ms: 4_500,
-        seconds: 5,
-    };
-    let facts = options.shard.unwrap().facts(window, &options, 6);
-    assert_eq!(facts["schema"], 1);
-    assert_eq!(facts["scope"], "loopback");
-    assert_eq!(facts["profile"], "echo");
-    assert_eq!(facts["relays"], 3);
-    assert_eq!(facts["seconds"], 5);
-    assert_eq!(facts["end_ms"], 9_500);
-    assert_eq!(facts["requested_rps"], 60);
-    assert_eq!(facts["callers_per_relay"], json!([2, 2, 2]));
-    assert_eq!(facts["target_exits_per_host"], 3);
-    assert_eq!(facts["target_rps_per_host"], 10);
+    for (schedule, exits, per_host) in [(SCALED, 9, 3), (SCALED_OFFSETS, 15, 5)] {
+        let options = parse(schedule).unwrap();
+        assert!(options.shard_samples());
+        let window = Window {
+            start_ms: 4_500,
+            seconds: options.seconds as usize,
+        };
+        let facts = options.shard.unwrap().facts(window, &options, 6);
+        assert_eq!(facts["schema"], 1);
+        assert_eq!(facts["scope"], "loopback");
+        assert_eq!(facts["profile"], "echo");
+        assert_eq!(facts["relays"], 3);
+        assert_eq!(facts["seconds"], 5);
+        assert_eq!(facts["end_ms"], 9_500);
+        assert_eq!(facts["requested_rps"], 60);
+        assert_eq!(facts["callers_per_relay"], json!([2, 2, 2]));
+        assert_eq!(facts["exits"], exits);
+        assert_eq!(facts["target_exits_per_host"], per_host);
+        assert_eq!(facts["requested_exit_processes"], 3);
+        assert_eq!(facts["placement"], "fixed");
+        assert_eq!(facts["transport"], "websocket");
+        assert_eq!(facts["warmup_seconds"], 3);
+        assert_eq!(
+            facts["sessions"],
+            "sampled active data carriers without rotation"
+        );
+        assert_eq!(facts["target_rps_per_host"], 10);
+    }
     let target = parse("--shard-samples true --seconds 20 --rps 60")
         .unwrap()
         .shard

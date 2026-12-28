@@ -3,7 +3,7 @@
 
 use super::{
     accounting::{Answer, Ledger, RELAYS, TOTAL, Window, fixed_ports},
-    observations::{OFFSETS_MS, Progress, Reading, TIMEOUT_MS, meets_targets},
+    observations::{OFFSETS_MS, Progress, Reading, SessionChanges, TIMEOUT_MS, meets_targets},
 };
 use std::sync::{Arc, Barrier, atomic::Ordering::Relaxed};
 
@@ -165,6 +165,7 @@ fn body(count: u64, tick: u64) -> String {
     format!(
         "tunnel_relay_device_sessions {count}\n\
         tunnel_relay_device_sockets {}\n\
+        tunnel_relay_shard_admission_ready_sessions {count}\n\
         tunnel_relay_sessions_rotating 0\n\
         tunnel_relay_sessions_owner_write_unknown 0\n\
         tunnel_relay_ready 1\n\
@@ -244,6 +245,13 @@ fn expiration_truncation_malformed_and_late_scrapes_are_never_evidence() {
         raw.replace("write_unknown 0", "write_unknown 1"),
         raw.replace("sockets 4", "sockets 1"),
         raw.replace("sockets 4", "sockets 5"),
+        raw.replace("sockets 4", "sockets 3"),
+        raw.replace("shard_admission_ready_sessions", "shard_missing"),
+        raw.replace(
+            "shard_admission_ready_sessions 2",
+            "shard_admission_ready_sessions 3",
+        ),
+        format!("{raw}tunnel_relay_shard_admission_ready_sessions 2\n"),
         raw.replace("sessions_rotating", "sessions_missing"),
         raw.replace("sessions 2", "sessions NaN"),
         raw.replace("sessions 2", "sessions 2.5"),
@@ -425,7 +433,10 @@ fn one_patience_budget_includes_dial_and_rejects_even_a_ready_echo_at_expiry() {
 #[test]
 fn one_control_only_and_one_rotating_cannot_imitate_two_healthy_sessions() {
     let mixed = body(2, 3).replace("rotating 0", "rotating 1");
-    let missing = body(2, 3).replace("sockets 4", "sockets 3");
+    let missing = body(2, 3).replace("sockets 4", "sockets 3").replace(
+        "shard_admission_ready_sessions 2",
+        "shard_admission_ready_sessions 1",
+    );
     let read = |body: &str| Reading::parse(&response(body), 4_500, 4_510);
     let first = [read(&mixed), read(&missing), reading(2, 0, 3)];
     let second = [reading(2, 1, 4); RELAYS];
@@ -438,14 +449,35 @@ fn one_control_only_and_one_rotating_cannot_imitate_two_healthy_sessions() {
 }
 
 #[test]
+fn two_connected_pairs_do_not_imply_two_usable_sessions() {
+    // A session under identity recheck or a closing writer still has two
+    // attached sockets and the unknown-owner-write count is still zero.
+    let blocked = body(2, 3).replace(
+        "shard_admission_ready_sessions 2",
+        "shard_admission_ready_sessions 1",
+    );
+    let mut first = [reading(2, 0, 3); RELAYS];
+    first[1] = Reading::parse(&response(&blocked), 4_500, 4_510);
+    let second = [reading(2, 1, 4); RELAYS];
+    let summary = Progress::default().summarize([first, second], [6; 2]);
+    assert_eq!(
+        summary.map(|h| h.sessions_min),
+        [Some(2), Some(1), Some(2), Some(5)]
+    );
+    assert_eq!(summary.map(|h| h.ready), [true, false, true, false]);
+    assert_eq!(summary.map(|h| h.samples), [2; 4]);
+}
+
+#[test]
 fn fixed_holders_continue_round_robin_at_each_chunk_boundary() {
-    for total in [9_usize, 60_000] {
+    for (total, offsets) in [(9_usize, [0, 0, 0]), (15, [0, 2, 1]), (60_000, [0, 2, 1])] {
         let size = total.div_ceil(3);
         let mut counts = [0; RELAYS];
         // Arithmetic only, including the remainder of each holder.
-        for first in (0..total).step_by(size) {
+        for (holder, first) in (0..total).step_by(size).enumerate() {
             let mut ports = [0, 1, 2];
             fixed_ports(&mut ports, first);
+            assert_eq!(ports[0], offsets[holder]);
             let n = size.min(total - first);
             for (slot, relay) in ports.into_iter().enumerate() {
                 counts[relay] += n / RELAYS + usize::from(slot < n % RELAYS);
@@ -490,14 +522,54 @@ fn a_first_receipt_after_an_echo_cannot_retroactively_verify_it() {
 }
 
 #[test]
-fn recorded_session_changes_between_samples_are_in_scope_only_inside_the_window() {
-    use super::observations::changed_during;
-    let changed = |up, down| changed_during(WINDOW.start_ms, WINDOW.end_ms(), up, down);
-    assert!(!changed(4_499, 0));
-    assert!(changed(4_500, 4_499));
-    assert!(changed(5_000, 4_950));
-    assert!(changed(7_501, 7_499));
-    assert!(!changed(7_501, 7_500));
+fn session_changes_are_latched_once_per_exit_only_inside_the_half_open_window() {
+    let local = SessionChanges::default();
+    local.observe(WINDOW.start_ms); // no observer in ordinary runs
+    assert!(!local.seen());
+    assert!(local.arm(WINDOW));
+    local.observe(WINDOW.start_ms - 1);
+    local.observe(WINDOW.end_ms());
+    assert!(!local.seen());
+    local.observe(WINDOW.start_ms);
+    local.observe(WINDOW.end_ms() + 1);
+    assert!(!local.arm(WINDOW));
+    assert!(local.seen());
+
+    let mirror = SessionChanges::default();
+    assert!(mirror.arm(WINDOW));
+    mirror.observe_report(WINDOW.start_ms, (true, 1), (true, 1));
+    assert!(!mirror.seen());
+    mirror.observe_report(WINDOW.end_ms() - 1, (true, 1), (true, 2));
+    assert!(mirror.seen());
+}
+
+#[test]
+fn later_loss_during_drain_cannot_erase_the_observed_loss_at_4700_ms() {
+    let window = Window {
+        start_ms: 3_000,
+        seconds: 5,
+    };
+    let exits = [SessionChanges::default(), SessionChanges::default()];
+    for exit in &exits {
+        assert!(exit.arm(window));
+    }
+    let mut calls = ledger(1);
+    let at = |ms: u64| window.start_ms + ms;
+    let id = calls.offer(1, 0xab, at(4_600) * 1_000, true).unwrap();
+    assert!(calls.submit(id, at(4_601) * 1_000, 7));
+    exits[0].observe_report(at(4_700), (true, 1), (false, 1));
+    // These later timestamps replace both fields used by the old check.
+    exits[0].observe_report(at(5_500), (false, 1), (true, 2));
+    exits[0].observe_report(at(5_800), (true, 2), (false, 2));
+    exits[1].observe_report(at(5_800), (true, 1), (false, 1));
+    calls.receipt("/ab/0/1/7", DEVICE);
+    calls.finish(id, at(6_000) * 1_000, Answer::Echo(7));
+    let rows = calls.rows(window);
+    assert_eq!(rows[5][TOTAL].pending_end, 1);
+    assert_eq!(rows[6][TOTAL].micros, [1_400_000]);
+    assert!(super::observations::clean_drain(&rows, true, 0));
+    assert!(exits[0].seen());
+    assert_eq!(exits.iter().filter(|exit| exit.seen()).count(), 1);
 }
 
 #[test]

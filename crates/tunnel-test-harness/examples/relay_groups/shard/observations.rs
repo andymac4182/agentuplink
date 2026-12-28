@@ -2,10 +2,16 @@
 //! oldest confirmed lease age at the 500 ms policy tick. Separate the two
 //! slots by more than a tick and require progress, even on an idle host.
 
-use super::accounting::{RELAYS, TOTAL, Traffic};
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
+
+use super::accounting::{RELAYS, TOTAL, Traffic, Window};
 
 pub const OFFSETS_MS: [u64; 2] = [0, 600];
 pub const TIMEOUT_MS: u64 = 250;
+pub(super) const ADMISSION_READY: &str = "tunnel_relay_shard_admission_ready_sessions";
 
 // The serve fixture's 30 s owner lease less its 9 s dispatch safety margin
 // (actor::OWNER_LEASE_SAFETY_MARGIN) and a full second for sampling lag.
@@ -49,30 +55,31 @@ impl Reading {
             let value = lines.next()?.strip_prefix(' ')?.parse::<u64>().ok()?;
             lines.next().is_none().then_some(value)
         };
-        let owned = gauge("tunnel_relay_device_sessions")?;
-        let sockets = gauge("tunnel_relay_device_sockets")?;
-        // actor::DeviceSession::attached_sockets counts one control, an optional
-        // active data carrier and an optional rotation candidate. An active
-        // phase alone does not imply that the data carrier has attached.
-        // With rotations we cannot separate candidates from active carriers.
-        // In particular, 1 + 3 sockets must never prove two healthy pairs.
-        if gauge("tunnel_relay_sessions_rotating")? != 0 {
+        let connected = gauge("tunnel_relay_device_sessions")?;
+        // Require the opt-in actor observation from the same scrape.
+        // A writer can be closing, stale, or blocked for an identity
+        // recheck while both sockets remain attached. Never fall back to
+        // subtracting controls. The socket count is only a consistency bound.
+        let sessions = gauge(ADMISSION_READY)?;
+        let attached = gauge("tunnel_relay_device_sockets")?.checked_sub(connected)?;
+        if gauge("tunnel_relay_sessions_rotating")? != 0
+            || attached > connected
+            || sessions > attached
+        {
             return None;
         }
-        let sessions = sockets.checked_sub(owned)?;
         let ticks = gauge("tunnel_relay_actor_policy_ticks_total")?;
         let age = gauge("tunnel_relay_actor_maintenance_oldest_confirmed_lease_age_milliseconds")?;
         if ticks == 0
             || age >= LEASE_AGE_LIMIT_MS
             || gauge("tunnel_relay_sessions_owner_write_unknown")? != 0
-            || sessions > owned
         {
             return None;
         }
         let ready = match gauge("tunnel_relay_ready")? {
             0 => false,
             1 => {
-                sessions == owned
+                sessions == connected
                     && gauge("tunnel_relay_peer_routes_required")? == 2
                     && gauge("tunnel_relay_peer_routes_reachable")? == 2
             }
@@ -188,11 +195,41 @@ pub fn meets_targets(
         })
 }
 
-// A sampled minimum cannot establish uninterrupted residency. At least
-// reject any loss or reattachment the exit or its holder actually reported.
-pub fn changed_during(start_ms: u64, end_ms: u64, ready_at: u64, lost_at: u64) -> bool {
-    let window = start_ms..end_ms;
-    window.contains(&ready_at) || window.contains(&lost_at)
+/// A sticky bit per exit, armed once before the first measured slot. Both
+/// the local exit and the parent-side holder mirror report changes on the
+/// trial clock. Later transitions (including teardown) can never erase one.
+#[derive(Default)]
+pub struct SessionChanges {
+    window: OnceLock<Window>,
+    seen: AtomicBool,
+}
+
+impl SessionChanges {
+    pub(super) fn arm(&self, window: Window) -> bool {
+        self.window.set(window).is_ok()
+    }
+
+    // A reconnect between two reports can leave ready unchanged. The
+    // holder's existing cumulative session number still exposes it.
+    pub fn observe_report(&self, at_ms: u64, previous: (bool, u64), current: (bool, u64)) {
+        if previous != current {
+            self.observe(at_ms);
+        }
+    }
+
+    pub fn observe(&self, at_ms: u64) {
+        if self
+            .window
+            .get()
+            .is_some_and(|w| (w.start_ms..w.end_ms()).contains(&at_ms))
+        {
+            self.seen.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn seen(&self) -> bool {
+        self.seen.load(Ordering::Acquire)
+    }
 }
 
 pub fn clean_drain(rows: &[[Traffic; RELAYS + 1]], joined: bool, errors: usize) -> bool {
