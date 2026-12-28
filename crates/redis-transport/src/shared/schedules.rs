@@ -438,6 +438,108 @@ async fn drain_driver_drop_cannot_confirm_a_pending_write() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn drain_drop_during_cleanup_preserves_timeout() {
+    drop_during_cleanup(None, Err(Kind::TimedOut)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_drop_during_cleanup_preserves_protocol_failure() {
+    drop_during_cleanup(Some(b"!\r\n"), Err(Kind::Protocol(Violation::Syntax))).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_drop_during_cleanup_cannot_publish_unfinished_success() {
+    drop_during_cleanup(Some(b":1\r\n"), Ok(())).await;
+}
+
+async fn drop_during_cleanup(reply: Option<&[u8]>, decision: Result<(), Kind>) {
+    // Returning the command wakes its caller just before the driver's
+    // last mailbox receive. Spend this turn's budget so poll_last yields.
+    struct SpendBudget;
+    impl Wake for SpendBudget {
+        fn wake(self: Arc<Self>) {
+            let mut context = Context::from_waker(Waker::noop());
+            for _ in 0..1024 {
+                let Poll::Ready(step) = tokio::task::coop::poll_proceed(&mut context) else {
+                    return;
+                };
+                step.made_progress();
+            }
+            panic!("expected a budgeted Tokio task");
+        }
+    }
+
+    let (shared, mut driver, mut peer) = fixture(SharedConfig::default());
+    let now = Instant::now();
+    let far = now + Duration::from_secs(60);
+    let mut write = pin!(shared.run(Request::new("INCR").arg("k"), far));
+    let waker = Waker::from(Arc::new(SpendBudget));
+    assert!(
+        write
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    assert!(poll_once(Pin::new(&mut driver)).is_pending());
+    expect_wire(&mut peer, &[INCR]);
+    let mut first = pin!(shared.drain(now + Duration::from_millis(10)));
+    assert!(poll_once(first.as_mut()).is_pending());
+    assert!(poll_once(Pin::new(&mut driver)).is_pending());
+    if let Some(reply) = reply {
+        ready_now(peer.write_all(reply)).unwrap();
+    } else {
+        tokio::time::advance(Duration::from_millis(10)).await;
+    }
+
+    assert!(poll_once(Pin::new(&mut driver)).is_pending());
+    assert_eq!(driver.ended.as_ref(), Some(&decision));
+    assert!(shared.mailbox.is_closed());
+    tokio::task::yield_now().await; // Restore the budget without polling the driver.
+    let protocol = matches!(decision, Err(Kind::Protocol(_)));
+    assert_eq!(shared.protocol_failed(), protocol);
+    let mut second = pin!(shared.drain(far));
+    let mut ended = pin!(shared.ended());
+    fn waiting<F: Future>(future: Pin<&mut F>) -> Arc<Woken> {
+        let wake = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&wake));
+        assert!(future.poll(&mut Context::from_waker(&waker)).is_pending());
+        wake
+    }
+    let observers = [
+        waiting(first.as_mut()),
+        waiting(second.as_mut()),
+        waiting(ended.as_mut()),
+    ];
+
+    drop(driver);
+    assert!(observers.iter().all(|wake| wake.0.load(Ordering::Acquire)));
+    let cause = match decision {
+        Err(kind) => {
+            let error = ready_now(write).unwrap_err();
+            assert_eq!(
+                (error.kind(), error.stage(), error.sent()),
+                (&kind, Stage::Reply, Sent::Unknown)
+            );
+            kind
+        }
+        Ok(()) => {
+            assert!(matches!(
+                ready_now(write).unwrap().value(),
+                Value::Integer(1)
+            ));
+            Kind::Closed
+        }
+    };
+    ready_now(ended);
+    assert_eq!(shared.protocol_failed(), protocol);
+    let failure = Err(Error::unsent(cause, Stage::Reply));
+    assert_eq!(ready_now(first), failure);
+    assert_eq!(ready_now(second), failure);
+    assert_eq!(ready_now(shared.drain(far)), failure);
+    assert_eq!(ready_now(peer.read(&mut [0])).unwrap(), 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn drain_orders_commands_by_publication_not_reservation() {
     let (shared, mut driver, mut peer) = fixture(SharedConfig::default());
     let far = Instant::now() + Duration::from_secs(60);

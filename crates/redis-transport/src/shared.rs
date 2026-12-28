@@ -1167,7 +1167,13 @@ impl<S> Drop for Driver<S> {
         // mailbox alone cannot wake callers that are still waiting for room.
         // close preserves the cause already published by end().
         self.room.close(false);
-        self.room.finish(Err(Kind::Closed));
+        // If poll_last yielded, the commands may already have received an
+        // error. Keep that cause. Only completed cleanup can confirm success.
+        let cause = match self.ended.take() {
+            Some(Err(kind)) => kind,
+            Some(Ok(())) | None => Kind::Closed,
+        };
+        self.room.finish(Err(cause));
     }
 }
 

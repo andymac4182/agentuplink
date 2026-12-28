@@ -1160,6 +1160,36 @@ as it is published, even before the driver receives its wake.
   timely result succeeds. The test uses both the shared input buffer
   and a request's own buffer. In both cases the drain times out.
 
+**AU-REDIS-DRIVER-06** drops the driver while its last mailbox receive
+is pending. Run the three cases with the same environment as above.
+
+```sh
+cargo test --locked -j 1 -p redis-transport --lib shared::schedules::drain_drop_during_cleanup
+```
+
+The peer receives one `INCR`. Waking the command caller consumes the
+remaining Tokio budget for that turn. This makes the real `poll_last`
+yield after the driver has closed the mailbox and recorded its decision.
+The test drops the driver before it can poll again. It checks the same
+pending receive as a stalled publication without relying on thread timing.
+
+At `4343c13c` with the regressions added, a timeout and a malformed reply
+both reached the command with `Reply / Unknown`, but the drain lost the
+cause and reported `Closed`. The fixed driver preserves `TimedOut` and
+`Protocol(Syntax)` for the original drain, a second caller joining during
+cleanup and a later caller. Both waiting drains and `ended()` wake on drop.
+The protocol flag agrees with the result. A valid reply remains valid for
+the command, but interrupted cleanup without an established error returns
+`Closed` to the drains. The peer sees EOF without a retry.
+
+On macOS 27.0 arm64 with Rust 1.100.1, the `crates/redis-transport` tree
+`01561630232988327806088c4200daa004c328c7` passed the three cases above,
+all 16 drain tests and all 82 default client tests. The run including
+six disposable loopback Redis 8.10.3 cases passed all 88 tests. Client
+and workspace formatting, the default library check and strict library
+and all-target client Clippy also passed. No workspace build, formal
+verification or hosted checks were run.
+
 ## Frame parsing and transport conformance
 
 Give the frame codec independent tests before introducing real sockets. Test round trips, negotiated versions, unknown frame kinds, malformed lengths, truncated payloads, invalid encoding, duplicate identifiers, sequence violations, binary payloads, and configured maximum sizes. Parsing must reject oversized input before allocating according to an attacker-supplied length.
