@@ -5,6 +5,10 @@ The full fleet measurement for AU-IDLE-02 remains open. Using decimal MB, the ta
 its share of the fixed process cost. Report both the total and the marginal
 cost. The latter alone cannot establish the target.
 
+The later production target is **500–900 MiB** of relay RSS at 20,000 idle
+exits, or 25.6–46.1 KiB per exit. A macOS small sample cannot close either
+target.
+
 ## Compare one change at a time
 
 Use one relay process and the same exit and caller binaries across relay
@@ -120,3 +124,35 @@ Keep the forwarding client separate from these relay comparisons.
   Compare newly opened, used and re-idled connections. The caller uses
   registry tungstenite 0.30.0. The [relay's 0.29.0 patch](../vendor/tungstenite/UPSTREAM_PATCH.md)
   stays unchanged.
+
+## macOS small-sample baseline
+
+On 2026-12-28 at merge `bde2f2ee`, macOS 27.0 arm64, Rust 1.100.1, this
+16 GiB host ran a matched loopback sample of the default relay: quiet TLS
+off, compact QUIC events off, and `h2-release-router` off. `scripts/relay-fleet.py`
+needs Linux `/proc`, so the run used the fleet example's device-only
+`private-catalog` fixture for WebSocket, HTTP/2 and HTTP/3. Each count used
+a fresh relay, 30 seconds to settle and 30 one-second `ps` RSS samples.
+T3 needs `home.fleet.test` and `relay.fleet.test` in the local resolver;
+those names did not resolve, and `/etc/hosts` is not writable here.
+
+| Transport | Empty relay RSS | RSS at 16 exits | RSS at 48 exits | Bytes per additional exit |
+| --- | ---: | ---: | ---: | ---: |
+| WebSocket | 21,151,744 then 17,973,248 | 23,625,728 | 25,116,672 | 46,592 (45.5 KiB) |
+| HTTP/2 | 21,102,592 both runs | 25,346,048 | 31,989,760 | 207,616 (202.75 KiB) |
+| HTTP/3 | 21,102,592 then 21,086,208 | 24,100,864 | 30,130,176 | 188,416 (184.0 KiB) |
+| T3 | — | — | — | unmeasured |
+
+Projecting the historical mix of 4,400 WebSocket, 1,000 HTTP/2 and 10,200
+HTTP/3 exits from these slopes, without T3, gives about 2,226 MiB plus a
+20 MiB empty relay. Adding the earlier Linux T3 figure of 39 KiB for 4,400
+exits, which this Mac did not remeasure, gives about 2,414 MiB. Both
+projections sit above the 500–900 MiB band. A 20,000-exit WebSocket-only
+projection from the 45.5 KiB slope is about 909 MiB. These are macOS
+small-sample projections, not a Linux 20,000-exit measurement.
+
+`rustls` 0.24 is still a pre-release (`0.24.0-dev.4` on 2026-12-18). The
+workspace pins `rustls` 0.23.49. Current `tokio-rustls` 0.26.6,
+`quinn` 0.11.12, `hyper-rustls` 0.27.11, `rustls-platform-verifier` 0.7.1,
+`tokio-tungstenite` 0.29/0.30 and `async-tungstenite` 0.35 all require
+`rustls` 0.23. A clean upgrade is not available today.

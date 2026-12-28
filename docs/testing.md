@@ -85,9 +85,9 @@ Run both modes serially using the same worktree target.
 )
 ```
 
-Only direct `rustfmt +1.100.1 --edition 2024 --check --config skip_children=true crates/tunnel-transport/src/server.rs crates/tunnel-transport/tests/m6_listener_room.rs`
-and static review ran during preparation. The lifetime check measures no
-bytes. Compare fresh relay processes at 500 and 2,000 idle HTTP/2 exits,
+At merge `bde2f2ee` on macOS arm64, `m6_listener_room` passed 4 of 4 tests
+and strict Clippy in both the default and `h2-release-router` builds. The
+lifetime check measures no bytes. Compare fresh relay processes at 500 and 2,000 idle HTTP/2 exits,
 two sockets each, with identical listener capacity, TLS mode and allocator.
 For each TLS mode alternate default and opt-in in both orders. Report empty and total relay
 RSS and bytes per additional ready exit. Keep the
@@ -331,6 +331,9 @@ Run from the workspace root with cached dependencies and
 `CARGO_TARGET_DIR` set to the absolute path of this worktree's private target.
 Expect **four Quinn protocol tests and two MASQUE tests per mode**. A zero
 match is inconclusive. No listener, Redis or allocator hook is needed.
+At merge `bde2f2ee` those twelve tests passed on macOS arm64. MASQUE strict
+Clippy passed in both modes. Vendor `quinn-proto` Clippy with `-D warnings`
+failed on the workspace `Mutex` disallow.
 
 ```bash
 (
