@@ -100,12 +100,14 @@ Each route must report **10 client cases and 1 plain control** and one
 passing Rust test. Across both routes this is 20 client cases and two
 plain controls. The two transitions run in separate, bounded children.
 
-- For forced loss, wait for the origin to begin receiving a POST. Change
+- For forced loss, wait until the origin reads the exact six-byte prefix
+  `before` of the POST. Headers alone cannot release the writer. Change
   the synthetic network and drop both direct carriers. Require a failed
   POST, a closed old WebSocket, a fresh relay GET and a distinct new
   WebSocket echo. The listener is still reachable. Count direct opens
   from the start of the call, including unsuccessful attempts.
-- For promotion, start an upload and WebSocket on the relay. Change only
+- For promotion, start an upload and WebSocket on the relay. Wait for
+  the origin to read the same prefix before the move. Change only
   the synthetic network. The [observer](../scripts/t3-connect/sealed-observer.mjs)
   forwards the client's original calls and promises. Observe a separate
   discovery welcome and two direct welcomes with HTTP/2 settings while
@@ -113,8 +115,13 @@ plain controls. The two transitions run in separate, bounded children.
   returned digest against `beforeafter`. Keep the old WebSocket echoing
   while the lanes drain separately and new HTTP and WebSocket traffic
   continues directly. Address-store writes measure persistence only.
+- The [stream check](../scripts/t3-connect/sealed-requests.mjs) observes
+  Node's `http2.client.stream.created` channel. It matches the original
+  WebSocket and upload to admitted relay sessions. The first new WebSocket
+  and POST must use the promoted direct sessions while the original streams
+  remain open. The upload interrupted by forced loss must use a direct session.
 - Use different upload IDs for each client and transition. Require exactly
-  one start per ID at the origin, one interruption for each forced loss
+  one start and one prefix per ID, one interruption for each forced loss
   and one 11-byte completion for each promotion. Reject any replay.
   Check zero tracked gateway sockets and zero stored temporary addresses.
   Probe the old port immediately after stop. Restart with direct disabled
@@ -123,6 +130,18 @@ plain controls. The two transitions run in separate, bounded children.
 The ordinary public suite needs no local client checkout. Managed settings,
 physical interfaces, OS sleep, the desktop UI and hosted infrastructure
 are outside this gate.
+
+These two fixture checks need no client checkout or Redis. The Rust test
+feeds a split prefix, incorrect bytes, an interruption and a complete body
+to the paired origin handler. The Node 26 test uses two loopback HTTP/2
+sessions and checks wrong, missing and duplicate streams. Neither check
+counts as a paired route.
+
+```sh
+cargo test --locked -p tunnel-relay --features sealed-client-test --test public -- \
+  --exact support::paired_upload_waits_for_the_exact_prefix
+node --test scripts/t3-connect/test-sealed-requests.mjs
+```
 
 ### Focused listener reruns
 

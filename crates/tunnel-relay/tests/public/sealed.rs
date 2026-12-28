@@ -520,16 +520,16 @@ async fn paired_sealed_client() {
             .expect("port or zero")
     };
 
-    // Each upload has its own origin event. Detach stdin before wait(),
-    // which would otherwise close it even when the other branch wins.
+    // Wait for the bytes of this upload, even if the headers arrived first.
+    // Detach stdin before wait() can close it when the other branch wins.
     let uploading = async |child: &mut Child, id: &str| {
         let mut input = child.stdin.take().unwrap();
         let mut hooks = host.hooks.subscribe();
-        let began = format!("{id} began");
+        let prefix = format!("{id} prefix");
         let started = async {
             tokio::select! {
                 _ = child.wait() => panic!("client exited before {id}"),
-                seen = hooks.wait_for(|seen| seen.contains(&began)) => {
+                seen = hooks.wait_for(|seen| seen.contains(&prefix)) => {
                     seen.unwrap();
                 }
             }
@@ -616,11 +616,11 @@ async fn paired_sealed_client() {
     // An earlier start or a second delivery cannot satisfy another case.
     {
         let mut hooks = host.hooks.subscribe();
-        let events = timeout(DEADLINE, hooks.wait_for(|seen| seen.len() >= 8))
+        let events = timeout(DEADLINE, hooks.wait_for(|seen| seen.len() >= 12))
             .await
             .expect("upload outcomes")
             .unwrap();
-        assert_eq!(events.len(), 8);
+        assert_eq!(events.len(), 12);
         for variant in ["control", "candidate"] {
             for (case, outcome) in [("loss", "broke off"), ("watch", "whole 11")] {
                 let id = format!("{variant}-{case} ");
@@ -628,7 +628,7 @@ async fn paired_sealed_client() {
                     .iter()
                     .filter_map(|event| event.strip_prefix(id.as_str()))
                     .collect();
-                assert_eq!(observed, ["began", outcome], "{variant} {case}");
+                assert_eq!(observed, ["began", "prefix", outcome], "{variant} {case}");
             }
             eprintln!("{variant} origin: interrupted once, completed once, no replay");
         }

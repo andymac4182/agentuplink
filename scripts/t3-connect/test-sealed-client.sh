@@ -25,7 +25,7 @@ trap 'rm -rf "$work"' EXIT
 export TMPDIR="$work" T3_SEALED_CLIENTS="$work/clients"
 scripts=scripts/t3-connect
 python3 -I -B "$scripts/prepare-sealed-client.py" "$2" "$T3_SEALED_CLIENTS" "$3"
-for js in sealed-client sealed-observer; do
+for js in sealed-client sealed-observer sealed-requests; do
     env -i PATH="$PATH" node --check "$scripts/$js.mjs"
 done
 for client in previous control candidate; do

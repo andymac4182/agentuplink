@@ -2,6 +2,7 @@
 // including its original promise. Do not infer welcomes from address writes.
 import { EventEmitter } from "node:events";
 import * as client from "fixture:connection";
+import { sessionOwners } from "./sealed-requests.mjs";
 export * from "fixture:connection";
 
 export const openings = [];
@@ -11,6 +12,7 @@ function observe(direct, pending) {
   const attempt = { direct };
   openings.push(attempt);
   pending.then(({ http, welcomed, relayHello }) => {
+    sessionOwners.set(http, attempt);
     attempt.hello = relayHello !== undefined;
     attempt.hints = relayHello?.request?.here;
     const settings = () => {

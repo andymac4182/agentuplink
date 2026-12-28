@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
+import { expectRequestOn } from "./sealed-requests.mjs";
 
 const [clients, variant, mode, relayPort, priorPort] = process.argv.slice(2);
 const relay = Number(relayPort);
@@ -115,10 +116,12 @@ async function message(socket, body) {
   assert.ok((await reply)[0].toString() === body);
 }
 
-// The origin acknowledges this upload ID through the Rust parent. Keep the
-// body incomplete until the specific network transition under test.
+const uploadPath = (id) => "/paired-upload/" + variant + "-" + id;
+
+// The origin acknowledges the first six bytes through the Rust parent.
+// Keep the body incomplete until the specific network transition under test.
 async function beginUpload(url, id) {
-  const upload = request("http://" + url + "/upload/" + variant + "-" + id, {
+  const upload = request("http://" + url + uploadPath(id), {
     method: "POST",
     agent: false,
     headers: { "content-length": 11 },
@@ -146,9 +149,11 @@ const hint = (attempt, expected) => {
 async function watchPromotion({ url, connect, active, on, port }) {
   phase = "start relay streams";
   await until(() => on(relay) === 2 && relays().filter(ready).length === 2);
-  const old = await connect();
+  const initial = relays().filter(ready);
+  const old = await expectRequestOn(initial, "/ws", connect);
   await message(old, "first-relay-frame");
-  const { upload, response } = await beginUpload(url, "watch");
+  const { upload, response } = await expectRequestOn(initial, uploadPath("watch"),
+    () => beginUpload(url, "watch"));
   const original = [...active];
   assert.equal(original.length, 2);
   for (const entry of relays()) {
@@ -173,9 +178,10 @@ async function watchPromotion({ url, connect, active, on, port }) {
   assert.ok(original.every((s) => active.has(s)));
   console.error(variant, "watch: discovery welcome=1 direct welcomes with SETTINGS=2 old relay=2");
   phase = "drain old streams";
-  const fresh = await connect();
+  const promoted = directs().filter(ready);
+  const fresh = await expectRequestOn(promoted, "/ws", connect);
   await message(fresh, "first-direct-frame");
-  await post(url, "new-request");
+  await expectRequestOn(promoted, "/seen", () => post(url, "new-request"));
   await message(old, "still-on-relay");
   upload.end("after");
   const [answer] = await response;
@@ -201,7 +207,8 @@ async function fallback({ url, connect, active, allOn, port }) {
   await post(url, "synthetic".repeat(400));
   const ws = await connect();
   await message(ws, "before-fallback");
-  const { upload, response } = await beginUpload(url, "loss");
+  const { upload, response } = await expectRequestOn(directs().filter(ready), uploadPath("loss"),
+    () => beginUpload(url, "loss"));
   assert.ok(allOn(port));
   phase = "forced loss";
   const closed = once(ws, "close");
