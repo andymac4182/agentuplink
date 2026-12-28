@@ -16,77 +16,141 @@ Read [the protocol plan](protocol.md) for authoritative connection and rotation 
 
 ## Rolling relay updates
 
-M7-C261 and M7-C262 are opt-in. Build a default relay and authority first,
-retain both executables in a separate directory, then build the replacement
-relay with `cargo build --locked -p tunnel-relay --features rolling-update`.
-Run the same four crates with and without the feature flags below. The
-membership tests check that default builds still refuse equal versions on
-restart. The opt-in tests also cover immediate reopen after digest writes.
-The deployment tests require a disposable loopback Redis primary and a
-`TUNNEL_RELAY_BIN` built in the same mode as the harness.
+M7-C261 through M7-C269 need tests in both feature modes and real loopback
+processes. Use one dedicated target directory, a private directory for
+logs, and a disposable Redis primary on loopback for the ignored tests and
+harness commands. Set `TEST_REDIS_URL` to that fixture. The `relay_groups`
+example starts its own TLS Redis. Run from the repository root.
+
+### Short rolling controls
+
+Build the standalone programs separately from the harness. This keeps
+the harness's relay test hooks out of the binaries being restarted. Save
+the two default executables before building the opt-in replacements. The
+first control has no saved membership digests. The warm control starts
+with opt-in programs and keeps uploads, downloads and calls active.
 
 ```sh
-cargo test --locked -p tunnel-catalog -p tunnel-cluster -p tunnel-relay -p tunnel-test-harness --features tunnel-relay/rolling-update,tunnel-test-harness/fleet
-cargo test --locked -p tunnel-catalog --test redis_cluster -- --ignored --test-threads=1
-cargo test --locked -p tunnel-test-harness --features fleet,tunnel-relay/rolling-update --test m7_deployment_port_binding -- --ignored --test-threads=1
-cargo run --locked -p tunnel-test-harness --features fleet,tunnel-relay/rolling-update --example relay_groups -- --first-binaries "$FIRST" --binaries "$BIN" --relays 3 --exits 6 --rps 12 --seconds 6 --between 2 --stop roll
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
+export CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=2
+work=$(mktemp -d)
+export CARGO_TARGET_DIR="$work/target"
+BIN="$CARGO_TARGET_DIR/debug"
+FIRST="$CARGO_TARGET_DIR/first"
+features=tunnel-relay/rolling-update,tunnel-exit-node/rolling-update
+cargo build --locked -p tunnel-relay -p tunnel-authority --bins
+mkdir "$FIRST"
+cp "$BIN/tunnel-relay" "$BIN/tunnel-authority" "$FIRST/"
+cargo build --locked -p tunnel-relay -p tunnel-exit-node --bins --features "$features"
+cargo build --locked -p tunnel-test-harness --features "fleet,$features" --bin tunnel-test-harness --example relay_groups
+rolling_control() {
+    label=$1
+    shift
+    result=0
+    "$BIN/examples/relay_groups" --binaries "$BIN" --relays 3 --exits 6 --rps 12 \
+        --seconds 6 --between 2 --stop roll --samples "$work/$label.samples" "$@" \
+        >"$work/$label.log" 2>&1 || result=$?
+    printf '%s\n' "$result" >"$work/$label.status"
+    return "$result"
+}
+rolling_control upgrade --first-binaries "$FIRST"
+rolling_control warm --users 1
 ```
 
-Set `TUNNEL_CATALOG_REDIS_URL` and `TEST_REDIS_URL` to the fixture URL.
-`FIRST` points to the retained programs and `BIN` to the replacement build.
-The example creates its own TLS Redis. Check per-relay traffic, restart
-retries and failed requests even if every relay regains readiness. The first
-upgrade from a default build has no saved digests. Repeat with the opt-in
-programs in both directories to exercise a warm restart.
+Keep the exit status and both files for each invocation, including failed
+runs. These two short controls repeat the earlier traffic and timing with
+new binaries. To isolate the effect of the drain and fast reconnect, run
+the following comparisons separately.
 
 ### Drain and route recovery
 
-M7-C263 through M7-C268 need both default and opt-in validation. Build the
-relay with `tunnel-relay/rolling-update` for the bounded route wait, shorter
-initial probes and WebSocket restart close. Build exits and the fleet harness
-with `tunnel-exit-node/rolling-update` for the faster reconnect. Pace exit
-release separately with `cluster.leave_seconds`. Zero is the default. Check
-that the binaries being stopped support this setting before using it.
-
 ```sh
-cargo test --locked -p tunnel-relay -p tunnel-exit-node -p tunnel-http-bridge -p tunnel-test-harness --features tunnel-relay/rolling-update,tunnel-exit-node/rolling-update,tunnel-test-harness/fleet --lib --bins
-cargo build --locked -p tunnel-relay -p tunnel-authority -p tunnel-exit-node -p tunnel-test-harness --features tunnel-relay/rolling-update,tunnel-exit-node/rolling-update,tunnel-test-harness/fleet --bins
-cargo build --locked -p tunnel-test-harness --features tunnel-relay/rolling-update,tunnel-exit-node/rolling-update,fleet --example relay_groups
-"$BIN/tunnel-test-harness" verify-e1-33-graceful-departure
-"$BIN/tunnel-test-harness" verify-m7-ec025-handover
-"$BIN/examples/relay_groups" --binaries "$BIN" --relays 3 --exits 6 --rps 12 --seconds 6 --between 2 --stop roll --cluster-settings 'leave_seconds = 20'
+rolling_control warm-calls
+rolling_control paced --cluster-settings 'leave_seconds = 20'
+rolling_control paced-users --cluster-settings 'leave_seconds = 20' --users 1
+rolling_control paced-sockets --cluster-settings 'leave_seconds = 20' --users 1 --websockets yes
 ```
 
-Check the late claim in `actor_lifecycle_tests`, invalid credentials and the
-shared deadline in `peer_exit_wait_tests`, and the stalled writer and 1012
-cases in `tunnel-http-bridge`. Compare a zero-second stop and a paced stop.
-Repeat with mixed binaries and with `--users 1` for long transfers. Keep
-nonzero process exits, missing traffic between TERM and readiness, duplicate
-application receipts and failed requests visible. Never retry an ambiguous
-request to turn a failed run into a pass. The rolling example does not sample
-survivor readiness. Use the departure gate for that observation. Record the
-exact revision, features, fixtures and outcomes in [the tracker](tasks.md).
+Zero is the default drain window. Check that the programs being stopped
+accept the setting. Every TERM must end in an orderly exit. Check each
+`updated` event for `restart_retries`, `ms_from_term_to_ready`, positive
+`first_group_calls_offered_until_ready` and, with users, positive
+`user_exit_calls_answered_until_ready`. The one-second load-balancer
+withdrawal precedes TERM and cannot supply this coverage. Inspect the
+complete outcomes including drain, an empty `seen_twice` map and nonzero
+service receipts. A dropped socket still fails the strict traffic check.
+Inspect the close code separately, including 1012 between complete frames.
+Never replay ambiguous operations. The rolling example does not sample
+survivor readiness. Use the graceful-departure gate below.
 
 ### Rebalancing idle exits
 
-For M7-C269, repeat the four-crate tests above and strict Clippy with and
-without the opt-in features. The rate is a separate runtime setting. Check
-`even_out.rs` for release budgets and sticky placement, `actor_leaving.rs`
-for idle eligibility and cancellation, `peer_readiness.rs` for stale or
-replaced proofs, and `peer_runtime_probe_tests.rs` for the real private
-HTTP/3 response before and during withdrawal. Confirm zero by default and
-rejection above 300 in `config.rs`.
-
-With the same loopback binaries, compare a deliberately skewed distribution
-with and without a release limit. Give the exits at least 60 seconds to age.
-Inspect the owner counts, successful reconnects, failed calls and duplicates.
-The balancer can return an exit to its previous relay, so movement alone
-does not prove even placement. Also exercise mixed peers, an unavailable
-member and a sticky balancer before closing the row.
+Compare both rates with the same skew and enough time for the exits to age.
+These are weighted-placement controls. The weights still apply on every
+reconnect, so an exit can return to the same relay. In a separate uniform
+placement run allow at least a minute after each restart for rebalancing.
 
 ```sh
-"$BIN/examples/relay_groups" --binaries "$BIN" --relays 3 --exits 12 --shares 8,1,1 --rps 4 --seconds 80 --stop none --cluster-settings 'even_out_per_second = 1'
+for rate in 0 1; do
+    "$BIN/examples/relay_groups" --binaries "$BIN" --relays 3 --exits 12 \
+        --shares 8,1,1 --rps 4 --seconds 80 --stop none \
+        --cluster-settings "even_out_per_second = $rate" \
+        --samples "$work/skew-$rate.samples" >"$work/skew-$rate.log" 2>&1
+    "$BIN/examples/relay_groups" --binaries "$BIN" --relays 3 --exits 12 \
+        --rps 12 --seconds 6 --stop roll --between 80 \
+        --cluster-settings "leave_seconds = 20
+even_out_per_second = $rate" \
+        --samples "$work/even-$rate.samples" >"$work/even-$rate.log" 2>&1
+done
 ```
+
+Inspect the `spread` objects in the `exits` and `result` events. Require
+three session counts totalling 12 and `peer_routes_reachable` equal to
+`[2, 2, 2]`. A missing series or relay leaves the observation incomplete.
+For the skewed control require at least six exits at one relay initially
+(above 125% of the average). Compare the final counts, reconnects and
+`exits_with_a_second_session`. A reconnect alone cannot prove redistribution.
+Check failures and nonempty samples explicitly for `--stop none`, which
+does not enforce rolling traffic checks. Exercise mixed peers, an unavailable
+member and sticky placement before closing M7-C269.
+
+### Joined relay checks
+
+Run the focused tests first, including the active forwarded read beside
+an idle exit, changed peer counts, missing probes, real HTTP/3 observation,
+late owner release, token checks and the shared wait budget. Exercise both
+store modes, including default rejection of an equal-version restart and
+the opt-in immediate reopen, sidecar repair and retirement cases.
+
+```sh
+cargo fmt --all -- --check
+cargo test --locked -p tunnel-relay --lib --features rolling-update -- membership_version_state:: leaving:: leaving_releases_an_owner even_out:: a_load_is_published a_relay_tells_its_peers peer_exit_wait_tests:: open_retry:: a_cluster_tolerates_lost_peers
+cargo test --locked -p tunnel-relay --test m7_membership_persistence
+cargo test --locked -p tunnel-relay --test m7_membership_persistence --features rolling-update
+export TUNNEL_CATALOG_REDIS_URL="${TEST_REDIS_URL:?set the disposable loopback Redis URL}"
+export TUNNEL_RELAY_BIN="$BIN/tunnel-relay" TUNNEL_EXIT_NODE_BIN="$BIN/tunnel-exit-node"
+cargo test --locked -p tunnel-catalog --test redis_cluster -- --ignored --test-threads=1
+cargo test --locked -p tunnel-test-harness --features "fleet,$features" --test m7_deployment_port_binding -- --ignored --test-threads=1
+for gate in verify-e1-33-graceful-departure verify-m7-ec025-handover \
+    verify-m7-owner-loss-effect verify-m7-side-effect verify-m7-side-effect-late \
+    verify-m3-http-forward-real-path; do
+    "$BIN/tunnel-test-harness" "$gate" || printf 'FAILED %s\n' "$gate" >&2
+done
+export TUNNEL_RELAY_BIN="$FIRST/tunnel-relay"
+cargo test --locked -p tunnel-test-harness --test m7_deployment_port_binding -- --ignored --test-threads=1
+unset TUNNEL_RELAY_BIN TUNNEL_EXIT_NODE_BIN
+set -- -p tunnel-catalog -p tunnel-cluster -p tunnel-relay -p tunnel-exit-node -p tunnel-http-bridge -p tunnel-test-harness
+cargo clippy --locked --all-targets "$@" -- -D warnings
+cargo test --locked "$@" --no-fail-fast
+cargo clippy --locked --all-targets "$@" --features "$features,tunnel-test-harness/fleet" -- -D warnings
+cargo test --locked "$@" --features "$features,tunnel-test-harness/fleet" --no-fail-fast
+```
+
+Keep the revision, features, fixtures, test counts and outstanding failures
+in [the tracker](tasks.md). Include the WebSocket stalled-writer cases,
+the default rate of zero and rejection above 300. These checks leave the
+workspace and full cluster acceptance gates in force. After validation,
+run `cargo clean` with this same dedicated target and retain only evidence.
 
 ## Current bootstrap checks
 
