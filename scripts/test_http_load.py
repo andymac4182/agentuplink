@@ -522,6 +522,20 @@ class Plans(unittest.TestCase):
         self.assertNotIn("Largest mean stage", out.getvalue())
         self.assertNotIn("do-not-print", out.getvalue())
 
+    def test_fixed_count_does_not_increase_the_concurrency_limit(self):
+        # Plan validation only. Never submit the reported 8,000 calls.
+        base = ["local", "--selector", "a", "--profiles", "medium", "--warmup", "0"]
+        count = [*base, "--requests", "8000"]
+        stage, = load.plan(parse(*count, "--steps", "128"))
+        self.assertEqual((stage["requests"], stage["concurrency"]), (8000, 128))
+        parallel = ["--steps", "256", "--http-open-profile", "small-256",
+                    "--connection", "h2", "--generator-workers", "3"]
+        for options in (["--steps", "129"], ["--steps", "128", "--run-through-errors"], parallel):
+            with self.subTest(options=options), self.assertRaises(load.LoadError):
+                load.plan(parse(*count, *options))
+        timed, = load.plan(parse(*base, *parallel, "--seconds", "8", "--rate", "1000"))
+        self.assertEqual((timed["requests"], timed["concurrency"]), (0, 256))
+
     def test_worker_threads_split_the_same_local_h2_budget(self):
         mode = ["local", "--connection", "h2", "--seconds", "3", "--steps", "4,16",
                 "--rate", "90", "--generator-workers", "4"]
@@ -1191,6 +1205,39 @@ class Plans(unittest.TestCase):
                 load.check_result(args, stage, {**item, **bad})
         with self.assertRaises(load.LoadError):
             load.check_result(args, {**stage, "rate": 1}, item)
+
+    def test_origin_drops_and_unfinished_downloads_leave_different_receipts(self):
+        # Replay the counters from test-http-interruption-controls.cjs and a
+        # control where all uploads arrived. Neither case permits a POST retry.
+        args = parse("local", "--profiles", "medium", "--selector", "a",
+                     "--steps", "8", "--requests", "8", "--warmup", "0")
+        stage, = load.plan(args)
+        exits = dict(a=4, b=0, l=0)
+        for error, received, dropped in [("CONNECTION_RESET", 4, 4), ("INCOMPLETE", 8, 0)]:
+            with self.subTest(error=error):
+                step = dict(result(), profile="medium", uploadBytes=65536, downloadBytes=65536,
+                            attempted=8, concurrency=8, peakInFlight=8, ok=4, failed=4,
+                            unknownPosts=4, errors={error: 4}, failures=["REQUEST_ERRORS"],
+                            exits=exits, elapsedMs=100, rps=40, exitRps=dict(a=40, b=0, l=0),
+                            intervals=[dict(second=0, ok=4, failed=4, exits=exits, p95Ms=12)])
+                load.check_result(args, stage, step)
+                with self.assertRaisesRegex(load.LoadError, "Inconsistent load result"):
+                    load.check_result(args, dict(stage, requests=16), step)
+                receipts = dict(received=received, unique=received, duplicates=0, connections=received)
+                deltas = {name: dict(clientErrors=0, droppedConnections=n)
+                          for name, n in (("a", dropped), ("b", 0))}
+                origins = {
+                    "a": dict(invalid=0, phases={"0": receipts}, responseCounters=dict(
+                        **deltas["a"], phases={"0": [received, received, 0, 0]})),
+                    "b": dict(invalid=0, phases={}, responseCounters=dict(**deltas["b"], phases={})),
+                }
+                load.reconcile([step], origins, 0, response_deltas=deltas)
+                self.assertEqual(step["originReceipts"], {"a": received, "b": 0})
+                self.assertEqual(step["originResponses"]["a"]["finished"], received)
+                self.assertEqual(step["originDroppedConnections"], {"a": dropped, "b": 0})
+                self.assertEqual((step["ok"], step["unknownPosts"]), (4, 4))
+                expected = ["REQUEST_ERRORS"] if dropped else ["REQUEST_ERRORS", "RECEIPT_MISMATCH"]
+                self.assertEqual(step["failures"], expected)
 
     def test_origin_counts_and_duplicate_ledger_are_independent(self):
         receipt = dict(received=1, unique=1, duplicates=0, connections=1)
