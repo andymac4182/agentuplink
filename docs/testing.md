@@ -57,7 +57,9 @@ third-party redis-rs source inventory. The two standalone
 time and byte streams. The [case audit](../tests/redis-transport-contract/upstream/README.md#verify-the-case-mapping)
 compares both clients with that inventory and runs the mapped checks
 using disposable loopback Redis. It requires an explicit module directory
-for the opt-in module tests. These checks cover client contracts only.
+for the opt-in module tests and a pinned Git archive for the 24 raw inputs.
+The TSV lists upstream feature and version guards separately from passing
+local adaptations. These checks cover client contracts only.
 They do not select a catalog client or verify relay recovery.
 
 ## Direct device transport checks

@@ -48,11 +48,13 @@ class Decisions(unittest.TestCase):
 
     def test_exclusion_with_guard_does_not_count(self):
         rows = self.parse(self.row)
-        for run, status in [(False, "mapped"), (True, "passed")]:
+        for run, status in [(False, "adaptation_mapped"), (True, "local_checks_passed")]:
             with redirect_stdout(StringIO()) as result:
                 audit.write([self.case], rows, run)
             item, = csv.DictReader(result.getvalue().splitlines(), delimiter="\t")
+            self.assertEqual(item["upstream_execution"], "not_run")
             self.assertEqual(item["transport"], status)
+            self.assertEqual(item["twin_check_result"], "passed" if run else "not_run")
             self.assertEqual(item["twin"], "excluded")
             self.assertEqual(item["twin_checks"], "wire::guard")
             self.assertEqual(item["decision"], "review.cases:2")

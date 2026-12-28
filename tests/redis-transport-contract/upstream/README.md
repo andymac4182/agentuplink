@@ -67,6 +67,29 @@ Standalone Markdown, shell and text snippets, support code, the AFL
 reproducer and the placeholder Valkey crate do not define additional tests. The extractor is specific to this pin. Recheck
 macros, attributes, documentation and fixtures before any update.
 
+### Upstream source conditions
+
+Both TSVs preserve source conditions separately from local results. The
+reviewed tree has 923 test bodies gated by an explicit feature and four
+more gated only by platform. The reader follows module declarations and
+enclosing inline modules, crate and item `cfg` attributes, and Cargo's
+`required-features`. See `feature_guards` for the exact expressions and
+locations. The common `cfg(test)` is implicit. The `variant_guards` column
+keeps per-runtime and connection-manager switches separate, including
+those in [test-macros](https://github.com/redis-rs/redis-rs/blob/beae89b8cf8880bb69520421cdba8a68344efda3/test-macros/src/lib.rs).
+`source_variants_or_mode` enumerates possible parameterizations or the
+source fence's mode. It carries no execution result.
+
+`server_guards` records 105 direct `run_test_if_version_supported!`
+checks, 19 direct `skip_if_context_does_not_support!` checks, the
+HOTKEYS helper guard on three callers and explicit module selections.
+For example, the [INCREX tests](https://github.com/redis-rs/redis-rs/blob/beae89b8cf8880bb69520421cdba8a68344efda3/redis/tests/test_basic.rs#L326)
+require Redis CE 8.8. `source_conditions` identifies conditional
+assertions such as internal compile switches and vendor-specific
+branches. These columns describe the pinned source. They do not resolve
+Cargo feature implications, infer server support from a command name,
+or substitute for a runtime matrix.
+
 ## Attribution
 
 Local tests use independently written scenarios. The four-zero input in
@@ -185,16 +208,19 @@ python3 -B "$M/upstream/audit.py" "$D/redis-rs" --run > "$D/results.tsv"
 
 The first audit resolves every source location, rejects omissions and
 duplicates, and emits one TSV row per source with a permalink and the
-corresponding decision file and line. Only `--run` can award a pass.
+corresponding decision file and line. A static report uses
+`adaptation_mapped` or `excluded`. Only `--run` can return
+`local_checks_passed`. Each client's check-result field separately shows
+whether checks ran, even for an excluded assertion. The
+`upstream_execution` column is always `not_run`.
 It runs both original probes, both opt-in integration targets and the
 transport crate checks above, all locked. It requires the exact probe
 parameter sets, every named check (even on excluded rows) and a mapping
 or explicit local-only registration for every opt-in test. Filtered,
-ignored, failed or ambiguous results
-fail the audit. Logs and totals go to stderr. An audit that fails does
+ignored, failed or ambiguous results fail the audit. Logs and totals go to stderr. An audit that fails does
 not write a results table.
 
-Each pass means that the checks for **the stated scope** passed for
+Each local pass means that the checks for **the stated scope** passed for
 that client. The scope is the behavior observable through a local public
 API. A row may cover part of a larger upstream scenario, for example
 the returned error and continued socket use without a typed exception,

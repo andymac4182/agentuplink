@@ -2,10 +2,11 @@
 import argparse
 from collections import Counter
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import cache
 import io
 import itertools
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
@@ -23,6 +24,10 @@ QUICK = re.compile(r"^\s*agree_on_(?:int|double)!\((\w+),")
 SUPPLEMENT = {"doc", "seed", "harness", "example", "bench_check"}
 
 
+SOURCE_COLUMNS = ["path", "line", "kind", "name", "source_variants_or_mode", "ignored",
+                  "feature_guards", "variant_guards", "server_guards", "source_conditions"]
+
+
 @dataclass(frozen=True)
 class Case:
     path: str
@@ -31,6 +36,15 @@ class Case:
     name: str
     variants: tuple[str, ...] = ()
     ignored: bool = False
+    feature_guards: tuple[str, ...] = ()
+    variant_guards: tuple[str, ...] = ()
+    server_guards: tuple[str, ...] = ()
+    conditions: tuple[str, ...] = ()
+
+    def source_fields(self):
+        return (self.path, self.line, self.kind, self.name, ";".join(self.variants), self.ignored,
+                *(" | ".join(values) for values in (self.feature_guards, self.variant_guards,
+                                                    self.server_guards, self.conditions)))
 
     @property
     def url(self):
@@ -148,6 +162,148 @@ def rust_cases(path, source):
                 yield Case(path, i, "bench_check", function)
 
 
+def compact(expression):
+    return " ".join(expression.split())
+
+
+def end_of_item(lines, start):
+    # Both the pins and this reader use rustfmt's aligned closing braces.
+    first = lines[start - 1]
+    close = first[:len(first) - len(first.lstrip())] + "}"
+    if first.endswith(("}", ";")):
+        return start
+    for n in range(start + 1, len(lines) + 1):
+        if lines[n - 1] == close:
+            return n
+    raise ValueError(f"no item end at {start} {first}")
+
+
+def item_attributes(path, lines):
+    """Associate attributes with their item and docs, preserving all/any/not."""
+    roots, scopes, items, variants = [], [], {}, {}
+    pending, cases, docs = [], [], []
+    number = 0
+    while number < len(lines):
+        number += 1
+        line = lines[number - 1].strip()
+        if not line or line.startswith("//"):
+            if line.startswith("///"):
+                docs.append(number)
+            continue
+        if line.startswith(("#[", "#![")):
+            location = f"{path}:{number}"
+            while line.count("[") > line.count("]") and number < len(lines):
+                number += 1
+                line += " " + lines[number - 1].strip()
+            attr = re.fullmatch(r"#(!?)\[cfg\((.+)\)\]", line)
+            if attr and attr[2] != "test":
+                guard = f"{location} cfg({compact(attr[2])})"
+                (roots if attr[1] else pending).append(guard)
+            if line.startswith("#[cfg_attr(") and "case::" in line:
+                cases.append(f"{location} {line[2:-1]}")
+            continue
+        if pending:
+            if re.match(r"(?:pub(?:\([^)]*\))? )?(?:mod \w+|impl\b|trait\b)", line) and not line.endswith(";"):
+                scopes.append((number, end_of_item(lines, number), tuple(pending)))
+            for which in [number, *docs]:
+                items[which] = tuple(pending)
+        if cases:
+            variants[number] = tuple(cases)
+        pending, cases, docs = [], [], []
+    return tuple(roots), scopes, items, variants
+
+
+def cargo_guards(files):
+    # All required-features arrays in these manifests fit on one line.
+    source = files["redis/Cargo.toml"].decode()
+    targets = {}
+    directories = {"test": "tests", "example": "examples", "bench": "benches"}
+    for match in re.finditer(r"(?ms)^\[\[(test|example|bench)\]\]\s*\n(.*?)(?=^\[|\Z)", source):
+        kind, section = match.groups()
+        req = re.search(r'^required-features = (\[.*?\])', section, re.M)
+        if req:
+            name = re.search(r'^name = "([^"]+)"', section, re.M)[1]
+            line = source.count("\n", 0, match.start(2) + req.start()) + 1
+            target = f"redis/{directories[kind]}/{name}.rs"
+            targets[target] = (f"redis/Cargo.toml:{line} required-features={req[1]}",)
+    require(len(targets) == source.count("required-features = "), "unread Cargo gate")
+    return targets
+
+
+def body_guards(case, body):
+    # Keep conditional assertions distinct from prerequisites. In particular
+    # supports() may choose one of two assertions instead of skipping a test.
+    def matches(pattern):
+        return tuple(f"L{case.line + body.count(chr(10), 0, m.start())} {compact(m[0])}"
+                     for m in re.finditer(pattern, body, re.S))
+
+    gates = matches(r"(?:run_test_if_version_supported|skip_if_context_does_not_support)!\(.*?\);")
+    if "setup_cluster_and_target(" in body:
+        gates += ("redis/tests/test_hotkeys.rs:342 setup_cluster_and_target requires REDIS_CE_8_6",)
+    modules = tuple(sorted(set(re.findall(r"\bModule::\w+", body))))
+    conditions = matches(r"#\[cfg\([^]]+\)\]")
+    if case.path.startswith("redis/"):
+        conditions += matches(r"\.supports\([^)]+\)")
+    if "needs_sanitize_payload(" in body:
+        conditions += ("redis/tests/test_acl.rs:30 needs_sanitize_payload (Valkey version branches)",)
+    return gates + modules, conditions
+
+
+def annotate(files, cases):
+    targets = cargo_guards(files)
+
+    @cache
+    def source(path):
+        return files[path].decode().splitlines()
+
+    @cache
+    def attributes(path):
+        return item_attributes(path, source(path))
+
+    @cache
+    def inherited(path):
+        root = attributes(path)[0] + targets.get(path, ())
+        p = PurePosixPath(path)
+        if path.startswith("afl/"):
+            return ("afl/parser/Cargo.toml redis features=[tokio-comp]",)
+        if "/src/" not in path or p.name == "lib.rs":
+            return root
+        item = p.parent if p.name == "mod.rs" else p.with_suffix("")
+        folder = item.parent
+        parent = next(key for key in (str(folder / "lib.rs"), str(folder / "mod.rs"),
+                                      str(folder) + ".rs") if key in files)
+        decl = re.compile(rf"^(?:pub(?:\([^)]*\))? )?mod {re.escape(item.name)};")
+        line, = [n for n, s in enumerate(source(parent), 1) if decl.match(s)]
+        return inherited(parent) + attributes(parent)[2].get(line, ()) + root
+
+    for case in cases:
+        if case.kind == "seed":
+            yield case
+            continue
+        path = case.path
+        lines = source(path)
+        _, scopes, items, variants = attributes(path)
+        guards = inherited(path)
+        for begin, end, outer in scopes:
+            if begin < case.line <= end:
+                guards += outer
+        guards += items.get(case.line, ())
+        variant_gates = variants.get(case.line, ())
+        if case.kind == "async_test":
+            # The macro emits different cfg attributes for each invocation.
+            variant_gates = ("tokio => tokio-comp", "smol => smol-comp")
+            if any(v.startswith("tokio_multi_thread") for v in case.variants):
+                variant_gates += ("tokio_multi_thread => tokio-comp",)
+            if any(v.endswith("/manager") for v in case.variants):
+                variant_gates += ("manager => connection-manager",)
+        server, conditions = (), ()
+        if case.kind not in {"doc", "bench_check", "harness", "quickcheck"}:
+            body = "\n".join(lines[case.line - 1:end_of_item(lines, case.line)])
+            server, conditions = body_guards(case, body)
+        yield replace(case, feature_guards=guards, variant_guards=variant_gates,
+                      server_guards=server, conditions=conditions)
+
+
 def collect(repo):
     return collect_files(sources(repo))
 
@@ -165,7 +321,17 @@ def collect_files(files):
         "doc": 167, "harness": 2, "seed": 24, "example": 15, "bench_check": 2,
     }, "reconcile the corpus before updating the pin")
     require(len({(c.path, c.line) for c in cases}) == len(cases), "duplicate source locations")
-    return cases
+    result = list(annotate(files, cases))
+    require(guard_counts(result) == (73, 923, 105, 19), "source guards changed")
+    return result
+
+
+def guard_counts(cases):
+    bodies = [c for c in cases if c.kind not in SUPPLEMENT]
+    feature = sum(any("feature" in g for g in c.feature_guards) for c in bodies)
+    version = sum(any("run_test_if_version_supported!" in g for g in c.server_guards) for c in bodies)
+    skip = sum(any("skip_if_context_does_not_support!" in g for g in c.server_guards) for c in bodies)
+    return len({c.path for c in bodies}), feature, version, skip
 
 
 def report(cases):
@@ -174,6 +340,9 @@ def report(cases):
     print(f"{len(bodies)} test bodies ({sum('/src/' in c.path for c in bodies)} inline, "
           f"{sum(c.ignored for c in bodies)} ignored), "
           f"{sum(len(c.variants) or 1 for c in bodies)} potential invocations", file=sys.stderr)
+    count, feature, version, skip = guard_counts(cases)
+    print(f"{count} test files, {feature} feature-gated bodies, "
+          f"{version} direct version checks, {skip} direct context skips", file=sys.stderr)
     print(f"{len(cases)} source rows {dict(sorted(kinds.items()))}", file=sys.stderr)
 
 
@@ -184,6 +353,6 @@ if __name__ == "__main__":
     items = collect(args.checkout)
     report(items)
     writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
-    writer.writerow(["path", "line", "kind", "name", "variants_or_mode", "ignored", "source"])
+    writer.writerow([*SOURCE_COLUMNS, "source"])
     for c in items:
-        writer.writerow((c.path, c.line, c.kind, c.name, ";".join(c.variants), c.ignored, c.url))
+        writer.writerow([*c.source_fields(), c.url])

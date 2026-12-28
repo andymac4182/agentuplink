@@ -10,7 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from inventory import HERE, SUPPLEMENT, collect_files, report, require, sources
+from inventory import HERE, SOURCE_COLUMNS, SUPPLEMENT, collect_files, report, require, sources
 
 MANIFEST = HERE.parent / "Cargo.toml"
 # These commands have no matching upstream assertion. Require their
@@ -47,7 +47,12 @@ class Target:
     def status(self, verified):
         if self.excluded:
             return "excluded"
-        return "passed" if verified else "mapped"
+        return "local_checks_passed" if verified else "adaptation_mapped"
+
+    def check_result(self, verified):
+        if not self.tests:
+            return "none"
+        return "passed" if verified else "not_run"
 
 
 def mapping(cases, directory=HERE / "cases"):
@@ -158,7 +163,7 @@ def audit(cases, rows, run, local_only=frozenset()):
         both = categories[True, True]
         only_a = categories[True, False]
         only_b = categories[False, True]
-        status = "passed" if run else "mapped"
+        status = "local_checks_passed" if run else "adaptations_mapped"
         print(f"{kind}: {len(subset)} rows, both={both} transport-only={only_a} twin-only={only_b} "
               f"neither={categories[False, False]}, {status}={both+only_a+only_b} "
               f"transport={both+only_a} twin={both+only_b}", file=sys.stderr)
@@ -166,12 +171,14 @@ def audit(cases, rows, run, local_only=frozenset()):
 
 def write(cases, rows, run):
     writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
-    writer.writerow(["path", "line", "kind", "name", "variants_or_mode", "ignored",
-                     "transport", "transport_checks", "twin", "twin_checks", "scope", "decision", "source"])
+    writer.writerow([*SOURCE_COLUMNS, "upstream_execution",
+                     "transport", "transport_checks", "transport_check_result",
+                     "twin", "twin_checks", "twin_check_result", "scope", "decision", "source"])
     for c in cases:
         left, right, note, where = rows[c]
-        writer.writerow([c.path, c.line, c.kind, c.name, ";".join(c.variants), c.ignored,
-                         left.status(run), " ".join(left.tests), right.status(run), " ".join(right.tests),
+        writer.writerow([*c.source_fields(), "not_run",
+                         left.status(run), " ".join(left.tests), left.check_result(run),
+                         right.status(run), " ".join(right.tests), right.check_result(run),
                          note, where, c.url])
 
 
