@@ -36,12 +36,18 @@ pub struct FrameSocket<Stream> {
 impl<Stream> FrameSocket<Stream> {
     /// Create a new frame socket.
     pub fn new(stream: Stream) -> Self {
-        FrameSocket { stream, codec: FrameCodec::new(READ_BUF_LEN) }
+        FrameSocket {
+            stream,
+            codec: FrameCodec::new(READ_BUF_LEN),
+        }
     }
 
     /// Create a new frame socket from partially read data.
     pub fn from_partially_read(stream: Stream, part: Vec<u8>) -> Self {
-        FrameSocket { stream, codec: FrameCodec::from_partially_read(part, READ_BUF_LEN) }
+        FrameSocket {
+            stream,
+            codec: FrameCodec::from_partially_read(part, READ_BUF_LEN),
+        }
     }
 
     /// Extract a stream from the socket.
@@ -66,7 +72,8 @@ where
 {
     /// Read a frame from stream.
     pub fn read(&mut self, max_size: Option<usize>) -> Result<Option<Frame>> {
-        self.codec.read_frame(&mut self.stream, max_size, false, true)
+        self.codec
+            .read_frame(&mut self.stream, max_size, false, true)
     }
 }
 
@@ -100,7 +107,8 @@ where
 }
 
 /// Bytes of `out_buffer` that a quiet connection may keep.
-const KEPT_OUT_BUFFER: usize = 1024;
+/// An idle relay holds thousands of sockets, so an empty write buffer is freed.
+const KEPT_OUT_BUFFER: usize = 0;
 
 std::thread_local! {
     /// Where the first read of a frame goes. A connection has no read buffer of
@@ -143,8 +151,13 @@ impl FrameCodec {
 
     /// Create a new frame codec from partially read data.
     pub(super) fn from_partially_read(part: Vec<u8>, min_in_buf_len: usize) -> Self {
-        let mut in_buffer = BytesMut::from_iter(part);
-        in_buffer.reserve(min_in_buf_len.saturating_sub(in_buffer.len()));
+        // Keep only the leftover handshake bytes. Extra read room is taken
+        // when a frame is actually arriving, then released while idle.
+        let in_buffer = if part.is_empty() {
+            BytesMut::new()
+        } else {
+            BytesMut::from_iter(part)
+        };
         Self {
             in_buffer,
             in_buf_max_read: min_in_buf_len.max(FrameHeader::MAX_SIZE),
@@ -239,8 +252,21 @@ impl FrameCodec {
         }
 
         let frame = Frame::from_payload(header, payload.freeze());
+        self.release_idle_input();
         trace!("received frame {frame}");
         Ok(Some(frame))
+    }
+
+    /// Drop unused read capacity once no frame is on its way.
+    fn release_idle_input(&mut self) {
+        if self.header.is_some() {
+            return;
+        }
+        if self.in_buffer.is_empty() {
+            self.in_buffer = BytesMut::new();
+        } else if self.in_buffer.capacity() > self.in_buffer.len().saturating_mul(2) {
+            self.in_buffer = BytesMut::from(&self.in_buffer[..]);
+        }
     }
 
     /// Read into available `in_buffer` capacity.
@@ -263,9 +289,11 @@ impl FrameCodec {
             return size;
         }
         debug_assert!(self.in_buffer.capacity() > len);
-        self.in_buffer.resize(self.in_buffer.capacity().min(len + self.in_buf_max_read), 0);
+        self.in_buffer
+            .resize(self.in_buffer.capacity().min(len + self.in_buf_max_read), 0);
         let size = stream.read(&mut self.in_buffer[len..]);
-        self.in_buffer.truncate(len + size.as_ref().copied().unwrap_or(0));
+        self.in_buffer
+            .truncate(len + size.as_ref().copied().unwrap_or(0));
         size
     }
 
@@ -287,7 +315,9 @@ impl FrameCodec {
         trace!("writing frame {frame}");
 
         self.out_buffer.reserve(frame.len());
-        frame.format_into_buf(&mut self.out_buffer).expect("Bug: can't write to vector");
+        frame
+            .format_into_buf(&mut self.out_buffer)
+            .expect("Bug: can't write to vector");
 
         if self.out_buffer.len() > self.out_buffer_write_len {
             self.write_out_buffer(stream)
@@ -315,7 +345,7 @@ impl FrameCodec {
             }
             self.out_buffer.drain(0..len);
         }
-        if self.out_buffer.capacity() > KEPT_OUT_BUFFER {
+        if self.out_buffer.is_empty() && self.out_buffer.capacity() > KEPT_OUT_BUFFER {
             self.out_buffer = Vec::new();
         }
 
@@ -328,7 +358,7 @@ mod tests {
 
     use crate::error::{CapacityError, Error};
 
-    use super::{FrameCodec, KEPT_OUT_BUFFER, Read, Result, Frame, FrameSocket};
+    use super::{Frame, FrameCodec, FrameSocket, Read, Result, KEPT_OUT_BUFFER};
 
     use std::io::Cursor;
 
@@ -344,7 +374,10 @@ mod tests {
             sock.read(None).unwrap().unwrap().into_payload(),
             &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07][..]
         );
-        assert_eq!(sock.read(None).unwrap().unwrap().into_payload(), &[0x03, 0x02, 0x01][..]);
+        assert_eq!(
+            sock.read(None).unwrap().unwrap().into_payload(),
+            &[0x03, 0x02, 0x01][..]
+        );
         assert!(sock.read(None).unwrap().is_none());
 
         let (_, rest) = sock.into_inner();
@@ -405,7 +438,10 @@ mod tests {
         let mut codec = FrameCodec::new(4096);
         assert_eq!(codec.in_buffer.capacity(), 0);
         for size in [50_000, 0] {
-            let frame = codec.read_frame(&mut stream, None, false, true).unwrap().unwrap();
+            let frame = codec
+                .read_frame(&mut stream, None, false, true)
+                .unwrap()
+                .unwrap();
             assert_eq!(frame.into_payload(), &large[4..4 + size]);
             assert!(blocked(codec.read_frame(&mut stream, None, false, true)));
             assert_eq!(codec.in_buffer.capacity(), 0, "nothing is on its way");
@@ -413,9 +449,21 @@ mod tests {
 
         let mut sent = Vec::new();
         codec.buffer_frame(&mut sent, Frame::ping(vec![])).unwrap();
-        codec.buffer_frame(&mut sent, Frame::ping(vec![1; 50_000])).unwrap();
+        codec
+            .buffer_frame(&mut sent, Frame::ping(vec![1; 50_000]))
+            .unwrap();
         codec.write_out_buffer(&mut sent).unwrap();
         assert!(codec.out_buffer.capacity() <= KEPT_OUT_BUFFER);
+    }
+
+    #[test]
+    fn leftover_handshake_bytes_keep_no_spare_read_capacity() {
+        let codec = FrameCodec::from_partially_read(Vec::new(), 16 * 1024);
+        assert_eq!(codec.in_buffer.capacity(), 0);
+
+        let codec = FrameCodec::from_partially_read(vec![0x82, 0x01, 0x00], 16 * 1024);
+        assert_eq!(codec.in_buffer.as_ref(), &[0x82, 0x01, 0x00]);
+        assert!(codec.in_buffer.capacity() < 16 * 1024);
     }
 
     #[test]
@@ -427,13 +475,20 @@ mod tests {
             start
         };
         // One byte at a time, each followed by a read that has to wait.
-        let mut pieces: Vec<_> =
-            claims(LIMIT).iter().flat_map(|&byte| [vec![byte], vec![]]).collect();
+        let mut pieces: Vec<_> = claims(LIMIT)
+            .iter()
+            .flat_map(|&byte| [vec![byte], vec![]])
+            .collect();
         pieces.extend((0..1000).flat_map(|_| [vec![7; 3], vec![]]));
         let mut stream = Pieces(pieces.into());
         let mut codec = FrameCodec::new(4096);
         while !stream.0.is_empty() {
-            assert!(blocked(codec.read_frame(&mut stream, Some(LIMIT), false, true)));
+            assert!(blocked(codec.read_frame(
+                &mut stream,
+                Some(LIMIT),
+                false,
+                true
+            )));
             assert!(codec.in_buffer.capacity() <= LIMIT + super::FrameHeader::MAX_SIZE);
         }
 
@@ -481,7 +536,10 @@ mod tests {
         let mut sock = FrameSocket::new(raw);
         assert!(matches!(
             sock.read(Some(5)),
-            Err(Error::Capacity(CapacityError::MessageTooLong { size: 7, max_size: 5 }))
+            Err(Error::Capacity(CapacityError::MessageTooLong {
+                size: 7,
+                max_size: 5
+            }))
         ));
     }
 }

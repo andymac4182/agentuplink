@@ -247,6 +247,11 @@ would save a whole handshake for each join. It needs a new protocol feature (M6-
 
 For the next measurements, see [the idle memory plan](idle-exit-measurements.md).
 The figures below predate the optional `device_quiet_tls` path.
+A later macOS 16-to-48 WebSocket sample of the default relay measured
+53.5 KiB per additional idle exit and projects about 1,064 MiB at 20,000
+exits. Quiet TLS and the opt-in mimalloc and jemalloc builds did not
+beat that slope on the same host. Those figures are small-sample
+projections, not a 20,000-exit measurement.
 
 An optional `idle_data_park_seconds` (default `0`) lets a WebSocket exit
 that advertised `idle-data-park-v1` keep only its control socket while

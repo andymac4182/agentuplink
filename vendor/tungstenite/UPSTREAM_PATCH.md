@@ -15,7 +15,10 @@ thousands of exits on which nothing moves. With the patch, in
 
 * While no frame is on its way a connection has no read buffer. The first read
   of a frame goes to one buffer for the thread and only what arrived is copied.
-* A write buffer over 1 KiB is freed once it is empty.
+* Handshake leftover passed to `from_partially_read` keeps only those bytes.
+  An empty leftover allocates nothing. After a complete frame, spare read
+  capacity beyond the leftover is released.
+* An empty write buffer is freed. A later write grows it again on demand.
 
 A server also finishes the Close handshake in `src/protocol/mod.rs` only after
 the automatic reply is queued and the underlying stream is flushed. A blocked

@@ -71,13 +71,17 @@ const STREAM_RECORD_LIMIT: ConsumerRecordLimit = ConsumerRecordLimit::new(MAX_BO
 const MAX_ECHO_WRITE_BYTES: usize = MAX_BODY_BYTES + MAX_ECHO_CANARY_BYTES + 4 + 10;
 
 // Idle exits keep a control WebSocket even without HTTP traffic. This
-// sets the initial read size only. Message and frame limits stay unchanged.
+// sets the read size used while a frame is arriving. The vendored tungstenite
+// patch releases that buffer while no frame is on its way. Message and frame
+// limits stay unchanged.
 const DEVICE_CONTROL_READ_BYTES: usize = 4 * 1024;
-// One TLS record. The library fills the whole buffer with zeros before every
-// read and keeps it for as long as the socket lasts, and its default of
-// 128 KiB was more than half of what an idle exit cost. A larger frame still
-// gets the room it needs. docs/relay-capacity.md has the measurements.
+// One TLS record while a data frame is arriving. A larger frame still gets
+// the room it needs. Idle sockets release the buffer. docs/relay-capacity.md
+// has the measurements.
 const DEVICE_DATA_READ_BYTES: usize = 16 * 1024;
+// Consumer and filesystem sockets use the same idle-release path. Keep the
+// arriving-frame read size at one TLS record rather than Axum's 128 KiB.
+const CONSUMER_WS_READ_BYTES: usize = 16 * 1024;
 
 /// The phase of a one-shot fixture barrier.  Every barrier below is the same
 /// machine: idle -> armed -> held -> released, with a release from armed for
@@ -2382,6 +2386,7 @@ async fn echo_stream_with_place(
     }
     upgrade
         .protocols([ECHO_STREAM_SUBPROTOCOL])
+        .read_buffer_size(CONSUMER_WS_READ_BYTES)
         .max_message_size(MAX_BODY_BYTES.saturating_add(4))
         .max_frame_size(MAX_BODY_BYTES.saturating_add(4))
         .write_buffer_size(0)

@@ -8,6 +8,11 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Opt-in process allocators for the relay binary. Off unless a feature is
+# selected. The crates implement `GlobalAlloc`; this package only names the
+# static. See `src/main.rs`.
+mimalloc = { version = "0.1.48", optional = true, default-features = false }
+tikv-jemallocator = { version = "0.6.0", optional = true }
 aws-lc-rs = "1.20.0"
 tower = "0.5.3"
 webpki-roots = "1.0.12"
@@ -72,6 +77,9 @@ relay-local-tickets = []
 rolling-update = ["tunnel-cluster/rolling-update"]
 # Trial for authenticated HTTP/2 device connections on a listener that makes room.
 h2-release-router = ["tunnel-transport/h2-release-router"]
+# Opt-in global allocators for idle RSS trials. Default remains the system allocator.
+alloc-mimalloc = ["dep:mimalloc"]
+alloc-jemalloc = ["dep:tikv-jemallocator"]
 default = ["public", "t3-connect"]
 # The `[public]` table and `tunnel-relay public` (docs/public-services.md).
 # The addon does without: an embedded relay cannot serve it.

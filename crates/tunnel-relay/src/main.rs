@@ -2,6 +2,19 @@
 // everything it would have called is unused there rather than wrong.
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
+#[cfg(all(feature = "alloc-mimalloc", feature = "alloc-jemalloc"))]
+compile_error!("enable only one of alloc-mimalloc and alloc-jemalloc");
+
+// The allocator crates contain the `unsafe impl GlobalAlloc`. This binary only
+// installs the static. Workspace `unsafe_code = forbid` still applies here.
+#[cfg(feature = "alloc-mimalloc")]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(feature = "alloc-jemalloc")]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[cfg(unix)]
 mod demo_catalog;
 #[cfg(unix)]

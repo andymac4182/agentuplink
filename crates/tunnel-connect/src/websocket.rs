@@ -46,8 +46,10 @@ const OUTBOUND: usize = 8;
 
 pub(crate) fn limits(upgrade: WebSocketUpgrade) -> WebSocketUpgrade {
     upgrade
+        .read_buffer_size(16 * 1024)
         .max_message_size(MAX_MESSAGE)
         .max_frame_size(MAX_MESSAGE)
+        .write_buffer_size(0)
         .max_write_buffer_size(4 * MAX_MESSAGE)
 }
 
