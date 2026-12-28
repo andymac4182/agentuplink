@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T14:07:08+10:00
+Last updated: 2026-12-28T14:16:17+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1893,6 +1893,8 @@ node --test --test-reporter=spec packages/client/test/adapters/ai-sdk.test.ts
 |---|---|---|---|---|---|
 | AU-SHARD-CHECK-01 | [ ] Check one healthy shard's per-relay and aggregate receipts offline. | implemented awaiting verification | codex-pelican | [Checker and evidence limits](shard-capacity.md). Synthetic tests include a 20-second echo fixture and a 999-call relay hidden in 3,041 verified calls. Field names match the opt-in Rust source at `6e819d8e`. Still need captured stdout from the five-second control. Three distinct hosts sharing one Redis remain unverified. | — |
 | AU-SHARD-CHECK-02 | [ ] Reconcile measured seconds with pooled traffic, warmup and drain. | implemented awaiting verification | codex-pelican | Reproduced `16b2557c` accepting an unfinished control. The [updated checker](shard-capacity.md#what-the-checker-reconciles) requires two fresh slots per second, reconciles offer and completion counts through drain and rejects outstanding work. All 29 offline tests passed. Pending comparison with a live producer capture. Retry and write audits remain unknown at `6e819d8e`. | — |
+| AU-SHARD-CHECK-03 | [ ] Match the opt-in producer's caller lifetime guard in the offline checker. | in progress | codex-pelican | Check the last admissible millisecond and first refused millisecond, a one-hour shift and a consistent in-range replay. Keep replay evidence unknown and production acceptance false. | — |
+| AU-SHARD-CHECK-04 | [ ] Reconcile the revised loopback handoff and drain receipts. | in progress | codex-pelican | Match `ec563616` admission, submission, pending, uncertain, identity, session changes, join and control evidence. Check the single patience budget from offer through completion and the five-second echo fixture. Compare with captured stdout when available. | — |
 
 ## Updating rules
 
@@ -5853,3 +5855,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T13:42:50+10:00 | AU-SHARD-CHECK-01 | implementation checkpoint | On macOS arm64, Python 3.14.5, `python3 -I -B scripts/test_shard_capacity.py -v` passed 17 isolated tests on checker blob `a9390c82c33f` and test blob `4eb208891ba9`. [Synthetic JSONL](shard-capacity.md) covered aligned seconds, sample freshness, call conservation, latency, failures and loopback limits. No Rust run, live sessions or physical-host evidence. |
 | 2026-12-28T13:53:42+10:00 | AU-SHARD-CHECK-02 | new scope | Review of `16b2557c` found a control could stop with one call unresolved. The producer at `6e819d8e` emits aligned aggregate rows and a terminal drain. Require those receipts and reconcile the full call ledger offline, including the five-second scaled profile. |
 | 2026-12-28T14:07:08+10:00 | AU-SHARD-CHECK-01, AU-SHARD-CHECK-02 | implementation checkpoint | macOS arm64, Python 3.14.5, `python3 -I -B scripts/test_shard_capacity.py -v` passed 29 isolated tests on checker blob `187be2e11625` and test blob `10151c901990`. All six fixture field sets matched the JSON builders in `git show 6e819d8e:crates/tunnel-test-harness/examples/relay_groups/shard.rs`. The [five-second echo control](shard-capacity.md) is synthetic. No Cargo, live trial or physical capacity check. |
+| 2026-12-28T14:12:50+10:00 | AU-SHARD-CHECK-03 | new scope | Review of `731a9d8e` found a uniform one-hour shift passes the local checker even though the producer at `6e819d8e` would refuse the window before warmup. Check the trial clock through the reserved drain and rounding allowance. |
+| 2026-12-28T14:16:17+10:00 | AU-SHARD-CHECK-04 | new scope | Producer `ec563616` adds handoff and device checks within schema 1. Dial now uses the offer deadline, reducing the caller drain reserve to patience plus four seconds. Match the revised receipts and reject incomplete or contradictory evidence. |

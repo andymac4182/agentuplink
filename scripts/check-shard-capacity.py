@@ -15,13 +15,19 @@ RPS = 1_000
 OFFSETS = [0, 600]
 TIMEOUT_MS = 250
 WARMUP = 3
+CALLER_TTL_MS = 3_600_000
+DRAIN_OVERHEAD_SECONDS = 4
+CREDENTIAL_ROUNDING_MS = 1_000
 PERCENTILES = (50, 95, 99)
 LATENCY = tuple(f"p{p}_us" for p in PERCENTILES)
-COUNTERS = (
+BOUNDARIES = ("pending", "pre_submit_pending", "in_flight")
+TOTALS = (
     "offered", "verified", "failed", "lost", "rejected", "invalid", "expired", "not_sent",
-    "late", "pending_start", "pending_end", "origin_receipts_for_offers",
-    "duplicate_receipts", "unverified_receipts_for_offers",
+    "late", "origin_receipts_for_offers", "duplicate_receipts", "unverified_receipts_for_offers",
+    "admitted", "admission_rejected", "submitted", "failed_after_submit", "uncertain",
+    "identity_mismatches",
 )
+COUNTERS = TOTALS + tuple(f"{key}_{side}" for key in BOUNDARIES for side in ("start", "end"))
 OPTIONAL = ("retries", "unaccounted_writes")
 TRAFFIC = {*COUNTERS, *LATENCY}
 EXTRAS = {*OPTIONAL, "latency_histogram_us"}
@@ -30,11 +36,14 @@ WINDOW = {
     "target_rps_per_host", "start_ms", "end_ms", "warmup_seconds", "exits", "requested_rps",
     "callers_per_relay", "transport", "placement", "requested_exit_processes", "shares",
     "http", "request_body_bytes", "response", "selection", "attribution", "patience_seconds",
-    "sample_offsets_ms", "sample_timeout_ms",
+    "sample_offsets_ms", "sample_timeout_ms", "patience_from", "identity", "caller_retries", "sessions",
 }
 HEALTH = ("ready", "sessions_min", "samples", "observed_ms")
 SECOND = {"schema", "group", "second", "start_ms", "end_ms", *HEALTH, *TRAFFIC}
-DRAIN = {"schema", "group", "joined", "accounting_errors", "relays", "aggregate"}
+JOINS = ("callers_joined", "exits_joined", "origin_joined")
+FLAGS = (*JOINS, "joined", "targets_met", "controls_ok")
+CHANGES = "exits_with_observed_session_changes"
+DRAIN = {"schema", "group", "scope", *FLAGS, CHANGES, "accounting_errors", "relays", "aggregate"}
 
 
 class Invalid(ValueError):
@@ -107,16 +116,26 @@ def check_window(w, args):
         raise Invalid("unexpected sampling schedule")
     if (w["http"] != "HTTP/1.1 GET" or w["response"] != "exact path"
             or count(w["request_body_bytes"], "request_body_bytes") != 0
-            or w["selection"] != "random exit" or w["attribution"] != "ingress"):
+            or w["selection"] != "random exit" or w["attribution"] != "ingress"
+            or w["patience_from"] != "offer" or w["identity"] != "registered device Host"
+            or count(w["caller_retries"], "caller_retries") != 0):
         raise Invalid("unexpected HTTP profile")
+    if w["sessions"] != "sampled active data carriers without rotation":
+        raise Invalid("unexpected session profile")
     processes = count(w["requested_exit_processes"], "requested_exit_processes")
     shares = counts(w["shares"], RELAYS, "shares")
+    patience = count(w["patience_seconds"], "patience_seconds")
     if (w["transport"] not in ("websocket", "masque", "masque-h2")
             or w["placement"] not in ("any", "same", "fixed", "direct")
             or (w["placement"] == "direct" and not processes)
             or not count(w["exits"], "exits") or not any(shares) or max(shares) >= 2**32
-            or not 1 <= count(w["patience_seconds"], "patience_seconds") <= 60):
+            or not 1 <= patience <= 60):
         raise Invalid("invalid trial configuration")
+    # Match relay_groups Trial::begin and drain_timeout. The trial clock
+    # already includes setup and warmup. The caller token uses whole seconds.
+    drain_ms = (patience + DRAIN_OVERHEAD_SECONDS) * 1_000
+    if end + drain_ms + CREDENTIAL_ROUNDING_MS >= CALLER_TTL_MS:
+        raise Invalid("window and reserved drain reach the caller lifetime limit")
     rate = count(w["requested_rps"], "requested_rps")
     if not rate or capacity(w) > 1_000_000:
         raise Invalid("invalid requested_rps or call capacity")
@@ -206,9 +225,16 @@ def read_trial(lines, args):
     return window, rows, drain
 
 
-def outside(drain):
-    if type(drain["joined"]) is not bool:
-        raise Invalid("invalid joined flag")
+def outside(drain, window):
+    if drain["scope"] != window["scope"]:
+        raise Invalid("drain scope differs from window")
+    for key in FLAGS:
+        if type(drain[key]) is not bool:
+            raise Invalid(f"invalid {key} flag")
+    if drain["joined"] != all(drain[key] for key in JOINS):
+        raise Invalid("joined disagrees with caller, exit or origin join")
+    if count(drain[CHANGES], CHANGES) > window["exits"]:
+        raise Invalid("more session changes than registered exits")
     count(drain["accounting_errors"], "accounting_errors")
     relays = drain["relays"]
     if not isinstance(relays, list) or len(relays) != RELAYS:
@@ -279,6 +305,29 @@ def read_histogram(row, limit):
     return histogram
 
 
+def check_handoffs(row):
+    # Admission is synchronous, but the single HTTP handoff and its outcome
+    # can each land in a later bucket. A full queue rejects at offer time.
+    refused = row["admission_rejected"]
+    if row["offered"] != row["admitted"] + refused or refused > row["rejected"]:
+        raise Invalid("inconsistent admission counts")
+    if (row["failed"] != row["not_sent"] + row["failed_after_submit"]
+            or row["expired"] > row["lost"] or row["uncertain"] > row["lost"]
+            or row["not_sent"] != refused + row["lost"] - row["uncertain"]):
+        raise Invalid("inconsistent pre-submission or uncertain failures")
+    for side in ("start", "end"):
+        if row[f"pending_{side}"] != row[f"pre_submit_pending_{side}"] + row[f"in_flight_{side}"]:
+            raise Invalid("pending does not partition into queued and in-flight calls")
+    answered = row["verified"] + row["failed_after_submit"]
+    if row["in_flight_start"] + row["submitted"] != answered + row["in_flight_end"]:
+        raise Invalid("unbalanced HTTP submissions")
+    # All answers to earlier submissions are late. A late unsent failure
+    # must have been waiting for submission at the preceding boundary.
+    if not answered - row["submitted"] <= row["late"] <= (
+            answered + min(row["pre_submit_pending_start"], row["not_sent"] - refused)):
+        raise Invalid("impossible late handoff count")
+
+
 def check_traffic(row, limit):
     for key in COUNTERS:
         count(row[key], key)
@@ -287,19 +336,18 @@ def check_traffic(row, limit):
             count(row[key], key)
     if row["failed"] != row["lost"] + row["rejected"] + row["invalid"]:
         raise Invalid("failed must partition into lost, rejected and invalid")
-    if (row["expired"] > row["lost"]
-            or row["not_sent"] + row["expired"] > row["lost"] + row["rejected"]):
-        raise Invalid("inconsistent expired or not_sent count")
     ended = row["verified"] + row["failed"]
     if row["pending_start"] + row["offered"] != ended + row["pending_end"]:
         raise Invalid("unbalanced call counts")
     if row["late"] > min(ended, row["pending_start"]) or ended - row["late"] > row["offered"]:
         raise Invalid("impossible late completion count")
+    check_handoffs(row)
 
     receipts = row["origin_receipts_for_offers"]
     unverified = row["unverified_receipts_for_offers"]
     duplicates = row["duplicate_receipts"]
-    if (not 0 <= receipts - duplicates <= row["offered"] or unverified > receipts
+    if (not 0 <= receipts - duplicates <= row["admitted"] or unverified > receipts
+            or row["identity_mismatches"] > unverified
             or (duplicates and unverified <= duplicates)):
         raise Invalid("inconsistent origin receipts for offers")
 
@@ -373,12 +421,15 @@ def latency_ranges(row):
             next_rank = r
 
 
-def check_durations(rows, bounds, where):
+def check_durations(rows, bounds, patience, where):
     """Check latency against pending successes at the start of each second and drain."""
     carried = []
     required = Counter()
     for i, (row, (available, lower, upper)) in enumerate(zip(rows, bounds)):
         phase = "drain" if i == len(rows) - 1 else f"second {i}"
+        # Even the unreported tail above p99 must finish inside patience.
+        if len(carried) >= patience and carried[-patience]:
+            raise Invalid(f"{where} {phase}: verified offer carried beyond patience")
         long_calls = 0
         for us, calls, r in latency_ranges(row):
             # At least carried[-k] offers predate the preceding k seconds.
@@ -410,11 +461,11 @@ def check_durations(rows, bounds, where):
             raise Invalid(f"{where} second {i}: latency requires more pending calls")
 
 
-def reconcile_calls(rows, where, failures):
+def reconcile_calls(rows, where, patience, failures):
     # rows contains warmup, every measured second, then drain for one
     # ingress or for the shard. Track all pending calls and, within them,
     # the offers for which the origin ledger promises a verified completion.
-    pending = awaiting_verified = 0
+    awaiting_verified = 0
     bounds = []
     for i, row in enumerate(rows):
         phase = "warmup" if i == 0 else f"second {i - 1}"
@@ -422,8 +473,11 @@ def reconcile_calls(rows, where, failures):
             phase = "drain"
             if row["offered"]:
                 raise Invalid(f"{where}: new offer in drain")
-        if row["pending_start"] != pending:
-            raise Invalid(f"{where} {phase}: pending does not carry over")
+        for key in BOUNDARIES:
+            previous = rows[i - 1][f"{key}_end"] if i else 0
+            if row[f"{key}_start"] != previous:
+                raise Invalid(f"{where} {phase}: {key} does not carry over")
+        pending = row["pending_start"]
         successes = row["origin_receipts_for_offers"] - row["unverified_receipts_for_offers"]
         verified, failed, late = row["verified"], row["failed"], row["late"]
         # The lower and upper bounds are on successful late answers. Failed
@@ -434,18 +488,20 @@ def reconcile_calls(rows, where, failures):
             raise Invalid(f"{where} {phase}: late completions cannot match origin receipts")
         if i:
             bounds.append((awaiting_verified, lower, upper))
-        pending = row["pending_end"]
         awaiting_verified += successes - verified
 
-    if pending:
+    outstanding = rows[-1]["pending_end"]
+    if outstanding:
         failures.append(f"{where}: outstanding after drain")
     if awaiting_verified:
         raise Invalid(f"{where}: verified origin receipts remain after drain")
-    check_durations(rows[1:], bounds, where)
-    totals = {k: sum(row[k] for row in rows) for k in COUNTERS if not k.startswith("pending_")}
+    check_durations(rows[1:], bounds, patience, where)
+    totals = {k: sum(row[k] for row in rows) for k in TOTALS}
+    if totals["origin_receipts_for_offers"] - totals["duplicate_receipts"] > totals["submitted"]:
+        raise Invalid(f"{where}: origin receipts without HTTP submission")
     for key in OPTIONAL:
         totals[key] = None if any(r.get(key) is None for r in rows) else sum(r[key] for r in rows)
-    totals["outstanding"] = pending
+    totals["outstanding"] = outstanding
     return totals
 
 
@@ -462,7 +518,8 @@ def report_bucket(rows, label, limit, failures):
         # Report only numeric counters and fields of the known workload.
         data = {k: row.get(k) for k in (*COUNTERS, *OPTIONAL, *LATENCY)}
         if i < RELAYS:
-            for key in ("lost", "rejected", "invalid", "duplicate_receipts",
+            for key in ("lost", "rejected", "invalid", "admission_rejected", "uncertain",
+                        "duplicate_receipts", "identity_mismatches",
                         "unverified_receipts_for_offers", *OPTIONAL):
                 if row.get(key):
                     failures.append(f"{where}: {key}")
@@ -476,7 +533,7 @@ def report_bucket(rows, label, limit, failures):
     return result
 
 
-def measurement(rows, second, window, failures):
+def measurement(rows, second, window, misses, failures):
     start = window["start_ms"] + second * 1000
     label = f"second {second}"
     for i, row in enumerate(rows):
@@ -485,13 +542,13 @@ def measurement(rows, second, window, failures):
             check_health(row, start, window["exits"])
         except (Invalid, Incomplete) as exc:
             raise type(exc)(f"{where}: {exc}") from None
-        if i < RELAYS:
-            if not row["ready"]:
-                failures.append(f"{where}: not ready")
-            if row["sessions_min"] < window["target_exits_per_host"]:
-                failures.append(f"{where}: sessions_min below target")
-            if count(row["verified"], "verified") < window["target_rps_per_host"]:
-                failures.append(f"{where}: verified below target")
+        host_count = RELAYS if i == RELAYS else 1
+        if not row["ready"]:
+            misses.append(f"{where}: not ready")
+        if row["sessions_min"] < host_count * window["target_exits_per_host"]:
+            misses.append(f"{where}: sessions_min below target")
+        if count(row["verified"], "verified") < host_count * window["target_rps_per_host"]:
+            misses.append(f"{where}: verified below target")
     hosts, total = rows[:RELAYS], rows[-1]
     latest = [max(r["observed_ms"][slot] for r in hosts) for slot in range(len(OFFSETS))]
     if total["observed_ms"] != latest or total["ready"] != all(r["ready"] for r in hosts):
@@ -501,7 +558,8 @@ def measurement(rows, second, window, failures):
     floor = sum(row["sessions_min"] for row in hosts)
     if total["sessions_min"] < floor:
         raise Invalid(f"{label}: aggregate sessions below sum of minima")
-    result = report_bucket(rows, label, (WARMUP + second + 1) * 1_000_000, failures)
+    limit = min(window["patience_seconds"], WARMUP + second + 1) * 1_000_000
+    result = report_bucket(rows, label, limit, failures)
     result.update(second=second, start_ms=start, end_ms=start + 1000)
     for source, target in zip(rows, [*result["relays"], result["aggregate"]]):
         target.update({k: source[k] for k in HEALTH})
@@ -510,41 +568,60 @@ def measurement(rows, second, window, failures):
     return result
 
 
-def evaluate(window, rows, drain):
-    warmup, tail = outside(drain)
-    failures = []
-    if not drain["joined"]:
-        failures.append("drain: callers did not join")
+def check_controls(drain, timeline, totals, misses, failures):
+    for key in JOINS:
+        if not drain[key]:
+            failures.append(f"drain: {key} is false")
+    if drain[CHANGES]:
+        failures.append(f"drain: {CHANGES}")
     if drain["accounting_errors"]:
         failures.append("drain: accounting_errors")
-    before = report_bucket(warmup, "warmup", WARMUP * 1_000_000, failures)
+    # One bad receipt can be both a duplicate and an identity mismatch.
+    errors = sum(max(r["duplicate_receipts"], r["identity_mismatches"])
+                 for group in timeline for r in group[:RELAYS])
+    if errors > drain["accounting_errors"]:
+        raise Invalid("origin errors missing from accounting_errors")
+    if drain["targets_met"] != (not misses):
+        raise Invalid("targets_met disagrees with measured seconds")
+    # Match the producer's clean_drain independently of optional audit fields.
+    clean = (drain["joined"] and not drain["accounting_errors"] and not totals["outstanding"]
+             and not totals["failed"] and not totals["unverified_receipts_for_offers"])
+    if drain["controls_ok"] != (not misses and not drain[CHANGES] and clean):
+        raise Invalid("controls_ok disagrees with measured seconds or drain")
+
+
+def evaluate(window, rows, drain):
+    warmup, tail = outside(drain, window)
+    failures, misses = [], []
+    patience = window["patience_seconds"]
+    before = report_bucket(warmup, "warmup", min(patience, WARMUP) * 1_000_000, failures)
     measured = []
     timeline = [warmup]
     for second in range(window["seconds"]):
         group = [rows[second, i] for i in (*range(RELAYS), None)]
-        measured.append(measurement(group, second, window, failures))
+        measured.append(measurement(group, second, window, misses, failures))
         timeline.append(group)
     # The producer supplies no drain end timestamp. All drain completions
     # must be late and backed by the final measured pending count.
-    after = report_bucket(tail, "drain", 2**64, failures)
-    after.update(joined=drain["joined"], accounting_errors=drain["accounting_errors"])
+    after = report_bucket(tail, "drain", patience * 1_000_000, failures)
+    after.update({key: drain[key] for key in (*FLAGS, CHANGES, "accounting_errors", "scope")})
     timeline.append(tail)
     totals = {"relays": []}
     for i, lane in enumerate(zip(*timeline)):
         if i == RELAYS:
-            totals["aggregate"] = reconcile_calls(lane, "aggregate", failures)
+            totals["aggregate"] = reconcile_calls(lane, "aggregate", patience, failures)
         else:
-            counts_by_relay = reconcile_calls(lane, f"relay {i}", failures)
+            counts_by_relay = reconcile_calls(lane, f"relay {i}", patience, failures)
             totals["relays"].append({"relay": i, **counts_by_relay})
     if totals["aggregate"]["offered"] > capacity(window):
         raise Invalid("more offers than available call slots")
-    if totals["aggregate"]["duplicate_receipts"] > drain["accounting_errors"]:
-        raise Invalid("duplicate receipts missing from accounting_errors")
+    check_controls(drain, timeline, totals["aggregate"], misses, failures)
     return {
         "window": {key: window[key] for key in sorted(WINDOW)},
         "warmup": before, "seconds": measured, "drain": after,
-        "including_warmup_and_drain": totals, "failures": failures,
+        "including_warmup_and_drain": totals, "failures": misses + failures,
         "evidence": {"trial_id_present": "trial_id" in window, "replay_excluded": None,
+                     "continuous_session_occupancy": None,
                      "distinct_physical_hosts": None, "shared_redis_confirmed": None},
     }
 
@@ -576,7 +653,9 @@ def main(argv=None):
     try:
         with (nullcontext(sys.stdin) if args.path == "-" else Path(args.path).open("rb")) as lines:
             report.update(evaluate(*read_trial(lines, args)))
-        report["limitation"] = "Loopback cannot prove three distinct physical hosts sharing one Redis."
+        report["limitation"] = (
+            "Loopback cannot prove three distinct physical hosts sharing one Redis or rule out replay."
+        )
         if report["failures"]:
             status, code = "failed", 1
         elif args.control:

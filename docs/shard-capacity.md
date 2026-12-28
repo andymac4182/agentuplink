@@ -9,8 +9,8 @@ No faster host, later second or [single-relay trial](relay-capacity.md) can cove
 ## Check a saved trial offline
 
 Use one opt-in `relay_groups` stdout JSONL file or `-` for stdin. Pin the duration,
-profile and targets before inspecting results. The five-second control matches
-the producer at `6e819d8e` with nine exits, three exit-holder processes, fixed
+profile and targets before inspecting results. The five-second control follows
+the producer at `ec563616` with nine exits, three exit-holder processes, fixed
 WebSocket placement and **60 requested calls/s across the shard**. Each relay
 must hold three exits and verify at least ten calls in each of those seconds.
 
@@ -23,8 +23,10 @@ python3 -I -B scripts/test_shard_capacity.py -v
 
 Both examples use three seconds of warmup. Callers send bodyless HTTP/1.1
 GETs to randomly selected exits. Verification requires status 200, an exact
-path echo and a single matching origin receipt. Calls count at the ingress
-relay on completion. Sessions count at the owning relay. The 20-second example
+path echo and a single origin receipt matching the registered device's Host.
+The deadline runs from the offer and includes dialing. A verified call must
+finish strictly before expiry. Count completions at the ingress relay and
+sampled active data carriers at their owning relay. The 20-second example
 uses the full release thresholds and still cannot verify physical placement.
 
 | Exit | Meaning |
@@ -39,22 +41,35 @@ uses the full release thresholds and still cannot verify physical placement.
 Each trial needs one `shard_window` and one `shard_drain`, even when nothing
 remains in flight. Each second needs three `shard_second` rows and one
 `shard_aggregate`. The five-second control has **1 + 15 + 5 + 1** shard records.
-Setup events may be present. A final snapshot cannot fill a hole. Keep paths,
+Setup events may be present. Older schema 1 receipts missing handoff or join
+evidence are incomplete. A final snapshot cannot fill a hole. Keep paths,
 payloads, credentials and private identifiers out of receipts.
+
+The trial clock includes setup and warmup. Like the producer's `Trial::begin`,
+the checker requires `end_ms + (patience_seconds + 4) * 1000 + 1000 < 3600000`.
+The drain reserve includes four seconds of overhead. The last second allows
+for credential time rounding. With 15 seconds of patience, the last accepted
+end time is 3,579,999 ms. At 3,580,000 ms the producer refuses the window.
 
 * Every relay uses group 0 and the same contiguous half-open seconds. Both
   observations must land in their slots, 0–249 and 600–849 ms into each second.
   Aggregate times equal the latest observation in each slot. The minimum of
   two simultaneous sums can exceed the sum of the three host minima.
 * In warmup, each measured second and drain, every additive aggregate counter
-  must equal the three relay counts. Per relay, carry all pending calls across
-  each boundary and require `pending_start + offered = verified + failed + pending_end`.
-  Failures split into lost, rejected and invalid calls. `expired` is part of
-  `lost`. `late` counts calls finishing in a later bucket, including successes.
+  must equal the three relay counts. Each offer is admitted or rejected at
+  admission. Carry both pre-submission and in-flight counts across every
+  boundary. Require `pending_start + offered = verified + failed + pending_end`
+  and `in_flight_start + submitted = verified + failed_after_submit + in_flight_end`.
+  A queued call may first reach HTTP submission in drain.
+* Failures split into lost, rejected and invalid calls. A lost call can expire
+  before submission. `uncertain` counts losses after submission. `late` counts
+  calls finishing in a later bucket, including successes.
 * Origin receipts are grouped by **offer**. Verified and failed calls are grouped
   by **completion**. Match completions against earlier and current offers. Start
-  empty, admit no offers in drain and require joined callers, zero accounting
-  errors, no duplicate or unverified receipts and zero final outstanding calls.
+  empty, admit no offers in drain and require joined callers, exits and origin
+  handlers, zero accounting errors, no duplicate, mismatched or unverified
+  receipts and zero final outstanding calls. Reject any observed session change.
+  Check `targets_met` and `controls_ok` against the rows and drain.
   `including_warmup_and_drain` reconciles the whole trial. Only the measured
   `seconds` determine throughput.
 
@@ -62,8 +77,10 @@ payloads, credentials and private identifiers out of receipts.
 
 **Schema 1 always reports `production_pass: false`.** Changing a scope or adding
 host labels cannot promote loopback. The checker rejects duplicate rows, stale
-observations and mixed optional `trial_id` values. An internally consistent replay
-or relabelled copy needs independent trial and host evidence. Never combine trials.
+observations and mixed optional `trial_id` values. A consistent copy with all
+times shifted inside the lifetime limit can still pass `--control`. Even a
+matching trial ID cannot establish freshness, so `replay_excluded` stays
+`null`. Never combine trials.
 
 The report preserves the producer's pooled nearest-rank p50/p95/p99 in µs and
 checks them against the relay ranks. Exact recomputation requires the distributions
@@ -71,8 +88,10 @@ checks them against the relay ranks. Exact recomputation requires the distributi
 session counts, independent recomputation of the pooled minimum is possible only
 when the sum of host minima reaches the exit count. Unavailable values stay `null`.
 
-At `6e819d8e` there is no retry or write audit. Optional `retries` and
-`unaccounted_writes` must reconcile and be zero when reported. Missing values
-stay unknown. Production still needs independent proof of three physical hosts,
-one Redis, trial identity, continuous session occupancy and zero silent retries
-or unaccounted writes. The Python fixtures are synthetic. No live run is implied.
+At `ec563616`, `caller_retries: 0` declares caller behavior. Independent
+`retries` and `unaccounted_writes` counts remain unknown unless supplied.
+When present they must reconcile and be zero. Two nonrotating samples per
+second and no observed session changes still leave continuous occupancy
+unproven. Production needs independent evidence of that occupancy, three
+physical hosts, one Redis, trial freshness and zero silent retries or
+unaccounted writes. The Python fixtures are synthetic.
