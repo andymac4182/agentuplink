@@ -154,6 +154,23 @@ minus excludes the source assertion for that client. Any tests following
 a minus check related boundaries only. The final column explains what
 transfers or why the upstream behavior is outside the client API.
 
+The [additional command checks](../tests/upstream/commands.rs) exercise
+SREM, ZREM, ZCOUNT, PEXPIRE and TIME on both clients. They also verify
+leased WAIT and shared-lane refusal. WAITAOF runs on a Transport lease
+with persistence disabled and is refused by Twin. These are five required
+local tests with no corresponding upstream assertion. The audit rejects
+linking them to a source row. Redis has no replica in this fixture.
+
+For blocking commands the shared lanes reject dispatch. An independent
+CLIENT LIST observer verifies that a leased read blocks before its owner
+drops and the connection closes. Transport uses BLPOP and XREAD, Twin
+uses XREAD. The upstream multiplexed and cluster BLPOP shutdown cases
+stay excluded. Silent abandoned shared requests have a separate watchdog.
+
+The Search vector matrix issues each distinct schema once (108 FLAT,
+216 HNSW and 420 SVS-VAMANA). Four further targeted positive examples
+and the negative cases sit outside those 744 combinations.
+
 ## Verify the case mapping
 
 Use the scratch directory from the inventory step and the module path
@@ -172,7 +189,8 @@ corresponding decision file and line. Only `--run` can award a pass.
 It runs both original probes, both opt-in integration targets and the
 transport crate checks above, all locked. It requires the exact probe
 parameter sets, every named check (even on excluded rows) and a mapping
-for every opt-in test. Filtered, ignored, failed or ambiguous results
+or explicit local-only registration for every opt-in test. Filtered,
+ignored, failed or ambiguous results
 fail the audit. Logs and totals go to stderr. An audit that fails does
 not write a results table.
 

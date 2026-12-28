@@ -68,6 +68,39 @@ impl Exclusive {
 }
 
 #[tokio::test]
+async fn blocked_timeout() {
+    let server = Redis::start().await;
+    let mut owner = Exclusive::new(&server).await;
+    let deadline = Instant::now() + Duration::from_millis(150);
+    #[cfg(feature = "transport")]
+    {
+        let Err(error) = owner
+            .lease
+            .run(request(&[args("BLPOP missing 0")]), deadline)
+            .await
+        else {
+            panic!("unexpected answer to indefinite BLPOP")
+        };
+        assert_eq!(error.sent(), transport::Sent::Unknown);
+        assert!(error.timed_out());
+    }
+    #[cfg(not(feature = "transport"))]
+    assert_eq!(
+        owner
+            .lease
+            .execute(&args("XREAD BLOCK 0 STREAMS missing 0"), deadline)
+            .await,
+        Err(Error::OutcomeUnknown)
+    );
+    assert!(Instant::now() >= deadline);
+    assert_eq!(owner.send("PING").await, Err(Error::NotDispatched));
+    assert_eq!(
+        run(&server.lane().await, "PING").await,
+        Simple(b"PONG".to_vec())
+    );
+}
+
+#[tokio::test]
 async fn watched_pair() {
     let server = Redis::start().await;
     let other = server.lane().await;

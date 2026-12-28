@@ -13,6 +13,12 @@ from tempfile import TemporaryDirectory
 from inventory import HERE, SUPPLEMENT, collect_files, report, require, sources
 
 MANIFEST = HERE.parent / "Cargo.toml"
+# These commands have no matching upstream assertion. Require their
+# additional checks on each client without attaching them to source rows.
+LOCAL_ONLY = {
+    "commands::set_removal", "commands::sorted_counts_and_removal", "commands::milliseconds",
+    "commands::server_time", "commands::leased_wait",
+}
 PROBES = {
     "request_cut": range(29), "failed_flush": [29], "reply_cut": range(6),
     "fragmented": range(29), "abandon_middle": [3], "duplex": [1, 4, 8, 16, 32, 128],
@@ -125,7 +131,7 @@ def execute(transport):
     return tests, baseline
 
 
-def audit(cases, rows, run):
+def audit(cases, rows, run, local_only=frozenset()):
     missing = [c for c in cases if c not in rows]
     if missing:
         for c in missing:
@@ -137,8 +143,12 @@ def audit(cases, rows, run):
         if run:
             tests, baseline = execute(i == 0)
             require(not (linked - tests - baseline), f"missing {name} checks: {sorted(linked - tests - baseline)}")
-            require(not (tests - linked), f"unmapped {name} checks: {sorted(tests - linked)}")
-            print(f"{name}: {len(tests)} adapted tests passed and {len(PROBE_ROWS)} baseline probes passed",
+            require(not (local_only & linked), f"{name} local-only checks linked to upstream")
+            require(not (local_only - tests), f"missing {name} local checks: {sorted(local_only - tests)}")
+            extra = tests - linked - local_only
+            require(not extra, f"unmapped {name} checks: {sorted(extra)}")
+            print(f"{name}: {len(tests)} local tests passed ({len(local_only)} local-only) "
+                  f"and {len(PROBE_ROWS)} baseline probes passed",
                   file=sys.stderr)
     for kind, subset in [("bodies", [c for c in cases if c.kind not in SUPPLEMENT]),
                          *[(k, [c for c in cases if c.kind == k]) for k in sorted(SUPPLEMENT)],
@@ -182,7 +192,7 @@ if __name__ == "__main__":
                 if case.kind == "seed":
                     (Path(tmp) / case.name).write_bytes(files[case.path])
             os.environ["REDIS_CONTRACT_SEEDS"] = tmp
-            audit(items, assignments, True)
+            audit(items, assignments, True, LOCAL_ONLY)
     else:
         audit(items, assignments, False)
     write(items, assignments, args.run)

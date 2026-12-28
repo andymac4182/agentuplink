@@ -83,7 +83,7 @@ async fn dropped_handles() {
 
 // Independent observation from the only other connection to this child.
 // CLIENT LIST is fixture traffic because Twin deliberately restricts CLIENT.
-async fn clients(control: &mut tokio::net::TcpStream) -> usize {
+async fn clients(control: &mut tokio::net::TcpStream) -> (usize, usize) {
     use tokio::io::{AsyncBufReadExt, BufReader};
     control
         .write_all(b"*2\r\n$6\r\nCLIENT\r\n$4\r\nLIST\r\n")
@@ -103,10 +103,31 @@ async fn clients(control: &mut tokio::net::TcpStream) -> usize {
     let mut list = vec![0; length + 2];
     input.read_exact(&mut list).await.unwrap();
     assert_eq!(&list[length..], b"\r\n");
-    list[..length]
+    let mut count = 0;
+    let mut blocked = 0;
+    for row in list[..length]
         .split(|b| *b == b'\n')
-        .filter(|row| row.starts_with(b"id="))
-        .count()
+        .filter(|r| !r.is_empty())
+    {
+        assert!(row.starts_with(b"id="));
+        let flags = row
+            .split(|b| *b == b' ')
+            .find_map(|field| field.strip_prefix(b"flags="))
+            .unwrap();
+        count += 1;
+        blocked += usize::from(flags.contains(&b'b'));
+    }
+    (count, blocked)
+}
+
+async fn observe(control: &mut tokio::net::TcpStream, connected: usize, blocked: usize) {
+    timeout(Duration::from_millis(500), async {
+        while clients(control).await != (connected, blocked) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("Redis did not observe expected connection state");
 }
 
 #[tokio::test]
@@ -117,20 +138,38 @@ async fn real_dropped_handles() {
     let last = lane.clone();
     drop(lane);
     assert_eq!(run(&last, "PING").await, Simple(b"PONG".to_vec()));
-    assert_eq!(
-        timeout(Duration::from_millis(500), clients(&mut control))
-            .await
-            .unwrap(),
-        2
-    );
+    observe(&mut control, 2, 0).await;
     drop(last);
-    timeout(Duration::from_millis(500), async {
-        while clients(&mut control).await != 1 {
-            tokio::time::sleep(Duration::from_millis(2)).await;
+    observe(&mut control, 1, 0).await;
+}
+
+#[tokio::test]
+async fn drop_blocked_lease() {
+    let server = Redis::start().await;
+    let mut control = server.stream().await;
+    for op in [
+        #[cfg(feature = "transport")]
+        "BLPOP missing 0",
+        "XREAD BLOCK 0 STREAMS missing 0",
+    ] {
+        let mut lease = transaction::Exclusive::new(&server).await;
+        #[cfg(not(feature = "transport"))]
+        assert_eq!(
+            lease.send("BLPOP missing 0").await,
+            Err(Error::NotDispatched)
+        );
+        observe(&mut control, 2, 0).await;
+        let start = Instant::now();
+        // The operation owns the exclusive lease. Wait until Redis actually
+        // reports it blocked, then drop the whole future without an answer.
+        tokio::select! {
+            biased;
+            _ = async move { lease.send(op).await } => panic!("blocking read finished early"),
+            () = observe(&mut control, 2, 1) => {}
         }
-    })
-    .await
-    .expect("Redis still sees a dropped connection");
+        observe(&mut control, 1, 0).await;
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 }
 
 async fn abandon(lane: Lane, peer: &mut DuplexStream) {

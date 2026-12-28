@@ -10,6 +10,7 @@ mod acl;
 #[cfg(feature = "transport")]
 mod bloom;
 mod collections;
+mod commands;
 #[cfg(feature = "transport")]
 mod fields;
 #[cfg(feature = "transport")]

@@ -55,7 +55,7 @@
 159 | runtime::settings | = | A 16 MiB grouping threshold allows a normal SET and GET. No FramedWrite API.
 390 849 | runtime::closed | = | Observe socket loss and repeat calls on a clone. Also kill a specific fixture connection on transport. Twin cannot send CLIENT KILL.
 442 | - runtime::unsupported_modes | = | No tracking push stream. Test refusal and continued lane use.
-779 | runtime::split_timeout runtime::unanswered | = | A response deadline bounds the wait even when the peer stays open. No BLPOP on the shared lane.
+779 | transaction::blocked_timeout runtime::split_timeout runtime::unanswered | = | A deadline bounds an unanswered shared command and an indefinite leased BLPOP (Twin uses XREAD BLOCK). The lease cannot dispatch again. Only Transport exposes a timeout predicate.
 925 | scan::options | - | A 20-key prefix match completes and returns all keys. No Twin scan.
 968 990 | publisher::ordered | - runtime::excluded_verbs | Seven repeated deliveries and two distinct channels, exact arguments and order. Only the external fixture subscribes. Twin cannot publish.
 1071 1209 1239 | publisher::channel_and_pattern publisher::ordered | - runtime::excluded_verbs | PUBSUB NUMSUB before and after explicit unsubscribe and socket close. No split sink or stream. Twin cannot query subscriptions.
@@ -67,7 +67,7 @@
 1759 1764 1769 1774 1779 1785 1791 1797 1806 | - runtime::unsupported_modes | = | No multiplexed subscription acknowledgements or message demultiplexer.
 1849 1857 1865 1873 1881 1892 1904 1916 | - runtime::unsupported_modes | = | No managed subscription state to remove or restore.
 1957 2005 2033 2074 | - runtime::dropped_handles runtime::closed | = | No eager reconnect after delay, manager shutdown or push callback on replacement.
-2117 | - runtime::dropped_handles runtime::real_dropped_handles runtime::drop_during_drain runtime::abandoned_watchdog runtime::unsupported_modes | = | BLPOP is refused on shared lanes. Final idle drop closes promptly (also observed via CLIENT LIST). Dispatched GET drains a late reply after drop. A silent peer instead trips the separate watchdog.
+2117 | - runtime::dropped_handles runtime::real_dropped_handles runtime::drop_blocked_lease runtime::drop_during_drain runtime::abandoned_watchdog runtime::unsupported_modes | = | Shared lanes refuse BLPOP and drain outstanding GET replies up to a separate watchdog. Guard final idle drop and cancellation of a blocked lease via CLIENT LIST (XREAD on both, BLPOP on Transport).
 2154 | - runtime::unsupported_modes | = | Neither client supports a MONITOR event stream.
 2248 2311 | - runtime::closed wire::refuses_resp3 | = | No RESP3 manager notifications or exactly-once disconnect push.
 2334 | - runtime::empty | runtime::empty | Twin rejects zero fields or commands. Transport requires a verb, with an empty verb distinct from a missing field.

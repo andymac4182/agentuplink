@@ -51,9 +51,17 @@ fn variations(
         add(&[], alias, missing);
         add(modifiers, alias, missing);
     }
-    add(modifiers, true, false);
     add(modifiers, true, true);
     result
+}
+
+// The first isolated modifier equals the first cumulative prefix. In
+// SVS-VAMANA the options without compression also repeat across codecs.
+// Deduplicate across the entire algorithm before issuing any FT.CREATE.
+fn distinct(cases: &mut Vec<String>, expected: usize) {
+    cases.sort_unstable();
+    cases.dedup();
+    assert_eq!(cases.len(), expected);
 }
 
 #[tokio::test]
@@ -66,7 +74,7 @@ async fn flat() {
             cases.extend(variations("FLAT", kind, metric, &[("BLOCK_SIZE", "1000")]));
         }
     }
-    assert_eq!(cases.len(), 144);
+    distinct(&mut cases, 108);
     cases.push("v VECTOR FLAT 6 TYPE FLOAT32 DIM 1 DISTANCE_METRIC IP".into());
     schemas(&l, &cases).await;
     rejection(
@@ -98,7 +106,7 @@ async fn hnsw() {
             ));
         }
     }
-    assert_eq!(cases.len(), 252);
+    distinct(&mut cases, 216);
     cases.push("v VECTOR HNSW 6 TYPE FLOAT32 DIM 2 DISTANCE_METRIC L2".into());
     cases.push("v VECTOR HNSW 12 TYPE FLOAT32 DIM 2 DISTANCE_METRIC L2 M 40 EF_CONSTRUCTION 250 EF_RUNTIME 20".into());
     schemas(&l, &cases).await;
@@ -127,7 +135,7 @@ async fn vamana() {
             }
         }
     }
-    assert_eq!(cases.len(), 672);
+    distinct(&mut cases, 420);
     cases.push("v VECTOR SVS-VAMANA 20 TYPE FLOAT32 DIM 1024 DISTANCE_METRIC COSINE COMPRESSION LeanVec4x8 CONSTRUCTION_WINDOW_SIZE 300 GRAPH_MAX_DEGREE 128 SEARCH_WINDOW_SIZE 20 EPSILON 0.02 TRAINING_THRESHOLD 2048 REDUCE 512".into());
     schemas(&l, &cases).await;
     for (count, parameters, detail) in [

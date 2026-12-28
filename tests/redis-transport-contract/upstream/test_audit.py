@@ -58,6 +58,15 @@ class Decisions(unittest.TestCase):
             self.assertEqual(item["decision"], "review.cases:2")
             self.assertEqual(item["source"], self.case.url)
 
+    def test_local_extensions_are_required_but_never_credited(self):
+        both = " ".join(sorted(audit.PROBE_NAMES))
+        rows = self.parse(f"12 | wire::check {both} | = | Check the client boundary.")
+        with patch.object(audit, "execute", return_value=({"wire::check"}, audit.PROBE_NAMES)):
+            with self.assertRaisesRegex(ValueError, "missing transport local checks"):
+                audit.audit([self.case], rows, True, {"commands::server_time"})
+            with self.assertRaisesRegex(ValueError, "local-only checks linked"):
+                audit.audit([self.case], rows, True, {"wire::check"})
+
     def test_each_link_and_each_local_check_is_required(self):
         both = " ".join(sorted(audit.PROBE_NAMES))
         rows = self.parse(f"12 | wire::check {both} | - wire::guard {both} | Check the client boundary.")
