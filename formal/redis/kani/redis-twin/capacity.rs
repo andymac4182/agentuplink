@@ -124,3 +124,16 @@ fn twin_batch_refund() {
     );
     kani::cover!(a + b == u32::MAX as u64, "maximum byte refund");
 }
+
+// The reuse proof isolates caller slots just like Capacity::try_slot in
+// the ordinary tests. A zero-byte claim has no queue reservation.
+impl Capacity {
+    pub(crate) fn proof_permit(&self) -> Permit<'_> {
+        assert!(self.claim(0, false) == Ok(0));
+        Permit(Some(self))
+    }
+
+    pub(crate) fn proof_usage(&self) -> u64 {
+        self.used.load(Ordering::Acquire)
+    }
+}

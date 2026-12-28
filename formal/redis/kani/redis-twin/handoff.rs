@@ -233,3 +233,23 @@ fn twin_indexed() {
     kani::cover!(!first && deadline == 0, "deadline passed");
     kani::cover!(sent && waiting != active, "committed before withdrawal");
 }
+
+mod recycle {
+    include!("../../recycle.rs");
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+fn twin_recycle() {
+    recycle::retained();
+}
+
+mod checkout {
+    include!("../../checkout.rs");
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+fn twin_checkout() {
+    checkout::reissue();
+}

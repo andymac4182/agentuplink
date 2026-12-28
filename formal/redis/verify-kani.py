@@ -40,6 +40,8 @@ PROOFS = {
         "handoff": {
             "twin_commit": 4,
             "twin_indexed": 4,
+            "twin_recycle": 4,
+            "twin_checkout": 3,
             "twin_lost_reply": 2,
             "twin_owned_delivery": 1,
             "twin_hint_owner": 2,
@@ -81,6 +83,14 @@ CONTROLS = {
     "twin_timer_withdrawal": (
         ".is_some_and(|slot| slot.target.withdrawn())", ".is_some()",
         "active hint displaced current owner",
+    ),
+    "twin_checkout": (
+        "inner.ready.posted.store(PENDING, Ordering::Relaxed);", "let _ = &inner.ready;",
+        "stale ready signal survived checkout",
+    ),
+    "twin_recycle": (
+        "if Arc::strong_count(&cell) != 1 {", "if false {",
+        "retired or shared cell entered cache",
     ),
     "twin_indexed": (
         ".mark(indexed - 1, before & SENT != 0);", ".mark(indexed - 1, before & SENT == 0);",
@@ -124,7 +134,37 @@ def stage_transitions(crate):
         read = item(driver, "    fn read(")
         (crate / "proof-read.rs").write_text("impl Driver {\n" + read + "\n}\n")
         commit = item(source, "    pub fn commit_at(&self, waiting: Option<usize>, active: usize) -> bool {")
-        withdraw = item((crate / "src/handoff.rs").read_text(), "    fn withdraw(&self) {")
+        handoff = (crate / "src/handoff.rs").read_text()
+        exchange = item(handoff, "pub(crate) struct Exchange<C: AsRef<Cache>> {")
+        producer = item(handoff, "impl Producer {") + "\n"
+        checkout = [
+            exchange,
+            item(handoff, "struct Cell {"),
+            item(handoff, "impl std::ops::Deref for Producer {"),
+            "impl Producer {",
+            item(producer, "    fn cell(&self) -> &Cell {"),
+            item(producer, "    pub fn commit_at(&self, waiting: Option<usize>, active: usize) -> bool {"),
+            "}",
+            "impl Cache {",
+            item(handoff,
+                 "    pub fn checkout(self: &Arc<Self>, permit: Permit<'_>, n: usize) -> (Ticket<'_>, Producer) {"),
+            "}",
+        ]
+        (crate / "proof-checkout.rs").write_text("\n\n".join(checkout))
+        transfer = [
+            item(handoff, "pub struct Response {"),
+            exchange,
+            item(handoff, "impl Exchange<&Arc<Cache>> {"),
+            "impl<C: AsRef<Cache>> Exchange<C> {",
+            item(handoff, "    fn recycle(&mut self) {"),
+            "}",
+            item(handoff, "impl<C: AsRef<Cache>> Drop for Exchange<C> {"),
+            "impl Cache {",
+            item(handoff, "    fn store(&self, mut cell: Arc<Cell>) {"),
+            "}",
+        ]
+        (crate / "proof-cache.rs").write_text("\n\n".join(transfer))
+        withdraw = item(handoff, "    fn withdraw(&self) {")
         (crate / "proof-commit.rs").write_text(
             "impl Request {\n" + commit + "\n}\nimpl Indexed {\n" + withdraw + "\n}\n"
         )
