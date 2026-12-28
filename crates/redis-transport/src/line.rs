@@ -25,17 +25,67 @@ use crate::{
 
 /// Least room for one look at the stream.
 const LOOK: usize = 512;
+/// Short transaction pipelines keep one command tag per position on the stack.
+const INLINE: usize = 16;
 
-/// What a transaction has open on the connection.
+/// A transaction subsumes any preceding watch. Only its own terminal
+/// reply can end both, even if commands in the meantime failed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Open {
-    watch: bool,
-    multi: bool,
+enum Open {
+    #[default]
+    None,
+    Watch,
+    Multi,
+}
+
+#[derive(Clone, Copy)]
+enum Control {
+    Other,
+    Watch,
+    Multi,
+    Unwatch,
+    Discard,
+    Exec,
+}
+
+impl Control {
+    fn of(command: Value<'_>) -> Self {
+        let Value::Array(mut words) = command else {
+            return Self::Other;
+        };
+        let Some(Value::Bulk(name)) = words.next() else {
+            return Self::Other;
+        };
+        if name.eq_ignore_ascii_case(b"WATCH") {
+            Self::Watch
+        } else if name.eq_ignore_ascii_case(b"MULTI") {
+            Self::Multi
+        } else if name.eq_ignore_ascii_case(b"UNWATCH") {
+            Self::Unwatch
+        } else if name.eq_ignore_ascii_case(b"DISCARD") {
+            Self::Discard
+        } else if name.eq_ignore_ascii_case(b"EXEC") {
+            Self::Exec
+        } else {
+            Self::Other
+        }
+    }
 }
 
 impl Open {
-    fn any(self) -> bool {
-        self.watch || self.multi
+    fn after(self, command: Control, reply: Value<'_>) -> Self {
+        match (command, reply) {
+            // Keep the conservative treatment of an attempted start. An
+            // unexpected reply must not make an open connection reusable.
+            (Control::Multi, _) => Self::Multi,
+            (Control::Watch, _) if self != Self::Multi => Self::Watch,
+            (Control::Unwatch, Value::Status(b"OK")) if self != Self::Multi => Self::None,
+            (Control::Discard, Value::Status(b"OK")) => Self::None,
+            (Control::Exec, Value::Array(_) | Value::NullArray) => Self::None,
+            (Control::Exec, Value::Error(line)) if line.code() == Some("EXECABORT") => Self::None,
+            // An error or QUEUED is no evidence that anything ended.
+            _ => self,
+        }
     }
 }
 
@@ -67,7 +117,7 @@ impl<S> Line<S> {
 
     /// Whether the next caller can have it as if it were new.
     pub(crate) fn is_clean(&self) -> bool {
-        !self.busy && !self.open.any()
+        !self.busy && self.open == Open::None
     }
 }
 
@@ -88,7 +138,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
         deadline: Instant,
         stage: Stage,
     ) -> Result<Reply, Error> {
-        if request.place() > most {
+        let place = request.place();
+        if place > most {
             let why = "the command does not belong on this connection";
             return Err(Error::unsent(Kind::Refused(why), Stage::Check));
         }
@@ -103,7 +154,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
         let mut caller = request.close().ok_or_else(gone)?;
         let parcel = caller.parcel_mut().ok_or_else(gone)?;
         let commands = parcel.commands;
-        let (open, ends) = self.open_after(parcel);
+        // The request buffer becomes the reply buffer. Keep only typed
+        // commands, never arguments. Ordinary shared commands on a leased
+        // line need no transaction work. Short groups need no allocation.
+        let mut short;
+        let mut long;
+        let controls = if place == Place::Leased {
+            let slots = if commands <= INLINE {
+                short = [Control::Other; INLINE];
+                &mut short[..commands]
+            } else {
+                // One byte per command, never more than the reply budget.
+                // The scanner cannot accept more replies than that.
+                long = vec![Control::Other; commands.min(self.scanner.limit())];
+                long.as_mut_slice()
+            };
+            for (slot, command) in slots.iter_mut().zip(Values::new(&parcel.bytes, commands)) {
+                *slot = Control::of(command);
+            }
+            slots
+        } else {
+            &mut [][..]
+        };
         self.busy = true;
         self.scanner.renew();
         let mut turn = Turn {
@@ -128,15 +200,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
             return Err(Error::new(kind, stage, sent));
         }
         self.busy = false;
-        self.open = open;
-        if let Some(at) = ends
-            && let Some(Value::Error(line)) = Values::new(&parcel.bytes, commands).nth(at)
-            && line.code() != Some("EXECABORT")
-        {
-            // It is not known to have ended, so it counts as open.
-            self.open.multi = true;
+        for (&control, reply) in controls.iter().zip(Values::new(&parcel.bytes, commands)) {
+            self.open = self.open.after(control, reply);
         }
         if commands == 1
+            && parcel.bytes.first() == Some(&b'-')
             && let Some(Value::Error(line)) = Values::new(&parcel.bytes, 1).next()
         {
             let error = Error::answered(line).at(stage);
@@ -144,31 +212,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
             return Err(error);
         }
         Ok(Reply::new(caller))
-    }
-
-    /// What is open after these commands, and which of them ends the last
-    /// transaction or watch, if one does.
-    fn open_after(&self, parcel: &Parcel) -> (Open, Option<usize>) {
-        let mut open = self.open;
-        let mut ends = None;
-        for (at, command) in Values::new(&parcel.bytes, parcel.commands).enumerate() {
-            let Value::Array(mut words) = command else {
-                continue;
-            };
-            let Some(Value::Bulk(name)) = words.next() else {
-                continue;
-            };
-            let is = |word: &str| name.eq_ignore_ascii_case(word.as_bytes());
-            if is("WATCH") {
-                open.watch = true;
-            } else if is("MULTI") {
-                open.multi = true;
-            } else if is("EXEC") || is("DISCARD") || is("UNWATCH") && !open.multi {
-                open = Open::default();
-                ends = Some(at);
-            }
-        }
-        (open, ends.filter(|_| !open.any()))
     }
 }
 
@@ -192,40 +235,44 @@ impl Turn {
         context: &mut Context<'_>,
     ) -> Poll<Result<(), Kind>> {
         let bytes = &mut parcel.bytes;
-        while !self.flushed {
-            if let Poll::Ready(wrote) = self.write(stream, bytes, context) {
+        loop {
+            if !self.flushed
+                && let Poll::Ready(wrote) = self.write(stream, bytes, context)
+            {
                 wrote?;
                 self.flushed = true;
                 bytes.clear();
                 bytes.append(&mut self.early);
-                break;
             }
-            if self.early.len() > scanner.limit() {
-                return Poll::Ready(Err(Kind::Protocol(Violation::Limit)));
-            }
-            make_room(&mut self.early, LOOK);
-            ready!(look(stream, &mut self.early, context))?;
-        }
-        loop {
-            while self.at < bytes.len() {
-                match scanner.scan(&bytes[self.at..]).map_err(Kind::Protocol)? {
-                    Scan::More => self.at = bytes.len(),
+
+            // The peer can answer before the write completes. Check the
+            // budget immediately, keeping the same cursor when the bytes
+            // move to the parcel after flush.
+            let input = if self.flushed {
+                &mut *bytes
+            } else {
+                &mut self.early
+            };
+            while self.at < input.len() {
+                if self.left == 0 {
+                    return Poll::Ready(Err(Kind::Protocol(Violation::Unasked)));
+                }
+                match scanner
+                    .scan(&input[self.at..], self.left)
+                    .map_err(Kind::Protocol)?
+                {
+                    Scan::More => self.at = input.len(),
                     Scan::Whole(end) => {
                         self.at += end;
                         self.left -= 1;
-                        if self.left > 0 {
-                            continue;
-                        }
-                        return Poll::Ready(if self.at == bytes.len() {
-                            Ok(())
-                        } else {
-                            Err(Kind::Protocol(Violation::Unasked))
-                        });
                     }
                 }
             }
-            make_room(bytes, scanner.likely_left().clamp(LOOK, AHEAD));
-            ready!(look(stream, bytes, context))?;
+            if self.flushed && self.left == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            make_room(input, scanner.likely_left().clamp(LOOK, AHEAD));
+            ready!(look(stream, input, context))?;
         }
     }
 
@@ -281,4 +328,109 @@ fn look<S: AsyncRead + Unpin>(
         Ok(_) => Ok(()),
         Err(error) => Err(broken(&error)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io, time::Duration};
+
+    use super::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Step {
+        Idle,
+        Written,
+        Flushing,
+        Read,
+        Retried,
+    }
+
+    struct Early {
+        step: Step,
+        reply: &'static [u8],
+        retry: Poll<Result<(), io::ErrorKind>>,
+    }
+
+    impl AsyncRead for Early {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.step == Step::Idle {
+                return Poll::Pending;
+            }
+            assert_eq!(self.step, Step::Flushing);
+            buf.put_slice(self.reply);
+            self.step = Step::Read;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Early {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            assert_eq!(self.step, Step::Idle);
+            assert_eq!(bytes, b"*1\r\n$4\r\nPING\r\n".repeat(2));
+            self.step = Step::Written;
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.step == Step::Written {
+                self.step = Step::Flushing;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            assert_eq!(self.step, Step::Read);
+            self.step = Step::Retried;
+            self.retry.map_err(io::Error::from)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_flush_error_takes_precedence_over_early_reply_bytes() {
+        let first = b":123456\r\n".as_slice();
+        let broken = io::ErrorKind::BrokenPipe;
+        let limit = Kind::Protocol(Violation::Limit);
+        for (reply, retry, expected) in [
+            (first, Poll::Ready(Err(broken)), Kind::Io(broken)),
+            (b":2\r\n:30\r\n", Poll::Ready(Err(broken)), Kind::Io(broken)),
+            (first, Poll::Ready(Ok(())), limit.clone()),
+            (first, Poll::Pending, limit),
+        ] {
+            let stream = Early {
+                step: Step::Idle,
+                reply,
+                retry,
+            };
+            let mut line = Line::new(
+                stream,
+                ReplyLimits {
+                    bytes: 9,
+                    ..ReplyLimits::default()
+                },
+            );
+            let start = Instant::now();
+            let request = Request::new("PING").and("PING");
+            let end = start + Duration::from_millis(100);
+            let error = line
+                .run(request, Place::Leased, end, Stage::Reply)
+                .await
+                .unwrap_err();
+            assert_eq!(error.stage(), Stage::Reply);
+            assert_eq!(error.sent(), Sent::Unknown);
+            assert_eq!(error.kind(), &expected);
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            assert!(!line.is_clean());
+            assert_eq!(line.into_stream().step, Step::Retried);
+        }
+    }
 }

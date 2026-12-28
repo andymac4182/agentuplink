@@ -1019,7 +1019,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         let mut completed = None;
         while !rest.is_empty() {
             let owed = self.owed.front_mut().ok_or(Violation::Unasked)?;
-            let (here, whole) = match self.scanner.scan(rest)? {
+            let (here, whole) = match self.scanner.scan(rest, owed.left)? {
                 Scan::Whole(end) => (end, true),
                 Scan::More => (rest.len(), false),
             };
@@ -1058,7 +1058,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             && let Some(parcel) = &owed.parcel
             && at < parcel.bytes.len()
         {
-            let Scan::Whole(end) = self.scanner.scan(&parcel.bytes[at..])? else {
+            let Scan::Whole(end) = self.scanner.scan(&parcel.bytes[at..], owed.left)? else {
                 break;
             };
             at += end;
@@ -1281,6 +1281,96 @@ mod tests {
     use std::{sync::Barrier, task::Waker, thread};
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn in_place_budget_is_for_one_request_even_with_a_neighbour() {
+        use tokio::io::{AsyncWriteExt, duplex};
+
+        const ANSWERS: &[u8] = b":1\r\n:22\r\n*1\r\n$-1\r\n";
+        for (bytes, values, response, split) in [
+            (4, 4, &ANSWERS[..4], 0),
+            (9, 4, &ANSWERS[..9], 0),
+            // Split immediately before the ninth-byte LF. Finishing that
+            // value leaves either two bytes or no slots for later replies.
+            (11, 4, &ANSWERS[..9], 8),
+            (32, 2, b"*1\r\n$-1\r\n", 8),
+            (ANSWERS.len(), 4, ANSWERS, 0),
+            (ANSWERS.len(), 4, ANSWERS, 8),
+        ] {
+            // Start each manual poll sequence with fresh cooperative budget.
+            tokio::task::yield_now().await;
+            // The request fits the batch. Its cleared parcel keeps enough
+            // room for read_once to take the answer in place.
+            let (io, mut peer) = duplex(2 * BUSY_INPUT);
+            let (shared, mut driver) = Driver::pair(
+                io,
+                SharedConfig {
+                    batch_bytes: 2 * BUSY_INPUT,
+                    reply: ReplyLimits {
+                        bytes,
+                        values,
+                        ..ReplyLimits::default()
+                    },
+                    ..SharedConfig::default()
+                },
+            );
+            let end = Instant::now() + Duration::from_millis(100);
+            let first = Request::new("ECHO")
+                .arg(vec![b'x'; BUSY_INPUT])
+                .and("PING")
+                .and("PING");
+            let mut first = pin!(shared.run(first, end));
+            let mut next = pin!(shared.run(Request::new("PING"), end));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+            assert_eq!(driver.owed.len(), 2);
+            assert!(driver.input.is_empty());
+            let mut sent = vec![0; 2 * BUSY_INPUT];
+            let count = peer.read(&mut sent).await.unwrap();
+            assert!(sent[..count].ends_with(&b"*1\r\n$4\r\nPING\r\n".repeat(3)));
+
+            if split != 0 {
+                peer.write_all(&response[..split]).await.unwrap();
+                assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+                assert!(driver.input.is_empty());
+                assert_eq!(driver.owed.len(), 2);
+                assert!(first.as_mut().poll(&mut cx).is_pending());
+                assert!(next.as_mut().poll(&mut cx).is_pending());
+            }
+            let complete = response == ANSWERS;
+            let mut input = response[split..].to_vec();
+            if complete {
+                input.extend_from_slice(b":333333\r\n");
+            }
+            peer.write_all(&input).await.unwrap();
+            assert_eq!(Pin::new(&mut driver).poll(&mut cx).is_pending(), complete);
+            let Poll::Ready(first) = first.poll(&mut cx) else {
+                panic!("pipeline still pending")
+            };
+            let Poll::Ready(next) = next.poll(&mut cx) else {
+                panic!("neighbour still pending")
+            };
+            if complete {
+                let reply = first.unwrap();
+                let mut values = reply.values();
+                assert!(matches!(values.next(), Some(Value::Integer(1))));
+                assert!(matches!(values.next(), Some(Value::Integer(22))));
+                let Some(Value::Array(mut last)) = values.next() else {
+                    panic!("last reply")
+                };
+                assert!(matches!(last.next(), Some(Value::Null)));
+                assert!(last.next().is_none() && values.next().is_none());
+                assert!(matches!(next.unwrap().value(), Value::Integer(333333)));
+            } else {
+                assert!(shared.protocol_failed());
+                for error in [first.unwrap_err(), next.unwrap_err()] {
+                    assert_eq!(error, Error::unanswered(Kind::Protocol(Violation::Limit)));
+                }
+            }
+        }
+    }
 
     /// Threads send as fast as they can while the mailbox closes.  Whatever
     /// was accepted must come out.  With `try_recv` in [`poll_last`] a message

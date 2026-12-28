@@ -1,0 +1,72 @@
+[redis/tests/test_basic.rs]
+698 2365 3343 | collections::hashes | = | Multi-field pairs, HGETALL, single HGET and ordered HMGET with missing fields and absent hashes. Twin uses HSET for multiple pairs in place of HMSET.
+727 | fields::deadlines | - | Hash field NX, XX, GT and LT results, seconds and millisecond TTLs and absolute deadlines, persistence and unlink. Twin only expires entire keys.
+841 | fields::remove | - | HGETDEL single, several, absent and final field deleting the hash. Twin has no atomic fetch and delete.
+918 1045 | fields::read_and_refresh fields::expiry_modes | - | HGETEX single and multiple values, absent fields and hashes, EX/PX/EXAT/PXAT, persistence and actual expiry. No Twin field TTL.
+1140 1326 1388 | fields::conditional_updates fields::expiry_modes fields::read_and_refresh | - | HSETEX FNX/FXX including mixed presence and unchanged fields, one and many updates, absolute, relative, kept and replaced deadlines, then expiry. No Twin HSETEX.
+1452 | collections::sets | = | Compare exact sorted SMEMBERS and cardinality. Duplicate SADD adds no member.
+1477 1517 1598 2548 | scan::values | - | One-page SSCAN and full 1,000 member sweep. Pair and check all MATCH results across a 3,000-field HSCAN. Twin exposes no cursors.
+1545 | scan::key_bytes | - | Preserve all 1,000 valid keys and the single invalid UTF-8 key through COUNT 1. Conversion is caller-side. Twin lacks SCAN.
+1625 | scan::options | - | Check all, pattern and type subsets and COUNT, including hash versus string. No Twin SCAN.
+2432 | collections::hashes | = | Four field reads, ordered pairs, existence and deletion. Only transport supports HINCRBY, HINCRBYFLOAT and HSCAN.
+2495 | collections::lists | - | Lengths, LPOP one and many, LRANGE and in-place replacement. Twin lacks list commands.
+2530 4871 | sorted::ranges | = | Pair boundaries and empty results, infinities, fractions, reversed, bounded and limited ranges. Twin uses equivalent ZRANGE flags.
+2582 2591 | collections::bits | - | Single offset, exact byte results and lengths for AND, OR, XOR, NOT, DIFF, DIFF1, ANDOR and ONE, and too few sources. Twin lacks bit operations.
+2717 2852 2919 3103 | sorted::aggregate | - | Intersections and unions, unweighted and weighted SUM, MIN, MAX and COUNT. Check name-only, scores, stored cardinality and readback. Twin has no sorted-set algebra.
+3153 3185 5087 | sorted::scores_and_sampling | - | Inclusive lexical removal, random positive, negative and absent count with and without scores, ZMSCORE with holes. Twin has none of these commands.
+3233 3251 3388 | collections::sets | - collections::sets | Membership false and true, ordered multi-membership, rename and union count. Twin supports the initial SADD and SMEMBERS but lacks the tested commands.
+3262 3291 | collections::object_details | - runtime::excluded_verbs | Inspect encoding, idle time and references. Set the dedicated child to allkeys-lfu via CONFIG and check its counter before and after a read. Twin omits CONFIG and OBJECT.
+4761 4969 | sorted::pop | - | Single and multiple blocking pops, ordered nonblocking pops in both directions, remaining lengths, timeout and missing key. No sorted-set pops on Twin.
+4796 | sorted::updates | = | NX, XX, CH, LT, GT, unqualified updates and INCR. Check retained scores via ZRANGE and also ZSCORE on transport.
+4956 | - sorted::ranges sorted::pop | - sorted::ranges | No tuple decoder for synthetic flat or nested scores. Preserve the actual RESP2 shapes.
+5009 5047 | collections::blocking_lists | - | LMOVE miss, LMPOP and BLMPOP key priority, directions, counts, timeout and depletion. No Twin lists.
+
+[redis/tests/test_async.rs]
+211 228 249 | collections::hashes | = | Single and grouped HGETALL, HMGET holes and missing hash.
+268 | sorted::ranges | = | Async score and member shape, infinity, fractions, limits and reverse ordering. Twin uses modern ZRANGE syntax.
+351 | sorted::pop | - | Exact score pairs, counts and depletion. No ZPOPMIN or ZPOPMAX on Twin.
+675 | scan::values | - | Async SSCAN through cursor zero with no duplicate or missing member. No Twin cursor.
+707 743 | scan::key_bytes | - | Iterate every page of a 1,000-key MATCH with COUNT 1. Transport returns pages without a Stream wrapper. No Twin cursor.
+896 942 | scan::options scan::custom_decoding | - | Match and unfiltered counts, exact 100-key result and completion. Twin lacks SCAN.
+1013 | scan::custom_decoding | - | All 99 acceptable and one rejected key reach the caller despite one prefix mismatch. No Twin SCAN.
+
+[redis/src/cmd.rs]
+230 1201 | - | = | No command-local cache configuration to set or clear.
+421 792 | scan::values | - | Iterate SSCAN results until zero. Twin lacks SSCAN.
+671 678 765 1068 1086 1139 | wire::packed_arguments strings::ordered_keys types::integer_arguments | wire::packed_arguments strings::ordered_keys | Exact packed bytes, lengths and field order, SET numeric and binary values, PING. Twin checks its public size preflight and transport its integer writer.
+686 | collections::sets | = | Consume all SMEMBERS, with no cursor iterator required.
+734 | group::reuse | = | Clear between command lists and verify only the second write remains.
+1159 | wire::packed_arguments scan::values | wire::packed_arguments | Exact decimal argument framing including 512. Only transport can also issue cursor commands.
+1182 | - group::reuse | = | No reusable Cmd buffer retaining capacity or no-response state after clear.
+1220 1264 1281 1322 | - wire::packed_arguments binary_round_trip | types::two_piece_argument | Twin concatenates two slices into one argument in its request buffer, including empty and binary parts. No general Write or BufMut builder. Transport takes a completed field.
+1240 1299 | - wire::packed_arguments | - types::two_piece_argument | Neither builds several streamed fields at once. Twin can assemble one field per command. Check the key and value positions separately.
+1336 | - scan::values | - | No client-managed iterator or prefetch. Transport exposes complete pages and lets the caller request the next.
+1411 | - wire::packed_arguments | - types::two_piece_argument | No public Cmd::arg_idx lookup. Check the on-wire order and refusal of invalid prefix indices on Twin.
+1434 1443 1451 | - | = | No reply rewrite hint, CmdRef conversion or hint clearing.
+
+[redis/src/commands/macros.rs]
+318 329 376 388 | strings::ordered_keys | = | SET and GET a numeric value via both async clients. No generated typed command traits.
+
+[redis/src/commands/mod.rs]
+3643 | scan::options | - | Check SCAN with both pattern and count. No Twin SCAN.
+3723 | collections::lists | - | LPOS with rank, count and maxlen. Twin has no list commands.
+3831 | strings::copy_and_type | - | COPY with DB and REPLACE using an actual numeric database. Twin has no COPY.
+3897 | strings::conditional_set | = | GET and expiry with conditional SET flags, including rejected combinations.
+3977 | strings::atomic_mset | - | Atomic NX with expiry. Twin lacks MSETEX.
+4025 | collections::object_details | - | FLUSHALL SYNC only in the disposable child. Twin has no database flush.
+4147 | strings::increments | - | INCREX saturation, bounds and EX. Twin lacks INCREX.
+4396 | sorted::aggregate | - | ZINTER and ZINTERSTORE with explicit score expectations. Twin lacks both.
+
+[redis/src/lib.rs]
+52 | - | = | Crate import example without a Redis operation.
+70 | transaction::conflict | = | SET and GET on a leased connection. No r2d2 dependency or adapter.
+139 171 197 511 | strings::ordered_keys | = | Scalar operations, nil reads and MGET bytes. No implicit Rust target-type conversion.
+223 | strings::ordered_keys binary_round_trip collections::hashes collections::sets | strings::ordered_keys binary_round_trip collections::hashes collections::sets runtime::excluded_verbs | Scalar, nil, binary, HGETALL, SMEMBERS and MGET replies. HKEYS returns the remaining fields on Transport and Twin refuses it. Neither coerces results into typed Rust collections.
+153 | collections::object_details | - | MEMORY USAGE as separate arguments. Twin has no MEMORY command.
+305 | scan::values | - | Full SSCAN cursor traversal. No Twin SSCAN.
+329 377 | group::ordered_updates | = | SETs and GETs in a non-atomic group.
+346 361 | transaction::watched_pair | = | Ordered pair inside MULTI and EXEC.
+391 | transaction::conflict | = | Read and update with explicit watch conflict recovery by the caller.
+550 570 | - | = | No Sentinel client builder or discovery service.
+618 | - | = | Compile-fail target uses redis-rs SingleArg trait bounds. Neither client exposes this type constraint.
+900 | group::concurrent_pairs | = | A shared client handle can move into a Send future. No cluster connection type.

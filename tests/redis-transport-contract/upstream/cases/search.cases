@@ -1,0 +1,53 @@
+# All Search calls use local, explicit command arguments. Twin rejects FT
+# verbs. The transport has no typed schema builders or distributed router.
+[redis/tests/test_module_search.rs]
+143 185 | search::create | - runtime::excluded_verbs | Empty and nonempty index names succeed once, then report an existing index.
+196 | search::index_options | - runtime::excluded_verbs | All 34 individual, progressive and alternative option sets. Preserve cumulative prefixes and stopwords. Redis module only.
+290 | search::filter | - runtime::excluded_verbs | Exclude another tenant and wrong prefix. Verify exact matching document ID and no result for excluded text.
+378 | search::text | - runtime::excluded_verbs | TEXT individual and cumulative alias, sort, stemming, weight, suffix, phonetic, empty and missing modifiers, both alternatives and the conflicting pair.
+444 | search::tag | - runtime::excluded_verbs | TAG matrix including separator, case, suffix, normalization, empty, missing and conflicting flags.
+505 560 | search::numbers_and_geo | - runtime::excluded_verbs | NUMERIC and GEO aliases, sort and normalization, NOINDEX and INDEXMISSING independently and combined including error detail.
+680 | search::vector::flat | - runtime::excluded_verbs | 108 distinct FLAT matrix schemas. Six types by three metrics with block size, alias, INDEXMISSING, individual and cumulative states.
+808 | search::vector::hnsw | - runtime::excluded_verbs | 216 distinct HNSW matrix schemas. Six types, three metrics, M, EF construction and runtime, epsilon, alias and INDEXMISSING.
+1010 | search::vector::vamana | - runtime::excluded_verbs | 420 distinct SVS-VAMANA matrix schemas. Two types, three metrics, six compressions, windows, degree, epsilon, training, conditional reduction, alias and INDEXMISSING. Reject irrelevant training and reduction parameters.
+1064 | search::numbers_and_geo | - runtime::excluded_verbs | GEOSHAPE matrix in both spherical and flat coordinates, including error detail when NOINDEX and INDEXMISSING are combined.
+1075 | - search::create | - runtime::excluded_verbs | No automatic index propagation or enumeration of cluster primaries. Guard standalone creation and duplicate.
+1085 | - search::text | - runtime::excluded_verbs | No all-primary propagation check. Guard the TEXT matrix on one instance.
+1096 | - search::tag | - runtime::excluded_verbs | No all-primary propagation check. Guard the TAG matrix on one instance.
+1107 1118 1129 | - search::numbers_and_geo | - runtime::excluded_verbs | No all-primary propagation check. Guard numeric, geo and shape matrices on one instance.
+1140 | - search::vector::flat | - runtime::excluded_verbs | No all-primary propagation check for the FLAT matrix.
+1151 | - search::vector::hnsw | - runtime::excluded_verbs | No all-primary propagation check for the HNSW matrix.
+1162 | - search::vector::vamana | - runtime::excluded_verbs | No all-primary propagation check for the SVS-VAMANA matrix.
+1173 1207 1226 | - search::pipeline_create | - runtime::excluded_verbs | No replica-skipping routing or cluster pipeline. Check ten writes and combined FT.CREATE and GET against one instance.
+
+[redis/src/commands/mod.rs]
+2861 | search::create | - runtime::excluded_verbs | Prefix-restricted hash index with weighted text, number and comma-separated tag fields.
+
+[redis/src/commands/search/create/mod.rs]
+23 45 66 99 | - search::create | - runtime::excluded_verbs | Builder-only examples. Exercise corresponding explicit multi-field, sortable, JSON alias and ON HASH commands.
+165 177 | - search::create | - runtime::excluded_verbs | No FtCreateCommand serializer. Guard empty index argument and options before SCHEMA against Redis.
+
+[redis/src/commands/search/create/fields.rs]
+667 676 688 700 712 724 736 748 760 772 784 796 | - search::text | - runtime::excluded_verbs | No text field token generator or setter overrides. Check plain and modified TEXT forms, both normalization modes, missing versus unindexed and combinations.
+833 845 857 869 881 893 905 | - search::numbers_and_geo | - runtime::excluded_verbs | No numeric field serializer. Check bare and aliased NUMERIC, missing, sort, UNF, unindexed and combinations.
+937 946 958 970 982 994 1006 | - search::numbers_and_geo | - runtime::excluded_verbs | No GEO field serializer. Guard alias, missing, sort, UNF, unindexed and combinations.
+1038 1050 1062 1074 1086 1098 1110 1122 1134 1146 1158 | - search::tag | - runtime::excluded_verbs | No TAG field serializer. Guard separator, case, suffix, empty values, alias, missing, sort, UNF, unindexed and combinations.
+1193 1205 1217 1229 1241 | - search::numbers_and_geo | - runtime::excluded_verbs | No GEOSHAPE serializer or default coordinate setter. Both explicit systems, alias, missing and unindexed forms checked.
+
+[redis/src/commands/search/create/options.rs]
+6 302 307 312 317 327 | - search::create search::index_options | - runtime::excluded_verbs | No default, HASH or JSON option serializer or prefix collector. Guard no options, both data sources and counted prefixes.
+338 347 356 365 370 | - search::index_options search::filter | - runtime::excluded_verbs | No builder for filter, language, score or field names. Execute the options with a single argument for a filter containing spaces.
+379 384 389 394 399 404 409 419 430 436 | - search::index_options | - runtime::excluded_verbs | No option ordering or count generator. Guard explicit flags, expiry, stopwords and initial-scan suppression. Redis rejects the all-options MAXTEXTFIELDS and NOFIELDS pair.
+
+[redis/src/commands/search/create/schema.rs]
+85 139 171 184 202 213 225 | - search::create | - runtime::excluded_verbs | No schema macro, comma rules, insertion API or equivalence to builder. Guard single, multiple and repeated fields with different aliases.
+
+[redis/src/commands/search/create/vector/flat.rs]
+96 109 123 137 153 170 196 | - search::vector::flat | - runtime::excluded_verbs | No FLAT serializer. Guard dimension one, alias, INDEXMISSING, block option, all six value types and three distances.
+[redis/src/commands/search/create/vector/hnsw.rs]
+147 164 | - search::vector::hnsw | - runtime::excluded_verbs | No automatic attribute count or HNSW builder. Check accepted six, eight, twelve and fourteen argument blocks.
+[redis/src/commands/search/create/vector/mod.rs]
+149 | - search::vector::distinct_schemas search::vector::flat search::vector::hnsw search::vector::vamana | - runtime::excluded_verbs | No typed algorithm factory. Check argument counts and schema uniqueness offline, then exercise each concrete algorithm with Search.
+274 | - search::vector::flat | - runtime::excluded_verbs | No local DIM builder. Confirm zero dimension reaches Redis and is rejected by the server.
+[redis/src/commands/search/create/vector/vamana.rs]
+257 281 299 323 351 | - search::vector::vamana | - runtime::excluded_verbs | No typed compression constraints, argument counts or setter reordering. Check all explicit compression and data types, conditional parameters and zero reduction error.

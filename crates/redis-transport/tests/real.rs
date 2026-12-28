@@ -1,19 +1,24 @@
-//! Against a Redis of this machine: what only a real one can say.
+//! Against disposable Redis children on IPv4 loopback.
 //!
-//! `cargo test -p redis-transport --test real -- --ignored`
+//! `cargo test --locked -p redis-transport --test real -- --ignored`
 
-use std::{
-    net::TcpListener,
-    path::PathBuf,
-    process::{Child, Command, Stdio},
-    sync::Arc,
-    time::Duration,
-};
+#[path = "support/disposable.rs"]
+mod disposable;
+#[path = "support/owned.rs"]
+mod owned;
+#[path = "support/tls.rs"]
+mod tls;
 
+use owned::OwnedEndpoint;
+use tls::TlsDial;
+
+use std::{io::ErrorKind, net::TcpListener, sync::Arc, time::Duration};
+
+use disposable::{Owner, Redis, TlsFiles};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use redis_transport::{
-    ConnectConfig, Endpoint, Error, Factory, Fresh, Kind, LeaseConfig, Leases, Login, Place,
-    Request, Script, SharedConfig, Stage, TlsFailure, Value, Verify,
+    self, ConnectConfig, Dial, Endpoint, Error, Factory, Fresh, Kind, LeaseConfig, Leases, Login,
+    Place, Request, Script, SharedConfig, Stage, TlsFailure, Value, Verify,
 };
 use tokio::time::{Instant, sleep};
 use tokio_rustls::rustls::{
@@ -27,22 +32,6 @@ const SECOND: Duration = Duration::from_secs(1);
 
 fn soon() -> Instant {
     Instant::now() + 5 * SECOND
-}
-
-/// A Redis with its files, both gone at the end.
-struct Server {
-    process: Child,
-    home: PathBuf,
-    plain: u16,
-    secure: u16,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
 }
 
 /// An authority that signs for the server and for its clients.
@@ -74,6 +63,22 @@ impl Authority {
         (certificate.pem(), key.serialize_pem())
     }
 
+    fn files<'a>(&'a self, (chain, key): &'a (String, String)) -> TlsFiles<'a> {
+        TlsFiles {
+            ca: &self.certificate,
+            chain,
+            key,
+        }
+    }
+
+    async fn tls_server(&self, name: &str) -> Redis {
+        Redis::launch(
+            &["--tls-auth-clients", "yes"],
+            Some(self.files(&self.sign(name))),
+        )
+        .await
+    }
+
     fn client(
         &self,
         identity: Option<&(String, String)>,
@@ -98,83 +103,341 @@ impl Authority {
     }
 }
 
-impl Server {
-    async fn start(authority: &Authority, more: &[&str]) -> Self {
-        let port = || {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
+impl Redis {
+    fn checked<D: Dial>(
+        &self,
+        endpoint: D,
+        login: Login,
+        expected: Option<String>,
+    ) -> Factory<RunId, OwnedEndpoint<D>> {
+        let dial = OwnedEndpoint {
+            owner: self.owner.clone(),
+            endpoint,
         };
-        let (plain, secure) = (port(), port());
-        let home = std::env::temp_dir().join(format!("redis-transport-{plain}-{secure}"));
-        std::fs::create_dir(&home).unwrap();
-        let (certificate, key) = authority.sign("localhost");
-        for (name, text) in [
-            ("ca.pem", &authority.certificate),
-            ("server.pem", &certificate),
-            ("server.key", &key),
-        ] {
-            std::fs::write(home.join(name), text).unwrap();
-        }
-        let process = Command::new("redis-server")
-            .current_dir(&home)
-            .args(["--bind", "127.0.0.1", "--save", ""])
-            .args(["--port", &plain.to_string()])
-            .args(["--tls-port", &secure.to_string()])
-            .args(["--tls-cert-file", "server.pem"])
-            .args(["--tls-key-file", "server.key"])
-            .args(["--tls-ca-cert-file", "ca.pem"])
-            .args(more)
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("redis-server");
-        let server = Self {
-            process,
-            home,
-            plain,
-            secure,
+        let check = RunId {
+            owner: self.owner.clone(),
+            expected,
         };
-        for _ in 0..200 {
-            if tokio::net::TcpStream::connect(("127.0.0.1", plain))
-                .await
-                .is_ok()
-            {
-                return server;
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-        panic!("redis-server does not start");
+        Factory::new(dial, login, check, ConnectConfig::default())
     }
 
-    fn factory(&self, login: Login) -> Factory<RunId> {
-        let endpoint = Endpoint::new("127.0.0.1", self.plain, None).unwrap();
-        Factory::new(endpoint, login, RunId(None), ConnectConfig::default())
+    fn factory(&self, login: Login) -> Factory<RunId, OwnedEndpoint> {
+        self.checked(self.plain(), login, None)
     }
 
-    fn encrypted(&self, host: &str, tls: Arc<ClientConfig>) -> Factory<RunId> {
-        let url = format!("rediss://{host}:{}/2", self.secure);
-        let (endpoint, login) = Endpoint::from_url(&url, Some(tls)).unwrap();
-        Factory::new(endpoint, login, RunId(None), ConnectConfig::default())
+    fn encrypted(&self, tls: Arc<ClientConfig>) -> Factory<RunId, OwnedEndpoint<TlsDial>> {
+        self.encrypted_over(self.plain(), tls)
+    }
+
+    fn encrypted_over<D: Dial>(
+        &self,
+        raw: D,
+        tls: Arc<ClientConfig>,
+    ) -> Factory<RunId, OwnedEndpoint<TlsDial<D>>> {
+        let (dial, login) = self.tls_over(raw, tls, 2);
+        self.checked(dial, login, None)
     }
 }
 
+async fn check_occupied_port(tls: Option<TlsFiles<'_>>) {
+    // Keep a second handle listening across the handoff to redis-server.
+    let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let attempt = Redis::launch_on(&[], tls, held.try_clone().unwrap()).await;
+    held.set_nonblocking(true).unwrap();
+    assert_eq!(held.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert!(
+        attempt.is_none(),
+        "Redis reported ready on an occupied port"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server"]
+async fn occupied_plain_port_is_never_probed() {
+    check_occupied_port(None).await;
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server"]
+async fn occupied_tls_port_is_never_probed() {
+    let authority = Authority::new();
+    check_occupied_port(Some(authority.files(&authority.sign("127.0.0.1")))).await;
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server"]
+async fn replacement_before_login_or_reconnect_gets_no_connection() {
+    for connect_first in [false, true] {
+        let original = Redis::launch(&[], None).await;
+        let factory = Arc::new(original.factory(Login::default()));
+        let leases = Leases::new(
+            factory.clone(),
+            LeaseConfig {
+                connections: 1,
+                ..LeaseConfig::default()
+            },
+        );
+        if connect_first {
+            let first = factory.connect(soon()).await.unwrap();
+            assert_eq!(first.identity().len(), 40);
+            let mut lease = leases.lease(soon()).await.unwrap();
+            assert_eq!(lease.identity(), Some(first.identity()));
+            // Dropping an open transaction forces this same pool to redial.
+            lease.run(Request::new("MULTI"), soon()).await.unwrap();
+        }
+        let login = original.factory(Login {
+            password: Some("synthetic".into()),
+            ..Login::default()
+        });
+        original.kill_child().await;
+        let held = TcpListener::bind(original.addr).unwrap();
+        let gone = Kind::Refused("Redis child unavailable");
+        assert_eq!(login.connect(soon()).await.unwrap_err().kind(), &gone);
+        assert_eq!(factory.connect(soon()).await.unwrap_err().kind(), &gone);
+        assert_eq!(leases.lease(soon()).await.unwrap_err().kind(), &gone);
+        held.set_nonblocking(true).unwrap();
+        assert_eq!(held.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+        let replacement = Redis::launch_on(&[], None, held).await.unwrap();
+        assert_eq!(original.addr, replacement.addr);
+        assert_eq!(factory.connect(soon()).await.unwrap_err().kind(), &gone);
+        original.close().unwrap();
+        assert_eq!(leases.lease(soon()).await.unwrap_err().kind(), &gone);
+        let own = replacement
+            .factory(Login::default())
+            .connect(soon())
+            .await
+            .unwrap();
+        assert_eq!(own.identity().len(), 40);
+        drop(own);
+        replacement.close().unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server"]
+async fn loss_during_dial_prevents_tls_and_login_bytes() {
+    use tokio::io::{AsyncReadExt, DuplexStream, duplex};
+    use tokio::sync::mpsc;
+
+    // The child is alive on entry. Lose it after opening a stream but
+    // before the first TLS handshake or AUTH and SELECT setup commands.
+    struct LoseChild(Arc<Redis>, mpsc::Sender<DuplexStream>);
+    impl Dial for LoseChild {
+        type Stream = DuplexStream;
+        async fn dial(&self, _: Instant) -> Result<Self::Stream, Error> {
+            let (client, witness) = duplex(256);
+            self.1.try_send(witness).unwrap();
+            self.0.kill_child().await;
+            Ok(client)
+        }
+    }
+    for tls in [false, true] {
+        let server = Arc::new(Redis::launch(&[], None).await);
+        let (tx, mut rx) = mpsc::channel(1);
+        let raw = LoseChild(server.clone(), tx);
+        let error = if tls {
+            let config = Authority::new().client(None, &TLS13);
+            server
+                .encrypted_over(raw, config)
+                .connect(soon())
+                .await
+                .unwrap_err()
+        } else {
+            let login = Login {
+                password: Some("synthetic".into()),
+                database: 2,
+                ..Login::default()
+            };
+            server
+                .checked(raw, login, None)
+                .connect(soon())
+                .await
+                .unwrap_err()
+        };
+        assert_eq!(error.kind(), &Kind::Refused("Redis child unavailable"));
+        let mut witness = rx.try_recv().unwrap();
+        assert_eq!(
+            tokio::time::timeout_at(soon(), witness.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        Arc::into_inner(server).unwrap().close().unwrap();
+    }
+}
+
+// The only network hop is the bridge to its own one-shot listener. The
+// raw peer is a duplex stream. No Redis process or service is involved.
+#[tokio::test]
+async fn cancelled_tls_dial_cannot_redirect_a_reconnect() {
+    use std::task::{Context, Wake, Waker};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
+        sync::{Notify, mpsc},
+    };
+    use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
+
+    struct Scripted(mpsc::Sender<DuplexStream>);
+    impl Dial for Scripted {
+        type Stream = DuplexStream;
+        async fn dial(&self, _: Instant) -> Result<DuplexStream, Error> {
+            let (stream, peer) = duplex(4096);
+            self.0.try_send(peer).unwrap();
+            Ok(stream)
+        }
+    }
+
+    struct Ready(Notify);
+    impl Wake for Ready {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    let authority = Authority::new();
+    let (chain, key) = authority.sign("127.0.0.1");
+    let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_protocol_versions(&[&TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from_pem_slice(chain.as_bytes()).unwrap()],
+            PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap(),
+        )
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let (tx, mut rx) = mpsc::channel(1);
+    let run = "a".repeat(40);
+    let factory = Factory::new(
+        tls::Bridge {
+            raw: Scripted(tx),
+            tls: authority.client(None, &TLS13),
+        },
+        Login::default(),
+        RunId {
+            owner: Owner::disconnected(41),
+            expected: Some(run.clone()),
+        },
+        ConnectConfig::default(),
+    );
+    let deadline = soon();
+    tokio::time::timeout_at(deadline, async {
+        // The bridge polls accept on its empty listener first. Wait for
+        // the dial's I/O wakeup without polling accept a second time.
+        let mut before = {
+            let mut pending = std::pin::pin!(factory.connect(deadline));
+            let ready = Arc::new(Ready(Notify::new()));
+            let waker = Waker::from(ready.clone());
+            assert!(
+                pending
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            tokio::time::timeout(SECOND, ready.0.notified())
+                .await
+                .unwrap();
+            rx.try_recv().unwrap()
+        };
+        assert_eq!(before.read(&mut [0]).await.unwrap(), 0);
+
+        // Cancel the next attempt after the bridge forwards a ClientHello.
+        let mut during = tokio::select! {
+            _ = factory.connect(deadline) => panic!("unexpected TLS reply"),
+            peer = async {
+                let mut peer = rx.recv().await.unwrap();
+                assert_eq!(peer.read_u8().await.unwrap(), 22);
+                peer
+            } => peer,
+        };
+        let mut chunk = [0; 4096];
+        while during.read(&mut chunk).await.unwrap() != 0 {}
+        assert_eq!(
+            during.write_all(b"x").await.unwrap_err().kind(),
+            ErrorKind::BrokenPipe
+        );
+
+        // A fresh dial on the very same factory must complete TLS and
+        // verify the scripted child on the third stream only.
+        let (result, ()) = tokio::join!(factory.connect(deadline), async {
+            let mut peer = acceptor.accept(rx.recv().await.unwrap()).await.unwrap();
+            const INFO: &[u8] = b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n";
+            let mut request = [0; INFO.len()];
+            peer.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[..], INFO);
+            let body = format!("process_id:41\r\nrun_id:{run}\r\n");
+            let answer = format!("${}\r\n{body}\r\n", body.len());
+            peer.write_all(answer.as_bytes()).await.unwrap();
+            peer.flush().await.unwrap();
+        });
+        assert_eq!(result.unwrap().identity(), &run);
+        assert!(rx.try_recv().is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server"]
+async fn tls_first_dial_and_reconnect_avoid_a_replacement_listener() {
+    let authority = Authority::new();
+    let mine = authority.sign("relay");
+    for connect_first in [false, true] {
+        let server = authority.tls_server("127.0.0.1").await;
+        let factory = server.encrypted(authority.client(Some(&mine), &TLS13));
+        if connect_first {
+            drop(factory.connect(soon()).await.unwrap());
+        }
+        server.kill_child().await;
+        let held = TcpListener::bind(server.addr).unwrap();
+        assert_eq!(
+            factory.connect(soon()).await.unwrap_err().kind(),
+            &Kind::Refused("Redis child unavailable")
+        );
+        held.set_nonblocking(true).unwrap();
+        assert_eq!(held.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        server.close().unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server"]
+async fn another_live_redis_cannot_supply_the_first_run_id() {
+    let first = Redis::launch(&[], None).await;
+    let other = Redis::launch(&[], None).await;
+    // Deliberately cross two owned endpoints to exercise the PID check,
+    // independent of the supervisor's live-child check.
+    let crossed = first.checked(other.plain(), Login::default(), None);
+    let error = crossed.connect(soon()).await.unwrap_err();
+    assert_eq!(error.kind(), &Kind::Refused("another Redis child"));
+    assert_eq!(error.stage(), Stage::Verify(1));
+    let factory = first.factory(Login::default());
+    let run = factory.connect(soon()).await.unwrap().identity().clone();
+    assert_eq!(factory.connect(soon()).await.unwrap().identity(), &run);
+    assert_eq!(
+        crossed.connect(soon()).await.unwrap_err().kind(),
+        error.kind()
+    );
+    other.close().unwrap();
+    first.close().unwrap();
+}
+
 /// As the catalog does it: the server says which run it is.
-struct RunId(Option<String>);
+struct RunId {
+    owner: Owner,
+    expected: Option<String>,
+}
 
 impl Verify for RunId {
     type Identity = String;
 
     async fn verify(&self, connection: &mut Fresh<'_>) -> Result<String, Error> {
-        let reply = connection.run(Request::new("INFO").arg("server")).await?;
-        let Value::Bulk(text) = reply.value() else {
-            return Err(Error::refused("no information"));
-        };
-        let run = std::str::from_utf8(text)
-            .ok()
-            .and_then(|text| text.lines().find_map(|line| line.strip_prefix("run_id:")))
-            .ok_or(Error::refused("no run"))?;
-        match &self.0 {
-            Some(wanted) if wanted != run => Err(Error::refused("another run")),
-            _ => Ok(run.to_owned()),
+        let run = owned::child_run(&self.owner, connection).await?;
+        match &self.expected {
+            Some(wanted) if *wanted != run => Err(Error::refused("another run")),
+            _ => Ok(run),
         }
     }
 }
@@ -183,12 +446,14 @@ impl Verify for RunId {
 #[ignore = "requires redis-server"]
 async fn only_the_right_certificates_get_a_connection() {
     let authority = Authority::new();
-    let server = Server::start(&authority, &["--tls-auth-clients", "yes"]).await;
+    // Vary the certificate, keeping every dial on the exact bound address.
+    let server = authority.tls_server("127.0.0.1").await;
+    let wrong_name = authority.tls_server("localhost").await;
     let mine = authority.sign("relay");
     for version in [&TLS12, &TLS13] {
         let good = authority.client(Some(&mine), version);
         let connection = server
-            .encrypted("localhost", Arc::clone(&good))
+            .encrypted(Arc::clone(&good))
             .connect(soon())
             .await
             .unwrap();
@@ -204,7 +469,7 @@ async fn only_the_right_certificates_get_a_connection() {
         assert!(String::from_utf8_lossy(info).contains(" db=2 "));
 
         // Another name than the certificate has.
-        let factory = server.encrypted("127.0.0.1", good);
+        let factory = wrong_name.encrypted(good);
         let error = factory.connect(soon()).await.unwrap_err();
         assert_eq!(
             (error.kind(), error.stage()),
@@ -213,7 +478,7 @@ async fn only_the_right_certificates_get_a_connection() {
 
         // Another authority than the server's.
         let other = Authority::new().client(Some(&mine), version);
-        let factory = server.encrypted("localhost", other);
+        let factory = server.encrypted(other);
         let error = factory.connect(soon()).await.unwrap_err();
         assert_eq!(
             (error.kind(), error.stage()),
@@ -224,7 +489,7 @@ async fn only_the_right_certificates_get_a_connection() {
         // says so only after the handshake.
         let stranger = Authority::new().sign("relay");
         for identity in [None, Some(&stranger)] {
-            let factory = server.encrypted("localhost", authority.client(identity, version));
+            let factory = server.encrypted(authority.client(identity, version));
             let error = factory.connect(soon()).await.unwrap_err();
             assert!(
                 matches!(error.stage(), Stage::Tls | Stage::Setup),
@@ -234,21 +499,22 @@ async fn only_the_right_certificates_get_a_connection() {
         }
     }
     // A server that does not speak TLS.
-    let url = format!("rediss://localhost:{}", server.plain);
+    let plain = Redis::launch(&[], None).await;
     let tls = authority.client(Some(&mine), &TLS13);
-    let (endpoint, login) = Endpoint::from_url(&url, Some(tls)).unwrap();
-    let factory = Factory::new(endpoint, login, RunId(None), ConnectConfig::default());
+    let factory = plain.encrypted(tls);
     assert_eq!(
         factory.connect(soon()).await.unwrap_err().stage(),
         Stage::Tls
     );
+    plain.close().unwrap();
+    wrong_name.close().unwrap();
+    server.close().unwrap();
 }
 
 #[tokio::test]
 #[ignore = "requires redis-server"]
 async fn a_user_a_password_and_a_run_are_checked() {
-    let server = Server::start(
-        &Authority::new(),
+    let server = Redis::launch(
         &[
             "--requirepass",
             "general",
@@ -260,6 +526,7 @@ async fn a_user_a_password_and_a_run_are_checked() {
             "+@all",
             "-flushall",
         ],
+        None,
     )
     .await;
     let login = |user: Option<&str>, password: Option<&str>| Login {
@@ -297,25 +564,25 @@ async fn a_user_a_password_and_a_run_are_checked() {
         assert_eq!(error.server().and_then(|error| error.code()), Some(code));
     }
 
-    let endpoint = || Endpoint::new("localhost", server.plain, None).unwrap();
     let login = login(None, Some("general"));
-    let config = ConnectConfig::default();
-    let same = Factory::new(endpoint(), login.clone(), RunId(Some(run)), config);
+    let same = server.checked(server.plain(), login.clone(), Some(run));
     same.connect(soon()).await.unwrap();
-    let other = Factory::new(endpoint(), login, RunId(Some("0".repeat(40))), config);
+    let other = server.checked(server.plain(), login, Some("0".repeat(40)));
     let error = other.connect(soon()).await.unwrap_err();
     assert_eq!(error.kind(), &Kind::Refused("another run"));
 
-    let nobody = Endpoint::new("127.0.0.1", 1, None).unwrap();
-    let factory = Factory::new(nobody, Login::default(), RunId(None), config);
+    // Reserve a client port on our own Redis connection. A bound but
+    // unconnected socket can time out instead of refusing on macOS.
+    let client = server.login_stream(soon()).await.unwrap();
+    let nobody = Endpoint::new("127.0.0.1", client.local_addr().unwrap().port(), None).unwrap();
+    let factory = server.checked(nobody, Login::default(), None);
     let error = factory.connect(soon()).await.unwrap_err();
     assert_eq!(
         (error.kind(), error.stage()),
-        (
-            &Kind::Io(std::io::ErrorKind::ConnectionRefused),
-            Stage::Connect
-        )
+        (&Kind::Io(ErrorKind::ConnectionRefused), Stage::Connect)
     );
+    drop((shared, client));
+    server.close().unwrap();
 }
 
 /// Redis says of itself which commands block, which belong to a transaction
@@ -323,7 +590,7 @@ async fn a_user_a_password_and_a_run_are_checked() {
 #[tokio::test]
 #[ignore = "requires redis-server"]
 async fn every_command_of_this_redis_has_a_place() {
-    let server = Server::start(&Authority::new(), &[]).await;
+    let server = Redis::launch(&[], None).await;
     let factory = server.factory(Login::default());
     let (shared, _) = factory
         .connect(soon())
@@ -376,13 +643,14 @@ async fn every_command_of_this_redis_has_a_place() {
     }
     assert!(seen > 200, "{seen}");
     assert!(wrong.is_empty(), "{wrong:#?}");
+    drop(shared);
+    server.close().unwrap();
 }
 
 #[tokio::test]
 #[ignore = "requires redis-server"]
 async fn transactions_blocking_reads_and_replicas_work_on_leased_connections() {
-    let authority = Authority::new();
-    let server = Server::start(&authority, &["--repl-diskless-sync-delay", "0"]).await;
+    let server = Redis::launch(&["--repl-diskless-sync-delay", "0"], None).await;
     let leases = Leases::new(
         Arc::new(server.factory(Login::default())),
         LeaseConfig::default(),
@@ -441,8 +709,7 @@ async fn transactions_blocking_reads_and_replicas_work_on_leased_connections() {
     one.run(set("9"), soon()).await.unwrap();
     let reply = one.run(wait("20"), soon()).await.unwrap();
     assert!(matches!(reply.value(), Value::Integer(0)));
-    let source = format!("127.0.0.1 {}", server.plain);
-    let _replica = Server::start(&authority, &["--replicaof", &source]).await;
+    let replica = server.replica(&[]).await;
     let mut there = false;
     for _ in 0..50 {
         // A write and the wait for it, on one connection and in one piece.
@@ -456,12 +723,16 @@ async fn transactions_blocking_reads_and_replicas_work_on_leased_connections() {
         }
     }
     assert!(there, "no replica");
+    assert_ne!(replica.replication_port.unwrap(), server.addr.port());
+    drop((one, two, leases));
+    replica.close().unwrap();
+    server.close().unwrap();
 }
 
 #[tokio::test]
 #[ignore = "requires redis-server"]
 async fn a_script_is_known_after_the_first_time_and_its_errors_are_redis_s() {
-    let server = Server::start(&Authority::new(), &[]).await;
+    let server = Redis::launch(&[], None).await;
     let factory = server.factory(Login::default());
     let (shared, _) = factory
         .connect(soon())
@@ -494,6 +765,8 @@ async fn a_script_is_known_after_the_first_time_and_its_errors_are_redis_s() {
     let set = Request::new("SET").arg("count").arg("x");
     shared.run(set, soon()).await.unwrap();
     assert!(run(&hash).await.unwrap_err().server().is_some());
+    drop(shared);
+    server.close().unwrap();
 }
 
 /// Callers that leave, callers whose time is up and scripts that hold Redis
@@ -504,7 +777,7 @@ async fn callers_that_leave_or_are_late_mix_no_answers_up() {
     const KEYS: u64 = 500;
     const SLOW: &str = "local n = 0 for i = 1, 100000 do n = n + i end \
                         return redis.call('GET', KEYS[1])";
-    let server = Server::start(&Authority::new(), &[]).await;
+    let server = Redis::launch(&[], None).await;
     let factory = server.factory(Login::default());
     let (shared, _) = factory
         .connect(soon())
@@ -567,4 +840,6 @@ async fn callers_that_leave_or_are_late_mix_no_answers_up() {
     eprintln!("{own} heard their own answer, {late} were late, {left} left");
     assert!(own > 1000 && late > 100 && left > 100);
     assert!(!shared.is_lost());
+    drop(shared);
+    server.close().unwrap();
 }
