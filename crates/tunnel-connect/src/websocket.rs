@@ -207,6 +207,7 @@ async fn pump(
     sent: Arc<Delivery>,
 ) {
     let unheard = AtomicBool::new(false);
+    let peer_ended = AtomicBool::new(false);
     let reading = async {
         // Dropped with this, which is the end for whoever reads.
         let inbound = inbound;
@@ -247,6 +248,7 @@ async fn pump(
     };
     let reading = async {
         reading.await;
+        peer_ended.store(true, Ordering::Relaxed);
         // The last inbound sender has dropped, even if the sink is stuck.
         sent.waiter.wake();
     };
@@ -263,14 +265,26 @@ async fn pump(
                     }
                     None => break,
                 },
-                _ = pings.tick() => Message::Ping(Buffer::new()),
+                _ = pings.tick() => {
+                    // A late heartbeat must not turn a fully drained
+                    // peer Close into a write failure.
+                    if peer_ended.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    Message::Ping(Buffer::new())
+                }
             };
             let reply = matches!(message, Message::Binary(_));
             // The owner can leave while this task is already running,
             // including between the reader and writer in a single poll.
             let mut sending = std::pin::pin!(sink.send(message));
             let delivered = std::future::poll_fn(|cx| {
-                if sent.abandoned.load(Ordering::Acquire) {
+                // After peer Close the codec can report a successful
+                // flush without flushing the underlying transport.
+                // Only a reply completed before that point counts.
+                if sent.abandoned.load(Ordering::Acquire)
+                    || (reply && peer_ended.load(Ordering::Relaxed))
+                {
                     return Poll::Ready(false);
                 }
                 sending.as_mut().poll(cx).map(|result| result.is_ok())
@@ -708,7 +722,11 @@ mod tests {
             } else {
                 close.send(()).unwrap();
             }
-            assert!(task.as_mut().now_or_never().is_none());
+            // A terminal read also stops an outstanding sink send.
+            assert_eq!(
+                task.as_mut().now_or_never().is_some(),
+                sink_result.is_none()
+            );
             assert!(flag.0.load(Ordering::Relaxed));
             let status = end.as_mut().now_or_never().unwrap();
             if sink_result == Some(Ok(())) {
@@ -904,6 +922,146 @@ mod tests {
             );
             for opcode in [0x88, 0x8a] {
                 assert!(output_after_control(udp, opcode, true).await.is_empty());
+            }
+        }
+    }
+
+    /// Give the blocked flush exactly `room` bytes before the peer
+    /// closes. BufWriter accepts a frame even when flushing has to wait.
+    async fn buffered_close(
+        udp: bool,
+        device_first: bool,
+        ping: bool,
+        room: usize,
+        delay: bool,
+    ) -> (u64, bool) {
+        use tokio::io::{AsyncReadExt as _, BufWriter};
+
+        let (mut peer, server) = tokio::io::duplex(256);
+        let mut socket = upgraded(BufWriter::new(server), &mut peer).await;
+        socket
+            .send(Message::Binary(Buffer::from(vec![0; 252])))
+            .await
+            .unwrap();
+        let (sink, stream) = socket.split();
+        let (tx, inbound) = mpsc::channel(INBOUND);
+        let (outbound, rx) = mpsc::channel(1);
+        let monitor = outbound.clone();
+        let (lifetime, left) = oneshot::channel();
+        let connection = Socket::from_channels(inbound, outbound, lifetime);
+        let sent = connection.sent.clone();
+        let client = reply_client(connection, udp);
+        let mut wire = vec![0; room];
+        let done = {
+            let (mut device, mut service) = tokio::io::duplex(16);
+            let mut transfer =
+                std::pin::pin!(crate::carry(client, &mut device, std::future::pending()));
+            let mut task = std::pin::pin!(pump(sink, stream, tx, rx, left, sent.clone()));
+            let input = if udp {
+                datagram(b"x")
+            } else {
+                Buffer::from_static(b"x")
+            };
+            service.write_all(&input).await.unwrap();
+            assert!(transfer.as_mut().now_or_never().is_none());
+            assert_eq!(monitor.capacity(), 0);
+            assert!(task.as_mut().now_or_never().is_none());
+            assert_eq!(monitor.capacity(), 1);
+            drop(monitor);
+            if device_first {
+                service.shutdown().await.unwrap();
+                assert!(transfer.as_mut().now_or_never().is_none());
+            }
+            if ping {
+                peer.write_all(&[0x89, 0x80, 1, 2, 3, 4]).await.unwrap();
+                assert!(task.as_mut().now_or_never().is_none());
+            }
+            assert_eq!(sent.completed.load(Ordering::Acquire), 0);
+            if room > 0 {
+                peer.read_exact(&mut wire).await.unwrap();
+                assert!(task.as_mut().now_or_never().is_none());
+            }
+            assert_eq!(
+                sent.completed.load(Ordering::Acquire),
+                u64::from(room >= if ping { 5 } else { 3 })
+            );
+            // Close while the owner is live. Do not give the transport
+            // any additional room before the transfer returns.
+            peer.write_all(&[0x88, 0x80, 1, 2, 3, 4]).await.unwrap();
+            let stopped = task.as_mut().now_or_never().is_some();
+            if delay {
+                // The owner can be busy while the next heartbeat falls due.
+                assert!(!stopped);
+                tokio::time::sleep(PING).await;
+                let _ = task.as_mut().now_or_never();
+            }
+            if !device_first {
+                service.shutdown().await.unwrap();
+            }
+            tokio::time::timeout(PING, transfer).await.unwrap().done
+        };
+        peer.read_to_end(&mut wire).await.unwrap();
+        let reply = [0x82, 1, b'x', 0x8a, 0];
+        let length = room.min(if ping { 5 } else { 3 });
+        assert_eq!(&wire[256..], &reply[..length]);
+        (sent.completed.load(Ordering::Acquire), done)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_close_cannot_complete_a_blocked_or_partial_transport_flush() {
+        let mut outcomes = Vec::new();
+        for udp in [false, true] {
+            for device_first in [false, true] {
+                for ping in [false, true] {
+                    for room in 0..3 {
+                        outcomes.push(buffered_close(udp, device_first, ping, room, false).await);
+                    }
+                }
+            }
+        }
+        assert_eq!(outcomes, [(0, false); 24]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_close_cannot_certify_a_flush_still_waiting_for_an_automatic_pong() {
+        let mut outcomes = Vec::new();
+        for udp in [false, true] {
+            for device_first in [false, true] {
+                for room in 3..5 {
+                    // The binary frame made it out but the same flush
+                    // still has part or all of the automatic Pong.
+                    outcomes.push(buffered_close(udp, device_first, true, room, false).await);
+                }
+            }
+        }
+        assert_eq!(outcomes, [(0, false); 8]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_heartbeat_after_peer_close_cannot_invalidate_a_completed_reply() {
+        let mut outcomes = Vec::new();
+        for udp in [false, true] {
+            for device_first in [false, true] {
+                for ping in [false, true] {
+                    outcomes.push(buffered_close(udp, device_first, ping, 256, true).await);
+                }
+            }
+        }
+        assert_eq!(outcomes, [(1, true); 8]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_completed_transport_flush_stays_complete_on_peer_close() {
+        for udp in [false, true] {
+            for device_first in [false, true] {
+                for ping in [false, true] {
+                    for room in [if ping { 5 } else { 3 }, 256] {
+                        assert_eq!(
+                            buffered_close(udp, device_first, ping, room, false).await,
+                            (1, true)
+                        );
+                    }
+                }
             }
         }
     }
