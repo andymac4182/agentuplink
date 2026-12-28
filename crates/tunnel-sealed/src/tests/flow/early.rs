@@ -92,6 +92,8 @@ async fn first_part(socket: &mut TcpStream, answer: Answer, tail: usize) -> Body
 
 async fn early(reuse: bool, reply: ReplyBody) {
     let mut session = Finish::Cancel.session().await;
+    // Exercise cancellation after the opening observer has retired.
+    session.app.takes_websockets().await.unwrap();
     let pooled = if reuse {
         Some(warm(&session, None).await)
     } else {

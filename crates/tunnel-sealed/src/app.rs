@@ -5,8 +5,9 @@ use std::{
     io,
     net::IpAddr,
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, Weak},
     task::{Context, Poll, ready},
+    time::Duration,
 };
 
 use aws_lc_rs::{
@@ -15,9 +16,10 @@ use aws_lc_rs::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
+use futures_util::task::AtomicWaker;
 use http::{Request, Response};
 use http_body_util::{BodyExt, combinators::BoxBody};
-use hyper::{body::Body as _, client::conn::http2::SendRequest};
+use hyper::{body::Body as _, client::conn::http2::SendRequest, rt::Executor};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::{
     DigitallySignedStruct, SignatureScheme,
@@ -25,9 +27,13 @@ use rustls::{
     crypto::WebPkiSupportedAlgorithms,
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    sync::watch,
+};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tunnel_connector::TICKET_HEADER;
 use zeroize::Zeroizing;
 
@@ -44,6 +50,11 @@ pub type Body = BoxBody<Bytes, io::Error>;
 
 /// A TLS record and its head fit twice.
 const COPY: usize = 34 * 1024;
+
+/// A link that dies without a word, as when a phone changes networks, is only
+/// seen by asking.
+const PING_INTERVAL: Duration = Duration::from_secs(15);
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// An app's own key.
 pub struct AppKey(EcdsaKeyPair);
@@ -174,9 +185,82 @@ impl ServerCertVerifier for Known {
 pub struct Connection {
     pub http: SendRequest<Body>,
     answered: Arc<OnceLock<Answer>>,
+    progress: watch::Receiver<Progress>,
+}
+
+/// How far the machine has come with its first bytes.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Progress {
+    Opening,
+    LetIn,
+    /// It has also said that it takes WebSockets.
+    Whole,
+}
+
+/// Hyper reads the welcome and SETTINGS in a separate task. Neither has to
+/// wake its request dispatcher while idle. Check readiness *after* that task
+/// has processed input, and stop observing once both have arrived.
+#[derive(Clone)]
+struct OpeningExecutor(Weak<AtomicWaker>);
+
+impl<F> Executor<F> for OpeningExecutor
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    fn execute(&self, task: F) {
+        if self.0.strong_count() == 0 {
+            upload::AppExecutor.execute(task);
+            return;
+        }
+        // An upload can start before the welcome and SETTINGS arrive.
+        // Keep its cancellation scope on both sides of this transition.
+        let observer = self.0.clone();
+        upload::AppExecutor.execute(async move {
+            let mut task = std::pin::pin!(task);
+            std::future::poll_fn(|cx| {
+                let result = task.as_mut().poll(cx);
+                if let Some(observer) = observer.upgrade() {
+                    observer.wake();
+                }
+                result
+            })
+            .await
+        });
+    }
 }
 
 impl Connection {
+    #[must_use]
+    pub fn is_let_in(&self) -> bool {
+        matches!(self.answered.get(), Some(Answer::Welcome { .. }))
+    }
+
+    /// Wait until the machine lets the app in.  Requests need not wait.
+    ///
+    /// # Errors
+    /// A connection that ended first ([`Self::refusal`] says if the machine
+    /// refused).
+    pub async fn welcomed(&self) -> io::Result<()> {
+        self.reached(Progress::LetIn).await
+    }
+
+    /// Wait until a [`websocket`] can be asked for.
+    ///
+    /// # Errors
+    /// As [`Self::welcomed`].
+    pub async fn takes_websockets(&self) -> io::Result<()> {
+        self.reached(Progress::Whole).await
+    }
+
+    async fn reached(&self, wanted: Progress) -> io::Result<()> {
+        let mut progress = self.progress.clone();
+        let there = progress.wait_for(|now| *now >= wanted).await;
+        there.map(drop).map_err(|_| match self.refusal() {
+            Some(_) => io::ErrorKind::PermissionDenied.into(),
+            None => io::ErrorKind::UnexpectedEof.into(),
+        })
+    }
+
     /// Why the machine let the app no further, once a request failed for it.
     #[must_use]
     pub fn refusal(&self) -> Option<Refusal> {
@@ -340,6 +424,11 @@ async fn open_websocket<S: Io + 'static>(
         |(invite, _)| PassKey::of(invite.secret().as_bytes()),
     );
     let (near, mut far) = tokio::io::duplex(1 << 16);
+    let gone = CancellationToken::new();
+    let near = CarrierEnd {
+        io: near,
+        _lifetime: gone.clone().drop_guard(),
+    };
     let carried = async {
         // Whole in one piece, as TLS writes it.
         let mut first = Vec::with_capacity(1 << 14);
@@ -365,10 +454,15 @@ async fn open_websocket<S: Io + 'static>(
             socket.flush().await?;
         }
         // A whole record at a time, and more when there is more.
-        let copying = async move {
-            tokio::io::copy_bidirectional_with_sizes(&mut far, &mut socket, COPY, COPY).await
-        };
-        tokio::spawn(copying);
+        tokio::spawn(async move {
+            tokio::select! {
+                // Let an ordinary close finish if it can. A silent peer may
+                // otherwise keep the reverse copy alive after the app leaves.
+                biased;
+                _ = tokio::io::copy_bidirectional_with_sizes(&mut far, &mut socket, COPY, COPY) => {}
+                () = gone.cancelled() => {}
+            }
+        });
         Ok(())
     };
     let connecting = connect_with(near, machine, None, |exported| {
@@ -426,16 +520,53 @@ pub(crate) async fn connect_with<S: Io + 'static>(
         .map_err(io::Error::other)?;
     write_frame(&mut tls, &hello(&exported)?).await?;
     let answered = Arc::new(OnceLock::new());
-    let (http, connection) = hyper::client::conn::http2::Builder::new(upload::AppExecutor)
-        .timer(TokioTimer::new())
+    let observer = Arc::new(AtomicWaker::new());
+    let executor = OpeningExecutor(Arc::downgrade(&observer));
+    let mut http = hyper::client::conn::http2::Builder::new(executor);
+    http.timer(TokioTimer::new())
         .initial_stream_window_size(8 << 20)
         .initial_connection_window_size(16 << 20)
-        .max_frame_size(LARGE_FRAME)
+        .max_frame_size(LARGE_FRAME);
+    if cfg!(feature = "client-keepalive") {
+        http.keep_alive_interval(PING_INTERVAL)
+            .keep_alive_timeout(PING_TIMEOUT)
+            .keep_alive_while_idle(true);
+    }
+    let (http, connection) = http
         .handshake(TokioIo::new(Welcomed::new(tls, answered.clone())))
         .await
         .map_err(io::Error::other)?;
-    tokio::spawn(connection);
-    Ok(Connection { http, answered })
+    let (tell, progress) = watch::channel(Progress::Opening);
+    let said = answered.clone();
+    tokio::spawn(async move {
+        let mut connection = std::pin::pin!(connection);
+        let mut opening = Some(observer);
+        std::future::poll_fn(|cx| {
+            let Some(observer) = &opening else {
+                return connection.as_mut().poll(cx);
+            };
+            observer.register(cx.waker());
+            let ended = connection.as_mut().poll(cx);
+            let now = match said.get() {
+                Some(Answer::Welcome { .. })
+                    if connection.is_extended_connect_protocol_enabled() =>
+                {
+                    opening = None;
+                    Progress::Whole
+                }
+                Some(Answer::Welcome { .. }) => Progress::LetIn,
+                _ => Progress::Opening,
+            };
+            tell.send_if_modified(|was| std::mem::replace(was, now.max(*was)) < now);
+            ended
+        })
+        .await
+    });
+    Ok(Connection {
+        http,
+        answered,
+        progress,
+    })
 }
 
 /// A request without a body.
@@ -536,5 +667,52 @@ impl<S: Io> AsyncWrite for Welcomed<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.tls).poll_shutdown(cx)
+    }
+}
+
+/// Tie the copier to the actual I/O. Connect can be cancelled before a
+/// Connection exists, and an upgraded stream can outlive the last handle.
+struct CarrierEnd {
+    io: tokio::io::DuplexStream,
+    _lifetime: DropGuard,
+}
+
+impl AsyncRead for CarrierEnd {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CarrierEnd {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
