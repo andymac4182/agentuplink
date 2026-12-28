@@ -83,14 +83,15 @@
 228 280 | scripts::two_keys | = | Multi-key EVAL and prepared script with ordered return values on the same node.
 249 | - wire::refuses_resp3 | = | RESP3 hash map representation unavailable.
 265 | - strings::ordered_keys group::direct_slots | = | No multi-shard split or merge. Guard MGET order and explicit cross-slot refusal on the single node.
-297 313 378 | group::ordered_updates | = | One SET, HSET/ZADD then HGET/ZCARD, and ordering across 100 writes and reads.
+297 313 | group::ordered_updates | = | One SET, then HSET/ZADD and HGET/ZCARD in order. No cross-node routing.
+378 | group::ordered_updates | = | Order 100 writes and reads. Twin rejects a 100-command group by default and succeeds with batch_commands raised to 100. Transport accepts it by default. Both retain write replies.
 350 | - | = | No cluster-pipeline routing blacklist for SCRIPT KILL and related administrative commands.
 403 451 | - wire::truncated_or_clean_end | = | No cross-node pipeline or reading replies across automatic replacement. Terminal stream closure is tested.
 526 | group::middle_failure | = | Upstream ignored. Wrong-arity HSET among ten writes must preserve every other value and the next query.
 561 581 1410 | - | = | No discovery through null, unknown or partial slot endpoints.
 663 690 724 1054 | - probe/request_cut probe/failed_flush | = | No automatic IO retries, reconnect or exhaustion. Dispatch uncertainty is checked separately.
 753 796 842 892 | - wire::error_codes_are_answers | = | No redirection to a new or hostless node.
-1087 | wire::error_codes_are_answers | = | Ordinary server rejection consumes one request. The next observed bytes must be PING.
+1087 | wire::completed_error_once | = | A completed ERR surfaces immediately. The entire stream contains one GET followed by one distinct PING. No cluster slot rebuild API.
 1151 1161 1171 1192 | - | = | No once-per-node broadcast over all primaries or all nodes.
 1223 1253 1286 | - | = | Cannot split commands across nodes, recombine arrays or apply shard response policy.
 1342 1376 | - transaction::commit_expiry | = | No primary-vs-replica route decision for a packed transaction.
@@ -126,7 +127,7 @@
 3034 3069 3113 3291 3324 | - | = | No multi-shard subrequests, partial retry, ASKING or ordered reassembly.
 3367 | setup::acl_login | = | Named user authentication and SET/GET with the default user disabled on one server.
 3392 3430 3717 3750 3778 3847 | - | = | Neither transport automatically repairs or redirects an IO failure or retains replacement nodes.
-3623 | wire::error_codes_are_answers | = | Completed server error is never issued twice.
+3623 | wire::completed_error_once | = | Count a single GET after an ordinary server rejection, observe silence, then a PING and no extra bytes through EOF. No cluster retry strategy.
 3693 | runtime::closed | = | Repeated failed requests after server loss with no panic.
 3903 | - runtime::dropped_handles runtime::real_dropped_handles runtime::drop_blocked_lease runtime::drop_during_drain runtime::abandoned_watchdog runtime::final_handle_watchdog transaction::cancellation::retained_pool runtime::unsupported_modes | = | No cluster actor. Guard cancellation on a one-slot pool, last-handle shutdown, late GET drainage and silence expiry. No multi-node cancellation claim.
 3956 | runtime::cancelled_rejection probe/abandon_middle | = | After a dropped caller and TRYAGAIN, observe one dispatch, no further request for 100 ms and an intact following PING. No cluster retry engine.

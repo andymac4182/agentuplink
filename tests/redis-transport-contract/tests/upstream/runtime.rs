@@ -412,12 +412,17 @@ async fn byte_status() {
 }
 
 fn bounded(io: DuplexStream, batches: usize, commands: usize) -> Lane {
+    bounded_bytes(io, batches, commands, 16 * 1024)
+}
+
+fn bounded_bytes(io: DuplexStream, batches: usize, commands: usize, batch_bytes: usize) -> Lane {
     #[cfg(feature = "transport")]
     return Lane(transport::share_verified(
         io,
         transport::SharedConfig {
             batches,
             far_batches: batches,
+            batch_bytes,
             batch_commands: commands,
             queue_commands: commands.max(3),
             ..Default::default()
@@ -428,6 +433,7 @@ fn bounded(io: DuplexStream, batches: usize, commands: usize) -> Lane {
         io,
         fixture::Config {
             max_batches: batches,
+            batch_bytes,
             batch_commands: commands,
             queue: commands.max(3),
             ..Default::default()
@@ -436,6 +442,44 @@ fn bounded(io: DuplexStream, batches: usize, commands: usize) -> Lane {
     .unwrap()
     .into_lane()
     .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn batch_byte_boundary() {
+    // Only one batch can be in flight. Hold it with a PING so the next two
+    // independent, already polled callers compete for the same byte budget.
+    const LIMIT: usize = 40;
+    for (last, extra) in [("GET b", 0), ("GET bb", 1)] {
+        let mut second = Vec::new();
+        wire::encode(&Array(args(last).iter().map(bulk).collect()), &mut second);
+        assert_eq!(GET.len() + second.len(), LIMIT + extra);
+        let (io, mut peer) = duplex(128);
+        let lane = bounded_bytes(io, 1, 4, LIMIT);
+        let gate = lane.clone();
+        let first = tokio::spawn(async move { command(&gate, "PING").await });
+        receive(&mut peer, PING).await;
+        let mut a = std::pin::pin!(command(&lane, "GET a"));
+        let mut b = std::pin::pin!(command(&lane, last));
+        assert!(timeout(TICK, &mut a).await.is_err());
+        assert!(timeout(TICK, &mut b).await.is_err());
+        assert!(timeout(TICK, peer.read_u8()).await.is_err());
+        peer.write_all(b"+PONG\r\n").await.unwrap();
+        assert_eq!(first.await.unwrap(), Ok(Simple(b"PONG".to_vec())));
+        receive(&mut peer, GET).await;
+        if extra == 0 {
+            timeout(TICK, receive(&mut peer, &second)).await.unwrap();
+        } else {
+            assert!(timeout(TICK, peer.read_u8()).await.is_err());
+        }
+        peer.write_all(b"$1\r\nA\r\n").await.unwrap();
+        assert_eq!(a.await, Ok(bulk("A")));
+        if extra != 0 {
+            timeout(TICK, receive(&mut peer, &second)).await.unwrap();
+        }
+        peer.write_all(b"$1\r\nB\r\n").await.unwrap();
+        assert_eq!(b.await, Ok(bulk("B")));
+        assert!(timeout(TICK, peer.read_u8()).await.is_err());
+    }
 }
 
 #[tokio::test(start_paused = true)]

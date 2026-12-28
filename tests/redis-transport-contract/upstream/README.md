@@ -293,14 +293,22 @@ Checks attached only to exclusions never earn credit.
 
 | Source | Both | Transport only | Twin only | Neither | Total |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Test bodies | 169 | 231 | 9 | 879 | 1,288 |
+| Test bodies | 168 | 231 | 9 | 880 | 1,288 |
 | Documentation fences | 45 | 40 | 0 | 82 | 167 |
 | Benchmark assertions | 2 | 0 | 0 | 0 | 2 |
 | Example programs | 7 | 5 | 0 | 3 | 15 |
 | AFL targets | 2 | 0 | 0 | 0 | 2 |
 | AFL seeds | 11 | 0 | 0 | 13 | 24 |
-| All sources at beae89b8 | 236 | 276 | 9 | 977 | 1,498 |
-| All sources at 50ff1eb9 | 236 | 276 | 9 | 979 | 1,500 |
+| All sources at beae89b8 | 235 | 276 | 9 | 978 | 1,498 |
+| All sources at 50ff1eb9 | 235 | 276 | 9 | 980 | 1,500 |
+
+The current static mapping has 408 test bodies and 112 supplements
+with at least one adaptation. The [mock queue extension](cases/groups.cases)
+at redis-test/src/lib.rs line 1160 is excluded on both clients.
+Ordinary SET and GET checks cannot verify adding more mock expectations.
+That correction reduces the earlier total from 521 to 520 without
+removing a single source row. These are mapped scopes. Fresh live
+verification is pending.
 
 For example, a scripted redirect reply checks preservation of the
 server's code. It gives no credit for cluster discovery, slot routing or
@@ -309,6 +317,9 @@ covering message delivery. The source-specific limitations in the TSV
 apply even when another check on the same row passes.
 
 ## Local verification at 5513f5d9
+
+These historical results predate the mock queue correction and retained
+pool tests. They do not verify the current branch or combined fixtures.
 
 Both audits passed independently on Rust 1.100.1 with disposable loopback
 Redis 8.10.3 and the modules above. Each audit ran 78 existing probe rows

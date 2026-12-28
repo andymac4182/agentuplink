@@ -24,7 +24,9 @@
 [redis/src/client.rs]
 294 300 | - runtime::unsupported_modes | = | No async push handler or push queue.
 435 | - | = | No Entra ID provider builder.
-746 753 760 767 774 781 | runtime::settings runtime::batch_bound | = | Actual default and custom queue depth, batch concurrency and byte boundary. No unbounded sentinel or FramedWrite setting.
+746 753 | runtime::settings | = | Verify the concrete queue default of 1024 and custom depth of 100. Neither client stores an unset option.
+760 767 | runtime::settings runtime::batch_bound | = | Local projection onto concurrent batches. Check defaults (2 Transport, 8 Twin), custom 4, and block a third batch when two are outstanding. No redis-rs optional 128-permit semaphore.
+774 781 | runtime::settings runtime::batch_byte_boundary | = | Default 16 KiB and custom 16 MiB batch targets. At 40 bytes two queued GETs fit, at 41 the second waits. A batch target differs from the upstream FramedWrite buffer boundary.
 
 [redis/src/connection.rs]
 2285 | - runtime::unsupported_modes | = | No conversion to a PubSub connection.

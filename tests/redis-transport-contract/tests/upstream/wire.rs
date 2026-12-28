@@ -539,6 +539,47 @@ async fn truncated_or_clean_end() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn completed_error_once() {
+    for (error, code) in [
+        (b"-ERR\r\n".as_slice(), "ERR"),
+        (b"-ERR invalid argument\r\n", "ERR"),
+        (b"-WRONGTYPE mismatch\r\n", "WRONGTYPE"),
+        (b"-TRYAGAIN later\r\n", "TRYAGAIN"),
+    ] {
+        let (io, mut peer) = duplex(256);
+        let lane = open(io);
+        let mut observed = vec![0; GET.len() + PING.len()];
+        let start = Instant::now();
+        let (reply, ()) = tokio::join!(command(&lane, "GET a"), async {
+            peer.read_exact(&mut observed[..GET.len()]).await.unwrap();
+            assert_eq!(&observed[..GET.len()], GET);
+            peer.write_all(error).await.unwrap();
+        });
+        assert_eq!(reply, Err(Error::Server(code.into())));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        // A delayed retry must not be mistaken for a new caller.
+        assert!(
+            timeout(Duration::from_millis(100), peer.read_u8())
+                .await
+                .is_err()
+        );
+        let (next, ()) = tokio::join!(command(&lane, "PING"), async {
+            peer.read_exact(&mut observed[GET.len()..]).await.unwrap();
+            assert_eq!(&observed[GET.len()..], PING);
+            peer.write_all(b"+PONG\r\n").await.unwrap();
+        });
+        assert_eq!(next, Ok(Simple(b"PONG".to_vec())));
+        drop(lane);
+        timeout(Duration::from_millis(20), peer.read_to_end(&mut observed))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed.windows(GET.len()).filter(|w| *w == GET).count(), 1);
+        assert_eq!(observed, [GET, PING].concat());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn error_codes_are_answers() {
     let (io, mut peer) = duplex(512);
     let lane = open(io);

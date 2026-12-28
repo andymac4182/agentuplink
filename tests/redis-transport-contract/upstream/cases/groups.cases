@@ -46,7 +46,8 @@
 820 831 | - wire::nested_error_and_nulls transaction::errors_inside_exec | = | No deferred error extraction or hint suppression. Check unmodified nested errors separately.
 
 [redis-test/src/lib.rs]
-1029 1050 1160 | strings::ordered_keys | = | Execute both numeric and text SET and GET pairs against Redis. Mock queue extension and consumption tracking have no client API.
+1029 1050 | strings::ordered_keys | = | Numeric and text SET and GET pairs with exact returned bytes. No mock consumption tracking or typed conversion.
+1160 | - strings::ordered_keys | = | Neither client has a mutable mock expectation queue or add_commands. Ordinary SET and GET pairs cannot verify extension of an existing queue.
 1079 1099 | - wire::packed_arguments | = | No MockCmd expectation queue, mismatch or exhaustion exception. Capture the real request bytes separately.
 1118 | group::ordered_updates | = | Two GETs return their values in order.
 1136 | transaction::watched_pair | = | Read both values in a single atomic block.
