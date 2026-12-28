@@ -1,6 +1,6 @@
 # Open a cloud machine in an isolated browser
 
-[Switchyard item 14](../../docs/tasks.md) uses the Mac relay from this checkout and **only**
+[Switchyard item 14](../../docs/tasks.md) uses the combined local Mac relay and **only**
 the `cloud-machines` build of the [T3 Code fork at 3a5f5b5b](https://github.com/andymac4182/t3code/tree/3a5f5b5bad6f721b695833e987bc76dd1176957c).
 The commands below assume the root of the checkout. The default command checks
 local prerequisites. Only `--run` builds a disposable image and launches headless Chrome.
@@ -29,7 +29,8 @@ local prerequisites. Only `--run` builds a disposable image and launches headles
    tunnel, an unreachable origin or an invalid answer.
 
 The [opt-in relay change](../../docs/cloud-machines.md#opening-a-machine-during-startup)
-checks signed health before **one** mint. The [Rust checks](../../docs/testing.md#cloud-machine-first-open)
+checks signed health before **one mint per relay request**. A client retry
+starts another request, including after a lost reply. The [Rust checks](../../docs/testing.md#cloud-machine-first-open)
 exercise both modes independently of the fork. The ordinary machine acceptance
 script waits for a descriptor first, so it misses this ordering.
 
@@ -40,7 +41,7 @@ events, a temporary Git fixture without a remote, a simulated Docker
 inventory and a child Node process on loopback.
 
 ```sh
-node --test scripts/t3-connect/trial-*.test.mjs
+node --test --test-timeout=5000 scripts/t3-connect/trial-*.test.mjs
 node scripts/t3-connect/browser-trial.mjs --check
 ```
 
@@ -65,13 +66,21 @@ alone cannot establish the provenance of the web and T3 builds.
 
 Also needed are the local Docker Desktop Unix socket, Git, OpenSSL, redis-server,
 Google Chrome in Applications, the manager's locked dependencies, Playwright
-Core 1.64.1 in `work/browser-driver/` and a relay binary from this branch.
+Core 1.64.1 in `work/browser-driver/` and the combined item 7 and 14 relay.
 Install the driver only in this worktree. Leave the four fixture entries,
 existing images and other checkouts alone.
-Once builds are allowed, reuse one fresh target for all Cargo commands.
+
+Set `RELAY` to the directory containing the approved `tunnel-relay` binary,
+or use `$CARGO_TARGET_DIR/debug` in the integrated checkout. Record the
+binary's revision separately from the harness revision. The combined build
+needs the concrete health future and both `t3_connect::environment` debug
+events, `t3-connect: machine mint prepared` and `t3-connect: machine mint verified`.
+The preflight checks the file, so it cannot certify either event. Missing
+events fail the positive readiness check. Once builds are allowed, reuse
+one fresh target for all Cargo commands in the integrated checkout.
 
 ```sh
-# Set TRIAL_INPUTS to the supplied directory before this block.
+# In the integrated checkout with TRIAL_INPUTS set. Skip the build when using RELAY.
 export CARGO_TARGET_DIR="$(mktemp -d /private/tmp/codex-jay-switchyard-browser.XXXXXXXX)"
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
 cargo build --locked -p tunnel-relay --bin tunnel-relay
@@ -101,30 +110,69 @@ node scripts/t3-connect/browser-trial.mjs --run --focus --hold-connector --wait-
 node scripts/t3-connect/browser-trial.mjs --run --wait-for-ready
 ```
 
-On a **combined relay with item 7 only**, repeat the two focused commands
+On the combined relay, repeat the two focused commands
 with `--device-return`. This enables `[public.http_forward] device_return_seconds = 1`
 for that trial. The relay must be at least a second old before Start, and the
 machine must be new. Record the relay age in the negative control too. There
 is no extra wait to age the relay. Run the [four-mode socket checks](../../docs/testing.md#cloud-machine-first-open)
-separately with both forwarding transports.
+separately with both forwarding transports. These cold starts do not exercise
+a previously connected machine returning after departure.
 
 | Steps | What to check |
 | --- | --- |
 | 1–4 | Empty admin, local Docker, invalid and valid limits, synthetic provider rejection and masking after reload |
 | 5 | Change the memory estimate and start `example/app` |
-| 6 | Click Open at the first opportunity. See Connecting then Connected, one POST returning 200, a subsequent device WebSocket and no transient endpoint error. With readiness enabled expect one prepared mint and one verified reply |
+| 6 | Click Open at the first opportunity. See Connecting then Connected, one matching POST returning 200, a frame on the selected device socket and no transient endpoint error. With readiness enabled expect one prepared mint and one verified reply |
 | 7–9 | Wait for setup consent, check the setup user, close, pause, resume, cancel deletion of one unsaved file, then confirm deletion |
 | 10–12 | Observe old settings on an open page and after reload, resave the old size, then check creation is enabled |
 
-Record the step number, time from Start to the Open click, link-list response
-when seen, first POST and response, first device socket attempt and Connected
-(all in ms from Start). A socket attempt alone cannot prove authentication.
-The opt-in debug counters on the dedicated relay count preparation before
-dispatch and verification after a complete reply. A missing reply leaves
-actual issuance unknown. The synthetic host tests count issuance directly.
-Keep only status codes, known failure names, timings and counts. A mutation observer
-also checks text removed within the same frame. No screenshots, traces,
-browser logs, private keys, account grants or raw responses belong in Git.
+## Reading step 6
+
+The [observer](trial-open.mjs) captures trusted Start and Open clicks before
+the page handles them. It matches the machine returned by `POST /v1/machines`
+to its running row in the machine list or changes feed. The selected
+`environmentId` and machine ID must occur together in the app's own link
+list before its first matching POST. An earlier POST for that environment
+invalidates the cold trial. An unrelated response cannot release the held
+connector.
+
+A 200 must name the same environment and endpoint and contain a credential.
+The first WebSocket to that device's exact `/ws` address must follow the
+completed response, receive a server frame and stay open through Connected.
+The harness records frame arrival without inspecting content. It checks for
+transient UI errors even when the message disappears in the same frame.
+
+Times are milliseconds from Start. Compare `postDurationMs` with
+`socketToFrameMs` to separate credential acquisition from socket startup.
+The observer uses browser request timing when available. Otherwise it uses
+Playwright event times and the end of the JSON read for a response.
+`connectedMs` marks observation of Connected on the selected row. The first
+result stays in request order. Observation waits up to 25 seconds for that
+result and up to 30 seconds for Connected.
+`retries` counts subsequent POSTs for the same environment through that
+window. `retryResults` shows the first four. A retry cannot turn the
+first failure into a pass. Exceeding 32 records per collection fails the
+trial. An absence of observed retries says nothing about later activity.
+
+`repliesBeforeSocket` counts matching credential replies completed before the
+first selected socket. Exactly one such reply yields a one-based
+`soleReplyAttempt`. A value of 2 after an initial 502 places the successful
+retry before the socket. Zero or several replies leave the attempt unknown.
+Timing alone cannot establish which credential the client used.
+
+| Redacted outcome | Interpretation |
+| --- | --- |
+| 502 with `endpoint_request_failed` | Inspect `failure` for `tunnel_down`, `origin_unreachable` or another known endpoint failure |
+| 504 with `environment_endpoint_timed_out` | The relay returned the typed endpoint timeout |
+| 504 with `relay_request_deadline_exceeded` | The outer API deadline elapsed |
+| `no_matching_post`, `pending`, `no_response`, `unreadable_response` | The observer could not establish a complete HTTP result. Check selection, ordering and retry counts |
+
+The dedicated relay counts mint preparation and verified replies across the
+run. An unrelated connect makes those counters ambiguous and fails the
+readiness trial. A lost reply leaves issuance unknown. The synthetic host tests count
+issuance directly. Keep only known codes, match flags, timings and counts.
+Never retain identifiers, URLs, tickets, credentials, frame data, screenshots,
+traces or raw responses with the evidence.
 
 ## Isolation and cleanup
 

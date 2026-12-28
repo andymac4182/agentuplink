@@ -1,8 +1,7 @@
 // The pinned fork's web UI. No browser, packages, or network on import.
 import assert from "node:assert/strict";
 
-const ENDPOINT = /^\/v1\/environments\/[^/]+\/connect$/u;
-const deviceName = /^[0-9a-f]{16}--home\.t3-connect\.test$/u;
+import { deviceName, observeOpen } from "./trial-open.mjs";
 
 // Route both HTTP and WebSockets. The resolver setting below also blocks
 // background name lookups outside the fixture domain.
@@ -15,26 +14,6 @@ export function allowed(url, origin, relay, socket = false) {
     && (target.hostname === relay.hostname || deviceName.test(target.hostname));
 }
 
-export function isConnect(request, relay) {
-  const url = new URL(request.url());
-  return request.method() === "POST" && url.origin === relay.origin && ENDPOINT.test(url.pathname);
-}
-
-// Keep only known codes. Never print request headers, URL, body, remote
-// messages, credentials, console content or a browser error's call trace.
-export function outcome(status, error) {
-  const failures = ["tunnel_down", "origin_unreachable", "invalid_response", "timeout"];
-  const reasons = ["endpoint_request_failed", "endpoint_response_invalid", "environment_link_not_found",
-    "managed_endpoint_allocation_not_ready", "managed_endpoint_mismatch"];
-  return {
-    status,
-    ...(failures.includes(error?.endpointFailure) && { failure: error.endpointFailure }),
-    ...(reasons.includes(error?.reason) && { reason: error.reason }),
-    ...(Number.isInteger(error?.endpointStatus) && error.endpointStatus >= 100
-      && error.endpointStatus <= 599 && { upstream: error.endpointStatus }),
-  };
-}
-
 export function verifyOpen({ requests, status, connecting, flashed, connectedMs }) {
   assert.equal(status, 200, "the first connect must succeed");
   assert.equal(requests, 1, "the app must make only one connect request");
@@ -45,7 +24,14 @@ export function verifyOpen({ requests, status, connecting, flashed, connectedMs 
 
 // Validate the negative control before releasing the connector. A different
 // 502 or a missing response would make subsequent recovery inconclusive.
-export function verifyFirst({ relayAgeMs, status, reason, failure }, options) {
+export function verifyFirst(first, options) {
+  const { relayAgeMs, status, reason, failure } = first;
+  assert.equal(first.overflow, false, "the bounded observation overflowed");
+  assert.equal(first.selection, "matched", "missing or ambiguous selection");
+  assert.equal(first.beforeOpen, 0, "the selected environment was contacted before Open");
+  assert.ok(first.linkBeforePost, "no selected link before the first POST");
+  assert.ok(first.openedMs <= first.requestMs, "the connect POST preceded the Open click");
+  assert.notEqual(first.code, "pending", "the first response was still pending at the observation deadline");
   if (options.deviceReturn) {
     assert.ok(relayAgeMs >= 1000, "the relay was still within its startup grace");
   }
@@ -57,39 +43,21 @@ export function verifyFirst({ relayAgeMs, status, reason, failure }, options) {
 }
 
 export function verifyStartup(evidence, options) {
+  verifyFirst(evidence, options);
   verifyOpen(evidence);
-  const { responseMs, socketMs, connectedMs, machine } = evidence;
-  assert.ok(Number.isFinite(socketMs) && responseMs <= socketMs && socketMs <= connectedMs,
-    "expected the device WebSocket after the credential response and before Connected");
+  const { responseMs, socketMs, firstFrameMs, connectedMs, machine } = evidence;
+  assert.equal(evidence.replyMatches, true, "the reply must identify the selected environment and endpoint");
+  assert.ok(evidence.soleReplyAttempt === 1 && Number.isFinite(socketMs) && responseMs <= socketMs && socketMs <= connectedMs,
+    "expected the selected device WebSocket after the credential response and before Connected");
+  assert.ok(!evidence.socketError && !evidence.socketClosed, "the selected WebSocket failed or closed");
+  assert.ok(Number.isFinite(firstFrameMs) && socketMs <= firstFrameMs && firstFrameMs <= connectedMs,
+    "no server frame on the selected WebSocket");
   if (options.waitForReady) {
+    assert.equal(evidence.otherRequests, 0, "other connects make the relay-wide mint counts ambiguous");
     assert.equal(machine.prepared, 1, "expected one prepared mint");
     assert.equal(machine.verified, 1, "expected one verified mint reply");
     if (options.hold) assert.ok(machine.down > 0, "the held machine was never probed offline");
   }
-}
-
-// Capture even a message removed before the next animation frame.
-export function watchOpen() {
-  const flags = { connecting: false, flashed: false };
-  const read = (text) => {
-    if (/Connecting…|Connecting to example\/app/u.test(text)) flags.connecting = true;
-    if (text.includes("Relay could not reach the environment endpoint")) flags.flashed = true;
-  };
-  const observer = new MutationObserver((records) => {
-    for (const record of records) {
-      if (record.type === "characterData") {
-        read(record.oldValue ?? "");
-        read(record.target.textContent ?? "");
-      } else {
-        for (const node of [...record.addedNodes, ...record.removedNodes]) read(node.textContent ?? "");
-      }
-    }
-  });
-  observer.observe(document.body, { subtree: true, childList: true, characterData: true, characterDataOldValue: true });
-  return () => {
-    observer.disconnect();
-    return flags;
-  };
 }
 
 const button = (root, name) => root.getByRole("button", { name, exact: true });
@@ -155,7 +123,7 @@ async function configure(page, { image, clientId, privateKey }) {
   }
 }
 
-async function startAndOpen(page, relay, { afterFirst, counters, relayStarted, options }, sockets) {
+async function startAndOpen(page, relay, { afterFirst, counters, relayStarted, options }) {
   step(5, "start synthetic machine");
   const dialog = page.getByRole("dialog");
   await button(page, "New machine").click();
@@ -169,83 +137,38 @@ async function startAndOpen(page, relay, { afterFirst, counters, relayStarted, o
   const controls = actions.locator("..");
   const trace = await observeOpen(page, relay);
   const relayAgeMs = Math.floor(performance.now() - relayStarted);
-  await button(dialog, "Start machine").click();
-  // The locator waits only for the real control. Do not visit /status or
-  // preflight the endpoint on behalf of the app before clicking.
-  await button(controls, "Open").click({ timeout: 75_000 });
-  const openedMs = trace.elapsed();
-  step(6, "Open after " + openedMs + " ms");
-  const first = { ...await trace.firstAnswer(), relayAgeMs };
-  console.log("first connect", JSON.stringify({ openedMs, ...first }));
-  verifyFirst(first, options);
-  if (options.hold && !options.waitForReady) {
-    console.log("step 6  expected tunnel_down control, releasing connector");
-    afterFirst();
-  }
-  // Keep observing after a 502. A supervisor retry may make the page look
-  // healthy again, but it cannot change the first result or pass this check.
-  let connectedMs = null;
-  if (first.status !== 0) {
+  let connected = false;
+  let evidence;
+  try {
+    await button(dialog, "Start machine").click();
+    // Wait only for the real control, with the observer already installed.
+    // Never visit the endpoint or poll for a link on the app's behalf.
+    await button(controls, "Open").click({ timeout: 75_000 });
+    const first = { ...await trace.firstAnswer(), relayAgeMs };
+    console.log("first connect", JSON.stringify(first));
+    verifyFirst(first, options);
+    if (options.hold && !options.waitForReady) {
+      step(6, "expected tunnel_down control, releasing connector");
+      afterFirst();
+    }
+    // A supervisor can retry even after an uncertain mint. Keep observing
+    // through Connected or the bounded UI wait, without driving a retry.
     try {
       await text(controls, "Connected").waitFor({ timeout: 30_000 });
-      connectedMs = trace.elapsed();
+      connected = true;
     } catch (error) {
       if (error.name !== "TimeoutError") throw error;
     }
+  } finally {
+    const final = await trace.stop();
+    evidence = {
+      ...final, relayAgeMs, connectedMs: connected ? final.observedMs : null,
+      ...(options.waitForReady && { machine: counters() }),
+    };
+    console.log("step 6", JSON.stringify(evidence));
   }
-  const evidence = {
-    ...first, ...await trace.stop(), connectedMs,
-    socketMs: sockets.count ? trace.elapsed(sockets.firstAt) : null, sockets: sockets.count,
-    ...(options.waitForReady && { machine: counters() }),
-  };
-  console.log("step 6", JSON.stringify(evidence));
   verifyStartup(evidence, options);
   return actions;
-}
-
-export async function observeOpen(page, relay) {
-  const first = Promise.withResolvers();
-  let requests = 0;
-  const stopWatching = await page.evaluateHandle(watchOpen);
-  const began = performance.now();
-  const elapsed = (at = performance.now()) => Math.round(at - began);
-  let linkedMs;
-  let requestMs;
-  // Observe the app's own link check. No extra HTTP requests, including in
-  // the interval between the link becoming visible and the first POST.
-  const onList = async (response) => {
-    const url = new URL(response.url());
-    if (linkedMs !== undefined || url.origin !== relay.origin || url.pathname !== "/v1/environments"
-        || response.request().method() !== "GET" || !response.ok()) return;
-    const seen = elapsed();
-    const list = await response.json().catch(() => null);
-    if (list?.environments?.some((env) => env.cloudMachineId)) linkedMs ??= seen;
-  };
-  const onRequest = (request) => {
-    if (!isConnect(request, relay) || ++requests !== 1) return;
-    requestMs = elapsed();
-    first.resolve(request.response().then((response) => ({ response, responseMs: elapsed() }), () => null));
-  };
-  page.on("request", onRequest);
-  page.on("response", onList);
-  return {
-    elapsed,
-    async firstAnswer() {
-      const deadline = Promise.withResolvers();
-      const timeout = setTimeout(() => deadline.resolve(null), 25_000);
-      const answer = await Promise.race([first.promise, deadline.promise]).finally(() => clearTimeout(timeout));
-      const { response, responseMs = elapsed() } = answer ?? {};
-      const error = response && !response.ok() ? await response.json().catch(() => null) : null;
-      return { linkedMs, requestMs, responseMs, ...outcome(response?.status() ?? 0, error) };
-    },
-    async stop() {
-      const flags = await stopWatching.evaluate((stop) => stop());
-      page.off("request", onRequest);
-      page.off("response", onList);
-      await stopWatching.dispose();
-      return { requests, ...flags };
-    },
-  };
 }
 
 async function lifecycle(page, actions, { checkMachine, oldSettings }) {
@@ -337,13 +260,8 @@ export async function exercise(fixture) {
     blocked++;
     return route.abort();
   });
-  const sockets = { count: 0, firstAt: null };
   await context.routeWebSocket("**/*", (route) => {
     if (allowed(route.url(), origin, relay, true)) {
-      if (deviceName.test(new URL(route.url()).hostname)) {
-        sockets.firstAt ??= performance.now();
-        sockets.count++;
-      }
       return route.connectToServer();
     }
     blocked++;
@@ -360,7 +278,7 @@ export async function exercise(fixture) {
   try {
     await page.goto(origin + "/settings/connections");
     if (!options.focus) await configure(page, fixture);
-    const actions = await startAndOpen(page, relay, fixture, sockets);
+    const actions = await startAndOpen(page, relay, fixture);
     if (!options.focus) await lifecycle(page, actions, fixture);
   } finally {
     console.log("browser", JSON.stringify({ blocked, errors }));
