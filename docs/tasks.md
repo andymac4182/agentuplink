@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T11:01:25+10:00
+Last updated: 2026-12-28T11:07:49+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5866,3 +5866,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T10:54:00+10:00 | M7-C269 | queued decision guarded, awaiting tests | The actor rechecks the current signed targets, the route proofs and their generation, exact load samples, local readiness, age and cancellation before each idle release. The new `even_out_rechecks_a_queued_release_after_withdrawal` keeps the response channel open and tests withdrawal, recovery with the same count and timestamp, expiry and a fresh control. Formatting and whitespace checks only. [Joined runtime validation](testing.md#joined-relay-checks) remains open. |
 | 2026-12-28T10:55:14+10:00 | M7-C269 | partial peer update bounded, awaiting tests | codex-heron found that a healthy peer's new count could raise the group average before the other answers arrived. Clamp the remaining allowance to that smaller surplus. Only a complete refresh can increase it. Added `a_partial_refresh_can_only_reduce_the_remaining_budget`. Rerun the [joined checks](testing.md#joined-relay-checks) and live distribution controls. |
 | 2026-12-28T11:01:25+10:00 | M7-C261 through M7-C269 | joined Redis drain corrections, verification pending | codex-heron joined `d7223d51` on `4b96362f` and retained both tracker histories. The Redis driver matches main. The coordinator's focused run targets the earlier revision. Repeat the [joined checks](testing.md#joined-relay-checks) on the combined tree after sidecar review. |
+| 2026-12-28T11:07:49+10:00 | M7-C261, M7-C262 | publication evidence joined, awaiting tests | codex-heron applied codex-osprey's isolated `08341a50` as `cf475ab5`. The membership store matches the source exactly. An interrupted first digest link now needs a durable record matching the file identity and temporary name. Repeat both store modes and the rolling control on the joined revision. |
+| 2026-12-28T11:07:49+10:00 | M7-C269 | current count stop corrected, awaiting tests | codex-heron confirmed that two departures from [100, 81] could leave seven releases queued at [98, 81]. With the observed peer count the actor may release one at 100 and none at 99 or 98. The integer boundary was checked independently for 16,384 combinations. The Rust regression and joined acceptance remain pending with the coordinator. |

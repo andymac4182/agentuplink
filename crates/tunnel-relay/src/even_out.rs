@@ -80,6 +80,12 @@ pub(crate) fn usable((load, at): LoadSample, now: Instant) -> bool {
 /// The actor calls this immediately before releasing each idle exit.
 pub(crate) type ReleaseCheck = Box<dyn Fn() -> bool + Send + Sync>;
 
+/// Limit a queued decision using the actor's live count, including exits
+/// that have disconnected on their own since the last poll.
+pub(crate) fn release_count(held: usize, most: usize, keep: usize) -> usize {
+    most.min(held.saturating_sub(keep))
+}
+
 /// Each count belongs to one route in this exact signed target set.
 #[derive(Default)]
 pub(crate) struct PeerLoads {
@@ -182,8 +188,8 @@ impl EvenOut {
     fn surplus(&self, heard: &[LoadSample]) -> u32 {
         let held = u64::from(self.held);
         let relays = heard.len() as u64 + 1;
-        let all = held + heard.iter().map(|(it, _)| u64::from(it.held)).sum::<u64>();
-        let surplus = u32::try_from(held.saturating_sub(all.div_ceil(relays))).unwrap_or(0);
+        let others = heard.iter().map(|(it, _)| u64::from(it.held)).sum::<u64>();
+        let all = held + others;
         // More than a quarter above it to begin, a tenth to go on.
         let (over, whole) = if self.round.is_some() {
             (11, 10)
@@ -193,7 +199,13 @@ impl EvenOut {
         if held * relays * whole <= all * over {
             return 0;
         }
-        surplus
+        // With the same peer observations, a live count h may continue
+        // only if 10 * relays * h > 11 * (others + h). Stop at the first
+        // integer at or below that boundary, even within one actor batch.
+        // We heard at least one other relay, so the divisor is positive.
+        let stop = 11 * others / (10 * relays - 11);
+        let keep = stop.max(all.div_ceil(relays));
+        u32::try_from(held.saturating_sub(keep)).unwrap_or(0)
     }
 
     fn next_budget(&mut self, now: Instant, surplus: u32) -> u32 {
@@ -353,6 +365,31 @@ mod tests {
         assert_eq!(even.may_go(later, true, &peers(later, 0)), 0);
         let fresh = [Some((load(100), later)), Some((load(0), later))];
         assert_eq!(even.may_go(later + SECOND, true, &fresh), 10);
+    }
+
+    #[test]
+    fn the_actor_stops_at_110_percent_with_the_current_local_count() {
+        let start = Instant::now();
+        let now = start + SETTLED;
+        let mut even = EvenOut::new(10);
+        even.went(110, 0);
+        assert_eq!(even.may_go(start, true, &[]), 0);
+        assert_eq!(even.may_go(now, true, &[Some((load(0), now))]), 10);
+        even.went(100, 10);
+
+        // The round continues at [100, 81]. At [99, 81] this relay is
+        // exactly 110% of the live average, even though the old mean was 90.5.
+        let later = now + SECOND;
+        let peer = Some((load(81), later));
+        let most = even.may_go(later, true, &[peer]) as usize;
+        assert_eq!(most, 1);
+        let keep = even.keep();
+        assert_eq!(keep, 99);
+        assert_eq!(release_count(100, most, keep), 1);
+        assert_eq!(release_count(99, most, keep), 0);
+        assert_eq!(release_count(98, most, keep), 0);
+        even.went(98, 0);
+        assert_eq!(even.may_go(later + SECOND, true, &[peer]), 0);
     }
 
     #[test]

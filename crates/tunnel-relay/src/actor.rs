@@ -8906,7 +8906,7 @@ impl RelayActor {
                 // Drops and new registrations can race the last count. Never
                 // shed below the calculated share or act on an expired tick.
                 if !response.is_closed() {
-                    let most = most.min(self.sessions.len().saturating_sub(keep));
+                    let most = crate::even_out::release_count(self.sessions.len(), most, keep);
                     let valid = || !response.is_closed() && check();
                     let gone = self.let_some_go(most, valid).await;
                     let _ = response.send((self.sessions.len(), gone));

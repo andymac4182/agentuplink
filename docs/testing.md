@@ -117,12 +117,14 @@ member and sticky placement before closing M7-C269.
 ### Joined relay checks
 
 Run the focused tests first, including the active forwarded read beside
-an idle exit, changed peer counts, a failure and recovery between ticks,
+an idle exit, changed peer counts, a queued release at and below 110% of
+the live average, a failure and recovery between ticks,
 a withdrawal before a queued release, real HTTP/3 observation, late owner
 release, token checks and the shared wait budget. Exercise both
 store modes, including default rejection of an equal-version restart and
-the opt-in immediate reopen, interrupted first link, sidecar repair and
-retirement cases.
+the opt-in immediate reopen, interrupted first link with a matching
+publication record, unwitnessed UUID aliases, mismatched records,
+sidecar repair and retirement cases.
 
 ```sh
 cargo fmt --all -- --check
