@@ -123,6 +123,7 @@ def regressions(checks_counts, bounded_scan):
         test = "scan_boundary_counts_refusals_and_the_first_item"
         for before, after in [
             ("let mut examined = 1;", "let mut examined = 2;"),
+            ("let mut examined = 1;", "let mut examined = if batch.is_empty() { 2 } else { 1 };"),
             ("while examined < QUEUE", "while examined <= QUEUE"),
             ("examined += 1;", "examined = batch.len() + 1;"),
         ]:
@@ -237,10 +238,14 @@ def audit(runner, original, checks_counts, bounded_scan):
         runner.check(sum(f'"{label}"' in a for a in assertions) == 1,
                      f"Missing or ambiguous assertion in {name}: {label}")
     tests = (HERE / "rust/tests.rs").read_text()
+    # The negative runner checks for "failed: <reason>". A custom assert!
+    # panic prints only its message, so require the assert_eq! form here.
+    equalities = re.findall(r"\bassert_eq!\((.*?)\);", tests, re.S)
     runner.check(original.count("const QUEUE: usize = 256;") == 1, "Missing or changed scan limit")
     for before, after, test, reason in regressions(checks_counts, bounded_scan):
         runner.check(original.count(before) == 1 and before != after
-                     and tests.count(f"#[test]\nfn {test}()") == 1 and f'"{reason}"' in tests,
+                     and tests.count(f"#[test]\nfn {test}()") == 1
+                     and sum(f'"{reason}"' in a for a in equalities) == 1,
                      f"Missing regression control for {test}: {reason}")
     runner.check("impl ConnectionLike for BatchedConnection {" in original
                  and original.count("batches.ask(self.deadline, work).await") == 2,
@@ -343,6 +348,28 @@ def kani(work, crate, runner, original, selected, negative):
           f"and detected {controls} deliberate mutations", flush=True)
 
 
+def comparison_table(crate, name, cases):
+    """Accept only the numeric Rust observations used by this comparison."""
+    table = json.loads((crate / f"{name}.json").read_text())
+    measured = name == "scan"
+    max_tag = 1 if measured else 2
+    if not isinstance(table, list) or len(table) != cases:
+        raise SystemExit(f"Incomplete Rust {name} table")
+    for rounds in table:
+        if not isinstance(rounds, list) or not 1 <= len(rounds) <= (2 if measured else 3):
+            raise SystemExit(f"Invalid Rust {name} rounds")
+        for row in rounds:
+            if not isinstance(row, list) or len(row) > 3 or any(type(n) is not int for n in row):
+                raise SystemExit(f"Invalid Rust {name} row")
+            if measured:
+                if not row or row[0] not in (1, 256, 257):
+                    raise SystemExit("Invalid Rust scan consumption")
+                row = row[1:]
+            if any(n < 0 or n > max_tag for n in row):
+                raise SystemExit(f"Invalid Rust {name} tag")
+    return json.dumps(table)
+
+
 def lean(work, crate, negative, bounded_scan):
     audit = script(work, "verify-lean")
     audit.SOURCES = shutil.copytree(HERE / "lean", crate / "lean")
@@ -371,10 +398,8 @@ def lean(work, crate, negative, bounded_scan):
     ]
     if (crate / "groups.json").is_file():
         template = (HERE / "Comparison.lean.in").read_text()
-        for name, rows in [("groups", 216), ("scan", 3)]:
-            trace = (crate / f"{name}.json").read_text()
-            if not re.fullmatch(r"[012 ,\[\]]+", trace) or len(json.loads(trace)) != rows:
-                raise SystemExit(f"Incomplete or invalid Rust {name} table")
+        for name, rows in [("groups", 216), ("scan", 4)]:
+            trace = comparison_table(crate, name, rows)
             marker = f"__RUST_{name.upper()}__"
             if template.count(marker) != 1:
                 raise SystemExit(f"Missing or duplicate {marker}")
@@ -389,6 +414,8 @@ def lean(work, crate, negative, bounded_scan):
         audit.CONTROLS.append(("Comparison", ") 64 ", ") 1 ", "tactic 'rfl' failed"))
         if bounded_scan:
             audit.CONTROLS.append(("Comparison", "256 none", "257 none", "tactic 'rfl' failed"))
+            audit.CONTROLS.append(("Comparison", "256 none", "(if x.live then 256 else 255) none",
+                                   "tactic 'rfl' failed"))
     saved = sys.argv
     try:
         sys.argv = [audit.__file__, str(work / "tools")] + (["--negative"] if negative else [])

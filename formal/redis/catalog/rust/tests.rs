@@ -259,7 +259,7 @@ fn scan_boundary_counts_refusals_and_the_first_item() {
     CLOCK.set(1);
     assert_eq!(QUEUE, 256);
     let mut table = Vec::new();
-    for (live, skipped) in [(true, 254), (true, 255), (false, 255)] {
+    for (live, skipped) in [(true, 254), (true, 255), (false, 254), (false, 255)] {
         let mut first = one(0);
         first.reply.closed = !live;
         let mut items = vec![first];
@@ -278,21 +278,33 @@ fn scan_boundary_counts_refusals_and_the_first_item() {
         let mut left = None;
         let mut rounds = Vec::new();
         while let Some(first) = ready(next(&mut left, &mut q)) {
+            // Only short singles are present. Measure actual consumption
+            // from the queue independently of the production counter.
+            let available = 1 + q.0.len();
             let group = gather(first, &mut left, &mut q);
-            rounds.push(group.iter().map(tag).collect::<Vec<_>>());
+            assert!(left.is_none());
+            let mut round = vec![available - q.0.len()];
+            round.extend(group.iter().map(|item| usize::from(tag(item))));
+            rounds.push(round);
         }
         table.push(rounds);
     }
     let expected = if BOUNDED_SCAN {
         vec![
-            vec![vec![0, 1]],
-            vec![vec![0], vec![1]],
-            vec![vec![], vec![1]],
+            vec![vec![256, 0, 1]],
+            vec![vec![256, 0], vec![1, 1]],
+            vec![vec![256, 1]],
+            vec![vec![256], vec![1, 1]],
         ]
     } else {
-        vec![vec![vec![0, 1]], vec![vec![0, 1]], vec![vec![1]]]
+        vec![
+            vec![vec![256, 0, 1]],
+            vec![vec![257, 0, 1]],
+            vec![vec![256, 1]],
+            vec![vec![257, 1]],
+        ]
     };
-    assert!(table == expected, "candidate scan boundary");
+    assert_eq!(table, expected, "candidate scan boundary");
     let trace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scan.json");
     std::fs::write(trace, format!("{table:?}")).unwrap();
 }
