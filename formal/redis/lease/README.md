@@ -88,6 +88,13 @@ Impossible input events generally leave the state unchanged.
 | `line.rs` 75–89 and 118–205, `connect.rs` 176–210 | [Line](Line.lean) checks the busy flag and ordered command/reply pairs. [Idle](Idle.lean) tracks original and received flags in a newest-first deque, including factory checks, return, eviction and the quiet probe. |
 | `inbox.rs` 18–41 and 59–123 | [Guard](Guard.lean) checks permit acquisition, weak upgrade, publication, close, stopping at the first pending poll, handoff and final release. [Link](Link.lean) matches both open inboxes to the ticket models and admits arbitrary close races. |
 
+The corresponding Rust tests in `lease/schedules.rs` include
+`parked_owner_bounds_cancelled_acquisitions`,
+`a_full_pool_has_room_for_every_clean_and_discarded_return`,
+`a_late_clean_return_closes_while_another_lease_is_still_live` and
+`the_last_active_return_releases_both_late_connections`. In `inbox.rs`,
+`drop_stops_at_the_first_pending_publication` exercises the drain boundary.
+
 ## What the bounds mean
 
 Let `W` be configured waiting, `M > 0` be Tokio's maximum, `B` be
@@ -168,18 +175,27 @@ claimed here.
    both messages, even if the first publisher temporarily hid a later
    entry. A different live lease need never drop (`lateWithHeld`).
 
-The driver records the following earlier Rust regressions in
+The Rust cases are under `src/lease/schedules/`. The driver records these regressions in
 `git show 95915fec:docs/testing.md` under “Redis lease lifecycle correspondence”.
 The Lean schedules isolate the affected decisions. Earlier snapshots are
 historical controls.
 
 | Earlier driver | Schedule and corrected outcome |
 | --- | --- |
-| `a83fe18a` | In a one-connection pool, send `MULTI`, `DISCARD extra`, `UNWATCH` and receive `+OK`, `-ERR`, `+QUEUED`. The last predicted end masked the failed discard and allowed reuse. At `988dcc82`, the line remains in `Multi`. Drop closes it and the next checkout uses generation 2 (`oldAndOrdered`, `transactions.rs`). |
-| `988dcc82` | Hold the only lease. Leave A and B unpolled, due at 10 and 20. Return at 10 or 11. A could take it and block B. Separately assign to A at 9 and poll at 10 for a late success. At `86ce8c55` the owner skips A at equality and a late receipt returns once (`unpolledHead`, `lateReceipt`, `deadlines.rs`). |
+| `a83fe18a` | In a one-connection pool, send `MULTI`, `DISCARD extra`, `UNWATCH` and receive `+OK`, `-ERR wrong arguments`, `+QUEUED`. The last predicted end masked the failed discard and allowed reuse. At `988dcc82`, the line remains in `Multi`. Drop closes it and the next checkout uses generation 2 (`oldAndOrdered`, `transactions.rs`). |
+| `988dcc82` | Hold the only lease. Poll A and B once, due at 1 s and 2 s. Poll the owner. Advance to 1 s or 1 s + 1 ns. Return the lease and poll only the owner. A could take it and block B. Separately assign before advancing the clock and first observe the ready answer at 1 s for a late success. At `86ce8c55` the owner skips A at equality and a late receipt returns once (`deadlines.rs`). The model uses synthetic ticks 9, 10 and 11 around cutoff 10 (`unpolledHead`, `lateReceipt`). |
 | `86ce8c55` | Fill two slots with cancelled requests. A then B observe a free turn. A resumes out of budget, finds the mailbox full and takes the turn. Free one slot. B uses its stale observation and sends. Free the second slot and A sends. B gets the first reply. At `95915fec` A holds the only path to publication (`oldProbe`, `fifo.rs`). The serial out-of-budget schedule already passed before this fix. |
 
 ## Evidence and remaining checks
+
+At `2026-12-28T12:53:58+10:00` the four-snapshot command above passed at
+proof commit `61d2b5946a702fd34a74e0cd48c07036a1ae51ba` on macOS 27.0 arm64
+with Python 3.14.5 and the pinned Lean release. All 153 named theorems
+across 12 modules (including 36 deterministic schedules) and 26 original
+observations had no axiom dependencies. All 26 mutations were rejected
+at the expected theorem with the changed result independently checked.
+The local setup used about 1.9 GiB including the archive. No Rust build,
+live Redis test or hosted CI run is part of this evidence.
 
 The negative suite works on temporary copies. Each original observation
 must reduce to its expected value. Each changed rule must independently
@@ -195,9 +211,12 @@ It relies on representable Rust counters, correct command tagging and
 decoding, single ownership, Tokio channel and semaphore semantics, Arc
 and Weak lifetimes and destruction of the saved receiver draining queued
 values. The channel correspondence covers counts at operation boundaries.
-The guard model separately allows preemption inside an operation. These
-are hand-written projections, without a Rust refinement proof, memory
-model, executor liveness proof or claim about server-side effects.
+The guard model separately allows preemption inside an operation.
+Waiting permits arbitrary collection order for the capacity proof. Order
+allows arbitrary removal for the FIFO proof. Service joins reachable
+order and pool states at a single owner decision. These are hand-written
+projections, without a Rust refinement proof, memory model, executor
+liveness proof or claim about server-side effects.
 
 The open question is whether the public `waiting` documentation at
 `lease.rs` 41–43 intends an aggregate limit. First reproduce

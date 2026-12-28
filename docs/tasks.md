@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T12:50:57+10:00
+Last updated: 2026-12-28T12:53:58+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1875,7 +1875,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | AU-REDIS-DRIVER-08 | [x] Bound inbox cleanup on shared cancellation and lease owner shutdown. | verified local | codex-kookaburra | [Inbox checks](testing.md#redis-inbox-cancellation-and-shutdown). Queued replies carry no sender. Lost parcels wake the caller with the dispatch result preserved. Lease shutdown releases ready waiters and hands late arrivals to the last active sender. | 2026-12-28T11:14:34+10:00 |
 | AU-REDIS-DRIVER-09 | [x] Bound physical lease acquisition work when callers cancel or expire. | verified local | codex-kookaburra | [Lease checks](testing.md#redis-lease-lifetime-checks). One slot held one message after 1,024 cancellations. Replacements observe FIFO order and one deadline for space and connection. Owner loss wakes every waiter. | 2026-12-28T11:51:36+10:00 |
 | AU-REDIS-DRIVER-10 | [x] Collect a clean lease returned across owner shutdown while another lease remains live. | verified local | codex-kookaburra | [Lease checks](testing.md#redis-lease-lifetime-checks). A late return closed immediately while a second lease still completed a PING. Both return orders preserved full pool capacity and discarded an interrupted connection. | 2026-12-28T11:57:20+10:00 |
-| AU-REDIS-LEASE-01 | [ ] Prove the Redis connection pool’s waiting, order, return and shutdown bounds in Lean. | implemented awaiting verification | codex-grebe | [Lean scope and command](../formal/redis/lease/README.md) through driver `95915fec`. Rerun the complete proof and mutation suite at the committed revision. | — |
+| AU-REDIS-LEASE-01 | [x] Prove the Redis connection pool’s waiting, order, return and shutdown bounds in Lean. | verified local | codex-grebe | [Proof, source map and limits](../formal/redis/lease/README.md) at `61d2b594` against driver `95915fec`. The mailbox cap excludes the owner’s line. | 2026-12-28T12:53:58+10:00 |
 
 On macOS arm64 at `f85eba7e`, Rust 1.100.1 and Node 26.15.1, 14 focused Rust tests and 21 AI SDK tests passed.
 Workspace formatting and strict all-targets Clippy for the eight named crates passed.
@@ -5848,3 +5848,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T11:57:20+10:00 | AU-REDIS-DRIVER-10 | first completion | An unguarded Tokio permit reproduced retention until the second lease dropped. [Client tree `02d1e52f8db3`](testing.md#redis-lease-lifetime-checks) released ready and late returns, including two active publishers alongside a held lease. On macOS 27.0 arm64 with Rust 1.100.1, formatting, library check, strict client Clippy, 17 focused checks and all 103 selected offline tests passed. No live or ignored tests. |
 | 2026-12-28T11:59:49+10:00 | AU-REDIS-LEASE-01 | new scope | Check the lease pool at `a83fe18a` with standalone Lean proofs, deterministic schedules and mutation controls. Separate logical admission, physical capacity, FIFO, clean returns and last-publisher cleanup. |
 | 2026-12-28T12:29:09+10:00 | AU-REDIS-LEASE-01 | new scope | Track the driver from `a83fe18a` through the transaction, deadline and FIFO corrections at `988dcc82`, `86ce8c55` and `95915fec`. Keep earlier counterexamples separate. |
+| 2026-12-28T12:53:58+10:00 | AU-REDIS-LEASE-01 | first completion | [Lean 4.22.0 command and evidence](../formal/redis/lease/README.md#evidence-and-remaining-checks) at `61d2b594` through client tree `c84599241562`. All 153 theorems (36 schedules) and 26 original observations were axiom-free. All 26 mutations failed as intended. Local model and manual Rust map only. |
