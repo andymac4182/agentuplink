@@ -1870,22 +1870,31 @@ mod tests {
             }
         }
 
+        fn checkout(
+            &self,
+            pool: &mut super::super::PeerPool,
+            destination: &PeerDestination,
+            spread: bool,
+        ) -> Result<super::super::Checkout, PeerTransportError> {
+            let (reply, mut answer) = tokio::sync::oneshot::channel();
+            pool.handle(super::super::PoolCommand::Checkout {
+                destination: destination.clone(),
+                spread,
+                pins: self.pins.snapshot(),
+                local_identity: None,
+                reply,
+            });
+            answer.try_recv().unwrap()
+        }
+
         fn granted_successor(
             &self,
             pool: &mut super::super::PeerPool,
             destination: &PeerDestination,
         ) -> super::super::DialTurn {
-            use super::super::{Checkout, PoolCommand};
-
-            let (reply, mut answer) = tokio::sync::oneshot::channel();
-            pool.handle(PoolCommand::Checkout {
-                destination: destination.clone(),
-                spread: false,
-                pins: self.pins.snapshot(),
-                local_identity: None,
-                reply,
-            });
-            let Ok(Checkout::Dial { turn, .. }) = answer.try_recv().unwrap() else {
+            let Ok(super::super::Checkout::Dial { turn, .. }) =
+                self.checkout(pool, destination, false)
+            else {
                 panic!("expected successor dial");
             };
             turn
@@ -1932,26 +1941,175 @@ mod tests {
         }
     }
 
-    /// No idle notification is available for a link opened before the
-    /// companion was attached. Then cancel after the dial takes its permit
-    /// and check that a retry uses that exact permit, once.
-    #[tokio::test(start_paused = true)]
-    async fn cancelled_turn_can_retry_its_shared_successor_permit() {
-        use super::super::{PeerPool, PeerPoolShared, PoolCommand, RotationBudget, choice};
-        use tokio::sync::{Semaphore, mpsc};
+    fn automatic_pool(limits: &PeerTransportLimits) -> super::super::PeerPool {
+        use super::super::{PeerPool, PeerPoolShared, RotationBudget, choice};
+        use tokio::sync::Semaphore;
 
-        let limits = PeerTransportLimits::default().spreading_over(16);
-        let permits = Arc::new(Semaphore::new(16));
         let rotation: RotationBudget = Arc::default();
         rotation.get_or_init(|| Arc::new(Semaphore::new(limits.rotation_budget_size())));
-        let mut pool = PeerPool::new(
+        PeerPool::new(
             limits.clone(),
             CancellationToken::new(),
             &PeerPoolShared::new(),
-            permits.clone(),
+            Arc::new(Semaphore::new(limits.max_connections)),
             rotation,
-            choice::Choices::new(&[choice::Dialer::Quic], &limits),
-        );
+            choice::Choices::new(&[choice::Dialer::Quic], limits),
+        )
+    }
+
+    /// A TCP driver can exit without cancelling the pin watcher. Enable
+    /// automatic mode between its first idle sample and the driver exit.
+    #[tokio::test(start_paused = true)]
+    async fn only_automatic_pools_wake_when_a_tcp_driver_exits() {
+        use super::super::{PeerLink, tests::idle_eviction_fixture};
+        use tokio::{sync::Semaphore, time::timeout};
+
+        for automatic in [false, true] {
+            let (identity, pins) = peer();
+            let link = TcpLink::new(Heard::new(), None);
+            let ended = link.ended.clone();
+            let cancel = CancellationToken::new();
+            let idle = idle_eviction_fixture(Duration::from_secs(60));
+            let rotation = idle.rotation_budget.clone();
+            let reap = idle.reap.clone();
+            let watcher = spawn_pin_watcher(
+                &identity,
+                &pins,
+                &PeerLink::Tcp(link),
+                cancel.clone(),
+                Some(idle),
+                None,
+                LastLook::default(),
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if automatic {
+                rotation.get_or_init(|| Arc::new(Semaphore::new(1)));
+            }
+            ended.cancel();
+            let signalled = timeout(Duration::from_millis(10), reap.notified()).await;
+            assert_eq!(signalled.is_ok(), automatic);
+            if !automatic {
+                assert!(!watcher.is_finished());
+            }
+            cancel.cancel();
+            timeout(Duration::from_secs(1), watcher)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn automatic_reaping_preserves_the_companion_shutdown_join() {
+        use super::super::PoolCommand;
+        use tokio::sync::{mpsc, oneshot};
+
+        let mut pool = automatic_pool(&PeerTransportLimits::default().spreading_over(16));
+        let (stream, _other) = tokio::io::duplex(4096);
+        let (sender, _driver) = h2::client::handshake(stream).await.unwrap();
+        let (joins, _requests) = mpsc::channel(1);
+        let fixture = TestLinks::new(sender, joins);
+        let primary = PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test");
+        fixture.fill(&mut pool, &primary, 3);
+        // A link ended while the pool was still operating in fixed mode.
+        pool.connections[&primary].cancel.cancel();
+        pool.handle(PoolCommand::EnableReaping);
+        assert_eq!(pool.dials.len(), 2);
+        assert_eq!(pool.permits.available_permits(), 14);
+
+        // The parent cancelled the whole subtree. A watcher's wake-up can
+        // precede the queued shutdown command, but both joins must survive.
+        pool.cancel.cancel();
+        for connection in pool.connections.values() {
+            connection.cancel.cancel();
+        }
+        pool.reap_ended_connections();
+        let (reply, mut joining) = oneshot::channel();
+        pool.handle(PoolCommand::BeginShutdown { reply });
+        assert_eq!(joining.try_recv().unwrap().len(), 2);
+    }
+
+    /// Only primaries remain indexed, so both attempts go through the
+    /// single-link fast path. The reserved link is deliberately not link 1.
+    #[tokio::test(start_paused = true)]
+    async fn reserved_secondary_wins_at_the_fresh_link_limit_on_the_fast_path() {
+        use super::super::Checkout;
+        use tokio::sync::mpsc;
+
+        let limits = PeerTransportLimits {
+            max_streams_per_connection: 2,
+            max_destinations: 16,
+            ..PeerTransportLimits::default()
+        }
+        .spreading_over(16);
+        let mut pool = automatic_pool(&limits);
+        let (stream, _other) = tokio::io::duplex(4096);
+        let (sender, _driver) = h2::client::handshake(stream).await.unwrap();
+        let (joins, _requests) = mpsc::channel(1);
+        let fixture = TestLinks::new(sender, joins);
+        let peer = |port: u16| PeerDestination::new(([127, 0, 0, 1], port).into(), "peer.test");
+        for port in 1..=13 {
+            fixture.fill(&mut pool, &peer(port), 1);
+        }
+        let primary = peer(1);
+        let first = pool.connections[&primary].clone();
+        let _primary_stream = first.stream_permits.try_acquire().unwrap();
+        let link = primary.clone().on_link(7);
+        let permit = pool.permits.clone().try_acquire_owned().unwrap();
+        let old = fixture.connection(&limits, link.clone(), 0, permit.into());
+        let _old_stream = old.stream_permits.try_acquire().unwrap();
+        assert!(pool.begin_drain(&old, false));
+        assert!(pool.dials.secondary.is_empty());
+        let Ok(Checkout::Dial {
+            destination, turn, ..
+        }) = fixture.checkout(&mut pool, &primary, true)
+        else {
+            panic!("expected the secondary grant");
+        };
+        assert_eq!(destination, link);
+        let reserved = Arc::downgrade(turn.capacity.reserved.as_ref().unwrap());
+        drop(turn);
+        let (key, outcome) = tokio::time::timeout(Duration::from_secs(1), pool.turn_ended())
+            .await
+            .unwrap();
+        assert!(outcome.is_none());
+        pool.finish_turn(key, outcome);
+
+        let other = peer(14);
+        fixture.fill(&mut pool, &other, 1);
+        let newcomer = pool.connections[&other].clone();
+        let _new_stream = newcomer.stream_permits.try_acquire().unwrap();
+        assert!(pool.dials.secondary.is_empty());
+        assert_eq!(pool.dials.len(), 14);
+        assert_eq!(pool.permits.available_permits(), 0);
+        assert!(matches!(
+            fixture.checkout(&mut pool, &other, true),
+            Err(PeerTransportError::Capacity)
+        ));
+        let Ok(Checkout::Dial {
+            destination, turn, ..
+        }) = fixture.checkout(&mut pool, &primary, true)
+        else {
+            panic!("the reserved retry must bypass the fresh-link quota");
+        };
+        assert_eq!(destination, link);
+        assert!(Arc::ptr_eq(
+            &reserved.upgrade().unwrap(),
+            turn.capacity.reserved.as_ref().unwrap()
+        ));
+        pool.cancel.cancel();
+    }
+
+    /// A closure may race its notification. Cancel after the dial takes
+    /// its permit and check that a retry uses that exact permit, once.
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_turn_can_retry_its_shared_successor_permit() {
+        use super::super::PoolCommand;
+        use tokio::sync::mpsc;
+
+        let limits = PeerTransportLimits::default().spreading_over(16);
+        let mut pool = automatic_pool(&limits);
+        let permits = pool.permits.clone();
         let (stream, _other) = tokio::io::duplex(4096);
         let (sender, _driver) = h2::client::handshake(stream).await.unwrap();
         let (joins, _requests) = mpsc::channel(1);

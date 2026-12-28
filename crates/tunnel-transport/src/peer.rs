@@ -1135,9 +1135,11 @@ fn record_connection_use(uses: &AtomicU64) -> bool {
 /// no request stream, on which no request has been opened for
 /// `idle_timeout`, is closed by this side.
 struct ConnectionIdleEviction {
-    /// Both automatic pools draw on the same semaphore. An idle
-    /// companion may never be checked out again after deselection.
-    reap: Option<Arc<tokio::sync::Notify>>,
+    /// Automatic pools share one semaphore. A terminal link might
+    /// never be checked out again. The companion can be attached after
+    /// this watcher starts, so check the mode at closure.
+    rotation_budget: RotationBudget,
+    reap: Arc<tokio::sync::Notify>,
     /// Checkouts and opens counted on the connection;
     /// [`CONNECTION_EVICTED`] once claimed.
     uses: Arc<AtomicU64>,
@@ -1158,6 +1160,10 @@ struct IdleMark {
 }
 
 impl ConnectionIdleEviction {
+    fn automatic_reaper(&self) -> Option<&tokio::sync::Notify> {
+        self.rotation_budget.get().map(|_| self.reap.as_ref())
+    }
+
     /// How often the connection is sampled.  A use is therefore noticed
     /// within one interval, and eviction happens between one and one and a
     /// quarter idle timeouts after the last use, never earlier.
@@ -1261,6 +1267,20 @@ fn spawn_pin_watcher(
             }
         };
         tokio::pin!(gone);
+        let automatic_reaper = || {
+            idle.as_ref()
+                .and_then(ConnectionIdleEviction::automatic_reaper)
+        };
+        // The companion can be attached while this task is asleep.
+        // Check the mode when the transport ends, so a pre-existing
+        // watcher never has to wait until its next idle sample to learn it.
+        let closed = async {
+            connection.closed().await;
+            if automatic_reaper().is_none() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(closed);
         loop {
             if !updates.borrow().contains(pin) {
                 cancel.cancel();
@@ -1269,6 +1289,9 @@ fn spawn_pin_watcher(
             }
             tokio::select! {
                 _ = cancel.cancelled() => break,
+                // A driver can end independently, including on a TCP
+                // silence timeout. A GOAWAY alone leaves the link open.
+                () = &mut closed, if idle.is_some() => break,
                 changed = updates.changed() => {
                     if changed.is_err() {
                         break;
@@ -1300,14 +1323,16 @@ fn spawn_pin_watcher(
                         );
                         cancel.cancel();
                         connection.close(0, b"peer connection idle");
-                        if let Some(reap) = &idle.reap {
-                            reap.notify_one();
-                        }
                         tracing::debug!("closed an unused pooled peer connection");
                         break;
                     }
                 }
             }
+        }
+        // Coalesce terminal events. The actor verifies the link has
+        // actually ended before removing it and returning its permit.
+        if let Some(reap) = automatic_reaper() {
+            reap.notify_one();
         }
     })
 }
@@ -3070,7 +3095,7 @@ struct PeerPoolShared {
     /// first asynchronous use of the client, which is where the task is
     /// spawned: constructing a client needs no runtime.
     commands: OnceLock<mpsc::Sender<PoolCommand>>,
-    /// One coalescing notification for idle closures and completed drains.
+    /// One coalescing notification for ended links and completed drains.
     reap: Arc<tokio::sync::Notify>,
     /// The connections draining under a superseded local identity, as last
     /// published by the pool task, its only writer.  Read synchronously by
@@ -3175,6 +3200,9 @@ enum PoolCommand {
         pins: PeerPinSnapshot,
         reply: oneshot::Sender<Vec<Arc<ClientConnection>>>,
     },
+    /// Arm an existing pool after attaching a companion. Its current
+    /// wait may have started before automatic reaping was enabled.
+    EnableReaping,
     /// Progress both automatic pools during the local key overlap, even
     /// when neither a full link nor a deselected carrier gets a checkout.
     AdvanceRotation {
@@ -3580,9 +3608,14 @@ impl PeerPool {
         Some(connection)
     }
 
-    /// Sweep the bounded pool once per group of idle closures. Keep
+    /// Sweep the bounded pool once per group of terminal events. Keep
     /// in-flight turns and their waiters even when an old link has ended.
     fn reap_ended_connections(&mut self) {
+        // Primary shutdown cancels the companion before its own shutdown
+        // command necessarily runs. Leave its drivers for that joined pass.
+        if self.cancel.is_cancelled() {
+            return;
+        }
         let dials = &mut self.dials;
         self.connections.retain(|destination, connection| {
             if !connection.has_ended() {
@@ -3635,13 +3668,13 @@ impl PeerPool {
                         .collect(),
                 );
             }
+            PoolCommand::EnableReaping => self.reap_ended_connections(),
             PoolCommand::AdvanceRotation {
                 generation,
                 drain_timeout,
             } => {
                 if !self.cancel.is_cancelled() && generation >= self.retired_before {
-                    // Also cover connections opened before the companion
-                    // was attached, without an idle notification.
+                    // A terminal event may race this rotation command.
                     self.reap_ended_connections();
                     if self
                         .rotation_window
@@ -3793,8 +3826,8 @@ impl PeerPool {
                 return Some(0);
             }
             return self
-                .can_add_secondary()
-                .then(|| self.replacement_link(destination).unwrap_or(1));
+                .reserved_secondary(destination)
+                .or_else(|| self.can_add_secondary().then_some(1));
         }
         // The incoming key is owned by checkout. Borrow its name for
         // the primary lookup, then restore the requested link before
@@ -3914,11 +3947,11 @@ impl PeerPool {
         if primary.is_none() {
             return Some(0);
         }
+        if let Some(replacement) = self.reserved_secondary(destination) {
+            return Some(replacement);
+        }
         if !self.can_add_secondary() {
             return None;
-        }
-        if let Some(replacement) = self.replacement_link(destination) {
-            return Some(replacement);
         }
         for (index, word) in occupied.into_iter().enumerate() {
             if word != u64::MAX {
@@ -3940,23 +3973,19 @@ impl PeerPool {
         taken.iter().position(|taken| !taken)
     }
 
-    /// A lower-numbered gap could be a genuinely new link. Under
-    /// saturation only the exact predecessor has a successor permit.
-    fn replacement_link(&self, destination: &PeerDestination) -> Option<usize> {
+    /// This exact link already paid for its successor. Another peer's
+    /// first connection may have filled the fresh-link quota since then.
+    /// A draining predecessor with no reservation never grants an exception.
+    fn reserved_secondary(&self, destination: &PeerDestination) -> Option<usize> {
         self.rotation_budget.get()?;
-        self.draining
-            .iter()
-            .filter(|old| !old.silent)
-            .filter_map(|old| old.connection.upgrade())
-            .find_map(|old| {
-                let link = &old.destination;
-                (link.link != 0
-                    && link.address == destination.address
-                    && link.server_name == destination.server_name
-                    && !self.dials.secondary.contains_key(link)
-                    && !old.has_ended())
-                .then_some(link.link)
-            })
+        self.draining.iter().find_map(|old| {
+            let (link, _) = old.successor.as_ref()?;
+            (link.link != 0
+                && link.address == destination.address
+                && link.server_name == destination.server_name
+                && !self.dials.secondary.contains_key(link))
+            .then_some(link.link)
+        })
     }
 
     fn can_add_secondary(&self) -> bool {
@@ -4946,7 +4975,8 @@ impl PeerClient {
             &connection,
             connection_cancel.clone(),
             Some(ConnectionIdleEviction {
-                reap: self.rotation_budget.get().map(|_| self.state.reap.clone()),
+                rotation_budget: self.rotation_budget.clone(),
+                reap: self.state.reap.clone(),
                 uses: uses.clone(),
                 handles: handles.clone(),
                 stream_permits: driver_stream_permits.clone(),
@@ -8208,9 +8238,10 @@ mod tests {
 
     /// The counters of one pooled connection and its idle eviction, with no
     /// stream out, for the E1-23 claim/checkout races.
-    fn idle_eviction_fixture(idle_timeout: Duration) -> ConnectionIdleEviction {
+    pub(super) fn idle_eviction_fixture(idle_timeout: Duration) -> ConnectionIdleEviction {
         ConnectionIdleEviction {
-            reap: None,
+            rotation_budget: Arc::default(),
+            reap: Arc::default(),
             uses: Arc::new(AtomicU64::new(0)),
             handles: Arc::new(AtomicUsize::new(0)),
             stream_permits: Arc::new(Semaphore::new(4)),

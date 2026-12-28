@@ -199,6 +199,16 @@ impl PeerClient {
         };
         self.rotation_budget
             .get_or_init(|| Arc::new(Semaphore::new(self.limits.rotation_budget_size())));
+        // A primary pool already waiting on commands has not armed its
+        // automatic notification yet. If the command queue is full it is
+        // already waking, so leave one coalesced wake-up for its next wait.
+        if let Some(commands) = self.state.commands.get()
+            && commands
+                .try_send(super::PoolCommand::EnableReaping)
+                .is_err()
+        {
+            self.state.reap.notify_one();
+        }
         self.nearby = Some(Arc::new(Nearby {
             client,
             peers: watch::Sender::default(),
