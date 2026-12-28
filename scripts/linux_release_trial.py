@@ -8,13 +8,17 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
+import uuid
 from pathlib import Path
 
+import linux_release_limits as limits
 import package_release as pack
 import verify_release_archive as verify
 
@@ -66,6 +70,7 @@ def local_docker():
 
 def preflight(target, toolchain, registry, image):
     require_host_cargo()
+    limits.check_disk()
     arch = target.split("-")[0]
     platform = {"aarch64": "linux/arm64", "x86_64": "linux/amd64"}[arch]
     errors = []
@@ -98,6 +103,11 @@ def preflight(target, toolchain, registry, image):
         actual = output(*docker, "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image)
         if actual != platform:
             errors.append(f"cached image must be {platform}")
+        resources = json.loads(output(*docker, "info", "--format", "{{json .}}"))
+        needed = ("MemoryLimit", "SwapLimit", "CpuCfsQuota", "PidsLimit")
+        if (resources.get("MemTotal", 0) < limits.LIMITS["build"][1] * 1024 ** 2
+                or not all(resources.get(key) is True for key in needed)):
+            errors.append("local engine cannot enforce the trial CPU, memory, swap and PID limits")
     except (OSError, subprocess.SubprocessError) as error:
         errors.append(f"local Docker engine or pinned image unavailable ({type(error).__name__})")
     if errors:
@@ -113,8 +123,9 @@ def mount(source, dest, *, writable=False):
 
 def commands(docker, platform, image, root, toolchain, registry, target, sha):
     source, work = root / "src", root / "work"
+    owner = uuid.uuid4().hex
     base = [*docker, "run", "--rm", "--pull=never", "--network=none", "--platform", platform,
-            "--user", f"{os.getuid()}:{os.getgid()}", "--workdir", "/src/scripts", "--env", "HOME=/tmp"]
+            "--entrypoint", PYTHON, "--env", "HOME=/tmp"]
     build_mounts = [*mount(source, "/src"), *mount(toolchain, "/rust"),
                     *mount(work, "/work", writable=True)]
     for part in ("cache", "index"):
@@ -124,7 +135,8 @@ def commands(docker, platform, image, root, toolchain, registry, target, sha):
     # The runtime container needs the pinned version for the same module import.
     check_mounts += mount(source / "rust-toolchain.toml", "/src/rust-toolchain.toml")
     return [
-        [*base, *mounts, image, PYTHON, "-B", "-c",
+        [*base, *limits.options(stage, owner, root), "--user", f"{os.getuid()}:{os.getgid()}",
+         "--workdir", "/src/scripts", *mounts, image, "-B", "-c",
          f"import sys, linux_release_trial as trial; trial.{stage}(*sys.argv[1:])", target, sha]
         for stage, mounts in (("build", build_mounts), ("verify_install", check_mounts))
     ]
@@ -132,33 +144,47 @@ def commands(docker, platform, image, root, toolchain, registry, target, sha):
 
 def snapshot(sha, destination):
     # Never mount a live checkout, its ignored files or the user's Cargo home.
-    with subprocess.Popen(["git", "archive", sha], cwd=ROOT, stdout=subprocess.PIPE) as git:
-        with tarfile.open(fileobj=git.stdout, mode="r|") as archive:
+    with tempfile.TemporaryFile(dir=destination.parent) as stream:
+        subprocess.run(["git", "archive", sha], cwd=ROOT, stdout=stream, check=True, timeout=60)
+        stream.seek(0)
+        with tarfile.open(fileobj=stream, mode="r|") as archive:
             archive.extractall(destination, filter="data")
-        if git.wait():
-            raise ValueError("git archive failed")
 
 
 def reproduce(docker, platform, image, toolchain, registry, target):
+    deadline = time.monotonic() + limits.TRIAL_SECONDS
     if output("git", "status", "--porcelain"):
         raise ValueError("commit the trial inputs before running")
     sha = output("git", "rev-parse", "--verify", "HEAD")
     print(f"local trial source {sha}", flush=True)
-    parent = "/private/tmp" if Path("/private/tmp").is_dir() else "/tmp"
-    with tempfile.TemporaryDirectory(dir=parent, prefix="agentuplink-toucan-") as directory:
-        root = Path(directory)
-        work = root / "work"
+    limits.check_disk()
+    root = Path(tempfile.mkdtemp(dir=limits.scratch_parent(), prefix="agentuplink-toucan-"))
+    work = root / "work"
+    cleanup = True
+    try:
         for part in ("cache", "index"):
             (work / "cargo" / "registry" / part).mkdir(parents=True)
         snapshot(sha, root / "src")
-        try:
-            for command in commands(docker, platform, image, root, toolchain, registry, target, sha):
-                subprocess.run(command, check=True)
-        finally:
-            target_dir = work / "target"
-            if target_dir.is_dir() and not target_dir.is_symlink():
-                subprocess.run(["cargo", "clean", "--locked", "--offline", "--target-dir", str(target_dir)],
-                               cwd=ROOT, check=True, env={**host_cargo_env(), "CARGO_TARGET_DIR": str(target_dir)})
+        for command in commands(docker, platform, image, root, toolchain, registry, target, sha):
+            limits.run_stage(docker, command, root, deadline)
+    except limits.CleanupUnconfirmed:
+        cleanup = False
+        print(f"container state unknown, preserving private scratch {root}", file=sys.stderr)
+        raise
+    finally:
+        if cleanup:
+            clean_scratch(root)
+
+
+def clean_scratch(root):
+    target_dir = root / "work" / "target"
+    try:
+        if target_dir.is_dir() and not target_dir.is_symlink():
+            subprocess.run(["cargo", "clean", "--locked", "--offline", "--target-dir", str(target_dir)],
+                           cwd=ROOT, check=True, timeout=90,
+                           env={**host_cargo_env(), "CARGO_TARGET_DIR": str(target_dir)})
+    finally:
+        shutil.rmtree(root)
 
 
 def require_runtime(target):
@@ -171,7 +197,7 @@ def build_command(target):
     # Each released executable has a package of the same name. Avoid
     # picking up unrelated bin targets if a package adds a local helper.
     selected = [arg for name in pack.binaries_for(target) for arg in ("-p", name, "--bin", name)]
-    return ["cargo", "build", "--release", "--locked", "--offline", "--jobs", "2", "--target", target,
+    return ["cargo", "build", "--release", "--locked", "--offline", "--jobs", "1", "--target", target,
             *selected, "--features", "tunnel-exit-node/masque"]
 
 
@@ -183,6 +209,7 @@ def build(target, sha):
         if key in os.environ:
             raise ValueError(f"release build refuses {key}")
     os.environ.update(PROFILES, PATH="/rust/bin:" + os.environ["PATH"], CARGO_HOME="/work/cargo",
+                      CARGO_BUILD_JOBS="1", CMAKE_BUILD_PARALLEL_LEVEL="1", RAYON_NUM_THREADS="1",
                       CARGO_NET_OFFLINE="true", CARGO_TARGET_DIR="/work/target", AGENTUPLINK_BUILD_COMMIT=sha)
     rustc = output("rustc", "-vV").splitlines()
     if (f"host: {target}" not in rustc or f"release: {RUST}" not in rustc or
@@ -257,11 +284,18 @@ def main():
         registry = (Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry").resolve()
         docker, platform = preflight(args.target, toolchain, registry, image)
         if args.run:
-            reproduce(docker, platform, image, toolchain, registry, args.target)
+            def interrupt(signum, frame):
+                raise KeyboardInterrupt
+
+            previous = signal.signal(signal.SIGTERM, interrupt)
+            try:
+                reproduce(docker, platform, image, toolchain, registry, args.target)
+            finally:
+                signal.signal(signal.SIGTERM, previous)
         else:
             print("local inputs found, no container started; use --run for the live trial")
         return 0
-    except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError, limits.CleanupUnconfirmed) as error:
         print(f"trial stopped: {error}", file=sys.stderr)
         return 1 if args.run else 2
 

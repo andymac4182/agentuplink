@@ -13,6 +13,8 @@ import linux_release_trial as trial
 
 ARM = "aarch64-unknown-linux-gnu"
 SHA = "a" * 40
+RESOURCES = ('{"MemTotal":4106280960,"MemoryLimit":true,"SwapLimit":true,'
+             '"CpuCfsQuota":true,"PidsLimit":true}')
 
 
 class TrialTests(unittest.TestCase):
@@ -20,6 +22,7 @@ class TrialTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.enterContext(patch.object(trial.limits, "check_disk"))
 
     def test_preflight_is_the_default_even_when_ready(self):
         for ready in (False, True):
@@ -69,7 +72,7 @@ class TrialTests(unittest.TestCase):
                     # With just host Cargo restored the same inputs must
                     # pass, and only --run may proceed to reproduction.
                     with patch.object(trial.shutil, "which", return_value="/host/bin/cargo"):
-                        output.side_effect = [f"cargo {trial.RUST}", platform, platform]
+                        output.side_effect = [f"cargo {trial.RUST}", platform, platform, RESOURCES]
                         self.assertEqual(trial.main(), 0)
                         self.assertEqual(run.call_count, int(bool(args)))
 
@@ -86,18 +89,19 @@ class TrialTests(unittest.TestCase):
         with (patch.dict(os.environ, DOCKER_HOST="unix:///test.sock"),
               patch.object(trial.shutil, "which", return_value="/bin/cargo"),
               patch.object(trial, "output", side_effect=[f"cargo {trial.RUST} (test)", "linux/arm64",
-                                                         "linux/amd64"]) as output,
+                                                         "linux/amd64", RESOURCES.replace("true", "false")]) as output,
               redirect_stdout(io.StringIO()), self.assertRaises(ValueError) as refused):
             trial.preflight(ARM, self.root, self.root, "cached")
         self.assertIn("missing Linux aarch64 rustc", str(refused.exception))
         self.assertIn("incomplete offline registry", str(refused.exception))
         self.assertIn("cached image must be linux/arm64", str(refused.exception))
+        self.assertIn("cannot enforce", str(refused.exception))
         cargo, *docker = output.call_args_list
         self.assertEqual(cargo.args, ("cargo", "--locked", "--offline", "--version"))
         self.assertEqual(cargo.kwargs["env"]["RUSTUP_AUTO_INSTALL"], "0")
         self.assertEqual(cargo.kwargs["env"]["CARGO_NET_OFFLINE"], "true")
-        self.assertEqual([call.args[3] for call in docker], ["version", "image"])
-        self.assertEqual(output.call_args.args[4], "inspect")
+        self.assertEqual([call.args[3] for call in docker], ["version", "image", "info"])
+        self.assertEqual(docker[1].args[4], "inspect")
 
     @unittest.skipUnless(os.name == "posix", "Docker trial runs on Unix")
     def test_both_native_plans_are_offline_and_isolate_the_verifier(self):
@@ -127,6 +131,7 @@ class TrialTests(unittest.TestCase):
             cargo = trial.build_command(target)
             self.assertEqual(cargo[:5], ["cargo", "build", "--release", "--locked", "--offline"])
             self.assertEqual(cargo[cargo.index("--target") + 1], target)
+            self.assertEqual(cargo[cargo.index("--jobs") + 1], "1")
             for selector in ("-p", "--bin"):
                 self.assertEqual([cargo[i + 1] for i, x in enumerate(cargo) if x == selector],
                                  list(trial.pack.BINARIES))
@@ -180,6 +185,8 @@ class TrialTests(unittest.TestCase):
             trial.build(ARM, SHA)
             self.assertEqual(os.environ["AGENTUPLINK_BUILD_COMMIT"], SHA)
             self.assertEqual(os.environ["CARGO_NET_OFFLINE"], "true")
+            for key in ("CARGO_BUILD_JOBS", "CMAKE_BUILD_PARALLEL_LEVEL", "RAYON_NUM_THREADS"):
+                self.assertEqual(os.environ[key], "1")
             self.assertEqual(os.environ["CARGO_TARGET_DIR"], "/work/target")
             self.assertEqual(metadata.call_args.args[0][0:4], ["cargo", "metadata", "--locked", "--offline"])
             run.assert_called_once_with(trial.build_command(ARM), cwd=trial.ROOT, check=True)
@@ -194,21 +201,38 @@ class TrialTests(unittest.TestCase):
             (root / "work" / "target").mkdir()
             return [["simulated-build"], ["simulated-verification"]]
 
-        error = subprocess.CalledProcessError(1, "simulated-verification")
+        error = ValueError("simulated-verification")
         with (patch.object(trial, "output", side_effect=["", SHA]), patch.object(trial, "snapshot") as snapshot,
               patch.object(trial, "commands", side_effect=plan),
-              patch.object(trial.subprocess, "run", side_effect=[None, error, None]) as run,
-              redirect_stdout(io.StringIO()), self.assertRaises(subprocess.CalledProcessError)):
+              patch.object(trial.limits, "run_stage", side_effect=[None, error]) as stages,
+              patch.object(trial.subprocess, "run") as run, redirect_stdout(io.StringIO()),
+              self.assertRaisesRegex(ValueError, "simulated-verification")):
             trial.reproduce(["docker"], "linux/arm64", "cached", self.root, self.root, ARM)
         temp = snapshot.call_args.args[1].parent
         target = str(temp / "work" / "target")
-        self.assertEqual([call.args[0] for call in run.call_args_list],
-                         [["simulated-build"], ["simulated-verification"],
-                          ["cargo", "clean", "--locked", "--offline", "--target-dir", target]])
+        self.assertEqual([call.args[1] for call in stages.call_args_list],
+                         [["simulated-build"], ["simulated-verification"]])
+        self.assertEqual(stages.call_args_list[0].args[3], stages.call_args_list[1].args[3])
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0], ["cargo", "clean", "--locked", "--offline", "--target-dir", target])
+        self.assertEqual(run.call_args.kwargs["timeout"], 90)
         self.assertEqual(run.call_args.kwargs["env"]["CARGO_TARGET_DIR"], target)
         self.assertEqual(run.call_args.kwargs["env"]["RUSTUP_AUTO_INSTALL"], "0")
         self.assertEqual(run.call_args.kwargs["env"]["CARGO_NET_OFFLINE"], "true")
         self.assertFalse(temp.exists())
+
+    def test_uncertain_container_cleanup_preserves_scratch_and_skips_cargo_clean(self):
+        private = self.root / "private"
+        with (patch.object(trial, "output", side_effect=["", SHA]),
+              patch.object(trial.tempfile, "mkdtemp", return_value=str(private)),
+              patch.object(trial, "snapshot"), patch.object(trial.limits, "run_stage",
+                           side_effect=trial.limits.CleanupUnconfirmed("engine down")) as stages,
+              patch.object(trial, "clean_scratch") as clean, redirect_stdout(io.StringIO()),
+              redirect_stderr(io.StringIO()), self.assertRaises(trial.limits.CleanupUnconfirmed)):
+            trial.reproduce(["docker"], "linux/arm64", "cached", self.root, self.root, ARM)
+        self.assertTrue(private.exists())
+        clean.assert_not_called()
+        self.assertEqual(stages.call_count, 1)
 
     def test_unpacked_install_probes_use_the_install_and_enforce_identity_and_status(self):
         src = self.root / "unpacked" / "bin"

@@ -3230,6 +3230,7 @@ From the checkout, using Python 3.12 or newer, run
 python3 -B scripts/test_package_release.py
 python3 -B scripts/test_verify_release_archive.py
 python3 -B scripts/test_linux_release_trial.py
+python3 -B scripts/test_linux_release_limits.py
 ```
 
 The [ELF fixtures](../scripts/test_verify_release_archive.py) cover both
@@ -3266,6 +3267,8 @@ Use an arm64 host for `aarch64-unknown-linux-gnu` and an x86-64 host for
   (default `~/.cargo`) read-only. Preflight counts crate archives. Locked
   offline Cargo metadata in the container checks actual resolution and
   notice inputs.
+- At least 20 GiB free on the host scratch filesystem. Preflight checks
+  the local engine's memory and support for CPU, memory, swap and PID limits.
 
 ### Live reproduction after resources free
 
@@ -3282,7 +3285,7 @@ Only `--run` starts containers. The two phases use `--rm --pull=never
 --network=none` and check for glibc **exactly 2.28**. The build reads a
 snapshot from `git archive`, sets `AGENTUPLINK_BUILD_COMMIT` to that SHA
 and checks the Linux compiler and Cargo versions. It runs
-`cargo build --release --locked --offline` with two jobs, the native target
+`cargo build --release --locked --offline` with one job, the native target
 and `--features tunnel-exit-node/masque`. Each name from `binaries_for`
 selects its package and executable with `-p NAME --bin NAME`. This excludes
 other binaries in those packages. The packager writes the archive and checksum with a
@@ -3306,10 +3309,22 @@ use the same manylinux image. Before claiming wider compatibility, repeat
 the install and startup probes on a clean glibc 2.28 runtime without the
 manylinux build tools.
 
-Capture output outside the checkout. The runner uses a
-unique temporary directory under `/private/tmp` on macOS or `/tmp` on Linux.
-It runs `cargo clean --locked --offline --target-dir` on its own target
-after the last stage and removes its scratch files, including the archive.
+Capture output outside the checkout. The runner uses a unique directory
+under `/private/tmp` on macOS or `/tmp` on Linux. After preflight the stages
+share a 45-minute deadline. The build gets up to 40 minutes, 2816 MiB RAM
+and 512 MiB of temporary storage. Verification gets up to four minutes,
+1536 MiB RAM and 768 MiB of temporary storage. Each runs alone with one CPU,
+256 PIDs, no extra swap, a read-only image, a bounded `/tmp` in memory,
+32 MiB shared memory, a 1 GiB per-file limit and Docker logging disabled.
+The host checks its own scratch tree and available disk between stages and
+at five-second polling intervals. It stops a stage above 8 GiB of scratch
+or below 12 GiB free. Writes can overshoot these thresholds between checks.
+
+On timeout or interruption the runner checks the unique container name,
+owner label and any recorded ID before stopping that full ID. It preserves
+the private directory if removal cannot be confirmed. After the last stage
+it allows 90 seconds for `cargo clean --locked --offline --target-dir` on
+its own target and removes its scratch files, including the archive.
 No trial changes the supported release baseline.
 
 ## Gates by milestone
