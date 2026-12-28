@@ -84,14 +84,15 @@ that a separate caller gets a fresh budget after an exact final reply.
 
 **Kani handoff for Auk.** Model one request with `owed` in 1–3 including
 the current top-level reply. Drive [`Scanner::scan`](../../../crates/redis-transport/src/reply.rs)
-over split and coalesced frames. A successful `More` leaves bytes and
-unchanged debt. Only an outer `Whole(n)` decrements debt, charging
-`n` bytes of this fragment. Spending the last byte with debt remaining
-must return `Limit` in the same step, even after cancellation. Check
-that only the final reply permits renewal, that an early lease prefix
-is charged once across flush, and that a dispatched failure stays
-unknown. Replay the boundary cases above against the bounded harness
-and check the unwind assertions. Kani verification remains separate.
+over split and coalesced frames. A successful `More` leaves a positive
+byte balance and unchanged debt. The caller decrements debt only on
+`Whole(n)`, which spends `n` bytes of this fragment. Using the last
+byte with debt remaining must return `Limit` in the same step, even
+after cancellation. Check that only the final reply permits renewal,
+that an early lease prefix is charged once across flush, and that a
+dispatched failure stays unknown. Replay the boundary cases above
+against the bounded harness and check the unwind assertions. Kani
+verification remains separate.
 
 ## Reproduce the source inventory
 
@@ -427,6 +428,29 @@ server's code. It gives no credit for cluster discovery, slot routing or
 retries. Likewise a rejected subscription checks lane integrity without
 covering message delivery. The source-specific limitations in the TSV
 apply even when another check on the same row passes.
+
+## Offline verification at 39ba9f39
+
+The [pipeline checks](#pipeline-reply-budget-redis-rs-07) passed.
+Both Transport paths returned `Protocol(Limit)` with unknown outcome at
+zero elapsed virtual time on the held-open nine-byte reproducer. Both
+accepted the complete two-reply control. The three-command test swept
+byte budgets 1 through 38, forcing single-byte reads at 4, 25 and 38.
+The shared in-place path checked the ends of three replies at 4, 9
+and 18 bytes with another caller already dispatched.
+
+The serial run passed 118 Transport tests (library, connect, shared and
+lease), 28 Twin library tests and 28 selected offline contracts per
+client. Both formatting checks, strict Clippy for both crates and both
+contract feature sets, and 16 Python tests passed. The separate test
+listings with seeds registered 211 Transport and 128 Twin tests.
+The seed tests were not run.
+
+Both inventories and mappings matched `ef168563` byte for byte. Of 520
+mapped rows on each pin, this selection observed all linked checks for
+14 rows, some for 23 and none for 483. These counts use only this run.
+The full audits, live and ignored tests remain on hold for the combined
+fixtures. No workspace build, upstream execution or Kani run took place.
 
 ## Offline verification at ef168563
 
