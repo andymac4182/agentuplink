@@ -21,7 +21,7 @@ use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     sync::{Notify, watch},
 };
 use tokio_tungstenite::tungstenite::{
@@ -35,14 +35,31 @@ use tunnel_sealed_app::{Answer, App, Call, Config, Failure, Machine, Open};
 
 const HOUR: Duration = Duration::from_secs(3600);
 
+#[derive(Default)]
+struct Requests {
+    waiting: Notify,
+    posts: AtomicUsize,
+    reply: Notify,
+}
+
 /// Says what it got, echoes WebSockets, and has a page that moved.
 async fn service(
     mut request: Request<Incoming>,
-    waiting: Arc<Notify>,
+    requests: Arc<Requests>,
 ) -> Result<Response<Full<bytes::Bytes>>, Infallible> {
     if request.uri().path() == "/wait" {
-        waiting.notify_one();
+        requests.waiting.notify_one();
         return std::future::pending().await;
+    }
+    if request.method() == http::Method::POST && request.uri().path() == "/record" {
+        let body = request.into_body().collect().await.unwrap().to_bytes();
+        let number = requests.posts.fetch_add(1, Ordering::SeqCst) + 1;
+        if number == 1 {
+            requests.waiting.notify_one();
+            requests.reply.notified().await;
+        }
+        let receipt = [format!("recorded {number} ").as_bytes(), &body].concat();
+        return Ok(Response::new(Full::new(receipt.into())));
     }
     let head = format!(
         "{} {}\n{:?}",
@@ -86,15 +103,15 @@ struct Home {
     _directory: tempfile::TempDir,
     store: Store,
     machine: Arc<MachinesEnd>,
-    waiting: Arc<Notify>,
+    requests: Arc<Requests>,
 }
 
 impl Home {
     async fn new(hostname: &str, approved: impl Fn() + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let waiting = Arc::new(Notify::new());
-        let pending = waiting.clone();
+        let requests = Arc::new(Requests::default());
+        let pending = requests.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let pending = pending.clone();
@@ -115,7 +132,7 @@ impl Home {
             _directory: directory,
             store,
             machine,
-            waiting,
+            requests,
         }
     }
 
@@ -137,6 +154,7 @@ impl Home {
 struct Mood {
     /// Requests for a WebSocket.
     came: AtomicUsize,
+    second_dial: Notify,
     /// Answers that no place is left, unless a ticket comes along.
     full: AtomicBool,
     /// The first request connection and the first WebSocket connection.
@@ -233,6 +251,9 @@ impl Relay {
                         head.push(byte);
                     }
                     let number = mood.came.fetch_add(1, Ordering::SeqCst);
+                    if number == 1 {
+                        mood.second_dial.notify_one();
+                    }
                     if mood.hold_next.swap(false, Ordering::SeqCst) {
                         mood.held.notify_one();
                         mood.release.notified().await;
@@ -281,6 +302,14 @@ impl Relay {
 
     fn came(&self) -> usize {
         self.mood.came.load(Ordering::SeqCst)
+    }
+
+    /// Open can reply before the socket lane's background dial arrives.
+    async fn wait_for_both_lanes(&self) {
+        tokio::time::timeout(Duration::from_secs(3), self.mood.second_dial.notified())
+            .await
+            .expect("the second lane never dialed");
+        assert_eq!(self.came(), 2);
     }
 }
 
@@ -382,7 +411,7 @@ impl Opened {
         disconnect: impl Future<Output = T>,
     ) -> T {
         let when_serving = async {
-            home.waiting.notified().await;
+            home.requests.waiting.notified().await;
             disconnect.await
         };
         let both = async { tokio::join!(self.get("wait"), when_serving) };
@@ -468,7 +497,7 @@ async fn nobody_gets_in_without_the_secret() {
     let mut wrong = inside.clone().into_bytes();
     wrong[20] = if wrong[20] == b'A' { b'B' } else { b'A' };
     let wrong = String::from_utf8(wrong).unwrap();
-    let came = relay.came();
+    relay.wait_for_both_lanes().await;
     let host = format!("host: {authority}");
     for head in [
         format!("GET / HTTP/1.1\r\n{host}"),
@@ -494,7 +523,7 @@ async fn nobody_gets_in_without_the_secret() {
         assert!(refused.to_string().contains("404"), "{refused}");
     }
     open.works().await;
-    assert_eq!(relay.came(), came.max(2));
+    assert_eq!(relay.came(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -769,6 +798,116 @@ async fn a_first_wrong_key_leaves_the_link_free_for_a_saved_key() {
         assert!(retry.key == saved);
         retry.works().await;
         assert!(opened(by_link(&app, &machine, &link).await).key == saved);
+    }
+}
+
+/// The first connection has already reached the relay. It will go to a
+/// different machine, but only after a second opening has had its turn.
+async fn hold_wrong_key(
+    relay: &Relay,
+    home: &Home,
+    app: &App,
+    link: &str,
+) -> impl Future<Output = Answer> + use<> {
+    let other = Home::new(&relay.hostname, || {}).await;
+    relay.machine.send_replace(other.machine.clone());
+    relay.mood.hold_next.store(true, Ordering::SeqCst);
+    let first = app
+        .ask(invitation(&home.at(&relay.hostname), link, None))
+        .await;
+    tokio::time::timeout(Duration::from_secs(3), relay.mood.held.notified())
+        .await
+        .expect("the first dial never reached the relay");
+    relay.machine.send_replace(home.machine.clone());
+    async move {
+        let _until_answer = other;
+        first.await
+    }
+}
+
+async fn retry_after_late_wrong_key(lose_welcome: bool) {
+    let approved = Arc::new(Notify::new());
+    let recorded = approved.clone();
+    let (relay, home) = Relay::on_approval(move |hold_first| {
+        if lose_welcome {
+            // Stop the second connection after admission but before its reply.
+            hold_first.send_replace(2);
+            recorded.notify_one();
+        }
+    })
+    .await;
+    let app = relay.app();
+    let link = home.link();
+    let first = hold_wrong_key(&relay, &home, &app, &link).await;
+    let alias = home.at(&relay.hostname.to_ascii_uppercase());
+    let second = app.ask(invitation(&alias, &link, None)).await;
+    let accepted = if lose_welcome {
+        approved.notified().await;
+        relay.mood.ends[1].cancel();
+        assert_eq!(failure(second.await), Failure::Unreachable);
+        relay.hold_first.send_replace(0);
+        None
+    } else {
+        Some(opened(second.await))
+    };
+    assert_eq!(home.store.approved().unwrap().len(), 1);
+    relay.mood.release.notify_one();
+    assert_eq!(failure(first.await), Failure::WrongKey);
+
+    let retry = opened(by_link(&app, &alias, &link).await);
+    if let Some(accepted) = accepted {
+        assert!(retry.key == accepted.key && retry.inside == accepted.inside);
+    }
+    retry.works().await;
+    assert_eq!(home.store.approved().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_late_wrong_key_preserves_acceptance_under_another_hostname_spelling() {
+    tokio::time::timeout(Duration::from_secs(5), retry_after_late_wrong_key(false))
+        .await
+        .expect("the independent openings did not finish");
+}
+
+#[tokio::test]
+async fn a_late_wrong_key_preserves_a_lost_welcome_under_another_hostname_spelling() {
+    tokio::time::timeout(Duration::from_secs(5), retry_after_late_wrong_key(true))
+        .await
+        .expect("the independent openings did not finish");
+}
+
+#[tokio::test]
+async fn failed_relay_dials_leave_an_unsent_invitation_free_for_a_saved_key() {
+    for concurrent in [false, true] {
+        let (relay, home) = Relay::new().await;
+        let app = relay.app();
+        let link = home.link();
+        let first = if concurrent {
+            Some(hold_wrong_key(&relay, &home, &app, &link).await)
+        } else {
+            None
+        };
+        // Reserve a loopback port without listening. The dial fails before
+        // the relay or the machine could have received the invitation.
+        let idle = TcpSocket::new_v4().unwrap();
+        idle.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let offline = home.at(&idle.local_addr().unwrap().to_string());
+        assert_eq!(
+            failure(by_link(&app, &offline, &link).await),
+            Failure::Unreachable
+        );
+        let saved = removed_key(&relay, &home).await;
+        let machine = home.at(&relay.hostname);
+        let retry = invitation(&machine, &link, Some(saved.clone()));
+        if let Some(first) = first {
+            // One dial failed, but the other can still use its original key.
+            assert_eq!(failure(app.call(retry.clone()).await), Failure::LinkInvalid);
+            relay.mood.release.notify_one();
+            assert_eq!(failure(first.await), Failure::WrongKey);
+        }
+        let retry = opened(app.call(retry).await);
+        assert!(retry.key == saved);
+        retry.works().await;
     }
 }
 
@@ -1164,6 +1303,37 @@ async fn a_change_of_network_costs_no_waiting() {
         socket.next().await.unwrap().unwrap(),
         Message::text("still here")
     );
+}
+
+#[tokio::test]
+async fn redial_during_a_recorded_post_returns_its_answer_without_repeating_it() {
+    let (relay, home) = Relay::new().await;
+    let app = relay.app();
+    let open = opened(by_link(&app, &home.at(&relay.hostname), &home.link()).await);
+    relay.wait_for_both_lanes().await;
+    let before = relay.came();
+    let head = format!(
+        "POST {}record HTTP/1.1\r\nhost: {}",
+        open.inside, open.authority
+    );
+    let post = send(&open.authority, &head, b"one operation");
+    let redial = async {
+        home.requests.waiting.notified().await;
+        assert_eq!(home.requests.posts.load(Ordering::SeqCst), 1);
+        assert!(matches!(app.call(Call::Redial).await, Answer::Done));
+        // The old response is still withheld when a new connection works.
+        open.works().await;
+        assert!(relay.came() > before);
+        home.requests.reply.notify_one();
+    };
+    let (response, ()) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(post, redial) })
+            .await
+            .expect("the outstanding POST or the new request never completed");
+    let (head, body) = response.unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, "recorded 1 one operation");
+    assert_eq!(home.requests.posts.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

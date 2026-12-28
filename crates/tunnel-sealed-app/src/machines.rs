@@ -157,19 +157,38 @@ impl Opened {
 
 struct Opening {
     candidate: Opened,
-    /// Only the first attempt can rule out sending the invitation. After a
-    /// redial, even a WrongKey says nothing about the previous connection.
-    first_attempt: Option<watch::Receiver<()>>,
+    /// After a redial, a failure says nothing about the previous connection.
+    first_network: Option<watch::Receiver<()>>,
     /// Each caller holds its own receiver for the single answer.
     answer: broadcast::Sender<Answer>,
 }
 
-impl Opening {
-    fn cancel(self) {
-        self.candidate.gateway.close();
-        let _ = self
-            .answer
-            .send(Failed::new(Failure::Unreachable, "put away").into());
+struct LinkKey {
+    app_key: Arc<Zeroizing<String>>,
+    binding: Binding,
+}
+
+/// Different machine addresses can use one invitation. Callers sharing an
+/// opening count once. A single uncertain or accepted attempt keeps the key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Binding {
+    Provisional(usize),
+    Retained,
+}
+
+enum Attempt {
+    Started,
+    NotSent,
+    PossiblySent,
+}
+
+impl Binding {
+    fn after(self, attempt: Attempt) -> Self {
+        match (self, attempt) {
+            (Self::Provisional(n), Attempt::Started) => Self::Provisional(n + 1),
+            (Self::Provisional(n), Attempt::NotSent) => Self::Provisional(n - 1),
+            (Self::Retained, _) | (_, Attempt::PossiblySent) => Self::Retained,
+        }
     }
 }
 
@@ -226,7 +245,7 @@ struct Owner {
     away: bool,
     /// A machine may let this app in and the answer get lost.  The same link
     /// then works again, but only for the same key.
-    keys_of_links: HashMap<String, Arc<Zeroizing<String>>>,
+    keys_of_links: HashMap<String, LinkKey>,
     asks: mpsc::WeakSender<Ask>,
     /// Ends all gateways, also those that nothing is kept of yet.
     stop: CancellationToken,
@@ -252,7 +271,7 @@ impl Owner {
             Call::Close { machine } => {
                 let id = machine.id();
                 if let Some(opening) = self.opening.remove(&id) {
-                    opening.cancel();
+                    self.cancel(opening);
                 }
                 if let Some(opened) = self.machines.remove(&id) {
                     opened.gateway.close();
@@ -292,6 +311,35 @@ impl Owner {
             .map(|opened| &opened.gateway)
     }
 
+    fn cancel(&mut self, opening: Opening) {
+        self.settle_link(&opening, None);
+        opening.candidate.gateway.close();
+        let _ = opening
+            .answer
+            .send(Failed::new(Failure::Unreachable, "put away").into());
+    }
+
+    fn settle_link(&mut self, opening: &Opening, failure: Option<&Failed>) {
+        let (Some(secret), Some(network)) = (&opening.candidate.invite, &opening.first_network)
+        else {
+            return;
+        };
+        let Some(link) = self.keys_of_links.get_mut(secret) else {
+            return;
+        };
+        let outcome = if failure.is_some_and(|failed| failed.before_send)
+            && matches!(network.has_changed(), Ok(false))
+        {
+            Attempt::NotSent
+        } else {
+            Attempt::PossiblySent
+        };
+        link.binding = link.binding.after(outcome);
+        if link.binding == Binding::Provisional(0) {
+            self.keys_of_links.remove(secret);
+        }
+    }
+
     fn finish(
         &mut self,
         id: String,
@@ -306,6 +354,7 @@ impl Owner {
             return;
         }
         let (id, opening) = entry.remove_entry();
+        self.settle_link(&opening, result.as_ref().err());
         let candidate = opening.candidate;
         let reply = match result {
             Ok(address) => {
@@ -316,13 +365,6 @@ impl Owner {
                 reply
             }
             Err(failed) => {
-                if failed.failure == Failure::WrongKey
-                    && let Some(first) = opening.first_attempt
-                    && matches!(first.has_changed(), Ok(false))
-                    && let Some(secret) = &candidate.invite
-                {
-                    self.keys_of_links.remove(secret);
-                }
                 candidate.gateway.close();
                 failed.into()
             }
@@ -343,7 +385,7 @@ impl Owner {
         // welcome. A conflicting call must leave that key and waiter alone.
         if let Some(secret) = &open.invite_secret
             && let Some(bound) = self.keys_of_links.get(secret)
-            && *bound != app_key
+            && bound.app_key != app_key
         {
             let failed = Failed::new(Failure::LinkInvalid, "this link belongs to another app key");
             let _ = tell.send(Reply::Now(failed.into()));
@@ -379,14 +421,16 @@ impl Owner {
                 return;
             }
         };
-        let first_attempt = open.invite_secret.as_ref().and_then(|secret| {
-            match self.keys_of_links.entry(secret.clone()) {
-                Entry::Vacant(entry) => {
-                    entry.insert(app_key.clone());
-                    Some(gateway.watch_network())
-                }
-                Entry::Occupied(_) => None,
-            }
+        let first_network = open.invite_secret.as_ref().and_then(|secret| {
+            let link = self
+                .keys_of_links
+                .entry(secret.clone())
+                .or_insert_with(|| LinkKey {
+                    app_key: app_key.clone(),
+                    binding: Binding::Provisional(0),
+                });
+            link.binding = link.binding.after(Attempt::Started);
+            (link.binding != Binding::Retained).then(|| gateway.watch_network())
         });
         let candidate = Opened {
             app_key,
@@ -396,11 +440,11 @@ impl Owner {
         let (answer, waiting) = broadcast::channel(1);
         let opening = Opening {
             candidate,
-            first_attempt,
+            first_network,
             answer: answer.clone(),
         };
         if let Some(previous) = self.opening.insert(id.clone(), opening) {
-            previous.cancel();
+            self.cancel(previous);
         }
         let _ = tell.send(Reply::Opening(waiting));
         let asks = self.asks.clone();
@@ -427,7 +471,10 @@ impl Owner {
             .ok_or_else(|| unreadable("this is no machine's key"))?;
         let known = match (&open.app_key, &open.invite_secret) {
             (Some(key), _) => Some(Arc::new(Zeroizing::new(key.clone()))),
-            (None, Some(secret)) => self.keys_of_links.get(secret).cloned(),
+            (None, Some(secret)) => self
+                .keys_of_links
+                .get(secret)
+                .map(|link| link.app_key.clone()),
             (None, None) => None,
         };
         let no_key = |error| Failed::new(Failure::NotApproved, error);
@@ -454,5 +501,30 @@ impl Owner {
             tls: self.tls.clone(),
         };
         Ok((app_key, options))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Attempt, Binding};
+
+    #[test]
+    fn a_binding_is_released_only_if_every_opening_failed_before_sending() {
+        use Attempt::{NotSent, PossiblySent, Started};
+        use Binding::{Provisional, Retained};
+
+        for (before, attempt, after) in [
+            (Provisional(0), Started, Provisional(1)),
+            (Provisional(1), Started, Provisional(2)),
+            (Provisional(2), NotSent, Provisional(1)),
+            (Provisional(1), NotSent, Provisional(0)),
+            (Provisional(1), PossiblySent, Retained),
+            (Provisional(2), PossiblySent, Retained),
+            (Retained, Started, Retained),
+            (Retained, NotSent, Retained),
+            (Retained, PossiblySent, Retained),
+        ] {
+            assert_eq!(before.after(attempt), after);
+        }
     }
 }

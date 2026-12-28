@@ -57,6 +57,9 @@ type Body = BoxBody<Bytes, io::Error>;
 #[derive(Clone, Debug)]
 pub(crate) struct Failed {
     pub(crate) failure: Failure,
+    /// This dial failed before the app could send its invitation. A lost
+    /// welcome is also Unreachable, but the machine may have let us in.
+    pub(crate) before_send: bool,
     /// For the app's own log: nobody can look at the relay to see.
     pub(crate) detail: Arc<str>,
 }
@@ -64,7 +67,11 @@ pub(crate) struct Failed {
 impl Failed {
     pub(crate) fn new(failure: Failure, detail: impl std::fmt::Display) -> Self {
         let detail = detail.to_string().into();
-        Self { failure, detail }
+        Self {
+            failure,
+            before_send: false,
+            detail,
+        }
     }
 
     fn unreachable(detail: impl std::fmt::Display) -> Self {
@@ -560,14 +567,18 @@ async fn open(options: &Options, with_invite: bool) -> Result<Connection, Failed
     match tokio::time::timeout(OPEN_TIMEOUT, opening).await {
         Ok(opened) => opened.map_err(|error| {
             // The one with the relay is wrapped in [`Carried`].
-            let inner = error.get_ref().and_then(|it| it.downcast_ref());
+            let source = error.get_ref();
+            let inner = source.and_then(|it| it.downcast_ref());
             let wrong = matches!(inner, Some(rustls::Error::InvalidCertificate(_)));
             let failure = if wrong {
                 Failure::WrongKey
             } else {
                 Failure::Unreachable
             };
-            Failed::new(failure, error)
+            Failed {
+                before_send: wrong || source.is_some_and(|cause| cause.is::<Carried>()),
+                ..Failed::new(failure, error)
+            }
         }),
         Err(late) => Err(Failed::unreachable(late)),
     }
