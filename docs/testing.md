@@ -54,8 +54,315 @@ Every arm now builds its future through `boxed` in `src/main.rs`: the future is 
 [REDIS-RS-01](../tests/redis-transport-contract/upstream/README.md) pins the
 third-party redis-rs source inventory. The two standalone
 [contract probes](../tests/redis-transport-contract/src/main.rs) use virtual
-time and byte streams. Live checks require dedicated loopback Redis.
-Neither gate selects a catalog client or verifies relay recovery.
+time and byte streams. The [case audit](../tests/redis-transport-contract/upstream/README.md#verify-the-case-mapping)
+compares both clients with that inventory and runs the mapped checks
+using disposable loopback Redis. It requires an explicit module directory
+for the opt-in module tests and a pinned Git archive for the 24 raw inputs.
+The TSV lists upstream feature and version guards separately from passing
+local adaptations. These checks cover client contracts only.
+They do not select a catalog client or verify relay recovery.
+
+### Redis contract fixture review
+
+**Wait for the coordinator to release the host before building. Live
+runs also require independent review and explicit clearance.** The
+[fixture](#disposable-redis-startup), driver through `72d9d269` and client
+tests through `7279fcc9` are joined at `14840ac1` with main `4eaec5c4`.
+Previous results apply to the revisions named below. Both clients still
+need verification together, including the two source audits.
+
+Start at the repository root in a fresh worktree with cached dependencies,
+GNU `timeout`, Python 3.10+ and no existing `target`. Use the same shell
+and private target throughout one trial. The [review runner](../tests/redis-transport-contract/upstream/trial.py)
+selects binaries from Cargo's current JSON output. It checks the features,
+test lists and ignored flags, then runs one case per process. Cargo
+builds both client contracts as `upstream`. The ten Twin live names are
+also in Transport, so the runner checks client-specific registrations
+and the selected file identity through both listings and each run.
+A missing name, wrong mode, timeout, failure or anything other than one
+matching pass stops the trial. It checks for leftover fixtures before
+each case and again on every exit path, including failure. The shell
+wrapper also checks after a stage exits. Preserve any residue for diagnosis.
+
+```sh
+set -eu
+export RUSTUP_TOOLCHAIN=1.100.1 CARGO_NET_OFFLINE=true
+export CARGO_TARGET_DIR="$PWD/target" TMPDIR="$PWD/target"
+export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=1
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+unset TEST_REDIS_URL REDIS_URL TUNNEL_CATALOG_REDIS_URL REDIS_TWIN_TEST_ADDRESS
+unset REDIS_TEST_SUPERVISOR_ROLE REDIS_CONTRACT_MODULES REDIS_CONTRACT_SEEDS
+mkdir -m 700 "$CARGO_TARGET_DIR"
+M=tests/redis-transport-contract/Cargo.toml
+U=tests/redis-transport-contract/upstream
+fixture_trial() {
+  result=0
+  "$@" || result=$?
+  leftover=$(find "$CARGO_TARGET_DIR" -maxdepth 1 \( -name 'redis-contract-*' -o -name 'redis-audit-seeds-*' \) -print -quit) || return 1
+  if test -n "$leftover"; then
+    printf 'Fixture residue detected\n' >&2
+    return 1
+  fi
+  return "$result"
+}
+```
+
+#### Coordinator runner check
+
+From the repository root, run just the synthetic isolation tests without
+Cargo, child processes, services or a target directory.
+
+```sh
+TMPDIR="$PWD" python3 -I -B -m unittest discover -f -s tests/redis-transport-contract/upstream -p test_audit.py -k CaseIsolation
+```
+
+After host clearance, use the setup above. For a short Twin-only check,
+warm the target before the 30-second listing deadline. The second
+command runs just the two documentation examples.
+
+```sh
+timeout -k 5s 180s cargo test --offline --locked -j 1 -p redis-twin --no-run
+fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" doctests
+```
+
+Rust 1.100.1 can select zero doctests with a spaced name and `--exact`.
+The runner derives a whitespace-free line suffix from each listing,
+requires it to match only that example and checks the full reported
+name. Expect two separate one-pass summaries. Stop on any mismatch.
+The [offline stage](#offline-fixture-checks) includes this check.
+The [live stage](#live-plan-after-independent-review) stays on hold.
+
+At `50416592741babcfc255dc2bedd92cac30336a5e` on macOS arm64 with
+Python 3.14.5, all 32 in-process tests passed, including 16 for runner
+isolation. The [Python block below](#static-review-of-the-joined-fixtures)
+disabled child launches. Synthetic results covered ambiguous suffixes,
+zero matches, incorrect names, residue, wrong client features and a
+same-size executable replacement after listing. Mocked commands still
+selected 422 distinct offline cases and all 35 short live cases.
+Neither Cargo nor Rust tests, Redis or an upstream audit ran. Confirm
+both real doctest selections and binary checks after clearance.
+
+#### Offline fixture checks
+
+Run this stage only when builds and local subprocesses are allowed.
+The [exact scripted selections](../tests/redis-transport-contract/upstream/trial.py)
+must match each fixture binary's non-ignored roster. Neither live nor
+seeded cases run. The library, stream and Twin documentation tests run
+one case at a time. Each client also has a separate in-memory probe with
+78 required rows. Cargo's offline flag alone does not stop a server launch.
+
+The two supervisor regressions re-enter only non-ignored tests in the
+same binary. They hold a loopback listener without accepting traffic,
+create a blank private log and exercise pipe closure, forced exit and
+a malformed readiness report. A gated child stays alive past a 20 ms
+test budget so `close()` must report a timeout before it can be reaped.
+The Unix status test covers a bad acknowledgement with a timeout,
+a wrong exit code, the wrong signal and both expected exits.
+The TLS regression uses one-shot loopback listeners and a scripted
+in-memory peer. It cancels before accept and during the handshake, then
+checks the identity on a successful reconnect with the same factory.
+
+```sh
+cargo --offline --locked fmt --all -- --check
+cargo --offline --locked fmt --manifest-path "$M" --all -- --check
+timeout -k 5s 180s cargo test --offline --locked -j 1 -p redis-transport -p redis-twin --no-run
+timeout -k 5s 180s cargo clippy --offline --locked -j 1 -p redis-transport -p redis-twin --all-targets -- -D warnings
+for features in upstream-seeds upstream-seeds,transport; do
+  timeout -k 5s 180s cargo test --offline --locked -j 1 --manifest-path "$M" --features "$features" --test upstream --no-run
+  timeout -k 5s 180s cargo clippy --offline --locked -j 1 --manifest-path "$M" --features "$features" --all-targets -- -D warnings
+done
+fixture_trial timeout -k 5s 30s python3 -I -B -m unittest discover -f -s "$U" -p 'test_*.py'
+fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" offline
+```
+
+The runner repeats the four Transport checks for close, parent loss,
+exit attribution and TLS cancellation three times each. The Python
+suite includes two process tests, so it also needs subprocess clearance.
+
+#### Static review of the joined fixtures
+
+At `dff0668f6d4717ee628c3f3295cd2895391e33f8` on macOS arm64,
+direct rustfmt with Rust 1.100.1 and 22 in-process Python 3.14.5 tests
+passed. The two process tests were excluded. To repeat only these
+checks from the repository root, without creating a target, run
+
+```sh
+RUSTUP_TOOLCHAIN=1.100.1 rustfmt --edition 2024 --check \
+  crates/redis-transport/tests/support/disposable.rs crates/redis-transport/tests/real.rs \
+  crates/redis-transport/tests/upstream_tls.rs crates/redis-twin/tests/redis.rs \
+  tests/redis-transport-contract/tests/upstream/main.rs
+TMPDIR="$PWD" python3 -I -B - <<'PY'
+from pathlib import Path
+import sys
+import unittest
+
+def local_only(event, args):
+    if event.startswith(("subprocess.", "socket.connect", "socket.bind", "os.system",
+                         "os.spawn", "os.fork", "os.exec", "os.posix_spawn", "os.kill")):
+        raise AssertionError(event)
+
+sys.addaudithook(local_only)
+sys.path.insert(0, str(Path("tests/redis-transport-contract/upstream").resolve()))
+import test_audit, test_inventory
+groups = (test_inventory.SourceGuards, test_audit.Decisions, test_audit.CaseIsolation,
+          test_audit.Results)
+checks = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(g) for g in groups)
+result = unittest.TextTestRunner(failfast=True).run(checks)
+sys.exit(0 if result.wasSuccessful() and not result.skipped and result.testsRun else 1)
+PY
+```
+
+The table counts Unix declarations and the two Twin documentation
+examples. It does not report execution. A static comparison followed
+the module and feature gates, the shared helper and the seed macro.
+For each pin, the local decisions link 200 Transport and 117 Twin
+contract names, including the seeds. Each client adds 11 local-only
+cases, nine supervisor cases and two identity guards. The 1,498 and
+1,500 decision keys retain their previous dispositions. No upstream
+tree was read.
+
+| Target | Offline | Live | Seed | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Transport crate | 152 | 19 | 0 | 171 |
+| Twin crate, including docs | 144 | 5 | 0 | 149 |
+| Transport contract | 65 | 133 | 24 | 222 |
+| Twin contract | 61 | 54 | 24 | 139 |
+
+With command execution replaced by synthetic listings and results,
+the selections retained all previous offline filters, the 35 short live
+cases and all 14 cases in each two-crate fault repeat. The new Unix
+exit-status test appears in five binaries. The focused set grows from
+187 to 192 distinct checks across the Twin suite, the other short
+live cases and the additional lifecycle checks. Each full audit selects
+393 Transport and 139 Twin checks, plus both in-memory probes.
+
+No Cargo, Clippy, native compilation, Rust test, Redis server or full
+audit ran at this revision. Confirm Cargo artifact selection, actual
+libtest and doctest output, owner exit status and residue handling in
+the cleared trial. A failed OS kill or permanently suspended supervisor
+can still delay reaping indefinitely.
+
+#### Offline cleanup results
+
+At `84404c2a0060eb92fe5aa54ed78a6a868211c072` on macOS 27.0 arm64 with Rust
+1.100.1, the offline commands and filters at that revision passed.
+The counts below include each test once per binary. The three focused
+repeats also passed. Both format checks, strict all-target Clippy, locked
+offline compilation and 18 Python tests passed. The first development
+Clippy run caught an unchecked read in the scripted supervisor. It now
+requires EOF.
+
+| Target | Passed offline | Ignored and unrun | Seeds compiled only |
+| --- | ---: | ---: | ---: |
+| Transport crate | 108 | 19 | 0 |
+| Twin crate, including two doc tests | 143 | 5 | 0 |
+| Transport contract | 64 | 133 | 24 |
+| Twin contract | 60 | 54 | 24 |
+
+Both clients passed 78 in-memory probe cases each. The name lists
+from `--list` and `--list --ignored` matched both checked-in case
+mappings. The seeded binaries list 211 Transport and 128 Twin names,
+plus eight supervisor tests and two contract guards each. The Transport
+crate's TLS cancellation test also receives no upstream credit.
+
+The stalled close returned a timeout while the scripted child still
+held its resources. Releasing the gate allowed the deferred waiter to
+collect its exit. The simulated kill, parent EOF and malformed readiness
+report all released the port and private directory. The shell wrapper
+detected a synthetic leftover on both successful and failing commands.
+No fixture directories remained after the trials.
+
+All Redis, module and live fault cases remain on hold for follow-up
+review. In particular, verify real supervisor cleanup and the TLS
+reconnect and replication paths. Forced exit during active TLS or
+replication remains untested. Neither full pin audit, upstream execution,
+workspace build nor hosted CI ran.
+
+#### Offline result on `7f9fa4d8`
+
+Before the cleanup changes, the offline checks at
+`7f9fa4d8e448d1912a6d3ebc4a1436556f450dec` passed on macOS 27.0 arm64 with
+Rust 1.100.1. Both format checks, strict all-target Clippy for both
+workspace crates and both seeded configurations, locked offline
+compilation and 18 Python tests passed. The following counts exclude
+repeat runs of the filtered library tests.
+
+| Target | Passed offline | Ignored and left unrun | Seed checks compiled only |
+| --- | ---: | ---: | ---: |
+| Transport crate | 103 | 19 | 0 |
+| Twin crate, including two doc tests | 141 | 5 | 0 |
+| Transport contract | 62 | 133 | 24 |
+| Twin contract | 58 | 54 | 24 |
+
+Each client also passed all 78 in-memory probe rows. Comparing
+`--list` and `--list --ignored` output with both checked-in sets of
+case decisions accounted for 211 Transport and 128 Twin contract names
+per pin, including 11 local-only checks and 24 seeds per client. Each
+seeded contract binary also lists six supervisor checks and two contract
+guards outside those counts. The Transport crate's `real` and
+`upstream_tls` binaries use distinct names for the supervisor checks.
+
+These results cover the compiled lists and executed offline checks.
+The upstream Git trees, seeded inputs, live and ignored cases, module
+loading, cleanup under live faults and both full audits remain unverified
+on this revision. There was no workspace build or hosted run.
+
+#### Live plan after independent review
+
+**Do not run this section during the hold.** Use the same private target
+and settings above. Require a trusted TLS-capable Redis 8.10.3 on PATH.
+Leave all Redis address settings unset. Start with the short checks below.
+The worker ACL and ROLE cases apply only to Transport. A failing check,
+timeout or leftover directory stops the trial.
+
+Check that the synthetic reader, temporary user and TLS member can
+run `INFO server` with their added `+info` permission. The restricted
+worker must prove identity before `AUTH` and still receive `NOPERM` for
+`INFO server` afterwards. The listener on a replaced port must observe
+no connection from the old factory, and ROLE must report the bridge port.
+
+```sh
+fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" live
+```
+
+This short stage selects 35 ignored cases. It covers 12 Transport and
+10 Twin contracts, six Transport `real` tests, two `upstream_tls` tests
+and all five live Twin crate tests. The non-ignored Twin suite runs in
+the offline stage. Stop here for a short trial. The separate
+[repeated faults](#disposable-redis-startup) and the two full audits
+require their own clearance.
+
+For the full run, set `REDIS_RS_ARCHIVE` to the local Git archive already
+containing both pins and `REDIS_CONTRACT_MODULES` to the absolute trusted
+installation directory for RedisBloom, RedisJSON and Search. Each audit
+bounds each Cargo command to 180 seconds, runs the two seeded suites and
+the Transport crate serially with ignored tests included, and counts
+fixture checks separately. Inspect each TSV before cleanup. Each pin is
+an independent inventory.
+
+```sh
+test -d "$REDIS_RS_ARCHIVE"
+test -d "$REDIS_CONTRACT_MODULES"
+export REDIS_CONTRACT_MODULES
+for revision in beae89b8cf8880bb69520421cdba8a68344efda3 50ff1eb9bc9fa41ea6282022769bb3693f592d79; do
+  fixture_trial timeout -k 10s 180s python3 -B "$U/audit.py" "$REDIS_RS_ARCHIVE" \
+    --revision "$revision" --run > "$CARGO_TARGET_DIR/$revision.tsv"
+  test -s "$CARGO_TARGET_DIR/$revision.tsv"
+done
+```
+
+#### Finish the fixture trial
+
+After all commands and child processes finish and any residue has been
+investigated, clean only the private target created above.
+
+```sh
+test "$CARGO_TARGET_DIR" = "$PWD/target"
+test ! -L "$CARGO_TARGET_DIR"
+fixture_trial true
+cargo clean --offline --locked
+test ! -e "$CARGO_TARGET_DIR"
+```
 
 ## Direct device transport checks
 
@@ -1101,6 +1408,106 @@ These component checks leave the relay setting off by default. They do
 not close AU-FORMAL-01. The existing [word tests](../crates/redis-transport/loom/tests/words.rs)
 assume both callers are visible to the sweep and check hand-off without
 a competing withdrawal. Wider network acceptance and hosted CI remain separate.
+
+### Disposable Redis startup
+
+The opt-in [Transport](../crates/redis-transport/tests/real.rs) and
+[Twin](../crates/redis-twin/tests/redis.rs) tests start their own
+`redis-server` children on IPv4 loopback. Twin ignores
+`REDIS_TWIN_TEST_ADDRESS`. No running Redis or endpoint settings are needed.
+
+The [launcher](../crates/redis-transport/tests/support/disposable.rs)
+waits for the live child's private log to report readiness after binding.
+It reads at most 128 KiB of log plus one overflow byte and waits up to
+three seconds for readiness within a five-second startup attempt. Only a
+logged bind conflict permits retry, up to five attempts. Held plain and
+TLS listeners must see no connection and return `WouldBlock` on accept.
+Certificate checks vary the server certificate against the bound IPv4
+address. The refusal case reserves the local port of a client connected
+to the fixture without opening another listener.
+
+Each new TCP connection has a deadline and checks the supervisor's child
+handle before and after connecting. Each TLS dial owns a new loopback
+listener and forwards its handshake over that checked socket. Cancellation
+drops the accept queue and aborts any relay still performing the handshake.
+Login can require `AUTH` and `SELECT` before Redis permits `INFO`. Before
+any test mutation, the same session must return the child's `process_id`
+and a unique 40-hex-digit `run_id` from `INFO server`. Every new session
+must match the pinned run. Twin uses a single five-second budget for each
+connect and identity check. The raw RESP2 reader caps the bulk at 64 KiB.
+The replica connects only to a reserved bridge. Its command and snapshot
+channels use two already verified primary sockets and never redial the
+original port.
+
+A supervisor in the same test binary owns the Redis process and a fresh
+private directory. On Unix it runs in a separate process group. Closing
+the control pipe, including on owner death, triggers kill, a one-second
+reap budget and directory removal. Explicit `close()` checks the supervisor
+exit and directory removal within three seconds for a started fixture.
+Cancellation during startup allows another five seconds. On timeout
+the caller reports failure and a separate thread retains the supervisor
+handle through exit and checks the directory. The supervisor stays
+responsible for its Redis child even if the one-second reap budget expires.
+
+The simulated owner stays in the runner's process group. Before starting
+Redis, it reports the supervisor PID and reserved port and waits for
+acknowledgement. The runner tests both killing that owner and closing
+its input pipe. The latter models runner loss without relying on the
+eight-second fallback. On Unix the kill must produce SIGKILL. For EOF,
+the original wait must report exit code 204. A fallback kill, another
+signal or a failed registration cannot satisfy the bad-acknowledgement
+test. Both schedules check directory removal and port
+release even when the readiness check fails. This does not cover a
+permanently suspended supervisor, loss of the supervisor itself or loss
+of the host.
+
+After the [short trial](#live-plan-after-independent-review), the
+coordinator can repeat the earlier two-crate fault checks if cleared.
+Use the same shell setup. Each of three passes runs 11 Transport cases
+and three Twin cases individually, including collisions, replacement,
+login, replication and owner loss. Follow the
+[cleanup steps](#finish-the-fixture-trial) when the trial is complete.
+
+```sh
+fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" repeat-live
+```
+
+#### Fixture lifetime results
+
+On `1e575559aba289d1e833505b1f2dac9e2447c1aa`, after the driver changes
+through `6c128114`, both formatting checks and strict all-target Clippy
+for the two crates passed on macOS 27.0 arm64 with Rust 1.100.1 and
+Redis 8.10.3.
+
+| Local run | Transport | Twin | Total |
+|---|---:|---:|---:|
+| Default | 95 passed, 15 ignored | 141 passed, 5 ignored | 236 passed, 20 ignored |
+| Including disposable Redis | 110 passed | 146 passed | 256 passed |
+| Each of three focused repeats | 11 passed | 3 passed | 14 passed |
+
+Counts include two Twin doc tests in each full run. Both integration
+binaries compile the same six helper tests. All six original Transport
+cases and both live Twin cases passed. Held listeners saw no connection.
+Loss during dial delivered zero TLS or login bytes to the witness. A
+second Redis failed the child check even before the first run was pinned.
+The replica reported its link up and then down on the same reserved
+bridge while the old primary port changed hands.
+
+Both binaries detected the induced teardown errors and verified cleanup
+after forced owner exit. No fixture directories remained after either
+suite or any repeat. The separate upstream contract suites, workspace
+builds, broader network acceptance and hosted CI remain unverified here.
+
+#### Earlier startup evidence
+
+On macOS 27.0 arm64 with Rust 1.100.1 and Redis 8.10.3, `ad476e40`
+passed both formatting checks and strict all-target client Clippy. The
+default run passed 68 tests with eight ignored. All 76 passed with the
+Redis cases enabled, including all six original tests. The two collisions
+and the connection refusal also passed three more times, with no fixture
+directories left after each run. This covers local startup and normal
+teardown. Workspace builds, hosted CI and forced termination remain
+outside this check.
 
 ### Shared Redis drain schedules
 

@@ -1,18 +1,17 @@
-//! Run with a disposable loopback server, never a developer's default Redis.
+//! The two live tests each launch their own disposable Redis child.
 #![forbid(unsafe_code)]
 
-use redis_twin::{Config, Error, Pool, Session, Value, wire::Frame};
-use std::{net::SocketAddr, time::Duration};
-use tokio::{net::TcpStream, task::JoinSet, time::Instant};
+#[path = "../../redis-transport/tests/support/disposable.rs"]
+mod disposable;
 
-async fn connect() -> Session {
-    let address: SocketAddr = std::env::var("REDIS_TWIN_TEST_ADDRESS")
-        .expect("explicit address of the disposable Redis fixture")
-        .parse()
-        .unwrap();
-    assert!(address.ip().is_loopback());
-    let socket = TcpStream::connect(address).await.unwrap();
-    socket.set_nodelay(true).unwrap();
+use disposable::Redis;
+use redis_twin::{Config, Error, Pool, Session, Value, wire::Frame};
+use std::time::Duration;
+use tokio::{task::JoinSet, time::Instant};
+
+async fn connect(server: &Redis) -> Session {
+    assert!(server.addr.ip().is_loopback());
+    let socket = server.checked_stream(deadline()).await.unwrap();
     Session::with_config(
         socket,
         Config {
@@ -25,9 +24,10 @@ async fn connect() -> Session {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires a disposable local Redis"]
+#[ignore = "requires redis-server"]
 async fn saturated_lane_matches_binary_echoes_and_orders_pipeline_rejections() {
-    let lane = connect().await.into_lane().unwrap();
+    let server = Redis::launch(&[], None).await;
+    let lane = connect(&server).await.into_lane().unwrap();
     let mut tasks = JoinSet::new();
     for id in 0..1024u64 {
         let client = lane.clone();
@@ -73,12 +73,15 @@ async fn saturated_lane_matches_binary_echoes_and_orders_pipeline_rejections() {
         lane.query_args(&[b"PING"]).await,
         Ok(Value::Simple(b"PONG".to_vec()))
     );
+    drop(lane);
+    server.close().unwrap();
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable local Redis"]
+#[ignore = "requires redis-server"]
 async fn script_projection_and_wait_use_the_leased_connection() {
-    let pool = Pool::new(vec![connect().await, connect().await]).unwrap();
+    let server = Redis::launch(&[], None).await;
+    let pool = Pool::new(vec![connect(&server).await, connect(&server).await]).unwrap();
     let mut lease = pool.lease(deadline()).await.unwrap();
     let other = pool.lease(deadline()).await.unwrap();
     let id: [&[u8]; 2] = [b"CLIENT", b"ID"];
@@ -106,6 +109,8 @@ async fn script_projection_and_wait_use_the_leased_connection() {
     assert_eq!(lease.execute_args(&id, deadline()).await.unwrap(), original);
     drop((lease, other));
     assert_eq!(pool.available(), 2);
+    drop(pool);
+    server.close().unwrap();
 }
 
 fn deadline() -> Instant {

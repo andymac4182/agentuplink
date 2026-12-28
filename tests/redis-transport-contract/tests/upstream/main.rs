@@ -1,28 +1,48 @@
-//! Independent RESP2 equivalents of the pinned redis-rs cases. See
+//! Independent RESP2 adaptations of the pinned redis-rs cases. See
 //! ../../upstream/README.md for counts, limitations and third-party notices.
 #![forbid(unsafe_code)]
 
 #[path = "../../src/adapter.rs"]
 mod adapter;
 
+#[cfg(feature = "transport")]
+mod acl;
+#[cfg(feature = "transport")]
+mod bloom;
 mod collections;
+mod commands;
 #[cfg(feature = "transport")]
 mod fields;
+#[cfg(feature = "transport")]
+mod geo;
 mod group;
+#[cfg(feature = "transport")]
+mod hotkeys;
+#[cfg(feature = "transport")]
+mod json;
+#[cfg(feature = "transport")]
+mod publisher;
 mod runtime;
 #[cfg(feature = "transport")]
 mod scan;
 mod scripts;
+#[cfg(feature = "transport")]
+mod search;
 mod server;
+mod setup;
 mod sorted;
+mod streams;
 mod strings;
 mod transaction;
+mod types;
+#[cfg(feature = "transport")]
+mod vectors;
 mod wire;
 
 use Value::{Array, Bulk, Integer as Int, NullArray, Simple};
-#[cfg(feature = "transport")]
-use adapter::Lane;
 use adapter::{Error, Value, open};
+#[cfg(feature = "transport")]
+use adapter::{Lane, failure};
 #[cfg(not(feature = "transport"))]
 use fixture::Lane;
 use server::Redis;
@@ -63,6 +83,7 @@ async fn check(lane: &Lane, steps: &[(&str, Value)]) {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn binary_round_trip() {
     let redis = Redis::start().await;
     let lane = redis.lane().await;
@@ -79,22 +100,12 @@ async fn binary_round_trip() {
         ],
     )
     .await;
+    redis.close().unwrap();
 }
 
 #[cfg(not(feature = "transport"))]
 async fn pipeline(lane: &Lane, commands: &[Vec<Vec<u8>>]) -> Result<Vec<Value>, Error> {
     lane.pipeline_before(commands, end()).await
-}
-
-#[cfg(feature = "transport")]
-fn failure(err: transport::Error) -> Error {
-    match err.sent() {
-        transport::Sent::Unknown => Error::OutcomeUnknown,
-        transport::Sent::No => Error::NotDispatched,
-        transport::Sent::Answered => {
-            Error::Server(err.server().unwrap().code().unwrap().to_owned())
-        }
-    }
 }
 
 #[cfg(feature = "transport")]
@@ -191,4 +202,41 @@ fn bytes(value: Value) -> Vec<u8> {
         panic!("expected a non-null bulk string");
     };
     values
+}
+
+#[cfg(feature = "transport")]
+fn field<'a>(map: &'a Value, key: &str) -> &'a Value {
+    find_field(map, &bulk(key)).unwrap_or_else(|| panic!("missing field {key}"))
+}
+
+#[cfg(feature = "transport")]
+fn find_field<'a>(map: &'a Value, key: &Value) -> Option<&'a Value> {
+    let Array(entries) = map else {
+        panic!("expected field list")
+    };
+    let (pairs, rest) = entries.as_chunks::<2>();
+    assert!(rest.is_empty(), "odd field list");
+    let mut values = pairs
+        .iter()
+        .filter_map(|[name, value]| (name == key).then_some(value));
+    let value = values.next();
+    assert!(values.next().is_none(), "repeated field {key:?}");
+    value
+}
+
+#[cfg(feature = "transport")]
+fn number(value: &Value) -> f64 {
+    let Bulk(Some(text)) = value else {
+        panic!("expected text number")
+    };
+    std::str::from_utf8(text).unwrap().parse::<f64>().unwrap()
+}
+
+#[cfg(feature = "transport")]
+fn close(value: &Value, expected: f64, tolerance: f64) {
+    let actual = number(value);
+    assert!(
+        (actual - expected).abs() < tolerance,
+        "{actual} vs {expected}"
+    );
 }

@@ -1,4 +1,4 @@
-use super::wire::{PING, receive};
+use super::wire::{GET, PING, receive};
 use super::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
@@ -6,9 +6,8 @@ use tokio::{
 };
 
 const TICK: Duration = Duration::from_millis(20);
-const GET: &[u8] = b"*2\r\n$3\r\nGET\r\n$1\r\na\r\n";
 
-async fn ended(lane: &Lane) {
+pub(super) async fn ended(lane: &Lane) {
     timeout(Duration::from_secs(3), async {
         #[cfg(feature = "transport")]
         {
@@ -26,11 +25,12 @@ async fn ended(lane: &Lane) {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn closed() {
     let server = Redis::start().await;
     let lane = server.lane().await;
     assert_eq!(run(&lane, "PING").await, Simple(b"PONG".to_vec()));
-    drop(server);
+    server.close().unwrap();
     ended(&lane).await;
     for _ in 0..2 {
         assert_eq!(
@@ -50,45 +50,227 @@ async fn closed() {
         ended(&lane).await;
         assert_eq!(command(&lane, "GET k").await, Err(Error::NotDispatched));
         assert_eq!(run(&other, "PING").await, Simple(b"PONG".to_vec()));
+        server.close().unwrap();
     }
+}
+
+async fn expect_eof(peer: &mut DuplexStream, within: Duration) {
+    assert_eq!(
+        timeout(within, peer.read(&mut [0]))
+            .await
+            .expect("driver kept socket open")
+            .unwrap(),
+        0
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn dropped_handles() {
     let (io, mut peer) = duplex(128);
     let lane = open(io);
-    let clone = lane.clone();
+    let last = lane.clone();
     drop(lane);
-    let query = tokio::spawn(async move { command(&clone, "GET a").await });
-    receive(&mut peer, GET).await;
+    assert!(timeout(TICK, peer.read_u8()).await.is_err());
+    let (answer, ()) = tokio::join!(command(&last, "PING"), async {
+        receive(&mut peer, PING).await;
+        peer.write_all(b"+PONG\r\n").await.unwrap();
+    });
+    assert_eq!(answer, Ok(Simple(b"PONG".to_vec())));
+    assert!(timeout(TICK, peer.read_u8()).await.is_err());
+    drop(last);
+    // The idle driver owes no reply and has no active watchdog.
+    expect_eof(&mut peer, TICK).await;
+}
+
+// Independent observation from the only other connection to this child.
+// CLIENT LIST is fixture traffic because Twin deliberately restricts CLIENT.
+async fn clients(control: &mut tokio::net::TcpStream) -> (usize, usize) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    control
+        .write_all(b"*2\r\n$6\r\nCLIENT\r\n$4\r\nLIST\r\n")
+        .await
+        .unwrap();
+    let mut input = BufReader::new(control);
+    let mut header = String::new();
+    // The largest accepted header is "$16383\r\n".
+    (&mut input).take(8).read_line(&mut header).await.unwrap();
+    let length: usize = header
+        .strip_prefix('$')
+        .unwrap()
+        .strip_suffix("\r\n")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(length < 16 * 1024);
+    let mut list = vec![0; length + 2];
+    input.read_exact(&mut list).await.unwrap();
+    assert_eq!(&list[length..], b"\r\n");
+    let mut count = 0;
+    let mut blocked = 0;
+    for row in list[..length]
+        .split(|b| *b == b'\n')
+        .filter(|r| !r.is_empty())
+    {
+        assert!(row.starts_with(b"id="));
+        let flags = row
+            .split(|b| *b == b' ')
+            .find_map(|field| field.strip_prefix(b"flags="))
+            .unwrap();
+        count += 1;
+        blocked += usize::from(flags.contains(&b'b'));
+    }
+    (count, blocked)
+}
+
+async fn observe(control: &mut tokio::net::TcpStream, connected: usize, blocked: usize) {
+    timeout(Duration::from_millis(500), async {
+        while clients(control).await != (connected, blocked) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("Redis did not observe expected connection state");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable redis-server"]
+async fn real_dropped_handles() {
+    let server = Redis::start().await;
+    let mut control = server.stream().await;
+    let lane = server.lane().await;
+    let last = lane.clone();
+    drop(lane);
+    assert_eq!(run(&last, "PING").await, Simple(b"PONG".to_vec()));
+    observe(&mut control, 2, 0).await;
+    drop(last);
+    observe(&mut control, 1, 0).await;
+    server.close().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable redis-server"]
+async fn drop_blocked_lease() {
+    let server = Redis::start().await;
+    let mut control = server.stream().await;
+    for op in [
+        #[cfg(feature = "transport")]
+        "BLPOP missing 0",
+        "XREAD BLOCK 0 STREAMS missing 0",
+    ] {
+        let mut lease = transaction::Exclusive::new(&server).await;
+        let pool = lease.pool.clone();
+        #[cfg(not(feature = "transport"))]
+        assert_eq!(
+            lease.send("BLPOP missing 0").await,
+            Err(Error::NotDispatched)
+        );
+        observe(&mut control, 2, 0).await;
+        let start = Instant::now();
+        // The operation owns the exclusive lease. Wait until Redis actually
+        // reports it blocked, then drop the whole future without an answer.
+        tokio::select! {
+            biased;
+            _ = async move { lease.send(op).await } => panic!("blocking read finished early"),
+            () = observe(&mut control, 2, 1) => {}
+        }
+        observe(&mut control, 1, 0).await;
+        assert!(start.elapsed() < Duration::from_secs(2));
+        transaction::after_discard(&pool).await;
+        drop(pool);
+        observe(&mut control, 1, 0).await;
+    }
+    server.close().unwrap();
+}
+
+async fn abandon(lane: Lane, peer: &mut DuplexStream) {
+    let query = tokio::spawn(async move { command(&lane, "GET a").await });
+    receive(peer, GET).await;
     query.abort();
     assert!(query.await.unwrap_err().is_cancelled());
-    assert_eq!(
-        timeout(Duration::from_secs(3), peer.read_u8())
+}
+
+#[tokio::test(start_paused = true)]
+async fn drop_during_drain() {
+    let (io, mut peer) = duplex(128);
+    let start = Instant::now();
+    abandon(open(io), &mut peer).await;
+    // The cancelled task owned the last handle. Drain the outstanding GET
+    // before closing, even if only the trailing LF is missing.
+    assert!(timeout(TICK, peer.read_u8()).await.is_err());
+    peer.write_all(b"$4\r\nlate\r").await.unwrap();
+    assert!(timeout(TICK, peer.read_u8()).await.is_err());
+    peer.write_all(b"\n").await.unwrap();
+    expect_eof(&mut peer, TICK).await;
+    assert!(start.elapsed() < Duration::from_millis(100));
+}
+
+#[tokio::test(start_paused = true)]
+async fn abandoned_watchdog() {
+    let (io, mut peer) = duplex(128);
+    let lane = open(io);
+    let start = Instant::now();
+    abandon(lane.clone(), &mut peer).await;
+    // Keep the last handle. With no reply the 2s watchdog alone retires it.
+    assert!(
+        timeout(Duration::from_millis(1990), peer.read_u8())
             .await
-            .unwrap()
-            .unwrap_err()
-            .kind(),
-        std::io::ErrorKind::UnexpectedEof
+            .is_err()
     );
+    expect_eof(&mut peer, TICK).await;
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert_eq!(command(&lane, "PING").await, Err(Error::NotDispatched));
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_handle_watchdog() {
+    for partial in [false, true] {
+        let (io, mut peer) = duplex(4);
+        let start = Instant::now();
+        abandon(open(io), &mut peer).await;
+        if partial {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // More than the duplex capacity, so the driver must read.
+            timeout(TICK, peer.write_all(b"$5\r\nlater\r"))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        // No additional handle, reply completion or peer EOF. Partial input
+        // must not restart the watchdog measured from the initial dispatch.
+        let before = start + Duration::from_millis(1990);
+        assert!(
+            tokio::time::timeout_at(before, peer.read_u8())
+                .await
+                .is_err()
+        );
+        expect_eof(&mut peer, TICK).await;
+        assert!((Duration::from_secs(2)..=Duration::from_millis(2010)).contains(&start.elapsed()));
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn cancelled_rejection() {
     let (io, mut peer) = duplex(128);
     let lane = open(io);
-    let other = lane.clone();
-    let query = tokio::spawn(async move { command(&other, "GET a").await });
-    receive(&mut peer, GET).await;
-    query.abort();
-    assert!(query.await.unwrap_err().is_cancelled());
-    peer.write_all(b"-WRONGTYPE synthetic\r\n").await.unwrap();
-    let (answer, ()) = tokio::join!(command(&lane, "PING"), async {
-        receive(&mut peer, PING).await;
-        peer.write_all(b"+PONG\r\n").await.unwrap();
-    });
-    assert_eq!(answer, Ok(Simple(b"PONG".to_vec())));
-    assert!(timeout(TICK, peer.read_u8()).await.is_err());
+    for response in [
+        b"-WRONGTYPE synthetic\r\n".as_slice(),
+        b"-TRYAGAIN busy\r\n",
+    ] {
+        abandon(lane.clone(), &mut peer).await;
+        peer.write_all(response).await.unwrap();
+        // No repeat GET even beyond the reference's 64ms retry interval.
+        assert!(
+            timeout(Duration::from_millis(100), peer.read_u8())
+                .await
+                .is_err()
+        );
+        let (answer, ()) = tokio::join!(command(&lane, "PING"), async {
+            receive(&mut peer, PING).await;
+            peer.write_all(b"+PONG\r\n").await.unwrap();
+        });
+        assert_eq!(answer, Ok(Simple(b"PONG".to_vec())));
+        assert!(timeout(TICK, peer.read_u8()).await.is_err());
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -156,6 +338,8 @@ async fn unsupported_modes() {
         "DISCARD",
         "BLPOP k 0",
         "XREAD BLOCK 0 STREAMS a 0",
+        "XREADGROUP GROUP STREAMS c BLOCK 0 STREAMS s >",
+        "XREADGROUP GROUP g streams COUNT 1 BLOCK 0 STREAMS s >",
     ] {
         assert_eq!(
             command(&lane, cmd).await,
@@ -167,6 +351,22 @@ async fn unsupported_modes() {
             Err(Error::NotDispatched)
         );
     }
+    // Neither the blocking command nor a pipeline prefix may reach the peer.
+    assert!(timeout(TICK, peer.read_u8()).await.is_err());
+    let read = "XREADGROUP GROUP g BLOCK STREAMS s >";
+    #[cfg(feature = "transport")]
+    {
+        let mut expected = PING.to_vec();
+        wire::encode(&Array(args(read).iter().map(bulk).collect()), &mut expected);
+        let requests = ["PING", read];
+        let (answers, ()) = tokio::join!(group(&lane, &requests), async {
+            receive(&mut peer, &expected).await;
+            peer.write_all(b"+PONG\r\n*-1\r\n").await.unwrap();
+        });
+        assert_eq!(answers, [Simple(b"PONG".to_vec()), NullArray]);
+    }
+    #[cfg(not(feature = "transport"))]
+    assert_eq!(command(&lane, read).await, Err(Error::NotDispatched));
     let (answer, ()) = tokio::join!(command(&lane, "PING"), async {
         receive(&mut peer, PING).await;
         peer.write_all(b"+PONG\r\n").await.unwrap();
@@ -175,6 +375,7 @@ async fn unsupported_modes() {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn empty() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -197,6 +398,7 @@ async fn empty() {
     #[cfg(feature = "transport")]
     assert_eq!(raw(&lane, &[b""]).await, Err(Error::Server("ERR".into())));
     assert_eq!(run(&lane, "PING").await, Simple(b"PONG".to_vec()));
+    server.close().unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -219,12 +421,17 @@ async fn byte_status() {
 }
 
 fn bounded(io: DuplexStream, batches: usize, commands: usize) -> Lane {
+    bounded_bytes(io, batches, commands, 16 * 1024)
+}
+
+fn bounded_bytes(io: DuplexStream, batches: usize, commands: usize, batch_bytes: usize) -> Lane {
     #[cfg(feature = "transport")]
     return Lane(transport::share_verified(
         io,
         transport::SharedConfig {
             batches,
             far_batches: batches,
+            batch_bytes,
             batch_commands: commands,
             queue_commands: commands.max(3),
             ..Default::default()
@@ -235,6 +442,7 @@ fn bounded(io: DuplexStream, batches: usize, commands: usize) -> Lane {
         io,
         fixture::Config {
             max_batches: batches,
+            batch_bytes,
             batch_commands: commands,
             queue: commands.max(3),
             ..Default::default()
@@ -243,6 +451,44 @@ fn bounded(io: DuplexStream, batches: usize, commands: usize) -> Lane {
     .unwrap()
     .into_lane()
     .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn batch_byte_boundary() {
+    // Only one batch can be in flight. Hold it with a PING so the next two
+    // independent, already polled callers compete for the same byte budget.
+    const LIMIT: usize = 40;
+    for (last, extra) in [("GET b", 0), ("GET bb", 1)] {
+        let mut second = Vec::new();
+        wire::encode(&Array(args(last).iter().map(bulk).collect()), &mut second);
+        assert_eq!(GET.len() + second.len(), LIMIT + extra);
+        let (io, mut peer) = duplex(128);
+        let lane = bounded_bytes(io, 1, 4, LIMIT);
+        let gate = lane.clone();
+        let first = tokio::spawn(async move { command(&gate, "PING").await });
+        receive(&mut peer, PING).await;
+        let mut a = std::pin::pin!(command(&lane, "GET a"));
+        let mut b = std::pin::pin!(command(&lane, last));
+        assert!(timeout(TICK, &mut a).await.is_err());
+        assert!(timeout(TICK, &mut b).await.is_err());
+        assert!(timeout(TICK, peer.read_u8()).await.is_err());
+        peer.write_all(b"+PONG\r\n").await.unwrap();
+        assert_eq!(first.await.unwrap(), Ok(Simple(b"PONG".to_vec())));
+        receive(&mut peer, GET).await;
+        if extra == 0 {
+            timeout(TICK, receive(&mut peer, &second)).await.unwrap();
+        } else {
+            assert!(timeout(TICK, peer.read_u8()).await.is_err());
+        }
+        peer.write_all(b"$1\r\nA\r\n").await.unwrap();
+        assert_eq!(a.await, Ok(bulk("A")));
+        if extra != 0 {
+            timeout(TICK, receive(&mut peer, &second)).await.unwrap();
+        }
+        peer.write_all(b"$1\r\nB\r\n").await.unwrap();
+        assert_eq!(b.await, Ok(bulk("B")));
+        assert!(timeout(TICK, peer.read_u8()).await.is_err());
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -353,14 +599,12 @@ async fn big_duplex() {
     .expect("both directions blocked");
 }
 
-#[tokio::test]
-async fn settings() {
-    fn shared<T: Send + Sync>() {}
-    shared::<Lane>();
-    let server = Redis::start().await;
-    let stream = server.stream().await;
+fn configured(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    batches: usize,
+) -> Result<Lane, Error> {
     #[cfg(feature = "transport")]
-    let lane = {
+    {
         let default = transport::SharedConfig::default();
         assert_eq!(
             (
@@ -374,17 +618,17 @@ async fn settings() {
         let custom = transport::SharedConfig {
             queue_commands: 100,
             batch_bytes: 16 * 1024 * 1024,
-            batches: 4,
+            batches,
             ..default
         };
         assert_eq!(
             (custom.queue_commands, custom.batches, custom.batch_bytes),
-            (100, 4, 16 * 1024 * 1024)
+            (100, batches, 16 * 1024 * 1024)
         );
-        Lane(transport::share_verified(stream, custom))
-    };
+        Ok(Lane(transport::share_verified(stream, custom)))
+    }
     #[cfg(not(feature = "transport"))]
-    let lane = {
+    {
         let default = fixture::Config::default();
         assert_eq!(
             (
@@ -398,18 +642,50 @@ async fn settings() {
         let custom = fixture::Config {
             queue: 100,
             batch_bytes: 16 * 1024 * 1024,
-            max_batches: 4,
+            max_batches: batches,
             ..default
         };
         assert_eq!(
             (custom.queue, custom.max_batches, custom.batch_bytes),
-            (100, 4, 16 * 1024 * 1024)
+            (100, batches, 16 * 1024 * 1024)
         );
-        fixture::Session::with_config(stream, custom)
-            .unwrap()
-            .into_lane()
-            .unwrap()
-    };
+        fixture::Session::with_config(stream, custom)?.into_lane()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn configured_batches() {
+    fn shared<T: Send + Sync>() {}
+    shared::<Lane>();
+    // The upstream setting is a permit count. Our counts refer to batches.
+    // Check acceptance and dispatch, not 128 simultaneous operations.
+    for batches in [0, 4, 16, 17, 128] {
+        let (io, mut peer) = duplex(128);
+        let configured = configured(io, batches);
+        #[cfg(not(feature = "transport"))]
+        if !(1..=16).contains(&batches) {
+            assert!(matches!(configured, Err(Error::NotDispatched)));
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            continue;
+        }
+        let lane = configured.unwrap();
+        let (result, ()) = timeout(TICK, async {
+            tokio::join!(command(&lane, "GET a"), async {
+                receive(&mut peer, GET).await;
+                peer.write_all(b"$1\r\nx\r\n").await.unwrap();
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Ok(bulk("x")));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable redis-server"]
+async fn settings() {
+    let server = Redis::start().await;
+    let lane = configured(server.stream().await, 4).unwrap();
     check(&lane, &[("SET k value", ok()), ("GET k", bulk("value"))]).await;
     #[cfg(feature = "transport")]
     {
@@ -449,9 +725,11 @@ async fn settings() {
             Err(Error::NotDispatched)
         ));
     }
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn uncached() {
     let server = Redis::start().await;
     let reader = server.lane().await;
@@ -535,9 +813,11 @@ async fn uncached() {
             Array(vec![Bulk(None), Bulk(None)])
         );
     }
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn simple_commands() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -577,4 +857,44 @@ async fn simple_commands() {
                 .any(|[k, v]| *k == bulk("set-max-intset-entries") && matches!(v, Bulk(Some(_))))
         );
     }
+    server.close().unwrap();
+}
+
+// Pin the reason for excluding entire command families. If the fixture ever
+// gains a verb in this list, re-evaluate the corresponding upstream cases.
+#[cfg(not(feature = "transport"))]
+#[tokio::test(start_paused = true)]
+async fn excluded_verbs() {
+    let (io, mut peer) = duplex(256);
+    let lane = open(io);
+    for family in [
+        "HKEYS HSCAN HMSET HINCRBY HINCRBYFLOAT",
+        "CONFIG OBJECT SETEX INCREX",
+        "GEOADD GEODIST GEOHASH GEOPOS GEORADIUS GEORADIUSBYMEMBER",
+        "VADD VCARD VDIM VEMB VGETATTR VINFO VLINKS VRANDMEMBER VREM VSETATTR VSIM",
+        "HOTKEYS CLUSTER ROLE PUBLISH SPUBLISH PUBSUB",
+        "XACK XACKDEL XAUTOCLAIM XCFGSET XCLAIM XDEL XDELEX XGROUP XINFO XNACK XPENDING XREADGROUP XREVRANGE XTRIM",
+        "BF.ADD BF.CARD BF.EXISTS BF.INFO BF.INSERT BF.MADD BF.MEXISTS BF.RESERVE BF.SCANDUMP BF.LOADCHUNK",
+        "JSON.ARRAPPEND JSON.ARRINDEX JSON.ARRINSERT JSON.ARRLEN JSON.ARRPOP JSON.ARRTRIM JSON.CLEAR JSON.DEBUG JSON.DEL JSON.FORGET JSON.GET JSON.MERGE JSON.MGET JSON.MSET JSON.NUMINCRBY JSON.NUMMULTBY JSON.OBJKEYS JSON.OBJLEN JSON.RESP JSON.SET JSON.STRAPPEND JSON.STRLEN JSON.TOGGLE JSON.TYPE",
+        "FT.CREATE FT.SEARCH FT.INFO FT.DROPINDEX",
+    ] {
+        for verb in family.split_ascii_whitespace() {
+            let call = args(&format!("{verb} x"));
+            assert_eq!(
+                lane.query_before(&call, end()).await,
+                Err(Error::NotDispatched),
+                "{verb}"
+            );
+            assert_eq!(
+                pipeline(&lane, &[args("SET x y"), call]).await,
+                Err(Error::NotDispatched),
+                "{verb}"
+            );
+        }
+    }
+    let (reply, ()) = tokio::join!(command(&lane, "PING"), async {
+        receive(&mut peer, PING).await;
+        peer.write_all(b"+PONG\r\n").await.unwrap();
+    });
+    assert_eq!(reply, Ok(Simple(b"PONG".to_vec())));
 }

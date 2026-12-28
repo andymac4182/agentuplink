@@ -1,0 +1,49 @@
+[redis-test/src/lib.rs]
+17 | types::forms | = | EXISTS returns one and zero for present and absent keys on a real connection.
+241 | - wire::refuses_resp3 | = | The mock macro's example combines a boolean and a map. Neither is a RESP2 type.
+548 553 558 563 568 573 578 782 787 792 797 802 807 812 | - types::integer_projection | = | No mock scalar constructor or macro. Check the resulting integer kind and value separately.
+583 597 622 636 817 829 | - types::forms | = | No mock From conversion for Rust strings or byte containers. Check real binary bulk arguments and replies.
+611 616 841 846 | - wire::refuses_resp3 | = | No mock boolean or RESP3 Boolean.
+650 660 732 851 858 863 871 879 896 | - types::retained wire::wide_arrays | = | No Value identity conversion or recursive array literal syntax. Guard empty, singleton and mixed nested array shape.
+676 706 914 919 927 935 952 970 975 983 991 1008 | - wire::refuses_resp3 | = | Mock set and map constructors and macro grammar require types absent from the RESP2 clients.
+741 | - types::retained | = | ServerError mock wrapping has no equivalent. Nested server rejection codes survive retention.
+751 759 767 772 777 | - types::retained wire::nested_error_and_nulls | = | No simple, nil or OK macro syntax. Status, null and nested frame kinds remain distinct.
+
+[redis/src/commands/conversions.rs]
+70 83 96 125 138 151 | - types::retained | = | No Vec versus singleton inference, including the ambiguous two-string case. The observed array structure is definitive.
+112 167 | - types::forms | = | The clients accept nonnumeric bulks. There is no failed i64 or Vec conversion on receipt.
+183 192 | - types::retained | = | No recursive flatten-to-u64 conversion or leaf conversion error. Preserve nested array boundaries.
+
+[redis/src/types.rs]
+270 | strings::conditional_set | = | Exercise equal and unequal value and digest conditions, passing tokens explicitly.
+787 | setup::server_info | = | Extract the role from real INFO and check an absent field.
+1059 | - wire::packed_arguments | = | No message length reservation and in-place protobuf writer. Check exact binary argument boundaries.
+2894 | - strings::digest_and_conditional_delete strings::conditional_set | - strings::conditional_set | No local calculate_value_digest helper. Conditional SET accepts a known server digest as an argument.
+
+[redis/tests/test_bignum.rs]
+45 58 | - types::forms wire::refuses_resp3 | = | No Decimal or BigDecimal parsing, float metadata or double conversion. Preserve exact signed fractional text.
+71 89 | - types::forms wire::refuses_resp3 | = | No signed or unsigned BigInt conversion or fractional double rejection. Preserve both signs beyond 128 bits.
+
+[redis/tests/test_types.rs]
+16 25 38 48 59 | - wire::truncated_or_clean_end wire::error_codes_are_answers | = | No redis-rs error kind or IO, JSON or rustls source wrapping and downcasting. Check unanswered versus answered calls.
+81 146 224 | - wire::packed_arguments types::byte_containers | = | No separate or combined ToRedisArgs metadata, single-argument hints or numeric Deref forwarding. Guard actual lengths and boundaries.
+111 | - wire::packed_arguments | wire::packed_arguments | Twin preflights the exact encoded size of binary and numeric fields and refuses a one-byte shortfall. No typed flattening or payload-only size API. Transport has no public size preflight.
+273 | - types::retained setup::server_info | = | No typed InfoDict getter, numeric cast or missing-key Option. Read raw INFO fields.
+288 | - types::retained setup::roles | - types::retained | No typed Role conversion. Preserve all four reply shapes in memory. Only transport can also request ROLE from a live primary and syncing replica.
+359 385 423 424 425 426 427 428 429 430 431 432 433 434 476 | - types::integer_projection | = | No FromRedisValue casts, range errors or unsigned wrapping. Check the same boundaries with caller-side checked casts and decimal parsing.
+465 466 467 468 469 470 471 472 520 | - wire::refuses_resp3 | = | No double values or coercion to integers. Refuse the RESP3 marker.
+568 577 590 603 627 658 | - types::retained types::forms | = | No automatic Box, Arc, Rc, Vec or slice conversions. The caller can retain the reply and copy its bytes.
+695 704 713 722 | - types::retained | = | No conversion from a scalar to a vector of one bool, integer or String.
+730 743 1470 1486 | - types::retained | = | No fixed-arity tuple decoder or arity error. Both regular and irregular nested sequences remain arrays.
+765 878 921 | - types::retained | = | No automatic conversion of alternating fields to standard or hashbrown maps or sets. Preserve pair order and odd lengths.
+816 1443 1526 | - wire::refuses_resp3 | = | RESP3 maps, attributes and mixed nested tuples require unsupported frame kinds.
+957 | - types::retained wire::refuses_resp3 | = | No conversion of integer, string, nil or status to bool. The RESP3 Boolean marker is rejected.
+1006 1036 1065 | - types::forms types::retained | = | No Bytes, UUID or CString decoding or type errors. Opaque bytes, 16-byte values and embedded NUL round-trip, with no status or nil coercion.
+1099 | types::integer_arguments types::byte_containers | types::byte_containers | String and str arguments reach Redis unchanged. Transport also writes signed integers directly. Neither automatically flattens maps or sets.
+1151 | types::byte_containers | = | Arc, Box and Rc wrapping a binary slice produce identical fields. No automatic number, list or map expansion through Deref.
+1178 | types::byte_containers | = | Borrowed and owned Cow byte slices match the direct binary argument. No implicit conversion from Cow of arbitrary types.
+1197 | - types::byte_containers | = | No Cow argument count or floating-point metadata. Check the observed byte field separately.
+1220 1253 1321 | - wire::packed_arguments | = | No tuple or command-option enum arity, default expire token omission or size hints. Caller provides the tokens.
+1350 1395 | wire::wide_arrays wire::packed_arguments | = | 1000 individual decimal arguments and bulk replies preserve order and count. No typed array inference.
+1374 | types::forms wire::wide_arrays | = | A 1000-byte sequence is one binary argument and round-trips. An integer array of those octets retains 1000 elements.
+1419 | wire::wide_arrays | = | Empty array and nil retain distinct shapes. There is no implicit nil-to-empty conversion.

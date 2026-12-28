@@ -15,7 +15,7 @@
 2717 2852 2919 3103 | sorted::aggregate | - | Intersections and unions, unweighted and weighted SUM, MIN, MAX and COUNT. Check name-only, scores, stored cardinality and readback. Twin has no sorted-set algebra.
 3153 3185 5087 | sorted::scores_and_sampling | - | Inclusive lexical removal, random positive, negative and absent count with and without scores, ZMSCORE with holes. Twin has none of these commands.
 3233 3251 3388 | collections::sets | - collections::sets | Membership false and true, ordered multi-membership, rename and union count. Twin supports the initial SADD and SMEMBERS but lacks the tested commands.
-3262 3291 | collections::object_details | - | Inspect encoding, idle time, references and LFU counter before and after a read. Twin omits OBJECT.
+3262 3291 | collections::object_details | - runtime::excluded_verbs | Inspect encoding, idle time and references. Set the dedicated child to allkeys-lfu via CONFIG and check its counter before and after a read. Twin omits CONFIG and OBJECT.
 4761 4969 | sorted::pop | - | Single and multiple blocking pops, ordered nonblocking pops in both directions, remaining lengths, timeout and missing key. No sorted-set pops on Twin.
 4796 | sorted::updates | = | NX, XX, CH, LT, GT, unqualified updates and INCR. Check retained scores via ZRANGE and also ZSCORE on transport.
 4956 | - sorted::ranges sorted::pop | - sorted::ranges | No tuple decoder for synthetic flat or nested scores. Preserve the actual RESP2 shapes.
@@ -33,14 +33,15 @@
 [redis/src/cmd.rs]
 230 1201 | - | = | No command-local cache configuration to set or clear.
 421 792 | scan::values | - | Iterate SSCAN results until zero. Twin lacks SSCAN.
-671 678 765 1068 1086 1139 | wire::packed_arguments strings::ordered_keys | = | Exact packed bytes, lengths and field order, SET numeric and binary values, PING.
+671 678 765 1068 1086 1139 | wire::packed_arguments strings::ordered_keys types::integer_arguments | wire::packed_arguments strings::ordered_keys | Exact packed bytes, lengths and field order, SET numeric and binary values, PING. Twin checks its public size preflight and transport its integer writer.
 686 | collections::sets | = | Consume all SMEMBERS, with no cursor iterator required.
 734 | group::reuse | = | Clear between command lists and verify only the second write remains.
 1159 | wire::packed_arguments scan::values | wire::packed_arguments | Exact decimal argument framing including 512. Only transport can also issue cursor commands.
 1182 | - group::reuse | = | No reusable Cmd buffer retaining capacity or no-response state after clear.
-1220 1240 1264 1281 1299 1322 | - wire::packed_arguments binary_round_trip | = | No Write or BufMut streaming argument builder. Check completed empty, multiple and binary argument boundaries separately.
+1220 1264 1281 1322 | - wire::packed_arguments binary_round_trip | types::two_piece_argument | Twin concatenates two slices into one argument in its request buffer, including empty and binary parts. No general Write or BufMut builder. Transport takes a completed field.
+1240 1299 | - wire::packed_arguments | - types::two_piece_argument | Neither builds several streamed fields at once. Twin can assemble one field per command. Check the key and value positions separately.
 1336 | - scan::values | - | No client-managed iterator or prefetch. Transport exposes complete pages and lets the caller request the next.
-1411 | - wire::packed_arguments | = | No public Cmd::arg_idx lookup. The on-wire order is checked separately.
+1411 | - wire::packed_arguments | - types::two_piece_argument | No public Cmd::arg_idx lookup. Check the on-wire order and refusal of invalid prefix indices on Twin.
 1434 1443 1451 | - | = | No reply rewrite hint, CmdRef conversion or hint clearing.
 
 [redis/src/commands/macros.rs]
@@ -59,7 +60,8 @@
 [redis/src/lib.rs]
 52 | - | = | Crate import example without a Redis operation.
 70 | transaction::conflict | = | SET and GET on a leased connection. No r2d2 dependency or adapter.
-139 171 197 223 511 | strings::ordered_keys | = | Scalar operations, nil reads and MGET bytes. No implicit Rust target-type conversion.
+139 171 197 511 | strings::ordered_keys | = | Scalar operations, nil reads and MGET bytes. No implicit Rust target-type conversion.
+223 | strings::ordered_keys binary_round_trip collections::hashes collections::sets | strings::ordered_keys binary_round_trip collections::hashes collections::sets runtime::excluded_verbs | Scalar, nil, binary, HGETALL, SMEMBERS and MGET replies. HKEYS returns the remaining fields on Transport and Twin refuses it. Neither coerces results into typed Rust collections.
 153 | collections::object_details | - | MEMORY USAGE as separate arguments. Twin has no MEMORY command.
 305 | scan::values | - | Full SSCAN cursor traversal. No Twin SSCAN.
 329 377 | group::ordered_updates | = | SETs and GETs in a non-atomic group.

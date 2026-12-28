@@ -1,0 +1,34 @@
+# Twin does not admit JSON commands. runtime::excluded_verbs checks this
+# both alone and in a mixed pipeline. Transport uses RESP2 and explicit JSON.
+[redis-test/src/server.rs]
+68 199 | json::condition | - runtime::excluded_verbs | Configure a fresh server with the local JSON module, connect at its ephemeral endpoint and exercise a command.
+[redis-test/src/test_context.rs]
+17 140 | json::condition | - runtime::excluded_verbs | Context setup with RedisJSON and a working connection. No redis-test context type.
+
+[redis/src/commands/json.rs]
+43 | json::condition | - runtime::excluded_verbs | Combine NX and FPHA FP32 on an array.
+168 207 | - json::condition | - runtime::excluded_verbs | No serde or default and conditional JSON command builder. Check explicit document and NX arguments.
+181 192 217 | - json::precision json::condition | - runtime::excluded_verbs | No order-independent existence and precision setters. Check four FPHA type names, XX and NX after the value.
+233 242 252 | - json::precision | - runtime::excluded_verbs | No serialization of a Rust matrix, array or object. Explicit serialized inputs preserve empty, nested and object fields.
+267 281 | - json::mixed | - runtime::excluded_verbs | No RedisJsonType owned or borrowed conversion or parse error. Check raw type strings and retain unrecognized text and nil.
+
+[redis/tests/test_async.rs]
+500 | json::replies | - runtime::excluded_verbs | Real MULTI and EXEC, check all slots including those ignored upstream. Two wrong-type messages begin with Existing, a free-form token excluded by the transport's uppercase code policy. Check path failure, valid JSON and following GET.
+547 | json::replies | - runtime::excluded_verbs | Pipeline without the module, preserving the error slot between successful calls. Ignore filtering is caller-side.
+
+[redis/tests/test_module_json.rs]
+21 | - json::overflow | - runtime::excluded_verbs | No local serde failure for a non-string object key. Verify the separate Redis rejection of invalid key syntax and absence of a write.
+52 75 98 | json::arrays | - runtime::excluded_verbs | Append and index, including start and stop, missing value versus incompatible type and legacy versus recursive path.
+121 144 167 190 | json::arrays | - runtime::excluded_verbs | Insert, length, negative pop and successive trims, preserving integers, numeric bulk text and null slots.
+213 236 | json::paths | - runtime::excluded_verbs | Clear and delete counts with scalar and array matches plus post-operation readback.
+259 | json::paths | - runtime::excluded_verbs | Exact single, recursive and mixed multi-path object results independent of object field order.
+297 | json::paths | - runtime::excluded_verbs | MSET and both MGET path styles, two documents and nil for missing key.
+338 | json::mixed | - runtime::excluded_verbs | Scalar and recursive increments. RESP2 returns one serialized array containing a literal null for the string.
+374 400 | json::mixed | - runtime::excluded_verbs | Object key list and length, nested object versus nonobject and absent slots.
+423 539 | json::condition | - runtime::excluded_verbs | Plain object SET and exact root GET with an embedded array.
+438 463 486 509 | json::mixed | - runtime::excluded_verbs | String append and lengths, boolean toggle and types with scalar and mixed path results.
+558 648 | json::condition | - runtime::excluded_verbs | XX miss, NX creation and no overwrite, XX replacement, absent key and FPHA combined conditions.
+608 628 | json::precision | - runtime::excluded_verbs | Exercise all four FPHA formats, exact positive and negative results and empty input.
+679 706 910 | json::overflow | - runtime::excluded_verbs | FP16 overflow alone, between representable numbers and in a nested row. Assert the range error and no key after each failure.
+725 746 768 790 | json::precision | - runtime::excluded_verbs | FP16 and FP32 boundaries, BF16 above FP16 range and scientific notation at both scales.
+815 837 860 881 930 | json::precision | - runtime::excluded_verbs | Known BF16 and FP16 rounding, matrix row conversion, two object array fields and scalar storage.

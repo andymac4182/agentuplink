@@ -1,0 +1,48 @@
+# Twin's excluded_verbs checks rejection before dispatch for every verb in
+# these families, including as the second command after a valid write.
+[redis/tests/test_geospatial.rs]
+16 24 112 | geo::locations | - runtime::excluded_verbs | Single and multiple longitude, latitude, member triples and coordinate readback. Twin has no GEO commands.
+32 46 | geo::locations | - runtime::excluded_verbs | Numeric distance in km and m with independent tolerances and null bulk for an absent member.
+66 88 | geo::locations | - runtime::excluded_verbs | Exact single and pair hashes, longitude before latitude, absent hash and absent coordinate with distinct null kinds.
+132 | geo::radius | - runtime::excluded_verbs | Unordered names, ascending distances and hashes, descending coordinates with a limit of one. Absent properties do not occupy slots.
+209 | geo::radius | - runtime::excluded_verbs | Member-centered results, self at distance zero and a second point in range. Check names alone and then all four properties.
+
+[redis/src/commands/geo.rs]
+128 | geo::radius | - runtime::excluded_verbs | Limit nearest matches by meters in ascending distance order.
+382 425 | - geo::locations geo::radius | - runtime::excluded_verbs | No Coord constructor, partial coordinate options or num_of_args estimators.
+388 | - geo::radius | - runtime::excluded_verbs | No RadiusOptions builder. Explicit WITH, COUNT, ASC, DESC, STORE and STOREDIST forms run against Redis.
+
+[redis/examples/geospatial.rs]
+59 | geo::locations geo::radius | - runtime::excluded_verbs | Insert three points. Read a position and the two nearest distances.
+[redis/src/commands/mod.rs]
+1856 1891 1933 1961 | geo::locations | - runtime::excluded_verbs | Member triples, positions, hashes and distances including missing members.
+1991 | geo::radius | - runtime::excluded_verbs | Radius by location, ascending results with distance.
+4479 | hotkeys::selection hotkeys::lifecycle | - runtime::excluded_verbs | CPU session with duration, optional snapshot and stop. Twin omits HOTKEYS.
+
+[redis/tests/test_basic.rs]
+5108 | vectors::points | - runtime::excluded_verbs | Five numeric embeddings with coordinate checks, vector count, dimension, add and remove zero vector, set and clear attributes. Twin lacks vector commands.
+5193 | vectors::similarity | - runtime::excluded_verbs | Compare binary FP32 with decimal f32, f64 and string inputs. Check self score, limited RESP2 pairs, one- and two-condition filters and exact order. No RESP3 maps.
+5356 | vectors::projection_and_graph vectors::missing | - runtime::excluded_verbs | Binary vectors, reduction, CAS, Q8, raw embeddings, metadata including nil, all graph layers with and without scores, random membership and both counts. Attribute removal uses VSETATTR and an empty argument.
+5588 | vectors::missing | - runtime::excluded_verbs | Missing key and missing member for each command, empty arrays versus nulls, false updates, dimension error text, mismatched vector and unknown reference.
+
+[redis/src/commands/vector_sets.rs]
+8 | vectors::similarity | - runtime::excluded_verbs | Filtered element search with scores, count, EF, FILTER-EF, TRUTH and NOTHREAD.
+240 353 | vectors::projection_and_graph | - runtime::excluded_verbs | Reduction and graph options with attributes, plus raw quantized reply.
+
+[redis/src/commands/hotkeys.rs]
+26 76 | - hotkeys::selected_slot | - runtime::excluded_verbs | Neither client can route by address or fan out to primaries. Explicit single-node HOTKEYS is a separate check.
+147 | hotkeys::selection | - runtime::excluded_verbs | CPU and network tracking for a duration.
+185 209 634 645 656 668 681 | - hotkeys::selection | - runtime::excluded_verbs | No metric builder, chaining, canonicalization or size estimate. Guard the explicit CPU, NET, combined and DURATION forms.
+694 707 717 727 736 745 758 774 | - hotkeys::options | - runtime::excluded_verbs | No local option builder or validation. Test 1, 50, 64 and exact Redis errors for 0 and 65, sampling, three slots and combined options.
+797 934 | hotkeys::selection hotkeys::automatic_stop | - runtime::excluded_verbs | Live RESP2 fields including counters, all slots, CPU and network key and value pairs, metric absence, capped totals and inactive snapshots. No typed response struct.
+852 | - wire::refuses_resp3 | = | Neither client accepts RESP3 map replies.
+977 | hotkeys::lifecycle | - runtime::excluded_verbs | Absent session is nil before start and after reset.
+
+[redis/tests/test_hotkeys.rs]
+73 643 | hotkeys::lifecycle | - runtime::excluded_verbs | No-op stop and reset, start twice, reset while active, retained final sample, restart clears the sample and reset clears the session.
+150 717 | hotkeys::selection | - runtime::excluded_verbs | CPU, NET and both with exact optional fields and default sampling. Async RESP2 covers the common sync and async assertions.
+181 759 | hotkeys::automatic_stop | - runtime::excluded_verbs | Return exactly two key and value pairs before and after automatic duration stop.
+212 802 | hotkeys::options | - runtime::excluded_verbs | Active sample ratio 100.
+231 831 | hotkeys::options | - runtime::excluded_verbs | SLOTS rejected with the full standalone error and no session.
+357 | hotkeys::selected_slot | - runtime::excluded_verbs | Direct connection to an isolated loopback node owning the selected slot. Assert CPU and network counts and key presence in both lists.
+413 498 | - hotkeys::selected_slot | - runtime::excluded_verbs | No routing descriptor, fan-out, per-node aggregate or failure policy for non-owning primaries. Guard only the direct connection.

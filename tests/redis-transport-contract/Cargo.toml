@@ -7,6 +7,7 @@ publish = false
 
 [features]
 upstream = ["tokio/net"]
+upstream-seeds = ["upstream"]
 transport = ["dep:transport"]
 
 [dependencies]

@@ -43,6 +43,7 @@ const BOTH: Program = Program(
 const KEYS: Program = Program("d3ed5fff0309732dcbcea78573fd99627f2feee9", "return KEYS");
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn write_and_read() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -93,9 +94,11 @@ async fn write_and_read() {
             list(&["k"])
         ]))
     );
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn cold_pipeline() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -137,9 +140,11 @@ async fn cold_pipeline() {
     assert_eq!(ADD.invoke(&lane, &[], &["1", "2"]).await, Ok(Int(3)));
     assert_eq!(pipeline(&lane, &calls).await.unwrap(), [Int(3), Int(5)]);
     assert_eq!(ADD.invoke(&lane, &[], &["2", "3"]).await, Ok(Int(5)));
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn no_replay() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -154,6 +159,7 @@ async fn no_replay() {
         );
         assert_eq!(run(&lane, "GET effect").await, bulk(expected));
     }
+    server.close().unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -169,4 +175,41 @@ async fn packed() {
         peer.write_all(b"*1\r\n$5\r\napple\r\n").await.unwrap();
     });
     assert_eq!(got, Ok(list(&["apple"])));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable redis-server"]
+async fn two_keys() {
+    let server = Redis::start().await;
+    let lane = server.lane().await;
+    let script = Program(
+        "6219efc49b1d086b74666ee427488da27d87c338",
+        "for i=1,2 do redis.call('set',KEYS[i],ARGV[i]) end return redis.call('mget',unpack(KEYS))",
+    );
+    let keys = ["{pair}x", "{pair}y"];
+    assert_eq!(
+        script.invoke(&lane, &keys, &["left", "right"]).await,
+        Ok(list(&["left", "right"]))
+    );
+    assert_eq!(
+        raw(
+            &lane,
+            &[
+                b"EVAL",
+                script.1.as_bytes(),
+                b"2",
+                b"{pair}x",
+                b"{pair}y",
+                b"up",
+                b"down"
+            ]
+        )
+        .await,
+        Ok(list(&["up", "down"]))
+    );
+    assert_eq!(
+        run(&lane, "MGET {pair}y {pair}x").await,
+        list(&["down", "up"])
+    );
+    server.close().unwrap();
 }

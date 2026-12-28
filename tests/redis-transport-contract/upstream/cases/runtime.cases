@@ -1,6 +1,6 @@
 [redis/src/aio/connection.rs]
 103 | transaction::conflict | = | Explicit compare and commit, including stale-read abort.
-190 203 | runtime::settings | = | Compile a Send and Sync assertion for the shareable connection. No monitor, push or manager type.
+190 203 | runtime::configured_batches | = | Compile a Send and Sync assertion for the shareable connection. No monitor, push or manager type.
 
 [redis/src/aio/connection_manager.rs]
 172 178 700 736 | - runtime::unsupported_modes | = | No connection manager, subscription sink or callback for push messages.
@@ -10,13 +10,15 @@
 
 [redis/src/aio/multiplexed_connection.rs]
 1090 1108 1130 1763 | - runtime::unsupported_modes | = | No subscription registration, removal or tracked pattern set.
-1206 1211 1226 1233 | runtime::settings | = | Check each client's concrete defaults and custom bounds. Twin rejects zero, transport normalizes zero counts to one. No unlimited mode.
+1206 1211 | runtime::configured_batches | = | Concrete queue depth of 1024 by default versus 50 upstream. Check custom 100 with successful GET.
+1226 | runtime::configured_batches runtime::settings | = | Twin rejects a zero batch limit before sending. Transport normalizes zero counts to one and allows a single command. No limiter constructor or typed configuration error.
+1233 | runtime::configured_batches | = | Both accept four concurrent batches and can dispatch GET. No unlimited mode or per-command permits.
 1216 | - runtime::oversized_group | = | No partial-permit vector. Verify refusal before dispatch above the configured group bound.
 1292 | runtime::batch_bound | = | With two one-command batches in flight, no third request before one response.
 1330 | - runtime::batch_bound | = | Neither accepts a per-call skip-concurrency flag.
 1364 1446 | runtime::group_bound | = | A batch of three occupies the only flight until all replies. A cancelled waiter cannot consume the next slot.
 1406 | - runtime::oversized_group | = | No partial permit allocation. Oversize groups must fail without committing a prefix.
-1525 | runtime::big_duplex probe/duplex | = | Three simultaneous 4 KiB requests and replies in a 256-byte pipe while each peer write blocks further reads. Also exercise the original smaller pipes.
+1525 | runtime::big_duplex probe/duplex probe/continuous_progress | = | Three simultaneous 4 KiB requests and replies in a 256-byte pipe while each peer write blocks further reads. Also exercise smaller pipes and slow steady progress.
 1616 | runtime::unanswered runtime::split_timeout | = | Successive unanswered requests reach the peer and time out. The physical slot stays charged until the late reply, then is reusable.
 1711 1729 1745 | - | = | No reauthentication actor retrying refreshed credentials after timeout or refusal.
 1839 | - wire::refuses_resp3 | = | Cannot consume subscription pushes. Unexpected RESP3 in a reply retires the lane.
@@ -24,7 +26,10 @@
 [redis/src/client.rs]
 294 300 | - runtime::unsupported_modes | = | No async push handler or push queue.
 435 | - | = | No Entra ID provider builder.
-746 753 760 767 774 781 | runtime::settings runtime::batch_bound | = | Actual default and custom queue depth, batch concurrency and byte boundary. No unbounded sentinel or FramedWrite setting.
+746 753 | runtime::configured_batches | = | Verify the concrete queue default of 1024 and custom depth of 100. Neither client stores an unset option.
+760 | runtime::configured_batches | = | The local concurrent batch defaults are 2 Transport and 8 Twin. Neither stores an unset permit count.
+767 | runtime::configured_batches runtime::batch_bound | = | Transport accepts 128 batches. Twin accepts 16 and rejects 17 and 128. With two batches already outstanding, block a third on both clients. No per-command semaphore or 128-way concurrency claim.
+774 781 | runtime::configured_batches runtime::batch_byte_boundary | = | Default 16 KiB and custom 16 MiB batch targets. At 40 bytes two queued GETs fit, at 41 the second waits. A batch target differs from the upstream FramedWrite buffer boundary.
 
 [redis/src/connection.rs]
 2285 | - runtime::unsupported_modes | = | No conversion to a PubSub connection.
@@ -32,15 +37,20 @@
 
 [redis/tests/test_basic.rs]
 256 | - runtime::unsupported_modes | = | RESP3 tracking invalidations cannot be interleaved with replies. Check rejection and subsequent PING only.
-1958 2020 2043 2109 | - runtime::unsupported_modes | = | No subscribed receive mode, message timeout, subscribed PING or multi-channel delivery.
-2126 2178 2236 2251 2267 2284 2313 | - runtime::unsupported_modes | = | No unsubscribe bookkeeping, concurrent delivery, unread-message draining or scoped subscription.
+1958 2043 | publisher::channel_and_pattern publisher::ordered | - runtime::excluded_verbs | Publish two ordered messages, counts and contents through a separate RESP2 witness. No subscriber PING or message API. Twin cannot publish.
+2020 | - publisher::ordered runtime::unsupported_modes | - runtime::unsupported_modes | No subscriber read timeout or recovery. The transport can only publish.
+2109 | publisher::ordered | - runtime::excluded_verbs | Publish to multiple channels, check payload and channel order with a separate witness. Twin cannot publish.
+2126 2236 2251 2267 | - runtime::unsupported_modes | = | No unsubscribe bookkeeping or conversion of a subscribed connection back to ordinary use.
+2178 | publisher::ordered | - runtime::excluded_verbs | Deliver ten ordered messages and one on a channel added after message five. Only the independent witness subscribes. Twin has no PUBLISH.
+2284 2313 | publisher::ordered publisher::channel_and_pattern | - runtime::excluded_verbs | One subscriber per matched message, including patterns and unread messages. No subscriber cleanup or scoped callback API. Twin cannot publish.
 2699 | runtime::closed probe/idle_eof | = | Confirm loss after stopping the disposable server, then fail repeat operations on the same lane.
 4170 4201 | runtime::split_timeout probe/abandon_middle | = | Three caller timeouts at different byte offsets, then successful reads after the late response. No blocking call on shared lanes.
 4267 | runtime::cut_write probe/request_cut probe/failed_flush probe/silent_after_slow_write | = | Nonempty prefix, silence deadline and retired connection. The next SET cannot become the missing tail. Neither emits disconnect pushes.
 4330 4362 | - runtime::split_timeout runtime::unsupported_modes | = | No RESP3 push after timeout or subscription refusal. Check normal timed-out slot drainage separately.
 4560 4565 4600 4605 4643 4648 4705 4710 4717 | - runtime::unsupported_modes | = | No RESP3 channel or pattern acknowledgement counting, partial unsubscribe or early rejection path.
 4733 | - runtime::byte_status wire::malformed_element_is_terminal | = | The upstream parse failure is invalid UTF-8 in a status, which is bytes here. Real framing errors close the lane.
-5716 5761 5783 | - runtime::unsupported_modes runtime::closed | = | No push manager, disconnect event or raw subscription delivery.
+5716 5761 | - runtime::unsupported_modes runtime::closed | = | No push manager or disconnect event.
+5783 | publisher::channel_and_pattern | - runtime::excluded_verbs | Exact PUBLISH counts before and after channel and pattern removal. No RESP3 push manager. Twin cannot publish.
 5984 | - runtime::empty | runtime::empty | Twin refuses empty command lists and zero fields locally. A transport request always has a name field, even for a server-rejected empty string.
 
 [redis/tests/test_async.rs]
@@ -50,16 +60,19 @@
 159 | runtime::settings | = | A 16 MiB grouping threshold allows a normal SET and GET. No FramedWrite API.
 390 849 | runtime::closed | = | Observe socket loss and repeat calls on a clone. Also kill a specific fixture connection on transport. Twin cannot send CLIENT KILL.
 442 | - runtime::unsupported_modes | = | No tracking push stream. Test refusal and continued lane use.
-779 | runtime::split_timeout runtime::unanswered | = | A response deadline bounds the wait even when the peer stays open. No BLPOP on the shared lane.
+779 | transaction::blocked_timeout runtime::split_timeout runtime::unanswered | = | A deadline bounds an unanswered shared command and an indefinite leased BLPOP (Twin uses XREAD BLOCK). The lease cannot dispatch again. Only Transport exposes a timeout predicate.
 925 | scan::options | - | A 20-key prefix match completes and returns all keys. No Twin scan.
-968 990 1071 1092 1112 1155 1176 1199 1209 1239 | - runtime::unsupported_modes | = | No split PubSub sink or stream, subscribed PING, drop-triggered unsubscribe or concurrent delivery semantics.
-1303 1354 1418 | - runtime::unsupported_modes | = | No multiplexed PubSub API or RESP3 negotiation.
+968 990 | publisher::ordered | - runtime::excluded_verbs | Seven repeated deliveries and two distinct channels, exact arguments and order. Only the external fixture subscribes. Twin cannot publish.
+1071 1209 1239 | publisher::channel_and_pattern publisher::ordered | - runtime::excluded_verbs | PUBSUB NUMSUB before and after explicit unsubscribe and socket close. No split sink or stream. Twin cannot query subscriptions.
+1092 1112 1155 1176 1199 | - runtime::unsupported_modes publisher::ordered | - runtime::unsupported_modes | No split PubSub sink, stream ownership transfer, subscribed PING or independent drop. Check the publisher burst separately.
+1303 1354 | - runtime::unsupported_modes publisher::ordered | - runtime::unsupported_modes | No multiplexed subscription acknowledgements, pushes or receiver. Guard only publisher activity and unsupported modes.
+1418 | runtime::unsupported_modes | = | Refuse SUBSCRIBE on the multiplexed RESP2 lane before dispatch. Confirm that PING still works.
 1434 1456 | - runtime::closed runtime::unsupported_modes | = | No disconnect push sender or resubscription manager.
 1593 1598 1624 1629 1670 1675 1710 1715 1722 | - runtime::unsupported_modes | = | No dedicated PubSub acknowledgement loop for multi, partial, empty or refused operations.
 1759 1764 1769 1774 1779 1785 1791 1797 1806 | - runtime::unsupported_modes | = | No multiplexed subscription acknowledgements or message demultiplexer.
 1849 1857 1865 1873 1881 1892 1904 1916 | - runtime::unsupported_modes | = | No managed subscription state to remove or restore.
 1957 2005 2033 2074 | - runtime::dropped_handles runtime::closed | = | No eager reconnect after delay, manager shutdown or push callback on replacement.
-2117 | runtime::dropped_handles | = | With no receivers and a stalled reply the underlying socket must close within the watchdog bound.
+2117 | - runtime::dropped_handles runtime::real_dropped_handles runtime::drop_blocked_lease runtime::drop_during_drain runtime::abandoned_watchdog runtime::final_handle_watchdog transaction::cancellation::retained_pool runtime::unsupported_modes | = | Shared lanes refuse BLPOP and drain outstanding GET replies up to a separate watchdog. Guard the last handle with complete or permanently partial responses. For blocked leases check CLIENT LIST and keep the same pool to test replacement (Transport) or retirement (Twin).
 2154 | - runtime::unsupported_modes | = | Neither client supports a MONITOR event stream.
 2248 2311 | - runtime::closed wire::refuses_resp3 | = | No RESP3 manager notifications or exactly-once disconnect push.
 2334 | - runtime::empty | runtime::empty | Twin rejects zero fields or commands. Transport requires a verb, with an empty verb distinct from a missing field.
@@ -76,9 +89,9 @@
 [redis/src/lib.rs]
 254 276 416 432 | - runtime::unsupported_modes | = | No RESP3 push sender, RESP2 subscription or split PubSub API.
 [redis/examples/async-resp2-pub-sub.rs]
-main | - runtime::unsupported_modes | = | No RESP2 subscription connection or message stream.
+main | publisher::ordered | - runtime::excluded_verbs | A published payload reaches the witness. No subscriber stream API. Twin cannot publish.
 [redis/examples/async-resp3-pub-sub.rs]
-main | - runtime::unsupported_modes | = | No RESP3 push sender or subscribed multiplexing.
+main | - runtime::unsupported_modes publisher::ordered | - runtime::unsupported_modes | No RESP3 push sender or subscribed multiplexing. Guard the independent publisher only.
 [redis/examples/async-connection-loss.rs]
 main | runtime::closed | = | Connection failure on a shared handle. Reconnection is the caller's job.
 [redis/examples/latency-aware-routing.rs]

@@ -3,7 +3,7 @@
 201 | strings::copy_and_type | - | TYPE for absent, string, list, set, sorted set and hash. Twin has no TYPE.
 293 616 1438 | strings::ordered_keys | = | Integer increment, distinct bare and argument PING replies and single and multi-key UNLINK counts.
 302 | - strings::increments | - | No IncrexOptions serializer. Exercise the flags directly only on transport.
-326 459 | strings::increments | - | INCREX value and actual increment for integer and float paths, saturation, rejected changes, expiry and ENX. Twin lacks INCREX.
+326 459 | strings::increments | - runtime::excluded_verbs | INCREX value and actual increment for integer and float paths, saturation, rejected changes, SETEX deadlines and ENX. Twin lacks INCREX and SETEX.
 572 | strings::increments | - | Match four full error lines as well as codes. Twin cannot issue INCREX.
 627 4107 | strings::copy_and_type | - | GETDEL and COPY with absent source, occupied target and REPLACE. Neither command is on Twin's list.
 642 4135 | strings::expiration | - | GETEX expiry and persistence, exact EXAT and PXAT timestamps. Twin lacks GETEX and expiry-time reads.
@@ -40,13 +40,14 @@
 [redis/src/pipeline.rs]
 72 216 233 | group::ordered_updates group::reuse | = | Read back ordered data after one or two writes with every acknowledgement retained.
 111 | transaction::watched_pair | = | Two GET replies in one EXEC.
-151 705 716 | group::middle_failure group::crossslot_error | = | Preserve both successes and failures, including indices one and three and a CROSSSLOT. No ignore flag.
+151 705 716 | group::middle_failure group::crossslot_error group::direct_slots | = | Preserve both successes and failures, including two real CROSSSLOT errors at indices one and three. No ignore flag.
 695 | - group::ordered_updates | = | No filtering of ignored slots. Clients preserve the entire reply sequence.
 744 764 786 806 842 | - group::ordered_updates transaction::watched_pair | = | No ReplyHint, automatic tuple grouping, array length substitution or unknown hint fallback.
 820 831 | - wire::nested_error_and_nulls transaction::errors_inside_exec | = | No deferred error extraction or hint suppression. Check unmodified nested errors separately.
 
 [redis-test/src/lib.rs]
-1029 1050 1160 | strings::ordered_keys | = | Execute both numeric and text SET and GET pairs against Redis. Mock queue extension and consumption tracking have no client API.
+1029 1050 | strings::ordered_keys | = | Numeric and text SET and GET pairs with exact returned bytes. No mock consumption tracking or typed conversion.
+1160 | - strings::ordered_keys | = | Neither client has a mutable mock expectation queue or add_commands. Ordinary SET and GET pairs cannot verify extension of an existing queue.
 1079 1099 | - wire::packed_arguments | = | No MockCmd expectation queue, mismatch or exhaustion exception. Capture the real request bytes separately.
 1118 | group::ordered_updates | = | Two GETs return their values in order.
 1136 | transaction::watched_pair | = | Read both values in a single atomic block.

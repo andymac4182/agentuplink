@@ -1,6 +1,7 @@
 use super::*;
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn hashes() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -48,13 +49,27 @@ async fn hashes() {
     )
     .await;
     #[cfg(feature = "transport")]
-    assert_eq!(
-        run(&lane, "HSCAN card 0").await,
-        Array(vec![bulk("0"), list(&["c", "4", "d", "8"])])
-    );
+    {
+        assert_eq!(
+            run(&lane, "HSCAN card 0").await,
+            Array(vec![bulk("0"), list(&["c", "4", "d", "8"])])
+        );
+        let mut fields: Vec<_> = array(run(&lane, "HKEYS card").await)
+            .into_iter()
+            .map(bytes)
+            .collect();
+        fields.sort();
+        assert_eq!(fields, [b"c", b"d"]);
+        assert_eq!(run(&lane, "HKEYS absent").await, Array(vec![]));
+        assert_eq!(run(&lane, "SET scalar s").await, ok());
+        expect_error(&lane, "HKEYS scalar", "WRONGTYPE").await;
+        assert_eq!(run(&lane, "GET scalar").await, bulk("s"));
+    }
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn sets() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -100,10 +115,12 @@ async fn sets() {
         ],
     )
     .await;
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn lists() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -143,10 +160,12 @@ async fn lists() {
     assert_eq!(remaining, list(&["4", "3", "4", "5", "6", "7", "8"]));
     assert_eq!(run(&lane, "LPOP l 10").await, remaining);
     expect_error(&lane, "LSET l 1 absent", "ERR").await;
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn blocking_lists() {
     let server = Redis::start().await;
     let mut lease = transaction::Exclusive::new(&server).await;
@@ -176,10 +195,12 @@ async fn blocking_lists() {
     ] {
         lease.expect(line, expected).await;
     }
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn bits() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -219,10 +240,12 @@ async fn bits() {
     for op in ["DIFF", "DIFF1", "ANDOR"] {
         expect_error(&lane, &format!("BITOP {op} dst a"), "ERR").await;
     }
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn object_details() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -251,10 +274,14 @@ async fn object_details() {
         &[("FLUSHALL SYNC", ok()), ("EXISTS text number", Int(0))],
     )
     .await;
-    let lfu = Redis::with(&["--maxmemory-policy", "allkeys-lfu"]).await;
     check(
-        &lfu.lane().await,
+        &lane,
         &[
+            ("CONFIG SET maxmemory-policy allkeys-lfu", ok()),
+            (
+                "CONFIG GET maxmemory-policy",
+                list(&["maxmemory-policy", "allkeys-lfu"]),
+            ),
             ("SET text example", ok()),
             ("OBJECT FREQ text", Int(5)),
             ("GET text", bulk("example")),
@@ -262,4 +289,5 @@ async fn object_details() {
         ],
     )
     .await;
+    server.close().unwrap();
 }

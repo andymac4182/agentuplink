@@ -14,9 +14,17 @@ impl transport::Verify for Ping {
     }
 }
 
+mod cancellation;
+
+#[cfg(feature = "transport")]
+pub(super) type LivePool = transport::Leases<transport::Stream, ()>;
+#[cfg(not(feature = "transport"))]
+pub(super) type LivePool = fixture::Pool;
+
 pub struct Exclusive {
+    pub(super) pool: LivePool,
     #[cfg(feature = "transport")]
-    lease: transport::Leased<transport::Stream, ()>,
+    pub(super) lease: transport::Leased<transport::Stream, ()>,
     #[cfg(not(feature = "transport"))]
     lease: fixture::Lease,
 }
@@ -25,15 +33,20 @@ impl Exclusive {
     pub async fn new(server: &Redis) -> Self {
         #[cfg(feature = "transport")]
         let pool = {
-            let dial = transport::Endpoint::new("127.0.0.1", server.addr.port(), None).unwrap();
-            let factory =
-                transport::Factory::new(dial, Default::default(), Ping, Default::default());
-            transport::Leases::new(std::sync::Arc::new(factory), Default::default())
+            let factory = server.factory(Default::default());
+            transport::Leases::new(
+                std::sync::Arc::new(factory),
+                transport::LeaseConfig {
+                    connections: 1,
+                    ..Default::default()
+                },
+            )
         };
         #[cfg(not(feature = "transport"))]
         let pool = fixture::Pool::new(vec![fixture::Session::new(server.stream().await)]).unwrap();
         Self {
             lease: pool.lease(end()).await.unwrap(),
+            pool,
         }
     }
 
@@ -67,7 +80,61 @@ impl Exclusive {
     }
 }
 
+// The caller keeps this exact one-slot pool alive during cancellation.
+// A new Transport checkout must reconnect. Twin has no connection factory.
+pub(super) async fn after_discard(pool: &LivePool) {
+    #[cfg(feature = "transport")]
+    {
+        let mut next = pool.lease(end()).await.unwrap();
+        let reply = next
+            .run(transport::Request::new("PING"), end())
+            .await
+            .unwrap();
+        assert!(matches!(reply.value(), transport::Value::Status(b"PONG")));
+    }
+    #[cfg(not(feature = "transport"))]
+    {
+        assert_eq!((pool.capacity(), pool.available()), (0, 0));
+        assert!(matches!(pool.lease(end()).await, Err(Error::NotDispatched)));
+    }
+}
+
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
+async fn blocked_timeout() {
+    let server = Redis::start().await;
+    let mut owner = Exclusive::new(&server).await;
+    let deadline = Instant::now() + Duration::from_millis(150);
+    #[cfg(feature = "transport")]
+    {
+        let Err(error) = owner
+            .lease
+            .run(request(&[args("BLPOP missing 0")]), deadline)
+            .await
+        else {
+            panic!("unexpected answer to indefinite BLPOP")
+        };
+        assert_eq!(error.sent(), transport::Sent::Unknown);
+        assert!(error.timed_out());
+    }
+    #[cfg(not(feature = "transport"))]
+    assert_eq!(
+        owner
+            .lease
+            .execute(&args("XREAD BLOCK 0 STREAMS missing 0"), deadline)
+            .await,
+        Err(Error::OutcomeUnknown)
+    );
+    assert!(Instant::now() >= deadline);
+    assert_eq!(owner.send("PING").await, Err(Error::NotDispatched));
+    let Exclusive { pool, lease } = owner;
+    drop(lease);
+    after_discard(&pool).await;
+    server.close().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn watched_pair() {
     let server = Redis::start().await;
     let other = server.lane().await;
@@ -95,9 +162,11 @@ async fn watched_pair() {
         Array(vec![bulk("99"), bulk("21")])
     );
     c.expect("CLIENT ID", id).await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn commit_expiry() {
     let server = Redis::start().await;
     let mut c = Exclusive::new(&server).await;
@@ -117,9 +186,11 @@ async fn commit_expiry() {
             [ok(), queued.clone(), queued, Array(vec![ok(), bulk("42")])]
         );
     }
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn conflict() {
     let server = Redis::start().await;
     let mut c = Exclusive::new(&server).await;
@@ -136,9 +207,11 @@ async fn conflict() {
         Array(vec![ok(), bulk("43")])
     );
     assert_eq!(run(&writer, "GET k").await, bulk("43"));
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn unwatch() {
     let server = Redis::start().await;
     let other = server.lane().await;
@@ -152,9 +225,11 @@ async fn unwatch() {
     c.expect("DISCARD", ok()).await;
     c.expect("GET k", bulk("first")).await;
     assert_eq!(c.send("EXEC").await, Err(Error::Server("ERR".into())));
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn errors_inside_exec() {
     let server = Redis::start().await;
     let mut c = Exclusive::new(&server).await;
@@ -179,23 +254,20 @@ async fn errors_inside_exec() {
     );
     c.expect("SMEMBERS absent", Array(vec![])).await;
     c.expect("GET k", bulk("4")).await;
+    server.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn read_only() {
     // Use two owned loopback children. Wait for replication before inspecting
     // the exact positions of queued and rejected replies.
     let primary = Redis::with(&["--repl-diskless-sync-delay", "0"]).await;
     let first = primary.lane().await;
     check(&first, &[("SET x 42", ok()), ("SET y other", ok())]).await;
-    let copy = Redis::with(&[
-        "--replicaof",
-        "127.0.0.1",
-        &primary.addr.port().to_string(),
-        "--repl-diskless-load",
-        "on-empty-db",
-    ])
-    .await;
+    let copy = primary
+        .replica(&["--repl-diskless-load", "on-empty-db"])
+        .await;
     let lane = copy.lane().await;
     tokio::time::timeout(Duration::from_secs(4), async {
         while command(&lane, "GET y").await != Ok(bulk("other")) {
@@ -225,9 +297,12 @@ async fn read_only() {
     assert_eq!(c.send("EXEC").await, Err(Error::Server("EXECABORT".into())));
     c.expect("GET x", bulk("42")).await;
     assert_eq!(run(&first, "GET x").await, bulk("42"));
+    copy.close().unwrap();
+    primary.close().unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn competing_transactions() {
     let server = Redis::start().await;
     // One lease per competing writer. Reuse each connection for 20 commits.
@@ -268,4 +343,5 @@ async fn competing_transactions() {
     })
     .await
     .unwrap();
+    server.close().unwrap();
 }

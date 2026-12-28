@@ -1,6 +1,7 @@
 use super::*;
 
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn updates() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -48,10 +49,12 @@ async fn updates() {
         run(&lane, "ZRANGE z 0 -1 WITHSCORES").await,
         list(&["a", "5"])
     );
+    server.close().unwrap();
 }
 
 const ITEMS: &str = "-inf floor -2 down -0.5 dip 1 up 1.5 rise 5 high";
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn ranges() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -106,10 +109,12 @@ async fn ranges() {
         ],
     )
     .await;
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn pop() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -152,10 +157,12 @@ async fn pop() {
     ] {
         lease.expect(line, expected).await;
     }
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn scores_and_sampling() {
     use std::collections::BTreeSet;
     let server = Redis::start().await;
@@ -196,10 +203,12 @@ async fn scores_and_sampling() {
             }
         }
     }
+    server.close().unwrap();
 }
 
 #[cfg(feature = "transport")]
 #[tokio::test]
+#[ignore = "requires disposable redis-server"]
 async fn aggregate() {
     let server = Redis::start().await;
     let lane = server.lane().await;
@@ -262,4 +271,5 @@ async fn aggregate() {
             .await;
         }
     }
+    server.close().unwrap();
 }

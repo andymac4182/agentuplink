@@ -235,40 +235,44 @@ impl Turn {
         context: &mut Context<'_>,
     ) -> Poll<Result<(), Kind>> {
         let bytes = &mut parcel.bytes;
-        while !self.flushed {
-            if let Poll::Ready(wrote) = self.write(stream, bytes, context) {
+        loop {
+            if !self.flushed
+                && let Poll::Ready(wrote) = self.write(stream, bytes, context)
+            {
                 wrote?;
                 self.flushed = true;
                 bytes.clear();
                 bytes.append(&mut self.early);
-                break;
             }
-            if self.early.len() > scanner.limit() {
-                return Poll::Ready(Err(Kind::Protocol(Violation::Limit)));
-            }
-            make_room(&mut self.early, LOOK);
-            ready!(look(stream, &mut self.early, context))?;
-        }
-        loop {
-            while self.at < bytes.len() {
-                match scanner.scan(&bytes[self.at..]).map_err(Kind::Protocol)? {
-                    Scan::More => self.at = bytes.len(),
+
+            // The peer can answer before the write completes. Check the
+            // budget immediately, keeping the same cursor when the bytes
+            // move to the parcel after flush.
+            let input = if self.flushed {
+                &mut *bytes
+            } else {
+                &mut self.early
+            };
+            while self.at < input.len() {
+                if self.left == 0 {
+                    return Poll::Ready(Err(Kind::Protocol(Violation::Unasked)));
+                }
+                match scanner
+                    .scan(&input[self.at..], self.left)
+                    .map_err(Kind::Protocol)?
+                {
+                    Scan::More => self.at = input.len(),
                     Scan::Whole(end) => {
                         self.at += end;
                         self.left -= 1;
-                        if self.left > 0 {
-                            continue;
-                        }
-                        return Poll::Ready(if self.at == bytes.len() {
-                            Ok(())
-                        } else {
-                            Err(Kind::Protocol(Violation::Unasked))
-                        });
                     }
                 }
             }
-            make_room(bytes, scanner.likely_left().clamp(LOOK, AHEAD));
-            ready!(look(stream, bytes, context))?;
+            if self.flushed && self.left == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            make_room(input, scanner.likely_left().clamp(LOOK, AHEAD));
+            ready!(look(stream, input, context))?;
         }
     }
 
@@ -324,4 +328,109 @@ fn look<S: AsyncRead + Unpin>(
         Ok(_) => Ok(()),
         Err(error) => Err(broken(&error)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io, time::Duration};
+
+    use super::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Step {
+        Idle,
+        Written,
+        Flushing,
+        Read,
+        Retried,
+    }
+
+    struct Early {
+        step: Step,
+        reply: &'static [u8],
+        retry: Poll<Result<(), io::ErrorKind>>,
+    }
+
+    impl AsyncRead for Early {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.step == Step::Idle {
+                return Poll::Pending;
+            }
+            assert_eq!(self.step, Step::Flushing);
+            buf.put_slice(self.reply);
+            self.step = Step::Read;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Early {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            assert_eq!(self.step, Step::Idle);
+            assert_eq!(bytes, b"*1\r\n$4\r\nPING\r\n".repeat(2));
+            self.step = Step::Written;
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.step == Step::Written {
+                self.step = Step::Flushing;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            assert_eq!(self.step, Step::Read);
+            self.step = Step::Retried;
+            self.retry.map_err(io::Error::from)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_flush_error_takes_precedence_over_early_reply_bytes() {
+        let first = b":123456\r\n".as_slice();
+        let broken = io::ErrorKind::BrokenPipe;
+        let limit = Kind::Protocol(Violation::Limit);
+        for (reply, retry, expected) in [
+            (first, Poll::Ready(Err(broken)), Kind::Io(broken)),
+            (b":2\r\n:30\r\n", Poll::Ready(Err(broken)), Kind::Io(broken)),
+            (first, Poll::Ready(Ok(())), limit.clone()),
+            (first, Poll::Pending, limit),
+        ] {
+            let stream = Early {
+                step: Step::Idle,
+                reply,
+                retry,
+            };
+            let mut line = Line::new(
+                stream,
+                ReplyLimits {
+                    bytes: 9,
+                    ..ReplyLimits::default()
+                },
+            );
+            let start = Instant::now();
+            let request = Request::new("PING").and("PING");
+            let end = start + Duration::from_millis(100);
+            let error = line
+                .run(request, Place::Leased, end, Stage::Reply)
+                .await
+                .unwrap_err();
+            assert_eq!(error.stage(), Stage::Reply);
+            assert_eq!(error.sent(), Sent::Unknown);
+            assert_eq!(error.kind(), &expected);
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            assert!(!line.is_clean());
+            assert_eq!(line.into_stream().step, Step::Retried);
+        }
+    }
 }
