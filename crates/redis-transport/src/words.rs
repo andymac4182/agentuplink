@@ -90,6 +90,14 @@ impl Taken {
         fence(Ordering::SeqCst);
         self.in_line.load(Ordering::Relaxed) > 0
     }
+
+    /// Commands and bytes currently reserved.  A snapshot can race a
+    /// concurrent enter or leave; the observer never waits.
+    pub(crate) fn occupancy(&self) -> (usize, usize) {
+        const BYTES: u64 = (1 << Taken::SHIFT) - 1;
+        let word = self.word.load(Ordering::Acquire);
+        ((word >> Self::SHIFT) as usize, (word & BYTES) as usize)
+    }
 }
 
 /// Word for the task that callers left whose requests may still wait.

@@ -762,6 +762,7 @@ pub(crate) fn tile_short_gets<'a>(
 /// Redis's answer to a [`Request`], read where it lies.
 pub struct Reply {
     caller: Option<Caller>,
+    retained: Option<crate::diagnostics::Retained>,
 }
 
 impl Reply {
@@ -769,7 +770,17 @@ impl Reply {
         caller.fit();
         Self {
             caller: Some(caller),
+            retained: None,
         }
+    }
+
+    pub(crate) fn held(
+        caller: Caller,
+        diagnostics: std::sync::Arc<crate::diagnostics::Inner>,
+    ) -> Self {
+        let mut reply = Self::new(caller);
+        reply.retained = Some(crate::diagnostics::Retained::new(diagnostics));
+        reply
     }
 
     /// The answer to the only command, or to the first of several.
