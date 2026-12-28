@@ -23,6 +23,10 @@ const down = {
 };
 const click = { starts: 1, started: 100, opens: 1, opened: 130 };
 const bounded = { timeout: 1000 };
+const machineList = "/v1/machines";
+const machineChanges = "/v1/machines/changes";
+const resetFeed = (cursor) => ({ machines: [], cursor, reset: true });
+const snapshot = (cursor, machines = [running]) => ({ cursor, machines });
 
 function openingRow(initial = "Open") {
   let at = 100;
@@ -1238,9 +1242,20 @@ test("the final snapshot cannot attest a future Connected", bounded, async () =>
 // Exercise the actual step 5/6 driver against the same event fixture.
 // A resolved locator alone cannot pass the trial. Its log is the evidence
 // retained by the operator even on a rejected negative control.
-for (const mode of ["positive", "negative", "early Connected", "ticket retry", "failed second socket", "reversed mints"]) {
+for (const [mode, failure] of [
+  ["positive"], ["negative", /first connect/u],
+  ["early Connected", /first connect/u], ["ticket retry", /token exchange/u],
+  ["failed second socket", /WebSocket/u], ["reversed mints", /mint/u],
+  ["routed retry during release", /unmatched/u], ["routed retry during final read", /only one connect/u],
+  ["headers before release", /ordered Open trace/u], ["stale replacement", /selection/u],
+  ["current replacement"], ["stable list at shutdown"],
+]) {
   test("the in-memory startAndOpen driver reports " + mode, bounded, async (t) => {
     const negative = mode === "negative";
+    const earlyHeaders = mode === "headers before release";
+    const stale = mode === "stale replacement";
+    const shouldRelease = !stale && !earlyHeaders && mode !== "early Connected" && mode !== "routed retry during release";
+    if (stale) t.mock.timers.enable({ apis: ["setTimeout"] });
     const marks = { ...click, connectingAt: 132 };
     const ui = negative ? { firstUi: "endpoint_error", flashedAt: 158 } : {};
     const trial = await fixture({ drive: true, hold: negative ? "negative" : "positive", marks, ui });
@@ -1250,6 +1265,17 @@ for (const mode of ["positive", "negative", "early Connected", "ticket retry", "
     const saved = { account: { subject: account } };
     let block;
     let release;
+    function retry(at) {
+      const second = trial.connect(at, answer(200, success));
+      second.tag();
+      trial.onCleanup(second.publish);
+    }
+    if (mode === "routed retry during final read") trial.onStop(() => retry(299));
+    if (mode === "stable list at shutdown") trial.onStop(() => {
+      const late = Promise.withResolvers();
+      trial.list(299, machineList, late.promise);
+      setImmediate(() => late.resolve(snapshot(3)));
+    });
     const open = () => {
       trial.list(135, "/v1/environments", { environments: [link] });
       block = trial.block(136);
@@ -1259,18 +1285,25 @@ for (const mode of ["positive", "negative", "early Connected", "ticket retry", "
         return;
       }
       const pending = Promise.withResolvers();
-      trial.post(140, pending.promise);
+      const post = trial.post(140, pending.promise);
       release = drain().then(async () => {
+        if (earlyHeaders) post.headers(144);
         trial.at(145);
         if (mode === "early Connected") marks.connectedAt = 143;
         trial.record("down");
-        const released = await connector.logChanged();
-        if (released) {
+        const releasing = connector.logChanged();
+        if (mode === "routed retry during release") retry(146);
+        const released = await releasing;
+        if (released || earlyHeaders) {
           const stages = mode === "reversed mints" ? ["verified", "prepared"] : ["prepared", "verified"];
           for (const event of stages) trial.record(event);
         }
         trial.at(155);
-        pending.resolve(released ? answer(200, success) : answer(502, down));
+        pending.resolve(released || earlyHeaders ? answer(200, success) : answer(502, down));
+        if (stale) {
+          await drain();
+          t.mock.timers.tick(25_000);
+        }
         return released;
       });
     };
@@ -1297,7 +1330,11 @@ for (const mode of ["positive", "negative", "early Connected", "ticket retry", "
       getByRole: (_role, { name }) => ({ click() {
         if (name !== "Start machine") return;
         trial.list(110, "/v1/machines", machine, "POST");
-        trial.list(120, "/v1/machines/changes?everyone=1", { machines: [{ ...running, user: account }] });
+        trial.list(120, machineChanges + "?everyone=1", snapshot(2, [{ ...running, user: account }]));
+        if (stale || mode === "current replacement") {
+          trial.list(123, machineChanges, resetFeed(3));
+          trial.list(128, machineList, snapshot(stale ? 2 : 3), "GET", 121);
+        }
       } }),
     };
     page.getByRole = (role, { name } = {}) => {
@@ -1305,16 +1342,26 @@ for (const mode of ["positive", "negative", "early Connected", "ticket retry", "
       return name === "Actions for example/app" ? actions : { click: async () => {} };
     };
     const run = startAndOpen(page, relay, { connector, counters, clock, saved, options, relayStarted: performance.now() });
-    if (mode === "positive") assert.equal(await run, actions);
-    else await assert.rejects(run, /first connect|token exchange|WebSocket|mint/u);
-    if (!negative) assert.equal(await release, mode !== "early Connected");
+    if (failure) await assert.rejects(run, failure);
+    else assert.equal(await run, actions);
+    if (!negative) assert.equal(await release, shouldRelease);
     const reports = log.mock.calls.map(({ arguments: args }) => args);
     assert.doesNotMatch(JSON.stringify(reports), /private|home\.t3-connect|github\.com|example\/app|[a-f0-9]{32}/u);
     assert.equal(reports.at(-1)[0], "step 6");
     const report = trial.check(JSON.parse(reports.at(-1)[1]));
-    assert.equal(await block.waiting, mode !== "early Connected");
-    assert.equal(trial.parents.length, negative ? 0 : 1);
-    assert.equal(report.connector.cause, negative ? "typed_502" : mode === "early Connected" ? null : "offline_probe");
+    assert.equal(await block.waiting, shouldRelease);
+    const retried = mode.startsWith("routed retry");
+    assert.equal(trial.parents.length, negative ? 0 : retried ? 2 : 1);
+    assert.equal(report.connector.cause, negative ? "typed_502" : shouldRelease ? "offline_probe" : null);
+    if (retried) {
+      assert.deepEqual([report.routedRequests, report.requests, report.retries, report.unmatchedRequests], [2, 2, 1, 0]);
+      assert.equal(report.connector.ordered, false);
+    }
+    if (earlyHeaders) {
+      assert.deepEqual([report.headersMs, report.responseMs, report.machine.atReply], [44, 55, false]);
+      assert.equal(report.machine.ordered, true);
+    }
+    if (stale) assert.equal(report.selection, "missing_or_ambiguous_environment");
     assert.equal(report.recovered, negative);
     assert.equal(report.symptomObserved, negative);
     if (mode === "ticket retry") assert.deepEqual([report.connectRetries, report.bootstrap.retries], [0, 1]);
@@ -1528,11 +1575,6 @@ test("browser timing can disprove release order even if both header callbacks ar
   assert.equal(report.connector.ordered, false);
   assert.throws(() => verifyStartup(report, positive), /offline probe/u);
 });
-
-const machineList = "/v1/machines";
-const machineChanges = "/v1/machines/changes";
-const resetFeed = (cursor) => ({ machines: [], cursor, reset: true });
-const snapshot = (cursor, machines = [running]) => ({ cursor, machines });
 
 for (const cursor of [3, 4]) {
   test("a full list at cursor " + cursor + " can replace reset 3 before Open", bounded, async () => {

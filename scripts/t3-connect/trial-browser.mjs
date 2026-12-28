@@ -28,7 +28,7 @@ export function verifyOpen({ requests, status, connecting, flashed, connectedMs,
 export function verifyFirst(first, options, { beforeRelease = true } = {}) {
   const { relayAgeMs, status, reason, failure } = first;
   assert.equal(first.overflow, false, "the bounded observation overflowed");
-  assert.ok(!first.unmatchedRequests, "unmatched connect route or page event");
+  assert.equal(first.unmatchedRequests, 0, "unmatched connect route or page event");
   assert.equal(first.selection, "matched", "missing or ambiguous selection");
   assert.ok(!first.staleUi, "the selected row or its result was stale");
   assert.equal(first.beforeOpen, 0, "the selected environment was contacted before Open");
@@ -73,6 +73,7 @@ export function verifyStartup(evidence, options) {
     "expected one successful token exchange then one successful ticket before the WebSocket, without retries");
   if (options.waitForReady) {
     assert.equal(evidence.otherRequests, 0, "other connects make the selection ambiguous");
+    assert.equal(evidence.routedRequests, 1, "expected exactly one routed connect POST");
     assert.ok(machine && !machine.unreadable && !machine.partial, "the relay trace was incomplete");
     assert.equal(machine.prepared, 1, "expected one prepared mint");
     assert.equal(machine.verified, 1, "expected one verified mint reply");

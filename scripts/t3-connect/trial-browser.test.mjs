@@ -8,7 +8,9 @@ const web = "http://localhost:47000";
 const relay = new URL("https://home.t3-connect.test:47001");
 const device = "001122334455abcd--home.t3-connect.test:47001";
 
-const selected = { selection: "matched", overflow: false, beforeOpen: 0, openedMs: 200, requestMs: 300, linkBeforePost: true };
+const selected = {
+  selection: "matched", overflow: false, unmatchedRequests: 0, beforeOpen: 0, openedMs: 200, requestMs: 300, linkBeforePost: true,
+};
 
 test("Open requires a subsequent socket and one verified opted-in mint in both return modes", () => {
   const machine = { down: 1, unreachable: 0, prepared: 1, verified: 1, matched: true, valid: true, ordered: true, atReply: true };
@@ -23,7 +25,7 @@ test("Open requires a subsequent socket and one verified opted-in mint in both r
     verifyStartup(open, { deviceReturn });
     const options = { deviceReturn, waitForReady: true, hold: true };
     const check = (change = {}) => {
-      const evidence = { ...open, machine, connector: { cause: "offline_probe", ordered: true }, ...change };
+      const evidence = { ...open, machine, routedRequests: 1, connector: { cause: "offline_probe", ordered: true }, ...change };
       verifyStartup(evidence, options);
     };
     check();
@@ -31,6 +33,12 @@ test("Open requires a subsequent socket and one verified opted-in mint in both r
     assert.throws(() => check({ socketMs: 300 }), /WebSocket/u);
     assert.throws(() => check({ soleReplyAttempt: 2 }), /WebSocket/u);
     assert.throws(() => check({ otherRequests: 1 }), /ambiguous/u);
+    for (const routedRequests of [undefined, 0, 2]) {
+      assert.throws(() => check({ routedRequests }), /one routed/u);
+    }
+    for (const unmatchedRequests of [undefined, 1]) {
+      assert.throws(() => check({ unmatchedRequests }), /unmatched/u);
+    }
     assert.throws(() => check({ replyMatches: false }), /reply/u);
     assert.throws(() => check({ firstFrameMs: null }), /server frame/u);
     assert.throws(() => check({ requests: 2 }), /only one/u);
