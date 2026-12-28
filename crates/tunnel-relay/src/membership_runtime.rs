@@ -1738,7 +1738,23 @@ type PassResult = Result<MembershipSnapshot, MembershipRuntimeError>;
 /// wait, without cancelling the runtime or discarding a writer's fences.
 enum ReconcileAnswer {
     Complete(PassResult),
+    EqualVersionRefusal {
+        error: MembershipError,
+        refused_at: tokio::time::Instant,
+    },
     ColdTimeout,
+}
+
+impl ReconcileAnswer {
+    fn into_result(self) -> PassResult {
+        match self {
+            Self::Complete(result) => result,
+            Self::EqualVersionRefusal { error, .. } => {
+                Err(MembershipRuntimeError::Membership(error))
+            }
+            Self::ColdTimeout => Err(MembershipRuntimeError::NotReady),
+        }
+    }
 }
 
 struct ReconcileRequest {
@@ -2120,11 +2136,14 @@ impl MembershipRuntime {
         let mut result = self.reconcile_until(None).await;
         let mut missing_digest_passes = 0;
         if crate::relay_beacon::ROLLING_UPDATE {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
-            while let ReconcileAnswer::Complete(Err(MembershipRuntimeError::Membership(error))) =
-                &result
+            let mut first_deadline = None;
+            while let ReconcileAnswer::EqualVersionRefusal { error, refused_at } = &result
                 && self.shared.cold_conflict(&self.published().verifier, error)
             {
+                // Time spent waiting for start() to be polled counts too.
+                // Another refusal cannot extend the first one's budget.
+                let deadline =
+                    *first_deadline.get_or_insert_with(|| *refused_at + Duration::from_secs(25));
                 missing_digest_passes += 1;
                 let next = tokio::time::Instant::now() + Duration::from_secs(2);
                 if next >= deadline {
@@ -2161,7 +2180,7 @@ impl MembershipRuntime {
             let cause = "missing_digest_timeout";
             bootstrap_failure = Some(cause);
             tracing::warn!(cause, missing_digest_passes, "membership bootstrap failed");
-        } else if let ReconcileAnswer::Complete(Err(error)) = result {
+        } else if let Err(error) = result.into_result() {
             if crate::relay_beacon::ROLLING_UPDATE {
                 // Never print the envelope, endpoint or local credentials.
                 let cause = match &error {
@@ -2457,10 +2476,7 @@ impl MembershipRuntime {
     /// flight and starts the next request only when it has concluded, so a
     /// slower persistence result cannot be overtaken by a later pass.
     pub async fn reconcile_once(&self) -> Result<MembershipSnapshot, MembershipRuntimeError> {
-        match self.reconcile_until(None).await {
-            ReconcileAnswer::Complete(result) => result,
-            ReconcileAnswer::ColdTimeout => Err(MembershipRuntimeError::NotReady),
-        }
+        self.reconcile_until(None).await.into_result()
     }
 
     async fn reconcile_until(&self, until: Option<tokio::time::Instant>) -> ReconcileAnswer {
@@ -3822,7 +3838,8 @@ impl MembershipOwner {
             invalidations.extend(self.state.mark_error(error));
         }
         // A successful cold retry already counted and published its state.
-        if until.is_none() || result.is_err() {
+        let publish = until.is_none() || result.is_err();
+        if publish {
             self.state.count_own_key_missing_pass(&result);
             self.state.count_surrender_evidence(
                 &result,
@@ -3830,9 +3847,23 @@ impl MembershipOwner {
                 notes.publisher_outage,
                 Instant::now(),
             );
+        }
+        // Stamp the refusal before observers can see it, even if delivery
+        // of the answer or polling the receiver is delayed.
+        let answer = match result {
+            _ if cold_timeout => ReconcileAnswer::ColdTimeout,
+            Err(MembershipRuntimeError::Membership(
+                error @ MembershipError::EqualVersionConflict { .. },
+            )) if crate::relay_beacon::ROLLING_UPDATE => ReconcileAnswer::EqualVersionRefusal {
+                error,
+                refused_at: tokio::time::Instant::now(),
+            },
+            result => ReconcileAnswer::Complete(result),
+        };
+        if publish {
             self.publish();
         }
-        if result.is_ok()
+        if matches!(&answer, ReconcileAnswer::Complete(Ok(_)))
             && crate::relay_beacon::ROLLING_UPDATE
             && let Some(shared) = self.shared.upgrade()
             && let Some(store) = shared.version_store.as_ref()
@@ -3841,11 +3872,6 @@ impl MembershipOwner {
         }
         dispatch_invalidations(invalidations);
         if let Some(pass) = self.pass.take() {
-            let answer = if cold_timeout {
-                ReconcileAnswer::ColdTimeout
-            } else {
-                ReconcileAnswer::Complete(result)
-            };
             let _ = pass.request.reply.send(answer);
         }
         while self.pass.is_none() {

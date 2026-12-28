@@ -401,6 +401,21 @@ struct Mark {
     missing_digest_passes: Option<u32>,
 }
 
+/// Record readiness before the holder pipe can fail. Keep the log read
+/// after reattachment so it cannot delay the relay's return to service.
+async fn record_ready(
+    marks: &mut Vec<Mark>,
+    mark: Mark,
+    reattach: impl Future<Output = Outcome>,
+    read_passes: impl FnOnce() -> Option<u32>,
+) -> Outcome {
+    let index = marks.len();
+    marks.push(mark);
+    let result = reattach.await;
+    marks[index].missing_digest_passes = read_passes();
+    result
+}
+
 fn restart_failure(
     relay: usize,
     cause: &'static str,
@@ -453,7 +468,8 @@ async fn update(
     options: &Options,
     front: &mut Balancers<'_>,
     start: Instant,
-) -> Outcome<Mark> {
+    marks: &mut Vec<Mark>,
+) -> Outcome {
     let now = || u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
     let out = now();
     front.set(relay, false).await?;
@@ -488,16 +504,20 @@ async fn update(
                 say,
             )
         })?;
-    let ready = now();
-    front.set(relay, true).await?;
-    Ok(Mark {
-        relay,
-        out,
-        signaled,
-        ended,
-        ready,
-        missing_digest_passes: group.bootstrap_report(relay).missing_digest_passes,
-    })
+    record_ready(
+        marks,
+        Mark {
+            relay,
+            out,
+            signaled,
+            ended,
+            ready: now(),
+            missing_digest_passes: None,
+        },
+        front.set(relay, true),
+        || group.bootstrap_report(relay).missing_digest_passes,
+    )
+    .await
 }
 
 /// Answered, failed and the median, every five seconds after the stop.
@@ -559,6 +579,48 @@ async fn join_until(deadline: tokio::time::Instant, tasks: &mut [JoinHandle<()>]
             }
             false
         }
+    }
+}
+
+/// Keep the samples on the links' wall clock. A rolling run still needs
+/// its final process verdict when the clock or the output file fails.
+fn save_samples(
+    path: &str,
+    start: Instant,
+    samples: &[Sample],
+    roll_failures: Option<&mut Vec<String>>,
+) -> Outcome {
+    if path.is_empty() {
+        return Ok(());
+    }
+    let write = || {
+        let began = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_secs_f64()
+            - start.elapsed().as_secs_f64();
+        let line = |it: &Sample| {
+            let wall = |at: u64| began + at as f64 / 1_000.0;
+            json!([
+                wall(it.offered_at),
+                wall(it.at),
+                it.relay,
+                it.exit,
+                it.status,
+                it.refusal,
+                it.path
+            ])
+            .to_string()
+        };
+        let lines: Vec<_> = samples.iter().map(line).collect();
+        std::fs::write(path, lines.join("\n")).map_err(|error| error.to_string())
+    };
+    match (write(), roll_failures) {
+        (Err(error), Some(failures)) => {
+            failures.push(format!("samples output failed ({error})"));
+            Ok(())
+        }
+        (result, _) => result,
     }
 }
 
@@ -970,13 +1032,11 @@ pub async fn run() -> Outcome {
         };
         for relay in 0..options.relays {
             let group = &mut groups[0];
-            match update(group, relay, &options, &mut front, start).await {
-                Ok(mark) => marks.push(mark),
-                Err(error) => {
-                    // Keep the failure and collect the last in-flight outcomes.
-                    failures.push(error);
-                    break;
-                }
+            if let Err(error) = update(group, relay, &options, &mut front, start, &mut marks).await
+            {
+                // Keep the failure and collect the last in-flight outcomes.
+                failures.push(error);
+                break;
             }
             sleep(Duration::from_secs(options.between)).await;
             // Stop removing healthy relays if any earlier replacement died.
@@ -1069,30 +1129,12 @@ pub async fn run() -> Outcome {
     while let Ok(sample) = receiver.try_recv() {
         samples.push(sample);
     }
-    if !options.samples.is_empty() {
-        // One line for each request, with the time on the clock that the
-        // links' own log uses.
-        let began = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|error| error.to_string())?
-            .as_secs_f64()
-            - start.elapsed().as_secs_f64();
-        let line = |it: &Sample| {
-            let wall = |at: u64| began + at as f64 / 1_000.0;
-            json!([
-                wall(it.offered_at),
-                wall(it.at),
-                it.relay,
-                it.exit,
-                it.status,
-                it.refusal,
-                it.path
-            ])
-            .to_string()
-        };
-        let lines: Vec<_> = samples.iter().map(line).collect();
-        std::fs::write(&options.samples, lines.join("\n")).map_err(|error| error.to_string())?;
-    }
+    save_samples(
+        &options.samples,
+        start,
+        &samples,
+        (options.stop == "roll").then_some(&mut failures),
+    )?;
     let mut done = Vec::new();
     while let Ok(one) = first_done.try_recv() {
         done.push(one);
@@ -1196,6 +1238,64 @@ pub async fn run() -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn holder_and_samples_failures_preserve_the_late_exit_report() {
+        let mut marks = Vec::new();
+        let attempted = std::cell::Cell::new(false);
+        let error = record_ready(
+            &mut marks,
+            Mark {
+                relay: 1,
+                out: 0,
+                signaled: 1_000,
+                ended: 2_000,
+                ready: 3_000,
+                missing_digest_passes: None,
+            },
+            async {
+                attempted.set(true);
+                Err("holder pipe closed".to_owned())
+            },
+            || {
+                assert!(attempted.get(), "log read delayed reattachment");
+                Some(4)
+            },
+        )
+        .await
+        .unwrap_err();
+        let mut failures = vec![error];
+        // A directory cannot be overwritten with the samples file.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_str().unwrap();
+        assert!(save_samples(path, Instant::now(), &[], None).is_err());
+        save_samples(path, Instant::now(), &[], Some(&mut failures)).unwrap();
+        let mut events = Vec::new();
+        let verdict = rolling_verdict(
+            &marks,
+            failures,
+            |relay| relay != 1,
+            |event, facts| events.push((event.to_owned(), facts)),
+        )
+        .unwrap_err();
+        for cause in [
+            "holder pipe closed",
+            "samples output failed",
+            "exited_after_ready",
+        ] {
+            assert!(verdict.contains(cause), "{verdict}");
+        }
+        assert_eq!(
+            events,
+            vec![(
+                "restart_failure".to_owned(),
+                json!({
+                    "relay": 1, "cause": "exited_after_ready", "count": 1,
+                    "missing_digest_passes": 4,
+                })
+            )]
+        );
+    }
 
     #[test]
     fn replacement_exit_after_ready_fails_even_with_successful_sibling_traffic() {

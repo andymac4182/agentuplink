@@ -582,6 +582,79 @@ async fn cold_start_has_one_budget_and_stops_on_other_failures() {
 }
 
 #[cfg(feature = "rolling-update")]
+async fn resume_after_first_refusal(delay: Duration, expect_retry: bool) {
+    let directory = TestDirectory::new();
+    let store = open_store(&directory);
+    let (issuer, _) = issuer_and_trusted_key();
+    let authority = Arc::new(TestCheckpointAuthority::new(Arc::clone(&issuer)));
+    let source = TestMembershipSource::new(directory.state_path());
+    let mut fences = store.load().unwrap();
+    fences.node_versions.insert(NODE_ID.to_owned(), 2);
+    store.save(&fences).unwrap();
+    source.replace(vec![record(&issuer, 2)]).await;
+    let runtime = build_runtime(&source, &authority, &issuer, Arc::clone(&store), BOOT_ID);
+
+    // Submit the first request, then poll only the publication observer.
+    // The owner's refusal must sit unread for the entire delay.
+    let mut changes = runtime.changes();
+    let start = runtime.start();
+    tokio::pin!(start);
+    assert!(futures_util::poll!(start.as_mut()).is_pending());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), changes.changed())
+            .await
+            .unwrap()
+    );
+    let refused_at = tokio::time::Instant::now();
+    let refused = MembershipReadiness::Unready(MembershipUnreadyReason::MembershipRejected);
+    assert_eq!(runtime.readiness(), refused);
+    assert_eq!(store.load().unwrap().checkpoint_version, Some(1));
+    tokio::time::advance(delay).await;
+    source.replace(vec![record(&issuer, 3)]).await;
+    let handle = start.await.unwrap();
+
+    let durable = store.load().unwrap();
+    assert_eq!(
+        authority.next_checkpoint_version.load(Ordering::Acquire),
+        if expect_retry { 3 } else { 2 },
+        "each fetch consumes a checkpoint version, even without publication"
+    );
+    if expect_retry {
+        let next = delay + Duration::from_secs(2);
+        assert!((next..next + Duration::from_millis(100)).contains(&refused_at.elapsed()));
+        assert_eq!(runtime.readiness(), MembershipReadiness::Ready);
+        assert_eq!(runtime.snapshot().generation, 1);
+        assert_eq!(durable.checkpoint_version, Some(2));
+        assert_eq!(durable.node_versions[NODE_ID], 3);
+    } else {
+        assert_eq!(refused_at.elapsed(), delay);
+        assert_eq!(runtime.readiness(), refused);
+        assert_eq!(runtime.snapshot().generation, 0);
+        assert!(runtime.verified_peer_route_targets().is_empty());
+        assert_eq!(durable.checkpoint_version, Some(1));
+        assert_eq!(durable.node_versions, fences.node_versions);
+    }
+    assert_eq!(runtime.version_state(), durable);
+    handle.shutdown().await.unwrap();
+}
+
+#[cfg(feature = "rolling-update")]
+#[tokio::test(start_paused = true)]
+async fn cold_start_delayed_first_reply_leaves_time_for_a_retry_at_24_seconds() {
+    resume_after_first_refusal(Duration::from_secs(22), true).await;
+}
+
+#[cfg(feature = "rolling-update")]
+#[tokio::test(start_paused = true)]
+async fn cold_start_unpolled_first_refusal_cannot_renew_the_budget() {
+    // At 23 seconds the next retry would land exactly at the deadline.
+    // At 24 it would land a second late. Also cover an already expired wait.
+    for seconds in [23, 24, 25, 26] {
+        resume_after_first_refusal(Duration::from_secs(seconds), false).await;
+    }
+}
+
+#[cfg(feature = "rolling-update")]
 #[tokio::test(start_paused = true)]
 async fn cold_start_expires_during_catalog_read_and_the_supervisor_recovers() {
     struct StalledRead {
