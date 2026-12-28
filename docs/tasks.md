@@ -1,8 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T20:38:32+10:00
-Last updated: 2026-12-27T07:48:37+10:00
-Last updated: 2026-12-27T07:35:23+10:00
+Last updated: 2026-12-28T11:00:07+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1870,6 +1868,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | AU-REDIS-DRIVER-01 | [x] Release queue space for a cancellation that shares a notification with an earlier collection. | verified local | codex-kookaburra | [Client checks at `52758b1c`](testing.md#shared-redis-driver-schedules). The next caller reclaimed both slots and all 28 bytes before Redis answered the first request. Dropping a drain preserved its marker. | 2026-12-27T20:36:55+10:00 |
 | AU-REDIS-DRIVER-02 | [x] Wake capacity waiters on driver drop and refund failed publication. | verified local | codex-kookaburra | [Client checks at `52758b1c`](testing.md#shared-redis-driver-schedules). Driver drop closes admission. Both blocked callers woke with no clock advance. Failed publication returned the complete command and byte reservation. | 2026-12-27T20:36:55+10:00 |
 | AU-REDIS-DRIVER-03 | [x] Decide deadlines and withdrawal for each request in a batch. | verified local | codex-kookaburra | [Client checks at `52758b1c`](testing.md#shared-redis-driver-schedules). Each dispatch has a fresh deadline sample and an atomic choice between withdrawal and hand-off. Grouped replies stay aligned even when the caller leaves. | 2026-12-27T20:36:55+10:00 |
+| AU-FORWARD-BUFFER-01 | [ ] Compare the default and opt-in 16 KiB reads on the [forwarding WebSocket](connect.md#the-protocol). | implemented awaiting verification | codex-waxwing | [Standalone results and rerun](#forwarding-websocket-buffer-trial). In-crate tests and lint, workspace checks and full networking acceptance including CONN-01 in both modes remain open. | — |
 
 On macOS arm64 at `f85eba7e`, Rust 1.100.1 and Node 26.15.1, 14 focused Rust tests and 21 AI SDK tests passed.
 Workspace formatting and strict all-targets Clippy for the eight named crates passed.
@@ -1881,6 +1880,40 @@ cargo test --locked --lib -p tunnel-exit-node -p tunnel-connect -p tunnel-public
 cargo clippy --locked --all-targets -p tunnel-exit-node -p tunnel-connect -p tunnel-public -p tunnel-relay -p tunnel-acp-export -p tunnel-connector -p tunnel-cua-device -p tunnel-mcp-export -- -D warnings
 cargo fmt --all -- --check
 node --test --test-reporter=spec packages/client/test/adapters/ai-sdk.test.ts
+```
+
+### Forwarding WebSocket buffer trial
+
+Only `AGENT_UPLINK_FORWARD_WS_READ_16K=1` selects 16 KiB for a new
+[forwarding WebSocket](../crates/tunnel-exit-node/src/connector/forward.rs).
+The [lockfile](../Cargo.lock) selects registry Tungstenite 0.30.0 through
+tokio-tungstenite 0.30.0 for this client. Its default is 128 KiB. The
+initial read reservation falls by **112 KiB (114,688 bytes) per live TCP
+forward over WebSocket or UDP association**. An idle exit without such a
+call saves **zero**. Direct TCP CONNECT and device sockets are unchanged.
+Frames can grow the allocation. Resident memory and throughput are unmeasured.
+
+On macOS 27.0 arm64 with Rust 1.100.1, a standalone extraction of the
+settings, message adapter and four tests passed with strict Clippy. With
+identical input and an empty upgrade tail, the first reads took 131,072
+and 16,384 bytes. Both modes delivered binary data, stalled and resumed
+on a six-byte pipe, accepted 1 MiB and refused one more byte in a single
+frame and across a continuation with an intervening ping.
+
+For the deferred in-crate comparison, run from the checkout with cached
+dependencies. Expect four tests and both `first_read_bytes` values in one run.
+
+```sh
+(
+  set -eu
+  target=$(mktemp -d "$PWD/.forward-buffer.XXXXXXXX")
+  export CARGO_TARGET_DIR="$target" CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0
+  trap 'cargo +1.100.1 clean --locked --offline --target-dir "$target"' EXIT
+  cargo +1.100.1 fmt --all -- --check
+  cargo +1.100.1 test --locked --offline -p tunnel-exit-node --lib \
+    connector::forward::tests::forward_buffer_ -- --test-threads=1 --show-output
+  cargo +1.100.1 clippy --locked --offline -p tunnel-exit-node --all-targets -- -D warnings
+)
 ```
 
 ## Updating rules
@@ -5826,3 +5859,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T20:24:27+10:00 | AU-REDIS-DRIVER-02 | first completion | At `7215ecfb` the first waiter missed both owner shutdowns and a second publication remained pending. All three regressions passed on the patch, including the unsent and unanswered outcome checks. Client fmt, strict all-target Clippy and 64 default tests passed on macOS arm64 with Rust 1.100.1. Six loopback cases ignored. [Commands and scope](testing.md#shared-redis-driver-schedules). |
 | 2026-12-27T20:35:05+10:00 | AU-REDIS-DRIVER-03 | first completion | With the tests at `dc0ea661` the expired group and withdrawn write reached the peer. The fixed driver passed the three deadline boundaries, withdrawal in either order, reuse and driver loss before the first write. On macOS arm64 with Rust 1.100.1, client fmt, the default library check, strict all-target Clippy and 68 default tests passed. Six loopback cases ignored. [Commands and scope](testing.md#shared-redis-driver-schedules). |
 | 2026-12-27T20:36:55+10:00 | AU-REDIS-DRIVER-01, AU-REDIS-DRIVER-02, AU-REDIS-DRIVER-03 | re-verified | On `52758b1c`, macOS 27.0 arm64, Rust 1.100.1 and disposable loopback Redis 8.10.3, all 74 client tests passed including six real Redis cases. Workspace formatting, the default client library check, strict library and all-target client Clippy and the [three regression filters](testing.md#shared-redis-driver-schedules) passed. AU-FORMAL-01, workspace builds, relay acceptance and hosted CI remain separate. |
+| 2026-12-28T10:51:00+10:00 | AU-FORWARD-BUFFER-01 | new scope | On `d9e25628`, adapt the read size from `0c79af10` for an explicit forwarding trial. Preserve configuration literals, wire behavior and defaults. |
+| 2026-12-28T11:00:07+10:00 | AU-FORWARD-BUFFER-01 | standalone checks | [Four in-memory tests](#forwarding-websocket-buffer-trial) passed. They caught forced and ignored opt-in, a one-byte cap increase and a pipe that never blocked. Only exact `1` selected the trial in seven separate process checks. No crate, TLS or performance result. |

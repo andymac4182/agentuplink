@@ -406,7 +406,8 @@ impl Forwarder {
             let name = HeaderValue::from_static(Protocol::Tcp.upgrade_token());
             headers.insert(header::SEC_WEBSOCKET_PROTOCOL, name);
         }
-        let settings = WebSocketConfig::default().max_message_size(Some(1024 * 1024));
+        let trial = std::env::var("AGENT_UPLINK_FORWARD_WS_READ_16K");
+        let settings = websocket_settings(trial.as_deref().ok());
         match tokio_tungstenite::client_async_with_config(request, stream, Some(settings)).await {
             Ok((socket, _)) => Ok(socket),
             Err(tungstenite::Error::Http(answer)) => {
@@ -422,6 +423,17 @@ impl Forwarder {
             }
             Err(error) => Err(failed(error)),
         }
+    }
+}
+
+// Only the caller's forwarding WebSocket. A frame can still grow the buffer
+// beyond the initial reservation, and the limit applies to the whole message.
+fn websocket_settings(trial: Option<&str>) -> WebSocketConfig {
+    let settings = WebSocketConfig::default().max_message_size(Some(1024 * 1024));
+    if trial == Some("1") {
+        settings.read_buffer_size(16 * 1024)
+    } else {
+        settings
     }
 }
 
@@ -521,8 +533,8 @@ impl Locked {
 }
 
 /// The binary messages of a WebSocket to the relay.
-struct Messages {
-    socket: WebSocketStream<TlsStream<TcpStream>>,
+struct Messages<S = TlsStream<TcpStream>> {
+    socket: WebSocketStream<S>,
     unread: Bytes,
     silence: Pin<Box<Sleep>>,
     /// Whether half of [`SILENCE`] has passed.
@@ -536,8 +548,8 @@ fn broken(error: tungstenite::Error) -> io::Error {
     }
 }
 
-impl Messages {
-    fn new(socket: WebSocketStream<TlsStream<TcpStream>>) -> Self {
+impl<S: Connection> Messages<S> {
+    fn new(socket: WebSocketStream<S>) -> Self {
         Self {
             socket,
             unread: Bytes::new(),
@@ -569,7 +581,7 @@ impl Messages {
     }
 }
 
-impl AsyncRead for Messages {
+impl<S: Connection> AsyncRead for Messages<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -588,7 +600,7 @@ impl AsyncRead for Messages {
     }
 }
 
-impl AsyncWrite for Messages {
+impl<S: Connection> AsyncWrite for Messages<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -635,7 +647,142 @@ impl Datagrams {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt;
+    use tungstenite::error::CapacityError;
+    use tungstenite::protocol::frame::coding::{Data, OpCode};
+    use tungstenite::protocol::{Role, frame::Frame};
+
     use super::*;
+
+    #[test]
+    fn forward_buffer_changes_only_the_read_size_on_explicit_opt_in() {
+        let base = WebSocketConfig::default();
+        assert_eq!(base.read_buffer_size, 128 * 1024);
+        for (trial, kib) in [
+            (None, 128),
+            (Some("0"), 128),
+            (Some("true"), 128),
+            (Some("1 "), 128),
+            (Some("1"), 16),
+        ] {
+            let got = websocket_settings(trial);
+            assert_eq!(got.read_buffer_size, kib * 1024);
+            assert_eq!(got.max_message_size, Some(1024 * 1024));
+            assert_eq!(got.max_frame_size, base.max_frame_size);
+            assert_eq!(got.write_buffer_size, base.write_buffer_size);
+            assert_eq!(got.max_write_buffer_size, base.max_write_buffer_size);
+            assert_eq!(got.accept_unmasked_frames, base.accept_unmasked_frames);
+        }
+    }
+
+    async fn client<S: Connection>(stream: S, trial: Option<&str>) -> Messages<S> {
+        // As after a successful upgrade with no frame bytes in the HTTP tail.
+        let config = Some(websocket_settings(trial));
+        let socket =
+            WebSocketStream::from_partially_read(stream, vec![], Role::Client, config).await;
+        Messages::new(socket)
+    }
+
+    #[tokio::test]
+    async fn forward_buffer_first_read_and_binary_delivery() {
+        // A one-byte message followed by more than either reader can take at once.
+        let mut wire = b"\x82\x01a".to_vec();
+        let payload = Bytes::from(vec![7; 128 * 1024]);
+        Frame::message(payload.clone(), OpCode::Data(Data::Binary), true)
+            .format(&mut wire)
+            .unwrap();
+        Frame::close(None).format(&mut wire).unwrap();
+        for (trial, expected) in [(None, 128 * 1024), (Some("1"), 16 * 1024)] {
+            let stream = tokio::io::join(wire.as_slice(), tokio::io::sink());
+            let mut input = client(stream, trial).await;
+            assert_eq!(input.read_u8().await.unwrap(), b'a');
+            let read = wire.len() - input.socket.get_ref().reader().len();
+            assert_eq!(read, expected);
+            println!("opt_in={} first_read_bytes={read}", trial.is_some());
+            let mut received = vec![0; payload.len()];
+            input.read_exact(&mut received).await.unwrap();
+            assert!(received == payload);
+            assert_eq!(input.read(&mut [0]).await.unwrap(), 0);
+        }
+    }
+
+    fn binary_message(mut body: Bytes, split: Option<usize>) -> Vec<u8> {
+        let mut wire = Vec::new();
+        let last = if let Some(at) = split {
+            Frame::message(body.split_to(at), OpCode::Data(Data::Binary), false)
+                .format(&mut wire)
+                .unwrap();
+            Frame::ping(Bytes::new()).format(&mut wire).unwrap();
+            Data::Continue
+        } else {
+            Data::Binary
+        };
+        Frame::message(body, OpCode::Data(last), true)
+            .format(&mut wire)
+            .unwrap();
+        wire
+    }
+
+    #[tokio::test]
+    async fn forward_buffer_limits_whole_and_fragmented_messages() {
+        const LIMIT: usize = 1024 * 1024;
+        const SPLIT: usize = 16 * 1024 + 1;
+        let mut bytes = vec![2; LIMIT + 1];
+        bytes[..SPLIT].fill(1);
+        let bytes = Bytes::from(bytes);
+        for size in [LIMIT, LIMIT + 1] {
+            for split in [None, Some(SPLIT)] {
+                let wire = binary_message(bytes.slice(..size), split);
+                for trial in [None, Some("1")] {
+                    let stream = tokio::io::join(wire.as_slice(), tokio::io::sink());
+                    let mut input = client(stream, trial).await;
+                    let next = std::future::poll_fn(|cx| input.poll_message(cx))
+                        .now_or_never()
+                        .expect("all frame bytes are available");
+                    if size == LIMIT {
+                        assert!(next.unwrap().unwrap() == bytes.slice(..size));
+                    } else {
+                        let Err(error) = next else {
+                            panic!("accepted {size} bytes with split {split:?}");
+                        };
+                        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+                        assert!(matches!(
+                            error.downcast::<tungstenite::Error>(),
+                            Ok(tungstenite::Error::Capacity(CapacityError::MessageTooLong {
+                                size: actual, max_size: LIMIT
+                            })) if actual == size
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forward_buffer_stalls_the_sender_until_the_reader_drains() {
+        for trial in [None, Some("1")] {
+            // The pipe holds just one of these three binary frames.
+            let (stream, mut peer) = tokio::io::duplex(6);
+            let mut input = client(stream, trial).await;
+            let mut send = std::pin::pin!(peer.write_all(b"\x82\x04abcd\x82\x04efgh\x82\x04ijkl"));
+            let mut received = [0; 12];
+            let transfer = async {
+                assert!(send.as_mut().now_or_never().is_none());
+                input.read_exact(&mut received[..1]).await.unwrap();
+                assert!(send.as_mut().now_or_never().is_none());
+                // Reading the rest of the first message must leave the second in the pipe.
+                input.read_exact(&mut received[1..4]).await.unwrap();
+                assert!(send.as_mut().now_or_never().is_none());
+                let (sent, read) = tokio::join!(send, input.read_exact(&mut received[4..]));
+                sent.unwrap();
+                read.unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(1), transfer)
+                .await
+                .unwrap();
+            assert_eq!(&received, b"abcdefghijkl");
+        }
+    }
 
     #[tokio::test]
     async fn a_sign_in_is_kept_for_its_owner_alone() {
