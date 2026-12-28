@@ -1,14 +1,8 @@
 // Verbatim answer, settle and progress with already delimited frames.
 // The production scanner still charges and renews the actual byte budget.
 use super::super::{AHEAD, ReplyLimits, Scan, Scanner, Violation};
-use super::{Instant, VecDeque};
+use super::{Duration, Error, Instant, Kind, Room, Sent, Stage, VecDeque};
 use std::sync::atomic::{AtomicU8, Ordering};
-
-impl Instant {
-    fn saturating_duration_since(self, earlier: Self) -> u8 {
-        self.0.saturating_sub(earlier.0)
-    }
-}
 
 struct Frames(Scanner);
 impl Frames {
@@ -37,6 +31,22 @@ fn make_room(bytes: &mut Buffer, more: usize) {
 }
 struct Parcel {
     bytes: Buffer,
+    deadline: Instant,
+}
+
+impl Parcel {
+    fn go_back(self: Box<Self>, outcome: Result<(), Error>) {
+        assert!(self.bytes.0 == Some(b'C'), "wrong reply owner");
+        let status = match outcome {
+            Ok(()) => 1,
+            Err(e) if e.timed_out() && e.sent() == Sent::Unknown && e.stage() == Stage::Reply => 2,
+            _ => panic!("unexpected reply failure"),
+        };
+        assert!(
+            DELIVERED.swap(status, Ordering::Relaxed) == 0,
+            "second delivery"
+        );
+    }
 }
 
 struct Distance {
@@ -45,12 +55,13 @@ struct Distance {
 }
 
 impl Distance {
-    fn answered(&mut self, _: Instant, _: u8, _: bool) {
+    fn answered(&mut self, _: Instant, _: Duration, _: bool) {
         self.finished += 1;
     }
 }
 
 struct Driver {
+    room: Room,
     owed: VecDeque<Owed>,
     waiting: VecDeque<()>,
     batches: usize,
@@ -62,13 +73,6 @@ struct Driver {
 static DELIVERED: AtomicU8 = AtomicU8::new(0);
 
 impl Driver {
-    fn deliver(parcel: Box<Parcel>) {
-        assert!(parcel.bytes.0 == Some(b'C'), "wrong reply owner");
-        assert!(
-            DELIVERED.fetch_add(1, Ordering::Relaxed) == 0,
-            "second delivery"
-        );
-    }
     fn set_silent(&mut self, since: Option<Instant>) {
         self.silent = since;
     }
@@ -80,7 +84,9 @@ pub(super) fn debt() {
     let batches = 1 + usize::from(separate);
     // The first group already received one frame before expiring. Its
     // recipient is gone but its unconsumed frames precede C's reply.
+    let drain_due: bool = kani::any();
     let mut driver = Driver {
+        room: Room::new(),
         owed: VecDeque::from([
             Owed {
                 parcel: None,
@@ -90,6 +96,7 @@ pub(super) fn debt() {
             Owed {
                 parcel: Some(Box::new(Parcel {
                     bytes: Buffer(None),
+                    deadline: Instant(2),
                 })),
                 left: 1,
                 ends_batch: Some(Instant(0)),
@@ -117,13 +124,20 @@ pub(super) fn debt() {
         driver.scanner.0.proof_left() == if two { 4 } else { 12 },
         "reply budget out of step with the queue"
     );
+    if drain_due {
+        assert!(driver.room.shorten(Instant(1)));
+    }
     let input: &[u8] = if two { b"+B\r\n+C\r\n" } else { b"+C\r\n" };
     assert!(driver.answer(input).is_ok());
     assert!(driver.batches == 0 && driver.distance.finished == batches);
     assert!(driver.owed.is_empty() && driver.silent.is_none());
     assert!(driver.scanner.0.proof_left() == 12);
     assert!(driver.answer(b"+D\r\n") == Err(Violation::Unasked));
-    assert!(DELIVERED.load(Ordering::Relaxed) == 1);
+    assert!(DELIVERED.load(Ordering::Relaxed) == if drain_due { 2 } else { 1 });
+    kani::cover!(
+        drain_due && two,
+        "drain cutoff consumed the reply without success"
+    );
     kani::cover!(two && separate, "drain and deliver across batches");
     kani::cover!(two && !separate, "drain and deliver within a batch");
     kani::cover!(!two, "last expired frame arrived alone");

@@ -21,14 +21,22 @@ PROOFS = {
         "error": {"transport_lost_reply": 2, "transport_script_code": 2},
         "shared": {
             "transport_dispatch": 5,
+            "transport_dispatch_swap": 5,
             "transport_queued_expiry": 3,
             "transport_owed_expiry": 3,
-            "transport_ready_reply": 3,
-            "transport_reply_debt": 3,
+            "transport_ready_reply": 4,
+            "transport_reply_debt": 4,
             "transport_collect": 3,
-            "transport_caller_loss": 3,
-            "transport_caller_drop": 3,
+            "transport_caller_loss": 2,
+            "transport_caller_refusal": 1,
+            "transport_caller_drop": 2,
+            "transport_sent_drop": 2,
             "transport_shutdown": 4,
+            "transport_notices": 3,
+            "transport_drain": 4,
+            "transport_terminal": 2,
+            "transport_gap": 2,
+            "transport_interrupted": 2,
         },
         "reply": {
             "transport_reply_budget": 4,
@@ -74,13 +82,73 @@ CONTROLS = {
         "if waited && self.shared.room.left.tell() {", "if waited {",
         "incorrect cancellation wake count",
     ),
-    "transport_caller_loss": (
+    "transport_caller_refusal": (
         "self.room.leave(Taken::share(commands, parcel.bytes.len()));", "let _ = commands;",
         "failed publication kept its reservation",
     ),
     "transport_collect": (
-        "if parcel.commands > 0 && parcel.abandoned() {", "if false {",
+        "if parcel.abandoned() {", "if false {",
         "cancelled arrival kept queue credit",
+    ),
+    "transport_collect.bytes": (
+        "if parcel.abandoned() {\n                    freed += Taken::share(parcel.commands, parcel.bytes.len());",
+        "if parcel.abandoned() {\n                    freed += Taken::share(parcel.commands, parcel.bytes.len() + 1);",
+        "excess byte refund",
+    ),
+    "transport_collect.commands": (
+        "if parcel.abandoned() {\n                    freed += Taken::share(parcel.commands, parcel.bytes.len());",
+        "if parcel.abandoned() {\n                    freed += Taken::share(parcel.commands + 1, parcel.bytes.len());",
+        "excess command refund",
+    ),
+    "transport_caller_refusal.bytes": (
+        "self.room.leave(Taken::share(commands, parcel.bytes.len()));",
+        "self.room.leave(Taken::share(commands, parcel.bytes.len() + 1));",
+        "excess byte refund",
+    ),
+    "transport_caller_refusal.commands": (
+        "self.room.leave(Taken::share(commands, parcel.bytes.len()));",
+        "self.room.leave(Taken::share(commands + 1, parcel.bytes.len()));",
+        "excess command refund",
+    ),
+    "transport_caller_refusal.sender": (
+        "parcel.back = None;\n        self.parcel = Some(parcel);",
+        "self.parcel = Some(parcel);",
+        "refusal retained a sender",
+    ),
+    "transport_caller_loss.signal": (
+        "let _ = back.send(None);", "drop(back);",
+        "missing explicit loss signal",
+    ),
+    "transport_ready_reply": (
+        "if self.room.until(parcel.deadline) <= Instant::now() {",
+        "if parcel.deadline <= Instant::now() {",
+        "a late reply cannot confirm dispatch",
+    ),
+    "transport_ready_reply.sender": (
+        "self.back.take() {\n            let _ = back.send(Some(self));",
+        "self.back.clone() {\n            let _ = back.send(Some(self));",
+        "reply retained its sender",
+    ),
+    "transport_drain": (
+        "self.drain.fetch_min(due, Ordering::AcqRel)", "self.drain.swap(due, Ordering::AcqRel)",
+        "lost earliest drain deadline",
+    ),
+    "transport_interrupted": (
+        "Some(Err(kind)) => kind,", "Some(Err(_)) => Kind::Closed,",
+        "interrupted cleanup lost protocol failure",
+    ),
+    "transport_gap": (
+        "ending: self.ending,", "ending: false,",
+        "lost FIFO rejection cutoff",
+    ),
+    "transport_gap.cause": (
+        "self.ended = Some(ended);", "self.ended = None;",
+        "interrupted cleanup lost timeout",
+    ),
+    "transport_terminal": (
+        "self.leave(Taken::share(parcel.commands, parcel.bytes.len()));",
+        "let _ = parcel.commands;",
+        "terminal queue refund lost",
     ),
     "transport_shutdown": (
         "self.line.close();", "let _ = &self.line;",
@@ -115,6 +183,16 @@ CONTROLS = {
         "expiry did not release exactly one producer",
     ),
 }
+
+
+# A qualified key selects another mutation of the same harness.
+REQUEST_CONTROLS = {
+    "transport_caller_refusal.sender", "transport_caller_loss.signal", "transport_ready_reply.sender",
+}
+
+
+def control_harness(control):
+    return control.partition(".")[0]
 
 
 def item(source, header):
@@ -181,56 +259,81 @@ def stage_transitions(crate):
     else:
         source = (crate / "src/shared.rs").read_text()
         request = (crate / "src/request.rs").read_text()
-        blocks = [
-            item(request, "pub(crate) struct Parcel {"),
-            item(request, "impl Parcel {"),
-            item(source, "struct Owed {"),
-            "impl Driver {",
-            item(source, "    fn gather(&mut self) {"),
-            item(source, "    fn expire(&mut self, now: Instant) {"),
-            item(source, "    fn deliver(parcel: Box<Parcel>) {"),
-            "}",
-        ]
-        (crate / "proof-driver.rs").write_text("\n\n".join(blocks))
-        replies = [
-            item(source, "struct Owed {"),
-            "impl Driver {",
-            item(source, "    fn answer(&mut self, mut rest: &[u8]) -> Result<(), Violation> {"),
-            item(source, "    fn settle(&mut self, now: Instant) -> Option<Box<Parcel>> {"),
-            item(source, "    fn progress(&mut self, now: Option<Instant>) {"),
-            "}",
-        ]
-        (crate / "proof-replies.rs").write_text("\n\n".join(replies))
-        caller = [
-            "impl Caller {",
-            item(request, "    pub(crate) fn hand_over(&mut self, deadline: Instant) -> Option<Box<Parcel>> {"),
-            item(request, "    pub(crate) fn had_left(&self) -> bool {"),
-            item(request, "    pub(crate) fn withdraw(&self) -> bool {"),
-            item(request, "    pub(crate) fn put_back(&mut self, parcel: Box<Parcel>) {"),
-            item(request, "    pub(crate) fn parcel_mut(&mut self) -> Option<&mut Parcel> {"),
-            "}",
-            "impl Room {",
-            item(source, "    async fn enter(&self, commands: usize, bytes: usize, deadline: Instant) -> Result<(), Error> {"),
-            "}",
-            item(source, "struct Waits<'a> {"),
-            item(source, "impl Drop for Waits<'_> {"),
-            "impl Shared {",
-            item(source, "    pub async fn run(&self, request: Request, deadline: Instant) -> Result<Reply, Error> {"),
-            "}",
-        ]
-        (crate / "proof-caller.rs").write_text("\n\n".join(caller))
-        resources = [
-            "impl Room {",
-            item(source, "    fn leave(&self, share: u64) {"),
-            item(source, "    fn queue_failure(&self) -> Kind {"),
-            item(source, "    fn close(&self, silent: bool) {"),
-            "}",
-            "impl<S> Driver<S> {",
-            item(source, "    fn collect(&mut self, context: &mut Context<'_>) {"),
-            "}",
-            item(source, "impl<S> Drop for Driver<S> {"),
-        ]
-        (crate / "proof-mailbox.rs").write_text("\n\n".join(resources))
+
+        def write(name, *blocks):
+            (crate / f"proof-{name}.rs").write_text("\n\n".join(blocks) + "\n")
+
+        def shared(header):
+            return item(source, "    " + header + " {")
+
+        def caller(header):
+            return item(request, "    pub(crate) " + header + " {")
+
+        answer = "type Answer = Option<Box<Parcel>>;"
+        check(request.splitlines().count(answer) == 1, "Unexpected reply channel item")
+        write("parcel", answer, item(request, "impl Parcel {"), item(request, "impl Drop for Parcel {"))
+        write("mail", item(source, "enum Mail {"))
+        write("clock",
+              "impl Room {",
+              shared("fn shorten(&self, deadline: Instant) -> bool"),
+              shared("fn drain_deadline(&self) -> Option<Instant>"),
+              shared("fn decode_deadline(&self, due: u64) -> Option<Instant>"),
+              shared("fn until(&self, deadline: Instant) -> Instant"),
+              shared("fn check_drain(&self) -> Result<(), Kind>"),
+              shared("fn finish(&self, result: Result<(), Kind>)"),
+              "}")
+        deliver = shared("fn deliver(&self, parcel: Box<Parcel>)")
+        owed = item(source, "struct Owed {")
+        write("driver",
+              item(request, "pub(crate) struct Parcel {"), owed,
+              "impl Driver {",
+              shared("fn gather(&mut self)"),
+              shared("fn expire(&mut self, now: Instant)"),
+              deliver, "}")
+        write("replies",
+              owed, "impl Driver {",
+              shared("fn answer(&mut self, mut rest: &[u8]) -> Result<(), Violation>"),
+              shared("fn settle(&mut self, now: Instant) -> Option<Box<Parcel>>"),
+              shared("fn progress(&mut self, now: Option<Instant>)"),
+              deliver, "}")
+        write("caller",
+              item(request, "pub(crate) struct Caller {"),
+              "impl Caller {",
+              caller("async fn come_back(&mut self) -> Option<&mut Parcel>"),
+              caller("fn hand_over(&mut self, deadline: Instant) -> Option<Box<Parcel>>"),
+              caller("fn had_left(&self) -> bool"),
+              caller("fn withdraw(&self) -> bool"),
+              caller("fn put_back(&mut self, mut parcel: Box<Parcel>)"),
+              caller("fn parcel_mut(&mut self) -> Option<&mut Parcel>"),
+              "}", "impl Room {",
+              shared("async fn enter(&self, commands: usize, bytes: usize, deadline: Instant) -> Result<(), Error>"),
+              "}",
+              item(source, "struct Waits<'a> {"),
+              item(source, "impl Drop for Waits<'_> {"),
+              "impl Shared {",
+              shared("fn publish(&self, mail: Mail) -> Result<(), Mail>"),
+              shared("pub async fn run(&self, request: Request, deadline: Instant) -> Result<Reply, Error>"),
+              "}")
+        write("mailbox",
+              "impl Room {",
+              shared("fn leave(&self, share: u64)"),
+              shared("fn reject(&self, parcel: Box<Parcel>, timed_out: bool)"),
+              shared("fn reject_mail(&self, mail: Mail, timed_out: bool, ending: &mut bool)"),
+              shared("fn queue_failure(&self) -> Kind"),
+              shared("fn close(&self, silent: bool)"),
+              "}", "impl Driver {",
+              shared("fn collect(&mut self, context: &mut Context<'_>)"),
+              "}")
+        publishers = "struct Publishers(OnceLock<Remaining>);"
+        check(source.splitlines().count(publishers) == 1, "Unexpected publication guard")
+        write("shutdown",
+              publishers, item(source, "struct Remaining {"),
+              item(source, "impl Drop for Publishers {"), owed,
+              item(source, "fn poll_last<T>(mailbox: &mut UnboundedReceiver<T>, context: &mut Context<'_>) -> Poll<Option<T>> {"),
+              "impl<S> Driver<S> {",
+              shared("fn end(&mut self, ended: &Result<(), Kind>, context: &mut Context<'_>) -> Poll<()>"),
+              "}", item(source, "impl<S> Drop for Driver<S> {"),
+              item(source, "impl<S: AsyncRead + AsyncWrite + Unpin> Future for Driver<S> {"))
 
 
 def stage(work):
@@ -354,8 +457,11 @@ def verify(driver, target, work, suite, expected, *, timeout_seconds, selected, 
         run_kani(target, report, args, expected, timeout_seconds=timeout_seconds, env=env)
         return
     old, new, negative = CONTROLS[mutate]
-    full, = (name for name in expected if name.split("::")[-1] == mutate)
+    full, = (name for name in expected if name.split("::")[-1] == control_harness(mutate))
     module = "driver" if suite == "timers" else full.split("::")[0]
+    if mutate in REQUEST_CONTROLS:
+        module = "request"
+    print(f"Control {mutate} in {module}.rs", flush=True)
     file = package / "src" / f"{module}.rs"
     text = file.read_text()
     check(text.count(old) == 1, "Missing or ambiguous mutation site")
@@ -374,6 +480,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tools", type=Path, help="Directory populated by install.sh")
     parser.add_argument("--negative", action="store_true", help="Also check the client mutations")
+    parser.add_argument("--control", action="append", choices=CONTROLS, default=[],
+                        help="Limit --negative to named mutations of the selected harnesses (repeatable)")
     parser.add_argument("--crate", choices=PROOFS, help="Check just this client")
     parser.add_argument("--harness", action="append", default=[],
                         help="Check a named harness, e.g. transport_claim (repeatable)")
@@ -403,7 +511,8 @@ def main():
     registered = [n for modules in PROOFS.values() for group in modules.values() for n in group]
     registered.extend(TIMERS)
     check(len(registered) == len(set(registered)), "Duplicate Kani harness name")
-    check(set(CONTROLS).issubset(registered), "Control without a matching harness")
+    check({control_harness(c) for c in CONTROLS}.issubset(registered), "Control without a matching harness")
+    check(REQUEST_CONTROLS.issubset(CONTROLS), "Unknown request control")
     selected = set(options.harness)
     groups = {c: inventory(c, selected) for c in crates}
     if "redis-twin" in crates:
@@ -411,8 +520,11 @@ def main():
     names = [n.split("::")[-1] for group in groups.values() for n in group]
     if selected and sorted(options.harness) != sorted(names):
         parser.error("Unknown, duplicate or out-of-scope --harness")
-    controls = [(suite, full.split("::")[-1]) for suite, group in groups.items()
-                for full in group if options.negative and full.split("::")[-1] in CONTROLS]
+    controls = [(suite, control) for suite, group in groups.items() for full in group
+                for control in CONTROLS if options.negative and control_harness(control) == full.split("::")[-1]
+                and (not options.control or control in options.control)]
+    if options.control and sorted(options.control) != sorted(name for _, name in controls):
+        parser.error("Use --negative and select each control exactly once within the chosen harnesses")
     if options.negative and not controls:
         parser.error("No negative control for the selected harnesses")
     with tempfile.TemporaryDirectory(prefix="redis-kani-", dir=target) as tmp:

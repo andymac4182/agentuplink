@@ -38,6 +38,10 @@ control. Omit all `--harness` arguments for the full inventory. Use
 `--crate redis-transport` or `--crate redis-twin` for one client, including
 the standalone timer checks with Twin. Omit `--negative` for positive checks
 only. A selection must match exactly and must include a control if requested.
+By default `--negative` includes every control for the selected harnesses.
+For a short run, add one or more `--control` names to select individual
+mutations. For example, append `--negative --control transport_collect.bytes`
+to a run with `--harness transport_collect`. Use `--help` for all names.
 The solver limit defaults to 45 seconds per harness, including controls.
 `--timeout-seconds` changes the wall limit without changing the proof bounds.
 A timeout fails the command and leaves that proof inconclusive.
@@ -71,16 +75,18 @@ used Apple Silicon.
 The Lean files are executable specifications. The correspondence to Rust is
 manual. The checker requires every named theorem to pass `#print axioms`
 with no dependencies and treats warnings as errors. It builds imports in a
-private directory. Five controls change temporary copies. They must fail the
+private directory. Six controls change temporary copies. They must fail the
 corresponding proof when a timeout requeues dispatched work, a stale hint
 retires a live owner, rejection emits a dispatch, removal releases a slot
-with debt, or a refund leaves the charge available to return again.
+with debt, a refund leaves the charge available to return again, or the
+last publisher loses the FIFO drain cutoff.
 
 | Specification | Rust correspondence and guarantee |
 | --- | --- |
 | [Lifecycle](lean/Lifecycle.lean) | One submission from its wait for capacity through `Driver::gather` or `Request::commit_at`, expiry, receiver loss, a final frame or disconnect. For any finite event list the independent emission counts agree with the phase. At most one admission, handoff and terminal outcome occur. A terminal outcome survives any suffix. A pre-dispatch timeout is unsent. A dispatched timeout is uncertain, including a final frame sampled exactly at the deadline. Withdrawal records the caller leaving, without promising a notification to that caller. |
 | [Credit](lean/Credit.lean) | Transport `Taken` charges commands and bytes, with zero caller charge in this abstraction. Twin `Capacity` charges one item, encoded bytes and a caller slot. A queue return and a later slot return are separate events. At every legal prefix, each charge total equals returned plus held and held never exceeds its limit. A closed gate rejects future admissions even after refunds. |
 | [Owned](lean/Owned.lean) | Each successful admission adds a fresh logical ticket. Queue, caller or combined refunds can return only the ticket's remaining components. For arbitrary finite action lists, held credit equals the sum of outstanding tickets and stays within each limit. Other tickets are unchanged by a refund, even with equal charges. A returned component stays zero across every suffix. |
+| [Cleanup](lean/Cleanup.lean) | For any finite sequence of command, drain and sweep mail, the driver and final publisher can split FIFO rejection at any position. Carrying the cutoff across that split preserves the ordered owners, commands, bytes and timeout classification. A successful exact refill followed by failed command-only and byte-only probes determines both original charges. The example with 13 bytes left shows why another full PING is insufficient. |
 | [Reuse](lean/Reuse.lean) | Twin `Driver::withdraw`, `Deadlines::disarm`, `remove` and `vacant`. A waiting index can be released on confirmed withdrawal. This model alone requires the driver to delay removal of a dispatched index until its debt is drained. Arbitrary stale hints and earlier owners' withdrawals leave a replacement live. After removal the old owner can never reoccupy the index. |
 | [Wire](lean/Wire.lean) | Transport `Owed.left` and optional parcel, Twin `replies`, `Target::Pipeline.count` and optional producer. Expiry detaches a consumer without deleting a physical position. Expanding grouped requests into one owner per reply commutes with every finite schedule of dispatch, expiry, complete frames and connection loss. Draining one group emits exactly one delivery for a live owner or none for an expired one, and leaves the suffix intact. An independent count of deliveries across interleaved events is bounded by the number of submissions for that identity. Fresh identities exclude duplicate delivery. Excluding a late delivery also requires zero future dispatches for the expired identity. An observed unsolicited frame ends the connection. |
 | [Bridge](lean/Bridge.lean) | For one logical submission and arbitrarily interleaved other groups, only a lifecycle commit creates a wire position. Either withdrawal wins and there are no sends or handoff wins and there is exactly one. Terminal stability implies zero further dispatches, which gives zero deliveries from a retired queue. At most one delivery occurs from an empty queue. Rejection at the deadline also precludes later delivery. |
@@ -99,11 +105,16 @@ with debt, or a refund leaves the charge available to return again.
 - The standalone `Credit.legal` premise only bounds a refund by the aggregate
   balance. `Owned` derives that bound for each return from the remaining
   components on the selected ticket. Matching a Rust drop or a summed batch
-  refund to the correct tickets remains a correspondence obligation. Uncharged
-  drain markers are outside this accounting.
+  refund to the correct tickets remains a correspondence obligation.
+  `Cleanup` assumes at most one position per accepted request and that
+  every active publisher finishes. A command before the first drain notice
+  receives the timeout if the connection timed out. A command after that
+  notice receives closure. The notice itself costs no queue credit.
 - `Bridge` distinguishes physical frames from caller observations. It assumes
-  one ordered RESP2 reply per command, an expiry before consuming a late
-  frame, and a successful handoff as the point of possible execution even
+  one ordered RESP2 reply per command. A late completion is modeled
+  by detaching the recipient before consuming the frame. Rust may parse
+  that frame first and observe expiry in `deliver`. A successful
+  handoff is the point of possible execution even
   before the first socket write. An error reply counts as an answer. A dropped
   receiver is abstracted as detached even if Transport keeps its parcel until
   a failed send. The proof does not reconstruct caller observations from bytes.
@@ -129,7 +140,7 @@ or recovery across connections.
 temporary workspace in the dedicated target. It preserves `Cargo.toml`, `Cargo.lock`,
 the workspace membership and the path dependencies. In each selected private
 module it appends one child module pointing at a checked-in proof. Nineteen
-harnesses call production methods directly in the two library crates. Seventeen
+harnesses call production methods directly in the two library crates. Twenty-five
 more check the Transport caller and driver and the Twin handoff, cache and deadlines
 with the abstractions below. The normal build has no proof feature or test
 hook. A local Cargo wrapper supplies `--locked` for Kani's own Cargo invocations.
@@ -138,10 +149,12 @@ hook. A local Cargo wrapper supplies `--locked` for Kani's own Cargo invocations
 | --- | --- |
 | [Transport words](kani/redis-transport/words.rs) | `Taken` compares actual packed admission with independent command and byte limits through the configured maxima of 2²⁰ and 2³⁹ − 1. One existing charge and one candidate cover immediate and waiter admission, joint release and refill. A partial return leaves a second live charge intact. `Gone` admits one decision across both orders and repeated attempts, then resets under exclusive ownership. `Left` coalesces notifications over four arbitrary tell or hear operations. |
 | [Transport errors](kani/redis-transport/error.rs) | `Gone` is reset before reuse. The harness selects the loss constructor given the sent marker and timeout or closure. Unsent and unknown remain distinct and neither permits script fallback. The loss harness supplies the branch decision. The driver checks below exercise the actual timeout decisions. The caller check exercises disconnection separately. A separate check passes `NOSCRIPT` and `NOSCRIPX` through `Error::answered` and `is_noscript`. |
-| [Transport driver](kani/redis-transport/shared.rs) | For one queued PING, `Driver::gather` must release the queue charge exactly once and dispatch only a live, unexpired request. Both buffer paths and a withdrawal with a still-open return channel are covered. Separate checks start `expire` with one queued or one sent request. They must give at most one outcome, preserve any owed frame and return only expired queue credit, with an optional second sweep for a detached sent request. `deliver` checks an already complete reply against the deadline, including equality and a disconnected receiver. |
-| [Transport caller](caller.rs) | After one earlier reservation, `Shared::run` must reset a previously sent marker, publish once, refund a rejected publication without spending the other caller's charge and report a lost driver as unsent or unknown according to the dispatch claim. Dropping a pending future executes `Waits::drop`. Only a winning withdrawal with no earlier notification sends a wake. |
-| [Transport collection and shutdown](mailbox.rs) | `Driver::collect` receives C without a fresh cancellation word. It must release a cancelled request, retain a live one and preserve a dropped drain marker. The check observes a blocked queue head and an unrelated charge. `Driver::drop` must close the line, signal the head, and preserve any earlier close cause, including a timeout or protocol failure. |
-| [Transport reply debt](replies.rs) | After one complete reply and expiry, the first pipeline owes one or two more frames ahead of a live caller. `Driver::answer`, `settle` and `progress` must retain the budget until the last frame, close the correct batch, deliver only the next caller's reply exactly once and reject a surplus frame. |
+| [Transport driver](kani/redis-transport/shared.rs) | `Driver::gather` charges one PING to the output only after winning a live claim strictly before both deadlines. Both copy and swap paths return the exact queue charge. Separate `expire` checks cover one queued or one sent request, repeated sent expiry and retained reply debt. `deliver` must classify an expired answer as unknown and take the return sender before publication. |
+| [Transport drain](clock.rs) | Three calls to `Room::shorten` retain the earliest deadline with one pending notice. A shorter deadline after collection wakes the driver again. The request deadline remains binding. `finish` rechecks the cutoff, publishes once and seals the result. |
+| [Transport caller](caller.rs) | The real `Shared::run` resets a previous sent marker, publishes once, refunds a refusal without signalling loss, and observes explicit parcel loss as unsent or unknown. A pending future owns its receiver until cancellation. Only a winning withdrawal with no earlier notice publishes a sweep. |
+| [Transport collection](mailbox.rs) | `Driver::collect` must detect an abandoned command even after its coalesced notification was consumed. A sweep reclaims only cancelled work. A drain notice seals the waiting queue while allowing earlier deadline notices. Later commands are rejected as unsent. The credit probes preserve an unrelated reservation. |
+| [Transport shutdown](shutdown.rs) | Driver drop closes the line and signals the head, preserving prior causes. `end` must distinguish unanswered from queued work and skip detached recipients. A pending final poll transfers FIFO rejection and outstanding credit to the last publisher. Timeout or protocol failure survives interruption. An unfinished normal cleanup reports closure. |
+| [Transport reply debt](replies.rs) | A detached pipeline owes one or two more frames before the next live caller. `Driver::answer`, `settle`, `deliver` and `progress` must consume the debt, renew the byte budget at the group boundary, return only the next owner's result once and reject a surplus frame. A drain at equality changes the outcome without changing frame ownership. |
 | [Transport replies](kani/redis-transport/reply.rs) | `Scanner::fits`, `whole` and `renew` match widened arithmetic for two lengths, an optional request boundary and element costs of one or three bytes. `value_ends` decrements two nested array counts and reports a complete reply only on the final element of both. `Values::next` on a fixed status pair consumes only its allowed prefix of zero or one frame, even on repeated calls after exhaustion. |
 | [Twin capacity](kani/redis-twin/capacity.rs) | The harness calls `Capacity::claim` with preloaded queue, byte, slot, waiter and closure fields, including up to 65,536 items, 2³² − 1 bytes and 67,585 caller slots. The oracle checks the exact queue or slot wait reason, component limits, rollback of provisional wide credit, separate queue and permit drops and `Waiting` cleanup. Two accumulated reservations refund at once with three older slots held. A new full-size request waits for a caller slot. |
 | [Twin cancellations](kani/redis-twin/cancel.rs) | `Window::callers` and `Cancellations::new` compute a bitmap size covering all indices within the validated queue and batch bounds. Given one initialized word, `mark` and `drain` preserve distinct waiting and active marks, coalesce duplicates and defer when the poll budget is short. |
@@ -156,52 +169,74 @@ hook. A local Cargo wrapper supplies `--locked` for Kani's own Cargo invocations
 | [Twin driver hints and expiry](timers.rs) | `Driver::withdraw` sees a delayed active or waiting mark after both maps reuse the same index. Only a currently withdrawn owner in the indicated map may be retired. `Driver::expire` with one unit of work must handle the earlier of a queued and a dispatched request, choosing the latter on a tie. Both paths disarm the active deadline without losing its count, byte budget or occupied index. |
 | [Twin reply debt](drain.rs) | `Driver::read` consumes at most one buffered frame of an expired group with 1 to 1,024 outstanding replies and a remaining byte allowance from 0 through 2³² − 1. The driver must leave the following owner intact. Only a complete final reply makes the index available. Too little credit returns `OutcomeUnknown` without advancing the queue. |
 
-The four dispatch, expiry and reply proofs use `stage_transitions` to copy the methods
-above and `Owed` verbatim from [shared.rs](../../crates/redis-transport/src/shared.rs)
-and both `Parcel` items from [request.rs](../../crates/redis-transport/src/request.rs).
-They use the real queues, charge packing, sent marker and error constructors.
-The partial driver holds only the fields these methods use and starts with
-space for one batch. The model of `Room` sums refunds. The return channel
-has a fixed open or closed receiver. Each successful send records its outcome
-and asserts it was the first. Ordered `u8` ticks stand in for time. Dispatch
-and ready delivery each sample tick 1. Expiry uses an arbitrary observation
-tick, at or after dispatch for a sent request. A repeat uses that same tick.
-These are separate transitions. The proofs assume the input snapshots,
-exclude timer scheduling and wakeups, and do not model concurrent withdrawal.
+The Transport drivers are partial structs. The runner copies production
+items from [shared.rs](../../crates/redis-transport/src/shared.rs) and
+[request.rs](../../crates/redis-transport/src/request.rs). It checks every
+selected header for a unique match before compiling. The models substitute
+the surrounding channels, clock and observers. They do not start a runtime.
 
-The caller checks poll the original `Shared::run` future once. They include
-`Room::enter`, the five `Caller` methods for handoff, marker access and
-parcel return, and the original `Waits` guard. A fixed shared PING has
-immediate credit. The modeled mailbox may reject publication, accept and
-lose its driver, or leave the future pending. On acceptance it can perform
-the real dispatch claim before returning. An atomic bit records modeled
-receiver closure, which must precede any notification. These checks exclude
-the waiting path, successful replies and recycling by the thread-local pool.
-The mailbox only simulates a claim. It does not stage a batch, perform a
-write or model driver-side refunds of accepted commands.
-
-Two additional checks use verbatim `Driver::collect`, `Driver::drop`,
-`Room::leave`, `Room::queue_failure` and `Room::close`, the real `Taken` and
-`Left` words and the original closure constants. Collection starts after
-a previous notification has been consumed. A modeled inbox provides one
-arrival and then returns pending. A single input slot models the move out
-of the arrival buffer. The waiting and drain queues are real deques.
-The parcel carries its byte slice, deadline, command count and a snapshot
-of channel closure. Notification counters observe calls to close the
-semaphore and wake the head. The shutdown check drops an unpolled driver
-with each possible initial cause. It cannot establish Tokio wakeup or
-scheduler progress. The [driver schedules](../../crates/redis-transport/src/shared/schedules.rs)
-and [runtime-drop tests](../../crates/redis-transport/tests/shared.rs)
-exercise those channels and the failed-publication refund.
-
-The reply-debt check copies `Owed` and the three driver methods verbatim.
-Two groups in a real deque occupy either one or two batches. A fixed frame
-boundary stands in for parsing four-byte status replies. The scanner calls
-the real `Scanner::whole` and `renew` with a 12-byte group limit. A single
-payload tag records the live parcel's append and rejects any second append.
-An observer checks the recipient, counts deliveries and records batch
-completion. This excludes dynamic buffer growth, partial frames,
-`answer_in_place`, the adaptive window and downstream channel delivery.
+- **Dispatch and expiry.** The original `Parcel`, its methods and destructor,
+  `Owed`, `gather`, `expire` and `deliver` use real deques, buffers, charge
+  packing, the sent marker and error constructors. Space is preallocated
+  for one batch. A counter sums queue refunds. A sender with fixed receiver
+  state records every attempt and rejects a parcel still carrying its own
+  sender. A live receiver distinguishes `Some(parcel)` from the explicit
+  `None` sent on loss. An open receiver may outlast the withdrawal claim.
+  Dispatch and delivery sample tick 1 against independent request and
+  optional drain deadlines in 0 through 255. Expiry samples the request
+  deadline at a symbolic tick, at or after dispatch for sent work. Its
+  optional second sent sweep repeats that tick. These snapshots exclude
+  timer scheduling and concurrent withdrawal.
+- **Drain clock.** The copied `Room::shorten`, `drain_deadline`,
+  `decode_deadline`, `until`, `check_drain` and `finish` use the real
+  atomic minimum, zero and maximum sentinels and `Left` word. Nanoseconds
+  are modeled by ordered integers, with origin 0 and now 1. A sequential
+  `OnceCell` and notification counter stand in for terminal publication
+  and wakeup. The clock proof varies three drain deadlines and the request
+  deadline over all `u64` ticks. It excludes conversion to platform time.
+- **Caller ownership.** The four single-poll checks use `Shared::run`,
+  `publish`, `Room::enter`, `Caller` with six of its methods including
+  `come_back`, `Waits::drop` and the parcel methods and destructor. A
+  14-byte PING has immediate credit behind another reservation. A real
+  weak reference to an owner marker must be upgraded across the modeled
+  send. A fixed byte slice stands in for the caller buffer. The receiver
+  consumes one loss signal or remains pending. The mailbox retains pending
+  parcels through caller drop, checks receiver closure before a sweep,
+  then drops its parcel and checks that the closed channel accepted no
+  notification. Refusal must clear the sender before pool return. Decoding
+  an answer fails these loss-only checks. They exclude blocking admission,
+  full reply decoding, the thread-local pool and refunds of accepted work
+  by the driver.
+- **Collection.** The original `Mail` enum, `Driver::collect`, queue methods
+  and `Taken` operate on a one-message receive followed by pending. A
+  single slot moves the arrival out of the input buffer. Waiting uses a
+  real deque. Parcels carry a closure snapshot. Checks cover a coalesced
+  cancellation after the last sweep, a live or cancelled waiting owner,
+  a drain notice with no surviving caller and a late publication.
+  The command and byte probes run independently after the expected
+  refill, preserving the unrelated reservation.
+- **Termination.** The original `Driver::poll`, `end`, `Drop`, `poll_last`,
+  `Room::reject`, `reject_mail`, `close`, `queue_failure`, `Remaining`
+  and `Publishers::drop` run with one slot per waiting and owed queue.
+  The model supplies a single terminal result from `step`. The real poll
+  method records that result across a pending receive. The inbox has one
+  ready position and one possible publication gap.
+  Closing cannot skip a pending message. After the driver returns, release
+  of the last real `Arc` makes the delayed message available to `try_recv`.
+  The modeled publication guard uses a sequential cell, and the poll
+  wrapper imposes no task budget. We assume all active publishers finish.
+  Receipt tags observe a single rejection per owner. The model excludes
+  the Tokio queue internals and does not establish scheduling progress.
+  [Driver schedules](../../crates/redis-transport/src/shared/schedules.rs)
+  and [runtime-drop tests](../../crates/redis-transport/tests/shared.rs)
+  exercise the real channels.
+- **Reply debt.** The original `answer`, `settle`, `deliver` and `progress`
+  consume two groups in one or two batches. Four-byte status frames are
+  already delimited. Real `Scanner::whole` and `renew` charge a 12-byte
+  budget. A tag checks the live recipient, one append, one completion
+  and the effect of a drain arriving before the final read. The check
+  excludes dynamic buffers, partial frames, `answer_in_place`, the adaptive
+  window and downstream channel delivery.
 
 For the Twin expiry proof, `stage_transitions` copies `enum Group`, `enum Target`
 and `impl Target` verbatim from [lane.rs](../../crates/redis-twin/src/lane.rs)
@@ -270,23 +305,40 @@ The runner checks Kani's JSON report against the complete selected inventory.
 Every declared coverage target must be reached. A missing harness, timeout,
 unwind failure, reachable unsupported operation, unresolved check or unreachable
 harness assertion fails the run. With `--negative`, the runner also mutates a
-private copy of one production module at a time. Allowing one extra Transport
-byte, ignoring a failed dispatch claim, skipping abandonment on receipt,
-omitting the line close at shutdown, losing a rejected publication's credit,
-duplicating a coalesced wake, failing to renew the reply budget,
-accepting an active hint without inspecting its owner, freeing a Twin index
-one reply early, caching a shared cell, skipping the ready-state reset,
-marking the opposite cancellation map, reversing Twin's sent-bit
-classification and leaving a producer attached at pipeline expiry must each
-trigger the named assertion failure. The runner regenerates the copied
-transitions after each mutation. Kani prints `FAILED` for all fourteen controls in a full run.
-The runner accepts each only after finding its intended counterexample.
+private copy of one production module at a time. Each control must reach
+its named failing assertion. Failures from compilation, timeout or an
+unrelated assertion cannot substitute for this counterexample.
+
+- Transport controls exceed admission by one byte, lose a claim, skip
+  abandoned mail, bypass cancellation coalescing, drop a reservation
+  refund or a terminal refund, miss a shutdown wake, or retain a reply
+  budget across groups. Four further controls refund either one extra
+  byte or one extra command on a cancelled arrival or refused publication.
+  Others retain a sender on refusal or return, lose the explicit loss
+  signal, ignore an earlier drain deadline, confirm a late answer, discard
+  a protocol failure, forget the pending result or lose the FIFO cutoff
+  on handoff.
+- Twin controls accept a stale hint, free an index early, cache a shared
+  cell, retain a ready signal, mark the wrong index, reverse the sent-bit
+  classification or leave a producer attached at expiry.
+
+The runner regenerates the copied transitions after each mutation.
+Kani prints `FAILED` for the deliberate counterexamples. The runner checks
+them separately from the positive harness results.
 
 These checks do not explore scheduling, task wakeup races, the Tokio
 clock, full RESP decoding, the entire driver loop, or every path to the
 checked states. Use the existing client tests and Loom checks alongside them.
 
 ### Limits observed while developing the proofs
+
+The old extraction failed against `6c128114` at `Driver::deliver`. The first
+updated caller runs timed out after 45 seconds per harness. A refusal-only
+trial also timed out at 42 seconds. The current checks separate acceptance
+from refusal and the two cancellation outcomes. They reject any access
+to the reply decoder on the loss paths. A combined copy and swap dispatch
+experiment was inconclusive at 44 seconds. Both paths have the same
+assertions and separate coverage targets.
 
 On the local Mac, trials with a fragmented RESP scanner and arbitrary server
 error text exceeded 70 seconds. A two-item Transport iterator trial exceeded
@@ -332,10 +384,9 @@ exercises the real driver with late replies.
 
 Use the same dedicated target and project Rust toolchain before cleanup.
 The shell lint step also uses ShellCheck.
-For the client tests, set `REDIS_TWIN_TEST_ADDRESS` to the host and port
-of a fresh, disposable loopback Redis. Transport's ignored tests start
-their own temporary loopback servers. The unchanged contract probes
-exercise both clients against in-memory streams and a paused clock.
+These commands exclude Transport's live Redis suite and leave Twin's
+live cases ignored. The shared contract probes use in-memory streams and
+a paused clock. Lease acquisition and return are outside the formal proof scope.
 
 ```sh
 cargo --locked fmt --all -- --check
@@ -343,8 +394,9 @@ rustfmt --edition 2024 --config skip_children=true --check formal/redis/kani/*/*
 sh -n formal/redis/install.sh
 shellcheck formal/redis/install.sh
 cargo clippy --locked -p redis-transport -p redis-twin --all-targets -- -D warnings
-test -n "${REDIS_TWIN_TEST_ADDRESS:?disposable loopback Redis required}"
-cargo test --locked -p redis-transport -p redis-twin --no-fail-fast -- --include-ignored --test-threads=1
+cargo test --locked -p redis-transport --lib --test connect --test lease --test shared -- --test-threads=1
+cargo test --locked -p redis-twin --lib --test redis -- --test-threads=1
+cargo test --locked -p redis-transport -p redis-twin --doc -- --test-threads=1
 cargo run --locked --manifest-path tests/redis-transport-contract/Cargo.toml
 cargo run --locked --manifest-path tests/redis-transport-contract/Cargo.toml --features transport
 cargo --locked fmt --manifest-path crates/redis-transport/loom/Cargo.toml -- --check
@@ -379,6 +431,11 @@ models again. Each Cargo invocation has a 45-second limit. Run the ordinary
 Loom suite first to populate the build cache.
 
 ## Local verification
+
+The driver at `6c128114` changed the return sender, drain notices and
+interrupted cleanup. The earlier results below are historical.
+
+### Earlier driver on `d9e25628`
 
 The table records runs at `9ab938809b48352833a9240d29d084bf9b5bd84d`.
 Both production clients and the contract probes match
@@ -429,7 +486,8 @@ The counts below include each registered harness and control exactly once.
 
 The results cover the stated transitions and assumptions. The
 [incomplete experiments](#limits-observed-while-developing-the-proofs)
-remain open. Two Transport observations from source review still need
-dedicated regression tests. Uncharged drain markers can accumulate, and
-dispatch can precede the check for an expired drain. These runs excluded
-the full workspace test suite and hosted CI.
+remain open. At that revision uncharged drain markers could accumulate
+and dispatch could precede the check for an expired drain. The later
+[drain schedules](../../docs/testing.md#shared-redis-drain-schedules)
+address both observations. These runs excluded the full workspace test
+suite and hosted CI.

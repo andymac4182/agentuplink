@@ -18,6 +18,10 @@ fn transport_reply_debt() {
 mod mailbox {
     include!("../../mailbox.rs");
 
+    pub(super) mod shutdown {
+        include!("../../shutdown.rs");
+    }
+
     pub(super) mod caller {
         include!("../../caller.rs");
     }
@@ -26,13 +30,32 @@ mod mailbox {
 #[kani::proof]
 #[kani::unwind(3)]
 fn transport_caller_loss() {
-    mailbox::caller::loss();
+    let claimed = mailbox::caller::loss(true);
+    kani::cover!(!claimed, "driver gone before claim");
+    kani::cover!(claimed, "driver gone after claim before first write");
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+fn transport_caller_refusal() {
+    let claimed = mailbox::caller::loss(false);
+    kani::cover!(!claimed, "failed publication");
 }
 
 #[kani::proof]
 #[kani::unwind(3)]
 fn transport_caller_drop() {
-    mailbox::caller::cancel();
+    let earlier = mailbox::caller::cancel(false);
+    kani::cover!(!earlier, "new cancellation wake");
+    kani::cover!(earlier, "coalesced cancellation");
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+fn transport_sent_drop() {
+    let earlier = mailbox::caller::cancel(true);
+    kani::cover!(!earlier, "no wake after dispatch");
+    kani::cover!(earlier, "earlier wake retained after dispatch");
 }
 
 #[kani::proof]
@@ -44,16 +67,39 @@ fn transport_collect() {
 #[kani::proof]
 #[kani::unwind(3)]
 fn transport_shutdown() {
-    mailbox::shutdown();
+    mailbox::shutdown::shutdown();
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Instant(u8);
+#[kani::proof]
+#[kani::unwind(4)]
+fn transport_notices() {
+    mailbox::notices();
+}
 
-impl Instant {
-    fn now() -> Self {
-        Self(1)
-    }
+#[kani::proof]
+#[kani::unwind(4)]
+fn transport_terminal() {
+    mailbox::shutdown::terminal();
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn transport_interrupted() {
+    mailbox::shutdown::interrupted();
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn transport_gap() {
+    mailbox::shutdown::gap();
+}
+
+include!("../../clock.rs");
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn transport_drain() {
+    limits();
 }
 
 // The sender snapshots the receiver state and rejects sends after closure.
@@ -67,16 +113,32 @@ impl<T> Clone for UnboundedSender<T> {
 const UNSENT: u8 = 1;
 const UNKNOWN: u8 = 2;
 const ANSWER: u8 = 3;
+const LOST: u8 = 4;
+static ATTEMPTS: AtomicU8 = AtomicU8::new(0);
 static OUTCOME: AtomicU8 = AtomicU8::new(0);
 
-impl UnboundedSender<Box<Parcel>> {
+impl UnboundedSender<Answer> {
     fn is_closed(&self) -> bool {
         self.0
     }
-    fn send(&self, parcel: Box<Parcel>) -> Result<(), Box<Parcel>> {
-        if self.is_closed() {
-            return Err(parcel);
+    // Both production sites immediately discard the send result. Dispose
+    // of a refused answer here instead of forwarding the box to the caller.
+    fn send(&self, answer: Answer) -> Result<(), ()> {
+        assert!(
+            ATTEMPTS.fetch_add(1, Ordering::Relaxed) == 0,
+            "second return attempt"
+        );
+        if let Some(parcel) = &answer {
+            assert!(parcel.back.is_none(), "reply retained its sender");
         }
+        if self.is_closed() {
+            drop(answer);
+            return Err(());
+        }
+        let Some(parcel) = answer else {
+            OUTCOME.store(LOST, Ordering::Relaxed);
+            return Ok(());
+        };
         let value = match &parcel.outcome {
             Ok(()) => ANSWER,
             Err(error) => {
@@ -97,10 +159,9 @@ impl UnboundedSender<Box<Parcel>> {
 }
 
 // Record the exact total passed to Room::leave without involving Tokio.
-struct Room(u64);
 impl Room {
     fn leave(&mut self, share: u64) {
-        self.0 += share;
+        self.refunded += share;
     }
 }
 struct Config {
@@ -116,7 +177,6 @@ struct Driver {
     out: Vec<u8>,
     silent: Option<Instant>,
     earliest: Option<Instant>,
-    drained: VecDeque<Box<Parcel>>,
 }
 
 impl Driver {
@@ -125,6 +185,7 @@ impl Driver {
     }
 }
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/proof-driver.rs"));
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/proof-parcel.rs"));
 
 const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
 
@@ -133,14 +194,14 @@ fn waiting(closed: bool, deadline: u8, swap: bool) -> (Driver, Arc<Gone>) {
     let parcel = Box::new(Parcel {
         bytes: PING.to_vec(),
         commands: 1,
-        deadline: Instant(deadline),
+        deadline: Instant(u64::from(deadline)),
         outcome: Ok(()),
         sent: sent.clone(),
-        back: UnboundedSender(closed, PhantomData),
+        back: Some(UnboundedSender(closed, PhantomData)),
     });
     // A connection with room for this batch already allocated.
     let driver = Driver {
-        room: Room(0),
+        room: Room::new(),
         config: Config {
             batch_commands: 1,
             batch_bytes: if swap { 1 } else { PING.len() },
@@ -150,25 +211,27 @@ fn waiting(closed: bool, deadline: u8, swap: bool) -> (Driver, Arc<Gone>) {
         batches: 0,
         out: Vec::with_capacity(PING.len()),
         silent: None,
-        earliest: Some(Instant(deadline)),
-        drained: VecDeque::new(),
+        earliest: Some(Instant(u64::from(deadline))),
     };
 
     (driver, sent)
 }
 
-#[kani::proof]
-#[kani::unwind(5)]
-fn transport_dispatch() {
-    let (closed, deadline, swap, withdrew): (bool, u8, bool, bool) = kani::any();
+fn dispatch(swap: bool) -> bool {
+    let (closed, deadline, withdrew): (bool, u8, bool) = kani::any();
     let (mut driver, sent) = waiting(closed, deadline, swap);
+    let drain: Option<u8> = kani::any();
+    if let Some(end) = drain {
+        assert!(driver.room.shorten(Instant(u64::from(end))));
+    }
+    let timely = deadline > 1 && drain.is_none_or(|end| end > 1);
     // Waits::drop wins the CAS before closing the channel. An open channel
     // alone cannot authorize dispatch while the caller is between these steps.
     if withdrew || closed {
         assert!(sent.withdraw());
     }
     driver.gather();
-    let committed = !closed && !withdrew && deadline > 1;
+    let committed = !closed && !withdrew && timely;
     assert!(
         sent.get() == committed,
         "expired or abandoned command dispatched"
@@ -178,9 +241,17 @@ fn transport_dispatch() {
         "lost claim reached the output buffer"
     );
     assert!(driver.waiting.is_empty() && driver.batches == usize::from(committed));
-    assert!(driver.room.0 == Taken::share(1, PING.len()));
-    let refused = !closed && deadline <= 1;
-    assert!(OUTCOME.load(Ordering::Relaxed) == if refused { UNSENT } else { 0 });
+    assert!(driver.room.refunded == Taken::share(1, PING.len()));
+    let refused = !closed && !timely;
+    let expected = if refused {
+        UNSENT
+    } else if !closed && withdrew {
+        LOST
+    } else {
+        0
+    };
+    assert!(OUTCOME.load(Ordering::Relaxed) == expected);
+    assert!(ATTEMPTS.load(Ordering::Relaxed) == u8::from(!committed));
 
     assert!(driver.owed.len() == usize::from(committed));
     if committed {
@@ -188,14 +259,34 @@ fn transport_dispatch() {
         assert!(owed.left == 1 && owed.ends_batch == Some(Instant::now()));
         assert!(owed.parcel.is_some());
     }
-    kani::cover!(refused && deadline == 1, "handoff cutoff");
+    kani::cover!(
+        refused && deadline == 1 && drain.is_none(),
+        "handoff cutoff"
+    );
+    kani::cover!(
+        refused && deadline > 1 && drain == Some(1) && !withdrew,
+        "drain blocks dispatch at equality"
+    );
     kani::cover!(closed && deadline > 1, "cancelled before handoff");
     kani::cover!(
-        withdrew && !closed && deadline > 1,
+        withdrew && !closed && timely,
         "withdrawn with open return channel"
     );
-    kani::cover!(committed && swap, "dispatch by swap");
-    kani::cover!(committed && !swap, "dispatch by copy");
+    committed
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn transport_dispatch() {
+    let committed = dispatch(false);
+    kani::cover!(committed, "dispatch by copy");
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn transport_dispatch_swap() {
+    let committed = dispatch(true);
+    kani::cover!(committed, "dispatch by swap");
 }
 
 // Keep the initial queue shape fixed for each proof. Only a sent timeout
@@ -214,10 +305,10 @@ fn expiry(committed: bool, deadline: u8, now: u8, again: bool) {
         });
         driver.batches = 1;
     }
-    driver.expire(Instant(now));
+    driver.expire(Instant(u64::from(now)));
     let expired = deadline <= now;
     if expired && again {
-        driver.expire(Instant(now));
+        driver.expire(Instant(u64::from(now)));
     }
     let refused = !committed && expired;
     assert!(sent.get() == committed);
@@ -226,7 +317,7 @@ fn expiry(committed: bool, deadline: u8, now: u8, again: bool) {
     } else {
         0
     };
-    assert!(driver.room.0 == refund, "wrong expiry refund");
+    assert!(driver.room.refunded == refund, "wrong expiry refund");
     assert!(driver.waiting.len() == usize::from(!committed && !expired));
     assert!(driver.owed.len() == usize::from(committed));
     if committed {
@@ -234,7 +325,7 @@ fn expiry(committed: bool, deadline: u8, now: u8, again: bool) {
         assert!(owed.left == 1 && owed.ends_batch == Some(Instant::now()));
         assert!(owed.parcel.is_some() != expired);
     }
-    assert!(driver.earliest == (!expired).then_some(Instant(deadline)));
+    assert!(driver.earliest == (!expired).then_some(Instant(u64::from(deadline))));
     let expected = if refused {
         UNSENT
     } else if expired {
@@ -281,22 +372,47 @@ fn transport_ready_reply() {
     let parcel = Box::new(Parcel {
         bytes: b"+OK\r\n".to_vec(),
         commands: 1,
-        deadline: Instant(deadline),
+        deadline: Instant(u64::from(deadline)),
         outcome: Ok(()),
         sent,
-        back: UnboundedSender(closed, PhantomData),
+        back: Some(UnboundedSender(closed, PhantomData)),
     });
-    Driver::deliver(parcel);
+    let drain: Option<u8> = kani::any();
+    let driver = Driver {
+        room: Room::new(),
+        config: Config {
+            batch_commands: 1,
+            batch_bytes: PING.len(),
+        },
+        waiting: VecDeque::new(),
+        owed: VecDeque::new(),
+        batches: 0,
+        out: Vec::new(),
+        silent: None,
+        earliest: None,
+    };
+    if let Some(end) = drain {
+        assert!(driver.room.shorten(Instant(u64::from(end))));
+    }
+    driver.deliver(parcel);
+    assert!(ATTEMPTS.load(Ordering::Relaxed) == 1);
     let observed = OUTCOME.load(Ordering::Relaxed);
     let expected = if closed {
         0
-    } else if deadline > 1 {
+    } else if deadline > 1 && drain.is_none_or(|end| end > 1) {
         ANSWER
     } else {
         UNKNOWN
     };
     assert!(observed == expected, "a late reply cannot confirm dispatch");
-    kani::cover!(deadline == 1 && observed == UNKNOWN, "read at cutoff");
+    kani::cover!(
+        deadline == 1 && drain.is_none() && observed == UNKNOWN,
+        "read at cutoff"
+    );
+    kani::cover!(
+        deadline > 1 && drain == Some(1) && observed == UNKNOWN,
+        "drain at reply cutoff"
+    );
     kani::cover!(observed == ANSWER, "early success");
     kani::cover!(closed && deadline > 1 && observed == 0, "lost receiver");
 }

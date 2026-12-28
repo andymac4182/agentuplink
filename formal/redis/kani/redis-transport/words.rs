@@ -75,7 +75,8 @@ fn transport_reservation() {
 }
 
 // Releasing one reservation must leave the other live, even for equal-sized
-// reservations. The ownership rule for choosing which one to return is in Lean.
+// reservations. Owned.lean tracks individual logical tickets. Mapping an actual
+// refund to the selected ticket remains a separate obligation.
 #[kani::proof]
 #[kani::unwind(3)]
 fn transport_partial_refund() {

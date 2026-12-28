@@ -19,15 +19,23 @@ Read [the protocol plan](protocol.md) for authoritative connection and rotation 
 The [Redis verification guide](../formal/redis/README.md) gives isolated
 toolchain installation, exact commands, negative controls, assumptions and
 cleanup for AU-FORMAL-01. Kani checks selected production Rust transitions
-in `redis-transport` and `redis-twin`. Lean connects terminal outcomes to
-FIFO dispatch, matches refunds to outstanding owners and ties slot reuse
-to the final physical reply. The mapping to Rust is manual.
+in `redis-transport` and `redis-twin`. For the Transport driver at `6c128114`
+the checks include explicit parcel loss, sender removal before reuse,
+the earliest drain deadline and cleanup by the last publisher. They probe
+command and byte capacity separately after both cancellation and refused
+publication. Lean connects terminal outcomes to FIFO dispatch, matches
+refunds to outstanding owners and ties slot reuse to the final physical
+reply. It also proves that the drain cutoff and ordered refunds survive
+a split at any point in mailbox cleanup. The mapping to Rust is manual.
 Both run locally without a Redis process. The separate
 [Loom checks](../crates/redis-transport/loom/tests/claims.rs) exercise the
 production claim and notification words across two threads, including a
 publication that misses the first collection and shares an earlier wake.
-Run these alongside the [driver schedules](#shared-redis-driver-schedules)
-and shared contract tests. None of the formal checks is a default build step.
+Run these alongside the [driver schedules](#shared-redis-driver-schedules),
+[drain schedules](#shared-redis-drain-schedules) and in-memory contract
+tests. Eventual publication and the behavior of the modeled channels
+remain assumptions. Lease acquisition and return are outside this proof
+scope. None of the formal checks is a default build step.
 
 ## Current bootstrap checks
 
