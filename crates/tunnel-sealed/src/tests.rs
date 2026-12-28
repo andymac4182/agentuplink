@@ -375,6 +375,148 @@ async fn an_approved_app_reaches_the_service_and_who_carries_it_reads_nothing() 
 }
 
 #[tokio::test]
+async fn cancelling_connect_releases_a_silent_websocket_carrier() {
+    let home = Home::new().await;
+    let key = AppKey::generate().unwrap();
+    let (app, peer) = duplex(1 << 16);
+    let silent = async {
+        let opening = open(app, home.machine.fingerprint(), &key, None);
+        let peer = async {
+            let mut stream = tokio_tungstenite::accept_async(peer)
+                .await
+                .unwrap()
+                .into_inner();
+            // The client has upgraded and started carrying its first bytes.
+            stream.read_u8().await.unwrap();
+            stream
+        };
+        tokio::select! {
+            stream = peer => stream,
+            _ = opening => panic!("the peer never answered the connection"),
+        }
+    };
+    let peer = tokio::time::timeout(Duration::from_secs(3), silent)
+        .await
+        .unwrap();
+    assert_carrier_dropped(peer).await;
+}
+
+#[tokio::test]
+async fn dropping_an_idle_connection_releases_a_silent_websocket_carrier() {
+    let home = Home::new().await;
+    let key = AppKey::generate().unwrap();
+    let invite = home.invite();
+    let (app, mut peer) = duplex(1 << 16);
+    let (mut far, machine) = duplex(1 << 16);
+    home.serve(machine);
+    let connect = async {
+        let http = open(app, invite.machine, &key, Some(&invite))
+            .await
+            .unwrap();
+        http.takes_websockets().await.unwrap();
+        http
+    };
+    let http = tokio::select! {
+        ready = tokio::time::timeout(Duration::from_secs(3), connect) => ready.unwrap(),
+        _ = tokio::io::copy_bidirectional(&mut peer, &mut far) => panic!("carrier ended early"),
+    };
+    // Stop forwarding. The peer stays open and never replies to a Close.
+    drop(http);
+    assert_carrier_dropped(peer).await;
+}
+
+async fn assert_carrier_dropped(mut peer: DuplexStream) {
+    let mut sink = tokio::io::sink();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        tokio::io::copy(&mut peer, &mut sink),
+    )
+    .await
+    .expect("carrier still waiting for a silent peer")
+    .unwrap();
+    assert_eq!(
+        peer.write_u8(0).await.unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}
+
+#[tokio::test]
+async fn an_idle_app_hears_the_welcome_and_websocket_settings() {
+    let home = Home::new().await;
+    let (_key, http, _served) = home.entered().await;
+    let wait = Duration::from_secs(3);
+    let welcome = tokio::time::timeout(wait, http.welcomed()).await;
+    assert!(http.is_let_in(), "no welcome was read");
+    welcome.expect("the welcome did not wake the app").unwrap();
+    tokio::time::timeout(wait, http.takes_websockets())
+        .await
+        .expect("the settings did not wake the app")
+        .unwrap();
+    assert_eq!(home.requests(), 0);
+}
+
+#[tokio::test]
+async fn the_welcome_and_delayed_settings_wake_their_own_idle_waiters() {
+    let mut home = Home::new().await;
+    let resume = Arc::new(tokio::sync::Notify::new());
+    Arc::get_mut(&mut home.machine).unwrap().before_settings = Some(resume.clone());
+    let (_key, http, _served) = home.entered().await;
+    let wait = Duration::from_secs(3);
+    let mut settings = std::pin::pin!(async {
+        tokio::try_join!(http.takes_websockets(), http.takes_websockets())
+    });
+    assert!(futures_util::poll!(&mut settings).is_pending());
+    tokio::time::timeout(wait, async {
+        tokio::try_join!(http.welcomed(), http.welcomed())
+    })
+    .await
+    .expect("the welcome waited for SETTINGS")
+    .unwrap();
+    assert!(futures_util::poll!(&mut settings).is_pending());
+    resume.notify_one();
+    tokio::time::timeout(wait, &mut settings)
+        .await
+        .expect("SETTINGS did not wake both waiters")
+        .unwrap();
+    assert_eq!(home.requests(), 0);
+}
+
+#[tokio::test]
+async fn an_idle_refusal_and_eof_before_welcome_remain_distinct() {
+    let home = Home::new().await;
+    let key = AppKey::generate().unwrap();
+    let machine = home.machine.fingerprint();
+    for refuse in [false, true] {
+        let (near, far) = duplex(1 << 16);
+        let http = if refuse {
+            home.serve(far);
+            open(near, machine, &key, None).await.unwrap()
+        } else {
+            // Drop the server as soon as the client connects, before it can
+            // read the hello and answer.
+            tokio::select! {
+                biased;
+                result = app::connect(near, machine, &key, None, None) => result.unwrap(),
+                ended = home.machine.serve_tls(far, HOST) => panic!("peer ended during connect: {ended:?}"),
+            }
+        };
+        let wait = async { tokio::join!(http.welcomed(), http.takes_websockets()) };
+        let (welcome, settings) = tokio::time::timeout(Duration::from_secs(3), wait)
+            .await
+            .expect("idle waiters never heard the connection end");
+        let expected = if refuse {
+            io::ErrorKind::PermissionDenied
+        } else {
+            io::ErrorKind::UnexpectedEof
+        };
+        assert_eq!(welcome.unwrap_err().kind(), expected);
+        assert_eq!(settings.unwrap_err().kind(), expected);
+        assert_eq!(http.refusal(), refuse.then_some(Refusal::NotApproved));
+    }
+    assert_eq!(home.requests(), 0);
+}
+
+#[tokio::test]
 async fn a_websocket_works_inside() {
     let home = Home::new().await;
     let key = home.approved().await;
