@@ -3,16 +3,19 @@
 1180 | - wire::packed_arguments | = | No ValueCodec allocation-transfer API. Check byte order across 8192, 8191 and 8192 byte fields separately.
 1207 | wire::error_codes_are_answers | = | Preserve ERR through DB-index and integer failures. Neither transport assigns redis-rs subtypes.
 1221 | wire::signed_integers wire::padded_integer_budget | = | Signed and padded decimals, nested offsets, extrema, unfinished prefixes, exact byte budgets and overflow. RESP2 forbids surrounding spaces.
-1267 1565 | wire::generated_round_trips wire::malformed_element_is_terminal | = | Partial adaptation. Deterministic RESP2 tree oracle and invalid frames. Check contiguous and fragmented delivery with observed Pending. No redis-rs fast/combine differential decoding, shrinker or equivalent trial count.
+1267 1565 | wire::generated_round_trips wire::malformed_element_is_terminal | = | Partial adaptation. Deterministic RESP2 tree oracle and invalid frames. Check contiguous and fragmented delivery with observed Pending. Twin also checks incomplete prefixes and consumed bytes via decode_ref. No redis-rs fast/combine differential decoding, shrinker or equivalent trial count.
 1279 | wire::length_forms wire::signed_integers wire::nested_error_and_nulls wire::malformed_element_is_terminal wire::incomplete_bulk_at_eof wire::every_chunk_and_mixed_errors | = | Partial adaptation. Values, concatenation and malformed framing. Both reject $-2 and *-2 (upstream nil). Transport accepts $-01 and *-01 as distinct nulls, Twin rejects both. No internal fast path comparison or RESP3.
-1370 1873 | wire::aggregate_boundaries | = | Arrays below, at and past each client's own depth bound. Sets have no RESP2 representation.
+1370 | wire::aggregate_boundaries | = | One-element arrays around each client's depth limit with an integer leaf. No comparison of redis-rs parser implementations.
+1873 | wire::alignment::empty_array_depth | = | An empty array leaf counts toward the depth limit. Accept 15 Transport or 23 Twin parents and reject one more. RESP3 sets remain outside this adaptation.
 1392 | wire::every_chunk_and_mixed_errors probe/fragmented | = | Mixed replies across every chunk width and a valid following slot.
 1439 | wire::long_line_limit wire::generated_round_trips | = | Reuse after draining, incomplete values and seven-byte chunks. A 5000-byte status exceeds Twin's default.
 1601 | wire::error_boundaries wire::every_chunk_and_mixed_errors wire::error_codes_are_answers wire::nested_error_and_nulls | = | Partial adaptation. Complete on the final read without advancing time. Preserve nested and top-level errors. No redis-rs differential call trace or RESP3 blob errors.
-1628 1676 | wire::malformed_element_is_terminal | = | Inner and outer bad markers and non-decimal nested integers fail before timeout and retire the lane.
+1628 | wire::malformed_element_is_terminal | = | Inner and outer invalid markers fail immediately without a line ending and retire the lane.
+1676 | wire::malformed_element_is_terminal | = | Hold a partial array at Pending. A malformed nested integer fails before the final sibling, without a timer. No observable internal mode.
 1651 | wire::aggregate_boundaries probe/fragmented | = | No early completion during byte-at-a-time aggregate delivery.
 1691 | wire::truncated_or_clean_end probe/idle_eof probe/reply_cut | = | Final complete reply survives close. Check every prefix of a short reply and repeated subsequent calls.
-1706 1733 | wire::nested_error_and_nulls wire::every_chunk_and_mixed_errors | = | LOADING remains in the array. Next reply remains readable.
+1706 | wire::alignment::nested_loading_at_eof | = | LOADING between two OK values, then a complete OK reply and EOF. Both keep the code and Transport also preserves detail. Local drivers have no reusable decode_eof API.
+1733 | wire::alignment::nested_loading wire::nested_error_and_nulls | = | Check LOADING between OK replies, consume another complete OK and reuse the open lane. Only Transport exposes the error detail.
 1758 1783 1797 1809 1821 1834 1847 1859 1892 | - wire::refuses_resp3 | = | RESP3 numeric, map, boolean, blob error, big number, set and push types and their internal limits cannot be decoded. Guards only.
 
 [redis/tests/parser.rs]

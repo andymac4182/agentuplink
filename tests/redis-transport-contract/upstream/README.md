@@ -188,13 +188,28 @@ accepts negative bulk and array lengths as nil. Both local clients accept
 `$-1` and `*-1` and reject `$-2` and `*-2`. Transport accepts `$-01` and
 `*-01` as nulls. Twin rejects both. The tests exercise top-level and
 nested forms including padded nonnegative lengths and forced read splits.
+For a payload of length one, Transport accepts a 19-digit padded length
+and rejects a 20-digit length. Twin accepts both. For an integer ending
+in 1, both accept 4,095 leading zeroes. One more zero exceeds Twin's
+4,096-byte line limit, while Transport admits it within the overall
+byte budget. These two limit comparisons earn no upstream credit.
+
+The [alignment tests](../tests/upstream/wire/alignment.rs) count an empty
+array leaf toward the depth limit. They verify an array containing a
+LOADING error followed by another complete reply both with and without
+EOF. A local-only test dispatches independent GET and PING calls and
+then delivers a malformed or unsupported frame followed by a valid PONG.
+Both callers have unknown outcomes and the socket is retired.
 
 The [read observer](../tests/upstream/wire/boundary.rs) waits for the
 client to consume the entire prefix and poll its socket to `Pending`
 before sending the next fragment. Tests check that the final bytes
 suffice without advancing virtual time. Other scripted writes alone
 make no claim about read boundaries. The generated RESP2 cases use an
-independent value oracle. They cover part of the parser scenarios and
+separate value oracle. For each generated tree Twin's public
+`Decoder::decode_ref` must report every shorter prefix as incomplete,
+consume exactly one frame and leave the next reply intact. The tests
+cover part of the parser scenarios and
 do not reproduce redis-rs's differential comparison with `combine`,
 its internal mode and call trace, or any AFL or QuickCheck campaign.
 

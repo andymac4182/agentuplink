@@ -1,4 +1,4 @@
-use super::wire::{PING, receive};
+use super::wire::{GET, PING, receive};
 use super::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
@@ -6,7 +6,6 @@ use tokio::{
 };
 
 const TICK: Duration = Duration::from_millis(20);
-const GET: &[u8] = b"*2\r\n$3\r\nGET\r\n$1\r\na\r\n";
 
 pub(super) async fn ended(lane: &Lane) {
     timeout(Duration::from_secs(3), async {

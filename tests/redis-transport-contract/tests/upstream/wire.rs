@@ -3,12 +3,14 @@ use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::time::timeout;
 
+mod alignment;
 mod boundary;
 mod drain;
 #[cfg(feature = "upstream-seeds")]
 mod seeds;
 
 pub(super) const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+pub(super) const GET: &[u8] = b"*2\r\n$3\r\nGET\r\n$1\r\na\r\n";
 
 pub(super) async fn receive(peer: &mut DuplexStream, want: &[u8]) {
     let mut bytes = vec![0; want.len()];
@@ -49,7 +51,32 @@ async fn frame(
         .expect("reply delayed")
 }
 
+// Twin exposes its incremental parser directly. Exercise one decoder with
+// growing prefixes, then another with a complete, coalesced reply.
+#[cfg(not(feature = "transport"))]
+fn exact_consumption(wire: &[u8], want: &Value) {
+    use fixture::wire::Decoder;
+    let mut decoder = Decoder::default();
+    for end in 0..wire.len() {
+        assert_eq!(decoder.decode_ref(&wire[..end]), Ok(None), "prefix {end}");
+    }
+    let (first, used) = decoder.decode_ref(wire).unwrap().unwrap();
+    assert_eq!(used, wire.len());
+    assert_eq!(&first.into_owned(), want);
+
+    let next = b":93\r\n";
+    let both = [wire, next].concat();
+    let mut decoder = Decoder::default();
+    let (first, used) = decoder.decode_ref(&both).unwrap().unwrap();
+    assert_eq!(used, wire.len());
+    assert_eq!(&first.into_owned(), want);
+    let (last, length) = decoder.decode_ref(&both[used..]).unwrap().unwrap();
+    assert_eq!((last.into_owned(), length), (Int(93), next.len()));
+}
+
 async fn valid(wire: &[u8], want: Value) {
+    #[cfg(not(feature = "transport"))]
+    exact_consumption(wire, &want);
     let (lane, mut peer) = boundary::pair(16 * 1024);
     for sizes in [&[wire.len()][..], &[1], &[3, 1, 4, 2]] {
         let response = peer.ping(&lane, wire, sizes).await.unwrap();
@@ -163,6 +190,65 @@ async fn length_forms() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn padded_lengths() {
+    // Length fields have their own grammar. Test one byte and a one-item
+    // array with different amounts of header padding.
+    for digits in [18, 19, 20, 21] {
+        let length = format!("{:0digits$}", 1);
+        for (header, want) in [
+            (format!("${length}\r\nx\r\n"), bulk("x")),
+            (format!("*{length}\r\n:5\r\n"), Array(vec![Int(5)])),
+        ] {
+            for (wire, expected) in [
+                (header.clone(), want.clone()),
+                (format!("*2\r\n{header}+OK\r\n"), Array(vec![want, ok()])),
+            ] {
+                if cfg!(feature = "transport") && digits > 19 {
+                    // Stop immediately before the twentieth digit, including
+                    // when the padded field belongs to a nested item.
+                    let first = wire.find(&length).unwrap() + 19;
+                    let (lane, mut peer) = boundary::pair(128);
+                    assert_eq!(
+                        peer.ping(&lane, wire.as_bytes(), &[first, wire.len()])
+                            .await,
+                        Err(Error::OutcomeUnknown)
+                    );
+                    assert_eq!(command(&lane, "PING").await, Err(Error::NotDispatched));
+                    invalid(wire.as_bytes()).await;
+                } else {
+                    valid(wire.as_bytes(), expected).await;
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn numeric_line_limit() {
+    for zeroes in [4094, 4095, 4096] {
+        let wire = format!(":{}1\r\n", "0".repeat(zeroes));
+        #[cfg(not(feature = "transport"))]
+        if zeroes == 4096 {
+            // The first non-padding digit already exceeds the line limit.
+            // Neither CRLF nor an additional read is necessary for failure.
+            let prefix = &wire.as_bytes()[..zeroes + 2];
+            let mut decoder = fixture::wire::Decoder::default();
+            assert_eq!(decoder.decode_ref(&prefix[..zeroes + 1]), Ok(None));
+            assert_eq!(decoder.decode_ref(prefix), Err(Error::OutcomeUnknown));
+            let (lane, mut peer) = boundary::pair(wire.len());
+            assert_eq!(
+                peer.ping(&lane, prefix, &[zeroes + 1, 1]).await,
+                Err(Error::OutcomeUnknown)
+            );
+            assert_eq!(command(&lane, "PING").await, Err(Error::NotDispatched));
+            invalid(wire.as_bytes()).await;
+            continue;
+        }
+        valid(wire.as_bytes(), Int(1)).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn nested_error_and_nulls() {
     valid(
         b"*5\r\n+OK\r\n-LOADING retry later\r\n$-1\r\n*-1\r\n*2\r\n$0\r\n\r\n*0\r\n",
@@ -230,6 +316,8 @@ async fn generated_round_trips() {
         let value = tree(&mut seed, 4);
         let mut bytes = Vec::new();
         encode(&value, &mut bytes);
+        #[cfg(not(feature = "transport"))]
+        exact_consumption(&bytes, &value);
         let want = match value {
             Value::Rejected(code) => Err(Error::Server(code)),
             value => Ok(value),
@@ -354,6 +442,36 @@ async fn long_line_limit() {
 
 #[tokio::test(start_paused = true)]
 async fn malformed_element_is_terminal() {
+    // A bad marker needs no newline. A malformed nested number fails
+    // before a still-missing sibling or a timeout can explain the error.
+    for (prefix, invalid) in [
+        (b"".as_slice(), b"?".as_slice()),
+        (b"*2\r\n+x\r\n", b"?"),
+        (b"*2\r\n*1\r\n:3\r\n", b"?"),
+        (b"*3\r\n:4\r\n", b":nope\r\n"),
+    ] {
+        let mut bytes = [prefix, invalid].concat();
+        if invalid == b"?" {
+            bytes.extend([b'x'; 1000]);
+        }
+        #[cfg(not(feature = "transport"))]
+        {
+            let mut decoder = fixture::wire::Decoder::default();
+            assert_eq!(decoder.decode_ref(prefix), Ok(None));
+            assert_eq!(decoder.decode_ref(&bytes), Err(Error::OutcomeUnknown));
+        }
+        let (lane, mut peer) = boundary::pair(bytes.len());
+        let cut = if prefix.is_empty() {
+            bytes.len()
+        } else {
+            prefix.len()
+        };
+        assert_eq!(
+            peer.ping(&lane, &bytes, &[cut, bytes.len()]).await,
+            Err(Error::OutcomeUnknown)
+        );
+        assert_eq!(command(&lane, "PING").await, Err(Error::NotDispatched));
+    }
     for wire in [
         &b"?"[..],
         b"*2\r\n+ok\r\n?",
@@ -641,6 +759,18 @@ async fn incomplete_at_cap() {
     // Keep the stream open. There is no room left for the CRLF.
     let prefix = format!(":{}", "0".repeat(20));
     assert_eq!(prefix.len(), 21);
+    #[cfg(not(feature = "transport"))]
+    {
+        let mut decoder = fixture::wire::Decoder::new(fixture::wire::Limits {
+            frame: 21,
+            ..Default::default()
+        });
+        assert_eq!(decoder.decode_ref(&prefix.as_bytes()[..20]), Ok(None));
+        assert_eq!(
+            decoder.decode_ref(prefix.as_bytes()),
+            Err(Error::OutcomeUnknown)
+        );
+    }
     let start = Instant::now();
     #[cfg(feature = "transport")]
     let query = lane.0.run(transport::Request::new("PING"), end());
