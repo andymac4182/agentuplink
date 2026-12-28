@@ -301,6 +301,8 @@ async fn unsupported_modes() {
         "DISCARD",
         "BLPOP k 0",
         "XREAD BLOCK 0 STREAMS a 0",
+        "XREADGROUP GROUP STREAMS c BLOCK 0 STREAMS s >",
+        "XREADGROUP GROUP g streams COUNT 1 BLOCK 0 STREAMS s >",
     ] {
         assert_eq!(
             command(&lane, cmd).await,
@@ -312,6 +314,22 @@ async fn unsupported_modes() {
             Err(Error::NotDispatched)
         );
     }
+    // Neither the blocking command nor a pipeline prefix may reach the peer.
+    assert!(timeout(TICK, peer.read_u8()).await.is_err());
+    let read = "XREADGROUP GROUP g BLOCK STREAMS s >";
+    #[cfg(feature = "transport")]
+    {
+        let mut expected = PING.to_vec();
+        wire::encode(&Array(args(read).iter().map(bulk).collect()), &mut expected);
+        let requests = ["PING", read];
+        let (answers, ()) = tokio::join!(group(&lane, &requests), async {
+            receive(&mut peer, &expected).await;
+            peer.write_all(b"+PONG\r\n*-1\r\n").await.unwrap();
+        });
+        assert_eq!(answers, [Simple(b"PONG".to_vec()), NullArray]);
+    }
+    #[cfg(not(feature = "transport"))]
+    assert_eq!(command(&lane, read).await, Err(Error::NotDispatched));
     let (answer, ()) = tokio::join!(command(&lane, "PING"), async {
         receive(&mut peer, PING).await;
         peer.write_all(b"+PONG\r\n").await.unwrap();

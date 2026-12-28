@@ -554,10 +554,20 @@ fn place_of<'a>(mut arguments: impl Iterator<Item = &'a [u8]>) -> Place {
         | b"BZPOPMAX" | b"BZPOPMIN" | b"DISCARD" | b"EXEC" | b"MULTI" | b"UNWATCH" | b"WAIT"
         | b"WAITAOF" | b"WATCH" => Place::Leased,
         b"XREAD" | b"XREADGROUP" => {
-            let blocks = arguments
-                .take_while(|argument| !argument.eq_ignore_ascii_case(b"STREAMS"))
-                .any(|argument| argument.eq_ignore_ascii_case(b"BLOCK"));
-            if blocks { Place::Leased } else { Place::Shared }
+            while let Some(option) = arguments.next() {
+                if option.eq_ignore_ascii_case(b"STREAMS") {
+                    break;
+                }
+                if option.eq_ignore_ascii_case(b"BLOCK") {
+                    return Place::Leased;
+                }
+                if short == b"XREADGROUP" && option.eq_ignore_ascii_case(b"GROUP") {
+                    // Group and consumer are opaque, even when either is
+                    // named STREAMS or BLOCK. Other option values are numeric.
+                    let _ = arguments.nth(1);
+                }
+            }
+            Place::Shared
         }
         b"AUTH" | b"SELECT" => Place::Setup,
         b"ASKING" | b"HELLO" | b"MONITOR" | b"PSUBSCRIBE" | b"PSYNC" | b"PUNSUBSCRIBE"
@@ -755,6 +765,42 @@ mod tests {
                 frame(request),
                 [plain(&words), plain(&[b"PING"]), plain(&words)].concat()
             );
+        }
+    }
+
+    fn stream_placement(command: &str, expected: Place) {
+        let mut words = command.split_ascii_whitespace();
+        let name = words.next().unwrap();
+        let args: Vec<_> = words.collect();
+        assert_eq!(
+            Request::new(name).args(&args).place(),
+            expected,
+            "{command}"
+        );
+        let prefixed = Request::new("GET").arg("k").and(name).args(&args);
+        assert_eq!(prefixed.place(), expected, "last: {command}");
+        assert_eq!(prefixed.and("PING").place(), expected, "middle: {command}");
+    }
+
+    #[test]
+    fn xreadgroup_streams_operand_does_not_hide_block() {
+        for command in [
+            "XREADGROUP GROUP STREAMS c BLOCK 0 STREAMS s >",
+            "xReadGroup gRoUp g streams COUNT 1 bLoCk 2 NOACK STREAMS s >",
+            "XREADGROUP COUNT 1 GROUP streams streams BLOCK 0 STREAMS block >",
+        ] {
+            stream_placement(command, Place::Leased);
+        }
+    }
+
+    #[test]
+    fn xreadgroup_block_operand_does_not_require_a_lease() {
+        for command in [
+            "XREADGROUP GROUP g BLOCK STREAMS s >",
+            "XREADGROUP GROUP BLOCK c COUNT 1 NOACK STREAMS s >",
+            "xreadgroup group bLoCk block streams block streams > >",
+        ] {
+            stream_placement(command, Place::Shared);
         }
     }
 
