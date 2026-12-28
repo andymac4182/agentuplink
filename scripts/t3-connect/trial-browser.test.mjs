@@ -1,17 +1,19 @@
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
 import { test } from "node:test";
-import { runInNewContext } from "node:vm";
 
-import { allowed, isConnect, observeOpen, outcome, verifyFirst, verifyOpen, verifyStartup, watchOpen } from "./trial-browser.mjs";
+import { allowed, verifyFirst, verifyStartup } from "./trial-browser.mjs";
+import { isConnect, outcome } from "./trial-open.mjs";
 
 const web = "http://localhost:47000";
 const relay = new URL("https://home.t3-connect.test:47001");
 const device = "001122334455abcd--home.t3-connect.test:47001";
 
+const selected = { selection: "matched", overflow: false, beforeOpen: 0, openedMs: 200, requestMs: 300, linkBeforePost: true };
+
 test("Open requires a subsequent socket and one verified opted-in mint in both return modes", () => {
   const machine = { down: 1, unreachable: 0, prepared: 1, verified: 1 };
   const open = {
+    ...selected, replyMatches: true, socketAfterReply: true, firstFrameMs: 460,
     requests: 1, status: 200, connecting: true, flashed: false,
     relayAgeMs: 1250, responseMs: 400, socketMs: 450, connectedMs: 500,
   };
@@ -20,12 +22,17 @@ test("Open requires a subsequent socket and one verified opted-in mint in both r
     const options = { deviceReturn, waitForReady: true, hold: true };
     const check = (change = {}) => {
       const evidence = { ...open, machine, ...change };
-      verifyFirst(evidence, options);
       verifyStartup(evidence, options);
     };
     check();
     assert.throws(() => check({ socketMs: null }), /WebSocket/u);
     assert.throws(() => check({ socketMs: 300 }), /WebSocket/u);
+    assert.throws(() => check({ socketAfterReply: false }), /WebSocket/u);
+    assert.throws(() => check({ replyMatches: false }), /reply/u);
+    assert.throws(() => check({ firstFrameMs: null }), /server frame/u);
+    assert.throws(() => check({ requests: 2 }), /only one/u);
+    assert.throws(() => check({ connecting: false }), /connecting state/u);
+    assert.throws(() => check({ connectedMs: null }), /never reached/u);
     assert.throws(() => check({ machine: { ...machine, prepared: 2 } }), /prepared mint/u);
     assert.throws(() => check({ machine: { ...machine, verified: 0 } }), /verified mint/u);
     assert.throws(() => check({ machine: { ...machine, down: 0 } }), /probed offline/u);
@@ -34,11 +41,16 @@ test("Open requires a subsequent socket and one verified opted-in mint in both r
 });
 
 test("the held control requires the first POST to report a down tunnel before release", () => {
-  const first = { status: 502, reason: "endpoint_request_failed", failure: "tunnel_down", relayAgeMs: 1000 };
+  const first = { ...selected, status: 502, reason: "endpoint_request_failed", failure: "tunnel_down", relayAgeMs: 1000 };
   for (const deviceReturn of [false, true]) {
     const options = { deviceReturn, hold: true, waitForReady: false };
     const check = (change = {}) => verifyFirst({ ...first, ...change }, options);
     check();
+    assert.throws(() => check({ selection: "missing_or_ambiguous_link" }), /selection/u);
+    assert.throws(() => check({ beforeOpen: 1 }), /before Open/u);
+    assert.throws(() => check({ openedMs: 330 }), /Open click/u);
+    assert.throws(() => check({ linkBeforePost: false }), /link/u);
+    assert.throws(() => check({ overflow: true }), /overflow/u);
     for (const status of [0, 200, 504]) assert.throws(() => check({ status }), /502/u);
     assert.throws(() => check({ reason: undefined }), /endpoint_request_failed/u);
     assert.throws(() => check({ failure: "origin_unreachable" }), /tunnel_down/u);
@@ -78,64 +90,12 @@ test("step 6 counts the relay POSTs only and records a bounded diagnostic", () =
   assert.deepEqual(outcome(200, null), { status: 200 });
 });
 
-test("a same-frame error or a second connect fails even if Connected is visible", () => {
-  // Playwright serializes this function into the page. Run the very same
-  // function against a minimal DOM observer, without launching a browser.
-  let emit;
-  let stopped = false;
-  const stop = runInNewContext("(" + watchOpen + ")()", {
-    document: { body: {} },
-    MutationObserver: class {
-      constructor(callback) { emit = callback; }
-      observe(_target, options) { assert.ok(options.characterDataOldValue && options.childList && options.subtree); }
-      disconnect() { stopped = true; }
-    },
-  });
-  const flash = "Relay could not reach the environment endpoint.";
-  const node = (textContent) => ({ textContent });
-  emit([{ type: "childList", addedNodes: [node("Connecting…")], removedNodes: [] }]);
-  emit([{ type: "characterData", oldValue: flash, target: node("Connected") }]);
-  const flags = stop();
-  assert.ok(stopped && flags.connecting && flags.flashed);
-  const first = { requests: 1, status: 200, connecting: true, flashed: false, connectedMs: 510 };
-  verifyOpen(first);
-  assert.throws(() => verifyOpen({ ...first, ...flags }), /flashed/u);
-  assert.throws(() => verifyOpen({ ...first, requests: 2 }), /only one/u);
-  assert.throws(() => verifyOpen({ ...first, status: 502 }), /first connect/u);
-  assert.throws(() => verifyOpen({ ...first, connecting: false }), /connecting state/u);
-  assert.throws(() => verifyOpen({ ...first, connectedMs: null }), /never reached/u);
-});
-
-test("a retry which finishes first cannot replace the original 502", async () => {
-  const page = new EventEmitter();
-  page.evaluateHandle = async () => ({
-    evaluate: async () => ({ connecting: true, flashed: true }),
-    dispose: async () => {},
-  });
-  const trace = await observeOpen(page, relay);
-  const request = (response) => ({
-    url: () => relay.origin + "/v1/environments/example/connect",
-    method: () => "POST",
-    response,
-  });
-  page.emit("response", {
-    url: () => relay.origin + "/v1/environments",
-    request: () => ({ method: () => "GET" }),
-    ok: () => true,
-    json: async () => ({ environments: [{ cloudMachineId: "synthetic" }] }),
-  });
-  const original = Promise.withResolvers();
-  page.emit("request", request(() => original.promise));
-  page.emit("request", request(async () => ({ status: () => 200, ok: () => true })));
-  original.resolve({
-    status: () => 502, ok: () => false,
-    json: async () => ({ reason: "endpoint_request_failed", endpointFailure: "tunnel_down" }),
-  });
-  const result = { ...await trace.firstAnswer(), ...await trace.stop(), connectedMs: 510 };
-  assert.equal(result.status, 502);
-  assert.equal(result.failure, "tunnel_down");
-  assert.equal(result.requests, 2);
-  assert.ok(Number.isFinite(result.linkedMs) && result.requestMs <= result.responseMs);
-  assert.throws(() => verifyOpen(result), /first connect/u);
-  assert.equal(page.listenerCount("request") + page.listenerCount("response"), 0);
+test("endpoint and API deadlines have distinct redacted outcomes", () => {
+  const extra = { traceId: "discard", message: "discard", credential: "discard", url: "discard" };
+  const endpoint = "environment_endpoint_timed_out";
+  const api = "relay_request_deadline_exceeded";
+  assert.deepEqual(outcome(504, { ...extra, code: endpoint }), { status: 504, code: endpoint });
+  assert.deepEqual(outcome(504, { ...extra, error: api }), { status: 504, code: api });
+  assert.deepEqual(outcome(504, { code: api, error: endpoint }), { status: 504 });
+  assert.deepEqual(outcome(504, { ...extra, code: "discard", error: "discard" }), { status: 504 });
 });

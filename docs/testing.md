@@ -97,14 +97,18 @@ workspace suites, strict Clippy or the real-socket acceptance gates.
 
 The following preparation checks need no Docker calls or browser launch.
 The Node tests cover a temporary synthetic Git repository, read-only fixture
-checks, isolated connections, a held connector, a retry which answers first,
-transient error detection, mint counts, socket ordering and label-scoped
-disposal against a simulated inventory. Point `TRIAL_INPUTS` at the
+checks, isolated connections, a held connector and label-scoped disposal
+against a simulated inventory. Synthetic page events exercise the
+[step 6 observer](../scripts/t3-connect/browser-trial.md#reading-step-6),
+including selected-machine identity, trusted click order, both 504 codes,
+retries, transient error detection, mint counts and device socket ordering.
+Run the pinned controls on a combined relay with both mint events to
+establish actual browser behavior. Point `TRIAL_INPUTS` at the
 [four staged inputs](../scripts/t3-connect/browser-trial.md#inputs-for-the-execution-pass).
 The preflight exits 2 for missing inputs and performs no installs.
 
 ```sh
-node --test scripts/t3-connect/trial-*.test.mjs
+node --test --test-timeout=5000 scripts/t3-connect/trial-*.test.mjs
 node scripts/t3-connect/browser-trial.mjs --check
 ```
 
