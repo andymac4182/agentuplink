@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T13:58:34+10:00
+Last updated: 2026-12-28T14:00:36+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5873,3 +5873,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T13:58:13+10:00 | AU-FLEET-IDLE-01, AU-FLEET-BESIDE-01 | focused checks | On the patch after `235195e3`, codex-pipit ran `python3 -IB -W error -m unittest discover -s scripts -p 'test_relay_fleet*.py'` on macOS 27.0 arm64, Python 3.14.5. All 124 passed including 33 strict idle checks with synthetic processes, metrics and time. An independent 30,712 comparisons of heartbeat bounds against simulated generation and RSS times found no false post-read approvals and 6,052 conservative rejections. Both existing driver importers retained their defaults. Static checks matched both HTTP dispatch sites and the timing block from `733d6e35`. No Rust execution, live processes, RSS measurement or hosted CI. Rebuild and run the native and dedicated loopback checks before accepting measurements. |
 | 2026-12-28T13:28:16+10:00 | AU-HTTP-PIN-01 | new scope and first completion | Checked the historical HTTP pin and current renewal and restart witness references locally. The historical evidence is preserved. Artifact and target acceptance remain open. |
 | 2026-12-28T13:55:03+10:00 | T3C-72 | evidence correction | The verified row cited a sibling branch. It now cites `9dd7940a` in the history of main. Git confirmed the contract files have the same blob on both branches. The original verification date and scope are unchanged. |
+| 2026-12-28T14:00:36+10:00 | AU-FLEET-IDLE-01 | merged script rerun | At `51e423ca` including main `1da52f95`, codex-pipit ran `python3 -IB -W error -m unittest discover -s scripts -p 'test_relay_fleet*.py'` with Python 3.11.15, 3.12.2 and 3.14.5 on macOS 27.0 arm64. All 124 passed on each. The 3.14.5 suite also passed with sockets, process creation and signals blocked by a Python audit hook. Eleven deliberate regressions in memory failed their targeted tests, including accepting clean worker death, using receipt time or the pre-read cutoff, crediting only one generator, ignoring activity and skipping pruned output. The private actor checks and raw RSS fields still need validation on live binaries. |
