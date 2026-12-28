@@ -235,40 +235,44 @@ impl Turn {
         context: &mut Context<'_>,
     ) -> Poll<Result<(), Kind>> {
         let bytes = &mut parcel.bytes;
-        while !self.flushed {
-            if let Poll::Ready(wrote) = self.write(stream, bytes, context) {
+        loop {
+            if !self.flushed
+                && let Poll::Ready(wrote) = self.write(stream, bytes, context)
+            {
                 wrote?;
                 self.flushed = true;
                 bytes.clear();
                 bytes.append(&mut self.early);
-                break;
             }
-            if self.early.len() > scanner.limit() {
-                return Poll::Ready(Err(Kind::Protocol(Violation::Limit)));
-            }
-            make_room(&mut self.early, LOOK);
-            ready!(look(stream, &mut self.early, context))?;
-        }
-        loop {
-            while self.at < bytes.len() {
-                match scanner.scan(&bytes[self.at..]).map_err(Kind::Protocol)? {
-                    Scan::More => self.at = bytes.len(),
+
+            // The peer can answer before the write completes. Check the
+            // budget immediately, keeping the same cursor when the bytes
+            // move to the parcel after flush.
+            let input = if self.flushed {
+                &mut *bytes
+            } else {
+                &mut self.early
+            };
+            while self.at < input.len() {
+                if self.left == 0 {
+                    return Poll::Ready(Err(Kind::Protocol(Violation::Unasked)));
+                }
+                match scanner
+                    .scan(&input[self.at..], self.left)
+                    .map_err(Kind::Protocol)?
+                {
+                    Scan::More => self.at = input.len(),
                     Scan::Whole(end) => {
                         self.at += end;
                         self.left -= 1;
-                        if self.left > 0 {
-                            continue;
-                        }
-                        return Poll::Ready(if self.at == bytes.len() {
-                            Ok(())
-                        } else {
-                            Err(Kind::Protocol(Violation::Unasked))
-                        });
                     }
                 }
             }
-            make_room(bytes, scanner.likely_left().clamp(LOOK, AHEAD));
-            ready!(look(stream, bytes, context))?;
+            if self.flushed && self.left == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            make_room(input, scanner.likely_left().clamp(LOOK, AHEAD));
+            ready!(look(stream, input, context))?;
         }
     }
 
