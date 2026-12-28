@@ -89,6 +89,8 @@ pub(crate) fn release_count(held: usize, most: usize, keep: usize) -> usize {
 /// Each count belongs to one route in this exact signed target set.
 #[derive(Default)]
 pub(crate) struct PeerLoads {
+    /// Changes when this relay loses readiness, even between two polls.
+    pub(crate) ready_period: u64,
     /// Changes if a peer's count disappeared and returned between ticks.
     pub(crate) generation: u64,
     pub(crate) targets: Vec<PeerRouteTarget>,
@@ -100,6 +102,7 @@ pub(crate) struct EvenOut {
     per_second: u32,
     /// Since when this relay has been ready without a break.
     ready_since: Option<Instant>,
+    ready_period: u64,
     held: u32,
     generation: u64,
     targets: Vec<PeerRouteTarget>,
@@ -124,6 +127,7 @@ impl EvenOut {
         Self {
             per_second,
             ready_since: None,
+            ready_period: 0,
             held: 0,
             generation: 0,
             targets: Vec::new(),
@@ -137,6 +141,12 @@ impl EvenOut {
     /// A change in the number or identity of peers invalidates the old
     /// average. Wait for every current peer to answer after the change.
     pub(crate) fn may_go_for(&mut self, now: Instant, ready: bool, peers: &PeerLoads) -> u32 {
+        // Losing a count always invalidates the budget. Only an actual
+        // readiness interruption restarts this relay's settling interval.
+        if self.ready_period != peers.ready_period {
+            self.ready_period = peers.ready_period;
+            self.ready_since = None;
+        }
         let changed = self.targets != peers.targets || self.generation != peers.generation;
         if changed && self.seen.is_some() {
             (self.budget, self.seen, self.round) = (0, Some(now), None);
@@ -304,6 +314,7 @@ mod tests {
                 samples.push(Some((load(held), at)));
             }
             PeerLoads {
+                ready_period: 1,
                 generation: 1,
                 targets,
                 samples,

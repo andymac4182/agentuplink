@@ -118,7 +118,8 @@ member and sticky placement before closing M7-C269.
 
 Run the focused tests first, including the active forwarded read beside
 an idle exit, changed peer counts, a queued release at and below 110% of
-the live average, a failure and recovery between ticks,
+the live average, failures and recoveries between ticks with zero and one
+tolerated peer, the 29/30-second settling boundary, stale health headers,
 a withdrawal before a queued release, real HTTP/3 observation, late owner
 release, token checks and the shared wait budget. Exercise both
 store modes, including default rejection of an equal-version restart and

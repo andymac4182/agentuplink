@@ -908,7 +908,7 @@ pub struct PeerRuntime {
     /// This relay lets its exits go and stops soon. It still serves.
     leaving: Arc<AtomicBool>,
     /// Our last local sample, absent unless rebalancing is enabled.
-    load: watch::Sender<Option<LoadSample>>,
+    load: watch::Sender<Option<(LoadSample, u64)>>,
 }
 
 /// Only a successful, authenticated probe ending at empty EOF can
@@ -2260,9 +2260,13 @@ impl PeerRuntime {
             }
         }
         let mut response = Response::new(());
-        if let Some((load, sampled)) = *self.load.borrow()
+        if let Some(((load, sampled), period)) = *self.load.borrow()
             && sampled.elapsed() <= 2 * LOOK
             && self.reports_ready()
+            && self
+                .readiness
+                .as_ref()
+                .is_some_and(|it| it.ready_period() == period)
         {
             response.headers_mut().insert(LOAD_HEADER, load.header());
         }
@@ -2413,9 +2417,11 @@ impl PeerRuntime {
     }
 
     /// Tell the other relays how many exits this one holds, or nothing.
-    pub(crate) fn set_load(&self, load: Option<RelayLoad>) {
+    /// Use the readiness period at the original observation. An actor
+    /// reply that crosses a withdrawal must not revive a settled sample.
+    pub(crate) fn set_load(&self, load: Option<(RelayLoad, u64)>) {
         self.load
-            .send_replace(load.map(|it| (it, std::time::Instant::now())));
+            .send_replace(load.map(|(it, period)| ((it, std::time::Instant::now()), period)));
     }
 
     /// What each other relay that signed membership requires said last, with

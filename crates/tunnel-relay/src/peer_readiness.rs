@@ -488,6 +488,9 @@ struct WithdrawalCounters {
     probe_resets: AtomicU64,
     /// The available peer capacity was withdrawn.
     capacity_clears: AtomicU64,
+    /// Local settling time for opt-in rebalancing only. Zero until the
+    /// first load observation. This never fences a route-table command.
+    ready_period: AtomicU64,
 }
 
 /// One reading of [`WithdrawalCounters`].
@@ -499,6 +502,12 @@ struct Withdrawals {
 }
 
 impl WithdrawalCounters {
+    fn interrupt_settling(&self) {
+        if self.ready_period.load(SeqCst) != 0 {
+            self.ready_period.fetch_add(1, SeqCst);
+        }
+    }
+
     fn issued(&self) -> Withdrawals {
         Withdrawals {
             trust: self.trust.load(SeqCst),
@@ -1266,7 +1275,15 @@ async fn own_route_table(
 ) {
     while let Some((change, stamp, reply)) = commands.recv().await {
         let issued = table.issued(&withdrawals);
+        // A successful refresh can restore a stale proof or undo a
+        // synchronous withdrawal in this very command. Inspect readiness
+        // before the repair, using exactly the admission tolerance rule.
+        let tracking = withdrawals.ready_period.load(SeqCst) != 0;
+        let interrupted = tracking && table.lags(&issued) && !table.routes_ready();
         table.fold(&issued);
+        if tracking && (interrupted || !table.routes_ready()) {
+            withdrawals.interrupt_settling();
+        }
         let outcome = table.apply(change, stamp);
         published.send_replace(Arc::new(table.clone()));
         let _ = reply.send(outcome);
@@ -1453,6 +1470,9 @@ impl PeerReadiness {
         self.shared
             .listener
             .store(encode_listener(listener), SeqCst);
+        if listener != PeerListenerState::Bound {
+            self.interrupt_settling();
+        }
     }
 
     /// Begin an ordered stop of this relay (task row E1-39): the listener
@@ -2149,15 +2169,30 @@ impl PeerReadiness {
         })
     }
 
+    /// Arm interruption tracking only for a relay sampling its load.
+    pub(super) fn ready_period(&self) -> u64 {
+        let period = &self.shared.withdrawals.ready_period;
+        match period.load(SeqCst) {
+            0 => period.fetch_max(1, SeqCst).max(1),
+            current => current,
+        }
+    }
+
+    pub(super) fn interrupt_settling(&self) {
+        self.shared.withdrawals.interrupt_settling();
+    }
+
     /// One snapshot for the entire decision. Missing, changed or withdrawn
     /// routes withhold their loads, including those tolerated for admission.
     pub(super) fn peer_loads(&self, targets: Vec<PeerRouteTarget>) -> PeerLoads {
+        let ready_period = self.ready_period();
         let table = self.current_table();
         let samples = targets
             .iter()
             .map(|target| table.load_for(target))
             .collect();
         PeerLoads {
+            ready_period,
             generation: table.load_generation,
             targets,
             samples,
@@ -2172,6 +2207,7 @@ impl PeerReadiness {
         };
         let now = Instant::now();
         listener == PeerListenerState::Bound
+            && self.ready_period() == expected.ready_period
             && table.load_generation == expected.generation
             && table.routes_ready()
             && !expected.targets.is_empty()
@@ -2273,60 +2309,119 @@ mod tests {
     async fn even_out_observes_a_probe_lapse_between_ticks() {
         use crate::even_out::{EvenOut, LOOK, RelayLoad};
 
-        let (readiness, first) = ready_with_one_route(true).await;
-        let second = target_with_pins("relay-b", &["aa"]);
-        let revision = readiness
-            .replace_required_routes_with_revision([first.clone(), second.clone()])
-            .await
-            .expect("two routes");
-        let loads = || readiness.peer_loads(vec![first.clone(), second.clone()]);
-        let report = async |route: &PeerRouteTarget, held, at| {
-            let count = RelayLoad {
-                held,
-                ready_for: 60,
+        for tolerance in [0, 1] {
+            let readiness = PeerReadiness::new(1)
+                .expect("capacity floor")
+                .tolerating(tolerance);
+            readiness.set_listener_state(PeerListenerState::Bound);
+            readiness.set_available_capacity(1).await;
+            let first = target_with_pins("relay-a", &["aa"]);
+            let second = target_with_pins("relay-b", &["aa"]);
+            let revision = readiness
+                .replace_required_routes_with_revision([first.clone(), second.clone()])
+                .await
+                .expect("two routes");
+            let loads = || readiness.peer_loads(vec![first.clone(), second.clone()]);
+            let report = async |route: &PeerRouteTarget, held, at| {
+                let count = RelayLoad {
+                    held,
+                    ready_for: 60,
+                };
+                assert!(
+                    readiness
+                        .record_probe_with_load_at(revision, route, "aa", Some((count, at)))
+                        .await
+                        .expect("probe result")
+                );
             };
-            assert!(
-                readiness
-                    .record_probe_with_load_at(revision, route, "aa", Some((count, at)))
-                    .await
-                    .expect("probe result")
-            );
-        };
-        for failed_open in [false, true] {
-            let mut even = EvenOut::new(10);
-            even.went(100, 0);
-            let now = Instant::now();
-            let start = now.checked_sub(Duration::from_secs(31)).expect("settled");
-            assert_eq!(even.may_go_for(start, true, &PeerLoads::default()), 0);
-            report(&first, 100, now).await;
-            report(&second, 0, now).await;
-            let generation = loads().generation;
-            assert_eq!(even.may_go_for(now, true, &loads()), 10);
-            even.went(90, 10);
+            for failure in ["probe", "open", "cancelled open"] {
+                let mut even = EvenOut::new(10);
+                even.went(100, 0);
+                let now = Instant::now();
+                let start = now.checked_sub(Duration::from_secs(31)).expect("settled");
+                report(&first, 100, now).await;
+                report(&second, 0, now).await;
+                let original = loads();
+                assert_eq!(even.may_go_for(start, true, &original), 0);
+                assert_eq!(even.may_go_for(now, true, &loads()), 10);
+                even.went(90, 10);
 
-            if failed_open {
-                assert!(readiness.mark_route_unreachable(&second).await);
-            } else {
-                readiness
-                    .record_probe(&second, PeerProbeState::Unreachable)
-                    .await
-                    .expect("failed probe");
+                match failure {
+                    "probe" => readiness
+                        .record_probe(&second, PeerProbeState::Unreachable)
+                        .await
+                        .expect("failed probe"),
+                    "open" => assert!(readiness.mark_route_unreachable(&second).await),
+                    _ => {
+                        // The recovery command itself folds the mark.
+                        assert_eq!(readiness.issue_unreachable_mark(&second), Some(true));
+                    }
+                }
+                let tolerated = tolerance == 1;
+                assert_eq!(readiness.is_ready(), tolerated, "{failure}");
+                report(&second, 100, now + Duration::from_millis(100)).await;
+                assert!(readiness.is_ready());
+                let recovered = loads();
+                assert_ne!(recovered.generation, original.generation);
+                assert_eq!(recovered.ready_period == original.ready_period, tolerated);
+                assert_eq!(even.may_go_for(now + LOOK, true, &recovered), 0);
+                assert_eq!(
+                    even.load(now + LOOK).expect("ready").ready_for,
+                    if tolerated { 32 } else { 0 }
+                );
+                assert_eq!(even.keep(), 90, "the old allowance is gone");
+
+                // An ordinary refresh keeps the new generation. Until the
+                // first peer also answers again, the old 100 must not count.
+                let restored = loads().generation;
+                report(&second, 0, now + LOOK * 2).await;
+                assert_eq!(even.may_go_for(now + LOOK * 2, true, &loads()), 0);
+                report(&first, 100, now + LOOK * 3).await;
+                assert_eq!(loads().generation, restored);
+                let allowed = even.may_go_for(now + LOOK * 3, true, &loads());
+                if tolerated {
+                    assert_eq!(allowed, 10);
+                    continue;
+                }
+                assert_eq!(allowed, 0);
+                for seconds in [29, 30] {
+                    let at = now + LOOK * (1 + seconds);
+                    report(&first, 100, at).await;
+                    report(&second, 0, at).await;
+                    assert_eq!(
+                        even.may_go_for(at, true, &loads()),
+                        if seconds == 30 { 10 } else { 0 }
+                    );
+                    assert_eq!(even.load(at).expect("ready").ready_for, seconds);
+                }
             }
-            report(&second, 100, now + Duration::from_millis(100)).await;
-            assert!(readiness.is_ready());
-            assert_ne!(loads().generation, generation);
-            assert_eq!(even.may_go_for(now + LOOK, true, &loads()), 0);
-            assert_eq!(even.keep(), 90, "the old allowance is gone");
-
-            // An ordinary refresh keeps the new generation. Until the
-            // first peer also answers again, the old 100 must not count.
-            let restored = loads().generation;
-            report(&second, 0, now + LOOK * 2).await;
-            assert_eq!(even.may_go_for(now + LOOK * 2, true, &loads()), 0);
-            report(&first, 100, now + LOOK * 3).await;
-            assert_eq!(loads().generation, restored);
-            assert_eq!(even.may_go_for(now + LOOK * 3, true, &loads()), 10);
         }
+    }
+
+    #[tokio::test]
+    async fn even_out_rejects_a_cached_decision_after_a_listener_interruption() {
+        let (readiness, route) = ready_with_one_route(true).await;
+        assert_eq!(readiness.shared.withdrawals.ready_period.load(SeqCst), 0);
+        let sample = (
+            crate::even_out::RelayLoad {
+                held: 3,
+                ready_for: 30,
+            },
+            Instant::now(),
+        );
+        readiness
+            .record_probe_with_load_at(readiness.current_revision(), &route, "aa", Some(sample))
+            .await
+            .expect("probe");
+        let before = readiness.peer_loads(vec![route.clone()]);
+        assert!(readiness.confirms_loads(&before));
+        readiness.set_listener_state(PeerListenerState::Unbound);
+        readiness.set_listener_state(PeerListenerState::Bound);
+        let after = readiness.peer_loads(vec![route]);
+        assert_eq!(before.generation, after.generation);
+        assert_eq!(before.samples, after.samples);
+        assert!(!readiness.confirms_loads(&before));
+        assert!(readiness.confirms_loads(&after));
     }
 
     #[tokio::test]

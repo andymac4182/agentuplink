@@ -847,7 +847,12 @@ the sample only after a successful empty response, with the proof for that
 signed route. A missing or malformed header does not change health probe
 success. Rebalancing pauses unless every other signed relay is reachable,
 every count is at most 12 seconds old, and all relays report at least 30
-seconds ready. A mixed group with a peer that omits this header cannot
+continuous seconds ready. A real loss of local readiness restarts the
+30-second interval even after recovery between polls. During recovery the
+relay withholds pre-interruption counts, including delayed actor replies.
+A failed peer within the configured tolerance cancels the release budget
+but preserves local ready time if the relay stayed ready.
+A mixed group with a peer that omits this header cannot
 rebalance. An older release may reject an unknown configuration field.
 Upgrade the binaries before setting it.
 

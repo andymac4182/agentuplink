@@ -823,8 +823,11 @@ async fn a_relay_tells_its_peers_how_many_exits_it_holds() {
         held: 13_333,
         ready_for: 60,
     };
+    let period = fixture.server_readiness.ready_period();
     for tells in [None, Some(load), None, Some(load)] {
-        fixture.server_runtime.set_load(tells);
+        fixture
+            .server_runtime
+            .set_load(tells.map(|it| (it, period)));
         fixture
             .client_runtime
             .refresh_required_routes(targets.clone())
@@ -842,7 +845,28 @@ async fn a_relay_tells_its_peers_how_many_exits_it_holds() {
         .expect("probe while unready");
     assert_eq!(said(), None, "withdrawn");
     fixture.restore_server_cluster_readiness().await;
-    fixture.server_runtime.set_load(Some(load));
+    assert!(fixture.server_runtime.reports_ready());
+    // A late actor reply still carries the pre-withdrawal period.
+    fixture.server_runtime.set_load(Some((load, period)));
+    fixture
+        .client_runtime
+        .refresh_required_routes(targets.clone())
+        .await
+        .expect("probe after recovery");
+    assert_eq!(said(), None, "stale settled time after recovery");
+    let current = fixture.server_readiness.ready_period();
+    assert_ne!(period, current);
+    let fresh = crate::even_out::RelayLoad {
+        ready_for: 0,
+        ..load
+    };
+    fixture.server_runtime.set_load(Some((fresh, current)));
+    fixture
+        .client_runtime
+        .refresh_required_routes(targets.clone())
+        .await
+        .expect("new period");
+    assert_eq!(said(), Some(fresh));
     fixture.server_runtime.begin_leaving();
     fixture
         .client_runtime

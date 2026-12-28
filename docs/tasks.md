@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T11:07:49+10:00
+Last updated: 2026-12-28T11:12:53+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5868,3 +5868,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T11:01:25+10:00 | M7-C261 through M7-C269 | joined Redis drain corrections, verification pending | codex-heron joined `d7223d51` on `4b96362f` and retained both tracker histories. The Redis driver matches main. The coordinator's focused run targets the earlier revision. Repeat the [joined checks](testing.md#joined-relay-checks) on the combined tree after sidecar review. |
 | 2026-12-28T11:07:49+10:00 | M7-C261, M7-C262 | publication evidence joined, awaiting tests | codex-heron applied codex-osprey's isolated `08341a50` as `cf475ab5`. The membership store matches the source exactly. An interrupted first digest link now needs a durable record matching the file identity and temporary name. Repeat both store modes and the rolling control on the joined revision. |
 | 2026-12-28T11:07:49+10:00 | M7-C269 | current count stop corrected, awaiting tests | codex-heron confirmed that two departures from [100, 81] could leave seven releases queued at [98, 81]. With the observed peer count the actor may release one at 100 and none at 99 or 98. The integer boundary was checked independently for 16,384 combinations. The Rust regression and joined acceptance remain pending with the coordinator. |
+| 2026-12-28T11:12:53+10:00 | M7-C269 | continuous readiness correction, awaiting tests | codex-heron confirmed the old probe test allowed releases three seconds after readiness failed. Rebalancing now observes actual interruptions across ticks and invalidates old local health samples. A tolerated missing peer still cancels the budget without resetting continuous readiness. The regressions cover failed probes, withdrawn opens including a cancelled fold, a listener interruption, the 29/30-second boundary and a delayed sample after recovery. |
+| 2026-12-28T11:12:53+10:00 | M7-C269 | active forwarded call test reopened | The coordinator reported 97 of 98 focused tests passing on `4b96362f`. The isolated active forwarding test also timed out in `ProxyIngress::finish_all` after the mock exit sent OPENED without completing the request. codex-heron owns the fixture and lifetime investigation. No joined verification claimed. |

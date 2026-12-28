@@ -988,6 +988,7 @@ async fn even_out(
         }
         let sampled = std::time::Instant::now();
         let peers = peer.peer_loads().unwrap_or_default();
+        let period = peers.ready_period;
         let most = even.may_go_for(sampled, peer.reports_ready(), &peers);
         let check = peer.release_check(peers, sampled, shutdown.clone());
         let release = handle.let_some_go(most as usize, even.keep(), check);
@@ -1000,7 +1001,10 @@ async fn even_out(
         match result {
             Ok(Some((held, gone))) => {
                 even.went(held, gone);
-                peer.set_load(even.load(std::time::Instant::now()));
+                peer.set_load(
+                    even.load(std::time::Instant::now())
+                        .map(|load| (load, period)),
+                );
             }
             Ok(None) => break,
             Err(_) => {
