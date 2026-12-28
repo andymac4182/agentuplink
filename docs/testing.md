@@ -103,6 +103,8 @@ for features in upstream-seeds upstream-seeds,transport; do
   timeout -k 5s 180s cargo test --offline --locked -j 1 --manifest-path "$M" --features "$features" --test upstream --no-run
   timeout -k 5s 180s cargo clippy --offline --locked -j 1 --manifest-path "$M" --features "$features" --all-targets -- -D warnings
 done
+timeout -k 5s 60s cargo test --offline --locked -j 1 -p redis-transport -p redis-twin --lib --test connect --test lease --test shared -- --test-threads=1
+timeout -k 5s 60s cargo test --offline --locked -j 1 -p redis-transport -p redis-twin --doc -- --test-threads=1
 timeout -k 5s 60s cargo test --offline --locked -j 1 -p redis-transport --test real --test upstream_tls \
   -p redis-twin --test redis -- --test-threads=1 --exact \
   disposable::child_identity_is_unambiguous \
@@ -118,6 +120,35 @@ timeout -k 5s 30s python3 -I -B -m unittest discover -s tests/redis-transport-co
 test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
 ```
 
+#### Offline result on `7f9fa4d8`
+
+At `7f9fa4d8e448d1912a6d3ebc4a1436556f450dec`, the commands above and
+the exact library and contract filters passed on macOS 27.0 arm64 with
+Rust 1.100.1. Both format checks, strict all-target Clippy for both
+workspace crates and both seeded configurations, locked offline
+compilation and 18 Python tests passed. The following counts exclude
+repeat runs of the filtered library tests.
+
+| Target | Passed offline | Ignored and left unrun | Seed checks compiled only |
+| --- | ---: | ---: | ---: |
+| Transport crate | 103 | 19 | 0 |
+| Twin crate, including two doc tests | 141 | 5 | 0 |
+| Transport contract | 62 | 133 | 24 |
+| Twin contract | 58 | 54 | 24 |
+
+Each client also passed all 78 in-memory probe rows. Comparing
+`--list` and `--list --ignored` output with both checked-in sets of
+case decisions accounted for 211 Transport and 128 Twin contract names
+per pin, including 11 local-only checks and 24 seeds per client. Each
+seeded contract binary also lists six supervisor checks and two contract
+guards outside those counts. The Transport crate's `real` and
+`upstream_tls` binaries use distinct names for the supervisor checks.
+
+These results cover the compiled lists and executed offline checks.
+The upstream Git trees, seeded inputs, live and ignored cases, module
+loading, cleanup under live faults and both full audits remain unverified
+on this revision. There was no workspace build or hosted run.
+
 #### Live plan after independent review
 
 **Do not run this section during the hold.** Use the same private target
@@ -125,6 +156,12 @@ and settings above. Require a trusted TLS-capable Redis 8.10.3 on PATH.
 Leave all Redis address settings unset. Start with the short checks below.
 The worker ACL and ROLE cases apply only to Transport. A failing check,
 timeout or leftover directory stops the trial.
+
+Check that the synthetic reader, temporary user and TLS member can
+run `INFO server` with their added `+info` permission. The restricted
+worker must prove identity before `AUTH` and still receive `NOPERM` for
+`INFO server` afterwards. The listener on a replaced port must observe
+no connection from the old factory, and ROLE must report the bridge port.
 
 ```sh
 for features in upstream upstream,transport; do

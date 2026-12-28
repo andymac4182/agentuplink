@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T12:39:48+10:00
+Last updated: 2026-12-28T12:43:04+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5914,3 +5914,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T12:16:45+10:00 | AU-REDIS-FIXTURE-05 | new scope | Join the contract suite at `a3df4193` to the checked-in fixture at `f17dd914`. The old adapter can bypass child identity on a new connection. Preserve the original source mapping and assertions. Only offline compilation, scripted tests and lint checks are in scope before independent review. |
 | 2026-12-28T12:39:48+10:00 | AU-REDIS-FIXTURE-05 | integrated | Merged `a3df4193` into `f17dd914` at `dfee6aaa`, keeping the supervised fixture. Guarded both clients, including the restricted worker before AUTH. Added explicit close checks, isolated ignored live tests and separate fixture accounting. In-memory tests cover a mismatched PID, changed run ID and a pending borrower woken on lease release. The combined live run remains on hold. |
 | 2026-12-28T12:39:48+10:00 | REDIS-RS-07 | static review handoff | Separate parser observations for the contract and driver owners. At a four-byte limit, check native errors for every split of `:123x` and `+abc\n`. At eight bytes, hold open after `$3\r\n` and account for both trailer bytes. These predictions await direct reproductions. No production parser or wire test edits in the fixture integration. |
+| 2026-12-28T12:43:04+10:00 | AU-REDIS-FIXTURE-05 | offline verification | At `7f9fa4d8e448d1912a6d3ebc4a1436556f450dec` on macOS 27.0 arm64 with Rust 1.100.1, [bounded offline checks](testing.md#redis-contract-fixture-review) passed. Transport and Twin passed 103 and 141 distinct crate checks, 62 and 58 scripted contract tests, and 78 in-memory probe rows each. Both formatting checks, strict all-target Clippy, locked offline compilation including seeds and 18 Python tests passed. Both checked-in case lists reconcile with the compiled names. No live Redis, ignored tests, raw seed execution, source audit or workspace build. Independent review and live checks remain open. |
