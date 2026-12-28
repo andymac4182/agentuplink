@@ -98,24 +98,58 @@ cargo test --locked -j 1 -p tunnel-transport --features joined-relay-reads
 cargo test --locked -j 1 -p tunnel-test-harness --features masque --example relay_groups
 ```
 
-Use one private `CARGO_TARGET_DIR` on a quiet Unix host with Redis on the
-executable search path. Set `BASE_HEAD` to the full baseline commit and
-`JOINED_HEAD` to its full descendant with the change. Use a clean disposable
-worktree and an empty scratch directory `OUT` outside the checkout.
-Save the runner before switching to a baseline that lacks it.
+Use a clean disposable worktree on a quiet Unix host with Redis available.
+Reserve a slot for the sequential checks, builds and trials. The following
+commands reproduce the item 9 checkpoint with one private target directory.
+Run them from the worktree root. Allow roughly 8 GiB for the release
+comparison or 12 GiB including the fixture and Clippy checks. These are
+planning estimates. Leave another 8 GiB free and account for concurrent
+work. The commands restore the starting branch on exit. Keep the run logs
+and both manifests outside the target directory.
 
 ```sh
-git show "$JOINED_HEAD:scripts/compare-joined-reads.py" > "$OUT/compare.py"
-git switch --detach "$BASE_HEAD"
-python3 -B -P "$OUT/compare.py" build --out "$CARGO_TARGET_DIR/base"
-git switch --detach "$JOINED_HEAD"
-python3 -B -P scripts/test_compare_joined_reads.py
-python3 -B -P "$OUT/compare.py" build --base "$CARGO_TARGET_DIR/base" --out "$CARGO_TARGET_DIR/joined"
-python3 -B -P "$OUT/compare.py" \
-  --base "$CARGO_TARGET_DIR/base" --base-head "$BASE_HEAD" \
-  --joined "$CARGO_TARGET_DIR/joined" --joined-head "$JOINED_HEAD" \
-  --seconds 10 --rps 100 --pairs 4 --seed 5317 --out "$OUT/measurements"
+(
+  set -eu
+  START_BRANCH=$(git branch --show-current)
+  test -n "$START_BRANCH" && test -z "$(git status --porcelain)" || exit 1
+  BASE_HEAD=d9e25628466ed971cf52cef4483a483111601c05
+  JOINED_HEAD=a36eafe523610207d541a0281036504e955a52f5
+  OUT=$(mktemp -d /private/tmp/mpath09.XXXXXXXX)
+  echo "$OUT"
+  export CARGO_TARGET_DIR="$OUT/target" CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1
+  export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
+  export CARGO_NET_OFFLINE=true
+  mkdir "$CARGO_TARGET_DIR"
+  trap 'git switch "$START_BRANCH"' EXIT
+  git switch --detach "$JOINED_HEAD"
+  cp scripts/compare-joined-reads.py "$OUT/compare.py"
+  cargo fmt --all -- --check
+  rustfmt --edition 2021 --config skip_children=true --check vendor/h3-quinn/src/lib.rs
+  python3 -B -P scripts/test_compare_joined_reads.py
+  cargo test --locked -j 1 -p tunnel-test-harness --features masque --example relay_groups
+  cargo clippy --locked -j 1 --workspace --all-targets -- -D warnings
+  cargo clippy --locked -j 1 -p tunnel-transport -p tunnel-test-harness --all-targets \
+    --features tunnel-transport/joined-relay-reads,tunnel-test-harness/masque -- -D warnings
+  git switch --detach "$BASE_HEAD"
+  python3 -B -P "$OUT/compare.py" build --out "$CARGO_TARGET_DIR/base"
+  cp "$CARGO_TARGET_DIR/base/build.json" "$OUT/base-build.json"
+  git switch --detach "$JOINED_HEAD"
+  python3 -B -P "$OUT/compare.py" build --base "$CARGO_TARGET_DIR/base" --out "$CARGO_TARGET_DIR/joined"
+  cp "$CARGO_TARGET_DIR/joined/build.json" "$OUT/joined-build.json"
+  for rate in 100 220; do
+    python3 -B -P "$OUT/compare.py" \
+      --base "$CARGO_TARGET_DIR/base" --base-head "$BASE_HEAD" \
+      --joined "$CARGO_TARGET_DIR/joined" --joined-head "$JOINED_HEAD" \
+      --seconds 10 --rps "$rate" --pairs 4 --seed 5317 --out "$OUT/rate-$rate"
+  done
+)
 ```
+
+Inspect both `results.json` files and the corresponding samples, and investigate
+any regressions before accepting the comparison. After all checks, trials and
+follow-up work finish, set `OUT` to the printed run directory and use
+`cargo clean --locked --target-dir "${OUT:?}/target"` in the same worktree.
+If a run fails, preserve its logs and diagnose the failure before rerunning.
 
 The build step runs Cargo in locked release mode with one job, records
 the transport features from Cargo's compiler artifact and hard-links the
