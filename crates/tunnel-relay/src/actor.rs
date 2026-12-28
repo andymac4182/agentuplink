@@ -4788,6 +4788,19 @@ struct M2Stream {
 }
 
 impl M2Stream {
+    /// The sequence has committed a writer slot. Neither a pending FIN
+    /// nor the old refusal deadline may survive a published RESET.
+    fn terminal_published(&mut self, generation: u64) {
+        let sent = self.sequence.direction(Direction::RelayToConnector);
+        if let Some(http) = self.http.as_mut()
+            && let Some(terminal) = sent.send_terminal()
+        {
+            http.note_terminal_sequenced(terminal, sent.last_emitted(), generation);
+        }
+        self.pending_terminal = None;
+        self.terminal_fin_failure = false;
+    }
+
     /// A parked HTTP chunk may belong to a partially transmitted request,
     /// even after every earlier byte was ACKed. Echo records stand alone.
     fn parked_execution(&self) -> &'static str {
@@ -12593,9 +12606,6 @@ impl RelayActor {
             && (receive.discarding_data()
                 || matches!(receive.receive_terminal(), Some(Terminal::Reset(_))));
         let retained = frame.payload.len();
-        if !reserve_m2_inbound_bytes(&queue_budget, stream, frame.kind, retained) {
-            return false;
-        }
         if !queue_sequence_update(
             &data_tx,
             &queue_budget,
@@ -12603,12 +12613,11 @@ impl RelayActor {
             frame,
             reserved_reset,
         ) {
-            release_m2_bytes(&queue_budget, stream, retained);
             return false;
         }
-        if let Some(http) = stream.http.as_mut() {
-            http.note_terminal_sequenced(terminal, sequence, generation);
-        }
+        stream.budget_bytes += retained;
+        stream.terminal_published(generation);
+        Self::retire_terminal_fin_failure(session, stream_id);
         true
     }
 
@@ -21850,11 +21859,6 @@ impl RelayActor {
                 break 'data;
             }
             let frame_ack = held.frame().ack;
-            let reset_reason = if frame_kind == FrameKind::Reset {
-                held.frame().reset_reason().ok().flatten()
-            } else {
-                None
-            };
             let replay_before = stream
                 .sequence
                 .direction(Direction::RelayToConnector)
@@ -22077,6 +22081,13 @@ impl RelayActor {
                     .sequence
                     .direction(Direction::ConnectorToRelay)
                     .receive_terminal();
+                // A local RESET may already be waiting for a writer slot.
+                // Keep its first reason on both immediate and retried replies.
+                if matches!(peer_terminal, Some(Terminal::Reset(_)))
+                    && matches!(stream.pending_terminal, Some(Terminal::Reset(_)))
+                {
+                    peer_terminal = stream.pending_terminal;
+                }
                 if stream.http.is_some() && matches!(peer_terminal, Some(Terminal::Fin)) {
                     // An HTTP response FIN is a half-close: the upload may
                     // still be in progress, so the owner never answers it
@@ -22182,6 +22193,7 @@ impl RelayActor {
             if !invalid
                 && frame_kind == FrameKind::Reset
                 && disposition == ReceiveDisposition::Accepted
+                && let Some(Terminal::Reset(reason)) = peer_terminal
                 && !writer_frozen
                 && stream
                     .sequence
@@ -22194,7 +22206,6 @@ impl RelayActor {
                 // skipped and `peer_terminal` (the connector's RESET) routes
                 // through `queue_peer_terminal_reply`, which holds it until
                 // activation.  docs/protocol.md "Freeze each writer".
-                let reason = reset_reason.unwrap_or(4_002);
                 let send_direction = stream.sequence.direction(Direction::RelayToConnector);
                 let Some(sequence) = send_direction.last_emitted().checked_add(1) else {
                     invalid = true;
@@ -22362,7 +22373,11 @@ impl RelayActor {
             // path, and roll it back if the writer did not accept the frame.
             if reserve_m2_inbound_bytes(budget, stream, FrameKind::Reset, retained) {
                 match queue_flow_control(&data_tx, budget, bytes) {
-                    Ok(()) => stream.sequence = sequence,
+                    Ok(()) => {
+                        stream.sequence = sequence;
+                        stream.terminal_published(carrier.generation);
+                        Self::retire_terminal_fin_failure(session, received_stream_id);
+                    }
                     Err(refusal) => {
                         release_m2_bytes(budget, stream, retained);
                         if refusal == QueueRefusal::Closed
@@ -25474,7 +25489,8 @@ impl QueueRefusal {
 /// Atomically admit a single terminal or WINDOW_UPDATE without cloning the
 /// active stream's replay, reorder, ready and duplicate maps. Refusals leave
 /// the sequence and its credit untouched. The reserved slot cannot refuse
-/// after the sequence commits. DATA has separate replay accounting.
+/// after the sequence commits. The caller tracks a successful RESET's
+/// retained reason in the stream. DATA has separate replay accounting.
 fn queue_sequence_update(
     sender: &mpsc::Sender<DataOutbound>,
     budget: &QueueBudget,
@@ -25504,10 +25520,25 @@ fn queue_sequence_update(
         budget.pressure().record_data_refusal();
         return false;
     };
+    // An ordinary RESET needs its encoded bytes in the data lane. Its
+    // two-byte replay reason has separate reserved capacity. Charging the
+    // reason first would turn the final 66 or 67 free bytes into a refusal.
+    let retained = if frame.kind == FrameKind::Reset {
+        frame.payload.len()
+    } else {
+        0
+    };
+    if retained != 0 && !budget.reserve_control(retained) {
+        budget.pressure().record_data_refusal();
+        return false;
+    }
     if sequence
         .send_owned_frame(Direction::RelayToConnector, frame)
         .is_err()
     {
+        if retained != 0 {
+            budget.release(retained);
+        }
         return false;
     }
     permit.send(DataOutbound::Binary(queued));

@@ -2061,6 +2061,49 @@ async fn ordinary_reset_ack_releases_only_its_reason_and_preserves_a_receive_gap
 }
 
 #[tokio::test]
+async fn ordinary_reset_needs_only_its_encoded_bytes_in_the_data_lane() {
+    let encoded = tunnel_protocol::HEADER_LEN + size_of::<u16>();
+    for free in [0, encoded - 1, encoded, encoded + 1, encoded + 2] {
+        let mut fixture = HttpFixture::new(1).await;
+        let operation = fixture.registration(1).base.operation_id.clone();
+        let budget = fixture.actor.sessions[&fixture.key.scope()]
+            .queue_budget
+            .clone();
+        let held = budget.data_limit() - free;
+        assert!(budget.reserve_data(held));
+        assert!(
+            fixture
+                .actor
+                .reset_http_stream(&fixture.key, 1, &operation, reset_reason::ADAPTER_FAILURE,)
+                .accepted
+        );
+        if free < encoded {
+            assert!(fixture.drain_data().is_empty());
+            assert_eq!(budget.used(), held, "refusal rolls back both charges");
+            assert!(fixture.stream(1).terminal_fin_failure);
+            budget.release(held);
+            fixture.actor.retry_failed_terminals(&fixture.key);
+        } else {
+            assert_eq!(budget.used(), held + encoded + 2);
+            budget.release(held);
+        }
+        let frames = fixture.drain_data();
+        assert!(
+            matches!(frames.as_slice(), [reset] if reset.kind == FrameKind::Reset && reset.sequence == 3)
+        );
+        assert_eq!(fixture.stream(1).budget_bytes, 2);
+        assert_eq!(budget.used(), 2);
+        assert!(
+            fixture.actor.sessions[&fixture.key.scope()]
+                .terminal_fin_failure_deadline
+                .is_idle()
+        );
+        fixture.inbound(Frame::ack(EPOCH, GENERATION, 1, 3)).await;
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[tokio::test]
 async fn peer_reset_reply_retains_its_own_reason_in_addition_to_the_received_one() {
     let mut fixture = HttpFixture::new(0).await;
     let registration = fixture.admit_http(0).await;
@@ -2089,11 +2132,14 @@ async fn peer_reset_reply_retains_its_own_reason_in_addition_to_the_received_one
 async fn deferred_peer_reset_keeps_its_reserved_capacity_after_the_writer_drains() {
     use super::Terminal;
 
-    for pending in [
+    for (pending, slots) in [
         None,
         Some(Terminal::Fin),
         Some(Terminal::Reset(reset_reason::ADAPTER_FAILURE)),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|pending| [(pending, 0), (pending, 2)])
+    {
         let mut fixture = HttpFixture::new(0).await;
         let registration = fixture.admit_http(0).await;
         fixture.registrations.push(registration);
@@ -2125,6 +2171,19 @@ async fn deferred_peer_reset_keeps_its_reserved_capacity_after_the_writer_drains
             }
         };
         assert_eq!(fixture.stream(1).pending_terminal, pending);
+        let deadline = fixture.actor.sessions[&fixture.key.scope()]
+            .terminal_fin_failed_at
+            .get(&1)
+            .map(|first| *first + super::OWNER_FORGET_FAILURE_TIMEOUT);
+        assert_eq!(deadline.is_some(), pending.is_some());
+        // With exactly two slots, ACK and the immediate RESET fill the
+        // writer. The next terminal retry cannot repair a stale deadline.
+        for _ in 0..slots {
+            assert!(matches!(
+                fixture.data_rx.try_recv(),
+                Ok(DataOutbound::Close)
+            ));
+        }
         fixture
             .inbound(Frame::reset(
                 EPOCH,
@@ -2135,25 +2194,34 @@ async fn deferred_peer_reset_keeps_its_reserved_capacity_after_the_writer_drains
                 reset_reason::CANCELLED,
             ))
             .await;
-        assert!(fixture.drain_data().is_empty());
-        assert!(fixture.stream(1).terminal_fin_failure);
-        assert_eq!(
-            fixture.stream(1).pending_terminal,
-            Some(Terminal::Reset(reason))
-        );
-        assert_eq!(
-            fixture.stream(1).budget_bytes,
-            2,
-            "only the received reason"
-        );
-        assert_eq!(budget.used(), budget.data_limit() + 2);
-
-        // The first pass pays the ACK. The second retries the RESET even
-        // though the unrelated DATA charge has not moved. A third pass must
-        // not queue another terminal.
+        if slots == 0 {
+            assert!(fixture.drain_data().is_empty());
+            assert!(fixture.stream(1).terminal_fin_failure);
+            assert_eq!(
+                fixture.stream(1).pending_terminal,
+                Some(Terminal::Reset(reason))
+            );
+            assert_eq!(
+                fixture.stream(1).budget_bytes,
+                2,
+                "only the received reason"
+            );
+            assert_eq!(budget.used(), budget.data_limit() + 2);
+            // The first pass pays the ACK. The second retries the RESET.
+            fixture.maintain_http().await;
+            fixture.maintain_http().await;
+        } else {
+            assert_eq!(fixture.data_rx.capacity(), 0);
+            fixture.actor.retry_failed_terminals(&fixture.key);
+        }
+        // No second terminal or stale timeout, even at the old deadline.
         fixture.maintain_http().await;
-        fixture.maintain_http().await;
-        fixture.maintain_http().await;
+        let session = &fixture.actor.sessions[&fixture.key.scope()];
+        if let Some(deadline) = deadline {
+            assert!(!session.terminal_fin_failure_deadline.expired(deadline));
+        }
+        assert!(session.terminal_fin_failure_deadline.is_idle());
+        assert!(session.terminal_fin_failed_at.is_empty());
         let frames = fixture.drain_data();
         assert_eq!(frames.len(), 2);
         assert_eq!((frames[0].kind, frames[0].ack), (FrameKind::Ack, 1));
