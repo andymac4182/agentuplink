@@ -1029,6 +1029,85 @@ async fn pre_snapshot_confirmation_waits_and_a_fitting_write_survives() {
     assert_eq!(f.actor.aggregate_retained_bytes(), 0);
 }
 
+/// Sweep every single-byte split of the 328-byte transition from the
+/// 64 KiB floor to the full replay reserve. Include the exact admission
+/// edge for each canary size, and verify both sides of the floor.
+#[test]
+fn projected_replay_headroom_covers_every_boundary_split() {
+    let (mut actor, _, _active, _control) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+    actor.config.limits.max_queue_bytes = MIN_QUEUE;
+    actor.config.limits.grant_timeout_ms = 5_000;
+    actor.config.validate().unwrap();
+    actor.data_budget = Arc::new(QueueBudget::new(MIN_QUEUE));
+    let floor = critical_reserved_bytes(MIN_QUEUE);
+    let overhead = tunnel_protocol::HEADER_LEN + M2_FEEDBACK_BYTES;
+    let max_copy = MAX_PAYLOAD_LEN + overhead;
+    let first_limit = MIN_QUEUE - max_copy - MAX_FRAME_LEN - MAX_PAYLOAD_LEN;
+    let low = floor - overhead;
+    let mut splits = 0;
+    for prior in (first_limit - M2_MAX_CANARY_BYTES - 1)..=MAX_PAYLOAD_LEN {
+        let mut stream = super::output_progress::confirmed_stream(1);
+        let frame = Frame::data(1, 1, 1, 1, 0, vec![7; prior]);
+        stream
+            .sequence
+            .send_owned_frame(Direction::ConnectorToRelay, frame)
+            .unwrap();
+        actor.streams.insert(1, stream);
+        assert_eq!(actor.retained_without_writer(), prior);
+        assert_eq!(actor.bulk_headroom(), floor.max(prior + overhead));
+        let to_floor = low.saturating_sub(prior);
+        let to_max = MAX_PAYLOAD_LEN - prior;
+        for added in [
+            0,
+            1,
+            2,
+            to_floor.saturating_sub(1),
+            to_floor,
+            to_floor + 1,
+            to_max.saturating_sub(1),
+            to_max,
+            to_max + 1,
+            MAX_PAYLOAD_LEN,
+        ] {
+            let expected = (prior + added + overhead).clamp(floor, max_copy);
+            assert_eq!(
+                actor.bulk_headroom_after(added),
+                expected,
+                "prior={prior} added={added}"
+            );
+        }
+        for growth in [1, 2, M2_MAX_CANARY_BYTES] {
+            let fits = actor
+                .ensure_retained_capacity_leaving(
+                    MAX_PAYLOAD_LEN + growth,
+                    actor.echo_growth_reserve(),
+                )
+                .is_ok();
+            assert_eq!(
+                fits,
+                prior + growth <= first_limit,
+                "prior={prior} growth={growth}"
+            );
+            if fits {
+                // Even if the full writer copy is lost, one maximum
+                // peer replay must still fit beside the new local replay.
+                let after = prior + MAX_PAYLOAD_LEN + growth;
+                assert!(after + MAX_PAYLOAD_LEN + max_copy <= MIN_QUEUE);
+            }
+        }
+        if prior >= low {
+            let peer_len = MIN_QUEUE - max_copy - MAX_PAYLOAD_LEN - prior;
+            assert!((low..=MAX_PAYLOAD_LEN).contains(&peer_len));
+            assert_eq!(
+                actor.retained_without_writer() + MAX_PAYLOAD_LEN + peer_len + max_copy,
+                MIN_QUEUE
+            );
+            splits += 1;
+        }
+    }
+    assert_eq!(splits, overhead + 1);
+}
+
 /// The writer cannot run yet. A canary and a late adapter response
 /// each appear to fit if the ledger ignores the second peer replay.
 #[tokio::test]
@@ -1042,7 +1121,7 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
         FailureAnnounced,
         WriterClosed,
     }
-    for (operation, arrival) in [
+    let arrivals = [
         (None, Arrival::DuringReplay),
         (None, Arrival::ConfirmationFirst),
         (None, Arrival::HealthyAck),
@@ -1052,7 +1131,18 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
         (Some(FS_STREAM_OPERATION), Arrival::DuringReplay),
         (Some(HTTP_FORWARD_OPERATION), Arrival::BeforeSnapshot),
         (Some(FS_STREAM_OPERATION), Arrival::BeforeSnapshot),
-    ] {
+    ];
+    // Swapping the two payloads preserves their sum but changes the
+    // headroom a later maximum-sized response would take. Exercise both
+    // endpoints, their immediate neighbours and the symmetric split.
+    let pair = MIN_QUEUE - MAX_FRAME_LEN - M2_FEEDBACK_BYTES - MAX_PAYLOAD_LEN;
+    let low = pair - MAX_PAYLOAD_LEN;
+    let sizes = [low, low + 1, pair / 2, MAX_PAYLOAD_LEN - 1, MAX_PAYLOAD_LEN];
+    for (operation, arrival, outbound_len) in arrivals
+        .into_iter()
+        .flat_map(|(operation, arrival)| sizes.map(|len| (operation, arrival, len)))
+    {
+        let peer_len = pair - outbound_len;
         let early = matches!(arrival, Arrival::BeforeSnapshot);
         let failure_first = matches!(arrival, Arrival::FailureAnnounced | Arrival::WriterClosed);
         let crossing =
@@ -1096,7 +1186,7 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
             actor.streams.insert(id, stream);
             peers.push(StreamState::new(id, MIN_QUEUE as u64).unwrap());
         }
-        let outbound = record(&vec![1; MAX_PAYLOAD_LEN - M2_RECORD_HEADER_BYTES]);
+        let outbound = record(&vec![1; outbound_len - M2_RECORD_HEADER_BYTES]);
         actor
             .emit_or_defer(PendingOutput {
                 stream_id: 1,
@@ -1115,7 +1205,7 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
             last,
             1,
             0,
-            record(&vec![3; 65_208 - M2_RECORD_HEADER_BYTES]),
+            record(&vec![3; peer_len - M2_RECORD_HEADER_BYTES]),
         );
         peers[1].send_frame(input, &first).unwrap();
         peers[last as usize - 1].send_frame(input, &second).unwrap();
@@ -1160,7 +1250,10 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
             );
             assert!(actor.pending_outputs.is_empty());
             assert_eq!(actor.pending_echo_growth, Some(1));
-            assert_eq!(actor.retained_without_writer(), 2 * MAX_PAYLOAD_LEN);
+            assert_eq!(
+                actor.retained_without_writer(),
+                outbound_len + MAX_PAYLOAD_LEN
+            );
             assert_eq!(actor.streams[&2].pending_bytes, MAX_PAYLOAD_LEN);
             if matches!(arrival, Arrival::HealthyAck) {
                 // A healthy carrier needs only the older ACK. No extra
@@ -1233,7 +1326,7 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
                     .iter_mut()
                     .all(|rx| matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)))
             );
-            assert_eq!(f.actor.retained_without_writer(), MAX_PAYLOAD_LEN + 1024);
+            assert_eq!(f.actor.retained_without_writer(), outbound_len + 1024);
         }
         let messages = f
             .exchange_messages(ResumeStage::Snapshot, &peers, &[])
@@ -1241,7 +1334,7 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
         let replies = resumed_messages(&messages, ResumeStage::Snapshot);
         assert_eq!(replies.len(), 2);
         if early {
-            assert_eq!(f.actor.retained_without_writer(), MAX_PAYLOAD_LEN);
+            assert_eq!(f.actor.retained_without_writer(), outbound_len);
             for mut rx in waiting {
                 assert_eq!(rx.try_recv(), Ok(false));
             }
@@ -1266,7 +1359,11 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
         assert_eq!(pending(&f.actor), Some((1, 1)));
         assert_eq!(
             f.actor.missing_peer_replay_bytes(),
-            if crossing { 65_208 } else { 130_744 }
+            if crossing {
+                peer_len
+            } else {
+                MAX_PAYLOAD_LEN + peer_len
+            }
         );
         // An identical repeat must not spend the reservation twice.
         for _ in 0..2 {
@@ -1274,8 +1371,11 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
                 .handle_frame(f.successor.clone(), first.clone())
                 .await
                 .unwrap();
-            assert_eq!(f.actor.retained_without_writer(), 131_072);
-            assert_eq!(f.actor.missing_peer_replay_bytes(), 65_208);
+            assert_eq!(
+                f.actor.retained_without_writer(),
+                outbound_len + MAX_PAYLOAD_LEN
+            );
+            assert_eq!(f.actor.missing_peer_replay_bytes(), peer_len);
             assert_eq!(f.actor.streams[&2].pending_bytes, MAX_PAYLOAD_LEN);
             assert_eq!(f.actor.pending_echo_growth, Some(1));
             assert_eq!(
@@ -1283,8 +1383,17 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
                 WriterWait::Idle
             );
         }
-        assert!(f.actor.ensure_bulk_retained_capacity(0).is_ok());
-        assert!(f.actor.ensure_bulk_retained_capacity(1).is_err());
+        // A smaller immutable replay leaves exactly this much space
+        // for plain bytes. A canary can create a larger replay, so its
+        // preflight must evaluate the projected reserve instead.
+        let unused = MAX_PAYLOAD_LEN - outbound_len;
+        assert!(f.actor.ensure_bulk_retained_capacity(unused).is_ok());
+        assert!(f.actor.ensure_bulk_retained_capacity(unused + 1).is_err());
+        assert!(
+            f.actor
+                .ensure_retained_capacity_leaving(1, f.actor.echo_growth_reserve())
+                .is_err()
+        );
         if operation.is_some() && !early {
             refuse_frozen_adapter_write(&mut f).await;
         }
@@ -1293,7 +1402,7 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
             .await
             .expect("reserved peer replay fits");
         assert_eq!(f.actor.missing_peer_replay_bytes(), 0);
-        assert_eq!(f.actor.retained_without_writer(), 196_280);
+        assert_eq!(f.actor.retained_without_writer(), pair + MAX_PAYLOAD_LEN);
         assert_eq!(f.actor.streams[&2].pending_bytes, MAX_PAYLOAD_LEN);
         assert!(writer.is_empty());
         drop(held);

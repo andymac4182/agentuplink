@@ -3923,11 +3923,23 @@ impl M2Actor {
     /// its encoded copy before admitting new bulk bytes. Deferred output
     /// can still be framed to fit when it first leaves the FIFO.
     fn bulk_headroom(&self) -> usize {
+        self.bulk_headroom_after(0)
+    }
+
+    /// A new DATA prefix becomes immutable at sequencing. Check the
+    /// resulting replay size before admitting its writer copy. Replaying
+    /// an existing frame never increases this total.
+    fn bulk_headroom_after(&self, additional_replay: usize) -> usize {
         let reserved = critical_reserved_bytes(self.config.limits.max_queue_bytes);
         if reserved >= MAX_FRAME_LEN + M2_FEEDBACK_BYTES {
             return reserved;
         }
-        let payload = self.streams.totals().replay_bytes.min(MAX_PAYLOAD_LEN);
+        let payload = self
+            .streams
+            .totals()
+            .replay_bytes
+            .saturating_add(additional_replay)
+            .min(MAX_PAYLOAD_LEN);
         if payload == 0 {
             reserved
         } else {
@@ -3992,8 +4004,8 @@ impl M2Actor {
     /// New permanent growth (including adapter parking or canary
     /// expansion) must leave room for both sides of a pending replay.
     /// Incoming replay itself consumes the reservation in inbound_frame_fits.
-    fn fresh_bulk_reserve(&self) -> usize {
-        self.bulk_headroom()
+    fn fresh_bulk_reserve(&self, additional_replay: usize) -> usize {
+        self.bulk_headroom_after(additional_replay)
             .saturating_add(self.missing_peer_replay_bytes())
     }
 
@@ -4013,15 +4025,22 @@ impl M2Actor {
             |recovery| recovery.replay.is_none(),
         ) {
             self.config.limits.max_queue_bytes
-        } else if self.recovery.is_none() && self.streams.totals().replay_bytes > 0 {
-            // Confirmation can win the turn immediately BEFORE a writer
-            // failure. While an older ACK is outstanding, its replay copy
-            // owns the reserve. Require ordinary room for the first encoded
-            // echo frame as well, or keep the original input untouched.
-            // The same threshold drives retries on writer release and ACK.
-            self.bulk_headroom().saturating_add(MAX_FRAME_LEN)
+        } else if self.streams.totals().replay_bytes > 0 {
+            // Confirmation can win the turn immediately before a loss.
+            // The prepared batch may emit a full DATA frame, raising the
+            // replay reserve even if the older frame was slightly smaller.
+            // Leave that projected reserve plus the first writer copy
+            // (or the known peer debt while frozen). Use this threshold
+            // for the initial check and for every writer or ACK retry.
+            let projected = self.bulk_headroom_after(MAX_PAYLOAD_LEN);
+            let needed = if self.recovery.is_some() {
+                self.missing_peer_replay_bytes()
+            } else {
+                MAX_FRAME_LEN
+            };
+            projected.saturating_add(needed)
         } else {
-            self.fresh_bulk_reserve()
+            self.fresh_bulk_reserve(0)
         }
     }
 
@@ -4060,7 +4079,7 @@ impl M2Actor {
         self.ensure_retained_capacity_leaving(
             additional,
             if preserve_critical_bytes {
-                self.fresh_bulk_reserve()
+                self.fresh_bulk_reserve(0)
             } else {
                 0
             },
@@ -4073,7 +4092,13 @@ impl M2Actor {
     /// After activation the deferred FIFO has the same dependency once
     /// there is no outstanding replay that a peer ACK could release.
     /// A deferred write must still fit the normal bulk limit on its own.
-    fn ensure_retained_data_copy(&self, charge: usize, replay: bool) -> Result<(), ClientError> {
+    fn ensure_retained_data_copy(
+        &self,
+        encoded: usize,
+        new_payload: Option<usize>,
+    ) -> Result<(), ClientError> {
+        let replay = new_payload.is_none();
+        let charge = encoded.saturating_add(new_payload.unwrap_or(0));
         let limit = self.config.limits.max_queue_bytes;
         let drainable = charge <= limit.saturating_sub(critical_reserved_bytes(limit))
             && self.streams.totals().replay_bytes == 0;
@@ -4086,12 +4111,12 @@ impl M2Actor {
                 M2_FEEDBACK_BYTES
             };
             self.ensure_retained_capacity_leaving(charge, feedback)
-        } else if replay {
+        } else if let Some(payload) = new_payload {
+            self.ensure_retained_capacity_leaving(charge, self.fresh_bulk_reserve(payload))
+        } else {
             // A copy is transient. The candidate writer checks its actual
             // occupancy against missing peer DATA at reservation time.
             self.ensure_retained_capacity_leaving(charge, self.bulk_headroom())
-        } else {
-            self.ensure_bulk_retained_capacity(charge)
         }
     }
 
@@ -10595,10 +10620,12 @@ impl M2Actor {
         if output.kind == FrameKind::Reset {
             self.ensure_reset_replay_capacity(payload_len)?;
         }
-        if deferred_prefix.is_some() && !critical {
-            self.ensure_retained_data_copy(charge, false)?;
+        if critical {
+            self.ensure_retained_capacity_with_reserve(charge, false)?;
+        } else if deferred_prefix.is_some() {
+            self.ensure_retained_data_copy(bytes_len, Some(payload_len))?;
         } else {
-            self.ensure_retained_capacity_with_reserve(charge, !critical)?;
+            self.ensure_retained_capacity_leaving(charge, self.fresh_bulk_reserve(payload_len))?;
         }
         let (permit, budget) = self.reserve_carrier_frame(&key, bytes_len, !critical)?;
         // Even an unexpected encoding or sequence error releases the charge.
@@ -12072,7 +12099,7 @@ impl M2Actor {
                     break;
                 }
                 let room = if bulk {
-                    self.ensure_retained_data_copy(frame.encoded_len(), true)
+                    self.ensure_retained_data_copy(frame.encoded_len(), None)
                 } else {
                     self.ensure_retained_capacity_with_reserve(frame.encoded_len(), false)
                 };
