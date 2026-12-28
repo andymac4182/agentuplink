@@ -38,7 +38,7 @@ another reset or reuse. Merely constructing and dropping an unpolled ask
 leaves the previous ticket in place. A cloned handle can still refer to an
 older ticket. Classification covers the last polled ask, including when an
 operation issues multiple commands. The lane's error policy and the
-[script fallback](../../../crates/tunnel-catalog/src/redis/lane.rs#L1821)
+[script fallback](../../../crates/tunnel-catalog/src/redis/lane.rs#L1814)
 are outside the proof.
 
 ## Reproducible limits
@@ -180,16 +180,20 @@ six choices per entry. The choices are a small single, an empty pipeline,
 an oversized single, equality at deadline, a closed receiver and a prior
 cancellation.
 
-Three other Rust traces put a live command at position 256 or 257 after
-a cycle of closed, deadline-equal and withdrawn followers. Tags 0 and 1
-identify the head and the final live command. Each inner list records one
-gather, including an empty round.
+Four longer Rust traces put a live command at position 256 or 257 after
+a cycle of closed, deadline-equal and withdrawn followers. Each inner
+list starts with the number consumed, followed by the winning tags.
+Tag 0 is the head and tag 1 is the final live command. For example,
+`[256]` means that all 256 candidates were refused. The test measures
+consumption from the queue before and after each gather. These small
+singles always fit, so a deferral would fail the test.
 
 | Head | Refused followers | Bounded scan | Earlier scans |
 | --- | ---: | --- | --- |
-| Live | 254 | `[[0, 1]]` | `[[0, 1]]` |
-| Live | 255 | `[[0], [1]]` | `[[0, 1]]` |
-| Closed | 255 | `[[], [1]]` | `[[1]]` |
+| Live | 254 | `[[256, 0, 1]]` | `[[256, 0, 1]]` |
+| Live | 255 | `[[256, 0], [1, 1]]` | `[[257, 0, 1]]` |
+| Closed | 254 | `[[256, 1]]` | `[[256, 1]]` |
+| Closed | 255 | `[[256], [1, 1]]` | `[[257, 1]]` |
 
 Lean compares the recorded boundaries with its own selection function,
 using a budget of 256 for the integrated driver and the available queue
@@ -332,19 +336,27 @@ deployment is part of this check.
 ### Bounded scan integration
 
 The integration combines the batcher at `629b89f4` with the adapter
-checks at `2da5bf7f`. The scan comparison has three negative Rust controls.
-They stop a turn one item early, let one extra item through, or make its
-budget depend on accepted work. The Lean controls include preserving the
-scan budget on refusal and admitting a 257th item. These checks complement
+checks at `2da5bf7f`. The scan comparison has four negative Rust controls.
+They stop a turn one item early, charge a refused head twice, let one extra
+item through, or make the budget depend on accepted work. Lean controls
+include preserving the scan budget on refusal, admitting a 257th item and
+reducing the budget only for a closed head. These checks complement
 the production refill test, which exercises the real Tokio channel.
 
 The checkout pin is SHA-256
 `a13e2b1b849fd8c047f329cdf118bd61837212dfc6d9041c6cdeab4ede1a0279`.
-The source audit passed on all three inputs, including 52 synthetic report
+The `4fe466bd` source audit passed on all three inputs, including 52 synthetic report
 checks per input. As separate negative checks, the default refused both
 historical snapshots and a changed byte string. The audit rejected each
 missing or duplicate declaration of `QUEUE`, initial scan count, loop guard
 and counter increment. No solver execution follows from this inventory.
+
+Review of `4fe466bd` found that a custom `assert!` omitted the diagnostic
+prefix required by the Rust controls. The scan check now uses `assert_eq!`,
+and the source audit requires that form for each named Rust control. Review
+also showed that recording only winners could conceal the difference
+between consuming 256 then 1 and consuming 255 then 2 on a closed head.
+The four traces above now check consumption as well as winners.
 
 The combined rerun awaits the shared build slot. The earlier runs below
 cover different production and proof sources.

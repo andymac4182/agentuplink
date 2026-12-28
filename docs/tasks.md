@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T14:20:09+10:00
+Last updated: 2026-12-28T14:28:47+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5914,3 +5914,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T13:29:00+10:00 | AU-CATALOG-PROOF-01 | integration | The gather at `629b89f4` uses `QUEUE`, beyond the previous extraction boundary. Include the production limit and model the scan budget separately from the 64 accepted commands. Compare three mixed-refusal traces with Lean in addition to the 216 short queues. Build and solver checks pending. |
 | 2026-12-28T13:55:03+10:00 | T3C-72 | evidence correction | The verified row cited a sibling branch. It now cites `9dd7940a` in the history of main. Git confirmed the contract files have the same blob on both branches. The original verification date and scope are unchanged. |
 | 2026-12-28T14:20:09+10:00 | AU-CATALOG-PROOF-01 | source checks | The integrated verifier pins the complete `629b89f4` batcher. All three source audits passed with 52 synthetic reports each. The default refused historical bytes. The [new comparison](../formal/redis/catalog/README.md#bounded-scan-integration) still awaits execution with the production tests and solver controls. |
+| 2026-12-28T14:28:47+10:00 | AU-CATALOG-PROOF-01 | review correction | Review of `4fe466bd` found that a custom assertion omitted the diagnostic expected by the negative runner and that a closed head charged twice could escape detection. Use an equality assertion, compare the number consumed in four scan traces, and exercise the double charge explicitly. Clarified when a deadline is sampled in the [lane](../crates/tunnel-catalog/src/redis/lane.rs#L1571). Execution pending. |
