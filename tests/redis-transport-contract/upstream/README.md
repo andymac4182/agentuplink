@@ -15,6 +15,11 @@ tree delta. Both manifests and notices are unchanged.
 The [source record](../../../docs/sources.md#redis-client-test-reference-2026-12-27)
 includes the manifest and both notice checksums.
 
+**Verification hold.** The last complete run was at `5513f5d9`. Run
+only static inventory checks and focused offline tests on this branch
+until the companion fixture changes are combined. The live commands
+below include ignored tests that require that integration.
+
 ## Reproduce the source inventory
 
 From the Agent Uplink root with Python 3.10+ and Git, use a new scratch
@@ -172,6 +177,10 @@ The local clients follow the [RESP integer grammar](https://redis.io/docs/latest
 They accept signed decimal digits, including leading zeroes. They reject
 whitespace even though the upstream fallback trims it. A malformed frame
 after dispatch is an unknown outcome and the connection is retired.
+The separate local check `wire::incomplete_at_cap` keeps the peer open
+after 21 bytes and verifies immediate failure if a value is unfinished.
+A complete integer of exactly that size succeeds. This limit check adds
+no source credit.
 
 Null bulks and null arrays remain different values. The [upstream
 parser](https://github.com/redis-rs/redis-rs/blob/beae89b8cf8880bb69520421cdba8a68344efda3/redis/src/parser.rs#L163)

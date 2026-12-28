@@ -310,8 +310,13 @@ impl Scanner {
                 }
             }
         }
+        // A complete value may consume the last byte via whole(). Here at
+        // least one more byte is required, even if the peer stays silent.
+        if at >= self.bytes {
+            return Err(Violation::Limit);
+        }
         self.state = state;
-        self.bytes = self.bytes.checked_sub(at).ok_or(Violation::Limit)?;
+        self.bytes -= at;
         Ok(Scan::More)
     }
 
@@ -799,6 +804,25 @@ mod tests {
                 "{:?}",
                 String::from_utf8_lossy(wire)
             );
+        }
+    }
+
+    #[test]
+    fn incomplete_value_cannot_wait_after_using_the_last_byte() {
+        for prefix in [
+            &b":00000000000000000000"[..],
+            b"$3\r\nabc\r",
+            b"*2\r\n:3\r\n:4\r",
+            b"+done\r",
+        ] {
+            for split in 0..prefix.len() {
+                let mut scanner = Scanner::new(ReplyLimits {
+                    bytes: prefix.len(),
+                    ..ReplyLimits::default()
+                });
+                assert_eq!(scanner.scan(&prefix[..split]), Ok(Scan::More));
+                assert_eq!(scanner.scan(&prefix[split..]), Err(Violation::Limit));
+            }
         }
     }
 

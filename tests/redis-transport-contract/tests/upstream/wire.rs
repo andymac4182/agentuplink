@@ -598,37 +598,80 @@ async fn incomplete_bulk_at_eof() {
     }
 }
 
+fn limited(io: DuplexStream, limit: usize) -> Lane {
+    #[cfg(feature = "transport")]
+    return Lane(transport::share_verified(
+        io,
+        transport::SharedConfig {
+            reply: transport::ReplyLimits {
+                bytes: limit,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ));
+    #[cfg(not(feature = "transport"))]
+    fixture::Session::with_config(
+        io,
+        fixture::Config {
+            limits: fixture::wire::Limits {
+                frame: limit,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .into_lane()
+    .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn incomplete_at_cap() {
+    let (io, mut peer) = duplex(128);
+    let lane = limited(io, 21);
+    // All 21 bytes fit when they include the terminator.
+    let exact = format!(":{}1\r\n", "0".repeat(17));
+    assert_eq!(exact.len(), 21);
+    assert_eq!(
+        frame(&lane, &mut peer, exact.as_bytes(), &[21]).await,
+        Ok(Int(1))
+    );
+
+    // Keep the stream open. There is no room left for the CRLF.
+    let prefix = format!(":{}", "0".repeat(20));
+    assert_eq!(prefix.len(), 21);
+    let start = Instant::now();
+    #[cfg(feature = "transport")]
+    let query = lane.0.run(transport::Request::new("PING"), end());
+    #[cfg(not(feature = "transport"))]
+    let query = command(&lane, "PING");
+    let (result, ()) = tokio::join!(query, async {
+        receive(&mut peer, PING).await;
+        peer.write_all(prefix.as_bytes()).await.unwrap();
+    });
+    assert_eq!(start.elapsed(), Duration::ZERO, "waited for a timer");
+    #[cfg(feature = "transport")]
+    {
+        let failure = result.unwrap_err();
+        assert_eq!(failure.sent(), transport::Sent::Unknown);
+        assert!(matches!(
+            failure.kind(),
+            transport::Kind::Protocol(transport::Violation::Limit)
+        ));
+    }
+    #[cfg(not(feature = "transport"))]
+    assert_eq!(result, Err(Error::OutcomeUnknown));
+    assert_eq!(command(&lane, "PING").await, Err(Error::NotDispatched));
+}
+
 #[tokio::test(start_paused = true)]
 async fn padded_integer_budget() {
     let wire = format!("*2\r\n:+{}42\r\n:5\r\n", "0".repeat(160)).into_bytes();
     for limit in [wire.len(), wire.len() - 1] {
         for split in [0, 1, 6, 31, 163, wire.len() - 2] {
             let (io, mut peer) = duplex(512);
-            #[cfg(feature = "transport")]
-            let lane = Lane(transport::share_verified(
-                io,
-                transport::SharedConfig {
-                    reply: transport::ReplyLimits {
-                        bytes: limit,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            ));
-            #[cfg(not(feature = "transport"))]
-            let lane = fixture::Session::with_config(
-                io,
-                fixture::Config {
-                    limits: fixture::wire::Limits {
-                        frame: limit,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            )
-            .unwrap()
-            .into_lane()
-            .unwrap();
+            let lane = limited(io, limit);
             let result = frame(&lane, &mut peer, &wire, &[split, wire.len()]).await;
             if limit == wire.len() {
                 assert_eq!(result, Ok(Array(vec![Int(42), Int(5)])));

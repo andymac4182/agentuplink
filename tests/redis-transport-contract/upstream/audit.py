@@ -13,11 +13,11 @@ from tempfile import TemporaryDirectory
 from inventory import HERE, PIN, SOURCE_COLUMNS, SUPPLEMENT, TREES, collect_files, report, require, sources
 
 MANIFEST = HERE.parent / "Cargo.toml"
-# These commands have no matching upstream assertion. Require their
-# additional checks on each client without attaching them to source rows.
+# These local checks have no matching upstream assertion. Require them
+# on each client without attaching them to source rows.
 LOCAL_ONLY = {
     "commands::set_removal", "commands::sorted_counts_and_removal", "commands::milliseconds",
-    "commands::server_time", "commands::leased_wait",
+    "commands::server_time", "commands::leased_wait", "wire::incomplete_at_cap",
 }
 PROBES = {
     "request_cut": range(29), "failed_flush": [29], "reply_cut": range(6),
