@@ -136,12 +136,14 @@ impl<'a> Events<'a> {
             "authority state operation failed",
         )?;
         require(!forced, "authority required a forced kill")?;
-        let refusals = self.run_refused + self.conflict;
+        // A failed publisher worker also emits CONFLICT. It cannot identify
+        // a Redis run change, even when the process exits with status one.
+        require(self.conflict == 0, "authority publication conflict")?;
         match expected {
             Expected::ChangedRun => require(
                 matches!(action, Action::AlreadyExited(_) | Action::AwaitRefusal)
                     && code == Some(1)
-                    && refusals == 1
+                    && self.run_refused == 1
                     && self.other_error == 0,
                 "authority did not exit with the expected changed-run refusal",
             ),
@@ -155,7 +157,7 @@ impl<'a> Events<'a> {
                     "authority exited before the stop request",
                 )?;
                 require(
-                    code == Some(0) && refusals == 0 && self.other_error == 0,
+                    code == Some(0) && self.run_refused == 0 && self.other_error == 0,
                     "authority did not stop cleanly after the request",
                 )
             }
@@ -204,30 +206,32 @@ mod tests {
 
     #[test]
     fn only_a_single_exact_refusal_with_exit_one_is_a_run_fence() {
-        for refusal in [RUN_REFUSAL, CONFLICT] {
-            let events = Events::read(refusal);
-            let exited = AlreadyExited(ExitStatus::from_raw(1 << 8));
-            events.check(ChangedRun, exited, Some(1), false).unwrap();
+        let events = Events::read(RUN_REFUSAL);
+        let exited = AlreadyExited(ExitStatus::from_raw(1 << 8));
+        events.check(ChangedRun, exited, Some(1), false).unwrap();
+        events
+            .check(ChangedRun, AwaitRefusal, Some(1), false)
+            .unwrap();
+        assert!(
             events
-                .check(ChangedRun, AwaitRefusal, Some(1), false)
-                .unwrap();
-            assert!(
-                events
-                    .check(ChangedRun, InterruptSent, Some(1), false)
-                    .is_err()
-            );
-            for code in [Some(0), Some(2), None] {
-                assert!(events.check(ChangedRun, exited, code, false).is_err());
-            }
-            assert!(events.check(ChangedRun, exited, Some(1), true).is_err());
-            for bad in [
-                format!("prefix {refusal}"),
-                format!("{refusal}\n{refusal}"),
-                format!("{refusal}\ntunnel-authority: publisher task failed"),
-            ] {
+                .check(ChangedRun, InterruptSent, Some(1), false)
+                .is_err()
+        );
+        for code in [Some(0), Some(2), None] {
+            assert!(events.check(ChangedRun, exited, code, false).is_err());
+        }
+        assert!(events.check(ChangedRun, exited, Some(1), true).is_err());
+        for bad in [
+            format!("prefix {RUN_REFUSAL}"),
+            format!("{RUN_REFUSAL}\n{RUN_REFUSAL}"),
+            format!("{RUN_REFUSAL}\ntunnel-authority: publisher task failed"),
+            CONFLICT.to_owned(),
+            format!("{RUN_REFUSAL}\n{CONFLICT}"),
+        ] {
+            for action in [exited, AwaitRefusal] {
                 assert!(
                     Events::read(&bad)
-                        .check(ChangedRun, exited, Some(1), false)
+                        .check(ChangedRun, action, Some(1), false)
                         .is_err()
                 );
             }

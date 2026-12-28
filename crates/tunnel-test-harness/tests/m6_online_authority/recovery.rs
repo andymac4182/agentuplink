@@ -643,6 +643,15 @@ pub(super) struct Revocations {
     token: String,
 }
 
+pub(super) fn relay_refused_identity(error: &tunnel_exit_node::ClientError) -> bool {
+    matches!(
+        error,
+        tunnel_exit_node::ClientError::Credential(
+            tunnel_exit_node::credentials::CredentialError::RelayRefusedIdentity
+        )
+    )
+}
+
 impl Revocations {
     pub(super) fn new(fixture: &Fixture) -> GateResult<Self> {
         let device = fixture
@@ -706,22 +715,8 @@ impl Revocations {
         })
     }
 
-    /// The revoked device gets no session, whatever the reason.
-    pub(super) async fn credential_probe_fails(&self) -> GateResult {
-        let probed = timeout(
-            PROCESS_BOUND,
-            connect(ConnectOptions::new(self.config.clone())),
-        )
-        .await;
-        let Ok(Ok(mut handle)) = probed else {
-            return Ok(());
-        };
-        let ready = timeout(PROCESS_BOUND, handle.wait_ready()).await;
-        let _ = timeout(PROCESS_BOUND, handle.stop()).await;
-        require(
-            !ready.is_ok_and(|result| result.is_ok()),
-            "a revoked device got a session",
-        )
+    pub(super) fn device_config(&self) -> ConnectConfig {
+        self.config.clone()
     }
 
     pub(super) async fn credential_probe(&self, denied: bool) -> GateResult {
@@ -732,18 +727,30 @@ impl Revocations {
         .await
         .map_err(|_| "credential probe deadline")?;
         match connected {
-            Err(tunnel_exit_node::ClientError::Credential(_)) if denied => Ok(()),
+            Err(error) if denied && relay_refused_identity(&error) => Ok(()),
             Err(_) => Err("credential probe did not reach required authenticated outcome"),
             Ok(mut handle) => {
-                let ready = timeout(PROCESS_BOUND, handle.wait_ready()).await;
-                timeout(PROCESS_BOUND, handle.stop())
+                let ready = if denied {
+                    Err("revoked credential established a session")
+                } else {
+                    timeout(PROCESS_BOUND, handle.wait_ready())
+                        .await
+                        .map_err(|_| "credential probe readiness deadline")
+                        .and_then(|result| {
+                            result.map(|_| ()).map_err(|_| "credential probe readiness")
+                        })
+                };
+                let cleanup = timeout(PROCESS_BOUND, handle.stop())
                     .await
-                    .map_err(|_| "credential probe stop deadline")?
-                    .map_err(|_| "credential probe stop")?;
-                require(
-                    !denied && ready.is_ok_and(|result| result.is_ok()),
-                    "revoked credential established or valid credential failed",
-                )
+                    .map_err(|_| "credential probe stop deadline")
+                    .and_then(|result| result.map_err(|_| "credential probe stop"));
+                if ready.is_err() || cleanup.is_err() {
+                    eprintln!(
+                        "credential probe: accepted=true ready={ready:?} cleanup={cleanup:?}"
+                    );
+                }
+                cleanup?;
+                ready
             }
         }
     }

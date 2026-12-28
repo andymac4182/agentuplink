@@ -7,8 +7,10 @@
 
 use super::*;
 use restart_checks::{
-    Event, SAMPLE_INTERVAL, SplitReply, SplitRounds, observe_pair, staged_checkpoint_progress,
+    DeviceEvidence, Event, RefusalWatch, SAMPLE_INTERVAL, SplitRounds, observe_pair,
+    staged_checkpoint_progress,
 };
+use restart_device::{DeviceProbe, ready_session, stop_second};
 use std::process::{Child, Command, Stdio};
 
 const ALLOW_RESTART: &str = "--allow-group-redis-restart";
@@ -386,14 +388,28 @@ impl Group {
             .map_err(|_| "read the Redis run and staged transition")
     }
 
-    /// One call, by a device that joins again if it has to: the connector
-    /// library ends with its session.
-    async fn is_answered(&mut self, phase: &'static str) -> bool {
-        if self.fixture.canary(phase).await.is_ok() {
-            return true;
-        }
-        let _ = self.fixture.stop_device().await;
-        self.fixture.connect_device().await.is_ok() && self.fixture.canary(phase).await.is_ok()
+    async fn probe(&self, relay: usize, phase: &'static str) -> GateResult<CanaryReply> {
+        self.fixture
+            .exchange_at(
+                relay,
+                phase,
+                &self.fixture.consumer_token,
+                CanaryReply::parse,
+            )
+            .await
+    }
+
+    /// Redis loss can end the original session before the test requests a
+    /// stop. Join it and distinguish the relay's exact close from a failed
+    /// shutdown. This exception never applies to a new session under test.
+    async fn retire_original_device(&mut self) -> GateResult {
+        let Some(handle) = self.fixture.connector.take() else {
+            return Ok(());
+        };
+        let result = timeout(PROCESS_BOUND, handle.stop())
+            .await
+            .map_err(|_| "pre-restart device stop deadline")?;
+        restart_checks::original_device_stopped(result, &handle.readiness().borrow())
     }
 
     async fn serves_within(
@@ -402,25 +418,46 @@ impl Group {
         bound: Duration,
     ) -> GateResult<Duration> {
         let started = Instant::now();
+        let mut original = true;
         loop {
-            if self.is_answered(phase).await {
-                return Ok(started.elapsed());
+            if self.probe(0, phase).await?.served()? {
+                break;
+            }
+            if original {
+                self.retire_original_device().await?;
+                original = false;
+            } else {
+                self.fixture.stop_device().await?;
+            }
+            self.fixture.connector = ready_session(self.fixture.client_config.clone()).await?;
+            if self.fixture.connector.is_some() && self.probe(0, phase).await?.served()? {
+                break;
             }
             require(started.elapsed() < bound, "the group did not serve again")?;
             sleep(Duration::from_millis(200)).await;
         }
+        let elapsed = started.elapsed();
+        require(elapsed < bound, "group served after the deadline")?;
+        Ok(elapsed)
     }
 
-    async fn stays_out(&mut self, phase: &'static str, watched: Duration) -> GateResult {
+    async fn stays_out(
+        &mut self,
+        admin: &mut redis::aio::MultiplexedConnection,
+        phase: &'static str,
+        watched: Duration,
+    ) -> GateResult {
         let started = Instant::now();
+        let device =
+            DeviceProbe::start(&self.fixture, admin, self.fixture.client_config.clone()).await?;
+        let mut watch = RefusalWatch::default();
         while started.elapsed() < watched {
-            require(
-                !self.is_answered(phase).await,
-                "a call was answered without the operator's word",
-            )?;
+            watch.canary(self.probe(0, phase).await?)?;
+            self.retire_original_device().await?;
+            watch.device(device.check(admin).await?, started.elapsed() < watched)?;
             sleep(Duration::from_millis(500)).await;
         }
-        Ok(())
+        device.finish(admin, phase, watch).await
     }
 
     async fn all_unready(&self) -> GateResult {
@@ -539,7 +576,9 @@ scenario!(
         let mut admin = group.redis.start().await?;
         group.bring_back(&mut admin).await?;
         let pending = group.confirmed_but_pending(&mut admin, &old).await?;
-        group.stays_out("default-stays-pinned", WATCHED).await?;
+        group
+            .stays_out(&mut admin, "default-stays-pinned", WATCHED)
+            .await?;
         group.all_unready().await?;
         require(
             group.transition(&mut admin).await? == pending,
@@ -560,7 +599,11 @@ scenario!(
             "stage with the alternate transport",
         )?;
         group
-            .stays_out("authorization-no-approval", Duration::from_secs(5))
+            .stays_out(
+                &mut admin,
+                "authorization-no-approval",
+                Duration::from_secs(5),
+            )
             .await?;
         group.all_unready().await?;
         group.bring_back(&mut admin).await?;
@@ -615,7 +658,7 @@ impl Group {
                 "a second restart overwrote a pending transition",
             )?;
         }
-        self.stays_out("interrupted-again", Duration::from_secs(5))
+        self.stays_out(&mut again, "interrupted-again", Duration::from_secs(5))
             .await?;
         self.all_unready().await
     }
@@ -643,7 +686,7 @@ scenario!(a_group_is_out_until_both_commands_are_given, |group| {
     let next = redis_run(&mut admin).await?;
     // The device is held for a moment; calls end no later than that.
     sleep(Duration::from_secs(4)).await;
-    group.stays_out("no-command", WATCHED).await?;
+    group.stays_out(&mut admin, "no-command", WATCHED).await?;
     group.authority_ends().await?;
 
     // Each declaration alone is refused, and nothing moves.
@@ -672,7 +715,7 @@ scenario!(a_group_is_out_until_both_commands_are_given, |group| {
         )?;
     }
     group
-        .stays_out("refused-commands", Duration::from_secs(2))
+        .stays_out(&mut admin, "refused-commands", Duration::from_secs(2))
         .await?;
 
     let asked = Instant::now();
@@ -744,7 +787,7 @@ scenario!(
         // that any relay still fetched one while the transition was pending.
         let staged = group.fixture.publication(Some(&before))?;
         group
-            .stays_out("relay-command-only", Duration::from_secs(8))
+            .stays_out(&mut admin, "relay-command-only", Duration::from_secs(8))
             .await?;
         group.all_unready().await?;
         // The relay saves the verified checkpoint before its Redis read.
@@ -809,7 +852,7 @@ scenario!(
         group.redis.kill();
         let mut admin = group.redis.start().await?;
         group
-            .stays_out("second-restart", Duration::from_secs(4))
+            .stays_out(&mut admin, "second-restart", Duration::from_secs(4))
             .await?;
         group.bring_back(&mut admin).await?;
         group
@@ -868,7 +911,7 @@ scenario!(
             "the pending command omitted the cold-start decision",
         )?;
         group
-            .stays_out("missed-commit", Duration::from_secs(5))
+            .stays_out(&mut admin, "missed-commit", Duration::from_secs(5))
             .await?;
         group.all_unready().await?;
         require(
@@ -927,7 +970,9 @@ scenario!(a_single_relay_rebind_cannot_move_a_serving_group, |group| {
     group.fixture.redis_run = next;
     group.fixture.start_authority().await?;
     group.wait_for_fresh_publication().await?;
-    group.stays_out("single-relay-rebind", WATCHED).await?;
+    group
+        .stays_out(&mut admin, "single-relay-rebind", WATCHED)
+        .await?;
     group.all_unready().await
 });
 
@@ -974,11 +1019,19 @@ scenario!(
         group.authority_ends().await?;
         group.bring_back(&mut admin).await?;
         let pending = group.confirmed_but_pending(&mut admin, &old_run).await?;
-        group.stays_out("older-copy", WATCHED).await?;
+        group.stays_out(&mut admin, "older-copy", WATCHED).await?;
         // A refusal at the former owner alone leaves two other possible
         // entry points. Check the relays that were idle at revocation too.
         group.all_unready().await?;
-        revoked.credential_probe_fails().await?;
+        let device =
+            DeviceProbe::start(&group.fixture, &mut admin, revoked.device_config()).await?;
+        require(
+            device.check(&mut admin).await? == DeviceEvidence::ControlRefused,
+            "older copy did not refuse the second device before upgrade",
+        )?;
+        eprintln!(
+            "older-copy device: control=503/CLUSTER_UNREADY/not_dispatched owner_epoch=unchanged"
+        );
         require(
             group.transition(&mut admin).await? == pending,
             "a relay moved the binding or replaced the older copy's pending transition",
@@ -1112,10 +1165,9 @@ impl Group {
                 "the pinned member did not stay live and unready",
             )?;
         }
-        require(
-            self.call(2, "pinned-third").await.is_err(),
-            "a pinned relay answered a new call",
-        )
+        self.probe(2, "pinned-third").await?.require_refusal()?;
+        eprintln!("pinned-third: consumer=503/CLUSTER_UNREADY/not_dispatched");
+        Ok(())
     }
 
     async fn check_rejoined_third(&mut self) -> GateResult {
@@ -1195,49 +1247,17 @@ impl Group {
     }
 }
 
-/// A second session of the device of the test, at the second relay.
-async fn second_session(fixture: &Fixture, relay: usize) -> GateResult<Option<ConnectionHandle>> {
-    use tunnel_exit_node::ClientError;
-    let mut config = fixture.client_config.clone();
-    config.relay_url = control_url(&fixture.relays[relay]);
-    let mut session = match timeout(PROCESS_BOUND, connect(ConnectOptions::new(config)))
-        .await
-        .map_err(|_| "second device connection deadline")?
-    {
-        Ok(session) => session,
-        // Before takeover the copy can refuse the upgrade or still have
-        // the old owner's lease. Neither outcome proves a canary refusal.
-        Err(
-            ClientError::OwnerBusy
-            | ClientError::Transport { .. }
-            | ClientError::RetryAfter { status: 503, .. },
-        ) => return Ok(None),
-        Err(error) => return Err(error.code()),
-    };
-    // connect has already negotiated DATA_READY. Losing the session here
-    // cannot be treated like a refusal to establish it.
-    if !matches!(
-        timeout(PROCESS_BOUND, session.wait_ready()).await,
-        Ok(Ok(_))
-    ) {
-        stop_second(&session).await?;
-        return Err("second device lost readiness");
-    }
-    Ok(Some(session))
-}
-
-async fn stop_second(session: &ConnectionHandle) -> GateResult {
-    timeout(PROCESS_BOUND, session.stop())
-        .await
-        .map_err(|_| "second device stop deadline")?
-        .map_err(|_| "stop second device")
-}
-
 fn control_url(relay: &Relay) -> String {
     format!("wss://localhost:{}/v1/tunnel/control", relay.device.port())
 }
 
 impl Group {
+    fn second_device(&self) -> ConnectConfig {
+        let mut config = self.fixture.client_config.clone();
+        config.relay_url = control_url(&self.fixture.relays[1]);
+        config
+    }
+
     /// Change only the third member's Redis route, leaving the authority,
     /// operator commands and the other members on their original route.
     async fn route_third_redis(&self, upstream: SocketAddr) -> GateResult<RedisTlsProxy> {
@@ -1274,7 +1294,11 @@ impl Group {
         self.start_third(&binary, true).await?;
         self.fixture.client_config.relay_url = control_url(&self.fixture.relays[2]);
         let started = Instant::now();
-        while self.fixture.connect_device().await.is_err() {
+        loop {
+            self.fixture.connector = ready_session(self.fixture.client_config.clone()).await?;
+            if self.fixture.connector.is_some() {
+                break;
+            }
             require(
                 started.elapsed() < PROCESS_BOUND * 2,
                 "the device did not join",
@@ -1283,7 +1307,7 @@ impl Group {
         }
         // The others route to a relay that is back once its peers have seen it.
         let started = Instant::now();
-        while self.call(0, "to-the-other-way").await.is_err() {
+        while !self.probe(0, "to-the-other-way").await?.served()? {
             require(
                 started.elapsed() < PUBLISH_BOUND,
                 "no route to the third relay",
@@ -1313,19 +1337,31 @@ impl Group {
 scenario!(
     two_live_redis_without_the_commands_have_one_owner,
     |group| {
-        group.start_split().await?;
+        let mut admin = group.start_split().await?;
         let split = Instant::now();
+        let device = DeviceProbe::start(&group.fixture, &mut admin, group.second_device()).await?;
+        let original = group
+            .fixture
+            .connector
+            .as_ref()
+            .and_then(|handle| handle.status_snapshot().epoch)
+            .ok_or("missing original device epoch")?;
+        device.require_copy(&group.fixture.redis_run, original)?;
+        let mut watch = RefusalWatch::default();
         let mut served = Duration::ZERO;
-        while split.elapsed() < Duration::from_secs(75) {
-            if group.call(2, "old-relay").await.is_ok() {
+        let watched = Duration::from_secs(75);
+        while split.elapsed() < watched {
+            let old = group.probe(2, "old-relay").await?;
+            if old == CanaryReply::Echo {
                 served = split.elapsed();
+            } else {
+                old.require_refusal()?;
             }
-            if let Some(session) = second_session(&group.fixture, 1).await? {
-                stop_second(&session).await?;
-                return Err("a relay on the copy took a device without the commands");
-            }
+            watch.canary(group.probe(1, "no-command-copy").await?)?;
+            watch.device(device.check(&mut admin).await?, split.elapsed() < watched)?;
             sleep(Duration::from_millis(250)).await;
         }
+        device.finish(&mut admin, "no-command-copy", watch).await?;
         eprintln!("two Redis, no command: the old relay served for {served:?}");
         require(!served.is_zero(), "the old relay served no call at all")?;
         group.authority_ends().await
@@ -1428,11 +1464,11 @@ impl Group {
         loop {
             self.replacement_running()?;
             if session.is_none() {
-                *session = second_session(&self.fixture, 1).await?;
+                *session = ready_session(self.second_device()).await?;
             }
             let fixture = &self.fixture;
             let probe = |relay, phase| {
-                fixture.exchange_at(relay, phase, &fixture.consumer_token, SplitReply::parse)
+                fixture.exchange_at(relay, phase, &fixture.consumer_token, CanaryReply::parse)
             };
             let observe = |event| {
                 match event {
@@ -1475,8 +1511,8 @@ impl Group {
                 ticks.tick().await;
                 watch.sample(fixture)?;
             } else {
-                if matches!(old, SplitReply::UnknownExecution)
-                    || matches!(new, SplitReply::UnknownExecution)
+                if matches!(old, CanaryReply::UnknownExecution)
+                    || matches!(new, CanaryReply::UnknownExecution)
                 {
                     eprintln!("split before takeover: old={old:?} new={new:?}");
                 }
@@ -1594,10 +1630,7 @@ scenario!(the_commands_can_be_cut_off_and_given_again, |group| {
     // Also beside a group that serves.
     let (done, said) = operate(&group.fixture.relay_binary, &rebind)?;
     require(done && said.contains("nothing changed"), "a late repeat")?;
-    require(
-        group.is_answered("after-a-late-repeat").await,
-        "a late repeat stopped the group",
-    )
+    group.call(0, "after-a-late-repeat").await
 });
 
 /// Start this command and kill it after so many milliseconds.

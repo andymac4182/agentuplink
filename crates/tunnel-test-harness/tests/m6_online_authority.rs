@@ -62,6 +62,8 @@ mod recovery;
 mod restart;
 #[path = "m6_online_authority/restart_checks.rs"]
 mod restart_checks;
+#[path = "m6_online_authority/restart_device.rs"]
+mod restart_device;
 use authority_fault_proxy::FaultProxy;
 use common::{
     FixtureFiles, ProcessConfigFixture, RedisTlsProxy, built_binary_path, free_tcp_addr, jwks_json,
@@ -69,7 +71,7 @@ use common::{
     wait_for_ready,
 };
 use publication_observer::{AdoptionTarget, Observation as PublicationObservation};
-use restart_checks::StateLayout;
+use restart_checks::{CanaryReply, StateLayout};
 
 type GateResult<T = ()> = Result<T, &'static str>;
 const IO_BOUND: Duration = Duration::from_secs(2);
@@ -1022,25 +1024,28 @@ impl Fixture {
                 require(
                     matches!(status, 403 | 404) && body != expected,
                     "revoked grant did not produce an authorization denial",
-                )
+                )?;
+                Ok(CanaryReply::GrantDenied)
             } else {
                 require(status == 200, "non-owner public canary was refused")?;
                 require(
                     body == expected,
                     "non-owner public canary differed from exact binary request and device prefix",
-                )
+                )?;
+                Ok(CanaryReply::Echo)
             }
         })
         .await
+        .map(|_| ())
     }
 
-    async fn exchange_at<T>(
+    async fn exchange_at(
         &self,
         relay: usize,
         phase: &'static str,
         token: &str,
-        check: impl FnOnce(u16, &[u8], &[u8]) -> GateResult<T>,
-    ) -> GateResult<T> {
+        check: impl FnOnce(u16, &[u8], &[u8]) -> GateResult<CanaryReply>,
+    ) -> GateResult<CanaryReply> {
         let started = Instant::now();
         let mut observed = canary_diagnostics::Observation::default();
         observed.stage = "tls_setup";
@@ -1049,6 +1054,9 @@ impl Fixture {
         payload.extend_from_slice(Uuid::new_v4().as_bytes());
         let mut expected = CANARY.as_bytes().to_vec();
         expected.extend_from_slice(&payload);
+        // Keep the checked response outside the timed future. Even cancellation
+        // during the final join must retain evidence of a completed dispatch.
+        let mut reply = None;
         let exchange = async {
             let mut roots = RootCertStore::empty();
             roots
@@ -1124,19 +1132,15 @@ impl Fixture {
             if result.is_ok() {
                 observed.stage = "connection_cleanup";
             }
-            match (result, task.shutdown().await) {
-                (Ok(response), Ok(())) => Ok(response),
-                (Err(reason), Ok(())) | (Ok(_), Err(reason)) => Err(reason),
-                (Err(reason), Err(cleanup)) => {
-                    eprintln!("canary cleanup failed: phase={phase} cause={cleanup}");
-                    Err(reason)
-                }
-            }
+            reply = Some(result);
+            drop(sender);
+            task.shutdown().await
         };
-        let result = timeout(EXCHANGE_BOUND, exchange)
+        let finished = timeout(EXCHANGE_BOUND, exchange)
             .await
             .map_err(|_| "non-owner public canary exceeded exchange deadline")
             .and_then(|result| result);
+        let result = finish_exchange(phase, reply, finished);
         if let Err(reason) = result {
             // Failure-only local reads. No new canary, retry, healthy-path
             // checkpoint fetch or changed survival predicate is introduced.
@@ -1225,19 +1229,42 @@ impl Fixture {
     }
 }
 
+// Keep closed test labels, never peer text or the response body.
+fn finish_exchange(
+    phase: &'static str,
+    reply: Option<GateResult<CanaryReply>>,
+    finished: GateResult,
+) -> GateResult<CanaryReply> {
+    match (reply, finished) {
+        (Some(result), Ok(())) => result,
+        (None, Ok(())) => Err("canary ended without a response"),
+        (None, Err(error)) => Err(error),
+        (Some(result), Err(cleanup)) => {
+            eprintln!("canary cleanup failed: phase={phase} observed={result:?} cause={cleanup}");
+            match result {
+                Ok(CanaryReply::Echo) => Err("canary cleanup failed after exact echo"),
+                Ok(CanaryReply::ClusterUnready) => {
+                    Err("canary cleanup failed after cluster refusal")
+                }
+                _ => Err(cleanup),
+            }
+        }
+    }
+}
+
 struct EchoTask(Option<tokio::task::JoinHandle<GateResult>>);
 
 impl EchoTask {
     async fn shutdown(mut self) -> GateResult {
-        let Some(task) = self.0.take() else {
-            return Ok::<(), &'static str>(());
-        };
-        task.abort();
-        match timeout(IO_BOUND, task).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(error)) if error.is_cancelled() => Ok(()),
-            _ => Err("canary connection task did not join"),
-        }
+        // The sender is gone. Allow Hyper to finish and surface an error even
+        // after an exact echo. Drop still aborts the task on either deadline.
+        let task = self.0.as_mut().ok_or("missing canary connection task")?;
+        let result = timeout(IO_BOUND, task)
+            .await
+            .map_err(|_| "canary connection join deadline")?
+            .map_err(|_| "canary connection task did not join")?;
+        self.0 = None;
+        result
     }
 }
 

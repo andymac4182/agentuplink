@@ -1004,13 +1004,39 @@ then a cold start that commits C before pinned peers restart. The older-copy
 test also requires a confirmation above the staged version and an unchanged
 binding and transition through the refusal probes.
 
+During a negative watch, require a pair of explicit refusals within the
+original time limit. The consumer must get HTTP 503 with `CLUSTER_UNREADY`
+and `execution=not_dispatched`. The pinned third relay must give this reply
+on its single probe. Initial `AUTHORIZATION_UNAVAILABLE` replies before
+dispatch can precede a cluster refusal. They earn no credit and fail once
+the cluster refusal has been observed. An echo, an offline device, a peer
+outage, an unknown execution outcome or a failed HTTP exchange fails the
+watch. Record the checked response before joining the connection task.
+Failed cleanup fails the test even after a valid reply.
+
+Attempt a real device connection on the second relay. A returned handle
+or a failed control ping after `DATA_READY` proves acceptance. Either
+fails the watch, including when subsequent shutdown fails. The exact
+`OWNER_BUSY` close proves refusal before welcome. A generic upgrade error
+needs a separate mTLS control request with the same credentials and the
+exact pre-upgrade 503 above. An untyped close before welcome earns no
+credit. Check the Redis run and the durable tenant/device owner epoch
+before the first attempt, after every attempt and at the end. This catches
+a claim released before the next read. During the 75-second split without
+commands, check that the copy starts with the original session's epoch
+on a different run, and require an exact echo from the original side.
+When the cluster is serving, the revoked credential must instead receive
+the relay's explicit identity rejection. A local credential error fails
+that probe.
+
 For fast rebind, take a passive authority checkpoint baseline immediately
 after checking the staged transition and the unchanged run binding. After
 the eight-second watch, require at least one relay to have persisted a
 checkpoint above that baseline. All three saved versions must be within the authority's
 subsequent high water. The confirmation must stay fixed. Check the approved
 run, counters and binding even on premature exit. Require exit code 1 with
-one exact run or publication refusal. An authority state failure always
+one exact Redis-run mismatch diagnostic. A publication conflict can also
+come from a failed worker. Any such conflict or authority state failure
 fails the case. The harness reports the [state worker fields](authority.md#diagnose-a-failed-authority-write),
 publication counts, status before signalling, final code or signal and
 whether a kill was necessary. A requested shutdown requires a successful
@@ -1046,8 +1072,9 @@ TUNNEL_RESTART_STATE_LAYOUT=shared cargo test --locked -p tunnel-test-harness --
 TUNNEL_RESTART_STATE_LAYOUT=separate cargo test --locked -p tunnel-test-harness --test m6_online_authority -- --include-ignored --exact restart::a_fast_rebind_does_not_reuse_the_old_authoritys_confirmation restart::two_live_redis_and_a_wrong_word_end_the_old_owner --test-threads=1 --show-output
 ```
 
-Expect ten unit controls and two process results per layout. Repeat the
-matched cases in reverse layout order. Keep failures visible and compare the
+Expect 12 restart controls, three authority exit controls and two process
+results per layout. Repeat the matched cases in reverse layout order.
+Keep failures visible and compare the
 worker cause, file and parent sync times and scheduling delays when present.
 Never infer a disk stall from an unavailable relay or a missing timing field.
 Passing pairs cannot attribute an earlier failure. Keep the one-second
