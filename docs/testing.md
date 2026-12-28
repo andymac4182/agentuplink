@@ -1385,6 +1385,39 @@ and 107 selected tests (60 unit, 4 connect, 13 lease, 30 shared).
 Formatting, the default library check and strict library and all-target
 client Clippy passed. There were no doctests.
 
+**AU-REDIS-DRIVER-12** checks [acquisition deadlines](../crates/redis-transport/src/lease/schedules/deadlines.rs).
+
+```sh
+cargo test --offline --locked -j 1 -p redis-transport --lib --test lease --no-fail-fast -- lease::schedules::deadlines:: waiting_is_bounded losing_the_lease_owner a_caller_that_leaves a_server_that_is_down
+```
+
+At `988dcc82`, the unpolled head received connection 1 at its deadline
+and one nanosecond later, leaving the next caller blocked. A connection
+assigned in time could also succeed when first observed at the deadline.
+The paused-clock tests keep assignment and receipt separate. One
+nanosecond before expiry the head still wins. From equality onward the
+owner skips it and the next live caller gets the same connection in that
+service pass. A lease already delivered into the reply channel goes back
+through the usual return slot on late receipt or cancellation.
+
+The [lease owner](../crates/redis-transport/src/lease.rs) and caller use
+the same absolute deadline throughout acquisition.
+
+| Decision | Observable effect |
+| --- | --- |
+| `Leases::lease` publishes a `Want` | The entry carries the original deadline. Waiting for mailbox space spends the same budget. |
+| `Owner::serve` after the idle stream check | `Want::waiting` skips closed receivers and answers expired entries with `TimedOut / Lease / No` before charging `in_use`. The idle timestamp survives a skipped entry. |
+| No idle connection | The owner removes closed and expired entries before starting dials. A single timer covers the earliest remaining deadline, even behind the head, or idle eviction when the line is empty. |
+| Caller drops a published acquisition | `Waits::drop` releases logical admission and signals a coalesced sweep. The owner can wake without a return, a new arrival or a factory completion. |
+| `Owner::fail` | Only live waiters consume the connection failure. A previously delivered failure keeps its stage and cause even on a late poll. |
+| Caller receives success | `Leases::lease` samples time again before returning success. A late connection returns once via `Leased::drop` and the caller gets `TimedOut / Lease / No`. |
+
+On macOS 27.0 arm64 with Rust 1.100.1, client tree
+`24113a176e4ac3546479af8957f33df943b49f89` passed 13 focused checks
+and 116 selected offline tests (69 unit, 4 connect, 13 lease, 30 shared).
+Formatting, the default library check and strict library and all-target
+client Clippy passed. There were no doctests. The same offline limits apply.
+
 ## Frame parsing and transport conformance
 
 Give the frame codec independent tests before introducing real sockets. Test round trips, negotiated versions, unknown frame kinds, malformed lengths, truncated payloads, invalid encoding, duplicate identifiers, sequence violations, binary payloads, and configured maximum sizes. Parsing must reject oversized input before allocating according to an attacker-supplied length.
