@@ -1286,6 +1286,47 @@ strict library and all-target client Clippy passed. The specific pause
 inside Tokio's send is simulated. These checks exclude workspace builds,
 formal proofs, throughput measurements and hosted CI.
 
+### Redis inbox cancellation and shutdown
+
+**AU-REDIS-DRIVER-08** uses the [client environment and lint checks](#shared-redis-driver-schedules)
+above and selects only the following test targets.
+
+```sh
+cargo test --locked -j 1 -p redis-transport --lib --test lease --no-fail-fast -- drop_stops_at_the_first_pending_publication only_a_sender_inside_send a_returned a_lost_parcel losing_the_lease_owner
+cargo test --locked -j 1 -p redis-transport --lib --test connect --test lease --test shared --no-fail-fast
+cargo test --locked -j 1 -p redis-transport --doc
+```
+
+At `d7223d51`, closing an inbox while a publisher held permission to
+send could occupy a runtime worker until publication resumed. An isolated
+test outside a runtime held a bounded Tokio channel permit and released
+it on poll 66. The original receive loop spun 64 times and yielded once.
+Tokio exposes reservations on bounded channels. This models the pending
+receive during an unbounded send without suspending a worker inside Tokio.
+
+- [Shared replies](../crates/redis-transport/src/request.rs) can race
+  cancellation in `Waits::drop`. The caller keeps the reusable sender.
+  The driver takes its copy out of the parcel before publishing, so a
+  late reply cannot keep its own channel alive. Tests check release on
+  both sides of cancellation and reuse across a refused handoff. Losing
+  the parcel wakes the caller with `Closed / Queue / No` before dispatch
+  and `Closed / Reply / Unknown` after dispatch, even before a write.
+- [Leased commands](../crates/redis-transport/src/line.rs) run inline.
+  Only lease acquisition uses the [owner inbox](../crates/redis-transport/src/inbox.rs).
+  Shutdown releases ready requests and stops at the first pending poll.
+  The last active sender releases late requests. The permit test checks
+  both releases with two guards. A synchronous wake checks guard lifetime
+  inside a real unbounded send. A separate owner shutdown wakes the
+  only waiter with `Closed / Lease / No` and frees its slot before timeout.
+
+On macOS 27.0 arm64 with Rust 1.100.1, client tree
+`4727425b172125131112983fd7708a453289affb` passed the six focused
+tests and all 92 selected tests (45 unit, 4 connect, 13 lease, 30 shared).
+There were no doctests. Client and workspace formatting, the default
+library check and strict library and all-target client Clippy passed.
+The real Redis fixtures were excluded pending isolation work. No
+workspace build, performance measurement, formal run or hosted CI.
+
 ## Frame parsing and transport conformance
 
 Give the frame codec independent tests before introducing real sockets. Test round trips, negotiated versions, unknown frame kinds, malformed lengths, truncated payloads, invalid encoding, duplicate identifiers, sequence violations, binary payloads, and configured maximum sizes. Parsing must reject oversized input before allocating according to an attacker-supplied length.
