@@ -862,33 +862,44 @@ async fn leaving_waits_for_the_last_forwarded_response_writer() {
     .await
     .expect("the exit sees FORGET while DATA is still queued");
 
-    let mut drain = Box::pin(owner.let_exits_go(Duration::from_secs(1)));
+    let window = Duration::from_secs(1);
+    let deadline = Instant::now() + window;
+    let mut drain = Box::pin(owner.let_exits_go(window));
     tokio::select! {
         biased;
         result = &mut drain => panic!("returned before DATA was sent: {result:?}"),
         () = until(|| async { writers.is_closed() }) => {}
     }
-    assert!(
-        owner
-            .snapshot()
-            .await
-            .expect("owner snapshot")
-            .sessions
-            .is_empty()
-    );
+    let snapshot = tokio::time::timeout_at(deadline, owner.snapshot())
+        .await
+        .expect("owner responds while its writer is stalled")
+        .expect("owner snapshot");
+    assert!(snapshot.sessions.is_empty());
     assert_eq!(writers.len(), 1);
     resume.cancel();
-    let went = drain
-        .await
-        .expect("writer finished within the same deadline");
+    // The client and both ends of this exchange must finish within the
+    // original departure window. No extra read timeout after the drain.
+    let (went, reply, received) = tokio::time::timeout_at(deadline, async {
+        tokio::join!(drain, read(call), ingress.relays.recorded())
+    })
+    .await
+    .expect("deliver the final answer within the original window");
+    let went = went.expect("writer finished within the same deadline");
     assert_eq!((went.idle, went.cut), (1, 0));
     assert!(writers.is_empty());
-    let reply = timeout(BUDGET, read(call)).await.expect("forwarded answer");
     assert_eq!(reply, (200, serde_json::json!({"survived": true})));
-    let record = ingress.relays.recorded().await;
-    assert_eq!(record.request_outcome, "complete", "{record:?}");
-    assert_eq!(record.response_outcome, "complete", "{record:?}");
-    assert_eq!(record.error_code, None, "{record:?}");
+    let sent = owner
+        .http_forward_diagnostics()
+        .snapshot(&Default::default())
+        .exchanges;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].role, "owner_peer");
+    assert_eq!(sent[0].stream_id, Some(open.stream_id));
+    for record in [&sent[0], &received] {
+        assert_eq!(record.request_outcome, "complete", "{record:?}");
+        assert_eq!(record.response_outcome, "complete", "{record:?}");
+        assert_eq!(record.error_code, None, "{record:?}");
+    }
     assert_eq!(ingress.relays.more_opens(), 0);
     ingress.finish_all(WaitOutcome::Admitted, 0).await;
 }

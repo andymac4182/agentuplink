@@ -77,7 +77,8 @@ Run `cargo test --locked -p tunnel-relay --lib leaving_stream_tests` in both
 feature modes. In the same modes, run the relay library tests matching
 `leaving_peer_writers` and `leaving_waits_for_the_last_forwarded_response_writer`.
 One holds a writer past the deadline. The other stalls the final peer DATA
-through FORGET and requires a complete response after the last exit leaves.
+through FORGET. The client and both peer endpoints must finish within the
+original departure window after the last exit leaves.
 Also run `cargo test --locked -p tunnel-test-harness --features
 fleet --example relay_groups` for the harness shutdown tests.
 
