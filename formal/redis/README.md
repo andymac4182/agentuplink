@@ -100,7 +100,7 @@ side effects, exactly-once execution at Redis or recovery across connections.
 temporary workspace in the dedicated target. It preserves `Cargo.toml`, `Cargo.lock`,
 the workspace membership and the path dependencies. In each selected private
 module it appends one child module pointing at a checked-in proof. Nineteen
-harnesses call production methods directly in the two library crates. Six
+harnesses call production methods directly in the two library crates. Eight
 more check the Transport driver, Twin expiry and the Twin deadline index
 with the abstractions below. The normal build has no proof feature or test
 hook. A local Cargo wrapper supplies `--locked` for Kani's own Cargo invocations.
@@ -110,6 +110,7 @@ hook. A local Cargo wrapper supplies `--locked` for Kani's own Cargo invocations
 | [Transport words](kani/redis-transport/words.rs) | `Taken` compares actual packed admission with independent command and byte limits through the configured maxima of 2²⁰ and 2³⁹ − 1. One existing charge and one candidate cover immediate and waiter admission, joint release and refill. A partial return leaves a second live charge intact. `Gone` admits one decision across both orders and repeated attempts, then resets under exclusive ownership. `Left` coalesces notifications over four arbitrary tell or hear operations. |
 | [Transport errors](kani/redis-transport/error.rs) | `Gone` is reset before reuse. The harness selects the loss constructor given the sent marker and timeout or closure. Unsent and unknown remain distinct and neither permits script fallback. The loss harness supplies the branch decision. The driver checks below exercise the actual timeout decisions. The async caller's disconnect path is outside these checks. A separate check passes `NOSCRIPT` and `NOSCRIPX` through `Error::answered` and `is_noscript`. |
 | [Transport driver](kani/redis-transport/shared.rs) | For one queued PING, `Driver::gather` must release the queue charge exactly once and dispatch only a live, unexpired request. Both buffer paths and a withdrawal with a still-open return channel are covered. Separate checks start `expire` with one queued or one sent request. They must give at most one outcome, preserve any owed frame and return only expired queue credit, with an optional second sweep for a detached sent request. `deliver` checks an already complete reply against the deadline, including equality and a disconnected receiver. |
+| [Transport collection and shutdown](mailbox.rs) | `Driver::collect` receives C without a fresh cancellation word. It must release a cancelled request, retain a live one and preserve a dropped drain marker. The check observes a blocked queue head and an unrelated charge. `Driver::drop` must close the line, signal the head, and preserve any earlier close cause, including a timeout or protocol failure. |
 | [Transport replies](kani/redis-transport/reply.rs) | `Scanner::fits`, `whole` and `renew` match widened arithmetic for two lengths, an optional request boundary and element costs of one or three bytes. `value_ends` decrements two nested array counts and reports a complete reply only on the final element of both. `Values::next` on a fixed status pair consumes only its allowed prefix of zero or one frame, even on repeated calls after exhaustion. |
 | [Twin capacity](kani/redis-twin/capacity.rs) | The harness calls `Capacity::claim` with preloaded queue, byte, slot, waiter and closure fields, including up to 65,536 items, 2³² − 1 bytes and 67,585 caller slots. The oracle checks the exact queue or slot wait reason, component limits, rollback of provisional wide credit, separate queue and permit drops and `Waiting` cleanup. Two accumulated reservations refund at once with three older slots held. A new full-size request waits for a caller slot. |
 | [Twin cancellations](kani/redis-twin/cancel.rs) | `Window::callers` and `Cancellations::new` compute a bitmap size covering all indices within the validated queue and batch bounds. Given one initialized word, `mark` and `drain` preserve distinct waiting and active marks, coalesce duplicates and defer when the poll budget is short. |
@@ -119,7 +120,7 @@ hook. A local Cargo wrapper supplies `--locked` for Kani's own Cargo invocations
 | [Twin bulk replies](kani/redis-twin/wire.rs) | After a validated one-byte bulk, `ArrayLayout::observe` and `following` see an arbitrary seven-byte candidate, then a valid frame. The fast path must stop at a mismatch or truncation for every cut of that suffix. This checks which complete replies qualify for batching. The driver supplies the separate group and byte limits. |
 | [Twin deadlines](timers.rs) | A standalone crate includes the production `Deadlines` index directly with ordered `u8` ticks in place of `tokio::time::Instant`. Two out-of-order insertions at ticks 2 and 1, repeated disarm, removal and reuse at tick 3 must preserve the correct owner and due result for every observation tick. |
 
-The four Transport driver proofs use `stage_transitions` to copy the methods
+The four dispatch, expiry and reply proofs use `stage_transitions` to copy the methods
 above and `Owed` verbatim from [shared.rs](../../crates/redis-transport/src/shared.rs)
 and both `Parcel` items from [request.rs](../../crates/redis-transport/src/request.rs).
 They use the real queues, charge packing, sent marker and error constructors.
@@ -131,6 +132,20 @@ and ready delivery each sample tick 1. Expiry uses an arbitrary observation
 tick, at or after dispatch for a sent request. A repeat uses that same tick.
 These are separate transitions. The proofs assume the input snapshots,
 exclude timer scheduling and wakeups, and do not model concurrent withdrawal.
+
+Two additional checks use verbatim `Driver::collect`, `Driver::drop`,
+`Room::leave`, `Room::queue_failure` and `Room::close`, the real `Taken` and
+`Left` words and the original closure constants. Collection starts after
+a previous notification has been consumed. A modeled inbox provides one
+arrival and then returns pending. A single input slot models the move out
+of the arrival buffer. The waiting and drain queues are real deques.
+The parcel carries its byte slice, deadline, command count and a snapshot
+of channel closure. Notification counters observe calls to close the
+semaphore and wake the head. The shutdown check drops an unpolled driver
+with each possible initial cause. It cannot establish Tokio wakeup or
+scheduler progress. The [driver schedules](../../crates/redis-transport/src/shared/schedules.rs)
+and [runtime-drop tests](../../crates/redis-transport/tests/shared.rs)
+exercise those channels and the failed-publication refund.
 
 For the Twin expiry proof, `stage_transitions` copies `enum Group`, `enum Target`
 and `impl Target` verbatim from [lane.rs](../../crates/redis-twin/src/lane.rs)
@@ -157,10 +172,11 @@ Every declared coverage target must be reached. A missing harness, timeout,
 unwind failure, reachable unsupported operation, unresolved check or unreachable
 harness assertion fails the run. With `--negative`, the runner also mutates a
 private copy of one production module at a time. Allowing one extra Transport
-byte, ignoring a failed dispatch claim, reversing Twin's sent-bit
+byte, ignoring a failed dispatch claim, skipping abandonment on receipt,
+omitting the line close at shutdown, reversing Twin's sent-bit
 classification and leaving a producer attached at pipeline expiry must each
 trigger the named assertion failure. The runner regenerates the copied
-transitions after each mutation. Kani prints `FAILED` for the four controls.
+transitions after each mutation. Kani prints `FAILED` for all six controls in a full run.
 The runner accepts each only after finding its intended counterexample.
 
 These checks do not explore scheduling, task wakeup races, the Tokio
@@ -188,6 +204,10 @@ queued-expiry trial exceeded 300 seconds. Its retry was interrupted without a
 verdict. The repeated queued case again timed out after 36 seconds on the
 joined driver. Only one queue sweep is checked in Kani. Two sent sweeps
 remain covered. The driver regression tests exercise real Tokio channels.
+
+A collection trial with a dynamically allocated arrival vector timed out
+at 32 seconds. The one-slot input above preserves the reviewed single
+arrival schedule. It excludes batches of arrivals.
 
 Trials of the full concrete pipeline type exceeded 120 and 300 seconds.
 Even a detached group exceeded 300 seconds. These timeouts establish no

@@ -24,6 +24,8 @@ PROOFS = {
             "transport_queued_expiry": 3,
             "transport_owed_expiry": 3,
             "transport_ready_reply": 3,
+            "transport_collect": 3,
+            "transport_shutdown": 4,
         },
         "reply": {
             "transport_reply_budget": 4,
@@ -48,24 +50,29 @@ PROOFS = {
 TIMERS = {"twin_timer_retirement": 4}
 # Mutate a private copy of the production code, never the oracle.
 CONTROLS = {
-    ("redis-transport", "words"): (
-        "transport_reservation",
+    "transport_reservation": (
         "after & BYTES > self.bytes", "after & BYTES > self.bytes + 1",
         "transport admission differs from component limits",
     ),
-    ("redis-transport", "shared"): (
-        "transport_dispatch",
+    "transport_dispatch": (
         "if !parcel.sent.set() {\n                continue;\n            }",
         "let _ = parcel.sent.set();",
         "lost claim reached the output buffer",
     ),
-    ("redis-twin", "handoff"): (
-        "twin_lost_reply",
+    "transport_collect": (
+        "if parcel.commands > 0 && parcel.abandoned() {", "if false {",
+        "cancelled arrival kept queue credit",
+    ),
+    "transport_shutdown": (
+        "self.line.close();", "let _ = &self.line;",
+        "line waiters missed shutdown",
+    ),
+    "twin_lost_reply": (
         "*cell.state.get_mut() & SENT == 0", "*cell.state.get_mut() & SENT != 0",
         "dispatch ambiguity lost",
     ),
-    ("redis-twin", "lane"): (
-        "twin_expiry", "*reply = None;", "let _ = reply;",
+    "twin_expiry": (
+        "*reply = None;", "let _ = reply;",
         "expiry did not release exactly one producer",
     ),
 }
@@ -100,6 +107,18 @@ def stage_transitions(crate):
             "}",
         ]
         (crate / "proof-driver.rs").write_text("\n\n".join(blocks))
+        resources = [
+            "impl Room {",
+            item(source, "    fn leave(&self, share: u64) {"),
+            item(source, "    fn queue_failure(&self) -> Kind {"),
+            item(source, "    fn close(&self, silent: bool) {"),
+            "}",
+            "impl<S> Driver<S> {",
+            item(source, "    fn collect(&mut self, context: &mut Context<'_>) {"),
+            "}",
+            item(source, "impl<S> Drop for Driver<S> {"),
+        ]
+        (crate / "proof-mailbox.rs").write_text("\n\n".join(resources))
 
 
 def stage(work):
@@ -214,12 +233,13 @@ def verify(driver, target, work, crate, *, timeout_seconds, selected, mutate=Non
                 args.extend(["--harness", name])
         run_kani(target, report, args, expected, timeout_seconds=timeout_seconds)
         return
-    name, old, new, negative = CONTROLS[crate, mutate]
+    old, new, negative = CONTROLS[mutate]
+    full, = (name for name in expected if name.endswith(f"::{mutate}"))
+    module = full.split("::")[0]
     package = work / "crates" / crate
-    file = package / "src" / f"{mutate}.rs"
+    file = package / "src" / f"{module}.rs"
     text = file.read_text()
     check(text.count(old) == 1, "Missing or ambiguous mutation site")
-    full = f"{mutate}::proofs::{name}"
     args.extend(["--exact", "--harness", full])
     try:
         file.write_text(text.replace(old, new))
@@ -261,6 +281,10 @@ def main():
         CARGO_BUILD_JOBS="1",
     )
     crates = [options.crate] if options.crate else list(PROOFS)
+    registered = [n for modules in PROOFS.values() for group in modules.values() for n in group]
+    registered.extend(TIMERS)
+    check(len(registered) == len(set(registered)), "Duplicate Kani harness name")
+    check(set(CONTROLS).issubset(registered), "Control without a matching harness")
     selected = set(options.harness)
     groups = {c: inventory(c, selected) for c in crates}
     timers = "redis-twin" in crates and (not selected or bool(selected.intersection(TIMERS)))
@@ -269,8 +293,8 @@ def main():
         names.extend(TIMERS)
     if selected and sorted(options.harness) != sorted(names):
         parser.error("Unknown, duplicate or out-of-scope --harness")
-    controls = [(c, m) for (c, m), (name, *_) in CONTROLS.items()
-                if options.negative and c in crates and name in names]
+    controls = [(crate, full.split("::")[-1]) for crate, group in groups.items()
+                for full in group if options.negative and full.split("::")[-1] in CONTROLS]
     if options.negative and not controls:
         parser.error("No negative control for the selected harnesses")
     with tempfile.TemporaryDirectory(prefix="redis-kani-", dir=target) as tmp:
@@ -285,14 +309,15 @@ def main():
             run_kani(target, work / "timers.json", [driver, HERE / "timers.rs"], TIMERS,
                      timeout_seconds=options.timeout_seconds,
                      env=dict(os.environ, RUSTFLAGS="--edition=2024 --check-cfg=cfg(test)"))
-        for crate, module in controls:
+        for crate, name in controls:
             verify(driver, target, work, crate, timeout_seconds=options.timeout_seconds,
-                   selected=selected, mutate=module)
+                   selected=selected, mutate=name)
     counts = [count for group in groups.values() for count in group.values()]
     if timers:
         counts.extend(TIMERS.values())
-    print(f"Kani verified {len(counts)} harnesses, reached {sum(counts)} covers "
-          f"and detected {len(controls)} deliberate mutations")
+    print(f"Kani verified {len(counts)} harness{'es' if len(counts) != 1 else ''}, "
+          f"reached {sum(counts)} covers and detected {len(controls)} deliberate "
+          f"mutation{'s' if len(controls) != 1 else ''}")
 
 
 if __name__ == "__main__":

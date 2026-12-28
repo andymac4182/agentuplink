@@ -5,6 +5,22 @@ use crate::words::Gone;
 use std::marker::PhantomData;
 use std::sync::atomic::AtomicU8;
 
+mod mailbox {
+    include!("../../mailbox.rs");
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn transport_collect() {
+    mailbox::collect();
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+fn transport_shutdown() {
+    mailbox::shutdown();
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Instant(u8);
 
