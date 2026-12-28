@@ -94,6 +94,16 @@ impl Holder {
         Ok(holder)
     }
 
+    /// EOF ends the existing hold loop. Wait for all upstream sockets to
+    /// close before the opt-in recorder drains its origin.
+    pub async fn finish(mut self) -> bool {
+        drop(self.commands);
+        self.process
+            .wait()
+            .await
+            .is_ok_and(|status| status.success())
+    }
+
     pub fn id(&self) -> Option<u32> {
         self.process.id()
     }

@@ -435,13 +435,16 @@ pub async fn run() -> Outcome {
         return Ok(());
     }
 
-    let trial = options
-        .shard
-        .as_ref()
-        .map(|config| config.trial(&options, start));
-    let served = Arc::default();
     let witness = Witness::to(&options.witness)?;
-    let origin = load::origin_with_trial(served, witness.clone(), 0, trial.clone()).await?;
+    let (origin, recorder) = if let Some(config) = options.shard {
+        let (port, listener) = shard::Origin::bind().await?;
+        (port, Some((config, listener)))
+    } else {
+        (
+            load::origin(Arc::default(), witness.clone(), 0).await?,
+            None,
+        )
+    };
     let mut all_targets = Vec::new();
     let mut all_exits = Vec::new();
     for group in &groups {
@@ -476,9 +479,14 @@ pub async fn run() -> Outcome {
     if options.processes > 0 {
         for (index, (group, exits)) in groups.iter().zip(&all_exits).enumerate() {
             let mut of_group = Vec::new();
-            for part in exits.chunks(options.exits.div_ceil(options.processes)) {
+            let size = options.exits.div_ceil(options.processes);
+            for (chunk, part) in exits.chunks(size).enumerate() {
+                let mut relays: Vec<_> = group.relays.iter().map(|relay| relay.device).collect();
+                if recorder.is_some() && options.placement == Placement::Fixed {
+                    shard::fixed_ports(&mut relays, chunk * size);
+                }
                 let plan = Plan {
-                    relays: group.relays.iter().map(|relay| relay.device).collect(),
+                    relays,
                     shares: options.shares.clone(),
                     transport: options.transport.clone(),
                     placement: options.placement,
@@ -549,8 +557,16 @@ pub async fn run() -> Outcome {
     } else {
         (options.rps / 10).max(options.groups * options.relays)
     };
-    let waiting = Arc::new(load::Waiting::new(trial.clone()));
-    if let Some(trial) = &trial {
+    let caller_exits: Vec<Arc<[Arc<Exit>]>> = all_exits
+        .iter()
+        .map(|exits| Arc::from(exits.as_slice()))
+        .collect();
+    let recorder =
+        recorder.map(|(config, origin)| (config.trial(&options, start, &all_exits[0]), origin));
+    let waiting = Arc::new(load::Waiting::new(
+        recorder.as_ref().map(|(trial, _)| trial.clone()),
+    ));
+    if let Some((trial, _)) = &recorder {
         trial.begin(&options, callers)?;
     }
     let exits_running = running.len();
@@ -562,7 +578,7 @@ pub async fn run() -> Outcome {
             relay: (n / options.groups) % options.relays,
             consumers: group.relays.iter().map(|relay| relay.consumer).collect(),
             targets: all_targets[index].clone(),
-            exits: all_exits[index].clone(),
+            exits: caller_exits[index].clone(),
             service: group.service.to_string(),
             token: group.token.clone(),
             tls: tls.clone(),
@@ -575,24 +591,29 @@ pub async fn run() -> Outcome {
         };
         running.push(tokio::spawn(caller.run(stop.clone())));
     }
-    if let Some(trial) = trial {
-        // Stop offering at the exact cutoff, but keep the exits up until
-        // callers have accounted for their outstanding requests.
-        let result = shard::measure(
+    if let Some((trial, origin)) = recorder {
+        drop(waiting);
+        let callers = running.split_off(exits_running);
+        // Stop the exits only after every caller has drained. No origin
+        // receipt writer may remain when the ledger is read.
+        let stop_exits = async move {
+            stop.cancel();
+            let limit = Duration::from_secs(20);
+            let local = shard::drain(running, limit).await;
+            let held = holders.into_iter().flatten().map(Holder::finish);
+            let children = tokio::time::timeout(limit, futures_util::future::join_all(held)).await;
+            local && children.is_ok_and(|results| results.into_iter().all(|ok| ok))
+        };
+        return shard::measure(
             &options,
             &groups[0],
             &all_exits[0],
             trial,
-            running.split_off(exits_running),
+            callers,
+            origin,
+            stop_exits,
         )
         .await;
-        stop.cancel();
-        let _ = tokio::time::timeout(
-            Duration::from_secs(20),
-            futures_util::future::join_all(running),
-        )
-        .await;
-        return result;
     }
     sleep(Duration::from_secs(3)).await;
     let steady = now();

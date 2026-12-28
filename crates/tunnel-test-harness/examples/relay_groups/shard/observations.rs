@@ -2,7 +2,7 @@
 //! oldest confirmed lease age at the 500 ms policy tick. Separate the two
 //! slots by more than a tick and require progress, even on an idle host.
 
-use super::accounting::{RELAYS, TOTAL};
+use super::accounting::{RELAYS, TOTAL, Traffic};
 
 pub const OFFSETS_MS: [u64; 2] = [0, 600];
 pub const TIMEOUT_MS: u64 = 250;
@@ -49,21 +49,31 @@ impl Reading {
             let value = lines.next()?.strip_prefix(' ')?.parse::<u64>().ok()?;
             lines.next().is_none().then_some(value)
         };
-        let sessions = gauge("tunnel_relay_device_sessions")?;
+        let owned = gauge("tunnel_relay_device_sessions")?;
         let sockets = gauge("tunnel_relay_device_sockets")?;
+        // actor::DeviceSession::attached_sockets counts one control, an optional
+        // active data carrier and an optional rotation candidate. An active
+        // phase alone does not imply that the data carrier has attached.
+        // With rotations we cannot separate candidates from active carriers.
+        // In particular, 1 + 3 sockets must never prove two healthy pairs.
+        if gauge("tunnel_relay_sessions_rotating")? != 0 {
+            return None;
+        }
+        let sessions = sockets.checked_sub(owned)?;
         let ticks = gauge("tunnel_relay_actor_policy_ticks_total")?;
         let age = gauge("tunnel_relay_actor_maintenance_oldest_confirmed_lease_age_milliseconds")?;
         if ticks == 0
             || age >= LEASE_AGE_LIMIT_MS
             || gauge("tunnel_relay_sessions_owner_write_unknown")? != 0
-            || !(sessions.checked_mul(2)?..=sessions.checked_mul(3)?).contains(&sockets)
+            || sessions > owned
         {
             return None;
         }
         let ready = match gauge("tunnel_relay_ready")? {
             0 => false,
             1 => {
-                gauge("tunnel_relay_peer_routes_required")? == 2
+                sessions == owned
+                    && gauge("tunnel_relay_peer_routes_required")? == 2
                     && gauge("tunnel_relay_peer_routes_reachable")? == 2
             }
             _ => return None,
@@ -154,4 +164,45 @@ impl Progress {
         };
         health
     }
+}
+
+/// The local controls cover every individual ingress and the pooled row.
+/// An overperforming relay cannot make up for a shortfall on another one.
+pub fn meets_targets(
+    health: &[Health; RELAYS + 1],
+    traffic: &[Traffic; RELAYS + 1],
+    exits: usize,
+    rps: usize,
+) -> bool {
+    health
+        .iter()
+        .zip(traffic)
+        .enumerate()
+        .all(|(index, (h, t))| {
+            let hosts = if index == TOTAL { RELAYS } else { 1 };
+            h.samples == OFFSETS_MS.len()
+                && h.ready
+                && h.sessions_min
+                    .is_some_and(|n| n / hosts as u64 >= exits as u64)
+                && t.micros.len() / hosts >= rps
+        })
+}
+
+// A sampled minimum cannot establish uninterrupted residency. At least
+// reject any loss or reattachment the exit or its holder actually reported.
+pub fn changed_during(start_ms: u64, end_ms: u64, ready_at: u64, lost_at: u64) -> bool {
+    let window = start_ms..end_ms;
+    window.contains(&ready_at) || window.contains(&lost_at)
+}
+
+pub fn clean_drain(rows: &[[Traffic; RELAYS + 1]], joined: bool, errors: usize) -> bool {
+    joined
+        && errors == 0
+        && rows
+            .last()
+            .is_some_and(|tail| tail.iter().all(|t| t.pending_end == 0))
+        && rows
+            .iter()
+            .flatten()
+            .all(|t| t.failed() == 0 && t.unverified_receipts == 0)
 }

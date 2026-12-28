@@ -1,6 +1,15 @@
 //! Opt-in, one shard on loopback. Ownership is sampled on the relay.
 //! HTTP work is attributed exactly once, at its consumer ingress. Neither
 //! the number of exit holders nor the peer hop adds a relay or a completion.
+//!
+//! Schema 1 counts offers at admission, submissions at the single Hyper
+//! handoff, outcomes at completion and origin receipts against the offer.
+//! `offered = admitted + admission_rejected`. `not_sent` includes admission
+//! rejections and other failures before submission. `failed = not_sent +
+//! failed_after_submit`. `uncertain` counts submitted calls lost without an
+//! answer. At each boundary, `pending = pre_submit_pending + in_flight`,
+//! including warmup. `late` marks outcomes outside the offer bucket.
+//! `shard_drain.controls_ok` covers only this sampled loopback workload.
 
 use std::{
     collections::BTreeMap,
@@ -22,8 +31,13 @@ use crate::group::{CALLER_TTL, metrics_response};
 mod accounting;
 #[path = "shard/observations.rs"]
 mod observations;
+#[path = "shard/origin.rs"]
+mod origin;
 
-use accounting::{Answer, Ledger, RELAYS, TOTAL, Traffic, Window};
+pub(super) use accounting::fixed_ports;
+pub(super) use origin::Origin;
+
+use accounting::{Answer, Ledger, RELAYS, SECOND_US, TOTAL, Traffic, Window};
 use observations::{Health, OFFSETS_MS, Progress, Reading, TIMEOUT_MS};
 
 const WARMUP: usize = 3;
@@ -103,16 +117,30 @@ impl Config {
             "requested_exit_processes": options.processes, "shares": options.shares,
             "http": "HTTP/1.1 GET", "request_body_bytes": 0, "response": "exact path",
             "selection": "random exit", "attribution": "ingress", "patience_seconds": options.patience,
+            "patience_from": "offer", "identity": "registered device Host", "caller_retries": 0,
+            "sessions": "sampled active data carriers without rotation",
             "sample_offsets_ms": OFFSETS_MS, "sample_timeout_ms": TIMEOUT_MS,
         })
     }
 
-    pub(super) fn trial(&self, options: &Options, start: Instant) -> Arc<Trial> {
+    pub(super) fn trial(
+        &self,
+        options: &Options,
+        start: Instant,
+        exits: &[Arc<Exit>],
+    ) -> Arc<Trial> {
         Arc::new(Trial {
             config: *self,
             start,
             window: OnceLock::new(),
-            calls: Ledger::new(Self::capacity(options)),
+            calls: Ledger::new(
+                Self::capacity(options),
+                exits
+                    .iter()
+                    .map(|exit| format!("{}.invalid", exit.device))
+                    .collect(),
+                options.patience * SECOND_US,
+            ),
         })
     }
 }
@@ -152,16 +180,21 @@ impl Trial {
         Ok(())
     }
 
-    pub fn offer(&self, relay: usize, seed: u64) -> Option<u64> {
+    pub fn offer(&self, relay: usize, seed: u64, admitted: bool) -> Option<u64> {
         let us = self.start.elapsed().as_micros() as u64;
         if us >= self.window.get()?.end_ms() * 1_000 {
             return None;
         }
-        self.calls.offer(relay, seed, us)
+        self.calls.offer(relay, seed, us, admitted)
     }
 
-    pub fn receipt(&self, path: &str) {
-        self.calls.receipt(path);
+    pub fn expires(&self, id: u64) -> tokio::time::Instant {
+        (self.start + Duration::from_micros(self.calls.expires_us(id))).into()
+    }
+
+    pub fn submit(&self, id: u64, exit: usize) -> bool {
+        self.calls
+            .submit(id, self.start.elapsed().as_micros() as u64, exit)
     }
 
     fn answer(sample: &Sample) -> Answer {
@@ -211,11 +244,11 @@ impl Trial {
 }
 
 fn drain_timeout(options: &Options) -> Duration {
-    // Up to 3 s to the next caller tick, 5 s to dial, then its patience.
-    Duration::from_secs(options.patience + 9)
+    // Up to 3 s to the next caller tick. Dial is inside patience.
+    Duration::from_secs(options.patience + 4)
 }
 
-async fn drain(callers: Vec<JoinHandle<()>>, limit: Duration) -> bool {
+pub(super) async fn drain(callers: Vec<JoinHandle<()>>, limit: Duration) -> bool {
     let aborts: Vec<_> = callers.iter().map(JoinHandle::abort_handle).collect();
     let mut joined = Box::pin(join_all(callers));
     match timeout(limit, &mut joined).await {
@@ -232,13 +265,20 @@ async fn drain(callers: Vec<JoinHandle<()>>, limit: Duration) -> bool {
 
 fn traffic(row: &Traffic) -> Value {
     json!({
-        "offered": row.offered, "verified": row.micros.len(), "failed": row.failed(),
+        "offered": row.offered, "admitted": row.admitted, "submitted": row.submitted,
+        "admission_rejected": row.offered - row.admitted,
+        "verified": row.micros.len(), "failed": row.failed(),
+        "failed_after_submit": row.failed_after_submit(), "uncertain": row.uncertain,
+        "in_flight_start": row.in_flight_start, "in_flight_end": row.in_flight_end,
+        "pre_submit_pending_start": row.pending_start - row.in_flight_start,
+        "pre_submit_pending_end": row.pending_end - row.in_flight_end,
         "lost": row.lost, "rejected": row.rejected, "invalid": row.invalid,
         "expired": row.expired, "not_sent": row.not_sent, "late": row.late,
         "pending_start": row.pending_start, "pending_end": row.pending_end,
         "p50_us": row.percentile(50), "p95_us": row.percentile(95), "p99_us": row.percentile(99),
         "origin_receipts_for_offers": row.receipts, "duplicate_receipts": row.duplicates,
         "unverified_receipts_for_offers": row.unverified_receipts,
+        "identity_mismatches": row.identity_mismatches,
     })
 }
 
@@ -266,17 +306,47 @@ pub(super) async fn measure(
     exits: &[Arc<Exit>],
     trial: Arc<Trial>,
     callers: Vec<JoinHandle<()>>,
+    origin: Origin,
+    stop_exits: impl Future<Output = bool>,
 ) -> Outcome {
     let window = *trial.window.get().expect("trial armed before callers");
     let mut progress = Progress::default();
     let mut health = Vec::with_capacity(window.seconds);
-    for index in 0..window.seconds {
-        let from = window.start_ms + index as u64 * 1_000;
-        health.push(trial.observe(group, exits, from, &mut progress).await);
-    }
-    sleep_until(trial.deadline(window.end_ms())).await;
-    let joined = drain(callers, drain_timeout(options)).await;
+    let work = async {
+        for index in 0..window.seconds {
+            let from = window.start_ms + index as u64 * 1_000;
+            health.push(trial.observe(group, exits, from, &mut progress).await);
+        }
+        sleep_until(trial.deadline(window.end_ms())).await;
+        let callers_joined = drain(callers, drain_timeout(options)).await;
+        let session_changes = exits
+            .iter()
+            .filter(|exit| {
+                observations::changed_during(
+                    window.start_ms,
+                    window.end_ms(),
+                    exit.ready_at.load(Relaxed),
+                    exit.lost_at.load(Relaxed),
+                )
+            })
+            .count();
+        (callers_joined, session_changes, stop_exits.await)
+    };
+    let ((callers_joined, session_changes, exits_joined), origin_joined) =
+        origin.during(&trial, work).await;
+    let joined = callers_joined && exits_joined && origin_joined;
+    // Require exclusive access too. A detached writer cannot silently race
+    // final accounting even if a join is accidentally removed in the future.
+    let mut trial = Arc::try_unwrap(trial).map_err(|_| "shard ledger still has writers")?;
     let rows = trial.calls.rows(window);
+    let targets_met = health.iter().enumerate().all(|(index, readings)| {
+        observations::meets_targets(
+            readings,
+            &rows[index + 1],
+            trial.config.exits,
+            trial.config.rps,
+        )
+    });
     for (index, readings) in health.into_iter().enumerate() {
         for (relay, reading) in readings.into_iter().enumerate() {
             let event = if relay == TOTAL {
@@ -297,17 +367,21 @@ pub(super) async fn measure(
             "warmup": traffic(&rows[0][relay]), "drain": traffic(&tail[relay]),
         })
     };
-    let errors = trial.calls.errors.load(Relaxed)
-        + rows.iter().map(|row| row[TOTAL].duplicates).sum::<usize>();
+    let errors = trial.calls.errors.load(Relaxed);
+    let controls_ok =
+        targets_met && session_changes == 0 && observations::clean_drain(&rows, joined, errors);
     say(
         "shard_drain",
         json!({
             "schema": 1, "group": 0, "joined": joined, "accounting_errors": errors,
+            "callers_joined": callers_joined, "exits_joined": exits_joined, "origin_joined": origin_joined,
+            "targets_met": targets_met, "controls_ok": controls_ok, "scope": "loopback",
+            "exits_with_observed_session_changes": session_changes,
             "relays": (0..RELAYS).map(outside).collect::<Vec<_>>(), "aggregate": outside(TOTAL),
         }),
     );
-    if !joined || errors != 0 || tail[TOTAL].pending_end != 0 {
-        return Err("incomplete shard call accounting, see shard_drain".into());
+    if !controls_ok {
+        return Err("loopback shard controls failed, see shard_second and shard_drain".into());
     }
     Ok(())
 }

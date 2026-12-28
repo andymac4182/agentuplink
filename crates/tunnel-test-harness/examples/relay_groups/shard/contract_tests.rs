@@ -71,7 +71,7 @@ fn declared_targets_are_separate_from_the_offered_rate_and_always_loopback() {
 
 #[test]
 fn missing_observation_keeps_the_integer_traffic_and_discloses_no_payload() {
-    let calls = Ledger::new(1);
+    let mut calls = Ledger::new(1, vec!["synthetic.invalid".into(); 8], SECOND_US);
     let sample = Sample {
         group: 0,
         relay: 1,
@@ -83,7 +83,8 @@ fn missing_observation_keeps_the_integer_traffic_and_discloses_no_payload() {
         refusal: "PRIVATE_SYNTHETIC_MARKER".into(),
         path: "PRIVATE_SYNTHETIC_MARKER".into(),
     };
-    let id = calls.offer(1, 0, 1_000).unwrap();
+    let id = calls.offer(1, 0, 1_000, true).unwrap();
+    assert!(calls.submit(id, 1_500, 7));
     calls.finish(id, 2_000, Trial::answer(&sample));
     let window = Window {
         start_ms: 0,
@@ -100,6 +101,17 @@ fn missing_observation_keeps_the_integer_traffic_and_discloses_no_payload() {
         ("end_ms", 1_000),
         ("samples", 0),
         ("offered", 1),
+        ("admitted", 1),
+        ("submitted", 1),
+        ("admission_rejected", 0),
+        ("not_sent", 0),
+        ("failed_after_submit", 1),
+        ("uncertain", 0),
+        ("identity_mismatches", 0),
+        ("in_flight_start", 0),
+        ("in_flight_end", 0),
+        ("pre_submit_pending_start", 0),
+        ("pre_submit_pending_end", 0),
         ("verified", 0),
         ("failed", 1),
         ("rejected", 1),
