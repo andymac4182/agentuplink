@@ -1,6 +1,7 @@
 //! Writes a fleet's credentials and configuration, and fills its catalog.
 //!
-//! Twice: `--step files` before Redis starts, `--step catalog` after.
+//! Run `--step files` before Redis starts, then `--step catalog`. A device-only
+//! fixture without a public listener uses `--step private-catalog` instead.
 
 use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 
@@ -40,12 +41,39 @@ struct Plan {
     incarnation: String,
 }
 
+enum Scope {
+    Full,
+    Devices,
+}
+
 pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
     match arguments.get("step", String::new())?.as_str() {
         "files" => files(arguments),
-        "catalog" => catalog(arguments).await,
-        _ => Err("--step files or --step catalog".into()),
+        "catalog" => catalog(arguments, Scope::Full).await,
+        // A distinct step also makes older fleet binaries reject this request
+        // before doing any work, even if they ignore unknown argument names.
+        "private-catalog" => {
+            check_private(arguments)?;
+            catalog(arguments, Scope::Devices).await
+        }
+        _ => Err("--step files, --step catalog or --step private-catalog".into()),
     }
+}
+
+fn serve_file(directory: &Path) -> Result<ServeFile, Failure> {
+    ServeFile::parse(&std::fs::read_to_string(directory.join("relay.toml"))?)
+        .map_err(|error| error.to_string().into())
+}
+
+// Reject an inconsistent trial before connecting to Redis or provisioning users.
+fn check_private(arguments: &Arguments) -> Result<(), Failure> {
+    if arguments.get(Kind::T3.name(), 0usize)? != 0 {
+        return Err("private-catalog cannot prepare T3 exits".into());
+    }
+    if serve_file(&arguments.directory)?.config.public.is_some() {
+        return Err("private-catalog requires a config without [public]".into());
+    }
+    Ok(())
 }
 
 /// A CA with a server certificate for these names, as PEM: CA, chain, key.
@@ -185,7 +213,7 @@ fn lines(directory: &Path, kind: Kind, exits: &[Exit]) -> Result<(), Failure> {
     Ok(std::fs::write(directory.join(exits_file(kind)), text)?)
 }
 
-async fn catalog(arguments: &Arguments) -> Result<(), Failure> {
+async fn catalog(arguments: &Arguments, scope: Scope) -> Result<(), Failure> {
     let directory = arguments.directory.clone();
     let plan: Plan = serde_json::from_slice(&std::fs::read(directory.join("plan.json"))?)?;
     let ca = std::fs::read(directory.join("public-ca.pem"))?;
@@ -256,9 +284,14 @@ async fn catalog(arguments: &Arguments) -> Result<(), Failure> {
         eprintln!("prepared {} {}", exits.len(), kind.name());
     }
 
-    let config = ServeFile::parse(&std::fs::read_to_string(directory.join("relay.toml"))?)
-        .map_err(|error| error.to_string())?
-        .config;
+    if matches!(scope, Scope::Devices) {
+        // Adding the public tenant can perform provider discovery, even with
+        // zero T3 exits. Keep a complete, empty manifest for fleet readers.
+        lines(&directory, Kind::T3, &[])?;
+        eprintln!("prepared 0 t3");
+        return Ok(());
+    }
+    let config = serve_file(&directory)?.config;
     let table = config.public.clone().ok_or("no [public] table")?;
     State::create(&table.state_dir).map_err(|error| error.to_string())?;
     std::fs::create_dir_all(directory.join("state/secrets"))?;
@@ -467,4 +500,35 @@ async fn machines(
         });
     }
     Ok(exits)
+}
+
+#[cfg(test)]
+mod private_tests {
+    use super::*;
+
+    #[test]
+    fn device_only_preparation_rejects_a_public_listener_or_t3_exits() -> Result<(), Failure> {
+        let temp = tempfile::tempdir()?;
+        let mut arguments = Arguments {
+            directory: temp.path().to_owned(),
+            values: Default::default(),
+        };
+        files(&arguments)?;
+        let path = temp.path().join("relay.toml");
+        assert_eq!(
+            check_private(&arguments).unwrap_err().to_string(),
+            "private-catalog requires a config without [public]"
+        );
+        let full = std::fs::read_to_string(&path)?;
+        let (private, _) = full
+            .split_once("\n[public]\n")
+            .expect("fixture has public settings");
+        std::fs::write(&path, private)?;
+        check_private(&arguments)?;
+        for count in ["0", "1", "-1", "many"] {
+            arguments.values.insert("t3".into(), count.into());
+            assert_eq!(check_private(&arguments).is_ok(), count == "0");
+        }
+        Ok(())
+    }
 }

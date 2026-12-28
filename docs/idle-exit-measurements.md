@@ -50,6 +50,15 @@ especially retained certificates, task sizes, HTTP/2 buffers and QUIC queues.
 
 ## Collect comparable samples
 
+For a local WebSocket, HTTP/2 or HTTP/3 device trial with no public listener,
+use the fleet example's `prepare --step files`, omit the generated `[public]`
+table, and use `prepare --step private-catalog` with zero T3 exits. This
+explicit mode skips adding a public tenant. Adding one can trigger provider
+discovery even with no T3 exits. Require successful preparation, an empty T3
+manifest and the exact device counts. Older examples reject this step.
+The ordinary `catalog` step remains necessary for the public and mixed
+controls. Label the two populations separately.
+
 1. On a quiet local host, alternate fresh processes in A/B then B/A order.
    Start with small connected counts. For the two sizes above, use the larger
    count of one kind with `--steps 0.25,1 --rate 100 --idle 60` and no calls
