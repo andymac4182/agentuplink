@@ -835,6 +835,22 @@ async fn a_relay_tells_its_peers_how_many_exits_it_holds() {
             .expect("the peer answers");
         assert_eq!(said(), tells);
     }
+    // A binding provider can withdraw readiness without changing the
+    // installed route table. Even an immediate recovery invalidates the
+    // local sample that preceded an unready /readyz answer.
+    fixture.server_provider.set_ready(false);
+    assert!(!fixture.server_runtime.reports_ready());
+    fixture.server_provider.set_ready(true);
+    assert!(fixture.server_runtime.reports_ready());
+    fixture.server_runtime.set_load(Some((load, period)));
+    fixture
+        .client_runtime
+        .refresh_required_routes(targets.clone())
+        .await
+        .expect("binding restored");
+    assert_eq!(said(), None, "old settled time after binding recovery");
+    let period = fixture.server_readiness.ready_period();
+    fixture.server_runtime.set_load(Some((load, period)));
     // A ready sample cannot accompany a probe once /readyz has changed,
     // even in the brief interval before the next local count.
     fixture.withdraw_server_cluster_readiness().await;

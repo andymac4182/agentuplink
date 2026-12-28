@@ -1607,12 +1607,18 @@ impl PeerRuntime {
     /// balancer is told to stop before the relay refuses, not after.
     #[must_use]
     pub fn reports_ready(&self) -> bool {
-        self.is_ready()
+        let ready = self.is_ready()
             && !self.leaving.load(Ordering::Acquire)
             && self.readiness.as_ref().is_none_or(|readiness| {
                 self.required_route_targets()
                     .is_none_or(|targets| readiness.is_ready_for(&targets))
-            })
+            });
+        // Also remember failures observed outside the publication path,
+        // for example a binding provider withdrawing its own readiness.
+        if !ready && let Some(readiness) = &self.readiness {
+            readiness.interrupt_settling();
+        }
+        ready
     }
 
     /// The routes to other relays that current signed membership requires,

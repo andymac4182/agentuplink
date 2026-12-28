@@ -1674,7 +1674,7 @@ impl PeerReadiness {
 
     /// Publish the optional load with the route evidence, behind the same
     /// revision, pin and withdrawal checks. A discarded probe changes neither.
-    pub(super) async fn record_probe_with_load_at(
+    pub(crate) async fn record_probe_with_load_at(
         &self,
         revision: PeerReadinessRevision,
         target: &PeerRouteTarget,
@@ -2178,13 +2178,13 @@ impl PeerReadiness {
         }
     }
 
-    pub(super) fn interrupt_settling(&self) {
+    pub(crate) fn interrupt_settling(&self) {
         self.shared.withdrawals.interrupt_settling();
     }
 
     /// One snapshot for the entire decision. Missing, changed or withdrawn
     /// routes withhold their loads, including those tolerated for admission.
-    pub(super) fn peer_loads(&self, targets: Vec<PeerRouteTarget>) -> PeerLoads {
+    pub(crate) fn peer_loads(&self, targets: Vec<PeerRouteTarget>) -> PeerLoads {
         let ready_period = self.ready_period();
         let table = self.current_table();
         let samples = targets
@@ -2201,7 +2201,7 @@ impl PeerReadiness {
 
     /// Check an earlier observation at the point of release. Include
     /// withdrawals still waiting for the route-table owner to fold them in.
-    pub(super) fn confirms_loads(&self, expected: &PeerLoads) -> bool {
+    pub(crate) fn confirms_loads(&self, expected: &PeerLoads) -> bool {
         let Some((listener, table)) = self.admission_sample() else {
             return false;
         };

@@ -848,8 +848,12 @@ signed route. A missing or malformed header does not change health probe
 success. Rebalancing pauses unless every other signed relay is reachable,
 every count is at most 12 seconds old, and all relays report at least 30
 continuous seconds ready. A real loss of local readiness restarts the
-30-second interval even after recovery between polls. During recovery the
-relay withholds pre-interruption counts, including delayed actor replies.
+30-second interval even after recovery between polls. The membership
+publisher checks the previous trust deadline and both signed route sets.
+A catalog outage restarts the interval even if the peer admissions and
+proofs survive. An ordinary renewal with usable evidence preserves it.
+During recovery the relay withholds pre-interruption counts, including
+delayed actor replies.
 A failed peer within the configured tolerance cancels the release budget
 but preserves local ready time if the relay stayed ready.
 A mixed group with a peer that omits this header cannot

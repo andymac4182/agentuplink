@@ -634,6 +634,9 @@ pub async fn start_cluster(
         .min(peer_limits.max_streams_per_connection);
     let peer_readiness =
         Arc::new(PeerReadiness::new(1)?.tolerating(cluster.tolerated_unreachable_peers));
+    if cluster.even_out_per_second != 0 {
+        membership.track_settling(&peer_readiness);
+    }
     // Relay liveness (E1-14): this process's own beacon, and the bounded
     // reads of its peers' beacons that let the route refresh excuse a peer
     // shared evidence says is gone.  Availability only: it is never an input
@@ -916,6 +919,9 @@ fn membership_pin_callback(
         };
         if let Err(error) = published {
             tracing::warn!(?error, "membership pin publication failed closed");
+            if let Some(membership) = membership.upgrade() {
+                membership.interrupt_settling();
+            }
             let _ = pins.replace(std::iter::empty::<SpkiSha256>());
         }
     })
@@ -929,6 +935,7 @@ fn publish_membership_pins(
     pins: &SharedPeerPins,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     if !matches!(membership.readiness(), MembershipReadiness::Ready) {
+        membership.interrupt_settling();
         pins.replace(std::iter::empty::<SpkiSha256>())?;
         return Ok(());
     }
@@ -949,6 +956,9 @@ fn publish_membership_pins(
             })?;
             digests.push(SpkiSha256::from_bytes(bytes));
         }
+    }
+    if digests.is_empty() {
+        membership.interrupt_settling();
     }
     pins.replace(digests)?;
     Ok(())
@@ -1055,6 +1065,7 @@ async fn peer_refresh_loop(
         {
             if let Err(error) = publish_membership_pins(&membership, &pins) {
                 tracing::warn!(?error, "membership pin refresh failed closed");
+                membership.interrupt_settling();
                 let _ = pins.replace(std::iter::empty::<SpkiSha256>());
             }
             if let Err(error) = peer.refresh_peer_pins().await {
