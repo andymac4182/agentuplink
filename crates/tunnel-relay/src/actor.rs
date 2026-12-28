@@ -2112,6 +2112,9 @@ struct OwnerBacklogBound {
 /// `try_keep` is refused.
 struct OwnerBacklogDrain {
     rx: mpsc::UnboundedReceiver<OwnerCleanupItem>,
+    // Direct catalog calls borrow these slots. The actor's bequest keeps
+    // the exact token and its backlog charge across an interrupted await.
+    in_flight: Vec<Option<OwnerCleanupItem>>,
     bound: Arc<OwnerBacklogBound>,
 }
 
@@ -2166,7 +2169,11 @@ impl OwnerBacklog {
                 bound: bound.clone(),
                 counters: Arc::default(),
             },
-            OwnerBacklogDrain { rx, bound },
+            OwnerBacklogDrain {
+                rx,
+                in_flight: Vec::new(),
+                bound,
+            },
         )
     }
 
@@ -2251,7 +2258,11 @@ impl OwnerBacklogDrain {
     }
 
     fn pop_front(&mut self) -> Option<OwnerCleanupItem> {
-        let item = self.rx.try_recv().ok()?;
+        let item = self
+            .in_flight
+            .iter_mut()
+            .find_map(Option::take)
+            .or_else(|| self.rx.try_recv().ok())?;
         Some(self.taken(item))
     }
 
@@ -2378,73 +2389,103 @@ async fn release_backlog_until(
     deadline: tokio::time::Instant,
     seal: bool,
 ) -> ReleaseCounts {
-    use futures_util::StreamExt as _;
-    let mut pop = || {
-        if seal {
-            backlog.pop_front_or_seal()
-        } else {
-            backlog.pop_front()
-        }
-    };
-    if tokio::time::Instant::now() >= deadline {
-        let mut abandoned = 0_usize;
-        while pop().is_some() {
-            abandoned = abandoned.saturating_add(1);
-        }
-        if seal {
-            abandoned = abandoned.saturating_add(abandon_after_seal(backlog).await);
-        }
-        return ReleaseCounts {
-            abandoned,
-            ..ReleaseCounts::default()
-        };
+    use futures_util::{StreamExt as _, stream::FuturesUnordered};
+    use tokio::time::Instant;
+
+    // A release borrows its item until this drain observes the result.
+    // Dropping all the futures leaves every unfinished slot in the bequest.
+    async fn release_slot<'a>(
+        catalog: &SharedCatalog,
+        slot: &'a mut Option<OwnerCleanupItem>,
+        deadline: Instant,
+    ) -> (&'a mut Option<OwnerCleanupItem>, bool) {
+        let item = slot.as_ref().expect("occupied owner release slot");
+        let settled = Instant::now() < deadline && release_cleanup_item(catalog, item).await;
+        (slot, settled)
     }
-    let started = AtomicUsize::new(0);
+
     let mut counts = ReleaseCounts::default();
-    let finished = tokio::time::timeout_at(deadline, async {
-        let items = std::iter::from_fn(|| {
-            let item = pop()?;
-            started.fetch_add(1, Ordering::Relaxed);
-            Some(item)
-        });
-        let mut releases = futures_util::stream::iter(items)
-            .map(|item| async move { release_cleanup_item(catalog, &item).await })
-            .buffer_unordered(OWNER_RELEASE_CONCURRENCY);
-        while let Some(settled) = releases.next().await {
+    if backlog.bound.kept.load(Ordering::Acquire) == 0 {
+        if !seal {
+            return counts;
+        }
+        backlog.rx.close();
+        if backlog.sealed_and_drained() {
+            return counts;
+        }
+    }
+    let _ = tokio::time::timeout_at(deadline, async {
+        if Instant::now() >= deadline {
+            return;
+        }
+        let mut next = || {
+            let item = backlog.rx.try_recv().ok();
+            if seal && item.is_none() {
+                backlog.rx.close();
+            }
+            item
+        };
+        let mut retire = |slot: &mut Option<OwnerCleanupItem>, settled: bool| {
+            *slot = None;
+            backlog.bound.kept.fetch_sub(1, Ordering::AcqRel);
             if settled {
                 counts.settled = counts.settled.saturating_add(1);
             } else {
                 counts.failed = counts.failed.saturating_add(1);
             }
+        };
+
+        let mut releases = FuturesUnordered::new();
+        backlog
+            .in_flight
+            .resize_with(OWNER_RELEASE_CONCURRENCY, || None);
+        for slot in &mut backlog.in_flight {
+            if slot.is_none() {
+                *slot = next();
+            }
+            if slot.is_some() {
+                releases.push(release_slot(catalog, slot, deadline));
+            }
+        }
+        while let Some((slot, settled)) = releases.next().await {
+            if Instant::now() >= deadline {
+                return;
+            }
+            retire(slot, settled);
+            *slot = next();
+            if slot.is_some() {
+                releases.push(release_slot(catalog, slot, deadline));
+            }
+        }
+        drop(releases);
+
+        // A synchronous keep already in progress can deliver after the
+        // seal. Keep that item in the same inherited storage during its
+        // catalog call in case the supervisor itself is aborted.
+        if seal {
+            backlog.rx.close();
+            while let Some(item) = backlog.rx.recv().await {
+                let slot = &mut backlog.in_flight[0];
+                *slot = Some(item);
+                let (slot, settled) = release_slot(catalog, slot, deadline).await;
+                if Instant::now() >= deadline {
+                    return;
+                }
+                retire(slot, settled);
+            }
         }
     })
-    .await
-    .is_ok();
-    counts.abandoned = started
-        .load(Ordering::Relaxed)
-        .saturating_sub(counts.settled.saturating_add(counts.failed));
-    if !finished {
-        while pop().is_some() {
+    .await;
+    // A normal deadline ends this attempt. Unlike an abort it must not
+    // grant a second release budget to the supervisor.
+    if Instant::now() >= deadline {
+        while backlog.pop_front().is_some() {
             counts.abandoned = counts.abandoned.saturating_add(1);
         }
-    }
-    if seal {
-        // The seal closed the channel; an item whose keep was already under
-        // way then is delivered after it.  Take those too, so that nothing
-        // kept is ever left behind the seal (task row M6-C189).
-        while let Some(item) = backlog.next_after_seal().await {
-            let outcome = if tokio::time::Instant::now() < deadline {
-                tokio::time::timeout_at(deadline, release_cleanup_item(catalog, &item))
-                    .await
-                    .ok()
-            } else {
-                None
-            };
-            match outcome {
-                Some(true) => counts.settled = counts.settled.saturating_add(1),
-                Some(false) => counts.failed = counts.failed.saturating_add(1),
-                None => counts.abandoned = counts.abandoned.saturating_add(1),
-            }
+        if seal {
+            counts.abandoned = counts
+                .abandoned
+                .saturating_add(abandon_after_seal(backlog).await);
         }
     }
     counts
@@ -2546,7 +2587,7 @@ fn log_stranded_owner_release(attempted: usize, abandoned: usize) {
             attempted,
             abandoned,
             timeout_ms = CLEANUP_SHUTDOWN_TIMEOUT.as_millis(),
-            "owner cleanup kept for the cleanup queue when the relay actor ended exceeded the release deadline; lease expiry is the fencing fallback"
+            "owner cleanup left when the relay actor ended failed or exceeded its deadline, leaving unsettled owners to lease expiry"
         );
     } else if attempted > 0 {
         tracing::warn!(
@@ -2562,14 +2603,21 @@ fn log_stranded_release(released: usize, abandoned: usize) {
             released,
             abandoned,
             timeout_ms = CLEANUP_SHUTDOWN_TIMEOUT.as_millis(),
-            "owner claims still parked when the relay actor ended exceeded the release deadline; lease expiry is the fencing fallback"
+            "stranded owner cleanup failed or exceeded its deadline, leaving unsettled owners to lease expiry"
         );
     } else if released > 0 {
-        tracing::warn!(
-            released,
-            "owner claims still parked when the relay actor ended were released"
-        );
+        tracing::warn!(released, "stranded owner cleanup settled");
     }
+}
+
+async fn settled_before_deadline(
+    catalog: &SharedCatalog,
+    item: &OwnerCleanupItem,
+    deadline: tokio::time::Instant,
+) -> bool {
+    tokio::time::Instant::now() < deadline
+        && release_cleanup_item(catalog, item).await
+        && tokio::time::Instant::now() < deadline
 }
 
 impl Drop for StrandedClaimRelease {
@@ -2618,8 +2666,9 @@ impl Drop for StrandedClaimRelease {
                 let mut total = items.len();
                 let _ = tokio::time::timeout_at(deadline, async {
                     for item in &items {
-                        release_cleanup_item(&catalog, item).await;
-                        released = released.saturating_add(1);
+                        if settled_before_deadline(&catalog, item, deadline).await {
+                            released = released.saturating_add(1);
+                        }
                     }
                     let Some(mut late) = late else {
                         return;
@@ -2628,8 +2677,9 @@ impl Drop for StrandedClaimRelease {
                         total = total.saturating_add(1);
                         counters.aborted_found.fetch_add(1, Ordering::AcqRel);
                         counters.aborted_owners.fetch_add(1, Ordering::AcqRel);
-                        release_cleanup_item(&catalog, &item).await;
-                        released = released.saturating_add(1);
+                        if settled_before_deadline(&catalog, &item, deadline).await {
+                            released = released.saturating_add(1);
+                        }
                     }
                 })
                 .await;
