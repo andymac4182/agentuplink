@@ -84,26 +84,55 @@ pub(crate) async fn connect_m2(
         epoch: welcome.epoch,
         generation: welcome.generation,
     };
-    let data_url = data_url_for(&control_url);
-    readiness_tx
-        .send(Readiness::DataOpening)
-        .map_err(|_| ClientError::Cancelled)?;
-    let data = open_socket(
-        &data_url,
-        transport.clone(),
-        Some(&welcome.attachment_ticket),
-        crate::DATA_SUBPROTOCOL,
-        MAX_FRAME_LEN,
-        &options.cancellation,
-    )
-    .await?;
-    let data_ready = receive_data_ready(&mut control, &options.cancellation).await?;
-    validate_data_ready_m2(&data_ready, &session, &welcome)?;
-    ask_for_a_sign_of_life(&mut control, &options.cancellation).await?;
+    let lazy_parked = welcome
+        .supported_features
+        .iter()
+        .any(|feature| feature == tunnel_protocol::IDLE_DATA_PARK_LAZY_FEATURE);
     let rotation_config =
         negotiated_rotation_config(&options.config, &welcome, negotiated_small_256)?;
+    let (data_sink, data_stream, active_local_addr, ready_info) = if lazy_parked {
+        ask_for_a_sign_of_life(&mut control, &options.cancellation).await?;
+        (
+            None,
+            None,
+            None,
+            SessionInfo {
+                session_id: session.session_id.clone(),
+                epoch: session.epoch,
+                generation: session.generation,
+            },
+        )
+    } else {
+        let data_url = data_url_for(&control_url);
+        readiness_tx
+            .send(Readiness::DataOpening)
+            .map_err(|_| ClientError::Cancelled)?;
+        let data = open_socket(
+            &data_url,
+            transport.clone(),
+            Some(&welcome.attachment_ticket),
+            crate::DATA_SUBPROTOCOL,
+            MAX_FRAME_LEN,
+            &options.cancellation,
+        )
+        .await?;
+        let data_ready = receive_data_ready(&mut control, &options.cancellation).await?;
+        validate_data_ready_m2(&data_ready, &session, &welcome)?;
+        ask_for_a_sign_of_life(&mut control, &options.cancellation).await?;
+        let active_local_addr = socket_local_addr(&data);
+        let (data_sink, data_stream) = split_device_socket(data);
+        (
+            Some(data_sink),
+            Some(data_stream),
+            active_local_addr,
+            SessionInfo {
+                session_id: data_ready.session_id.clone(),
+                epoch: data_ready.epoch,
+                generation: data_ready.generation,
+            },
+        )
+    };
     let control_local_addr = socket_local_addr(&control);
-    let active_local_addr = socket_local_addr(&data);
     let control_path = options
         .config
         .connection
@@ -111,12 +140,6 @@ pub(crate) async fn connect_m2(
         .then(|| tcp_path(&control))
         .flatten();
     let (control_sink, control_stream) = split_device_socket(control);
-    let (data_sink, data_stream) = split_device_socket(data);
-    let ready_info = SessionInfo {
-        session_id: data_ready.session_id.clone(),
-        epoch: data_ready.epoch,
-        generation: data_ready.generation,
-    };
     let cancellation = options.cancellation.clone();
     let actor_cancel = cancellation.clone();
     // Only this session's config is pinned. A later full reconnect can
@@ -125,7 +148,11 @@ pub(crate) async fn connect_m2(
     let mut actor_config = options.config.clone();
     actor_config.connection.transport = selected;
     let mut initial_status = status_rx.borrow().clone();
-    initial_status.phase = "active".to_owned();
+    initial_status.phase = if lazy_parked {
+        "parked".to_owned()
+    } else {
+        "active".to_owned()
+    };
     initial_status.session_id = Some(session.session_id.clone());
     initial_status.epoch = Some(session.epoch);
     initial_status.active_generation = Some(session.generation);
@@ -268,6 +295,7 @@ pub(super) fn m2_hello(config: &SessionConfig) -> ControlMessage {
     // The relay lists this back only when `idle_data_park_seconds` is set.
     // An older relay ignores the offer and keeps two sockets.
     features.push(tunnel_protocol::IDLE_DATA_PARK_FEATURE.to_owned());
+    features.push(tunnel_protocol::IDLE_DATA_PARK_LAZY_FEATURE.to_owned());
     let hello = Hello {
         message_id: message_id(),
         connector_id: config.device_id.clone(),

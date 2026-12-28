@@ -2585,6 +2585,8 @@ pub(super) struct DeviceSession {
     /// Opt-in idle-parked data socket. Disabled unless both peers selected
     /// `idle-data-park-v1`.
     pub(super) idle_park: idle_park::SessionPark,
+    /// Compact rotation state while parked. `rotation` stays `None` then.
+    pub(super) parked_rotation: Option<idle_park::ParkedRotation>,
 }
 
 /// Whether this relay's device data route would admit a rotation candidate

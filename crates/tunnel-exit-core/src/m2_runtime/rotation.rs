@@ -2851,7 +2851,15 @@ impl M2Actor {
             return self.defer_candidate_abort(attempt, evidence, CandidateLoss::Closed);
         }
         if self.active.key == *key {
-            if self.data_parked || self.pending_wake.is_some() {
+            if self.pending_wake.is_some() {
+                // A late DATA_READY could still be in flight on control.
+                // Rejoin before accepting another wake or any OPEN.
+                return Err(ClientError::Transport {
+                    scope: "park wake",
+                    detail: "data socket closed before DATA_READY".to_owned(),
+                });
+            }
+            if self.data_parked {
                 let carried_controls = std::mem::take(&mut self.active.pending_controls);
                 let active =
                     std::mem::replace(&mut self.active, recovery_placeholder(carried_controls));

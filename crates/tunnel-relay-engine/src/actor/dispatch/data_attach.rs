@@ -581,8 +581,19 @@ impl RelayActor {
             &ticket.connection_id,
         ))
         .map_err(|error| RelayError::Protocol(error.to_string()))?;
-        queue_control(&session.control_tx, &session.queue_budget, ready)
+        let ready = reserve_control_slot(&session.control_tx, &session.queue_budget, ready)
             .map_err(|_| RelayError::Overloaded("control queue is full"))?;
+        if wake_attach {
+            let rotation = session
+                .rotation
+                .as_mut()
+                .ok_or(RelayError::Conflict("parked rotation is not ready"))?;
+            rotation
+                .state
+                .adopt_parked_wake(ticket.generation, ticket.connection_id.clone())
+                .map_err(|_| RelayError::Conflict("park wake generation was rejected"))?;
+        }
+        ready.send();
         let disconnecting = Arc::new(AtomicBool::new(false));
         let registered = DataCarrier {
             context,
@@ -611,11 +622,7 @@ impl RelayActor {
             if matches!(ticket.kind, TicketKind::Wake) {
                 session.generation = ticket.generation;
                 session.connection_id = ticket.connection_id.clone();
-                if let Some(rotation) = session.rotation.as_mut() {
-                    let _ = rotation
-                        .state
-                        .adopt_parked_wake(ticket.generation, ticket.connection_id.clone());
-                }
+                session.parked_rotation = None;
                 let _ = session.idle_park.transition(idle_park::ParkEvent::Woke);
                 session.idle_park.wake_deadline = None;
                 session.idle_park.note_busy();

@@ -81,6 +81,18 @@ value selects `idle-data-park-v1` only for an exit that advertised that
 feature in `HELLO`. An older exit keeps two sockets. While the data socket
 is attached, scheduled 300-second rotation is unchanged.
 
+When `idle_data_park_seconds > 0` and an M2 `HELLO` advertises both
+`idle-data-park-v1` and `idle-data-park-lazy-v1`, `WELCOME` lists both
+features back and the session starts parked with the control socket only.
+The exit does not dial an initial data socket. `WELCOME` still carries a
+ticket-shaped `attachment_ticket` so `Welcome::validate()` succeeds; the
+relay does not register that unused value as `TicketKind::Initial`. The
+first consumer `OPEN` or unary echo triggers `DATA_WAKE` on the existing
+wake-ticket path.
+
+An exit that advertised only `idle-data-park-v1` still attaches its
+initial data socket and parks after `idle_data_park_seconds`.
+
 After the negotiated idle window with no active streams, no pending
 terminals or replay debt, and no rotation or recovery, the owner sends
 `DATA_PARK` for the active generation and connection ID. The exit closes
@@ -93,14 +105,14 @@ generation, and holds the `OPEN` until `DATA_READY`. Concurrent `OPEN`s
 share that one dial. If the data socket does not attach before the
 handshake budget, or the session is revoked, the held calls fail
 `not_dispatched` and the exit stays parked or the session closes. The
-first call after idle therefore costs one extra round trip.
+first call after idle waits for a new authenticated data connection.
 
 ## Bootstrap and attachment
 
 1. The Rust CLI connector establishes the control connection with **mutual TLS**: verify the relay server certificate and present an enrolled device client certificate. Direct TLS verifies the certificate chain, validity and device identity before upgrade. With [CloudFront passthrough](cloudfront.md), CloudFront checks possession and the relay verifies the forwarded viewer chain on each upgrade over a pinned origin connection. Ordinary HTTP headers cannot authenticate a device.
 2. `HELLO` advertises supported protocol major/minor versions, connector identity and supported transport features. The relay checks the device identity against the enrolled, active credential in the catalog and negotiates a common version before allocating stream resources.
-3. `WELCOME` returns the session, epoch, negotiated limits, heartbeat policy, effective rotation policy and an opaque reconnect credential. It also returns a short-lived, single-use attachment ticket for the initial data generation.
-4. The connector opens every initial, candidate and recovery data connection using mTLS with the same enrolled device identity. An authorization header carries the attachment ticket. The owner consumes it atomically, verifying expiry and binding to tenant, connector, device certificate public-key fingerprint, session, epoch, generation, connection ID and intended data endpoint. The ticket supplements mTLS; neither alone authorizes a data attachment.
+3. `WELCOME` returns the session, epoch, negotiated limits, heartbeat policy, effective rotation policy and an opaque reconnect credential. It also returns a short-lived, single-use attachment ticket for the initial data generation, except when `idle-data-park-lazy-v1` is selected. That session starts parked with an unused value in the attachment field. Its first usable ticket is the later `DATA_WAKE` ticket.
+4. The connector opens every initial, candidate and recovery data connection using mTLS with the same enrolled device identity. An authorization header carries the attachment ticket. The owner consumes it atomically, verifying expiry and binding to tenant, connector, device certificate public-key fingerprint, session, epoch, generation, connection ID and intended data endpoint. The ticket supplements mTLS; neither alone authorizes a data attachment. A lazy-parked session skips the initial data dial.
 5. The relay reports `DATA_READY` on the control channel after the attachment is accepted. It accepts streams only once an active data socket is ready. A parked session holds the `OPEN` until that wake attach completes, bounded by the caller's deadline.
 
 Attachment tickets cannot create a control session, select a different tenant or generation, or be reused. A reconnect credential also supplements device mTLS and must match the original active device credential binding; it never bypasses certificate verification or revocation. Tickets and reconnect credentials are redacted from logs. Retry after an ambiguous attachment failure closes the uncertain transport before a fresh attachment attempt with a new ticket, generation and connection ID.

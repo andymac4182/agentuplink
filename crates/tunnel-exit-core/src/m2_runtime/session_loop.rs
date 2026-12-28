@@ -12,8 +12,8 @@ pub(super) async fn run_m2_session(
     control_sink: ClientSink,
     mut control_stream: ClientStream,
     control_path: Option<TcpPath>,
-    data_sink: ClientSink,
-    data_stream: ClientStream,
+    data_sink: Option<ClientSink>,
+    data_stream: Option<ClientStream>,
     cancellation: CancellationToken,
     readiness: watch::Sender<Readiness>,
     status: watch::Sender<ConnectionStatus>,
@@ -124,16 +124,30 @@ pub(super) async fn run_m2_session(
         config.limits.max_queue_bytes
     };
     let data_budget = Arc::new(QueueBudget::new(session_queue_bytes));
-    let active_key = CarrierKey::new(session.generation, welcome.connection_id.clone());
-    let active = spawn_carrier(
-        active_key,
-        data_sink,
-        data_stream,
-        events_tx.clone(),
-        cancellation.clone(),
-        active_local_addr,
-        None,
-    );
+    let lazy_parked = welcome
+        .supported_features
+        .iter()
+        .any(|feature| feature == tunnel_protocol::IDLE_DATA_PARK_LAZY_FEATURE);
+    let active = match (data_sink, data_stream) {
+        (Some(data_sink), Some(data_stream)) => {
+            let active_key = CarrierKey::new(session.generation, welcome.connection_id.clone());
+            spawn_carrier(
+                active_key,
+                data_sink,
+                data_stream,
+                events_tx.clone(),
+                cancellation.clone(),
+                active_local_addr,
+                None,
+            )
+        }
+        (None, None) if lazy_parked => recovery_placeholder(BTreeMap::new()),
+        _ => {
+            return Err(ClientError::Protocol(
+                "data socket is required unless idle-data-park-lazy-v1 is selected".to_owned(),
+            ));
+        }
+    };
     let rotation = RotationState::new(
         session.session_id.clone(),
         owner_id.clone(),
@@ -207,11 +221,11 @@ pub(super) async fn run_m2_session(
             .supported_features
             .iter()
             .any(|feature| feature == tunnel_protocol::ROTATE_WARM_CANDIDATE_FEATURE),
-        idle_park_selected: welcome
-            .supported_features
-            .iter()
-            .any(|feature| feature == tunnel_protocol::IDLE_DATA_PARK_FEATURE),
-        data_parked: false,
+        idle_park_selected: welcome.supported_features.iter().any(|feature| {
+            feature == tunnel_protocol::IDLE_DATA_PARK_FEATURE
+                || feature == tunnel_protocol::IDLE_DATA_PARK_LAZY_FEATURE
+        }),
+        data_parked: lazy_parked,
         pending_wake: None,
         candidate_warm: None,
         warm_totals: Arc::default(),

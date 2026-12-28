@@ -66,6 +66,13 @@ impl RelayActor {
             return freeze_hold::Admission::Refused;
         }
         let park_hold = Self::park_hold_needed(session);
+        if park_hold && !session.owner_fencing.is_settled() {
+            let _ = response.send(EchoOutcome::Failure {
+                code: "OWNER_FENCING_REQUIRED",
+                execution: "not_dispatched",
+            });
+            return freeze_hold::Admission::Refused;
+        }
         if park_hold {
             return self.hold_park_echo(DispatchRequest {
                 consumer,
@@ -409,6 +416,10 @@ impl RelayActor {
             return freeze_hold::Admission::Refused;
         }
         let park_hold = Self::park_hold_needed(session);
+        if park_hold && !session.owner_fencing.is_settled() {
+            let _ = response.send(Err(RelayError::OwnerNotReady));
+            return freeze_hold::Admission::Refused;
+        }
         if park_hold {
             return self.hold_park_stream(
                 consumer,

@@ -35,6 +35,30 @@ async fn abort(
         .expect("ABORTED")
 }
 
+#[tokio::test]
+async fn park_wake_socket_loss_before_ready_requires_a_fresh_session() {
+    let (mut actor, active, _receiver, mut control) =
+        test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+    actor.data_parked = true;
+    actor.pending_wake = Some(tunnel_protocol::DataWake {
+        session_id: actor.session.session_id.clone(),
+        epoch: actor.session.epoch,
+        generation: active.generation,
+        connection_id: active.connection_id.clone(),
+        ..tunnel_protocol::DataWake::default()
+    });
+
+    let result = actor.mark_carrier_closed(&active, true, true).await;
+    assert!(matches!(
+        result,
+        Err(ClientError::Transport {
+            scope: "park wake",
+            ..
+        })
+    ));
+    assert!(drain_control_messages(&mut control).is_empty());
+}
+
 /// A loss that was reported while the rotation was being prepared is not
 /// reported again when that rotation ends.
 #[tokio::test]

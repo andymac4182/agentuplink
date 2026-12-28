@@ -185,7 +185,10 @@ impl RelayActor {
         let command_tx = self.command_tx.clone();
         let options = self.options.clone();
         let data_connection_id = wire::random_token();
-        let issue_in_catalog = options.cluster.is_some() && !self.local_tickets;
+        let skip_initial_ticket =
+            idle_park::hello_selects_idle_park_lazy(&hello, options.idle_data_park_seconds);
+        let issue_in_catalog =
+            options.cluster.is_some() && !self.local_tickets && !skip_initial_ticket;
         let cancel = self.options.shutdown.clone();
         let node_fence = Arc::clone(&self.node_fence);
         // Parked before the task exists, so a task aborted mid-claim with the
@@ -379,7 +382,10 @@ impl RelayActor {
         let device_id = device.device_id;
         let tenant_id = device.tenant_id;
         let data_connection_id = wire::random_token();
-        let issue_in_catalog = options.cluster.is_some() && !self.local_tickets;
+        let skip_initial_ticket =
+            idle_park::hello_selects_idle_park_lazy(&hello, options.idle_data_park_seconds);
+        let issue_in_catalog =
+            options.cluster.is_some() && !self.local_tickets && !skip_initial_ticket;
         let cancel = self.options.shutdown.clone();
         let node_fence = Arc::clone(&self.node_fence);
         // Parked before the task exists, so a task aborted mid-claim with the
@@ -625,7 +631,10 @@ impl RelayActor {
         let welcome_message_id = wire::random_token();
         let cluster_profile = self.options.cluster.is_some();
         let catalog_required = cluster_profile && !self.local_tickets;
-        if catalog_required && catalog_ticket.is_none() {
+        if catalog_required
+            && catalog_ticket.is_none()
+            && !idle_park::hello_selects_idle_park_lazy(&hello, self.options.idle_data_park_seconds)
+        {
             let token = claim.token;
             if let Some(cleanup) = owner_cleanup.as_mut() {
                 cleanup.disarm();
@@ -663,11 +672,10 @@ impl RelayActor {
             .features
             .iter()
             .any(|feature| feature == tunnel_protocol::ROTATE_WARM_CANDIDATE_FEATURE);
-        let idle_data_park = self.options.idle_data_park_seconds > 0
-            && hello
-                .features
-                .iter()
-                .any(|feature| feature == tunnel_protocol::IDLE_DATA_PARK_FEATURE);
+        let idle_data_park =
+            idle_park::hello_selects_idle_park(&hello, self.options.idle_data_park_seconds);
+        let idle_data_park_lazy =
+            idle_park::hello_selects_idle_park_lazy(&hello, self.options.idle_data_park_seconds);
         let profile = if hello
             .features
             .iter()
@@ -677,6 +685,7 @@ impl RelayActor {
         } else {
             RuntimeProfile::M1
         };
+        let idle_data_park_lazy = idle_data_park_lazy && matches!(profile, RuntimeProfile::M2);
         // The larger HTTP profile is an M2-only, two-sided opt-in.  In
         // particular, an M1 HELLO can never make the relay advertise an
         // extended capability even when the local deployment enables it.
@@ -735,37 +744,39 @@ impl RelayActor {
         } else {
             String::new()
         };
-        self.tickets.insert(
-            ticket.clone(),
-            Ticket {
-                value: ticket.clone(),
-                tenant_id: device_identity.tenant_id,
-                device_id,
-                spki: spki.clone(),
-                session_id: session_id.clone(),
-                epoch: claim.token.epoch,
-                generation: 1,
-                welcome_message_id: welcome_message_id.clone(),
-                connection_id: data_connection_id.clone(),
-                issued_at_wall: ticket_issued_at_wall,
-                expires_at_wall: ticket_expires_at_wall,
-                expires_at: Instant::now() + wire::TICKET_TTL,
-                phase: TicketPhase::Issued,
-                owner: claim.token.clone(),
-                kind: TicketKind::Initial,
-                catalog_purpose: catalog_ticket
-                    .as_ref()
-                    .map(|_| INITIAL_ATTACHMENT_PURPOSE.to_owned())
-                    .unwrap_or_default(),
-                binding_digest: ticket_binding_digest,
-                locator_digest: ticket_locator_digest,
-                authority: if catalog_required {
-                    TicketAuthority::Catalog
-                } else {
-                    TicketAuthority::Relay
+        if !idle_data_park_lazy {
+            self.tickets.insert(
+                ticket.clone(),
+                Ticket {
+                    value: ticket.clone(),
+                    tenant_id: device_identity.tenant_id,
+                    device_id,
+                    spki: spki.clone(),
+                    session_id: session_id.clone(),
+                    epoch: claim.token.epoch,
+                    generation: 1,
+                    welcome_message_id: welcome_message_id.clone(),
+                    connection_id: data_connection_id.clone(),
+                    issued_at_wall: ticket_issued_at_wall,
+                    expires_at_wall: ticket_expires_at_wall,
+                    expires_at: Instant::now() + wire::TICKET_TTL,
+                    phase: TicketPhase::Issued,
+                    owner: claim.token.clone(),
+                    kind: TicketKind::Initial,
+                    catalog_purpose: catalog_ticket
+                        .as_ref()
+                        .map(|_| INITIAL_ATTACHMENT_PURPOSE.to_owned())
+                        .unwrap_or_default(),
+                    binding_digest: ticket_binding_digest,
+                    locator_digest: ticket_locator_digest,
+                    authority: if catalog_required {
+                        TicketAuthority::Catalog
+                    } else {
+                        TicketAuthority::Relay
+                    },
                 },
-            },
-        );
+            );
+        }
         let http_open_reservations = profile.supports_rotation()
             && self.options.limits.http_open_reservations
             && self.options.challenge_interval >= tunnel_protocol::http_open::MAX_LIFETIME
@@ -871,6 +882,7 @@ impl RelayActor {
                 http_response_growth,
                 http_body_zstd: http_body_zstd.selected(),
                 idle_data_park: idle_data_park && matches!(profile, RuntimeProfile::M2),
+                idle_data_park_lazy,
                 http_window_framing: http_stream::HttpWindows::framing_selected(
                     http_open_256,
                     &hello.features,
@@ -944,6 +956,7 @@ impl RelayActor {
         } else {
             tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES
         };
+        let mut parked_rotation = None;
         let rotation = if profile.supports_rotation() {
             let mut protocol_config = match runtime::protocol_rotation_config_ms(
                 rotation_interval_ms,
@@ -970,40 +983,54 @@ impl RelayActor {
                 data_connection_id.clone(),
                 protocol_config,
             ) {
-                Ok(state) => Some(Box::new(RotationRuntime {
-                    state,
-                    max_roster_entries,
-                    attempt: None,
-                    attempt_deadline_ms: None,
-                    snapshot_id: String::new(),
-                    barrier_rx: None,
-                    candidate: None,
-                    old_connection_id: data_connection_id.clone(),
-                    prepare_message_id: String::new(),
-                    last_message_id: String::new(),
-                    abort: crate::actor::AbortExchange::NotSent,
-                    peer_message_id: String::new(),
-                    quiesce_message_id: String::new(),
-                    frozen_message_id: String::new(),
-                    commit_message_id: String::new(),
-                    retire_message_id: String::new(),
-                    peer_pins: crate::actor::PeerPhasePins::default(),
-                    tombstones: VecDeque::new(),
-                    fences: crate::actor::RotationFences::default(),
-                    replayed_frames: 0,
-                    refused_control_bytes: None,
-                    pending_ticket: None,
-                    journal: ControlJournal::new(
-                        tunnel_protocol::control_journal::MAX_JOURNAL_ENTRIES,
-                        self.options.limits.max_queue_bytes.min(4 * 1024 * 1024),
-                        monotonic_millis(),
-                        monotonic_millis().saturating_add(overlap_timeout_ms),
-                    )
-                    .expect("validated rotation journal bounds"),
-                    pending_recovery: None,
-                    recovery: None,
-                    completed_rotation_diagnostics: None,
-                })),
+                Ok(state) => {
+                    if idle_data_park_lazy {
+                        parked_rotation = Some(idle_park::ParkedRotation {
+                            config: state.config(),
+                            generation: 1,
+                            connection_id: data_connection_id.clone(),
+                            generation_high_watermark: state.generation_high_watermark(),
+                            used_connection_ids: state.used_connection_ids().clone(),
+                            max_roster_entries,
+                        });
+                        None
+                    } else {
+                        Some(Box::new(RotationRuntime {
+                            state,
+                            max_roster_entries,
+                            attempt: None,
+                            attempt_deadline_ms: None,
+                            snapshot_id: String::new(),
+                            barrier_rx: None,
+                            candidate: None,
+                            old_connection_id: data_connection_id.clone(),
+                            prepare_message_id: String::new(),
+                            last_message_id: String::new(),
+                            abort: crate::actor::AbortExchange::NotSent,
+                            peer_message_id: String::new(),
+                            quiesce_message_id: String::new(),
+                            frozen_message_id: String::new(),
+                            commit_message_id: String::new(),
+                            retire_message_id: String::new(),
+                            peer_pins: crate::actor::PeerPhasePins::default(),
+                            tombstones: VecDeque::new(),
+                            fences: crate::actor::RotationFences::default(),
+                            replayed_frames: 0,
+                            refused_control_bytes: None,
+                            pending_ticket: None,
+                            journal: ControlJournal::new(
+                                tunnel_protocol::control_journal::MAX_JOURNAL_ENTRIES,
+                                self.options.limits.max_queue_bytes.min(4 * 1024 * 1024),
+                                monotonic_millis(),
+                                monotonic_millis().saturating_add(overlap_timeout_ms),
+                            )
+                            .expect("validated rotation journal bounds"),
+                            pending_recovery: None,
+                            recovery: None,
+                            completed_rotation_diagnostics: None,
+                        }))
+                    }
+                }
                 Err(error) => {
                     let token = claim.token;
                     if let Some(cleanup) = owner_cleanup.as_mut() {
@@ -1017,9 +1044,13 @@ impl RelayActor {
         } else {
             None
         };
-        let last_rotation = rotation.as_ref().map_or_else(Instant::now, |rotation| {
+        let last_rotation = if let Some(rotation) = rotation.as_ref() {
             self.initial_last_rotation(&key, rotation.state.config().rotation_interval_ms)
-        });
+        } else if let Some(parked) = parked_rotation.as_ref() {
+            self.initial_last_rotation(&key, parked.config.rotation_interval_ms)
+        } else {
+            Instant::now()
+        };
         let round_trip = Arc::new(crate::round_trip::RoundTrip::new());
         self.insert_session(
             scope,
@@ -1030,7 +1061,7 @@ impl RelayActor {
                 control_tx,
                 silence_check: silence_check.clone(),
                 active_carrier: None,
-                told_ready: false,
+                told_ready: idle_data_park_lazy,
                 generation: 1,
                 connection_id: data_connection_id.clone(),
                 profile,
@@ -1096,9 +1127,14 @@ impl RelayActor {
                 warm: warm::SessionWarm::new(
                     advertises_warm_candidate && matches!(profile, RuntimeProfile::M2),
                 ),
-                idle_park: idle_park::SessionPark::selected(
-                    idle_data_park && matches!(profile, RuntimeProfile::M2),
-                ),
+                idle_park: if idle_data_park_lazy {
+                    idle_park::SessionPark::selected_lazy()
+                } else {
+                    idle_park::SessionPark::selected(
+                        idle_data_park && matches!(profile, RuntimeProfile::M2),
+                    )
+                },
+                parked_rotation,
             }),
         );
         // The session now owns this exact token.  Its close path performs the

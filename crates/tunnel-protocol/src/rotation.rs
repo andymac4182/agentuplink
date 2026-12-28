@@ -699,6 +699,43 @@ impl RotationState {
         self.generation_high_watermark
     }
 
+    /// Physical connection IDs this session has already claimed.
+    #[must_use]
+    pub fn used_connection_ids(&self) -> &BTreeSet<String> {
+        &self.used_connection_ids
+    }
+
+    /// Restore watermark and connection-id history after an idle park dropped
+    /// the live runtime. The machine must still be `Active` with no attempt.
+    pub fn restore_parked_idle(
+        &mut self,
+        generation_high_watermark: u64,
+        used_connection_ids: BTreeSet<String>,
+    ) -> Result<(), RotationError> {
+        if self.phase != RotationPhase::Active || self.attempt.is_some() {
+            return Err(RotationError::InvalidPhase {
+                expected: RotationPhase::Active,
+                actual: self.phase,
+            });
+        }
+        if generation_high_watermark < self.active_generation {
+            return Err(RotationError::GenerationNotMonotonic {
+                previous: generation_high_watermark,
+                proposed: self.active_generation,
+            });
+        }
+        self.generation_high_watermark = generation_high_watermark;
+        self.used_connection_ids = used_connection_ids;
+        if !self
+            .used_connection_ids
+            .contains(&self.active_connection_id)
+        {
+            self.used_connection_ids
+                .insert(self.active_connection_id.clone());
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub const fn config(&self) -> RotationConfig {
         self.config
@@ -4417,6 +4454,28 @@ mod tests {
         ));
         assert!(matches!(
             machine.adopt_parked_wake(5, "data-old"),
+            Err(RotationError::ConnectionReuse)
+        ));
+    }
+
+    #[test]
+    fn restore_parked_idle_keeps_the_generation_watermark() {
+        let mut machine = state();
+        machine
+            .adopt_parked_wake(4, "data-wake")
+            .expect("wake generation");
+        let used = machine.used_connection_ids().clone();
+        let mut restored = state();
+        restored
+            .restore_parked_idle(4, used)
+            .expect("restore parked idle");
+        assert_eq!(restored.generation_high_watermark(), 4);
+        restored
+            .adopt_parked_wake(5, "data-wake-2")
+            .expect("next wake");
+        assert_eq!(restored.generation_high_watermark(), 5);
+        assert!(matches!(
+            restored.adopt_parked_wake(6, "data-wake"),
             Err(RotationError::ConnectionReuse)
         ));
     }

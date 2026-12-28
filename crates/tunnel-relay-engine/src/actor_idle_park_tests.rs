@@ -163,7 +163,7 @@ fn oidc() -> Arc<OidcVerifier> {
     Arc::new(OidcVerifier::new(oidc).expect("verifier"))
 }
 
-fn m2_hello(device_id: Uuid, message_id: &str, park: bool) -> Hello {
+fn m2_hello_features(device_id: Uuid, message_id: &str, park: bool, lazy: bool) -> Hello {
     let mut hello = hello(device_id, message_id);
     hello
         .features
@@ -172,6 +172,11 @@ fn m2_hello(device_id: Uuid, message_id: &str, park: bool) -> Hello {
         hello
             .features
             .push(tunnel_protocol::IDLE_DATA_PARK_FEATURE.to_owned());
+    }
+    if lazy {
+        hello
+            .features
+            .push(tunnel_protocol::IDLE_DATA_PARK_LAZY_FEATURE.to_owned());
     }
     hello
 }
@@ -223,6 +228,14 @@ struct SessionFixture {
 
 impl SessionFixture {
     async fn start(park_seconds: u64, advertise_park: bool) -> Self {
+        Self::start_features(park_seconds, advertise_park, false).await
+    }
+
+    async fn start_lazy(park_seconds: u64) -> Self {
+        Self::start_features(park_seconds, true, true).await
+    }
+
+    async fn start_features(park_seconds: u64, advertise_park: bool, advertise_lazy: bool) -> Self {
         let (fixture, device_id, tenant_id, _, spki, _) = shared_device_fixture();
         let catalog = Arc::new(MemoryCatalog::new());
         catalog.seed_fixture(&fixture).await.expect("seed");
@@ -239,7 +252,7 @@ impl SessionFixture {
             .register_forwarded_control(
                 identity,
                 spki.clone(),
-                m2_hello(device_id, "hello-park", advertise_park),
+                m2_hello_features(device_id, "hello-park", advertise_park, advertise_lazy),
             )
             .await
             .expect("register");
@@ -247,6 +260,9 @@ impl SessionFixture {
             ControlMessage::Welcome(welcome) => welcome,
             other => panic!("expected WELCOME, got {other:?}"),
         };
+        ControlMessage::Welcome(welcome.clone())
+            .validate()
+            .expect("welcome validates");
         if park_seconds > 0 && advertise_park {
             assert!(
                 welcome
@@ -261,6 +277,36 @@ impl SessionFixture {
                     .iter()
                     .any(|feature| feature == tunnel_protocol::IDLE_DATA_PARK_FEATURE)
             );
+        }
+        let lazy_selected = park_seconds > 0 && advertise_park && advertise_lazy;
+        assert_eq!(
+            welcome
+                .supported_features
+                .iter()
+                .any(|feature| feature == tunnel_protocol::IDLE_DATA_PARK_LAZY_FEATURE),
+            lazy_selected
+        );
+        if lazy_selected {
+            let (_data_tx, data_rx) = mpsc::channel(1);
+            let key = registration.key;
+            return Self {
+                handle,
+                catalog,
+                key: key.clone(),
+                control_rx: registration.rx,
+                data_rx,
+                carrier: CarrierKey {
+                    session: key,
+                    generation: 1,
+                    connection_id: welcome.connection_id.clone(),
+                },
+                _ticket: welcome.attachment_ticket,
+                tenant_id,
+                device_id,
+                user_id: Uuid::from_u128(11),
+                service_id: Uuid::from_u128(31),
+                spki,
+            };
         }
         let data_identity = catalog
             .resolve_device(&spki, Utc::now())
@@ -842,4 +888,415 @@ async fn closing_a_waking_session_fails_held_opens() {
     let result = open.await.expect("join");
     assert!(result.is_err());
     session.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn lazy_session_starts_parked_without_an_initial_ticket() {
+    let mut session = SessionFixture::start_lazy(5).await;
+    let _ = drain_control(&mut session.control_rx);
+    assert_eq!(session.attached_sockets().await, 1);
+    let unused = session
+        .handle
+        .attach_forwarded_data(
+            session
+                .catalog
+                .resolve_device(&session.spki, Utc::now())
+                .await
+                .expect("resolve")
+                .expect("identity"),
+            session.spki.clone(),
+            session._ticket.clone(),
+        )
+        .await;
+    assert!(unused.is_err(), "lazy WELCOME ticket must not attach");
+    let parked = session
+        .handle
+        .mutate_for_test({
+            let device_id = session.device_id;
+            move |actor| {
+                let session = actor
+                    .sessions
+                    .values()
+                    .find(|session| session.key.device_id == device_id)
+                    .expect("session");
+                (
+                    session.idle_park.phase,
+                    session.rotation.is_none(),
+                    session.parked_rotation.is_some(),
+                    session
+                        .parked_rotation
+                        .as_ref()
+                        .map(|parked| parked.generation_high_watermark),
+                    actor
+                        .tickets
+                        .values()
+                        .any(|ticket| matches!(ticket.kind, TicketKind::Initial)),
+                )
+            }
+        })
+        .await;
+    assert_eq!(parked.0, idle_park::ParkPhase::Parked);
+    assert!(parked.1, "lazy start must not allocate RotationRuntime");
+    assert!(parked.2);
+    assert_eq!(parked.3, Some(1));
+    assert!(
+        !parked.4,
+        "lazy start must not register TicketKind::Initial"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        drain_control(&mut session.control_rx)
+            .iter()
+            .all(|message| !matches!(message, ControlMessage::DataPark(_)))
+    );
+    session.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn lazy_session_wakes_reparks_and_keeps_generation_watermark() {
+    let mut session = SessionFixture::start_lazy(1).await;
+    let _ = drain_control(&mut session.control_rx);
+    assert_eq!(session.attached_sockets().await, 1);
+
+    let open = tokio::spawn({
+        let handle = session.handle.clone();
+        let grant = session.grant();
+        let tenant_id = session.tenant_id;
+        let user_id = session.user_id;
+        let device_id = session.device_id;
+        let service_id = session.service_id;
+        async move {
+            handle
+                .open_echo_stream(
+                    AuthenticatedConsumer {
+                        tenant_id,
+                        principal_id: user_id,
+                    },
+                    device_id,
+                    service_id,
+                    grant,
+                    Utc::now() + ChronoDuration::minutes(1),
+                )
+                .await
+        }
+    });
+    let wake = wait_for_control(&mut session.control_rx, |message| {
+        matches!(message, ControlMessage::DataWake(_))
+    })
+    .await;
+    let ControlMessage::DataWake(wake) = wake else {
+        panic!("expected DATA_WAKE");
+    };
+    assert!(wake.generation >= 2);
+    let data_identity = session
+        .catalog
+        .resolve_device(&session.spki, Utc::now())
+        .await
+        .expect("resolve")
+        .expect("identity");
+    let data = session
+        .handle
+        .attach_forwarded_data(data_identity, session.spki.clone(), wake.attachment_ticket)
+        .await
+        .expect("wake attach");
+    session.data_rx = data.rx;
+    session.carrier = data.carrier;
+    let registration = open.await.expect("join").expect("echo admitted after wake");
+    let opened = wait_for_control(&mut session.control_rx, |message| {
+        matches!(message, ControlMessage::Open(_))
+    })
+    .await;
+    let ControlMessage::Open(open_message) = opened else {
+        panic!("expected OPEN");
+    };
+    session
+        .handle
+        .inbound_control(
+            session.key.clone(),
+            ControlMessage::Opened(Opened::new(
+                "opened-lazy",
+                open_message.message_id,
+                session.key.session_id.clone(),
+                session.key.epoch,
+                open_message.stream_id,
+                open_message.operation_id,
+                open_message.initial_send_window,
+                open_message.initial_receive_window,
+            )),
+        )
+        .await
+        .expect("opened");
+    registration.claim_admission();
+    session
+        .handle
+        .inbound_data(
+            session.carrier.clone(),
+            tunnel_protocol::Frame::reset(
+                session.key.epoch,
+                session.carrier.generation,
+                registration.stream_id,
+                1,
+                0,
+                tunnel_protocol::reset_reason::CANCELLED,
+            )
+            .encode()
+            .expect("reset"),
+        )
+        .await
+        .expect("connector reset");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut owner_seq = 0;
+    while let Ok(item) = session.data_rx.try_recv() {
+        if let DataOutbound::Binary(bytes) = item {
+            let (bytes, mut charge) = bytes.into_parts();
+            charge.release();
+            let frame = tunnel_protocol::Frame::decode(&bytes).expect("owner frame");
+            owner_seq = owner_seq.max(frame.sequence);
+        }
+    }
+    if owner_seq > 0 {
+        session
+            .handle
+            .inbound_data(
+                session.carrier.clone(),
+                tunnel_protocol::Frame::ack(
+                    session.key.epoch,
+                    session.carrier.generation,
+                    registration.stream_id,
+                    owner_seq,
+                )
+                .encode()
+                .expect("ack"),
+            )
+            .await
+            .expect("ack owner terminal");
+    }
+    let forget = wait_for_control(&mut session.control_rx, |message| {
+        matches!(message, ControlMessage::StreamForget(_))
+    })
+    .await;
+    assert!(matches!(forget, ControlMessage::StreamForget(_)));
+    drop(registration);
+
+    let park = wait_for_control(&mut session.control_rx, |message| {
+        matches!(message, ControlMessage::DataPark(_))
+    })
+    .await;
+    let ControlMessage::DataPark(park) = park else {
+        panic!("expected DATA_PARK");
+    };
+    session
+        .handle
+        .disconnect_data(session.carrier.clone())
+        .await;
+    session
+        .handle
+        .inbound_control(
+            session.key.clone(),
+            ControlMessage::DataParked(tunnel_protocol::DataParked {
+                message_id: "parked-lazy".to_owned(),
+                reply_to: park.message_id,
+                session_id: session.key.session_id.clone(),
+                epoch: session.key.epoch,
+                generation: park.generation,
+                connection_id: park.connection_id,
+            }),
+        )
+        .await
+        .expect("parked");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(session.attached_sockets().await, 1);
+    let after_park = session
+        .handle
+        .mutate_for_test({
+            let device_id = session.device_id;
+            move |actor| {
+                let session = actor
+                    .sessions
+                    .values()
+                    .find(|session| session.key.device_id == device_id)
+                    .expect("session");
+                (
+                    session.rotation.is_none(),
+                    session
+                        .parked_rotation
+                        .as_ref()
+                        .map(|parked| parked.generation_high_watermark),
+                )
+            }
+        })
+        .await;
+    assert!(after_park.0, "parked session must drop RotationRuntime");
+    assert_eq!(after_park.1, Some(wake.generation));
+    session.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn non_lazy_park_still_attaches_the_initial_data_socket() {
+    let mut session = SessionFixture::start(1, true).await;
+    let _ = drain_control(&mut session.control_rx);
+    assert_eq!(session.attached_sockets().await, 2);
+    session.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn parked_wake_waits_for_owner_fence() {
+    let mut session = SessionFixture::start_lazy(5).await;
+    let _ = drain_control(&mut session.control_rx);
+    session
+        .handle
+        .mutate_for_test({
+            let device_id = session.device_id;
+            let session_id = session.key.session_id.clone();
+            let epoch = session.key.epoch;
+            move |actor| {
+                let session = actor
+                    .sessions
+                    .values_mut()
+                    .find(|session| session.key.device_id == device_id)
+                    .expect("session");
+                session.owner_fencing = OwnerFencing::AwaitingAck {
+                    fence: tunnel_protocol::OwnerFence::new(
+                        "fence-lazy",
+                        session_id,
+                        epoch,
+                        "owner",
+                        "nonce-lazy-park",
+                        20_000,
+                    ),
+                    deadline: std::time::Instant::now() + Duration::from_secs(20),
+                };
+            }
+        })
+        .await;
+    let open = tokio::spawn({
+        let handle = session.handle.clone();
+        let grant = session.grant();
+        let tenant_id = session.tenant_id;
+        let user_id = session.user_id;
+        let device_id = session.device_id;
+        let service_id = session.service_id;
+        async move {
+            handle
+                .open_echo_stream(
+                    AuthenticatedConsumer {
+                        tenant_id,
+                        principal_id: user_id,
+                    },
+                    device_id,
+                    service_id,
+                    grant,
+                    Utc::now() + ChronoDuration::minutes(1),
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        drain_control(&mut session.control_rx)
+            .iter()
+            .all(|message| !matches!(message, ControlMessage::DataWake(_))),
+        "DATA_WAKE must wait until OWNER_FENCED"
+    );
+    let result = tokio::time::timeout(Duration::from_millis(200), open)
+        .await
+        .expect("admission finished")
+        .expect("join");
+    assert!(result.is_err());
+    session.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn lazy_wake_retry_advances_generation_after_refusal() {
+    let mut session = SessionFixture::start_lazy(5).await;
+    let _ = drain_control(&mut session.control_rx);
+    let mut previous_generation = 1;
+    for accept_attachment in [false, true] {
+        let handle = session.handle.clone();
+        let grant = session.grant();
+        let consumer = AuthenticatedConsumer {
+            tenant_id: session.tenant_id,
+            principal_id: session.user_id,
+        };
+        let device_id = session.device_id;
+        let service_id = session.service_id;
+        let open = tokio::spawn(async move {
+            handle
+                .open_echo_stream(
+                    consumer,
+                    device_id,
+                    service_id,
+                    grant,
+                    Utc::now() + ChronoDuration::minutes(1),
+                )
+                .await
+        });
+        let wake = wait_for_control(&mut session.control_rx, |message| {
+            matches!(message, ControlMessage::DataWake(_))
+        })
+        .await;
+        let ControlMessage::DataWake(wake) = wake else {
+            panic!("expected DATA_WAKE");
+        };
+        assert!(wake.generation > previous_generation);
+        previous_generation = wake.generation;
+        if accept_attachment {
+            let identity = session
+                .catalog
+                .resolve_device(&session.spki, Utc::now())
+                .await
+                .expect("resolve")
+                .expect("identity");
+            let _data = session
+                .handle
+                .attach_forwarded_data(identity, session.spki.clone(), wake.attachment_ticket)
+                .await
+                .expect("retry attached");
+            assert!(open.await.expect("join").is_ok());
+        } else {
+            let key = session.key.clone();
+            session
+                .handle
+                .mutate_for_test(move |actor| actor.fail_park_wake(&key, "DEVICE_OFFLINE"))
+                .await;
+            assert!(open.await.expect("join").is_err());
+            assert_eq!(session.attached_sockets().await, 1);
+        }
+    }
+    session.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn parked_session_is_not_due_for_scheduled_rotation() {
+    let session = SessionFixture::start_lazy(5).await;
+    let due = session
+        .handle
+        .mutate_for_test({
+            let device_id = session.device_id;
+            move |actor| {
+                actor.sessions.values().any(|session| {
+                    session.key.device_id == device_id
+                        && session.profile.supports_rotation()
+                        && session.data_tx().is_some()
+                        && !session.idle_park.parked_or_waking()
+                })
+            }
+        })
+        .await;
+    assert!(!due);
+    session.handle.shutdown().await.expect("shutdown");
+}
+
+#[test]
+fn idle_session_layout_sizes() {
+    let (control_socket_task, device_socket) = crate::http::idle_http_layout_sizes();
+    eprintln!(
+        "DeviceSession={} RotationRuntime={} ControlSocketTask={} ControlOutbound={} DeviceSocket={} SessionPark={}",
+        std::mem::size_of::<DeviceSession>(),
+        std::mem::size_of::<RotationRuntime>(),
+        control_socket_task,
+        std::mem::size_of::<ControlOutbound>(),
+        device_socket,
+        std::mem::size_of::<idle_park::SessionPark>(),
+    );
 }

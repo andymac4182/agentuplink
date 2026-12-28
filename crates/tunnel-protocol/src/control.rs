@@ -1124,6 +1124,15 @@ pub struct PrincipalSessionsEnd {
 /// whose `idle_data_park_seconds` is zero, keeps the two-socket steady state.
 pub const IDLE_DATA_PARK_FEATURE: &str = "idle-data-park-v1";
 
+/// HELLO/WELCOME capability for starting an idle-park session without an
+/// initial data socket.
+///
+/// Selected only together with [`IDLE_DATA_PARK_FEATURE`] and a positive
+/// `idle_data_park_seconds`. The first `OPEN` or unary echo then uses the
+/// existing `DATA_WAKE` ticket path. An exit that advertises only
+/// `idle-data-park-v1` still attaches its initial data socket.
+pub const IDLE_DATA_PARK_LAZY_FEATURE: &str = "idle-data-park-lazy-v1";
+
 /// DATA_WAKE asks a parked connector to attach a fresh data socket.
 ///
 /// Owner to connector only, and only where [`IDLE_DATA_PARK_FEATURE`] was
@@ -3481,5 +3490,6 @@ mod call_message_tests {
         });
         parked.validate().expect("valid DATA_PARKED");
         assert_eq!(IDLE_DATA_PARK_FEATURE, "idle-data-park-v1");
+        assert_eq!(IDLE_DATA_PARK_LAZY_FEATURE, "idle-data-park-lazy-v1");
     }
 }

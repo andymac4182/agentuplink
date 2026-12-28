@@ -75,10 +75,11 @@ pub use control::{
     Control, ControlError, ControlMessage, DEVICE_CONTROL_IDLE_TIMEOUT,
     DEVICE_CONTROL_PING_INTERVAL, DataPark, DataParked, DataReady, DataWake, GoAway, Hello,
     HttpOpenOffer, HttpStreamForget, HttpTerminalAck, IDLE_DATA_PARK_FEATURE,
-    MAX_AUTHORIZATION_MESSAGE_BYTES, MAX_CONTROL_MESSAGE_BYTES, MAX_RESULT_DETAIL_BYTES, Message,
-    Open, Opened, Ping, Pong, PrincipalSessionsEnd, Rejected, ResultDetail, ResultStatus,
-    RotationPolicy, ServiceAdvertisement, StreamReclaimed, Welcome, decode_control,
-    decode_control_with_roster_limit, encode_control, encode_control_with_roster_limit,
+    IDLE_DATA_PARK_LAZY_FEATURE, MAX_AUTHORIZATION_MESSAGE_BYTES, MAX_CONTROL_MESSAGE_BYTES,
+    MAX_RESULT_DETAIL_BYTES, Message, Open, Opened, Ping, Pong, PrincipalSessionsEnd, Rejected,
+    ResultDetail, ResultStatus, RotationPolicy, ServiceAdvertisement, StreamReclaimed, Welcome,
+    decode_control, decode_control_with_roster_limit, encode_control,
+    encode_control_with_roster_limit,
 };
 pub use frame::{
     DataContext, Frame, FrameError, FrameKind, HEADER_LEN, MAGIC, MAX_FRAME_LEN, MAX_PAYLOAD_LEN,

@@ -1408,6 +1408,14 @@ mod mcp_authorization_tests;
 mod offline_refusal_tests;
 
 #[cfg(test)]
+pub(crate) fn idle_http_layout_sizes() -> (usize, usize) {
+    (
+        std::mem::size_of::<device_ws::ControlSocketTask>(),
+        std::mem::size_of::<masque::DeviceSocket>(),
+    )
+}
+
+#[cfg(test)]
 mod caller_streams_tests;
 #[cfg(test)]
 mod exit_wait_retry_tests;

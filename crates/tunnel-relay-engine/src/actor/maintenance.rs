@@ -546,7 +546,10 @@ impl RelayActor {
             // activation/abort callback.  A no-op while still frozen.
             self.flush_frozen_writes(key);
             let rotation_due_at = self.session_for(key).and_then(|session| {
-                if !session.profile.supports_rotation() || session.data_tx().is_none() {
+                if !session.profile.supports_rotation()
+                    || session.data_tx().is_none()
+                    || session.idle_park.parked_or_waking()
+                {
                     return None;
                 }
                 let rotation = session.rotation.as_ref()?;

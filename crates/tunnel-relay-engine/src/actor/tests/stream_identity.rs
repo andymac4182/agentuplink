@@ -927,6 +927,7 @@ pub(super) fn admitted_control_actor(
         http_retirement: None,
         max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
         idle_park: super::idle_park::SessionPark::default(),
+        parked_rotation: None,
     };
     let (command_tx, command_rx) = mpsc::channel(4);
     let (terminal_tx, terminal_cleanup_rx) = mpsc::channel(super::TERMINAL_CLEANUP_BATCH);
@@ -3150,6 +3151,7 @@ async fn dropped_control_reply_preserves_open_correlation_and_bounded_reclamatio
                 http_retirement: None,
                 max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
                 idle_park: super::idle_park::SessionPark::default(),
+                parked_rotation: None,
             },
             control_rx,
         )
@@ -7496,6 +7498,7 @@ fn test_device_session(
         http_retirement: None,
         max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
         idle_park: super::idle_park::SessionPark::default(),
+        parked_rotation: None,
     }
 }
 

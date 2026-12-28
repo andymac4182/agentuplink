@@ -200,6 +200,8 @@ pub(crate) struct WelcomeM2Params<'a> {
     pub http_body_zstd: bool,
     /// Idle-parked data sockets, listed only when both peers selected it.
     pub idle_data_park: bool,
+    /// Lazy-from-start park, listed only with [`Self::idle_data_park`].
+    pub idle_data_park_lazy: bool,
 }
 
 pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
@@ -281,6 +283,11 @@ pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
         welcome
             .supported_features
             .push(tunnel_protocol::IDLE_DATA_PARK_FEATURE.to_owned());
+        if params.idle_data_park_lazy {
+            welcome
+                .supported_features
+                .push(tunnel_protocol::IDLE_DATA_PARK_LAZY_FEATURE.to_owned());
+        }
     }
     if let Some(feature) = params.http_window_feature {
         welcome

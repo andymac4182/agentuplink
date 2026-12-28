@@ -24,7 +24,8 @@ steady device connections and record any temporary third during rotation.
 | Quiet TLS | Same trial binary, `device_quiet_tls = false` and `true` | Compare WebSocket at 1,000 and 4,000 exits, then HTTP/2 at 500 and 2,000. Measure resident relay bytes per ready exit. Repeat HTTP/3 and T3 as unchanged controls. |
 | Smaller QUIC events | Same base, quiet TLS off, compare default and `--features compact-quic-events` builds of the same revision | HTTP/3 at 500 and 2,000. Check the cost of joining, coalesced packets, busy traffic and re-idling as well as idle RSS. Use WebSocket as an unchanged control. |
 | Forwarding client | Same client base, compare its default with an opt-in 16 KiB read buffer from `0c79af10` | Hold one device, first with one forwarding WebSocket, then with 16. Measure the forwarding process per open connection, separately for TCP and UDP. Direct TCP CONNECT bypasses this buffer. Exclude this case from the relay savings. |
-| Idle-parked data socket | Same trial binary, `idle_data_park_seconds = 0` and a positive value, WebSocket exits that advertise `idle-data-park-v1` | After the idle window the parked population holds one control socket per exit. Compare 16 and 48 idle WebSocket exits against the default two-socket path. The first call after park pays one wake round trip. Record the device-socket count with RSS so a parked sample is not confused with a two-socket idle population. |
+| Idle-parked data socket | Same trial binary, `idle_data_park_seconds = 0` and a positive value, WebSocket exits that advertise `idle-data-park-v1` | After the idle window the parked population holds one control socket per exit. Compare 16 and 48 idle WebSocket exits against the default two-socket path. The first call after park includes authenticated data connection setup. Record the device-socket count with RSS so a parked sample is not confused with a two-socket idle population. |
+| Lazy-from-start park | Same trial binary, `idle_data_park_seconds = 5`, WebSocket exits that advertise both `idle-data-park-v1` and `idle-data-park-lazy-v1`, with `device_quiet_tls` off and on | The session starts with one control socket. Confirm `lsof` shows 16 and 48 device sockets from ready, then settle 38 seconds and record `ps`, `footprint`, `vmmap --summary` and `heap --sortBySize`. |
 
 For the TLS comparison start the relay via `serve` with the prepared file
 and change only the top-level `device_quiet_tls` setting. Check both modes
@@ -173,6 +174,50 @@ sample. That is not the half-memory cut a closed data socket would suggest
 if the second socket were half of the resident cost, and it is not a
 20,000-exit result. An earlier unmatched run without socket counts is not
 used here.
+
+## macOS lazy-from-start park sample
+
+On 2026-12-29, macOS 27.0 arm64, Rust 1.100.1, the same device-only
+`private-catalog` fixture compared one trial relay binary at 16 and 48
+WebSocket exits. Default kept `idle_data_park_seconds = 0`. Lazy park set
+`idle_data_park_seconds = 5`; current exits advertise both
+`idle-data-park-v1` and `idle-data-park-lazy-v1`, so those sessions started
+with one control socket. Each count used a fresh relay, 38 seconds to
+settle after ready, then `lsof`, `ps`, `footprint`, `vmmap --summary` and
+`heap --sortBySize`. `lsof` counted established device-port sockets at
+ready and again after settle.
+
+A first default 16-exit `ps` RSS of 21,659,648 sat below the later lazy
+16-exit RSS and was discarded. The default row below is the matched rerun.
+
+| Case | Device sockets at 16 / 48 | `ps` RSS at 16 | `ps` RSS at 48 | RSS bytes per additional exit | `footprint` at 16 | `footprint` at 48 | `footprint` bytes per additional exit |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default (`idle_data_park_seconds = 0`, quiet TLS off) | 32 / 96 | 26,918,912 | 29,507,584 | 80,896 (79.0 KiB) | 8,750,080 | 11,324,621 | 80,454 |
+| Lazy park, quiet TLS off | 16 / 48 | 25,264,128 | 26,836,992 | 49,152 (48.0 KiB) | 7,291,904 | 8,815,616 | 47,616 |
+| Lazy park, quiet TLS on | 16 / 48 | 25,460,736 | 26,673,152 | 37,888 (37.0 KiB) | 7,455,744 | 8,635,392 | 36,864 |
+
+| Case | `DefaultMallocZone` ALLOCATED at 16 / 48 | ALLOCATED bytes per additional exit | FRAG SIZE at 16 / 48 | FRAG SIZE bytes per additional exit | `heap` live bytes at 16 / 48 | live bytes per additional exit |
+| --- | --- | ---: | --- | ---: | --- | ---: |
+| Default | 2,248,704 / 3,709,952 | 45,664 | 2,633,728 / 3,728,384 | 34,208 | 2,258,224 / 3,719,936 | 45,679 |
+| Lazy park, quiet TLS off | 1,751,040 / 2,509,824 | 23,712 | 2,230,272 / 3,060,736 | 25,952 | 1,761,088 / 2,519,296 | 23,694 |
+| Lazy park, quiet TLS on | 1,685,504 / 2,296,832 | 19,104 | 2,377,728 / 2,880,512 | 15,712 | 1,694,624 / 2,306,432 | 19,119 |
+
+Top growing `heap` size classes from 16 to 48 exits:
+
+| Case | Top growing size classes (count delta) |
+| --- | --- |
+| Default | 48 B (+801), 64 B (+594), 640 B (+352), 96 B (+192), 128 B (+128), 4 KiB (+64) |
+| Lazy park, quiet TLS off | 48 B (+384), 64 B (+238), 640 B (+160), 96 B (+128), 128 B (+96), 4 KiB (+31) |
+| Lazy park, quiet TLS on | 48 B (+384), 64 B (+235), 640 B (+160), 96 B (+128), 128 B (+94), 4 KiB (+3) |
+
+Lazy-from-start park held one device socket per exit from ready, so the
+sample never opened and tore down an initial data socket. On this small
+macOS run the lazy quiet-TLS-on slope was the lowest of the three cases.
+This is not a 20,000-exit result.
+
+`std::mem::size_of` on this debug lib test: `DeviceSession=1976`,
+`RotationRuntime=1480`, `ControlSocketTask=448`, `ControlOutbound=8`,
+`DeviceSocket=200`, `SessionPark=120`.
 
 `rustls` 0.24 is still a pre-release (`0.24.0-dev.4` on 2026-12-18). The
 workspace pins `rustls` 0.23.49. Current `tokio-rustls` 0.26.6,

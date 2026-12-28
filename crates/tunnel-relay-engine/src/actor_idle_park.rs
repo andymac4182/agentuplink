@@ -18,8 +18,31 @@ use super::{
     StreamAdmissionReply, StreamOpenContext, Ticket, TicketAuthority, TicketKind, TicketPhase,
 };
 use tunnel_catalog::AuthenticatedConsumer;
-use tunnel_protocol::rotation::RotationPhase;
+use tunnel_protocol::rotation::{RotationConfig, RotationPhase, RotationState};
 use uuid::Uuid;
+
+pub(super) fn hello_selects_idle_park(hello: &tunnel_protocol::Hello, park_seconds: u64) -> bool {
+    park_seconds > 0
+        && hello
+            .features
+            .iter()
+            .any(|feature| feature == tunnel_protocol::IDLE_DATA_PARK_FEATURE)
+}
+
+pub(super) fn hello_selects_idle_park_lazy(
+    hello: &tunnel_protocol::Hello,
+    park_seconds: u64,
+) -> bool {
+    hello_selects_idle_park(hello, park_seconds)
+        && hello
+            .features
+            .iter()
+            .any(|feature| feature == tunnel_protocol::IDLE_DATA_PARK_LAZY_FEATURE)
+        && hello
+            .features
+            .iter()
+            .any(|feature| feature == crate::wire::ORDERED_ROTATION_FEATURE)
+}
 
 /// Longest idle window an operator may configure, matching the rotation
 /// interval ceiling.
@@ -49,6 +72,7 @@ pub(super) enum ParkPhase {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ParkEvent {
     Select,
+    SelectLazy,
     BeginPark,
     Parked,
     BeginWake,
@@ -67,6 +91,7 @@ impl ParkPhase {
     pub(super) fn on_event(self, event: ParkEvent) -> Result<Self, IllegalParkTransition> {
         match (self, event) {
             (Self::Disabled, ParkEvent::Select) => Ok(Self::Active),
+            (Self::Disabled, ParkEvent::SelectLazy) => Ok(Self::Parked),
             (Self::Active, ParkEvent::BeginPark) => Ok(Self::Parking),
             (Self::Parking, ParkEvent::Parked) => Ok(Self::Parked),
             (Self::Parked, ParkEvent::BeginWake) => Ok(Self::Waking),
@@ -95,6 +120,12 @@ impl SessionPark {
         if enabled {
             let _ = park.transition(ParkEvent::Select);
         }
+        park
+    }
+
+    pub(super) fn selected_lazy() -> Self {
+        let mut park = Self::default();
+        let _ = park.transition(ParkEvent::SelectLazy);
         park
     }
 
@@ -139,6 +170,34 @@ impl SessionPark {
     }
 }
 
+/// Compact rotation facts retained while `session.rotation` is `None`.
+#[derive(Clone, Debug)]
+pub(super) struct ParkedRotation {
+    pub(super) config: RotationConfig,
+    pub(super) generation: u64,
+    pub(super) connection_id: String,
+    pub(super) generation_high_watermark: u64,
+    pub(super) used_connection_ids: std::collections::BTreeSet<String>,
+    pub(super) max_roster_entries: usize,
+}
+
+impl ParkedRotation {
+    pub(super) fn from_runtime(rotation: &super::RotationRuntime) -> Self {
+        Self {
+            config: rotation.state.config(),
+            generation: rotation.state.active_generation(),
+            connection_id: rotation.state.active_connection_id().to_owned(),
+            generation_high_watermark: rotation.state.generation_high_watermark(),
+            used_connection_ids: rotation.state.used_connection_ids().clone(),
+            max_roster_entries: rotation.max_roster_entries,
+        }
+    }
+
+    pub(super) fn handshake_timeout_ms(&self) -> u64 {
+        self.config.handshake_timeout_ms
+    }
+}
+
 fn session_idle_for_park(session: &DeviceSession) -> bool {
     session.idle_park.phase == ParkPhase::Active
         && session.told_ready
@@ -154,6 +213,13 @@ fn session_idle_for_park(session: &DeviceSession) -> bool {
                 && rotation.candidate.is_none()
                 && rotation.recovery.is_none()
         })
+}
+
+pub(super) fn rotation_droppable_while_parked(rotation: &super::RotationRuntime) -> bool {
+    rotation.state.phase() == RotationPhase::Active
+        && rotation.attempt.is_none()
+        && rotation.candidate.is_none()
+        && rotation.recovery.is_none()
 }
 
 impl RelayActor {
@@ -301,13 +367,116 @@ impl RelayActor {
         session.idle_park.note_busy();
     }
 
+    fn drop_parked_rotation(session: &mut DeviceSession) {
+        let Some(rotation) = session.rotation.as_ref() else {
+            return;
+        };
+        if !rotation_droppable_while_parked(rotation) {
+            return;
+        }
+        session.parked_rotation = Some(ParkedRotation::from_runtime(rotation));
+        session.rotation = None;
+    }
+
+    pub(super) fn materialize_parked_rotation(&mut self, key: &SessionKey) -> bool {
+        let max_queue_bytes = self.options.limits.max_queue_bytes.min(4 * 1024 * 1024);
+        let Some(session) = self.session_mut(key) else {
+            return false;
+        };
+        if session.rotation.is_some() {
+            return true;
+        }
+        let Some(parked) = session.parked_rotation.clone() else {
+            return false;
+        };
+        let owner_id = crate::runtime::owner_id(&session.owner);
+        let mut state = match RotationState::new(
+            session.key.session_id.clone(),
+            owner_id,
+            session.key.epoch,
+            parked.generation,
+            parked.connection_id.clone(),
+            parked.config,
+        ) {
+            Ok(state) => state,
+            Err(_) => return false,
+        };
+        if state
+            .restore_parked_idle(
+                parked.generation_high_watermark,
+                parked.used_connection_ids.clone(),
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let overlap_timeout_ms = parked.config.overlap_timeout_ms;
+        session.rotation = Some(Box::new(super::RotationRuntime {
+            state,
+            max_roster_entries: parked.max_roster_entries,
+            attempt: None,
+            attempt_deadline_ms: None,
+            snapshot_id: String::new(),
+            barrier_rx: None,
+            candidate: None,
+            old_connection_id: parked.connection_id,
+            prepare_message_id: String::new(),
+            last_message_id: String::new(),
+            abort: crate::actor::AbortExchange::NotSent,
+            peer_message_id: String::new(),
+            quiesce_message_id: String::new(),
+            frozen_message_id: String::new(),
+            commit_message_id: String::new(),
+            retire_message_id: String::new(),
+            peer_pins: crate::actor::PeerPhasePins::default(),
+            tombstones: VecDeque::new(),
+            fences: crate::actor::RotationFences::default(),
+            replayed_frames: 0,
+            refused_control_bytes: None,
+            pending_ticket: None,
+            journal: tunnel_protocol::control_journal::ControlJournal::new(
+                tunnel_protocol::control_journal::MAX_JOURNAL_ENTRIES,
+                max_queue_bytes,
+                crate::runtime::monotonic_millis(),
+                crate::runtime::monotonic_millis().saturating_add(overlap_timeout_ms),
+            )
+            .expect("validated rotation journal bounds"),
+            pending_recovery: None,
+            recovery: None,
+            completed_rotation_diagnostics: None,
+        }));
+        true
+    }
+
     fn begin_park_wake(&mut self, key: &SessionKey) {
+        if self
+            .session_for(key)
+            .is_some_and(|session| !session.owner_fencing.is_settled())
+        {
+            return;
+        }
+        if !self.materialize_parked_rotation(key)
+            && self.session_for(key).is_some_and(|session| {
+                session.rotation.is_none() && session.parked_rotation.is_some()
+            })
+        {
+            return;
+        }
         let handshake_ms = self
             .session_for(key)
-            .and_then(|session| session.rotation.as_ref())
-            .map_or(10_000, |rotation| {
-                rotation.state.config().handshake_timeout_ms
-            });
+            .and_then(|session| {
+                session
+                    .rotation
+                    .as_ref()
+                    .map(|rotation| rotation.state.config().handshake_timeout_ms)
+                    .or_else(|| {
+                        session
+                            .parked_rotation
+                            .as_ref()
+                            .map(ParkedRotation::handshake_timeout_ms)
+                    })
+            })
+            .unwrap_or(10_000);
         let issued = {
             let Some(session) = self.session_mut(key) else {
                 return;
@@ -318,12 +487,17 @@ impl RelayActor {
             if session.idle_park.transition(ParkEvent::BeginWake).is_err() {
                 return;
             }
-            let Some(new_generation) = session
-                .rotation
-                .as_ref()
-                .and_then(|rotation| rotation.state.generation_high_watermark().checked_add(1))
-                .or_else(|| session.generation.checked_add(1))
-            else {
+            let generation_high_watermark =
+                session
+                    .rotation
+                    .as_ref()
+                    .map_or(session.generation, |rotation| {
+                        rotation
+                            .state
+                            .generation_high_watermark()
+                            .max(session.generation)
+                    });
+            let Some(new_generation) = generation_high_watermark.checked_add(1) else {
                 let _ = session.idle_park.transition(ParkEvent::WakeFailed);
                 return;
             };
@@ -418,6 +592,7 @@ impl RelayActor {
         {
             let _ = session.idle_park.transition(ParkEvent::WakeFailed);
             session.idle_park.wake_deadline = None;
+            Self::drop_parked_rotation(session);
         }
         self.tickets.retain(|_, ticket| {
             !(ticket.session_id == key.session_id
@@ -433,6 +608,7 @@ impl RelayActor {
         {
             let _ = session.idle_park.transition(ParkEvent::Parked);
             session.active_carrier = None;
+            Self::drop_parked_rotation(session);
             !session.idle_park.held.is_empty()
         } else {
             false
@@ -538,6 +714,7 @@ mod tests {
         ];
         let events = [
             ParkEvent::Select,
+            ParkEvent::SelectLazy,
             ParkEvent::BeginPark,
             ParkEvent::Parked,
             ParkEvent::BeginWake,
@@ -550,6 +727,7 @@ mod tests {
                 let legal = matches!(
                     (phase, event),
                     (ParkPhase::Disabled, ParkEvent::Select)
+                        | (ParkPhase::Disabled, ParkEvent::SelectLazy)
                         | (ParkPhase::Active, ParkEvent::BeginPark)
                         | (ParkPhase::Parking, ParkEvent::Parked)
                         | (ParkPhase::Parking, ParkEvent::ParkFailed)
@@ -568,5 +746,13 @@ mod tests {
         assert_eq!(park.phase, ParkPhase::Disabled);
         assert!(!park.is_selected());
         assert!(!park.parked_or_waking());
+    }
+
+    #[test]
+    fn lazy_select_starts_parked() {
+        let park = SessionPark::selected_lazy();
+        assert_eq!(park.phase, ParkPhase::Parked);
+        assert!(park.is_selected());
+        assert!(park.parked_or_waking());
     }
 }

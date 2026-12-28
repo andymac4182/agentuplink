@@ -255,9 +255,10 @@ projections, not a 20,000-exit measurement.
 
 An optional `idle_data_park_seconds` (default `0`) lets a WebSocket exit
 that advertised `idle-data-park-v1` keep only its control socket while
-idle. The first call after that park pays one extra round trip to attach a
-fresh data socket. Leave the setting at `0` to keep the two-socket steady
-state. [Idle-parked data sockets](protocol.md#idle-parked-data-sockets)
+idle. The first call after that park waits for an authenticated data
+socket to attach. An exit that also advertised `idle-data-park-lazy-v1`
+starts parked and never dials the initial data socket. Leave the setting
+at `0` to keep the two-socket steady state. [Idle-parked data sockets](protocol.md#idle-parked-data-sockets)
 has the protocol.
 
 On 2026-12-28 this Mac measured that opt-in on the device-only WebSocket
@@ -267,6 +268,13 @@ per exit and 60,928 bytes (59.5 KiB) per additional exit. With
 per exit and 56,320 bytes (55.0 KiB) per additional exit. Closing the idle
 data socket is therefore visible in the socket count; this small macOS
 sample did not return half the relay RSS.
+
+On 2026-12-29 this Mac measured lazy-from-start park on the same fixture.
+Default held 32 and 96 device sockets and 80,896 bytes per additional
+exit. Lazy park with quiet TLS off held 16 and 48 sockets from ready and
+49,152 bytes per additional exit. Lazy park with quiet TLS on held the
+same socket counts and 37,888 bytes per additional exit. Those figures
+are small-sample slopes, not a 20,000-exit measurement.
 
 What one more idle exit adds to the relay's memory, from two counts of each
 kind (1,000 and 4,000 over WebSocket and T3 Connect, 500 and 2,000 over the

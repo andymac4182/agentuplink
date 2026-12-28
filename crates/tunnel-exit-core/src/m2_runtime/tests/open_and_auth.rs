@@ -2636,6 +2636,12 @@ fn m2_hello_advertises_idle_data_park() {
             .iter()
             .any(|feature| feature == tunnel_protocol::IDLE_DATA_PARK_FEATURE)
     );
+    assert!(
+        hello
+            .features
+            .iter()
+            .any(|feature| feature == tunnel_protocol::IDLE_DATA_PARK_LAZY_FEATURE)
+    );
 }
 
 #[test]
