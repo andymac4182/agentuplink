@@ -14,11 +14,12 @@ export function allowed(url, origin, relay, socket = false) {
     && (target.hostname === relay.hostname || deviceName.test(target.hostname));
 }
 
-export function verifyOpen({ requests, status, connecting, flashed, connectedMs, firstUi }) {
+export function verifyOpen({ requests, status, connecting, flashed, errorVisibilityUncertain, connectedMs, firstUi }) {
   assert.equal(status, 200, "the first connect must succeed");
   assert.equal(requests, 1, "the app must make only one connect request");
   assert.ok(connecting, "the page did not show the connecting state");
   assert.equal(flashed, false, "the endpoint error flashed before Connected");
+  assert.ok(!errorVisibilityUncertain, "endpoint error visibility was uncertain");
   assert.ok(Number.isFinite(connectedMs), "the page never reached Connected");
   assert.equal(firstUi, "connected", "the first selected UI result was not Connected");
 }

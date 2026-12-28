@@ -153,10 +153,10 @@ for (const change of ["added", "removed", "replaced"]) {
   });
 }
 
-test("the real click handler ignores untrusted and other-row events and catches a same-frame error", bounded, () => {
+test("a visibly sampled error survives replacement at the same timestamp", bounded, () => {
   const row = openingRow();
   row.show(150, "Connecting…");
-  row.show(180, "Connected", "controls", flash);
+  for (const text of [flash, "Connected"]) row.show(180, text);
   const flags = row.stop();
   assert.deepEqual([flags.connectingAt, flags.flashedAt, flags.connectedAt, flags.firstUi], [150, 180, 180, "endpoint_error"]);
   assert.throws(() => verifyOpen({ connecting: true, flashed: true, requests: 1, status: 200, connectedMs: 200 }), /flashed/u);
@@ -319,6 +319,47 @@ async function fixture({
 
 const answer = (status, body) => ({ status: () => status, json: async () => body });
 
+test("replacing a hidden error before reveal cannot prove a visible symptom", bounded, async () => {
+  const row = openingRow("Open", flash);
+  row.show(132, "Connecting…");
+  row.show(158, "Ready", "item", flash);
+  row.show(210, "Connected");
+  const ui = row.stop();
+  const { trial } = await negativeControl({ ui });
+  const report = await trial.stop();
+  assert.deepEqual([report.flashed, report.flashedMs, report.symptomObserved], [false, null, false]);
+  assert.equal(report.errorVisibilityUncertain, true);
+  const positive = await sequence({ ui });
+  assert.throws(() => verifyStartup(positive, {}), /visibility/u);
+});
+
+test("an error and Connected first sampled together have no known order", bounded, async () => {
+  const row = openingRow("Open", flash);
+  row.show(132, "Connecting…");
+  row.toggleMessage(158, true, null);
+  row.show(158, "Connected");
+  const { trial } = await negativeControl({ ui: row.stop() });
+  const report = await trial.stop();
+  assert.deepEqual([report.flashed, report.firstUi, report.symptomObserved], [true, "uncertain", false]);
+});
+
+test("a late responseEnd alone can disprove a held 502 after release", bounded, async () => {
+  const trial = await fixture({ hold: "negative" });
+  trial.select();
+  const post = trial.post(140, answer(502, down), running.environmentId, 140, -1, -1);
+  trial.block(148);
+  trial.at(150);
+  const first = await trial.first();
+  trial.at(160);
+  assert.equal(await trial.release(), true);
+  post.timing.responseEnd = 4;
+  post.headers(165, 502);
+  const report = await trial.stop();
+  assert.equal(first.responseMs, 50);
+  assert.deepEqual([report.headersMs, report.responseMs, report.postDurationMs], [44, 44, 4]);
+  assert.deepEqual([report.connector.blockedMs, report.connector.ordered], [48, false]);
+});
+
 test("only the started machine's link, connect reply and actual device socket count", bounded, async () => {
   const trial = await fixture();
   const unrelated = { id: "private-other", repository: machine.repository, environmentId: "private-other-env", state: "running" };
@@ -468,9 +509,10 @@ test("missing requests and stalled bodies terminate without relabelling the obse
   for (const mode of ["missing", "stalled"]) {
     const trial = await fixture({ timeoutMs: 0 });
     trial.select();
-    if (mode === "stalled") trial.post(140, answer(200, new Promise(() => {})));
+    if (mode === "stalled") trial.post(140, answer(200, new Promise(() => {})), running.environmentId, 140, 4);
     const result = await trial.first();
     assert.equal(result.code, mode === "missing" ? "no_matching_post" : "pending");
+    if (mode === "stalled") assert.equal(result.responseMs, null);
     assert.throws(() => verifyFirst(result, {}), /link|deadline/u);
     await trial.stop();
   }
@@ -572,13 +614,15 @@ test("the selected item's actual error and eventual Connected have separate time
   assert.throws(() => verifyStartup(report, {}), /flashed/u);
 });
 
-test("a batch of changes to one label retains the first selected UI result", bounded, () => {
-  for (const [first, last, expected] of [[flash, "Connected", "endpoint_error"], ["Connected", flash, "connected"]]) {
-    const row = openingRow();
-    row.replaceText(180, "Connecting…", first, last);
-    const ui = row.stop();
-    assert.deepEqual([ui.firstUi, ui.flashedAt, ui.connectedAt], [expected, 180, 180]);
-  }
+test("overwritten text in one batch cannot prove either result was visible", bounded, () => {
+  const row = openingRow();
+  row.replaceText(180, "Connecting…", flash, "Connected");
+  const ui = row.stop();
+  assert.deepEqual([ui.errorVisibilityUncertain, ui.flashedAt, ui.connectedAt], [true, undefined, 180]);
+  const reverse = openingRow();
+  reverse.replaceText(180, "Connecting…", "Connected", flash);
+  const stale = reverse.stop();
+  assert.deepEqual([stale.staleUi, stale.flashedAt, stale.connectedAt], [true, 180, undefined]);
 });
 
 for (const [name, before] of [

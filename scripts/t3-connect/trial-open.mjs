@@ -61,54 +61,42 @@ export function watchOpen() {
     && !Array.from(node.children ?? []).some((child) => child.textContent?.includes(endpointError))
     && rendered(node) && (node.innerText ?? node.textContent).includes(endpointError);
   const visibleError = (root) => showsError(root) || Array.from(root.querySelectorAll?.("*") ?? []).some(showsError);
-  const noteError = () => {
-    clicks.flashedAt ??= now();
-    clicks.firstUi ??= "endpoint_error";
-  };
-  const read = (value, local, added, source) => {
-    const text = value.trim();
-    if (text.includes(endpointError) && source && row.contains(source)
-        && (source.nodeType === 3 ? rendered(source.parentElement) : visibleError(source))) noteError();
-    // A removed label alone cannot prove the user reached Connected.
-    if (local && text === "Connected") {
-      if (!added) {
-        clicks.staleUi = true;
-        return;
-      }
-      clicks.connectedAt ??= now();
-      clicks.firstUi ??= "connected";
-    }
-  };
   const changes = (records) => {
-    // All mutations of one text node share its final textContent. The
-    // next mutation's oldValue gives the text at each intermediate step.
-    const before = new Map();
-    const after = new Map();
-    for (let index = records.length - 1; index >= 0; index--) {
-      const record = records[index];
-      if (record.type !== "characterData" || !row.contains(record.target)) continue;
-      after.set(record, before.get(record.target) ?? record.target.textContent ?? "");
-      before.set(record.target, record.oldValue ?? "");
-    }
+    if (!controls?.isConnected || !row.contains(controls)) return;
+    // Mutation history can invalidate a result, but it cannot tell us
+    // whether the old text was visible before its container changed.
+    let historicalError = false;
     for (const record of records) {
       if (!row.contains(record.target)) continue;
       const local = controls.contains(record.target);
       if (record.type === "characterData") {
-        read(record.oldValue ?? "", local, false, record.target);
-        read(after.get(record), local, true, record.target);
+        if (record.oldValue?.includes(endpointError)) historicalError = true;
+        if (local && record.oldValue?.trim() === "Connected") clicks.staleUi = true;
       } else if (record.type === "childList") {
-        for (const node of record.removedNodes) read(node.textContent ?? "", local, false);
-        for (const node of record.addedNodes) read(before.get(node) ?? node.textContent ?? "", local, true, node);
-      } else if (record.type === "attributes" && visibleError(record.target)) {
-        noteError();
+        for (const node of record.removedNodes) {
+          if (node.textContent?.includes(endpointError)) historicalError = true;
+          if (local && node.textContent?.trim() === "Connected") clicks.staleUi = true;
+        }
       }
     }
-    // Also sample on capture, even if no text mutation was delivered.
-    if (!controls?.isConnected || !row.contains(controls)) return;
-    if (visibleError(row)) noteError();
+    // Sample text and visibility together on delivery and final capture.
+    const at = now();
+    const error = visibleError(row);
+    const connected = visible(controls, "Connected");
+    if (error && connected) clicks.firstUi ??= "uncertain";
+    if (error) {
+      clicks.flashedAt ??= at;
+      clicks.firstUi ??= "endpoint_error";
+    } else if (historicalError && clicks.flashedAt === undefined) {
+      clicks.errorVisibilityUncertain = true;
+    }
+    if (connected) {
+      clicks.connectedAt ??= at;
+      clicks.firstUi ??= "connected";
+    }
     if (connecting()) {
       if (clicks.connectedAt !== undefined) clicks.staleUi = true;
-      clicks.connectingAt ??= now();
+      clicks.connectingAt ??= at;
     }
   };
   const observer = new MutationObserver(changes);
@@ -197,16 +185,17 @@ const byRequestTime = (a, b) => a.sent - b.sent;
 
 // Browser timings can become available only at completion. Refresh the
 // request's own start and tighten its header bound without sampling logs.
-function refreshTiming(request, attempt) {
+function refreshTiming(request, attempt, completedAt = attempt.answered) {
   const timing = request.timing();
   const { startTime, responseStart } = timing;
-  if (startTime > 0) {
-    attempt.sent = startTime;
-    if (Number.isFinite(attempt.headersAt) && responseStart >= 0) {
-      attempt.headersAt = Math.min(attempt.headersAt, startTime + responseStart);
-    }
+  if (startTime > 0) attempt.sent = startTime;
+  // A later callback can supply responseEnd alone. Only correct a body
+  // already read, never turn a pending response into a completed one.
+  if (completedAt !== undefined) attempt.answered = responseTime(timing, completedAt);
+  if (Number.isFinite(attempt.headersAt)) {
+    if (startTime > 0 && responseStart >= 0) attempt.headersAt = Math.min(attempt.headersAt, startTime + responseStart);
+    if (Number.isFinite(attempt.answered)) attempt.headersAt = Math.min(attempt.headersAt, attempt.answered);
   }
-  return timing;
 }
 
 // responseEnd is relative to startTime. If Chromium can't supply it, use
@@ -225,9 +214,7 @@ async function readAttempt(request, relay, attempt, clock, headers) {
   }
   const status = response.status();
   const body = await response.json().catch(() => null);
-  attempt.answered = responseTime(refreshTiming(request, attempt), clock());
-  // Even the body can finish before Playwright delivers either callback.
-  attempt.headersAt = Math.min(attempt.headersAt, attempt.answered);
+  refreshTiming(request, attempt, clock());
   if (!body) {
     attempt.result = { status, code: "unreadable_response" };
   } else if (status === 200) {
@@ -257,7 +244,7 @@ async function readHttp(request, attempt, clock) {
   }
   const status = response.status();
   const failed = await response.finished().catch(() => true) || request.failure?.();
-  attempt.answered = responseTime(refreshTiming(request, attempt), clock());
+  refreshTiming(request, attempt, clock());
   attempt.result = failed ? { status, code: "body_failed" } : { status };
 }
 
@@ -528,6 +515,7 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       })),
       connecting: Number.isFinite(connectingAt), connectingMs: ms(connectingAt),
       flashed: Number.isFinite(flashedAt), flashedMs: ms(flashedAt),
+      errorVisibilityUncertain: Boolean(clicks.errorVisibilityUncertain),
       firstUi: firstUi ?? null, connectedMs: ms(connectedAt),
       staleUi: Boolean(clicks.staleUi), currentConnected: Boolean(clicks.currentConnected), uiOrdered,
       ...(gate && { connector: {
@@ -536,7 +524,7 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       // Keep the selected error separate from both release and recovery.
       // A typed relay failure does not prove that the UI displayed it.
       interveningAttempts,
-      symptomObserved: Boolean(!overflow && !clicks.staleUi && interveningAttempts === 0
+      symptomObserved: Boolean(!overflow && !clicks.staleUi && !clicks.errorVisibilityUncertain && interveningAttempts === 0
         && first?.result?.typedTunnelDown && firstUi === "endpoint_error"
         && linked <= first.sent && first.answered <= flashedAt && flashedAt <= end
         && (connectedAt === undefined || flashedAt <= connectedAt)),
@@ -559,7 +547,8 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     const inFlight = !overflow && !result.beforeOpen && result.linkBeforePost && result.requests === 1
       && !result.otherRequests && !result.unmatchedRequests && attempts[0].headersAt === undefined && !attempts[0].result
       && !result.statusRequests && !result.deviceRequests && !result.sockets && result.connectedMs === null
-      && !result.staleUi && !result.currentConnected && !result.flashed && !result.firstUi && attempts[0].trace?.routed;
+      && !result.staleUi && !result.currentConnected && !result.flashed && !result.errorVisibilityUncertain
+      && !result.firstUi && attempts[0].trace?.routed;
     connector?.observe(inFlight ? { started: clicks.started, trace: attempts[0].trace, refresh } : undefined);
     if (overflow || result.selection === "missing_or_ambiguous_click" || result.beforeOpen
         || (result.requests && result.code !== "pending")) ready.resolve(result);
