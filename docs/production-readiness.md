@@ -20,6 +20,14 @@ Run the [traffic checks](aws-http-production.md#decide-whether-to-take-traffic)
 before admitting callers in your account. A successful build cannot verify
 your origin policy, identity provider, service grants, backups or alarms.
 
+The `dcd40ed9` pin is the historical HTTP baseline and predates the optional
+single-relay `redis_restart_witness_path`. Current source supports
+[same-device credential renewal](device-certificate-lifecycle.md#renewal-and-revocation)
+(M6-C56) and an optional [restart witness](operator.md#the-restart-witness)
+persisted independently of Redis (M6-C82/T3C-47). Verify renewal and, if used,
+simultaneous relay and Redis restart separately on the chosen artifact and
+deployment target before admitting traffic.
+
 The following checks finished on 17 December 2026 UTC.
 
 | Scope | Evidence |
