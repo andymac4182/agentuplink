@@ -21,7 +21,11 @@ and starts again after a restart. Each classified handshake failure counts
 once, including a failure while the listener is full or logging is rate
 limited. An unclassified close or timeout adds nothing. A successful TLS
 handshake followed by HTTP 503 `CONNECTION_LIMIT` leaves TLS counts unchanged.
-Check `tunnel_relay_listener_capacity_refusals_total` for admission pressure.
+The
+`tunnel_relay_listener_capacity_refusals_total` counter advances when the
+listener assigns the connection to the over-capacity path, before TLS. It
+can rise alongside the TLS refusal counter. Check the response itself to
+confirm that the client received a 503.
 
 A device `no_common_key_exchange` can precede certificate checks. For an
 older client, follow the [upgrade guidance](operator.md#4-service-installation-upgrade-backup-and-recovery)
@@ -49,6 +53,24 @@ reason before and after both halves finish. Only the expected listener may
 increase, by exactly one. Over capacity, also check that the first log
 slot was used. The two cases have separate reasons so that an unrelated
 certificate test cannot change their deltas.
+
+The [private scrape fixture](../crates/tunnel-relay/tests/m6_listener_capacity_metrics.rs)
+starts one relay with the setting omitted and a second with it enabled.
+Both use `ServeFile::start` with a two-connection consumer limit. Carry the
+expected counts across the two runs in the same test process. Require these
+deltas per run, and no extra TLS samples.
+
+| Step | Consumer capacity | Consumer TLS with diagnostics | Device TLS with diagnostics |
+| --- | ---: | ---: | ---: |
+| Untrusted consumer certificate with room | 0 | +1 | 0 |
+| Two held permits and three actual HTTP 503 responses | +3 | 0 | 0 |
+| Untrusted consumer certificate with permits still held | +1 | +1 | 0 |
+| Device refusals beyond the log burst | 0 | 0 | +22 at the current burst of 20 |
+
+Without diagnostics, require the whole TLS family to be absent at each
+scrape. In both builds the consumer client must report an unknown issuer.
+The [device socket checks](../crates/tunnel-relay/tests/m6_device_tcp_start_metrics.rs)
+continue to use the original typed `ServeConfig::start` entry point.
 
 ## Serial checks after build authorization
 

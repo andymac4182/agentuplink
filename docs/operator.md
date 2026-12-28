@@ -2339,8 +2339,8 @@ the relay's bottleneck, a low value does not fully rule it out), and the gauges 
 (`listener` `consumer` or `device`) has the gauge `listener_under_pressure`
 (1 while a connection arrived with every permit held within the last second)
 and the counters `listener_pressure_episodes_total`,
-`listener_capacity_refusals_total` (connections answered `503
-CONNECTION_LIMIT`), `listener_fairness_handoffs_total` (connections over the
+`listener_capacity_refusals_total` (connections sent to the over-capacity
+path before TLS), `listener_fairness_handoffs_total` (connections over the
 limit served with a permit freed while they waited) and
 `listener_fairness_recycled_total` (keep-alive connections closed for
 turnover) (task rows M6-C153, M6-C193). The owner's admission hold across a
@@ -2393,6 +2393,9 @@ scrape. The default build omits this family. Each classified TLS failure on
 listener is full or the log line is suppressed. Series appear on first use.
 Bare closes, timeouts and failures without a classified reason are excluded.
 Viewer TLS terminated upstream is outside this count.
+A rejected connection can increment both the capacity counter and the
+TLS counter. The capacity decision precedes the handshake. A completed
+handshake followed by HTTP `503 CONNECTION_LIMIT` adds only to capacity.
 The [listener acceptance notes](quiet-tls-refusals.md) explain how to
 distinguish a handshake failure from an HTTP capacity refusal and how to
 check the separate `device_quiet_tls` file setting.
