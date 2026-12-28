@@ -734,8 +734,8 @@ async fn unlink_t3chat(_: User) -> Json<Value> {
     Json(json!({ "ok": true }))
 }
 
-async fn link_t3chat(_: User) -> Failure {
-    ApiError::Internal.into()
+async fn link_t3chat(_: User) -> Response {
+    not_supported().await
 }
 
 async fn connect(

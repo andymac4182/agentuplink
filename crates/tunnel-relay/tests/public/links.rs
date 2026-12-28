@@ -329,6 +329,25 @@ async fn an_app_is_told_the_limit_that_links_are_held_to() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn t3_chat_linking_is_not_supported() {
+    let deployment = Deployment::start().await;
+    let home = deployment.tenant("home");
+    let session = home.session("ann").await;
+    let refused = home
+        .api(
+            "POST",
+            "/v1/client/t3chat-link-requests",
+            &session,
+            json!({}),
+        )
+        .await
+        .refused(501);
+    assert_eq!(refused["error"], "not_supported");
+    deployment.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn a_host_that_restarts_keeps_its_name() {
     let deployment = Deployment::start().await;
     let home = deployment.tenant("home");
