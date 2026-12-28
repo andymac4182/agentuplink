@@ -913,6 +913,169 @@ async fn simultaneous_candidate_replay_fits_both_orders_and_drains_after_ready()
     }
 }
 
+/// No older replay exists. A credit-stalled sibling holds the bytes
+/// instead, so the first echo may borrow space for its encoded copy.
+/// Neither that prefix nor its suffix may crowd out one peer replay.
+#[tokio::test]
+async fn first_echo_prefix_preserves_peer_replay_before_and_after_writer_release() {
+    let low = critical_reserved_bytes(MIN_QUEUE) - tunnel_protocol::HEADER_LEN - M2_FEEDBACK_BYTES;
+    for (sibling_len, release) in [low, low + 1, MAX_PAYLOAD_LEN - 1]
+        .into_iter()
+        .flat_map(|len| [(len, false), (len, true)])
+    {
+        let (mut actor, old, mut active, control) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        actor.config.limits.max_queue_bytes = MIN_QUEUE;
+        actor.config.limits.grant_timeout_ms = 5_000;
+        actor.config.validate().unwrap();
+        actor.data_budget = Arc::new(QueueBudget::new(MIN_QUEUE));
+        let ids = [1, 2, 3];
+        let mut peers = Vec::new();
+        for id in ids {
+            let mut stream = super::output_progress::confirmed_stream(id);
+            let credit = if id == 1 { 0 } else { MIN_QUEUE as u64 };
+            stream.sequence = StreamState::with_credits(id, credit, MIN_QUEUE as u64).unwrap();
+            if id == 2 {
+                stream.export.device_canary = Some("!".into());
+            }
+            actor.streams.insert(id, stream);
+            peers.push(StreamState::with_credits(id, MIN_QUEUE as u64, credit).unwrap());
+        }
+        let input = Direction::RelayToConnector;
+        let output = Direction::ConnectorToRelay;
+        let sibling = record(&vec![1; sibling_len - M2_RECORD_HEADER_BYTES]);
+        actor
+            .emit_or_defer(PendingOutput {
+                stream_id: 1,
+                kind: FrameKind::Data,
+                payload: sibling.clone(),
+                reset_reason: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(actor.streams.totals().replay_bytes, 0);
+        let body = vec![2; MAX_PAYLOAD_LEN - M2_RECORD_HEADER_BYTES];
+        let expected = record(&[b"!".as_slice(), &body].concat());
+        let first = Frame::data(1, old.generation, 2, 1, 0, record(&body));
+        let mut missing = Frame::data(
+            1,
+            old.generation,
+            3,
+            1,
+            0,
+            record(&vec![3; MAX_PAYLOAD_LEN - M2_RECORD_HEADER_BYTES]),
+        );
+        peers[1].send_frame(input, &first).unwrap();
+        peers[2].send_frame(input, &missing).unwrap();
+        actor.handle_frame(old.clone(), first).await.unwrap();
+        actor.progress_pending_outputs().await.unwrap();
+        let retained = sibling_len + expected.len();
+        let prefix = MIN_QUEUE
+            - retained
+            - MAX_PAYLOAD_LEN
+            - tunnel_protocol::HEADER_LEN
+            - M2_FEEDBACK_BYTES;
+        assert_eq!(actor.retained_without_writer(), retained);
+        assert_eq!(actor.streams.totals().replay_bytes, prefix);
+        assert_eq!(
+            retained + MAX_PAYLOAD_LEN + actor.bulk_headroom(),
+            MIN_QUEUE
+        );
+        if release {
+            // The writer dropped its copy but no peer received the DATA.
+            // A newly writable slot must not let a tiny suffix raise the
+            // immutable reserve above the remaining peer allowance.
+            let lost = super::output_progress::drain_frames(&mut active);
+            assert_eq!(
+                lost,
+                [Frame::data(
+                    1,
+                    old.generation,
+                    2,
+                    1,
+                    1,
+                    expected[..prefix].to_vec()
+                )]
+            );
+            assert_eq!(
+                actor.progress_pending_outputs().await.unwrap(),
+                WriterWait::Idle
+            );
+            assert!(active.is_empty());
+            assert_eq!(actor.streams.totals().replay_bytes, prefix);
+        }
+        drop(active);
+        actor.mark_carrier_closed(&old, true, true).await.unwrap();
+        let mut f = after_loss(actor, old, control, &ids).await;
+        let (candidate, mut writer) = c274_carrier(&f.successor);
+        f.actor.candidate = Some(candidate);
+        let snapshots = f.exchange(ResumeStage::Snapshot, &peers, &[]).await;
+        let generation = f.successor.generation;
+        missing.generation = generation;
+        assert_eq!(f.actor.missing_peer_replay_bytes(), MAX_PAYLOAD_LEN);
+        f.actor
+            .handle_frame(f.successor.clone(), missing.clone())
+            .await
+            .expect("peer replay fits beside the first immutable DATA");
+        f.actor
+            .flush_pending_carrier_controls_for_key(&f.successor)
+            .unwrap();
+        assert!(f.actor.aggregate_retained_bytes() <= MIN_QUEUE);
+        let mut delivered = [Vec::new(), Vec::new(), Vec::new()];
+        for frame in super::output_progress::drain_frames(&mut writer) {
+            let idx = frame.stream_id as usize - 1;
+            peers[idx].receive_frame(output, &frame).unwrap();
+            if frame.kind == FrameKind::Data {
+                assert_eq!((frame.stream_id, frame.sequence), (2, 1));
+                peers[idx].mark_delivered(output, frame.sequence).unwrap();
+                delivered[idx].extend_from_slice(&frame.payload);
+            }
+        }
+        assert_eq!(delivered[1], expected[..prefix]);
+        f.actor
+            .handle_frame(f.successor.clone(), Frame::ack(1, generation, 2, 1))
+            .await
+            .unwrap();
+        let _ = f.exchange(ResumeStage::Ready, &peers, &snapshots).await;
+        assert!(f.actor.recovery.is_none());
+        assert_eq!(f.actor.active.key, f.successor);
+        for turn in 0..16 {
+            if turn == 8 {
+                assert!(delivered[0].is_empty());
+                assert_eq!(delivered[1].len(), expected.len());
+                assert_eq!(delivered[2].len(), MAX_PAYLOAD_LEN);
+                assert_eq!(f.actor.aggregate_retained_bytes(), sibling_len);
+                let grant = Frame::window_update(1, generation, 1, sibling_len as u64);
+                peers[0].send_frame(input, &grant).unwrap();
+                f.actor
+                    .handle_frame(f.successor.clone(), grant)
+                    .await
+                    .unwrap();
+            }
+            f.actor.progress_pending_outputs().await.unwrap();
+            assert!(f.actor.aggregate_retained_bytes() <= MIN_QUEUE);
+            for frame in super::output_progress::drain_frames(&mut writer) {
+                let idx = frame.stream_id as usize - 1;
+                peers[idx].receive_frame(output, &frame).unwrap();
+                if frame.kind == FrameKind::Data {
+                    peers[idx].mark_delivered(output, frame.sequence).unwrap();
+                    delivered[idx].extend_from_slice(&frame.payload);
+                    f.actor
+                        .handle_frame(
+                            f.successor.clone(),
+                            Frame::ack(1, generation, frame.stream_id, frame.sequence),
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+        assert_eq!(delivered, [sibling, expected, missing.payload]);
+        assert!(f.actor.pending_outputs.is_empty());
+        assert_eq!(f.actor.aggregate_retained_bytes(), 0);
+    }
+}
+
 /// A confirmation and an adapter response can cross the owner's loss
 /// notice. Keep the input unchanged until the peer snapshot is known.
 /// A parked response that fits beside the actual replay must survive.

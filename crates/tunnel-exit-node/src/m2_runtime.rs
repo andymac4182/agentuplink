@@ -4005,8 +4005,17 @@ impl M2Actor {
     /// expansion) must leave room for both sides of a pending replay.
     /// Incoming replay itself consumes the reservation in inbound_frame_fits.
     fn fresh_bulk_reserve(&self, additional_replay: usize) -> usize {
-        self.bulk_headroom_after(additional_replay)
-            .saturating_add(self.missing_peer_replay_bytes())
+        let projected = self.bulk_headroom_after(additional_replay);
+        let missing = self.missing_peer_replay_bytes();
+        if additional_replay > 0 && projected > self.bulk_headroom() {
+            // A short suffix can raise the immutable reserve after the
+            // writer dropped the previous copy but before its ACK. Keep
+            // room for a peer frame that fits before this increase. The
+            // new encoded copy already pays for part of that room.
+            let encoded = additional_replay.saturating_add(tunnel_protocol::HEADER_LEN);
+            return projected.saturating_add(missing.max(MAX_PAYLOAD_LEN.saturating_sub(encoded)));
+        }
+        projected.saturating_add(missing)
     }
 
     /// After a loss, the owner may already have sent DATA that we have
@@ -12791,11 +12800,20 @@ impl M2Actor {
     /// prefix. A retransmission always uses its original frame boundary.
     fn deferred_data_prefix(&self, prefix: usize) -> usize {
         if self.data_budget.current() == 0 && self.streams.totals().replay_bytes == 0 {
-            let room = self
+            let free = self
                 .config
                 .limits
                 .max_queue_bytes
-                .saturating_sub(self.aggregate_retained_bytes())
+                .saturating_sub(self.aggregate_retained_bytes());
+            // There is no earlier ACK to wait for. If the first DATA
+            // would raise the reserve, shorten it enough to retain room
+            // for one peer frame. Do not reserve more than the peer could
+            // already send under the current bulk limit.
+            let peer = free
+                .saturating_sub(self.bulk_headroom())
+                .min(MAX_PAYLOAD_LEN);
+            let room = free
+                .saturating_sub(peer)
                 .saturating_sub(tunnel_protocol::HEADER_LEN + M2_FEEDBACK_BYTES);
             if room > 0 {
                 return prefix.min(room);

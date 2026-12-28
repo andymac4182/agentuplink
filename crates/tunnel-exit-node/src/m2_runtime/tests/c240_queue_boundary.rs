@@ -443,9 +443,14 @@ async fn drain_accepted(fixture: &mut Fixture, expected: &[u8]) {
     let direction = Direction::ConnectorToRelay;
     let mut received = Vec::new();
     let mut through = 0;
-    // Three records and at most one extra frame for the first
-    // suffix. Advancing requires only real writer releases and ACKs.
-    for _ in 0..4 {
+    // The first two records can each need a short suffix to preserve
+    // room for a crossing peer replay. Only real releases and ACKs
+    // advance the writer; every turn must deliver at least one prefix.
+    for _ in 0..5 {
+        if received.len() == expected.len() {
+            break;
+        }
+        let before = received.len();
         fixture.actor.progress_pending_outputs().await.unwrap();
         assert!(fixture.actor.aggregate_retained_bytes() <= LIMIT);
         for frame in super::output_progress::drain_frames(&mut fixture.carrier) {
@@ -465,6 +470,7 @@ async fn drain_accepted(fixture: &mut Fixture, expected: &[u8]) {
                 .await
                 .unwrap();
         }
+        assert!(received.len() > before, "an ACK unlocked another prefix");
         assert_eq!(
             fixture.actor.aggregate_retained_bytes() + received.len(),
             expected.len()
