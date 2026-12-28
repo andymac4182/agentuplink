@@ -771,6 +771,9 @@ pub async fn start_cluster(
         Duration::from_secs(cluster.membership_reconcile_seconds),
         shutdown.clone(),
     );
+    if cluster.even_out_per_second != 0 {
+        running.readiness().track_settling();
+    }
     let evening_out = even_out(
         running.handle.clone(),
         Arc::clone(&peer_runtime),
@@ -999,7 +1002,10 @@ async fn even_out(
         let sampled = std::time::Instant::now();
         let peers = peer.peer_loads().unwrap_or_default();
         let period = peers.ready_period;
-        let most = even.may_go_for(sampled, peer.reports_ready(), &peers);
+        let ready = peer.ready_for_load();
+        // Start settling after sampling the checks. The actor's guard
+        // still measures its deadline from before any of this work.
+        let most = even.may_go_for(std::time::Instant::now(), ready, &peers);
         let check = peer.release_check(peers, sampled, shutdown.clone());
         let release = handle.let_some_go(most as usize, even.keep(), check);
         let result = tokio::select! {

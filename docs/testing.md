@@ -99,7 +99,11 @@ survivor readiness. Use the graceful-departure gate below.
 Run the [membership regressions](../crates/tunnel-relay/src/membership_runtime.rs)
 with `cargo test --locked -p tunnel-relay --lib even_out_observes`. They cover
 a recovered catalog outage and trust expiry during a directory renewal,
-with and without an intervening admission read.
+with and without an intervening admission read. The [clock and fence
+regression](../crates/tunnel-relay/src/clock_offset_tests.rs) checks
+`/readyz`, queued releases and seconds 29 and 30 after recovery. The
+[HTTP/3 probe test](../crates/tunnel-relay/src/peer_runtime_probe_tests.rs)
+checks the actual load header during both withdrawals and after recovery.
 
 Compare both rates with the same skew and enough time for the exits to age.
 These are weighted-placement controls. The weights still apply on every
@@ -153,7 +157,7 @@ cases.
 
 ```sh
 cargo fmt --all -- --check
-cargo test --locked -p tunnel-relay --lib --features rolling-update -- membership_version_state:: leaving:: leaving_releases_an_owner even_out a_load_is_published a_relay_tells_its_peers peer_exit_wait_tests:: open_retry:: a_cluster_tolerates_lost_peers
+cargo test --locked -p tunnel-relay --lib --features rolling-update -- membership_version_state:: leaving:: leaving_stream_tests:: leaving_releases_an_owner even_out a_load_is_published a_relay_tells_its_peers peer_exit_wait_tests:: open_retry:: a_cluster_tolerates_lost_peers
 cargo test --locked -p tunnel-relay --test m7_membership_persistence
 cargo test --locked -p tunnel-relay --test m7_membership_persistence --features rolling-update
 export TUNNEL_CATALOG_REDIS_URL="${TEST_REDIS_URL:?set the disposable loopback Redis URL}"

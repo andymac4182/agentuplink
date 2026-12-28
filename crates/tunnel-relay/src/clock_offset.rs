@@ -273,6 +273,7 @@ pub(crate) struct ClockOffsetHealth {
     /// The encoded [`ClockOffsetPhase`]. The measurement loop is its only
     /// writer; readers sample it.
     phase: AtomicU8,
+    pub(crate) settling: crate::health::SettlingObserver,
     measurements: AtomicU64,
     failures: AtomicU64,
 }
@@ -282,6 +283,7 @@ impl ClockOffsetHealth {
         Self {
             offset_ms: AtomicI64::new(0),
             phase: AtomicU8::new(ClockOffsetPhase::Unmeasured.encode()),
+            settling: Default::default(),
             measurements: AtomicU64::new(0),
             failures: AtomicU64::new(0),
         }
@@ -330,6 +332,13 @@ impl ClockOffsetHealth {
                 self.offset_ms
                     .store(offset.num_milliseconds(), Ordering::Release);
                 let (next, change) = self.phase().on_sample(OffsetVerdict::of(*offset));
+                // Only a real readiness transition matters. One outlier
+                // and movement within the warning band preserve settling.
+                if change.is_some_and(|(was, now)| was.is_beyond() != now.is_beyond())
+                    && let Some(readiness) = self.settling.get()
+                {
+                    readiness.interrupt_settling();
+                }
                 self.phase.store(next.encode(), Ordering::Release);
                 change
             }

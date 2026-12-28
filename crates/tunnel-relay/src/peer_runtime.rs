@@ -16,7 +16,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
@@ -909,6 +909,9 @@ pub struct PeerRuntime {
     leaving: Arc<AtomicBool>,
     /// Our last local sample, absent unless rebalancing is enabled.
     load: watch::Sender<Option<(LoadSample, u64)>>,
+    /// Shared with the probe listener even if it cloned this runtime
+    /// before public readiness was configured.
+    load_checks: Arc<OnceLock<crate::health::ReadinessChecks>>,
 }
 
 /// Only a successful, authenticated probe ending at empty EOF can
@@ -1491,6 +1494,7 @@ impl PeerRuntime {
             stopping: CancellationToken::new(),
             leaving: Arc::default(),
             load: watch::Sender::default(),
+            load_checks: Arc::default(),
         }
     }
 
@@ -2268,7 +2272,7 @@ impl PeerRuntime {
         let mut response = Response::new(());
         if let Some(((load, sampled), period)) = *self.load.borrow()
             && sampled.elapsed() <= 2 * LOOK
-            && self.reports_ready()
+            && self.ready_for_load()
             && self
                 .readiness
                 .as_ref()
@@ -2422,6 +2426,25 @@ impl PeerRuntime {
         self.leaving.store(true, Ordering::Release);
     }
 
+    pub(crate) fn track_load_readiness(&self, checks: crate::health::ReadinessChecks) {
+        self.load_checks.get_or_init(|| {
+            if let Some(readiness) = &self.readiness {
+                checks.track_settling(readiness);
+            }
+            checks
+        });
+    }
+
+    fn local_checks_ready(&self) -> bool {
+        self.load_checks
+            .get()
+            .is_none_or(crate::health::ReadinessChecks::is_ready)
+    }
+
+    pub(crate) fn ready_for_load(&self) -> bool {
+        self.reports_ready() && self.local_checks_ready()
+    }
+
     /// Tell the other relays how many exits this one holds, or nothing.
     /// Use the readiness period at the original observation. An actor
     /// reply that crosses a withdrawal must not revive a settled sample.
@@ -2455,6 +2478,7 @@ impl PeerRuntime {
             !peer.client.pin_snapshot().is_empty()
                 && peer.bindings.is_ready()
                 && peer.required_route_targets().as_deref() == Some(observed.targets.as_slice())
+                && peer.local_checks_ready()
                 && peer
                     .readiness
                     .as_ref()

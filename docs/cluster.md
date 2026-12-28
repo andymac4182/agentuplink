@@ -858,7 +858,10 @@ signed route. A missing or malformed header does not change health probe
 success. Rebalancing pauses unless every other signed relay is reachable,
 every count is at most 12 seconds old, and all relays report at least 30
 continuous seconds ready. A real loss of local readiness restarts the
-30-second interval even after recovery between polls. The membership
+30-second interval even after recovery between polls. Sampling, the
+load header and queued releases all check the same clock-offset and node
+boot-fence states as `/readyz`. A clock warning or one outlier preserves
+settling. A confirmed clock fault or a lost boot fence resets it. The membership
 publisher checks both signed route sets and rechecks both trust deadlines
 as it replaces the directory. A synchronous read of expired trust also
 restarts settling, even if the owner sees renewed evidence at its next sweep.

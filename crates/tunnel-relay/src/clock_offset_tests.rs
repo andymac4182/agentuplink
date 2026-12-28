@@ -361,6 +361,146 @@ async fn the_readiness_handle_follows_readyz_through_a_clock_fault() {
     assert!(handle.is_ready());
 }
 
+/// M7-C269. A clock or boot-fence interruption invalidates a queued
+/// release even with unchanged signed routes, proofs and counts.
+#[tokio::test]
+async fn even_out_follows_readyz_through_clock_and_fence_interruptions() {
+    use crate::{
+        even_out::{EvenOut, LOOK, RelayLoad},
+        node_fence::{NodeFence, NodeFenceEvidence},
+        peer_runtime::peer_runtime_probe_tests::peer_route_parts,
+    };
+    use std::time::Instant;
+
+    let (local, authority) = clocks();
+    let state = Arc::new(ClockOffsetHealth::new());
+    let fence = NodeFence::new("test", "relay-a", "boot-a");
+    let checks = crate::health::ReadinessChecks {
+        authority: None,
+        clock: Some(Arc::clone(&state)),
+        node_fence: Some(Arc::clone(&fence)),
+    };
+    let parts = peer_route_parts(2, LOOK, LOOK).await;
+    let peer = &parts.client_runtime;
+    let app: axum::Router = crate::health::router(Some(Arc::clone(peer)), checks.clone());
+    let handle = crate::RelayReadiness::new(Some(Arc::clone(peer)), checks);
+    handle.track_settling();
+
+    let observe = async |at| {
+        parts
+            .report_load((
+                RelayLoad {
+                    held: 0,
+                    ready_for: 60,
+                },
+                at,
+            ))
+            .await;
+        peer.peer_loads().expect("signed membership")
+    };
+    let queued = || {
+        peer.release_check(
+            peer.peer_loads().expect("same routes"),
+            Instant::now(),
+            CancellationToken::new(),
+        )
+    };
+    let allowed_now = || {
+        let guard = queued();
+        guard()
+    };
+    let now = Instant::now();
+    let initial = observe(now).await;
+    let mut even = EvenOut::new(10);
+    even.went(100, 0);
+    assert_eq!(
+        even.may_go_for(now - 31 * LOOK, peer.ready_for_load(), &initial),
+        0
+    );
+    assert_eq!(even.may_go_for(now, peer.ready_for_load(), &initial), 10);
+    even.went(90, 10);
+    let pending = queued();
+    assert!(pending());
+    assert_eq!(readyz_status(&app).await.0, 200);
+    assert!(handle.is_ready());
+    set_lead(&authority, 5_001);
+    step(&state, &authority, &local).await;
+    assert!(pending(), "one outlier preserves the settled period");
+    step(&state, &authority, &local).await;
+    assert_eq!(readyz_status(&app).await.0, 503);
+    assert!(
+        !handle.is_ready(),
+        "the handle read ready while /readyz answered 503"
+    );
+    assert!(peer.reports_ready(), "the peer proofs stayed healthy");
+    assert!(!peer.ready_for_load());
+    assert!(!pending());
+    assert!(
+        !allowed_now(),
+        "even a current period cannot release while unready"
+    );
+
+    set_lead(&authority, 4_000);
+    step(&state, &authority, &local).await;
+    step(&state, &authority, &local).await;
+    assert_eq!(readyz_status(&app).await.0, 200);
+    assert!(handle.is_ready());
+    assert!(peer.ready_for_load());
+    assert!(!pending(), "the previous release must stay invalid");
+    assert!(allowed_now(), "the same peer evidence is still usable");
+    let again = now + LOOK;
+    for seconds in [0, 29, 30] {
+        let at = again + LOOK * seconds;
+        let refreshed = observe(at).await;
+        assert_eq!(
+            even.may_go_for(at, peer.ready_for_load(), &refreshed),
+            if seconds == 30 { 10 } else { 0 }
+        );
+        assert_eq!(even.load(at).expect("fresh local load").ready_for, seconds);
+    }
+
+    // Neither the actor nor a health reader need see the actual outage.
+    let before = queued();
+    assert!(before());
+    for lead in [5_001, 5_001, 4_000, 4_000] {
+        set_lead(&authority, lead);
+        step(&state, &authority, &local).await;
+    }
+    assert!(peer.ready_for_load());
+    assert!(
+        !before(),
+        "rapid clock recovery cannot restore a queued release"
+    );
+    let before = queued();
+    assert!(before());
+    let catalog: SharedCatalog = Arc::new(tunnel_catalog::MemoryCatalog::new());
+    let lost = || {
+        fence.observe_refusal(
+            &CatalogError::Conflict(tunnel_catalog::NODE_FENCED),
+            NodeFenceEvidence::Claim,
+        )
+    };
+    assert!(lost());
+    assert_eq!(readyz_status(&app).await.0, 503);
+    assert!(!peer.ready_for_load());
+    assert!(!allowed_now());
+    fence.check_once(&catalog).await;
+    assert_eq!(readyz_status(&app).await.0, 200);
+    assert!(peer.ready_for_load());
+    assert!(!before());
+    let before = queued();
+    assert!(before());
+    assert!(lost());
+    fence.check_once(&catalog).await;
+    assert!(
+        !before(),
+        "rapid fence recovery invalidates queued releases"
+    );
+    assert!(allowed_now());
+    peer.shutdown().await.expect("stop client");
+    parts.server_runtime.shutdown().await.expect("stop server");
+}
+
 #[test]
 fn the_phase_transition_table_is_total_and_has_hysteresis() {
     use ClockOffsetPhase::{Measured, Unmeasured};

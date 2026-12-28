@@ -883,6 +883,65 @@ async fn a_relay_tells_its_peers_how_many_exits_it_holds() {
         .await
         .expect("new period");
     assert_eq!(said(), Some(fresh));
+
+    // The probe must answer without a load even for a sample carrying
+    // the current period during a clock or node-fence withdrawal.
+    use crate::{
+        clock_offset::{ClockOffsetHealth, Measurement},
+        node_fence::{NodeFence, NodeFenceEvidence},
+    };
+    let clock = Arc::new(ClockOffsetHealth::new());
+    let fence = NodeFence::new("test", DESTINATION_NODE, DESTINATION_BOOT);
+    let checks = crate::health::ReadinessChecks {
+        authority: None,
+        clock: Some(Arc::clone(&clock)),
+        node_fence: Some(Arc::clone(&fence)),
+    };
+    crate::RelayReadiness::new(Some(Arc::clone(&fixture.server_runtime)), checks).track_settling();
+    let report = || {
+        fixture
+            .server_runtime
+            .set_load(Some((load, fixture.server_readiness.ready_period())))
+    };
+    let probe = async || {
+        fixture
+            .client_runtime
+            .refresh_required_routes(targets.clone())
+            .await
+            .expect("probe answered");
+        said()
+    };
+    let sample = |ms| {
+        for _ in 0..2 {
+            clock.record(&Measurement::Offset(chrono::TimeDelta::milliseconds(ms)));
+        }
+    };
+    sample(5_001);
+    report();
+    assert_eq!(probe().await, None, "no load while skewed");
+    sample(4_000);
+    assert_eq!(probe().await, None, "no stale load on recovery");
+    report();
+    assert_eq!(probe().await, Some(load));
+    sample(5_001);
+    sample(4_000);
+    assert_eq!(probe().await, None, "unobserved clock withdrawal");
+    assert!(fence.observe_refusal(
+        &tunnel_catalog::CatalogError::Conflict(tunnel_catalog::NODE_FENCED),
+        NodeFenceEvidence::Renew,
+    ));
+    report();
+    assert_eq!(probe().await, None, "no load while fenced");
+    let catalog: tunnel_catalog::SharedCatalog = Arc::new(MemoryCatalog::new());
+    fence.check_once(&catalog).await;
+    assert_eq!(
+        probe().await,
+        None,
+        "a late sample predating fence recovery"
+    );
+    report();
+    assert_eq!(probe().await, Some(load));
+
     fixture.server_runtime.begin_leaving();
     fixture
         .client_runtime

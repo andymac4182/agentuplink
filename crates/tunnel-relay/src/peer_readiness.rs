@@ -2207,7 +2207,6 @@ impl PeerReadiness {
         };
         let now = Instant::now();
         listener == PeerListenerState::Bound
-            && self.ready_period() == expected.ready_period
             && table.load_generation == expected.generation
             && table.routes_ready()
             && !expected.targets.is_empty()
@@ -2220,6 +2219,7 @@ impl PeerReadiness {
                 .all(|(target, sample)| {
                     sample.is_some_and(|it| usable(it, now)) && table.load_for(target) == *sample
                 })
+            && self.ready_period() == expected.ready_period
     }
 
     /// Return whether all current bounded peer prerequisites hold.

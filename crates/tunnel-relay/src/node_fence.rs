@@ -277,6 +277,7 @@ pub struct NodeFence {
     takes_fence: AtomicBool,
     /// The encoded [`NodeFencePhase`].
     phase: AtomicU8,
+    pub(crate) settling: crate::health::SettlingObserver,
     refreshes: AtomicU64,
     refresh_failures: AtomicU64,
     recoveries: AtomicU64,
@@ -307,6 +308,7 @@ impl NodeFence {
             timing,
             takes_fence: AtomicBool::new(false),
             phase: AtomicU8::new(NodeFencePhase::Held as u8),
+            settling: Default::default(),
             refreshes: AtomicU64::new(0),
             refresh_failures: AtomicU64::new(0),
             recoveries: AtomicU64::new(0),
@@ -351,7 +353,22 @@ impl NodeFence {
             NodeFenceEvent::Confirmed => NodeFencePhase::Held,
             NodeFenceEvent::Lost => NodeFencePhase::Fenced,
         };
-        let previous = NodeFencePhase::decode(self.phase.swap(next as u8, Ordering::AcqRel));
+        let previous = if let Some(readiness) = self.settling.get() {
+            // A refusal can race the catalog check. Invalidate the old
+            // period before publishing either edge. If the phase changed
+            // concurrently, retry against the phase we actually replace.
+            self.phase
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    if current != next as u8 {
+                        readiness.interrupt_settling();
+                    }
+                    Some(next as u8)
+                })
+                .expect("every fence event has a next phase")
+        } else {
+            self.phase.swap(next as u8, Ordering::AcqRel)
+        };
+        let previous = NodeFencePhase::decode(previous);
         debug_assert!(previous.on_event(event) == next);
         match (previous, next) {
             (NodeFencePhase::Held, NodeFencePhase::Fenced) => tracing::error!(
