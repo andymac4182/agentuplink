@@ -58,20 +58,22 @@ the routes. After device authentication and selection of the HTTP/2 callback,
 that connection bypasses Axum. The trial drops its private router before
 invoking the callback. The listener still owns the standing guard.
 
-The [listener test](../crates/tunnel-transport/tests/m6_listener_room.rs)
-uses two synthetic loopback dials, one listener slot and two refusal slots.
-It checks that layering cloned services. With the default build the copies
+The [listener tests](../crates/tunnel-transport/tests/m6_listener_room.rs)
+cover the original typed callback and the relay's device callback with both
+buffered and quiet TLS. Each test uses two loopback dials, one listener slot
+and two refusal slots. Each callback checks the verified device role,
+negotiated protocol and route copies. With the default build the copies
 stay live through pending callbacks. With the feature the count must return
 to the shared router's baseline before each callback starts. Admission
 returns the first slot while the connection stays open. Cancellation must
 return the same slot from the second callback and leave no extra routes.
 
-After build authorization, run both modes serially in the isolated worktree.
+Run both modes serially using the same worktree target.
 
 ```bash
 (
   set -eu
-  export CARGO_TARGET_DIR="$PWD/target"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
   check_h2_router_lifetime() {
     cargo +1.100.1 test --offline --locked -j 1 -p tunnel-transport \
       --test m6_listener_room "$@" -- --test-threads=1
@@ -87,7 +89,7 @@ Only direct `rustfmt +1.100.1 --edition 2024 --check --config skip_children=true
 and static review ran during preparation. The lifetime check measures no
 bytes. Compare fresh relay processes at 500 and 2,000 idle HTTP/2 exits,
 two sockets each, with identical listener capacity, TLS mode and allocator.
-Alternate default and opt-in in both orders. Report empty and total relay
+For each TLS mode alternate default and opt-in in both orders. Report empty and total relay
 RSS and bytes per additional ready exit. Keep the
 [device acceptance checks](#direct-device-transport-checks) open until rerun.
 

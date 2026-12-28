@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T14:23:07+10:00
+Last updated: 2026-12-28T14:28:44+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1875,7 +1875,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | AU-REDIS-DRIVER-07 | [x] Preserve FIFO rejection and refund queue credit if the driver drops during mailbox cleanup. | verified local | codex-kookaburra | [Interrupted cleanup checks](testing.md#shared-redis-drain-schedules). Before the cutoff, queued work keeps the timeout. Later publications get Closed. The driver returns without waiting for publication and the last active sender releases remaining credit. | 2026-12-28T10:53:08+10:00 |
 | AU-QUIC-EVENTS-01 | [ ] Reduce the size of queued QUIC datagrams behind a build feature. | implemented awaiting verification | codex-sandpiper | [Standalone results and bounded trial](testing.md#compact-quic-events) on `d7223d51` plus vendor tree `50ab994b6231`. Off by default. [Six opt-in layout tests](testing.md#idle-quic-layout-reports) await native runs. Full Quinn tests and strict lint in both modes, workspace and networking gates, independent review and idle RSS comparison remain open. | — |
 | AU-HTTP-PIN-01 | [x] Distinguish the historical HTTP pin from current recovery controls. | verified local | codex-teal | Checked the [HTTP pin qualification](production-readiness.md#verified-http-build) against the pinned and current source and operator docs. Documentation scope only. Artifact and target acceptance remain open. | 2026-12-28T13:28:16+10:00 |
-| AU-IDLE-H2-01 | [ ] Release the layered Axum router before the authenticated device HTTP/2 callback on explicit opt-in. | implemented awaiting verification | codex-waxwing | [Router and permit lifetime trial](testing.md#http2-device-router-lifetime) on base `1da52f95`. Direct formatting checked. Both feature modes, strict Clippy, device acceptance and idle RSS comparison remain open. | — |
+| AU-IDLE-H2-01 | [ ] Release the layered Axum router before the authenticated device HTTP/2 callback on explicit opt-in. | implemented awaiting verification | codex-waxwing | [Router and permit lifetime trial](testing.md#http2-device-router-lifetime) joined at `a1194625`. The test now covers the typed callback and both production TLS modes. Both feature modes, strict Clippy, device acceptance and idle RSS comparison remain open. | — |
 
 On macOS arm64 at `f85eba7e`, Rust 1.100.1 and Node 26.15.1, 14 focused Rust tests and 21 AI SDK tests passed.
 Workspace formatting and strict all-targets Clippy for the eight named crates passed.
@@ -5889,3 +5889,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T14:11:53+10:00 | AU-IDLE-H2-01 | new scope and implementation | Added the default-off `h2-release-router` trial and a bounded listener fixture for route copies, admission and cancellation. Runtime checks and relay memory measurements pending. |
 | 2026-12-28T14:12:54+10:00 | AU-IDLE-02 | device fixture preflight | At `988de660`, workspace formatting, the device fixture test, 25 quiet TLS unit tests, five transport integration tests and six focused relay tests passed locally. Added early rejection of inconsistent Redis settings and malformed counts for every device kind. A fresh run and RSS samples are pending. |
 | 2026-12-28T14:15:28+10:00 | AU-QUIC-EVENTS-01 | additional test scope | Added [Quinn and MASQUE layout reports](testing.md#idle-quic-layout-reports) for both feature settings after merging `1da52f95`. Static review only. Test execution, strict Clippy and separate heap and relay RSS measurements remain open. |
+| 2026-12-28T14:28:44+10:00 | AU-IDLE-H2-01 | combined test scope | Added listener slot and route lifetime checks for buffered and quiet device HTTP/2 alongside the typed handler. The opt-in release happens after authentication and before the common callback. All three tests need both feature settings. |
+| 2026-12-28T14:28:44+10:00 | AU-IDLE-02 | verification pending | The 67-second preflight window ended during compilation at `ee594bc9`. It produced no fixture result. Repeat the test on the joined trial before measuring. |

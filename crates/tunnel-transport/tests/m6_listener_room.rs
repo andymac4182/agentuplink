@@ -17,14 +17,16 @@ use rustls::pki_types::{PrivateKeyDer, pem::PemObject};
 use tokio::{
     io::AsyncWriteExt,
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{OwnedSemaphorePermit, mpsc},
     time::{Instant, timeout},
 };
-use tokio_rustls::TlsConnector;
+use tokio_rustls::{TlsConnector, server::TlsStream as BufferedTlsStream};
 use tokio_util::sync::CancellationToken;
+use tunnel_tcp_start::StartStream;
 use tunnel_transport::{
-    AcceptedSocketOptions, AuthenticatedH2, ListenerCapacity, ListenerTimeouts,
-    require_root_certificates, serve_with_authenticated_h2, serve_with_listener_options,
+    AcceptedSocketOptions, AuthenticatedH2, DeviceH2, DeviceTlsAcceptor, ListenerCapacity,
+    ListenerTimeouts, TlsIdentity, TlsStream, require_root_certificates,
+    serve_with_authenticated_h2, serve_with_listener_options,
 };
 
 const PLACES: usize = 3;
@@ -146,6 +148,35 @@ impl Clone for RouteProbe {
 
 #[tokio::test]
 async fn h2_router_and_listener_permit_lifetimes() -> TestResult {
+    check_h2_lifetimes(None).await
+}
+
+#[tokio::test]
+async fn h2_router_and_listener_permit_lifetimes_device_buffered() -> TestResult {
+    check_h2_lifetimes(Some(false)).await
+}
+
+#[tokio::test]
+async fn h2_router_and_listener_permit_lifetimes_device_quiet() -> TestResult {
+    check_h2_lifetimes(Some(true)).await
+}
+
+async fn hold_h2_connection<IO>(
+    stream: IO,
+    permit: OwnedSemaphorePermit,
+    mut admitted: mpsc::Receiver<()>,
+) {
+    admitted.recv().await.expect("admission sender dropped");
+    drop(permit);
+    // Keep the receiver with the connection so the test can observe
+    // the callback's lifetime independently of the router and slot.
+    let _open = (stream, admitted);
+    std::future::pending().await
+}
+
+// None exercises the original typed API. Both explicit settings go through
+// the relay's DeviceH2 handoff with ConnectionStanding enabled.
+async fn check_h2_lifetimes(device_quiet_tls: Option<bool>) -> TestResult {
     let (tls, connector) = device_tls(b"h2")?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let address = listener.local_addr()?;
@@ -157,40 +188,67 @@ async fn h2_router_and_listener_permit_lifetimes() -> TestResult {
     let baseline = Arc::strong_count(&copies);
     let live = Arc::downgrade(&copies);
     let (arrived, mut arrivals) = mpsc::channel(1);
-    let handler: AuthenticatedH2 = Arc::new(move |stream, identity, permit| {
-        assert!(identity.role().is_device());
-        assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
-        assert_eq!(permit.num_permits(), 1);
-        let (admit, mut admitted) = mpsc::channel(1);
-        arrived
-            .try_send((live.strong_count(), permit.semaphore().clone(), admit))
-            .expect("one callback per dial");
-        Box::pin(async move {
-            admitted.recv().await.expect("admission sender dropped");
-            drop(permit);
-            // Keep the receiver with the connection so the test can observe
-            // the callback's lifetime independently of the router and slot.
-            let _open = (stream, admitted);
-            std::future::pending().await
-        })
-    });
-    let server = serve_with_authenticated_h2(
-        listener,
-        router.clone(),
-        tls,
-        cancel.clone(),
-        AcceptedSocketOptions {
-            listener: Some("device"),
-            strangers_make_room: true,
-            capacity: ListenerCapacity {
-                max_connections: 1,
-                refusal_margin: 2,
-                ..ListenerCapacity::default()
-            },
-            ..AcceptedSocketOptions::default()
+    // Sample the routes synchronously at callback entry, before polling
+    // the future that holds the connection open.
+    let on_entry =
+        move |identity: TlsIdentity, alpn: Option<&[u8]>, permit: &OwnedSemaphorePermit| {
+            assert!(identity.role().is_device());
+            assert_eq!(alpn, Some(b"h2".as_slice()));
+            assert_eq!(permit.num_permits(), 1);
+            let (admit, admitted) = mpsc::channel(1);
+            arrived
+                .try_send((live.strong_count(), permit.semaphore().clone(), admit))
+                .expect("one callback per dial");
+            admitted
+        };
+    let options = AcceptedSocketOptions {
+        listener: Some("device"),
+        strangers_make_room: true,
+        capacity: ListenerCapacity {
+            max_connections: 1,
+            refusal_margin: 2,
+            ..ListenerCapacity::default()
         },
-        Some(handler),
-    );
+        ..AcceptedSocketOptions::default()
+    };
+    let server = async {
+        if let Some(quiet) = device_quiet_tls {
+            let handler: DeviceH2 = Arc::new(move |stream, identity, permit| {
+                assert!(matches!(
+                    (&stream, quiet),
+                    (TlsStream::Usual(_), false) | (TlsStream::Quiet(_), true)
+                ));
+                let admitted = on_entry(identity, stream.get_ref().1.alpn_protocol(), &permit);
+                Box::pin(hold_h2_connection(stream, permit, admitted))
+            });
+            DeviceTlsAcceptor::new(tls, quiet)
+                .serve_with_authenticated_h2(
+                    listener,
+                    router.clone(),
+                    cancel.clone(),
+                    options,
+                    Some(handler),
+                )
+                .await?;
+        } else {
+            let handler: AuthenticatedH2 = Arc::new(
+                move |stream: BufferedTlsStream<StartStream>, identity, permit| {
+                    let admitted = on_entry(identity, stream.get_ref().1.alpn_protocol(), &permit);
+                    Box::pin(hold_h2_connection(stream, permit, admitted))
+                },
+            );
+            serve_with_authenticated_h2(
+                listener,
+                router.clone(),
+                tls,
+                cancel.clone(),
+                options,
+                Some(handler),
+            )
+            .await?;
+        }
+        TestResult::Ok(())
+    };
     let client = async {
         let dial = || async {
             let tcp = TcpStream::connect(address).await?;
@@ -225,12 +283,12 @@ async fn h2_router_and_listener_permit_lifetimes() -> TestResult {
         cancel.cancel();
         TestResult::Ok((slots, admit, pending))
     };
-    let (served, observed) = timeout(Duration::from_secs(10), async {
-        tokio::join!(server, client)
+    // A failed dial skips cancellation. Propagate errors from either side
+    // immediately and keep the deadline for a stalled handoff.
+    let ((), (slots, admitted, pending)) = timeout(Duration::from_secs(10), async {
+        tokio::try_join!(server, client)
     })
-    .await?;
-    served?;
-    let (slots, admitted, pending) = observed?;
+    .await??;
     assert!(admitted.is_closed() && pending.is_closed());
     assert_eq!(slots.available_permits(), 1);
     assert_eq!(Arc::strong_count(&copies), baseline);
