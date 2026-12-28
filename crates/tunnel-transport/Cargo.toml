@@ -7,6 +7,10 @@ rust-version = "1.100"
 license = "MIT"
 publish = false
 
+[features]
+# Release the connection's private Axum routes at the device H2 handoff.
+h2-release-router = []
+
 [dependencies]
 mesh-transport = { path = "../mesh-transport", features = ["pinned-origin"] }
 mesh-http = { path = "../mesh-http" }

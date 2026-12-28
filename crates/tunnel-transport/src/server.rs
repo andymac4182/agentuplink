@@ -1394,6 +1394,12 @@ async fn serve_connection(
                     );
                     return Ok(());
                 };
+                // The callback bypasses Axum. Release the private route table
+                // created for ConnectionStanding. serve_with_standing owns Placed.
+                #[cfg(feature = "h2-release-router")]
+                if standing.is_some() {
+                    drop(router);
+                }
                 let callback = async move { handler(tls_stream, identity, permit).await };
                 tokio::select! {
                     biased;
