@@ -412,12 +412,16 @@ struct Balancers<'a> {
 }
 
 impl Balancers<'_> {
+    async fn withdraw(&mut self, relay: usize, out: u64) -> Outcome {
+        // Use the same elapsed milliseconds as the caller's verified
+        // answer. Wall time can step between withdrawal and sample export.
+        self.exits
+            .witness
+            .say(|| json!(["withdrawing", relay, out]));
+        self.set(relay, false).await
+    }
+
     async fn set(&mut self, relay: usize, up: bool) -> Outcome {
-        if !up {
-            // Use the same clock and ordering as session and service records.
-            // TERM follows at least a second later.
-            self.exits.witness.say(|| json!(["withdrawing", relay]));
-        }
         self.exits.set(relay, up);
         if let Some(public) = &self.public {
             public.set(relay, up);
@@ -450,7 +454,7 @@ async fn update(
 ) -> Outcome<Mark> {
     let now = || u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
     let out = now();
-    front.set(relay, false).await?;
+    front.withdraw(relay, out).await?;
     sleep(Duration::from_secs(1)).await;
     group.signal_relay(relay, "TERM")?;
     let signaled = now();
@@ -846,6 +850,7 @@ pub async fn run() -> Outcome {
             interval: Duration::from_secs_f64(callers as f64 / options.rps as f64),
             start,
             stays: options.stop == "script",
+            record_answers: options.stop == "roll" && !options.witness.is_empty(),
             patience: Duration::from_secs(options.patience),
             samples: sender.clone(),
             waiting: waiting.clone(),
@@ -1228,7 +1233,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rolling_witness_marks_withdrawal_between_service_receipts() {
+    async fn rolling_witness_marks_withdrawal_between_verified_answers_despite_a_clock_step() {
         let folder = tempfile::tempdir().expect("private witness folder");
         let path = folder.path().join("mixed.witness");
         let log = WitnessLog::to(path.to_str().expect("test path"), true).expect("open witness");
@@ -1239,29 +1244,40 @@ mod tests {
             holders: Vec::new(),
         };
         witness.served("/before", 0);
-        front.set(0, false).await.expect("withdraw");
+        witness.answered("/before", 999);
+        witness.served("/crossing", 0);
+        front.withdraw(0, 1_000).await.expect("withdraw");
         assert!(!front.exits.is_up(0));
-        witness.served("/after", 0);
+        witness.answered("/crossing", 1_001);
         front.set(0, true).await.expect("restore");
         log.finish(drain_deadline()).await.1.expect("finish");
         let lines = fs::read_to_string(path).expect("complete file");
-        let events: Vec<_> = lines
+        let events: Vec<serde_json::Value> = lines
             .lines()
-            .map(|line| {
-                let mut fields: Vec<serde_json::Value> =
-                    serde_json::from_str(line).expect("record");
-                assert!(fields.remove(0).is_number(), "wall time");
-                serde_json::Value::Array(fields)
-            })
+            .map(|line| serde_json::from_str(line).expect("record"))
             .collect();
-        assert_eq!(
-            events,
-            [
-                json!(["served", "/before", 0]),
-                json!(["withdrawing", 0]),
-                json!(["served", "/after", 0]),
-            ]
-        );
+        assert_eq!(events.len(), 5);
+        for (event, expected) in events.iter().zip([
+            json!(["served", "/before", 0]),
+            json!(["answered", "/before", 999]),
+            json!(["served", "/crossing", 0]),
+            json!(["withdrawing", 0, 1_000]),
+            json!(["answered", "/crossing", 1_001]),
+        ]) {
+            assert!(event[0].is_number());
+            assert_eq!(
+                &event.as_array().expect("fields")[1..],
+                expected.as_array().expect("event").as_slice()
+            );
+        }
+        // A backwards step of one second before the sample export would
+        // put the crossing answer before withdrawal on the wall clock.
+        let withdrawal_wall = events[3][0].as_f64().expect("wall");
+        let tick = |i: usize| events[i][3].as_u64().expect("elapsed milliseconds");
+        let stepped_start = withdrawal_wall - tick(3) as f64 / 1_000.0 - 1.0;
+        assert!(stepped_start + tick(4) as f64 / 1_000.0 < withdrawal_wall);
+        assert!(tick(1) < tick(3));
+        assert!(tick(4) > tick(3));
     }
 
     #[tokio::test(start_paused = true)]

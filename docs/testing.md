@@ -119,10 +119,15 @@ warning filter omits them. Protect the fixture keys and remove the private
 fixture after verification. A `session` line records a connection attempt.
 Require the matching `served` path and verified response for each sampled
 delivery. To establish both directions before the first withdrawal, use
-the `[seconds, "withdrawing", 0]` witness row. Require the session and
-service records before that row and a successful sample completed before
-its wall time. The TERM offset is on the harness's elapsed clock and follows
-the withdrawal. Run `rolling_witness_marks_withdrawal` to check file order.
+the first `[seconds, "withdrawing", 0, out_ms]` witness row. Require a
+session for the exit, a matching `served` record and an
+`[seconds, "answered", path, completed_ms]` record, in that order before
+the withdrawal row. Require a matching successful sample and
+`completed_ms < out_ms`. Both offsets use the same monotonic run clock.
+Equal ticks are inconclusive. Sample wall times are reconstructed after
+drain and may shift relative to witness wall times. Do not compare those
+clocks for this check. TERM follows withdrawal. Run
+`rolling_witness_marks_withdrawal` for the crossing-response regression.
 The harness must finish the witness file inside the same 20-second
 drain as the traffic and connectors. One collector counts deliveries even
 without a witness file. Failed writes or flushes, a full record queue and

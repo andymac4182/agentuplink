@@ -245,6 +245,8 @@ pub struct Caller {
     pub patience: Duration,
     /// Ask this relay whatever the load balancer knows of it.
     pub stays: bool,
+    /// Emit verified completion times for a rolling witness only.
+    pub record_answers: bool,
     pub start: Instant,
     pub samples: mpsc::UnboundedSender<Sample>,
     pub waiting: Arc<Waiting>,
@@ -358,13 +360,18 @@ impl Caller {
                 answer.unwrap_or((0, "no answer".to_owned()))
             }
         };
+        let at = self.now();
+        let micros = u64::try_from(began.elapsed().as_micros()).unwrap_or(0);
+        if self.record_answers && status == 200 {
+            self.targets.witness.answered(&path, at);
+        }
         let _ = self.samples.send(Sample {
             group: self.group,
             relay,
             exit: place,
             offered_at,
-            at: self.now(),
-            micros: u64::try_from(began.elapsed().as_micros()).unwrap_or(0),
+            at,
+            micros,
             status,
             refusal,
             path,

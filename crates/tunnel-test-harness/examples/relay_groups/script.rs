@@ -198,6 +198,12 @@ impl Witness {
         self.record(self.count.then_some(path), || json!(["served", path, name]));
     }
 
+    /// The caller verified the response body. Keep its original completion
+    /// time in milliseconds from the run's monotonic start.
+    pub fn answered(&self, path: &str, at: u64) {
+        self.say(|| json!(["answered", path, at]));
+    }
+
     pub fn say(&self, line: impl FnOnce() -> Value) {
         self.record(None, line);
     }
