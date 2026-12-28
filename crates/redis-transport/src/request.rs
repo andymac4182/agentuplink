@@ -7,13 +7,12 @@
 use std::{cell::RefCell, io::Write, sync::Arc};
 
 use tokio::{
-    sync::mpsc::{UnboundedSender, unbounded_channel},
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     time::Instant,
 };
 
 use crate::{
     error::Error,
-    inbox::Inbox,
     reply::{Value, Values},
     words::Gone,
 };
@@ -44,6 +43,9 @@ fn widen(bytes: &mut Vec<u8>, more: usize) {
     }
 }
 
+/// None if the task lost the parcel before returning it.
+type Answer = Option<Box<Parcel>>;
+
 /// What goes to the connection's task and comes back.
 pub(crate) struct Parcel {
     /// The command, and on the way back Redis's answer.
@@ -53,28 +55,41 @@ pub(crate) struct Parcel {
     pub(crate) outcome: Result<(), Error>,
     /// Set in the step that hands the command to the connection.
     pub(crate) sent: Arc<Gone>,
-    back: UnboundedSender<Box<Parcel>>,
+    back: Option<UnboundedSender<Answer>>,
 }
 
 impl Parcel {
     /// Whether nobody waits for the answer any more.
     pub(crate) fn abandoned(&self) -> bool {
-        self.back.is_closed()
+        self.back.as_ref().is_none_or(UnboundedSender::is_closed)
     }
 
-    pub(crate) fn go_back(self: Box<Self>, outcome: Result<(), Error>) {
-        let mut parcel = self;
-        parcel.outcome = outcome;
-        let back = parcel.back.clone();
-        // Refused if the caller has gone, and then nobody needs it.
-        let _ = back.send(parcel);
+    pub(crate) fn go_back(mut self: Box<Self>, outcome: Result<(), Error>) {
+        self.outcome = outcome;
+        // Never queue a sender inside its own channel. If cancellation
+        // closes the receiver during publication, dropping this sender
+        // releases even a reply that became visible after receiver drop.
+        if let Some(back) = self.back.take() {
+            let _ = back.send(Some(self));
+        }
+    }
+}
+
+impl Drop for Parcel {
+    fn drop(&mut self) {
+        // The caller keeps its sender for reuse, so signal a lost parcel
+        // explicitly. Only an outstanding shared command has a sender.
+        if let Some(back) = self.back.take() {
+            let _ = back.send(None);
+        }
     }
 }
 
 /// A caller's side: its parcel when that is here, and where it comes back.
 pub(crate) struct Caller {
     parcel: Option<Box<Parcel>>,
-    answers: Inbox<Box<Parcel>>,
+    answers: UnboundedReceiver<Answer>,
+    back: UnboundedSender<Answer>,
     sent: Arc<Gone>,
 }
 
@@ -187,9 +202,10 @@ impl Caller {
                 deadline: Instant::now(),
                 outcome: Ok(()),
                 sent: Arc::clone(&sent),
-                back,
+                back: None,
             })),
-            answers: Inbox(answers),
+            answers,
+            back,
             sent,
         }
     }
@@ -197,13 +213,14 @@ impl Caller {
     /// Give the parcel away and wait until it comes back.  `None` if whoever
     /// had it is gone.
     pub(crate) async fn come_back(&mut self) -> Option<&mut Parcel> {
-        let parcel = self.answers.recv().await?;
+        let parcel = self.answers.recv().await??;
         Some(self.parcel.insert(parcel))
     }
 
     pub(crate) fn hand_over(&mut self, deadline: Instant) -> Option<Box<Parcel>> {
         let mut parcel = self.parcel.take()?;
         parcel.deadline = deadline;
+        parcel.back = Some(self.back.clone());
         self.sent.reset();
         Some(parcel)
     }
@@ -217,7 +234,8 @@ impl Caller {
         self.sent.withdraw()
     }
 
-    pub(crate) fn put_back(&mut self, parcel: Box<Parcel>) {
+    pub(crate) fn put_back(&mut self, mut parcel: Box<Parcel>) {
+        parcel.back = None;
         self.parcel = Some(parcel);
     }
 
@@ -631,6 +649,56 @@ impl std::fmt::Debug for Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_returned_parcel_never_owns_its_channel() {
+        for cancel_first in [false, true] {
+            let mut caller = Caller::new();
+            let mut parcel = caller.hand_over(Instant::now()).unwrap();
+            parcel.bytes = vec![0; KEPT_BUFFER];
+            let retained = Arc::downgrade(&parcel.sent);
+            if cancel_first {
+                drop(caller);
+                assert!(parcel.abandoned());
+                parcel.go_back(Ok(()));
+            } else {
+                parcel.go_back(Ok(()));
+                // A late publication must be collectible even if Tokio
+                // already made its final pass over the closed receiver.
+                assert_eq!(caller.back.strong_count(), 1);
+                drop(caller);
+            }
+            assert!(retained.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn a_returned_or_refused_parcel_can_reuse_the_same_channel() {
+        use std::{
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let mut caller = Caller::new();
+        let address = std::ptr::from_ref(caller.parcel.as_deref().unwrap());
+        for round in 0..3 {
+            let mut parcel = caller.hand_over(Instant::now()).unwrap();
+            parcel.commands = round;
+            if round == 1 {
+                caller.put_back(parcel);
+            } else {
+                parcel.go_back(Ok(()));
+                let result = pin!(caller.come_back()).poll(&mut Context::from_waker(Waker::noop()));
+                assert!(matches!(result, Poll::Ready(Some(p)) if p.commands == round));
+            }
+            assert_eq!(
+                std::ptr::from_ref(caller.parcel.as_deref().unwrap()),
+                address
+            );
+            assert_eq!(caller.back.strong_count(), 1);
+            assert!(caller.answers.is_empty());
+        }
+    }
 
     fn frame(request: Request) -> Vec<u8> {
         let mut caller = request.close().unwrap();

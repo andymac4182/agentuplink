@@ -30,7 +30,7 @@ use tokio::{
 use crate::{
     connect::{Dial, Factory, Verified, Verify},
     error::{Error, Kind, Stage},
-    inbox::Inbox,
+    inbox::{self, Inbox, Outbox},
     reply::ReplyLimits,
     request::{Place, Reply, Request},
 };
@@ -65,7 +65,7 @@ type Answer<S, I> = Result<Leased<S, I>, Error>;
 /// When the last clone is gone the idle ones are closed, and those in use
 /// when their callers are done.
 pub struct Leases<S, I> {
-    wants: UnboundedSender<oneshot::Sender<Answer<S, I>>>,
+    wants: Outbox<oneshot::Sender<Answer<S, I>>>,
     waiting: Arc<AtomicUsize>,
     config: LeaseConfig,
 }
@@ -106,12 +106,12 @@ where
             connections: config.connections.max(1),
             ..config
         };
-        let (wants, incoming) = unbounded_channel();
+        let (wants, incoming) = inbox::channel();
         let (back, returned) = unbounded_channel();
         let owner = Owner {
             factory,
             config,
-            incoming: Inbox(incoming),
+            incoming,
             returned,
             back,
             idle: VecDeque::new(),
