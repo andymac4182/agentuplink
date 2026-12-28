@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T12:37:40+10:00
+Last updated: 2026-12-28T12:42:36+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5889,3 +5889,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T12:27:56+10:00 | M7-C261 through M7-C269 | coordinator results on `6d2b7079` | Coordinator reported 218 focused passes. The tightened final-answer test on `9ba5b3a8`, later corrections, persistence and real rolling controls require separate evidence. |
 | 2026-12-28T12:32:18+10:00 | M7-C269 | peer key crossing at publication, awaiting tests | codex-heron rechecks signed peer activation and expiry times crossed between route verification and directory replacement. A deterministic two-key regression distinguishes losing the proven key at zero tolerance from retaining its proof or tolerating the loss. Route evaluation stays outside the watch lock. Coordinator reruns pending. |
 | 2026-12-28T12:37:40+10:00 | M7-C263 / M7-C266 | dispatch deadline contention, awaiting tests | codex-heron carried the applicable absolute wait through slot reauthorization, relay permit acquisition, route checks and OPEN dispatch. The opt-in final slot retry at 980 ms follows refusals at 680, 730 and 830 ms. Added deterministic deadline and contention tests plus loopback grant holds after a slot and after a real peer refusal. Submitted timeouts remain ambiguous and final. Coordinator reruns pending. |
+| 2026-12-28T12:42:36+10:00 | M7-C266 | local writer failure accounting, transport confirmation pending | codex-heron records local send and finish failures, join failure and timeout at the owner. The opt-in drain logs pending responses and writer failures and preserves the original deadline. Added paused tests for cancelled writes, failed finish and timeout. Delivery of a buffered final packet through actual shutdown remains open until the transport owner exposes a bounded acknowledgement result. Coordinator reruns pending. |

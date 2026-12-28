@@ -26316,12 +26316,21 @@ impl RunningRelay {
     /// still served, though `/readyz` already answers not ready so a balancer
     /// sends new ones elsewhere.
     pub async fn let_exits_go(&self, window: Duration) {
+        let peers = self.handle.http_hop_aggregates();
+        let before = peers.response_failures();
         if let Some(peer_runtime) = &self.peer_runtime {
             peer_runtime.begin_leaving();
         }
         self.stop_devices.cancel();
         let went = self.handle.let_exits_go(window).await;
+        let pending = peers.responses().map(|responses| responses.len());
+        let failed = peers
+            .response_failures()
+            .zip(before)
+            .map(|(after, before)| after.saturating_sub(before));
         tracing::info!(
+            peer_responses_pending = pending,
+            peer_writer_failures = failed,
             idle = went.map(|went| went.idle),
             cut = went.map(|went| went.cut),
             all_gone = went.is_some(),

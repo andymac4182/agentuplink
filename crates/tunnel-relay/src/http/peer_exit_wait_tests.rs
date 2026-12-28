@@ -912,6 +912,7 @@ async fn leaving_waits_for_the_incoming_authorization_and_refusal() {
     let went = drain.await.expect("refusal inside the original window");
     assert_eq!((went.idle, went.cut), (1, 0));
     assert!(writers.is_empty());
+    assert_eq!(peers.response_failures(), Some(0));
     let refused = timeout(BUDGET, read(second)).await.expect("second call");
     assert_refused(&refused, 503, "PEER_UNAVAILABLE", "owner relay changed");
     assert_eq!(ingress.relays.more_opens(), 0, "no extra device dispatch");
@@ -1010,6 +1011,7 @@ async fn leaving_waits_for_the_last_forwarded_response_writer() {
     let went = went.expect("writer finished within the same deadline");
     assert_eq!((went.idle, went.cut), (1, 0));
     assert!(writers.is_empty());
+    assert_eq!(peers.response_failures(), Some(0));
     assert_eq!(reply, (200, serde_json::json!({"survived": true})));
     let sent = owner
         .http_forward_diagnostics()

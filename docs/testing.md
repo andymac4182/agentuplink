@@ -81,7 +81,11 @@ through FORGET. The client and both peer endpoints must finish within the
 original departure window after the last exit leaves. Also run
 `leaving_waits_for_the_incoming_authorization_and_refusal`, which holds a
 second request in the first owner-side catalog read while the only active
-call finishes and the exit leaves.
+call finishes and the exit leaves. Check `peer_writer_failures` and
+`peer_responses_pending` on `exits_let_go`. The paused writer tests exercise
+cancelled records, failed finish and a stuck finish in both tracking modes.
+A live shutdown with a delayed final QUIC packet still requires a separate
+delivery check. Successful local finish alone cannot close that case.
 Also run `cargo test --locked -p tunnel-test-harness --features
 fleet --example relay_groups` for the harness shutdown tests.
 

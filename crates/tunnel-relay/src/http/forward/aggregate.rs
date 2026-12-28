@@ -263,8 +263,14 @@ pub(crate) struct HopAggregates {
     /// Set by the first lookup that found the registry task gone, so that
     /// is logged once per relay.
     registry_gone_logged: Arc<AtomicBool>,
-    /// One counter per opting-in relay. No task or response is retained.
-    responses: Arc<OnceLock<TaskTracker>>,
+    /// Bounded counters per opting-in relay. No response bytes retained.
+    responses: Arc<OnceLock<Responses>>,
+}
+
+#[derive(Debug, Default)]
+struct Responses {
+    handlers: TaskTracker,
+    failed: AtomicU64,
 }
 
 impl std::fmt::Debug for HopAggregateLookup {
@@ -277,11 +283,25 @@ impl HopAggregates {
     /// Enabled before serving the first request. A response can have
     /// reached FORGET before the relay receives its stop signal.
     pub(crate) fn track_responses(&self) {
-        self.responses.get_or_init(TaskTracker::new);
+        self.responses.get_or_init(Responses::default);
     }
 
     pub(crate) fn responses(&self) -> Option<&TaskTracker> {
-        self.responses.get()
+        self.responses.get().map(|state| &state.handlers)
+    }
+
+    pub(super) fn record_response_failure(&self) -> bool {
+        let Some(state) = self.responses.get() else {
+            return false;
+        };
+        state.failed.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    pub(crate) fn response_failures(&self) -> Option<u64> {
+        self.responses
+            .get()
+            .map(|state| state.failed.load(Ordering::Relaxed))
     }
 
     /// The shared aggregate for `peer_node`.  Idle entries are evicted

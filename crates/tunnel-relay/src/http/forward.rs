@@ -1396,7 +1396,7 @@ impl CarrierReader for PeerHopReader {
 /// Bounded hop statistics and task control.
 pub(crate) struct PeerHop {
     shared: Arc<HopShared>,
-    writer_task: JoinHandle<()>,
+    writer_task: JoinHandle<Option<PeerFaultCause>>,
     reader_task: JoinHandle<()>,
 }
 
@@ -1449,20 +1449,36 @@ impl PeerHop {
     }
 
     /// Let the writer flush its terminal record, then stop both tasks.
-    pub(crate) async fn finish(mut self, grace: Duration) {
-        let ended = tokio::time::timeout(grace, &mut self.writer_task).await;
+    pub(crate) async fn finish(self, grace: Duration) {
+        let _ = self.finish_writer(grace).await;
+    }
+
+    /// Only the opting-in owner changes its accounting. A successful
+    /// local finish is not evidence of peer receipt.
+    async fn finish_owner(self, peers: &HopAggregates) -> Option<PeerFaultCause> {
+        let cause = self.finish_writer(RELAY_TERMINAL_GRACE).await?;
+        peers.record_response_failure().then_some(cause)
+    }
+
+    async fn finish_writer(mut self, grace: Duration) -> Option<PeerFaultCause> {
+        let mut ended = tokio::time::timeout(grace, &mut self.writer_task).await;
         self.shared.stop.cancel();
         // Told to stop, a writer that has sent its FIN still finishes its
         // stream.  An abort resets it, and with it goes what the peer has not
         // read yet.
-        if ended.is_err()
-            && tokio::time::timeout(grace, &mut self.writer_task)
-                .await
-                .is_err()
-        {
-            self.writer_task.abort();
+        if ended.is_err() {
+            ended = tokio::time::timeout(grace, &mut self.writer_task).await;
         }
+        let failure = match ended {
+            Ok(Ok(failure)) => failure,
+            Ok(Err(_)) => Some(PeerFaultCause::TransportOther),
+            Err(_) => {
+                self.writer_task.abort();
+                Some(PeerFaultCause::TransportTimeout)
+            }
+        };
         let _ = (&mut self.reader_task).await;
+        failure
     }
 }
 
@@ -1759,6 +1775,7 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
     let writer_task = tokio::spawn(async move {
         let shared = writer_shared;
         let mut state = HopWriterState::Open;
+        let mut failed_write = None;
         // A RESET ends both directions.  After FIN the writer stays open for
         // a later RESET until the local endpoint releases it, and until the
         // peer's own terminal ends the need for CREDIT.
@@ -1823,8 +1840,12 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
             };
             let after_send = match sent {
                 Ok(()) => continue,
-                Err(None) => HopWriterEvent::Stop,
+                Err(None) => {
+                    failed_write = Some(PeerFaultCause::TransportCancelled);
+                    HopWriterEvent::Stop
+                }
                 Err(Some(error)) => {
+                    failed_write = Some(PeerFaultCause::from_error(&error));
                     tracing::debug!(error = %error, phase = "http_forward_peer_hop_send");
                     HopWriterEvent::SendFailed
                 }
@@ -1835,12 +1856,20 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
             }
         };
         shared.close_credit();
-        match end {
-            HopWriterEnd::Cancel => send.cancel(),
-            HopWriterEnd::Finish => {
-                let _ = tokio::time::timeout(Duration::from_secs(5), send.finish()).await;
+        let terminal = match end {
+            HopWriterEnd::Cancel => {
+                send.cancel();
+                Some(PeerFaultCause::TransportCancelled)
             }
-        }
+            HopWriterEnd::Finish => {
+                match tokio::time::timeout(Duration::from_secs(5), send.finish()).await {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(PeerFaultCause::from_error(&error)),
+                    Err(_) => Some(PeerFaultCause::TransportTimeout),
+                }
+            }
+        };
+        failed_write.or(terminal)
     });
 
     let reader_shared = Arc::clone(&shared);
@@ -5044,7 +5073,13 @@ pub(crate) async fn handle_peer_http_stream(
     if matches!(closed, Ok(true)) {
         cleanup.disarm();
     }
-    hop.finish(RELAY_TERMINAL_GRACE).await;
+    let failure = hop.finish_owner(handle.http_hop_aggregates()).await;
+    let response_outcome = if let Some(cause) = failure {
+        handle.record_peer_fault_tuple(fault, PeerOpenDiagnosticStage::Body, cause);
+        Outcome::Aborted
+    } else {
+        owner_outcome(down_end, *down_finished.borrow())
+    };
     let verdict = verdict.get();
     handle
         .http_forward_diagnostics()
@@ -5060,8 +5095,10 @@ pub(crate) async fn handle_peer_http_stream(
             peer_coincident: coincident,
             peer_window: PEER_HOP_WINDOW_BYTES,
             request_outcome: outcome_label(owner_outcome(up_end, *up_finished.borrow())),
-            response_outcome: outcome_label(owner_outcome(down_end, *down_finished.borrow())),
-            error_code: verdict.map(|detail| detail.code.as_str()),
+            response_outcome: outcome_label(response_outcome),
+            error_code: verdict
+                .map(|detail| detail.code.as_str())
+                .or_else(|| failure.map(|_| HttpErrorCode::StreamInterrupted.as_str())),
             execution: verdict
                 .map_or(Execution::Unknown, |detail| detail.execution)
                 .as_str(),
@@ -6046,6 +6083,71 @@ mod tests {
             aggregate.release_send(budget);
             assert_eq!(ended.get(), Some(&HopWriterEnd::Cancel));
             assert_eq!(aggregate.current(), (0, 0));
+        }
+    }
+
+    /// A queued application FIN can still fail at the writer or in the
+    /// transport's local finish. Neither proves delivery at the other end.
+    #[tokio::test(start_paused = true)]
+    async fn leaving_peer_writers_report_local_send_finish_and_timeout_failures() {
+        #[derive(Clone, Copy)]
+        enum Fault {
+            Record,
+            Finish,
+            Stalled,
+        }
+
+        #[allow(clippy::manual_async_fn)]
+        impl PeerSendHalf for Fault {
+            fn send_record<'a>(
+                &'a mut self,
+                _: &'a [&'a [u8]],
+            ) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + 'a {
+                async move {
+                    if matches!(self, Self::Record) {
+                        Err(PeerRuntimeError::Transport(PeerTransportError::Cancelled))
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+
+            fn finish(&mut self) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + '_ {
+                async move {
+                    match self {
+                        Self::Record => panic!("a failed record must cancel the stream"),
+                        Self::Finish => {
+                            Err(PeerRuntimeError::Transport(PeerTransportError::GoAway))
+                        }
+                        Self::Stalled => std::future::pending().await,
+                    }
+                }
+            }
+
+            fn cancel(&mut self) {}
+        }
+
+        for tracked in [false, true] {
+            let peers = HopAggregates::default();
+            if tracked {
+                peers.track_responses();
+            }
+            for (fault, expected) in [
+                (Fault::Record, PeerFaultCause::TransportCancelled),
+                (Fault::Finish, PeerFaultCause::TransportGoAway),
+                (Fault::Stalled, PeerFaultCause::TransportTimeout),
+            ] {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+                let (mut writer, _reader, hop) =
+                    spawn_peer_hop(fault, Stalled, deadline, unshared_aggregate());
+                writer.finish().await.expect("queue terminal");
+                drop(writer);
+                let result = timeout(RELAY_TERMINAL_GRACE * 3, hop.finish_owner(&peers))
+                    .await
+                    .expect("existing finish bound");
+                assert_eq!(result, tracked.then_some(expected));
+            }
+            assert_eq!(peers.response_failures(), tracked.then_some(3));
         }
     }
 
