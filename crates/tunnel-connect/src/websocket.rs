@@ -212,7 +212,15 @@ async fn pump(
         let inbound = inbound;
         let mut silent = Duration::ZERO;
         loop {
-            let Ok(message) = tokio::time::timeout(SILENCE, stream.next()).await else {
+            // Tungstenite can flush a pending binary frame along with
+            // an automatic Pong. Check ownership on every read poll too.
+            let next = std::future::poll_fn(|cx| {
+                if sent.abandoned.load(Ordering::Acquire) {
+                    return Poll::Ready(None);
+                }
+                stream.poll_next_unpin(cx)
+            });
+            let Ok(message) = tokio::time::timeout(SILENCE, next).await else {
                 silent += SILENCE;
                 if unheard.load(Ordering::Relaxed) && silent < STALL {
                     continue;
@@ -762,6 +770,181 @@ mod tests {
         }
     }
 
+    /// Use the production HTTP upgrade and WebSocket codec on either
+    /// a bounded duplex transport or a loopback connection.
+    async fn upgraded(
+        server: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+        peer: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    ) -> WebSocket {
+        use axum::extract::FromRequestParts;
+        use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+        use hyper_util::rt::TokioIo;
+        use tokio::io::AsyncReadExt as _;
+
+        let (send, mut receive) = mpsc::channel(1);
+        let handler = service_fn(move |request: http::Request<Incoming>| {
+            let send = send.clone();
+            async move {
+                let (mut parts, _) = request.into_parts();
+                let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &())
+                    .await
+                    .unwrap();
+                Ok::<_, std::convert::Infallible>(limits(upgrade).on_upgrade(
+                    move |socket| async move {
+                        send.send(socket).await.unwrap();
+                    },
+                ))
+            }
+        });
+        let connection = http1::Builder::new()
+            .serve_connection(TokioIo::new(server), handler)
+            .with_upgrades();
+        let request = async {
+            peer.write_all(
+                concat!(
+                    "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n",
+                    "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n",
+                    "Sec-WebSocket-Key: AAECAwQFBgcICQoLDA0ODw==\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                assert_ne!(peer.read_buf(&mut headers).await.unwrap(), 0);
+                assert!(headers.len() < 1024);
+            }
+            assert!(headers.starts_with(b"HTTP/1.1 101 "));
+            receive.recv().await.unwrap()
+        };
+        let (served, socket) = tokio::join!(connection, request);
+        served.unwrap();
+        socket
+    }
+
+    async fn queue_reply(client: &mut crate::Client, udp: bool) {
+        let input = if udp {
+            datagram(b"x")
+        } else {
+            Buffer::from_static(b"x")
+        };
+        client.write_all(&input).await.unwrap();
+        client.flush().await.unwrap();
+    }
+
+    async fn output_after_control(udp: bool, opcode: u8, cancel: bool) -> Vec<u8> {
+        use std::cell::Cell;
+        use tokio::io::AsyncReadExt as _;
+
+        let (mut peer, server) = tokio::io::duplex(256);
+        let mut socket = upgraded(server, &mut peer).await;
+        // This binary frame fills the transport exactly, four header
+        // bytes and 252 body bytes. The reply can reach only the codec.
+        socket
+            .send(Message::Binary(Buffer::from(vec![0; 252])))
+            .await
+            .unwrap();
+        let (sink, stream) = socket.split();
+        let (tx, inbound) = mpsc::channel(INBOUND);
+        let (outbound, rx) = mpsc::channel(1);
+        let monitor = outbound.clone();
+        let (lifetime, left) = oneshot::channel();
+        let connection = Socket::from_channels(inbound, outbound, lifetime);
+        let sent = connection.sent.clone();
+        let mut client = reply_client(connection, udp);
+        queue_reply(&mut client, udp).await;
+        let owner = Cell::new(Some(client));
+        let seen = Cell::new(false);
+        {
+            let stream = stream.inspect(|item| {
+                assert!(matches!(
+                    (opcode, item),
+                    (0x89, Ok(Message::Ping(_)))
+                        | (0x8a, Ok(Message::Pong(_)))
+                        | (0x88, Ok(Message::Close(_)))
+                ));
+                seen.set(true);
+                if cancel {
+                    drop(owner.take());
+                }
+            });
+            let mut task = std::pin::pin!(pump(sink, stream, tx, rx, left, sent.clone()));
+            assert!(task.as_mut().now_or_never().is_none());
+            assert_eq!(monitor.capacity(), 1);
+            drop(monitor);
+            assert_eq!(sent.completed.load(Ordering::Acquire), 0);
+            let mut first = [0; 256];
+            peer.read_exact(&mut first).await.unwrap();
+            assert_eq!(&first[..4], &[0x82, 126, 0, 252]);
+            // A masked, empty control frame. Return room to the writer
+            // and deliver the control frame on the very same pump poll.
+            peer.write_all(&[opcode, 0x80, 1, 2, 3, 4]).await.unwrap();
+            let _ = task.as_mut().now_or_never();
+            assert!(seen.get());
+        }
+        let mut output = Vec::new();
+        peer.read_to_end(&mut output).await.unwrap();
+        output
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn automatic_pong_cannot_flush_an_abandoned_reply() {
+        let raw = output_after_control(false, 0x89, true).await;
+        let udp = output_after_control(true, 0x89, true).await;
+        assert_eq!([raw, udp], [Vec::<u8>::new(), Vec::new()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_frames_preserve_a_live_reply_and_stop_on_abandonment() {
+        for udp in [false, true] {
+            assert_eq!(
+                output_after_control(udp, 0x89, false).await,
+                [0x82, 1, b'x', 0x8a, 0]
+            );
+            for opcode in [0x88, 0x8a] {
+                assert!(output_after_control(udp, opcode, true).await.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_websocket_drops_abandoned_replies_and_closes_after_draining() {
+        use tokio::{
+            io::AsyncReadExt as _,
+            net::{TcpListener, TcpStream},
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        for udp in [false, true] {
+            for cancel in [true, false] {
+                let check = async {
+                    let (mut peer, (server, _)) =
+                        tokio::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+                    let socket = upgraded(server, &mut peer).await;
+                    // On this current-thread runtime the pump cannot run
+                    // before the owner drops unless we yield to it.
+                    let mut client = reply_client(Socket::new(socket), udp);
+                    queue_reply(&mut client, udp).now_or_never().unwrap();
+                    if !cancel {
+                        client.shutdown().await.unwrap();
+                    }
+                    drop(client);
+                    if cancel {
+                        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+                    } else {
+                        let mut frames = [0; 5];
+                        peer.read_exact(&mut frames).await.unwrap();
+                        assert_eq!(frames, [0x82, 1, b'x', 0x88, 0]);
+                        peer.write_all(&[0x88, 0x80, 1, 2, 3, 4]).await.unwrap();
+                    }
+                };
+                tokio::time::timeout(PING, check).await.unwrap();
+            }
+        }
+    }
+
     async fn replies_after_cancellation(udp: bool, blocked: bool) -> (u8, u8, bool) {
         use std::cell::Cell;
 
@@ -886,13 +1069,7 @@ mod tests {
                 socket.sent.clone()
             ));
             let mut client = reply_client(socket, udp);
-            let input = if udp {
-                datagram(b"x")
-            } else {
-                Buffer::from_static(b"x")
-            };
-            client.write_all(&input).await.unwrap();
-            client.flush().await.unwrap();
+            queue_reply(&mut client, udp).await;
             assert!(task.as_mut().now_or_never().is_none());
             assert!(
                 matches!(wire.try_recv(), Ok(Message::Binary(bytes)) if bytes.as_ref() == b"x")
