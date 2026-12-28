@@ -95,6 +95,8 @@ pub(super) struct UnansweredHop {
 
 /// Why the owner did not take a call.
 pub(super) enum OpenRefusal {
+    /// The wait ended before an attempt reached the actor or peer.
+    WaitExpired,
     Local(RelayError),
     /// This relay's own actor did not answer in time, so the outcome is
     /// unknown.
@@ -120,7 +122,7 @@ impl OpenRefusal {
             | Self::Peer(PeerRuntimeError::RotationFreeze { .. }) => Some(NotReady::Freeze),
             Self::Local(RelayError::OwnerNotReady)
             | Self::Peer(PeerRuntimeError::OwnerNotReady { .. }) => Some(NotReady::Recovery),
-            Self::Local(_) | Self::LocalTimeout | Self::Peer(_) => None,
+            Self::WaitExpired | Self::Local(_) | Self::LocalTimeout | Self::Peer(_) => None,
         }
     }
 
@@ -181,6 +183,11 @@ impl OpenRefusal {
 
     pub(super) fn into_response(self) -> Response {
         match self {
+            Self::WaitExpired => gateway_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "PEER_UNAVAILABLE",
+                "not_dispatched",
+            ),
             Self::Local(error) => local_consumer_admission_response("http-forward", error),
             Self::LocalTimeout => gateway_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -205,7 +212,11 @@ pub(super) async fn open_exchange(
     bearer_token: &str,
     start: RequestStart,
     watch: Option<&Arc<CallWatch>>,
+    dispatch_by: Option<Instant>,
 ) -> Result<Opened, OpenRefusal> {
+    if dispatch_by.is_some_and(|at| Instant::now() >= at) {
+        return Err(OpenRefusal::WaitExpired);
+    }
     let service_id = prepared.service_id;
     let Some((peer, route @ OwnerRoute::Remote { .. })) = route else {
         let open = state.handle.open_http_stream(
@@ -217,13 +228,15 @@ pub(super) async fn open_exchange(
             HttpRoute::Local(opening),
             prepared.export.body_zstd,
         );
-        return match timeout(state.limits.operation_timeout, open).await {
-            Ok(Ok(registration)) => Ok(Opened::Local {
+        let operation_by = Instant::now() + state.limits.operation_timeout;
+        // Once submitted to the actor, a timeout has an unknown outcome.
+        return match submit_open(dispatch_by, operation_by, open).await {
+            Some(Ok(registration)) => Ok(Opened::Local {
                 registration: Box::new(registration),
                 opening,
             }),
-            Ok(Err(error)) => Err(OpenRefusal::Local(error)),
-            Err(_) => Err(OpenRefusal::LocalTimeout),
+            Some(Err(error)) => Err(OpenRefusal::Local(error)),
+            None => Err(OpenRefusal::LocalTimeout),
         };
     };
     let request_id = Uuid::new_v4().to_string();
@@ -239,11 +252,13 @@ pub(super) async fn open_exchange(
     // aggregate the hop would be unbounded across streams, so it is refused
     // as the peer byte budget being unavailable (`PEER_UNAVAILABLE`,
     // `not_dispatched`).
-    let Some(aggregate) = state
+    let lookup = state
         .handle
         .http_hop_aggregates()
-        .for_peer(&route.owner_token().node_id)
+        .for_peer(&route.owner_token().node_id);
+    let Some(aggregate) = before_dispatch(dispatch_by, lookup)
         .await
+        .ok_or(OpenRefusal::WaitExpired)?
     else {
         let error = PeerRuntimeError::Transport(PeerTransportError::Capacity);
         state.handle.record_peer_fault(&fault, &error);
@@ -274,10 +289,12 @@ pub(super) async fn open_exchange(
         },
         prepared.ask.operation(),
     );
-    let exchange = match tokio::time::timeout_at(answer_by, open).await {
-        Ok(Ok(exchange)) => exchange,
-        Ok(Err(error)) => return Err(Unanswered::Refused(error).refusal(&state.handle, &fault)),
-        Err(_) => return Err(Unanswered::Late.refusal(&state.handle, &fault)),
+    // Bound dispatch through the peer envelope. Admission and a permitted
+    // exchange retain their own deadlines once the envelope has left.
+    let exchange = match submit_open(dispatch_by, answer_by, open).await {
+        Some(Ok(exchange)) => exchange,
+        Some(Err(error)) => return Err(Unanswered::Refused(error).refusal(&state.handle, &fault)),
+        None => return Err(Unanswered::Late.refusal(&state.handle, &fault)),
     };
     let body_zstd = BodyZstdAnswer::default();
     if !ask_body_zstd.asks() {
@@ -362,6 +379,66 @@ pub(super) struct Refused {
     pub(super) unsent: bool,
 }
 
+/// A queued caller keeps the deadline it had while waiting for a slot.
+/// A call following an exit has a shorter cap until it sees a move.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OwnerWait {
+    Slot,
+    Unchanged,
+    Changed,
+}
+
+/// The initial authorization and owner lookup after a slot wait share its
+/// absolute budget, even before a first refusal starts the retry loop.
+pub(super) fn slot_deadline(wait: Option<&ExitWait>) -> Option<Instant> {
+    wait.filter(|_| crate::relay_beacon::ROLLING_UPDATE)
+        .map(ExitWait::deadline)
+}
+
+pub(super) fn expired(wait: Option<&mut ExitWait>) -> Response {
+    if let Some(wait) = wait {
+        wait.end(WaitOutcome::ExitNotReady);
+    }
+    OpenRefusal::WaitExpired.into_response()
+}
+
+/// A grant or permit returned too late must be dropped before dispatch,
+/// even if its future and the timer became ready on the same poll.
+pub(super) async fn before_dispatch<T>(
+    deadline: Option<Instant>,
+    prepare: impl Future<Output = T>,
+) -> Option<T> {
+    let Some(deadline) = deadline else {
+        return Some(prepare.await);
+    };
+    if crate::relay_beacon::ROLLING_UPDATE && Instant::now() >= deadline {
+        return None;
+    }
+    let ready = timeout_at(deadline, prepare).await.ok()?;
+    (!crate::relay_beacon::ROLLING_UPDATE || Instant::now() < deadline).then_some(ready)
+}
+
+/// A delayed actor or peer checkout can become available in the same
+/// turn as the timer. Give the dispatch deadline priority without dropping
+/// an admission already returned by the open future.
+async fn submit_open<T>(
+    dispatch_by: Option<Instant>,
+    operation_by: Instant,
+    open: impl Future<Output = T>,
+) -> Option<T> {
+    let Some(at) = dispatch_by.filter(|at| *at <= operation_by) else {
+        return timeout_at(operation_by, open).await.ok();
+    };
+    if Instant::now() >= at {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(at) => None,
+        admitted = open => Some(admitted),
+    }
+}
+
 /// The further tries of one call.
 pub(super) struct Retry {
     /// A group call has looked for another exit once.
@@ -412,7 +489,8 @@ impl Retry {
                 .past_lost_relay(state, target, held, wait, refused.refusal)
                 .await;
         }
-        let next = self.after_move(state, target, held, refused).await;
+        let slot_by = wait.as_ref().map(ExitWait::deadline);
+        let next = self.after_move(state, target, held, refused, slot_by).await;
         if let (Some(wait), Err(response)) = (wait, &next) {
             wait.refused(response.status());
         }
@@ -440,19 +518,19 @@ impl Retry {
             || self.until_ready(state, target, &refusal, deadline).await;
         if ready {
             wait.resume();
-            match timeout_at(deadline, check_again(state, target)).await {
-                Ok(Ok((authorized, route))) => {
+            match before_dispatch(self.until(), check_again(state, target)).await {
+                Some(Ok((authorized, route))) => {
                     return Ok(NextTry {
                         authorized,
                         route,
                         permit: held.relay,
                     });
                 }
-                Ok(Err(response)) => {
+                Some(Err(response)) => {
                     wait.refused(response.status());
                     return Err(response);
                 }
-                Err(_) => {}
+                None => {}
             }
         }
         wait.end(WaitOutcome::ExitNotReady);
@@ -479,16 +557,16 @@ impl Retry {
             .move_to_another_exit(state, target, held.slot, deadline)
             .await
         {
-            match timeout_at(deadline, check_again(state, target)).await {
-                Ok(Ok((authorized, route))) => {
+            match before_dispatch(self.until(), check_again(state, target)).await {
+                Some(Ok((authorized, route))) => {
                     return Ok(NextTry {
                         authorized,
                         route,
                         permit: held.relay,
                     });
                 }
-                Ok(Err(response)) => answer = Some(response),
-                Err(_) => {}
+                Some(Err(response)) => answer = Some(response),
+                None => {}
             }
         }
         let response = answer.unwrap_or_else(|| refusal.into_response());
@@ -501,32 +579,34 @@ impl Retry {
     /// Schedule the next lookup for an owner still present. The ordinary
     /// backoff can skip the end of a 250 ms admission pause. Only a typed
     /// pre-dispatch refusal on an unchanged owner gets one last attempt,
-    /// leaving a permit polling interval inside the original half second.
+    /// leaving a permit polling interval inside the applicable wait.
     fn next_owner_try(
         &mut self,
         now: Instant,
-        new: bool,
+        kind: OwnerWait,
         refusal: &OpenRefusal,
         deadline: Instant,
     ) -> Option<Instant> {
         let delay = self.delay;
         self.delay = (delay * 2).min(LONGEST_DELAY);
-        let until = if new {
-            deadline
-        } else {
-            self.began + LONGEST_LETTING_GO
+        let until = match kind {
+            OwnerWait::Unchanged => deadline.min(self.began + LONGEST_LETTING_GO),
+            OwnerWait::Changed | OwnerWait::Slot => deadline,
         };
+        if crate::relay_beacon::ROLLING_UPDATE {
+            self.until = Some(until);
+        }
         if now + delay < until {
             return Some(now + delay);
         }
-        if new
+        if kind == OwnerWait::Changed
             || !crate::relay_beacon::ROLLING_UPDATE
             || refusal.not_ready() != Some(NotReady::Recovery)
         {
             return None;
         }
         // Absolute, so another refusal at this instant cannot spin.
-        let last = until - PERMIT_DELAY;
+        let last = until.checked_sub(PERMIT_DELAY)?;
         (now < last).then_some(last)
     }
 
@@ -538,6 +618,7 @@ impl Retry {
         target: &ForwardTarget<'_>,
         held: Held<'_>,
         refused: Refused,
+        slot_by: Option<Instant>,
     ) -> Result<NextTry, Response> {
         let Refused {
             scope,
@@ -563,7 +644,12 @@ impl Retry {
         };
         held.slot.relay.after_wait = None;
         drop(held.relay);
-        let deadline = self.began + MAX_MOVE_WAIT;
+        let mut deadline = self.began + MAX_MOVE_WAIT;
+        if crate::relay_beacon::ROLLING_UPDATE
+            && let Some(slot_by) = slot_by
+        {
+            deadline = deadline.min(slot_by);
+        }
         if crate::relay_beacon::ROLLING_UPDATE && Instant::now() >= deadline {
             return Err(refusal.into_response());
         }
@@ -588,18 +674,24 @@ impl Retry {
                 Err(_) | Ok(Whereabouts::Unknown) => false,
                 Ok(Whereabouts::Away { until, mut arrival }) => {
                     let until = deadline.min(until.into());
+                    if crate::relay_beacon::ROLLING_UPDATE {
+                        self.until = Some(until);
+                    }
                     let came = timeout_at(until, arrival.wait_for(|came| *came)).await;
                     matches!(came, Ok(Ok(_)))
                 }
                 Ok(Whereabouts::Here { new }) => {
-                    let Some(at) = self.next_owner_try(Instant::now(), new, &refusal, deadline)
+                    let kind = if new {
+                        OwnerWait::Changed
+                    } else {
+                        OwnerWait::Unchanged
+                    };
+                    let Some(at) = self.next_owner_try(Instant::now(), kind, &refusal, deadline)
                     else {
                         return false;
                     };
                     tokio::time::sleep_until(at).await;
-                    !crate::relay_beacon::ROLLING_UPDATE
-                        || new
-                        || Instant::now() < self.began + LONGEST_LETTING_GO
+                    true
                 }
             }
         };
@@ -629,9 +721,9 @@ impl Retry {
         tokio::select! {
             biased;
             () = peer.stops(), if crate::relay_beacon::ROLLING_UPDATE => Err(refusal.into_response()),
-            result = timeout_at(deadline, next) => match result {
-                Ok(next) => next,
-                Err(_) => Err(refusal.into_response()),
+            result = before_dispatch(self.until(), next) => match result {
+                Some(next) => next,
+                None => Err(refusal.into_response()),
             }
         }
     }
@@ -685,13 +777,12 @@ impl Retry {
                 .http_open_ready(tenant, target.device_id, deadline)
                 .await;
         }
-        let delay = self.delay;
-        self.delay = (delay * 2).min(LONGEST_DELAY);
-        if Instant::now() + delay >= deadline {
+        let Some(at) = self.next_owner_try(Instant::now(), OwnerWait::Slot, refusal, deadline)
+        else {
             return false;
-        }
-        sleep(delay).await;
-        true
+        };
+        tokio::time::sleep_until(at).await;
+        !crate::relay_beacon::ROLLING_UPDATE || Instant::now() < deadline
     }
 }
 
@@ -764,7 +855,8 @@ mod tests {
             let mut retry = Retry::new(Some(began));
             // Admission closes at 175 ms. The 200 ms backoff after 325 ms
             // used to give up before it reopened at 425 ms.
-            let mut again = |now| retry.next_owner_try(at(now), false, &refusal, deadline);
+            let mut again =
+                |now| retry.next_owner_try(at(now), OwnerWait::Unchanged, &refusal, deadline);
             assert_eq!(again(175), Some(at(225)));
             assert_eq!(again(225), Some(at(325)));
             let last = again(325);
@@ -776,6 +868,93 @@ mod tests {
             }
             assert_eq!(again(480), None);
             assert_eq!(again(500), None);
+        }
+    }
+
+    #[test]
+    fn a_slot_waiter_can_try_after_the_pause_within_its_original_second() {
+        let began = Instant::now();
+        let at = |ms| began + Duration::from_millis(ms);
+        // The slot is returned at 680 ms. Admission resumes at 930 ms.
+        let mut retry = Retry::new(Some(at(680)));
+        let refusal = OpenRefusal::Peer(PeerRuntimeError::OwnerNotReady {
+            retry_after_ms: 250,
+        });
+        let mut again = |now| retry.next_owner_try(at(now), OwnerWait::Slot, &refusal, at(1_000));
+        assert_eq!(again(680), Some(at(730)));
+        assert_eq!(again(730), Some(at(830)));
+        assert_eq!(
+            again(830),
+            crate::relay_beacon::ROLLING_UPDATE.then(|| at(980))
+        );
+        assert_eq!(again(980), None);
+        assert_eq!(again(1_000), None);
+        if crate::relay_beacon::ROLLING_UPDATE {
+            assert_eq!(retry.until(), Some(at(1_000)));
+        }
+    }
+
+    #[cfg(feature = "rolling-update")]
+    #[tokio::test(start_paused = true)]
+    async fn final_retries_cannot_wait_past_their_budget_for_a_permit_or_grant() {
+        use tokio::sync::Semaphore;
+        for (kind, first, last, end) in [
+            (OwnerWait::Unchanged, 175, 480, 500),
+            (OwnerWait::Slot, 680, 980, 1_000),
+        ] {
+            for block_permit in [true, false] {
+                let began = Instant::now();
+                let at = |ms| began + Duration::from_millis(ms);
+                let mut retry = Retry::new(Some(began));
+                let refusal = OpenRefusal::Peer(PeerRuntimeError::OwnerNotReady {
+                    retry_after_ms: 250,
+                });
+                let deadline = if kind == OwnerWait::Slot {
+                    at(end)
+                } else {
+                    began + MAX_MOVE_WAIT
+                };
+                let mut now = at(first);
+                for _ in 0..3 {
+                    now = retry
+                        .next_owner_try(now, kind, &refusal, deadline)
+                        .expect("scheduled");
+                }
+                assert_eq!(now, at(last));
+                assert_eq!(retry.until(), Some(at(end)));
+                tokio::time::advance(Duration::from_millis(last)).await;
+
+                let permits = Semaphore::new(1);
+                let held = block_permit.then(|| permits.try_acquire().unwrap());
+                let mut reached_grant = false;
+                let prepare = async {
+                    let permit = permits.acquire().await.expect("permit");
+                    reached_grant = true;
+                    // The owner would answer after this attempt's deadline.
+                    sleep(Duration::from_millis(60)).await;
+                    permit
+                };
+                assert!(before_dispatch(retry.until(), prepare).await.is_none());
+                assert_eq!(reached_grant, !block_permit);
+                assert!((at(end)..at(end + 10)).contains(&Instant::now()));
+                drop(held);
+                assert_eq!(permits.available_permits(), 1);
+                // An already ready future must not run once time is up.
+                let mut dispatched = false;
+                let result = before_dispatch(retry.until(), async {
+                    dispatched = true;
+                })
+                .await;
+                assert!(result.is_none());
+                assert!(
+                    submit_open(retry.until(), began + MAX_MOVE_WAIT, async {
+                        dispatched = true;
+                    })
+                    .await
+                    .is_none()
+                );
+                assert!(!dispatched);
+            }
         }
     }
 
@@ -795,14 +974,19 @@ mod tests {
             }),
         ] {
             assert_eq!(
-                retry.next_owner_try(now, false, &refusal, began + MAX_MOVE_WAIT),
+                retry.next_owner_try(now, OwnerWait::Unchanged, &refusal, began + MAX_MOVE_WAIT),
                 None
             );
         }
         let refused = OpenRefusal::Local(RelayError::OwnerNotReady);
         let deadline = began + MAX_MOVE_WAIT;
         assert_eq!(
-            retry.next_owner_try(deadline - FIRST_DELAY, true, &refused, deadline),
+            retry.next_owner_try(
+                deadline - FIRST_DELAY,
+                OwnerWait::Changed,
+                &refused,
+                deadline
+            ),
             None
         );
     }
@@ -819,6 +1003,7 @@ mod tests {
             (OpenRefusal::Local(RelayError::StreamLimit), None),
             (OpenRefusal::Local(RelayError::Forbidden), None),
             (OpenRefusal::Local(RelayError::Shutdown), None),
+            (OpenRefusal::WaitExpired, None),
             (OpenRefusal::LocalTimeout, None),
             (
                 OpenRefusal::Peer(PeerRuntimeError::RotationFreeze { retry_after_ms }),

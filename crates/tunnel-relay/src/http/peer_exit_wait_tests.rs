@@ -630,6 +630,56 @@ async fn a_forwarded_call_stops_when_its_caller_leaves() {
     ingress.finish(WaitOutcome::CallerLeft).await;
 }
 
+/// M7-C263 / M7-C266. The slot became free but the new grant has not
+/// arrived. Expiry must drop the read and release both permits without
+/// sending the caller's request.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn a_held_grant_cannot_extend_a_forwarded_slot_wait() {
+    let wait = Duration::from_secs(1);
+    let mut ingress = ProxyIngress::start("slot-grant", wait).await;
+    let call = ingress.waiting().await;
+    ingress.gate.hold(tenant_id());
+    ingress.slots.clear();
+    timeout(wait, ingress.gate.until_held(1))
+        .await
+        .expect("grant read after the slot");
+    let reply = timeout(wait * 2, read(call)).await.expect("slot deadline");
+    assert_refused(&reply, 503, "PEER_UNAVAILABLE", "");
+    ingress.gate.until_held(0).await;
+    ingress.gate.release(tenant_id());
+    assert_eq!(ingress.relays.more_opens(), 0);
+    ingress.finish(WaitOutcome::ExitNotReady).await;
+}
+
+/// An unchanged owner's 500 ms includes the grant read after backoff.
+/// Exercise the actual peer refusal, route cache and ingress catalog.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn an_unchanged_owner_stops_at_its_own_grant_deadline() {
+    let mut ingress = ProxyIngress::start("owner-grant", Duration::from_secs(5)).await;
+    ingress.slots.clear();
+    let owner = ingress.relays.fixture.handle.clone();
+    let _carrier = owner
+        .take_carrier_for_test(ingress.relays.key.clone())
+        .await;
+    ingress.gate.hold_after(tenant_id(), 1);
+    let call = ingress.send(&selector(), 0).await;
+    timeout(BUDGET, ingress.gate.until_held(1))
+        .await
+        .expect("retry authorization");
+    assert_eq!(ingress.refusals().await.len(), 1);
+    let reply = timeout(Duration::from_secs(1), read(call))
+        .await
+        .expect("no two-second extension");
+    assert_refused(&reply, 503, "PEER_UNAVAILABLE", "not ready");
+    ingress.gate.until_held(0).await;
+    ingress.gate.release(tenant_id());
+    assert_eq!(ingress.relays.more_opens(), 0);
+    assert_eq!(ingress.refusals().await.len(), 1);
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}
+
 #[tokio::test]
 async fn a_forwarded_call_asks_again_only_until_its_deadline() {
     let wait = Duration::from_millis(1_500);

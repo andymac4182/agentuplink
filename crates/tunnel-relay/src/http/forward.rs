@@ -3593,15 +3593,18 @@ async fn forward_known_call(
         .as_mut()
         .and_then(|read| read.owner.take())
         .map(|owner| (owner, read_start));
-    let mut authorized = match authorize_forward(&state, &target, pinned).await {
-        Ok(value) => value,
-        Err(response) => {
-            if let Some(wait) = &mut wait {
-                wait.refused(response.status());
+    let grant = authorize_forward(&state, &target, pinned);
+    let mut authorized =
+        match open_retry::before_dispatch(open_retry::slot_deadline(wait.as_ref()), grant).await {
+            Some(Ok(value)) => value,
+            Some(Err(response)) => {
+                if let Some(wait) = &mut wait {
+                    wait.refused(response.status());
+                }
+                return response;
             }
-            return response;
-        }
-    };
+            None => return open_retry::expired(wait.as_mut()),
+        };
     // An address has its own count of them, by account.
     let caller = (authorized.grant.tenant_id, validated.consumer.principal_id);
     let place = |exit| {
@@ -3658,12 +3661,15 @@ async fn forward_known_call(
                     };
                     permit = relay;
                     // The grant above is as old as the wait. Read it again.
-                    authorized = match authorize_forward(&state, &target, None).await {
-                        Ok(value) => value,
-                        Err(response) => {
+                    let deadline = open_retry::slot_deadline(Some(&waited));
+                    let grant = authorize_forward(&state, &target, None);
+                    authorized = match open_retry::before_dispatch(deadline, grant).await {
+                        Some(Ok(value)) => value,
+                        Some(Err(response)) => {
                             waited.refused(response.status());
                             return response;
                         }
+                        None => return open_retry::expired(Some(&mut waited)),
                     };
                     wait = Some(waited);
                     // The owner above is as old as the wait, too.
@@ -3720,9 +3726,19 @@ async fn forward_known_call(
                     return response;
                 }
             };
+        let dispatch_by = retry
+            .until()
+            .filter(|_| crate::relay_beacon::ROLLING_UPDATE)
+            .or_else(|| open_retry::slot_deadline(wait.as_ref()));
         let route = match known_route.take() {
             Some(route) => route,
-            None => owner_route(&state, prepared.scope, owner_read.take()).await,
+            None => {
+                let lookup = owner_route(&state, prepared.scope, owner_read.take());
+                let Some(route) = open_retry::before_dispatch(dispatch_by, lookup).await else {
+                    return open_retry::expired(wait.as_mut());
+                };
+                route
+            }
         };
         // The owner can have changed since the sender chose this way for it.
         if let Ok(Some((_, route @ OwnerRoute::Remote { .. }))) = &route
@@ -3779,6 +3795,7 @@ async fn forward_known_call(
                         RequestStart::AtOnce
                     },
                     watch.as_ref(),
+                    dispatch_by,
                 )
                 .await
             }
@@ -3806,6 +3823,7 @@ async fn forward_known_call(
                 (body, permit, scope_permit) = (unread.body, unread.relay, unread.slot);
                 (unread.refusal, false)
             }
+            Err(OpenRefusal::WaitExpired) => return open_retry::expired(wait.as_mut()),
             // The request follows only an open that succeeded.
             Err(refusal) => (refusal, true),
         };

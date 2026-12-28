@@ -801,8 +801,12 @@ A new request gets the existing owner-not-ready response before dispatch.
 The ingress can retry under its existing movement deadline. A
 `rolling-update` ingress whose next backoff would exhaust the 500 ms
 unchanged-owner wait can make one last attempt at 480 ms after a typed
-owner-not-ready refusal. The owner and grant are checked again. A timeout
-or a submitted call with an unknown outcome never qualifies. Admitted streams
+owner-not-ready refusal. A caller that waited for an exit slot can make the
+same final attempt 20 ms before its own original wait expires. The remaining
+time covers permit acquisition, the fresh grant and owner lookup, and OPEN
+dispatch. Timing out before dispatch produces a pre-dispatch refusal. A
+timeout after submission is ambiguous and never triggers another attempt.
+Admitted streams
 keep running, rotation holds retain their rules and the actor adds no queue.
 If the exit stays busy, admission resumes for at least 500 ms before another
 pause. The final quarter and the overall stop deadline remain unchanged.

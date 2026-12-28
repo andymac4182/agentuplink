@@ -145,6 +145,12 @@ member and sticky placement before closing M7-C269.
 
 ### Joined relay checks
 
+Check `open_retry::` in both modes. The opt-in retries at 480 ms and
+980 ms cover the 250 ms pauses starting at 175 ms and at a queued slot's
+release at 680 ms, respectively. Hold the permit or authorization beyond
+the original deadline. The peer loopback tests for held grants require
+zero extra OPENs and both permits back.
+
 Run `even_out_rechecks_the_proven_peer_key_at_publication` for renewal with
 two overlapping signed keys. The case with no tolerance must invalidate the
 queued release when its proven pin expires. Expiry of the other key and an
