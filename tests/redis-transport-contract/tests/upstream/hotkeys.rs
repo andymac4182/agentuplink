@@ -13,6 +13,16 @@ async fn traffic(l: &Lane) {
     let operations = ["SET hit data", "SET another data", "SET last data"];
     assert_eq!(group(l, &operations).await, vec![ok(); 3]);
     assert_eq!(group(l, &["GET hit"; 50]).await, vec![bulk("data"); 50]);
+
+    // A single tiny SET often accounts for zero microseconds and leaves no
+    // CPU sample. Give three different candidates measurable work before
+    // asking Redis to retain only two. Each value is data, zeroes, then x.
+    for key in ["hit", "another", "last"] {
+        assert_eq!(run(l, &format!("SETRANGE {key} 65535 x")).await, Int(65536));
+        assert_eq!(run(l, &format!("BITCOUNT {key}")).await, Int(17));
+    }
+    assert_eq!(group(l, &["BITCOUNT hit"; 8]).await, vec![Int(17); 8]);
+    assert_eq!(group(l, &["BITCOUNT another"; 4]).await, vec![Int(17); 4]);
     tokio::time::sleep(Duration::from_millis(5)).await;
 }
 
@@ -168,7 +178,15 @@ async fn automatic_stop() {
     traffic(&l).await;
     let active = snapshot(&l).await;
     assert_eq!(field(&active, "tracking-active"), &Int(1));
-    assert!(matches!(field(&active,CPU), Array(v) if v.len()==4));
+    let Array(ranked) = field(&active, CPU) else {
+        panic!("expected a CPU ranking");
+    };
+    let [first, Int(1..), second, Int(1..)] = ranked.as_slice() else {
+        panic!("expected exactly two key and positive CPU time pairs");
+    };
+    assert_ne!(first, second);
+    let candidates = [bulk("hit"), bulk("another"), bulk("last")];
+    assert!(candidates.contains(first) && candidates.contains(second));
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             let report = snapshot(&l).await;
