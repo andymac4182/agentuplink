@@ -166,6 +166,11 @@ impl FrameCodec {
         self.out_buffer_write_len = len;
     }
 
+    /// True while encoded bytes are still waiting for the stream.
+    pub(super) fn has_unwritten_output(&self) -> bool {
+        !self.out_buffer.is_empty()
+    }
+
     /// Read a frame from the provided stream.
     pub(super) fn read_frame(
         &mut self,

@@ -459,8 +459,14 @@ impl WebSocketContext {
                 match self.flush(stream) {
                     Ok(_) => {}
                     Err(Error::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => {
-                        // If blocked continue reading, but try again later
+                        // If blocked continue reading, but try again later.
+                        // After Close the handshake still has to flush, and a
+                        // blocked write must keep the caller pending so the
+                        // transport can wake the reader or the writer.
                         self.unflushed_additional = true;
+                        if !self.state.can_read() {
+                            return Err(Error::Io(err));
+                        }
                     }
                     Err(err) => return Err(err),
                 }
@@ -529,11 +535,32 @@ impl WebSocketContext {
     where
         Stream: Read + Write,
     {
-        self._write(stream, None)?;
-        self.frame.write_out_buffer(stream)?;
-        stream.flush()?;
-        self.unflushed_additional = false;
-        Ok(())
+        loop {
+            let had_output = self.frame.has_unwritten_output();
+            self._write(stream, None)?;
+            self.frame.write_out_buffer(stream)?;
+            stream.flush()?;
+            if self.additional_send.is_some() {
+                // The automatic Close or Pong did not fit beside bytes already
+                // queued. After those bytes reach the stream, try again.
+                // Returning Ok here would let `poll_close` finish while the
+                // reply was still only pending.
+                if had_output {
+                    continue;
+                }
+                let frame = self.additional_send.take().expect("pending automatic reply");
+                return Err(Error::WriteBufferFull(Message::Frame(frame).into()));
+            }
+            self.unflushed_additional = false;
+            // A server ends the TCP side only after the Close reply is flushed.
+            // Returning ConnectionClosed before `stream.flush` would leave the
+            // frame in a buffering writer.
+            if self.role == Role::Server && !self.state.can_read() {
+                self.state = WebSocketState::Terminated;
+                return Err(Error::ConnectionClosed);
+            }
+            return Ok(());
+        }
     }
 
     /// Writes any data in the out_buffer, `additional_send` and given `data`.
@@ -573,20 +600,10 @@ impl WebSocketContext {
             self.unflushed_additional
         };
 
-        // If we're closing and there is nothing to send anymore, we should close the connection.
-        if self.role == Role::Server && !self.state.can_read() {
-            // The underlying TCP connection, in most normal cases, SHOULD be closed
-            // first by the server, so that it holds the TIME_WAIT state and not the
-            // client (as this would prevent it from re-opening the connection for 2
-            // maximum segment lifetimes (2MSL), while there is no corresponding
-            // server impact as a TIME_WAIT connection is immediately reopened upon
-            // a new SYN with a higher seq number). (RFC 6455)
-            self.frame.write_out_buffer(stream)?;
-            self.state = WebSocketState::Terminated;
-            Err(Error::ConnectionClosed)
-        } else {
-            Ok(should_flush)
-        }
+        // Closing is finished in `flush`, after the stream itself is flushed.
+        // Terminating here would drop a Close still sitting in `additional_send`
+        // or in a buffering writer.
+        Ok(should_flush)
     }
 
     /// Close the connection.

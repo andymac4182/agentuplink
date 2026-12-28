@@ -17,7 +17,14 @@ thousands of exits on which nothing moves. With the patch, in
   of a frame goes to one buffer for the thread and only what arrived is copied.
 * A write buffer over 1 KiB is freed once it is empty.
 
+A server also finishes the Close handshake in `src/protocol/mod.rs` only after
+the automatic reply is queued and the underlying stream is flushed. A blocked
+Close flush stays pending so a reader or writer can resume without repeating a
+prefix. Upstream 0.29.0 treated a successful codec write as the end of the
+handshake, which dropped Close bytes held by a buffering writer.
+
 Limits on frames and messages are checked as before. Benches, examples and the
 TLS features are left out of `Cargo.toml`, with what only they needed.
 Recheck an idle connection's buffers after a large message before dropping
-this patch.
+this patch. Recheck a buffered Close after a peer shutdown before dropping the
+flush change.
