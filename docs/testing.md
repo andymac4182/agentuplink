@@ -1362,6 +1362,47 @@ The whole probe has a 30-second timeout. Use the microsecond observations
 only from a completed, passing run. There is no speed threshold or claim
 about deployed latency.
 
+#### Sealed loopback results on 2026-12-28
+
+The Rust sources at `396519d8a29d6d8fe4b522b89df0330d36dafacc`
+passed all nine regular flow cases in 1.79 s on macOS 27.0 arm64 with Rust
+1.100.1. The serial crate run used
+`cargo test --locked -p tunnel-sealed -- --test-threads=1` and passed 83
+tests in 109.86 s, including the flow, packing and older-peer cases.
+Both runs ignored the optional probe. There were no doctests. Workspace
+formatting and strict all-target Clippy for `tunnel-sealed` passed.
+Cargo used one build job in an isolated target with incremental compilation
+and dev and test debug information disabled.
+
+The probe ran once and passed in 0.85 s. After one enrollment, the app
+opened three sessions and received both replies on each. The first POST
+of each pair includes connection setup in the elapsed time.
+
+| Pair | First POST (µs) | Next POST on the same session (µs) |
+|---|---:|---:|
+| 1 | 2786 | 1012 |
+| 2 | 2447 | 867 |
+| 3 | 2425 | 682 |
+
+On the separate bulk session both siblings completed at each observation.
+The reader verified all 18,874,385 bytes in each direction and EOF. The
+peak upload lead measured against the carrier was 1,146,880 bytes, below
+the 2 MiB limit.
+
+| Direction | Reader | HTTP (µs) | WebSocket ping/pong (µs) |
+|---|---|---:|---:|
+| Upload | Paused | 6373 | 1903 |
+| Upload | After resumption | 21152 | 4915 |
+| Download | Paused | 1918 | 1432 |
+| Download | After resumption | 3496 | 2040 |
+
+This was a shared host with ten logical CPUs and 16 GiB of memory. Its
+one-minute load average was 30.38 at the initial build and 7.50 at both
+ends of the probe. The system reported 10,303.50 MiB of swap in use at
+both probe samples. These unoptimized loopback observations establish
+progress at the two points only. They do not establish continuous overlap,
+a speed advantage or deployed latency.
+
 ### Physical versus logical queue occupancy
 
 A session's logical admission count (`queue_messages`, which is pending
