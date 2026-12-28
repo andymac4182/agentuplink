@@ -1613,7 +1613,7 @@ impl RelayActor {
     /// on the same session to notice space before the 500 ms fallback tick.
     /// Preserve ACK priority. Send a deferred request FIN or RESET first so
     /// an exit that already sent its reply can release its stream slot.
-    fn retry_http_writer_controls(&mut self, scope: &DeviceScope) {
+    pub(super) fn retry_http_writer_controls(&mut self, scope: &DeviceScope) {
         let Some(session) = self.sessions.get(scope) else {
             return;
         };
@@ -2259,10 +2259,18 @@ impl RelayActor {
             HttpMaintenanceScope::Session(scope) => {
                 if let Some(session) = self.sessions.get_mut(&scope) {
                     let scanned = Self::refresh_session_http_freeze(session);
-                    if !session.http_credit_waiting.is_empty()
-                        || session.terminal_fin_failure_deadline.is_armed()
-                    {
+                    let controls = !session.http_credit_waiting.is_empty()
+                        || session.terminal_fin_failure_deadline.is_armed();
+                    #[cfg(feature = "relay-confirmation-batching")]
+                    let wakes = !session.ack_wakes.is_empty();
+                    #[cfg(feature = "relay-confirmation-batching")]
+                    let controls = controls || (wakes && !session.owed_acks.is_empty());
+                    if controls {
                         self.retry_http_writer_controls(&scope);
+                    }
+                    #[cfg(feature = "relay-confirmation-batching")]
+                    if wakes && let Some(session) = self.sessions.get_mut(&scope) {
+                        session.retry_ack_wakes(&self.command_tx);
                     }
                     usize::from(scanned)
                 } else {

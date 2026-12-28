@@ -1061,6 +1061,30 @@ expected outcomes still need a unit run.
   on ACK or WINDOW_UPDATE. It does not run an exit process or measure
   latency. The exit's 100 ms maintenance poll never runs in the fixture.
 
+Static re-review of `185b1c62` found two more schedules. Both are encoded
+in the actor tests and await execution.
+
+- **AU-KERNEL-03.** Expire the shared deadline with two owed receipts.
+  Retry against a full writer, then free one slot for a direct ACK on
+  stream 1. Keep the writer full through the tick. Stream 2 should still
+  be owed with a fresh window. Expire it and repeat ACK 1. The unchanged
+  deadline should fence the session with `FLOW_CONTROL_UNDELIVERABLE`.
+- **AU-KERNEL-04.** Park write 129 again. Keep the writer full through
+  all 128 responses and leave all 4 KiB unread. Give the only free slot
+  to upload DATA carrying ACK 128. It should free replay space and clear
+  the receipt deadline. After the writer drains, a flush must still send
+  one standalone ACK 128. The modeled exit can then retry write 129 with
+  Tokio time still paused, without new DATA or a WINDOW_UPDATE.
+
+Two shorter cases exercise the release notification before a fallback
+flush. Two queued uploads draining together should post one command to
+the owning session. A stale session cannot consume it, and a newer ACK
+supersedes it. With only the byte budget exhausted, the command should
+wait until one complete header fits. A paid wake keeps one cursor per
+affected stream and has no failure deadline. The writer never waits on
+the actor mailbox. If it is full, a later release, scoped command or
+maintenance tick can retry. These checks do not establish a latency bound.
+
 From this worktree root, use one dedicated target directory throughout.
 The short serial checks for the review findings and the feature gate are
 pending a build slot.
@@ -1072,9 +1096,10 @@ export CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true RUST_TEST_THREADS=1
 cargo test --locked -j 1 -p tunnel-relay --lib --features relay-confirmation-batching -- --test-threads=1 \
   actor::confirm::tests:: actor::data_budget_boundary_tests::confirm_tests:: \
   waiting_acks_leave_before_the_barrier_of_a_rotation response_growth_never_delays_filesystem_acks_or_credit \
-  m6c160_ m2_ack_
+  the_cleanup_queue_holds_every_socket_there_can_be m6c160_ m2_ack_
 cargo test --locked -j 1 -p tunnel-relay --lib -- --test-threads=1 \
-  batching_requires_both_the_build_feature_and_negotiated_growth m6c160_ m2_ack_
+  batching_requires_both_the_build_feature_and_negotiated_growth \
+  the_cleanup_queue_holds_every_socket_there_can_be m6c160_ m2_ack_
 ```
 
 Keep the same environment for broader acceptance and strict Clippy when
@@ -1111,8 +1136,9 @@ comparison at the control task size assertion. It reports no hosted CI.
 
 On the joined relay tree `750ba2e88b98` (macOS arm64, Rust 1.100.1),
 `cargo fmt --all -- --check` and `git diff --cached --check` passed.
-For the two review fixes on relay tree `8d04caf9512e`, only static
-checks have run. Targeted formatting and the staged diff passed with
+For the first review fixes on relay tree `8d04caf9512e` and the second
+on `d462d5baa79e`, only static checks have run. Targeted formatting
+and the staged diff passed with
 
 ```sh
 rustfmt +1.100.1 --edition 2024 --config skip_children=true --check \

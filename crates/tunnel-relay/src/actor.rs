@@ -3300,6 +3300,12 @@ impl QueueCharge {
                 self.budget.written(self.bytes);
             }
             self.budget.release(self.bytes);
+            #[cfg(feature = "relay-confirmation-batching")]
+            if self.for_writer
+                && let Some(retry) = self.budget.usage.ack_retry.get()
+            {
+                retry.notify();
+            }
         }
     }
 }
@@ -3629,6 +3635,8 @@ struct QueueUsage {
     /// The frames in `bytes` that wait for the exit's data socket.
     writer_bytes: AtomicUsize,
     room: Notify,
+    #[cfg(feature = "relay-confirmation-batching")]
+    ack_retry: std::sync::OnceLock<Box<confirm::AckRetry>>,
 }
 
 impl QueueBudget {
@@ -3698,6 +3706,14 @@ impl QueueBudget {
 
     pub(crate) fn release(&self, bytes: usize) {
         let previous = self.usage.bytes.fetch_sub(bytes, Ordering::AcqRel);
+        #[cfg(feature = "relay-confirmation-batching")]
+        if previous > self.limit.saturating_sub(tunnel_protocol::HEADER_LEN)
+            && previous.saturating_sub(bytes)
+                <= self.limit.saturating_sub(tunnel_protocol::HEADER_LEN)
+            && let Some(retry) = self.usage.ack_retry.get()
+        {
+            retry.notify();
+        }
         // A raw write needs at most one retained payload and one encoded
         // frame. Outside this range there cannot be a blocked HTTP writer.
         if bytes != 0
@@ -4471,14 +4487,13 @@ impl DeviceSession {
         }
     }
 
-    fn standalone_ack_queued(&mut self, stream_id: u64, through: u64) {
-        if self.take_covered_ack(stream_id, through) && self.owed_acks.is_empty() {
-            self.flow_control_owed_deadline.clear();
-        }
+    /// Return actual progress so a retry pass can update the shared window
+    /// once. A repeat of an already paid ACK cannot extend another's wait.
+    #[must_use]
+    fn standalone_ack_queued(&mut self, stream_id: u64, through: u64) -> bool {
         #[cfg(feature = "relay-confirmation-batching")]
-        if let Some(pending) = self.pending_http_ack(stream_id) {
-            pending.queued(through);
-        }
+        self.note_standalone_ack(stream_id, through);
+        self.take_covered_ack(stream_id, through)
     }
 
     fn owner_id(&self) -> &str {
@@ -5455,10 +5470,14 @@ struct DeviceSession {
     /// M6-C160).  Bounded by the session's streams and pending echoes.
     owed_acks: BTreeMap<u64, OwedAck>,
     /// Fail-closed deadline for `owed_acks`: armed at the first deferral,
-    /// moved forward only when a retry puts an owed ACK on the wire, and
+    /// moved forward only when the writer takes an owed receipt, and
     /// cleared when nothing is owed.  A carrier that takes no owed ACK for
     /// the whole window closes the session `FLOW_CONTROL_UNDELIVERABLE`.
     flow_control_owed_deadline: FailClosedDeadline,
+    /// Paid receipts that still need one standalone ACK to wake an older
+    /// HTTP writer. No fail-closed deadline or retained payload.
+    #[cfg(feature = "relay-confirmation-batching")]
+    ack_wakes: BTreeMap<u64, u64>,
     /// Read credit waiting for sender space, once per retained stream in refusal order.
     http_credit_waiting: VecDeque<u64>,
     /// When each stream now marked `terminal_fin_failure` was first refused
@@ -5691,6 +5710,8 @@ enum Command {
         prepared: Result<HeldFrame, &'static str>,
     },
     PollWriterBarrier(CarrierKey),
+    #[cfg(feature = "relay-confirmation-batching")]
+    RetryHttpAck(SessionKey),
     /// Both ramps on this rotation candidate have finished.
     WarmReady(CarrierKey),
     DisconnectControl(SessionKey),
@@ -5924,6 +5945,8 @@ impl Command {
     /// maintenance touches that one session rather than every device.
     fn http_maintenance_scope(&self) -> HttpMaintenanceScope {
         match self {
+            #[cfg(feature = "relay-confirmation-batching")]
+            Self::RetryHttpAck(_) => HttpMaintenanceScope::None,
             Self::InboundControl { key, .. }
             | Self::DisconnectControl(key)
             | Self::RetryRecovery { key }
@@ -8612,6 +8635,8 @@ impl RelayActor {
                 self.writer_barrier_wake_at(&carrier, monotonic_millis())
                     .await
             }
+            #[cfg(feature = "relay-confirmation-batching")]
+            Command::RetryHttpAck(key) => self.http_ack_writer_ready(&key),
             Command::WarmReady(carrier) => self.warm_ready(&carrier),
             Command::DisconnectControl(key) => self.disconnect_control(key).await,
             Command::DisconnectData(carrier) => self.disconnect_data(carrier).await,
@@ -9883,6 +9908,8 @@ impl RelayActor {
                 owed_acks: Default::default(),
                 terminal_fin_failed_at: Default::default(),
                 flow_control_owed_deadline: crate::actor::FailClosedDeadline::Idle,
+                #[cfg(feature = "relay-confirmation-batching")]
+                ack_wakes: Default::default(),
                 http_credit_waiting: VecDeque::new(),
                 http_freeze_published: false,
                 rotation,
@@ -11832,8 +11859,10 @@ impl RelayActor {
         let sequence = ack.acknowledged;
         match queue_flow_control(data_tx, budget, bytes) {
             Ok(()) => {
-                if let Some(session) = self.session_mut(key) {
-                    session.standalone_ack_queued(stream_id, sequence);
+                if let Some(session) = self.session_mut(key)
+                    && session.standalone_ack_queued(stream_id, sequence)
+                {
+                    session.update_owed_ack_deadline(true);
                 }
             }
             Err(QueueRefusal::Closed) if !self.disconnect_pending(key, stream_id, data_tx) => {
@@ -12050,8 +12079,7 @@ impl RelayActor {
             };
             match queue_flow_control(&owed.tx, &budget, bytes) {
                 Ok(()) => {
-                    session.standalone_ack_queued(stream_id, owed.sequence);
-                    progressed = true;
+                    progressed |= session.standalone_ack_queued(stream_id, owed.sequence);
                 }
                 Err(QueueRefusal::Closed) => {
                     session.owed_acks.remove(&stream_id);
@@ -12323,6 +12351,8 @@ impl RelayActor {
                     Self::retire_terminal_fin_failure(session, stream_id);
                     session.http_credit_waiting.retain(|&id| id != stream_id);
                     session.owed_acks.remove(&stream_id);
+                    #[cfg(feature = "relay-confirmation-batching")]
+                    session.ack_wakes.remove(&stream_id);
                     session.forgotten_stream_through =
                         session.forgotten_stream_through.max(stream_id);
                     true
@@ -21676,9 +21706,9 @@ impl RelayActor {
             };
             let writer_frozen = Self::rotation_frozen(session);
             #[cfg(feature = "relay-confirmation-batching")]
-            let batch_acks = !carrier_is_candidate
-                && session.can_batch_confirmations()
-                && !session.owed_acks.contains_key(&received_stream_id);
+            let batch_acks = !carrier_is_candidate && session.can_batch_confirmations();
+            #[cfg(feature = "relay-confirmation-batching")]
+            let ack_owed = batch_acks && session.owed_acks.contains_key(&received_stream_id);
             // docs/protocol.md "Freeze each writer": once the connector has
             // attested its immutable fence with ROTATE_FROZEN, no sequenced
             // frame may follow it on the old carrier unless the coordinator
@@ -22141,7 +22171,10 @@ impl RelayActor {
                 && !(batch_acks
                     && frame_kind == FrameKind::Data
                     && disposition == ReceiveDisposition::Accepted
-                    && stream.defer_http_ack(frame_sequence, input_bytes));
+                    // Count the whole burst even if a previous tick already
+                    // transferred its first few receipts to the retry table.
+                    && stream.defer_http_ack(frame_sequence, input_bytes)
+                    && !ack_owed);
             if ack_now {
                 let ack_sequence = stream
                     .sequence
@@ -28009,6 +28042,8 @@ mod stream_identity_tests {
             owed_acks: Default::default(),
             terminal_fin_failed_at: Default::default(),
             flow_control_owed_deadline: crate::actor::FailClosedDeadline::Idle,
+            #[cfg(feature = "relay-confirmation-batching")]
+            ack_wakes: Default::default(),
             http_credit_waiting: VecDeque::new(),
             http_freeze_published: false,
             rotation: None,
@@ -30237,6 +30272,8 @@ mod stream_identity_tests {
                     owed_acks: Default::default(),
                     terminal_fin_failed_at: Default::default(),
                     flow_control_owed_deadline: crate::actor::FailClosedDeadline::Idle,
+                    #[cfg(feature = "relay-confirmation-batching")]
+                    ack_wakes: Default::default(),
                     http_credit_waiting: VecDeque::new(),
                     http_freeze_published: false,
                     rotation: None,
@@ -34607,6 +34644,8 @@ mod stream_identity_tests {
             owed_acks: Default::default(),
             terminal_fin_failed_at: Default::default(),
             flow_control_owed_deadline: crate::actor::FailClosedDeadline::Idle,
+            #[cfg(feature = "relay-confirmation-batching")]
+            ack_wakes: Default::default(),
             http_credit_waiting: VecDeque::new(),
             http_freeze_published: false,
             rotation: None,

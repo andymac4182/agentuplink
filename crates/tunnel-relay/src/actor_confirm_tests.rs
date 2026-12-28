@@ -77,6 +77,9 @@ async fn batching_requires_both_the_build_feature_and_negotiated_growth() {
 
 #[cfg(feature = "relay-confirmation-batching")]
 mod batching {
+    use tunnel_protocol::{HEADER_LEN, rotation_control::StreamAck};
+
+    use super::super::super::{Command, FLOW_CONTROL_UNDELIVERABLE};
     use super::super::{
         ControlMessage, DataOutbound, EPOCH, GENERATION, HttpRead, SequenceError, oneshot,
         pending_upload, reset_reason,
@@ -125,6 +128,26 @@ mod batching {
             assert_eq!(self.data_rx.capacity(), 1);
         }
 
+        fn direct_ack_after_full_retry(&mut self) {
+            self.actor.retry_owed_acks(&self.key);
+            self.free_writer_slot();
+            let session = &self.actor.sessions[&self.key.scope()];
+            let writer = session.data_tx().unwrap().clone();
+            let budget = session.queue_budget.clone();
+            let bytes = Frame::ack(EPOCH, GENERATION, 1, 1).encode().unwrap();
+            self.actor
+                .queue_ack_after_retry(
+                    &self.key,
+                    &writer,
+                    &budget,
+                    bytes,
+                    GENERATION,
+                    StreamAck::new(1, 1),
+                )
+                .unwrap();
+            assert_eq!(self.data_rx.capacity(), 0);
+        }
+
         /// Use the same monotonic deadline override as M6-C160. A cleared
         /// deadline stays idle even when the original window elapses.
         fn expire_owed_window(&mut self) {
@@ -143,6 +166,40 @@ mod batching {
                 .write_echo_stream(self.key.clone(), 1, operation, body.to_vec(), tx);
             assert!(rx.try_recv().expect("immediate write reply").is_ok());
         }
+
+        fn park_write_129(&mut self) -> Frame {
+            let exit = &mut self.connectors[0];
+            let response = Direction::ConnectorToRelay;
+            for seq in 1..=128 {
+                exit.send_frame(response, &response_piece(seq)).unwrap();
+            }
+            let write = response_piece(129);
+            assert!(matches!(
+                exit.send_frame(response, &write),
+                Err(SequenceError::ReplayBufferFull { frames: 128, .. })
+            ));
+            write
+        }
+
+        async fn paid_at_threshold() -> Self {
+            let mut f = Self::duplex(1).await;
+            f.inbound(response_piece(1)).await;
+            f.fill_data_writer();
+            // A maintenance flush can be refused even before the threshold.
+            assert_eq!(f.actor.flush_batched_acks(&f.key), Ok(false));
+            for seq in 2..=8 {
+                f.inbound(response_piece(seq)).await;
+            }
+            for chunk in pending_upload(4096)[..256].chunks_exact(128) {
+                f.free_writer_slot();
+                f.upload_chunk(chunk);
+            }
+            f
+        }
+    }
+
+    fn response_piece(seq: u64) -> Frame {
+        Frame::data(EPOCH, GENERATION, 1, seq, 0, vec![7; 32])
     }
 
     #[tokio::test]
@@ -427,6 +484,39 @@ mod batching {
     }
 
     #[tokio::test]
+    async fn direct_ack_progress_restarts_the_sibling_deadline_only_once() {
+        let mut f = HttpFixture::blocked_acks(2).await;
+        f.expire_owed_window();
+        f.direct_ack_after_full_retry();
+        f.actor.tick().await;
+        let session = f
+            .actor
+            .session_for(&f.key)
+            .expect("one owed ACK made progress");
+        assert_eq!(session.owed_acks.len(), 1);
+        assert_eq!(session.owed_acks[&2].sequence, 1);
+        assert!(session.flow_control_owed_deadline.deadline().unwrap() > std::time::Instant::now());
+
+        // No progress on stream 2. Repeating ACK 1 must not save it.
+        f.expire_owed_window();
+        let expired = f.actor.sessions[&f.key.scope()].flow_control_owed_deadline;
+        f.direct_ack_after_full_retry();
+        assert_eq!(
+            f.actor.sessions[&f.key.scope()].flow_control_owed_deadline,
+            expired
+        );
+        f.actor.tick().await;
+        assert!(f.actor.session_for(&f.key).is_none());
+        assert_eq!(
+            f.actor
+                .session_terminal_events
+                .back()
+                .map(|event| event.reason),
+            Some(FLOW_CONTROL_UNDELIVERABLE)
+        );
+    }
+
+    #[tokio::test]
     async fn an_empty_write_and_a_refused_fin_cannot_cancel_the_owed_ack_timeout() {
         let mut f = HttpFixture::blocked_acks(1).await;
         f.upload_chunk(&[]);
@@ -441,7 +531,7 @@ mod batching {
                 .session_terminal_events
                 .back()
                 .map(|event| event.reason),
-            Some(super::super::super::FLOW_CONTROL_UNDELIVERABLE)
+            Some(FLOW_CONTROL_UNDELIVERABLE)
         );
     }
 
@@ -451,16 +541,7 @@ mod batching {
         let start = tokio::time::Instant::now();
         let response = Direction::ConnectorToRelay;
         let request = Direction::RelayToConnector;
-        let data = |seq| Frame::data(EPOCH, GENERATION, 1, seq, 0, vec![7; 32]);
-        for seq in 1..=128 {
-            f.connectors[0].send_frame(response, &data(seq)).unwrap();
-        }
-        let write = data(129);
-        assert!(matches!(
-            f.connectors[0].send_frame(response, &write),
-            Err(SequenceError::ReplayBufferFull { frames: 128, .. })
-        ));
-        let mut parked = Some(write);
+        let mut parked = Some(f.park_write_129());
 
         // Only 4 KiB of response credit used. The existing exit applies all
         // receipts, but only ACK or WINDOW_UPDATE retries a parked HTTP write.
@@ -468,7 +549,7 @@ mod batching {
         let mut chunks = upload.chunks_exact(128);
         let mut acks = Vec::new();
         for seq in 1..=128 {
-            f.inbound(data(seq)).await;
+            f.inbound(response_piece(seq)).await;
             assert_eq!(f.take_chunk(1).await, [7; 32]);
             if seq.is_multiple_of(4) {
                 f.upload_chunk(chunks.next().unwrap());
@@ -500,6 +581,128 @@ mod batching {
         assert_eq!(f.connectors[0].direction(request).recv_contiguous(), 32);
         assert_eq!(unconfirmed(&f), (1, 32));
         assert_eq!(tokio::time::Instant::now(), start);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_final_refused_ack_wakes_write_129_after_a_covering_upload() {
+        let mut f = HttpFixture::duplex(1).await;
+        let start = tokio::time::Instant::now();
+        let write = f.park_write_129();
+        f.fill_data_writer();
+        for seq in 1..=128 {
+            f.inbound(response_piece(seq)).await;
+        }
+        let http = f.stream(1).http.as_ref().unwrap();
+        assert_eq!((http.buffered(), http.credit_owed()), (4096, 0));
+        assert_eq!(f.actor.sessions[&f.key.scope()].owed_acks[&1].sequence, 128);
+
+        f.free_writer_slot();
+        f.upload_chunk(&pending_upload(4096)[..128]);
+        let frames = f.drain_data();
+        let [data] = frames.as_slice() else {
+            panic!("the upload had the only slot");
+        };
+        assert_eq!((data.kind, data.ack), (FrameKind::Data, 128));
+        let exit = &mut f.connectors[0];
+        exit.receive_frame(Direction::RelayToConnector, data)
+            .unwrap();
+        exit.mark_delivered(Direction::RelayToConnector, data.sequence)
+            .unwrap();
+        assert_eq!(unconfirmed(&f), (0, 0));
+        let session = &f.actor.sessions[&f.key.scope()];
+        assert!(session.owed_acks.is_empty());
+        assert!(session.flow_control_owed_deadline.is_idle());
+
+        // No read, new response or exit poll. Only a standalone ACK can
+        // make the existing exit retry this write now that it has space.
+        assert_eq!(f.actor.flush_batched_acks(&f.key), Ok(true));
+        let frames = f.drain_data();
+        let [ack] = frames.as_slice() else {
+            panic!("expected one standalone wake");
+        };
+        assert_eq!((ack.kind, ack.stream_id, ack.ack), (FrameKind::Ack, 1, 128));
+        let exit = &mut f.connectors[0];
+        exit.receive_frame(Direction::RelayToConnector, ack)
+            .unwrap();
+        exit.send_frame(Direction::ConnectorToRelay, &write)
+            .unwrap();
+        assert_eq!(
+            exit.direction(Direction::ConnectorToRelay).last_emitted(),
+            129
+        );
+        assert_eq!(f.actor.flush_batched_acks(&f.key), Ok(true));
+        assert!(f.drain_data().is_empty());
+        assert_eq!(tokio::time::Instant::now(), start);
+    }
+
+    #[tokio::test]
+    async fn writer_release_wakes_once_unless_a_newer_ack_already_won() {
+        for newer in [false, true] {
+            let mut f = HttpFixture::paid_at_threshold().await;
+            f.maintain_http().await;
+            if newer {
+                assert_eq!(f.actor.flush_batched_acks(&f.key), Ok(true));
+            }
+            let session = &f.actor.sessions[&f.key.scope()];
+            assert!(session.owed_acks.is_empty());
+            assert!(session.flow_control_owed_deadline.is_idle());
+            assert_eq!(session.ack_wakes.len(), 1);
+            assert!(f.actor.rx.is_empty(), "no self-retry on a full writer");
+
+            // Two releases before the actor runs must still post one wake.
+            let frames = f.drain_data();
+            assert_eq!(frames.len(), 2);
+            assert!(
+                frames
+                    .iter()
+                    .all(|f| f.kind == FrameKind::Data && f.ack == 8)
+            );
+            let wake = f
+                .actor
+                .rx
+                .try_recv()
+                .expect("queue release wakes the actor");
+            assert!(matches!(&wake, Command::RetryHttpAck(key) if key == &f.key));
+            assert!(f.actor.rx.is_empty());
+            let mut stale = f.key.clone();
+            stale.epoch += 1;
+            f.actor.handle(Command::RetryHttpAck(stale)).await;
+            assert!(f.drain_data().is_empty());
+            if newer {
+                f.inbound(response_piece(9)).await;
+            }
+            f.actor.handle(wake).await;
+            let expected = if newer { 9 } else { 8 };
+            assert!(matches!(f.drain_data().as_slice(), [ack]
+                if ack.kind == FrameKind::Ack && ack.ack == expected));
+            assert_eq!(f.actor.flush_batched_acks(&f.key), Ok(true));
+            assert!(f.drain_data().is_empty());
+            assert!(f.actor.rx.is_empty());
+            assert!(f.actor.sessions[&f.key.scope()].ack_wakes.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_paid_ack_waits_for_one_header_of_budget_without_owing_it_again() {
+        let mut f = HttpFixture::paid_at_threshold().await;
+        assert_eq!(f.drain_data().len(), 2);
+        let budget = f.actor.sessions[&f.key.scope()].queue_budget.clone();
+        let held = budget.limit() - budget.used();
+        assert!(budget.reserve_control(held));
+        f.maintain_http().await;
+        budget.release(HEADER_LEN - 1);
+        assert!(f.actor.rx.is_empty());
+        assert!(f.data_rx.is_empty());
+        budget.release(1);
+        let wake = f.actor.rx.try_recv().expect("room for one ACK");
+        f.actor.handle(wake).await;
+        assert!(matches!(f.drain_data().as_slice(), [ack]
+            if ack.kind == FrameKind::Ack && ack.ack == 8));
+        budget.release(held - HEADER_LEN);
+        assert!(f.actor.rx.is_empty());
+        let session = &f.actor.sessions[&f.key.scope()];
+        assert!(session.owed_acks.is_empty());
+        assert!(session.flow_control_owed_deadline.is_idle());
     }
 
     #[tokio::test]
