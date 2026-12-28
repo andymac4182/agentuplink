@@ -113,6 +113,8 @@ fn cancellation_can_cross_the_mailbox_cut() {
         }
         assert!(!waiting, "missed cancelled C");
         assert!(taken.enter(b + c), "lost queue credit");
+        assert!(!taken.enter(Taken::share(1, 0)), "excess command refund");
+        assert!(!taken.enter(Taken::share(0, 1)), "excess byte refund");
         assert!(!taken.enter(b), "refunded too much");
         // Without the check on arrival C would stay queued in case 1.
         let case = match (visible, another_word) {

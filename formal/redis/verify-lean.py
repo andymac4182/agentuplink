@@ -20,6 +20,7 @@ THEOREMS = {
     ),
     "Script": "doneSilent sourceOnce exactFallback neverRetryUnknown",
     "Bridge": "emitted dispatchCount oneDelivery unchanged noReplay retired cutoff arbitration",
+    "Cleanup": "handoff charges exactRefund afterDrain beforeDrain probe independent",
     "Debt": "detach beforeLast finalFrame nextOwner shutdown",
     "Owned": (
         "sumAppend splitBill otherOwner sameOwner lengthClear lengthAdmit older removeCharge "
@@ -28,6 +29,8 @@ THEOREMS = {
 }
 
 CONTROLS = [
+    ("Cleanup", ".drain :: rest => cutoff true rest", ".drain :: rest => cutoff ending rest",
+     "reject timeout (cutoff true rest) suffix"),
     ("Owned", "keep p a :: rest", "a :: rest", "⊢ owner (clear p (a :: xs) 0) 0 r = keep"),
     ("Lifecycle", "(drainingTimeout, .finish .uncertain)",
      "(waiting, .finish .uncertain)", "case sent.timeout"),
