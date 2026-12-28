@@ -130,6 +130,79 @@ fn counts_are_qualified_by_tenant_and_owner_user_not_credential() {
     assert_eq!(actor.active_sessions_by_user.len(), 3);
 }
 
+/// M6-C984. Freeing a slot must only rearm that tenant and owner's warning.
+#[cfg(feature = "exit-limit-diagnostics")]
+#[test]
+fn a_user_at_the_limit_is_logged_once_until_a_device_leaves() {
+    let a = (Uuid::from_u128(40), Uuid::from_u128(42));
+    let other_tenant = (Uuid::from_u128(41), a.1);
+    let other_user = (a.0, Uuid::from_u128(43));
+    let device = |(tenant, user), id| {
+        identity(
+            tenant,
+            Uuid::from_u128(id),
+            user,
+            Uuid::from_u128(100 + id),
+            "synthetic-spki-marker",
+        )
+    };
+    let fill = |actor: &mut RelayActor, scope, id| {
+        let live = device(scope, id);
+        let key = key(live.tenant_id, live.device_id, "counter-limit");
+        actor.insert_session(key.scope(), take_session(live, &key));
+        key.scope()
+    };
+    let mut actor = empty_actor();
+    actor.options.limits.max_devices_per_user = 1;
+    let mut log = super::CapturedLog::default();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(log.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let first = fill(&mut actor, a, 44);
+    let second = fill(&mut actor, other_tenant, 44);
+    let third = fill(&mut actor, other_user, 54);
+    for (scope, id) in [(a, 45), (other_tenant, 45), (other_user, 55)] {
+        actor.log_user_device_limit(&device(scope, id));
+        actor.log_user_device_limit(&device(scope, id + 1));
+    }
+    actor.remove_session(&first).expect("one slot freed");
+    fill(&mut actor, a, 44);
+    actor.log_user_device_limit(&device(a, 47));
+    actor.log_user_device_limit(&device(other_tenant, 47));
+    actor.log_user_device_limit(&device(other_user, 57));
+    for key in [first, second, third] {
+        actor.remove_session(&key).expect("live session");
+    }
+    assert!(actor.reported_user_limits.is_empty());
+
+    let text = log.text();
+    assert!(!text.contains("synthetic-spki-marker"));
+    let events: Vec<_> = text
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSON log"))
+        .filter(|line| line["fields"]["phase"] == "user_device_limit")
+        .collect();
+    let expected = [(a, 45), (other_tenant, 45), (other_user, 55), (a, 47)];
+    assert_eq!(events.len(), expected.len());
+    for (event, ((tenant, user), id)) in events.iter().zip(expected) {
+        assert_eq!(event["level"], "WARN");
+        let fields = &event["fields"];
+        assert_eq!(fields.as_object().expect("warning fields").len(), 6);
+        assert!(
+            fields["message"]
+                .as_str()
+                .expect("message")
+                .contains("max_devices_per_user")
+        );
+        assert_eq!(fields["tenant_id"], tenant.to_string());
+        assert_eq!(fields["user_id"], user.to_string());
+        assert_eq!(fields["device_id"], Uuid::from_u128(id).to_string());
+        assert_eq!(fields["max_devices_per_user"], 1);
+    }
+}
+
 #[tokio::test]
 async fn teardown_decrements_once_and_replacement_rekeys_the_count() {
     let tenant_id = Uuid::from_u128(30);

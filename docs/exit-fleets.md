@@ -156,6 +156,19 @@ separate comparison reducing the data reader to 16 KiB as well slowed
 4 MiB downloads in all four pairs. Neither comparison met the large
 payload throughput target on that host.
 
+### Diagnose a refused registration
+
+An exit over `max_devices_per_user` sees a transport failure and follows its
+usual reconnect policy. That failure alone cannot identify the limit. For a
+diagnostic build, enable the owning relay's `exit-limit-diagnostics` Cargo
+feature. It is off by default.
+
+The first refusal logs a warning with `phase=user_device_limit`, the tenant,
+owner user and refused device UUIDs, and the configured limit. Further
+refusals for that tenant and user on this relay are silent until one of their
+exits leaves. Disconnect an unused exit or review the limit before admitting
+more devices.
+
 ### Size replacement capacity for distant exits
 
 Count **exits on each owning relay**. The [fleet calculator](https://agentuplink.dev/docs/production#fleet)

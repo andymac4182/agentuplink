@@ -1051,6 +1051,80 @@ async fn register_live_sessions(
     (tenant_id, device_ids, registrations)
 }
 
+/// M6-C984. The limit still returns an ordinary overload. Only the refused
+/// device loses its claim, and it can retry when the other device leaves.
+#[tokio::test(start_paused = true)]
+async fn user_device_limit_releases_the_refused_claim_and_allows_retry() {
+    let (mut fixture, tenant, first) = lifecycle_fixture();
+    let second = Uuid::from_u128(122);
+    let spki = "b".repeat(64);
+    fixture.devices.push(FixtureDevice {
+        device_id: second,
+        ..fixture.devices[0].clone()
+    });
+    fixture.credentials.push(CredentialRecord {
+        device_id: second,
+        credential_id: Uuid::from_u128(142),
+        spki_fingerprint: spki.clone(),
+        serial: Some("second".to_owned()),
+        ..fixture.credentials[0].clone()
+    });
+    let catalog = HeldCatalog::new();
+    catalog.seed_fixture(&fixture).await.expect("seed devices");
+    let mut options = RelayOptions::new(test_oidc());
+    options.limits.max_devices_per_user = 1;
+    let mut log = super::CapturedLog::default();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(log.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let handle = RelayHandle::spawn(options, Arc::new(catalog.clone()));
+    let live = handle
+        .register_forwarded_control(
+            catalog.identity(Utc::now()).await,
+            LIFECYCLE_SPKI.to_owned(),
+            lifecycle_hello(first),
+        )
+        .await
+        .expect("first device at the limit");
+    assert!(!log.text().contains("user_device_limit"));
+
+    let identity = catalog
+        .inner
+        .resolve_device(&spki, Utc::now())
+        .await
+        .expect("second device lookup")
+        .expect("second device");
+    let register = || {
+        handle.register_forwarded_control(identity.clone(), spki.clone(), lifecycle_hello(second))
+    };
+    for _ in 0..2 {
+        assert!(matches!(
+            register().await,
+            Err(RelayError::Overloaded(
+                "per-user device capacity is exhausted"
+            ))
+        ));
+        assert_eq!(wait_released(&catalog, tenant, &[second]).await, 0);
+        assert_eq!(still_claimed(&catalog, tenant, &[first]).await, 1);
+    }
+    assert_eq!(
+        log.text().matches("user_device_limit").count(),
+        usize::from(cfg!(feature = "exit-limit-diagnostics"))
+    );
+
+    drop(handle.control_cleanup_guard(live.key, live.place));
+    assert_eq!(wait_released(&catalog, tenant, &[first]).await, 0);
+    let _next = register().await.expect("the second device can now join");
+    assert_eq!(still_claimed(&catalog, tenant, &[second]).await, 1);
+    let shutdown = timeout(Duration::from_secs(5), handle.shutdown())
+        .await
+        .expect("bounded shutdown");
+    assert!(matches!(shutdown, Ok(()) | Err(RelayError::Shutdown)));
+    assert_eq!(still_claimed(&catalog, tenant, &[first, second]).await, 0);
+}
+
 /// **Task row M6-C185.** `close_all` closes every live session, and each
 /// close queued the session's owner token on the cleanup worker's 64-slot
 /// queue with a synchronous `try_send` and no await in between.  Past 64 live

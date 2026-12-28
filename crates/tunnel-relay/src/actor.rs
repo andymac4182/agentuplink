@@ -6620,6 +6620,8 @@ impl RelayHandle {
             terminal_cleanup_notify: terminal_cleanup.notify.clone(),
             sessions: IssuedMap::default(),
             active_sessions_by_user: HashMap::new(),
+            #[cfg(feature = "exit-limit-diagnostics")]
+            reported_user_limits: HashSet::new(),
             connector_rejected_tenants: Default::default(),
             registering: IssuedSet::default(),
             pending_registering: BTreeSet::new(),
@@ -8027,6 +8029,10 @@ struct RelayActor {
     /// This is actor-owned admission state; it avoids scanning `sessions` for
     /// every registration while preserving the existing per-user limit.
     active_sessions_by_user: HashMap<UserSessionScope, usize>,
+    /// M6-C984. A subset of `active_sessions_by_user`, keyed by tenant and
+    /// owner. A refused device never gets its own entry.
+    #[cfg(feature = "exit-limit-diagnostics")]
+    reported_user_limits: HashSet<UserSessionScope>,
     /// M7-C160: each tenant's budget of `connector rejected` lines.
     connector_rejected_tenants: connector_rejected::TenantRejectedLogs,
     /// Registrations that have already resolved a catalog tenant and are
@@ -8852,8 +8858,27 @@ impl RelayActor {
             .unwrap_or(0)
     }
 
+    /// Report the first refusal and suppress retries until a device leaves.
+    #[cfg(feature = "exit-limit-diagnostics")]
+    fn log_user_device_limit(&mut self, identity: &DeviceIdentity) {
+        let scope = UserSessionScope::from_identity(identity);
+        if self.reported_user_limits.insert(scope) {
+            tracing::warn!(
+                phase = "user_device_limit",
+                tenant_id = %identity.tenant_id,
+                user_id = %identity.owner_user_id,
+                device_id = %identity.device_id,
+                max_devices_per_user = self.options.limits.max_devices_per_user,
+                "device registration refused at max_devices_per_user. Disconnect another \
+                 exit for this user or review the relay limit"
+            );
+        }
+    }
+
     fn remove_active_session_for_user(&mut self, identity: &DeviceIdentity) {
         let scope = UserSessionScope::from_identity(identity);
+        #[cfg(feature = "exit-limit-diagnostics")]
+        self.reported_user_limits.remove(&scope);
         let Some(count) = self.active_sessions_by_user.get_mut(&scope) else {
             // Test fixtures can construct an actor with a manually inserted
             // session.  Such a session was never admitted through this
@@ -9417,6 +9442,8 @@ impl RelayActor {
             let _ = response.send(Err(RelayError::Overloaded(
                 "per-user device capacity is exhausted",
             )));
+            #[cfg(feature = "exit-limit-diagnostics")]
+            self.log_user_device_limit(&device_identity);
             return;
         }
         let session_id = claim.token.session_id.clone();
@@ -27977,6 +28004,8 @@ mod stream_identity_tests {
             terminal_cleanup_notify: dispatcher.notify.clone(),
             sessions,
             active_sessions_by_user,
+            #[cfg(feature = "exit-limit-diagnostics")]
+            reported_user_limits: Default::default(),
             connector_rejected_tenants: Default::default(),
             registering: Default::default(),
             pending_registering: Default::default(),

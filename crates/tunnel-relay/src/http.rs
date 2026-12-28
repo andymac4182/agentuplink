@@ -8767,6 +8767,7 @@ mod tests {
         for transient in [
             RelayError::Catalog("catalog unavailable".to_owned()),
             RelayError::Overloaded("relay device capacity is exhausted"),
+            RelayError::Overloaded("per-user device capacity is exhausted"),
             RelayError::Shutdown,
             RelayError::Protocol("cluster session requires owner-fencing-v1".to_owned()),
         ] {

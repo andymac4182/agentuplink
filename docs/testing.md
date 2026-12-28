@@ -174,6 +174,46 @@ Connect machines join in another way and are not part of it.
 On December 27, 2026 it found that a planned stop ended 21 of 120 joining exits
 of `4642aa7a` and `634a94ff` for good, on main `e68a99de` (task row M6-C939).
 
+## Exit limit diagnostics
+
+For [M6-C984](tasks.md), run the following serial unit checks from the root
+of a dedicated worktree with cached dependencies. Use the same target directory
+for both builds. The default relay selects seven tests. The opt-in build adds
+one test of the structured warning. These counts are expectations.
+
+```sh
+(
+  set -eu
+  export CARGO_TARGET_DIR="$PWD/target/switchyard-exit-limit"
+  export CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+  export CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true
+
+  check_exit_limit_relay() {
+    cargo test --locked -p tunnel-relay --lib "$@" -- --test-threads=1 --exact \
+      actor::lifecycle_tests::user_device_limit_releases_the_refused_claim_and_allows_retry \
+      actor::fleet_users_tests::a_user_at_the_limit_is_logged_once_until_a_device_leaves \
+      actor::fleet_users_tests::counts_are_qualified_by_tenant_and_owner_user_not_credential \
+      actor::fleet_users_tests::teardown_decrements_once_and_replacement_rekeys_the_count \
+      actor::fleet_users_tests::device_scope_is_tenant_qualified_for_counter_removal \
+      config::tests::max_devices_is_configurable_for_standalone_and_embedded_relays \
+      http::tests::control_refusals_close_typed_on_the_local_and_the_forwarded_path \
+      http::tests::only_a_relay_that_did_not_answer_leaves_a_claim_to_wait_out
+    cargo clippy --locked -p tunnel-relay --all-targets "$@" -- -D warnings
+  }
+  check_exit_limit_relay
+  check_exit_limit_relay --features exit-limit-diagnostics
+)
+```
+
+The paused-clock test uses two synthetic devices, a one-device limit and
+an in-memory catalog. Two refusals must release only the second device's
+claim. It can join after the first leaves. Expect no limit warning by
+default and one with [the feature](exit-fleets.md#diagnose-a-refused-registration).
+Check that the local refusal stays untyped and a forwarded refusal stays
+HTTP `503` with no typed close. The mapping tests exercise functions in
+process. Real devices, Redis, mixed releases and hosted CI need separate
+evidence.
+
 ## Mixed relay ticket checks
 
 Use a disposable loopback Redis primary in `TEST_REDIS_URL`. Set
