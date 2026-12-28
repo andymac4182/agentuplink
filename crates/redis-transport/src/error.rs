@@ -230,8 +230,11 @@ impl Error {
     }
 
     /// Whether Redis said that it does not have the script, so nothing ran.
+    ///
+    /// Only a complete top-level error reply qualifies. Nested errors, other
+    /// codes, partial replies and unknown outcomes do not.
     pub(crate) fn is_noscript(&self) -> bool {
-        self.server().and_then(ServerError::code) == Some("NOSCRIPT")
+        self.sent == Sent::Answered && self.server().and_then(ServerError::code) == Some("NOSCRIPT")
     }
 }
 

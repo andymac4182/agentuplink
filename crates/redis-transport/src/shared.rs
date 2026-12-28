@@ -43,11 +43,13 @@ use tokio::{
 };
 
 use crate::{
+    diagnostics::{Diagnostics, Inner},
     error::{Error, Kind, Sent, Stage, Violation, broken},
     line::unasked,
     pipeline::RetainedBudget,
     reply::{ReplyLimits, Scan, Scanner, Value, Values},
     request::{Caller, Parcel, Place, Reply, Request, short_get_key},
+    script::Script,
     words::{Left, Taken},
 };
 
@@ -71,6 +73,9 @@ pub struct SharedConfig {
     pub queue_commands: usize,
     /// Bytes of the commands that wait here, and the largest request.
     pub queue_bytes: usize,
+    /// Reply slots a caller may retain. Observations report this limit;
+    /// admission still follows the queue bounds.
+    pub reply_slots: usize,
     /// How long Redis may owe an answer without completing one.
     pub silence: Duration,
     /// So long before that nobody new should use the connection, see
@@ -92,6 +97,7 @@ impl Default for SharedConfig {
             batch_bytes: 16 * 1024,
             queue_commands: 1024,
             queue_bytes: 4 * 1024 * 1024,
+            reply_slots: 1024,
             silence: Duration::from_secs(2),
             handover: Duration::from_millis(50),
             reply: ReplyLimits::default(),
@@ -99,13 +105,6 @@ impl Default for SharedConfig {
             retained_bytes: 64 * 1024 * 1024,
         }
     }
-}
-
-/// A script and its SHA-1 in hexadecimal, as Redis names it.
-#[derive(Clone, Copy, Debug)]
-pub struct Script<'a> {
-    pub source: &'a str,
-    pub hash: &'a str,
 }
 
 /// Commands spend queue credit. At most one of each notice can be pending.
@@ -149,6 +148,7 @@ pub struct Shared {
     mailbox: UnboundedSender<Mail>,
     room: Arc<Room>,
     config: SharedConfig,
+    diagnostics: Diagnostics,
 }
 
 impl Shared {
@@ -166,6 +166,7 @@ impl Shared {
             queue_bytes: config.queue_bytes.clamp(1, Taken::BYTES),
             retained_replies: config.retained_replies.max(1),
             retained_bytes: config.retained_bytes.max(1),
+            reply_slots: config.reply_slots.max(1),
             ..config
         };
         let (shared, driver) = Driver::pair(stream, config);
@@ -192,6 +193,7 @@ impl Shared {
     /// future competes for the same claim. Once the driver wins, even before
     /// the first socket write, it must consume every reply in order.
     pub async fn run(&self, request: Request, deadline: Instant) -> Result<Reply, Error> {
+        let admitted_at = Instant::now();
         if request.place() != Place::Shared {
             return Err(Error::unsent(
                 Kind::Refused("the command needs a connection of its own"),
@@ -220,10 +222,18 @@ impl Shared {
             .enter(commands, parcel.bytes.len(), deadline)
             .await
         {
+            self.room.diagnostics.note_admission_error(&error);
+            self.room
+                .diagnostics
+                .admission_wait(admitted_at.elapsed().as_nanos() as u64);
             caller.put_back(parcel);
             caller.keep();
             return Err(error);
         }
+        self.room.diagnostics.admitted();
+        self.room
+            .diagnostics
+            .admission_wait(admitted_at.elapsed().as_nanos() as u64);
         if let Err(refused) = self.publish(Mail::Command(parcel)) {
             if let Mail::Command(parcel) = refused {
                 // The receiver closed between admission and publication.
@@ -231,27 +241,40 @@ impl Shared {
                 caller.put_back(parcel);
                 caller.keep();
             }
-            return Err(gone(Sent::No));
+            self.room.diagnostics.finished_active();
+            let error = gone(Sent::No);
+            self.room.diagnostics.note_admission_error(&error);
+            return Err(error);
         }
+        let redis_at = Instant::now();
         let mut waits = Waits {
             shared: self,
             caller: Some(caller),
+            admitted: true,
         };
         let came_back = match &mut waits.caller {
             Some(caller) => caller.come_back().await.is_some(),
             None => false,
         };
         let mut caller = waits.caller.take().ok_or_else(|| gone(Sent::No))?;
+        waits.admitted = false;
+        self.room.diagnostics.finished_active();
+        self.room
+            .diagnostics
+            .redis_wait(redis_at.elapsed().as_nanos() as u64);
         let Some(parcel) = caller.parcel_mut().filter(|_| came_back) else {
             // Only when the runtime that ran the task is gone.
-            return Err(if caller.had_left() {
+            let error = if caller.had_left() {
                 Error::unanswered(Kind::Closed)
             } else {
                 gone(Sent::No)
-            });
+            };
+            self.room.diagnostics.note_result(&Err(error.clone()));
+            return Err(error);
         };
         if let Err(error) = std::mem::replace(&mut parcel.outcome, Ok(())) {
             caller.keep();
+            self.room.diagnostics.note_result(&Err(error.clone()));
             return Err(error);
         }
         if commands == 1
@@ -262,12 +285,22 @@ impl Shared {
             caller.keep();
             return Err(error);
         }
-        Ok(Reply::with_hold(caller, hold))
+        Ok(Reply::with_hold_and_diagnostics(
+            caller,
+            hold,
+            self.diagnostics.inner(),
+        ))
     }
 
     /// Run a script by its name.  If Redis does not know it, nothing ran, and
     /// this is the one answer after which something is sent again: the source,
     /// once, on this connection and within the same deadline.
+    ///
+    /// Eligible scripts reserve the top-level `NOSCRIPT` error for Redis.
+    /// Nested errors, other server errors, partial replies and unknown
+    /// outcomes never fall back. The larger `EVAL` source is admitted under
+    /// the same queue bounds; if it cannot be admitted the error is
+    /// definitely unsent (`Sent::No`).
     pub async fn script<K: AsRef<[u8]>, A: AsRef<[u8]>>(
         &self,
         script: Script<'_>,
@@ -275,6 +308,12 @@ impl Shared {
         arguments: &[A],
         deadline: Instant,
     ) -> Result<Reply, Error> {
+        if !script.paired() {
+            return Err(Error::unsent(
+                Kind::Refused("script hash does not match its source"),
+                Stage::Check,
+            ));
+        }
         let request = |command, script| {
             Request::new(command)
                 .arg(script)
@@ -288,6 +327,12 @@ impl Shared {
             }
             answer => answer,
         }
+    }
+
+    /// Lock-free observer of queue occupancy, peaks and overload reasons.
+    #[must_use]
+    pub fn diagnostics(&self) -> Diagnostics {
+        self.diagnostics.clone()
     }
 
     /// Whether the connection is draining, ended or nearly too long silent.
@@ -341,6 +386,7 @@ impl Shared {
 struct Waits<'a> {
     shared: &'a Shared,
     caller: Option<Caller>,
+    admitted: bool,
 }
 
 impl Drop for Waits<'_> {
@@ -353,6 +399,10 @@ impl Drop for Waits<'_> {
         drop(caller);
         if waited && self.shared.room.left.tell() {
             let _ = self.shared.publish(Mail::Sweep);
+        }
+        if self.admitted {
+            self.shared.room.diagnostics.cancellation();
+            self.shared.room.diagnostics.finished_active();
         }
     }
 }
@@ -387,10 +437,11 @@ struct Room {
     drain_notice: Left,
     outcome: OnceLock<Result<(), Kind>>,
     finished: Notify,
+    diagnostics: Arc<Inner>,
 }
 
 impl Room {
-    fn new(config: SharedConfig, publishers: Weak<Publishers>) -> Self {
+    fn new(config: SharedConfig, publishers: Weak<Publishers>, diagnostics: Arc<Inner>) -> Self {
         Self {
             publishers,
             taken: Taken::new(config.queue_commands, config.queue_bytes),
@@ -405,7 +456,13 @@ impl Room {
             drain_notice: Left::new(),
             outcome: OnceLock::new(),
             finished: Notify::new(),
+            diagnostics,
         }
+    }
+
+    fn observe_queue(&self) {
+        let (commands, bytes) = self.taken.occupancy();
+        self.diagnostics.set_queued(commands, bytes);
     }
 
     /// Only an earlier deadline needs to wake the driver. A pending notice
@@ -481,6 +538,7 @@ impl Room {
         }
         let share = Taken::share(commands, bytes);
         if self.taken.enter(share) {
+            self.observe_queue();
             return Ok(());
         }
         self.wait_in_line(share, deadline).await
@@ -505,6 +563,7 @@ impl Room {
                     return Err(Error::unsent(self.queue_failure(), Stage::Queue));
                 }
                 if self.taken.enter_from_line(share) {
+                    self.observe_queue();
                     return Ok(());
                 }
                 freed.await;
@@ -519,6 +578,7 @@ impl Room {
         if self.taken.leave(share) {
             self.freed.notify_one();
         }
+        self.observe_queue();
     }
 
     fn reject(&self, parcel: Box<Parcel>, timed_out: bool) {
@@ -722,11 +782,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     fn pair(stream: S, config: SharedConfig) -> (Shared, Self) {
         let (sender, mailbox) = unbounded_channel();
         let publishers = Arc::new(Publishers::default());
-        let room = Arc::new(Room::new(config, Arc::downgrade(&publishers)));
+        let diagnostics = Diagnostics::new(config);
+        let room = Arc::new(Room::new(
+            config,
+            Arc::downgrade(&publishers),
+            diagnostics.inner(),
+        ));
         let shared = Shared {
             mailbox: sender,
             room: Arc::clone(&room),
             config,
+            diagnostics,
         };
         let driver = Self {
             stream,
@@ -925,6 +991,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 last.ends_batch = Some(now);
             }
             self.batches += 1;
+            self.room.diagnostics.set_batches(self.batches);
             if self.silent.is_none() {
                 self.set_silent(Some(now));
             }
@@ -1176,6 +1243,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             let took = now.saturating_duration_since(left);
             self.distance.answered(now, took, held);
             self.batches -= 1;
+            self.room.diagnostics.set_batches(self.batches);
         }
         owed.parcel
     }
@@ -1216,7 +1284,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             ready!(self.timer.as_mut().poll(context));
             self.armed = None;
             let now = Instant::now();
-            if silence_ends.is_some_and(|end| end <= now) || drain.is_some_and(|end| end <= now) {
+            if silence_ends.is_some_and(|end| end <= now) {
+                self.room.diagnostics.stalled();
+                return Poll::Ready(Err(Kind::TimedOut));
+            }
+            if drain.is_some_and(|end| end <= now) {
                 return Poll::Ready(Err(Kind::TimedOut));
             }
             self.expire(now);
@@ -1279,6 +1351,9 @@ impl<S> Driver<S> {
         }
         let timed_out = matches!(ended, Err(Kind::TimedOut));
         self.room.close(timed_out);
+        self.room.diagnostics.reconnect();
+        self.room.diagnostics.set_batches(0);
+        self.room.observe_queue();
         self.mailbox.close();
         let why = ended.clone().err().unwrap_or(Kind::Closed);
         for owed in self.owed.drain(..) {

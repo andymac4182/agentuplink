@@ -763,6 +763,7 @@ pub(crate) fn tile_short_gets<'a>(
 pub struct Reply {
     caller: Option<Caller>,
     hold: Option<crate::pipeline::Held>,
+    retained: Option<crate::diagnostics::Retained>,
 }
 
 impl Reply {
@@ -771,9 +772,11 @@ impl Reply {
         Self {
             caller: Some(caller),
             hold: None,
+            retained: None,
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn with_hold(mut caller: Caller, mut hold: crate::pipeline::Held) -> Self {
         caller.fit();
         let bytes = caller
@@ -784,7 +787,18 @@ impl Reply {
         Self {
             caller: Some(caller),
             hold: Some(hold),
+            retained: None,
         }
+    }
+
+    pub(crate) fn with_hold_and_diagnostics(
+        caller: Caller,
+        hold: crate::pipeline::Held,
+        diagnostics: std::sync::Arc<crate::diagnostics::Inner>,
+    ) -> Self {
+        let mut reply = Self::with_hold(caller, hold);
+        reply.retained = Some(crate::diagnostics::Retained::new(diagnostics));
+        reply
     }
 
     /// Wire bytes of the retained answer, including RESP framing.
@@ -794,6 +808,16 @@ impl Reply {
             .as_ref()
             .and_then(|caller| caller.parcel.as_deref())
             .map_or(0, |parcel| parcel.bytes.len())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn held(
+        caller: Caller,
+        diagnostics: std::sync::Arc<crate::diagnostics::Inner>,
+    ) -> Self {
+        let mut reply = Self::new(caller);
+        reply.retained = Some(crate::diagnostics::Retained::new(diagnostics));
+        reply
     }
 
     /// The answer to the only command, or to the first of several.

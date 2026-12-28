@@ -5,7 +5,7 @@
 
 use bytes::Bytes;
 use mesh_cache::store::{Hit, Store};
-use redis_transport::{Error, Reply, Request, Sent, Shared, Value};
+use redis_transport::{Error, PreparedScript, Reply, Request, Sent, Shared, Value};
 use std::{fmt, time::Duration};
 use tokio::time::Instant;
 
@@ -113,6 +113,7 @@ pub struct RedisStore {
     max_key_bytes: usize,
     max_value_bytes: usize,
     range_end: Bytes,
+    prepared: Option<PreparedScript>,
 }
 
 impl RedisStore {
@@ -147,7 +148,18 @@ impl RedisStore {
             max_key_bytes,
             max_value_bytes,
             range_end: Bytes::from(max_value_bytes.to_string()),
+            prepared: None,
         })
+    }
+
+    /// Use the shared prepared-script path: `EVALSHA` first, one `EVAL`
+    /// fallback on a complete top-level `NOSCRIPT`. Direct `EVAL` remains
+    /// the default so existing callers keep their current command shape.
+    #[must_use]
+    pub fn with_prepared_scripts(mut self) -> Self {
+        let source = std::str::from_utf8(READ).expect("cache read script is UTF-8");
+        self.prepared = Some(PreparedScript::new(source));
+        self
     }
 
     fn check_key(&self, key: &[u8]) -> Result<(), RedisError> {
@@ -214,15 +226,28 @@ impl Store for RedisStore {
         self.check_key(key)?;
         let physical = self.physical(key);
         let started = Instant::now();
-        let reply = self
-            .run(
-                Request::new("EVAL")
-                    .arg(READ)
-                    .arg(b"1")
-                    .arg(&physical)
-                    .arg(&self.range_end),
-            )
-            .await?;
+        let deadline = Instant::now() + TIMEOUT;
+        let reply = if let Some(script) = &self.prepared {
+            self.shared
+                .script(
+                    script.as_script(),
+                    &[&physical],
+                    &[&self.range_end],
+                    deadline,
+                )
+                .await?
+        } else {
+            self.shared
+                .run(
+                    Request::new("EVAL")
+                        .arg(READ)
+                        .arg(b"1")
+                        .arg(&physical)
+                        .arg(&self.range_end),
+                    deadline,
+                )
+                .await?
+        };
         self.hit(&reply, started)
     }
 
@@ -276,5 +301,84 @@ fn decimal(mut value: u64, digits: &mut [u8; 16]) -> &[u8] {
         if value == 0 {
             return &digits[start..];
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh_cache::store::Store;
+    use redis_transport::{SharedConfig, share_verified};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    async fn read_command(peer: &mut tokio::io::DuplexStream) -> Vec<Vec<u8>> {
+        let mut buf = Vec::new();
+        loop {
+            let mut byte = [0; 1];
+            peer.read_exact(&mut byte).await.unwrap();
+            buf.push(byte[0]);
+            if buf.starts_with(b"*") && buf.windows(2).any(|pair| pair == b"\r\n") {
+                break;
+            }
+        }
+        let header = buf.windows(2).position(|pair| pair == b"\r\n").unwrap();
+        let count: usize = std::str::from_utf8(&buf[1..header])
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut args = Vec::new();
+        for _ in 0..count {
+            let mut prefix = [0; 1];
+            peer.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(prefix[0], b'$');
+            let mut line = Vec::new();
+            loop {
+                peer.read_exact(&mut prefix).await.unwrap();
+                line.push(prefix[0]);
+                if line.ends_with(b"\r\n") {
+                    break;
+                }
+            }
+            let len: usize = std::str::from_utf8(&line[..line.len() - 2])
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut body = vec![0; len + 2];
+            peer.read_exact(&mut body).await.unwrap();
+            args.push(body[..len].to_vec());
+        }
+        args
+    }
+
+    #[tokio::test]
+    async fn default_reads_still_send_eval() {
+        let (client, mut peer) = duplex(64 * 1024);
+        let shared = share_verified(client, SharedConfig::default());
+        let store = RedisStore::new(shared, b"ns", 8, 8).unwrap();
+        let get = tokio::spawn(async move { store.get(b"k").await });
+        let command = read_command(&mut peer).await;
+        assert_eq!(command[0], b"EVAL");
+        peer.write_all(b"$-1\r\n").await.unwrap();
+        assert!(get.await.unwrap().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn prepared_reads_send_evalsha_then_eval_on_noscript() {
+        let (client, mut peer) = duplex(64 * 1024);
+        let shared = share_verified(client, SharedConfig::default());
+        let store = RedisStore::new(shared, b"ns", 8, 8)
+            .unwrap()
+            .with_prepared_scripts();
+        let prepared = PreparedScript::new(std::str::from_utf8(READ).unwrap());
+        let get = tokio::spawn(async move { store.get(b"k").await });
+        let first = read_command(&mut peer).await;
+        assert_eq!(first[0], b"EVALSHA");
+        assert_eq!(first[1], prepared.hash().as_bytes());
+        peer.write_all(b"-NOSCRIPT missing\r\n").await.unwrap();
+        let fallback = read_command(&mut peer).await;
+        assert_eq!(fallback[0], b"EVAL");
+        assert_eq!(fallback[1], READ);
+        peer.write_all(b"$-1\r\n").await.unwrap();
+        assert!(get.await.unwrap().unwrap().is_none());
     }
 }

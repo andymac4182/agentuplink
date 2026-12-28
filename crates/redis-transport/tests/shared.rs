@@ -657,7 +657,7 @@ async fn large_batches_and_answers_do_not_wait_for_each_other() {
 async fn only_an_unknown_script_is_sent_again_and_only_once() {
     let script = Script {
         source: "return",
-        hash: "abc",
+        hash: "63143b6f8007b98c53ca2149822777b3566f9241",
     };
     for (answer, again) in [
         ("-NOSCRIPT none\r\n", true),
@@ -673,7 +673,9 @@ async fn only_an_unknown_script_is_sent_again_and_only_once() {
                 shared.script(script, &["k"], &["a"], deadline).await
             })
         };
-        redis.expect(&["EVALSHA abc 1 k a"]).await;
+        redis
+            .expect(&["EVALSHA 63143b6f8007b98c53ca2149822777b3566f9241 1 k a"])
+            .await;
         sleep(SECOND * 6 / 10).await;
         redis.say(answer).await;
         if again {

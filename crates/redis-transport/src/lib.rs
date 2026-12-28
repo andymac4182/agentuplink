@@ -2,13 +2,16 @@
 //!
 //! The crate knows whether a command has left and what Redis answered.  What
 //! that means, for example whether a caller is authorized or a lease still
-//! holds, is its user's to decide.  It never sends a command twice by itself.
+//! holds, is its user's to decide.  It never sends a command twice by itself,
+//! except a prepared script's source once after a complete top-level
+//! `NOSCRIPT`. Eligible scripts reserve that error for Redis.
 //!
 //! Nothing uses it yet.
 #![forbid(unsafe_code)]
 
 mod batch_reads;
 mod connect;
+mod diagnostics;
 mod error;
 mod inbox;
 mod lease;
@@ -18,6 +21,7 @@ mod pipeline;
 mod recycle;
 mod reply;
 mod request;
+mod script;
 mod shared;
 mod words;
 
@@ -27,6 +31,7 @@ mod atomics {
 
 pub use batch_reads::{BatchLimits, DrainStop, OpKind, QueuedOp, cancel_at, drain_reads};
 pub use connect::{ConnectConfig, Dial, Endpoint, Factory, Fresh, Login, Stream, Verified, Verify};
+pub use diagnostics::{Diagnostics, DiagnosticsSnapshot, Gauge, Reasons, TimingSummary};
 pub use error::{Error, ErrorLine, Kind, Sent, ServerError, Stage, TlsFailure, Violation};
 pub use lease::{LeaseConfig, Leased, Leases};
 pub use mget_snapshot::{
@@ -39,7 +44,8 @@ pub use pipeline::{
 };
 pub use reply::{ReplyLimits, Value, Values};
 pub use request::{Place, Reply, Request};
-pub use shared::{Script, Shared, SharedConfig};
+pub use script::{PreparedScript, Script};
+pub use shared::{Shared, SharedConfig};
 
 /// Share a stream whose server the caller has already verified.  For tests
 /// and measurements: everybody else has a [`Factory`].
@@ -50,3 +56,6 @@ where
 {
     Shared::start(stream, config)
 }
+
+#[cfg(test)]
+mod live_tests;
