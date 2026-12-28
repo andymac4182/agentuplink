@@ -99,7 +99,10 @@ fn deferred_pipeline_is_one_range_between_two_groups_of_singles() {
                 vec![4],
             ];
             for (reply, group) in replies.iter().zip(expected) {
-                assert_eq!(reply.take(), Some(Ok(group)));
+                assert_eq!(
+                    reply.take(),
+                    Some(Ok(group.into_iter().map(Value::Tag).collect()))
+                );
             }
         }
     }
@@ -172,15 +175,64 @@ fn first_poll_order_does_not_force_sink_acceptance_order() {
 }
 
 #[test]
-fn short_success_would_align_the_remaining_answer_to_the_right() {
-    let mut a = one(1);
-    let mut b = one(2);
-    let first = a.reply.observe();
-    let last = b.reply.observe();
-    // An intentionally broken input contract, not a Redis observation.
-    assert!(distribute(vec![a.reply, b.reply], Ok(vec![vec![1]])));
-    assert_eq!(first.take(), Some(Err(RedisError::Closed)));
-    assert_eq!(last.take(), Some(Ok(vec![1])));
+fn malformed_groups_at_delivery() {
+    use Value::Tag;
+    // The pin determines the expected behavior. A short or extra successful
+    // result is an intentionally broken synthetic input contract.
+    for count in [1, 3] {
+        let mut a = one(1);
+        let mut b = one(2);
+        let first = a.reply.observe();
+        let last = b.reply.observe();
+        let answers = (1..=count).map(|i| vec![Tag(i)]).collect();
+        let kept = distribute(vec![a.reply, b.reply], Ok(answers));
+        if CHECKS_COUNTS {
+            assert_eq!(
+                first.take(),
+                Some(Err(RedisError::Parse)),
+                "delivered a malformed group list"
+            );
+            assert_eq!(last.take(), Some(Err(RedisError::Parse)));
+            assert!(!kept);
+        } else {
+            let a = if count == 1 {
+                Err(RedisError::Closed)
+            } else {
+                Ok(vec![Tag(2)])
+            };
+            assert_eq!(first.take(), Some(a));
+            assert_eq!(last.take(), Some(Ok(vec![Tag(count)])));
+            assert!(kept);
+        }
+    }
+}
+
+#[test]
+fn malformed_pipeline_at_request() {
+    for values in [vec![], vec![Value::Exec([7, 8]), Value::Tag(9)]] {
+        let mux = MultiplexedConnection {
+            malformed: Some(values.clone()),
+            ..Default::default()
+        };
+        let input = Work::Pipeline {
+            pipeline: Pipeline {
+                cmds: vec![Cmd(21, 0), Cmd(22, 0)],
+                atomic: true,
+            },
+            offset: 3,
+            count: 1,
+        };
+        let expected = if CHECKS_COUNTS {
+            Err(RedisError::Parse)
+        } else {
+            Ok(vec![values])
+        };
+        assert_eq!(
+            ready(request(mux, vec![input])),
+            expected,
+            "unexpected pipeline length"
+        );
+    }
 }
 
 #[test]
@@ -289,6 +341,179 @@ fn abandoning_the_last_receiver_after_dispatch_still_pops_its_group() {
     drop(fb);
     assert!(group[1].reply.is_closed() && b.has_sent());
     assert!(ready(send(MultiplexedConnection::default(), group)));
-    assert_eq!(ready(fa), Ok(vec![1]));
+    assert_eq!(ready(fa), Ok(vec![Value::Tag(1)]));
     assert!(a.has_sent());
+}
+
+// These polls enter the extracted ConnectionLike impl and Batches::ask.
+// Inspect exactly what was queued before passing it to the real gather.
+fn enqueue_single<'a>(
+    conn: &'a mut BatchedConnection,
+    cmd: &'a Cmd,
+    due: u8,
+) -> (Waiting, RedisFuture<'a, Value>) {
+    conn.send_before(Instant(due));
+    let slot = batches(conn).commands.slot.clone();
+    let mut answer = conn.req_packed_command(cmd);
+    assert!(ready(poll_once(answer.as_mut())).is_pending());
+    let w = slot.take().unwrap();
+    assert_eq!(w.deadline, Some(Instant(due)), "single adapter deadline");
+    assert!(matches!(&w.work, Work::One(got) if got == cmd));
+    (w, answer)
+}
+
+fn enqueue_pipeline<'a>(
+    conn: &'a mut BatchedConnection,
+    input: &'a Pipeline,
+    offset: usize,
+    count: usize,
+    due: u8,
+) -> (Waiting, RedisFuture<'a, Vec<Value>>) {
+    conn.send_before(Instant(due));
+    let slot = batches(conn).commands.slot.clone();
+    let mut answer = conn.req_packed_commands(input, offset, count);
+    assert!(ready(poll_once(answer.as_mut())).is_pending());
+    let w = slot.take().unwrap();
+    assert_eq!(w.deadline, Some(Instant(due)), "pipeline adapter deadline");
+    let Work::Pipeline {
+        pipeline,
+        offset: start,
+        count: len,
+    } = &w.work
+    else {
+        panic!("adapter lost the pipeline")
+    };
+    assert_eq!(pipeline, input, "pipeline adapter commands");
+    assert_eq!(*start, offset, "pipeline adapter offset");
+    assert_eq!(*len, count, "pipeline adapter count");
+    (w, answer)
+}
+
+fn check_boundary(
+    input: Pipeline,
+    offset: usize,
+    count: usize,
+    expected_call: Call,
+    wire: [Value; 4],
+    expected: Vec<Value>,
+) {
+    use Value::Tag;
+    CLOCK.set(1);
+    let [mut a, mut b, mut c, mut p, mut sentinel] =
+        std::array::from_fn(|_| connection(&Arc::default()));
+    assert_eq!(p.get_db(), 7);
+    let (wa, fa) = enqueue_single(&mut a, &Cmd(11, 0), 2);
+    let (wb, fb) = enqueue_single(&mut b, &Cmd(12, 0), 3);
+    let (wc, fc) = enqueue_single(&mut c, &Cmd(13, 0), 4);
+    let (wp, mut fp) = enqueue_pipeline(&mut p, &input, offset, count, 5);
+    let (ws, mut fs) = enqueue_single(&mut sentinel, &Cmd(99, 0), 6);
+    let stream: Stream = Rc::new(Cell::new(
+        [Tag(101), Tag(102), Tag(103)]
+            .into_iter()
+            .chain(wire)
+            .chain([Tag(250)])
+            .collect(),
+    ));
+    let mux = MultiplexedConnection {
+        stream: Some(stream.clone()),
+        ..Default::default()
+    };
+    let mut q = queue(vec![wb, wc, wp, ws]);
+    let mut left = None;
+    let singles = gather(wa, &mut left, &mut q);
+    assert_eq!(singles.iter().map(tag).collect::<Vec<_>>(), [11, 12, 13]);
+    assert_eq!(
+        left.as_ref().unwrap().ticket.0.load(Ordering::Acquire),
+        Ticket::WAITING
+    );
+
+    // Cancel B only after A, B and C have all been claimed.
+    drop(fb);
+    assert!(b.has_sent() && singles[1].reply.is_closed());
+    assert!(ready(send(mux.clone(), singles)));
+    assert_eq!(
+        mux.accepted.take(),
+        Some((1, Call::Group(vec![11, 12, 13], 0, 3)))
+    );
+    assert_eq!(ready(fa), Ok(Tag(101)), "middle cancellation shifted A");
+    assert_eq!(ready(fc), Ok(Tag(103)), "middle cancellation shifted C");
+    assert!(a.has_sent() && c.has_sent());
+    assert!(ready(poll_once(fp.as_mut())).is_pending());
+    assert!(ready(poll_once(fs.as_mut())).is_pending());
+
+    let first = ready(next(&mut left, &mut q)).unwrap();
+    let batch = gather(first, &mut left, &mut q);
+    assert_eq!(batch.len(), 1);
+    let kept = ready(send(mux.clone(), batch));
+    assert_eq!(
+        mux.accepted.take(),
+        Some((1, expected_call)),
+        "request pipeline range"
+    );
+    assert_eq!(ready(fp), Ok(expected), "pipeline result");
+    assert!(kept);
+    assert!(p.has_sent());
+    assert!(ready(poll_once(fs.as_mut())).is_pending());
+
+    let last = ready(next(&mut left, &mut q)).unwrap();
+    let batch = gather(last, &mut left, &mut q);
+    assert_eq!(batch.len(), 1);
+    assert!(ready(send(mux.clone(), batch)));
+    assert_eq!(mux.accepted.take(), Some((1, Call::Single(99))));
+    assert_eq!(ready(fs), Ok(Tag(250)), "sentinel result");
+    assert!(sentinel.has_sent());
+    assert!(stream.take().is_empty());
+    assert!(ready(next(&mut left, &mut q)).is_none());
+}
+
+#[test]
+fn atomic_adapter_returns_one_exec_then_the_sentinel() {
+    use Value::{Exec, MultiOk, Queued};
+    check_boundary(
+        Pipeline {
+            cmds: vec![Cmd(21, 0), Cmd(22, 0)],
+            atomic: true,
+        },
+        3,
+        1,
+        Call::Atomic(vec![21, 22], 3, 1),
+        [MultiOk, Queued, Queued, Exec([201, 202])],
+        vec![Exec([201, 202])],
+    );
+}
+
+#[test]
+fn ordinary_adapter_returns_four_values_then_the_sentinel() {
+    use Value::Tag;
+    check_boundary(
+        Pipeline {
+            cmds: [31, 32, 33, 34].map(|id| Cmd(id, 0)).into(),
+            atomic: false,
+        },
+        0,
+        4,
+        Call::Group(vec![31, 32, 33, 34], 0, 4),
+        [Tag(211), Tag(212), Tag(213), Tag(214)],
+        vec![Tag(211), Tag(212), Tag(213), Tag(214)],
+    );
+}
+
+#[test]
+fn both_adapter_deadlines_refuse_at_the_sample() {
+    CLOCK.set(1);
+    let mut a = connection(&Arc::default());
+    let mut p = connection(&Arc::default());
+    let input = Pipeline {
+        cmds: vec![Cmd(21, 0), Cmd(22, 0)],
+        atomic: true,
+    };
+    let (wa, fa) = enqueue_single(&mut a, &Cmd(11, 0), 1);
+    let (wp, fp) = enqueue_pipeline(&mut p, &input, 3, 1, 1);
+    let mut left = None;
+    let mut q = queue(vec![wp]);
+    assert!(gather(wa, &mut left, &mut q).is_empty());
+    assert!(ready(next(&mut left, &mut q)).is_none());
+    assert_eq!(ready(fa), Err(RedisError::Timeout));
+    assert_eq!(ready(fp), Err(RedisError::Timeout));
+    assert!(!a.has_sent() && !p.has_sent());
 }

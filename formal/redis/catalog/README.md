@@ -3,9 +3,14 @@
 [AU-CATALOG-PROOF-01](../../../docs/tasks.md#switchyard-connection-and-adapter-checks)
 covers the `Carrier::Batches` path in
 [batch.rs](../../../crates/tunnel-catalog/src/redis/batch.rs)
-at `d7223d51e97c7a339e48133238dc8ccabb2412cc`. Dispatch below means winning
-the `SENT` ticket and selecting work for a batch. A lost answer after
-that point is ambiguous for an outcome-sensitive write.
+at `d7223d51e97c7a339e48133238dc8ccabb2412cc` (unchanged at `b4375418`).
+The separate `356dab1429b0587a0c7efb08dc681a870ade3ca8` snapshot checks
+reply counts before delivery. Both inputs are pinned by whole-file digest.
+The [current evidence](#local-evidence) is limited to source, validator and
+isolated Rust checks. The expanded Kani and Lean rerun is pending.
+
+Dispatch means winning the `SENT` ticket and selecting work for a batch.
+A lost answer after that point is ambiguous for an outcome-sensitive write.
 
 ## Enforceable properties
 
@@ -13,6 +18,7 @@ that point is ambiguous for an outcome-sensitive write.
 | --- | --- |
 | [Ticket](../../../crates/tunnel-catalog/src/redis/batch.rs#L70) | At most one strong compare-exchange from `WAITING` wins per ticket. Only `SENT` and `GIVEN_UP` compete. Neither can be overwritten. Any number of subsequent attempts adds zero dispatches. |
 | [Caller](../../../crates/tunnel-catalog/src/redis/batch.rs#L190) | `has_sent()` tries to give up. A false result precludes any subsequent dispatch on that ticket. A true result means the driver won. The later acquire load after a failed compare-exchange sees a terminal word. |
+| [Adapter](../../../crates/tunnel-catalog/src/redis/batch.rs#L257) | Both request methods pass the handle deadline to `ask`. They clone the command or pipeline. The pipeline keeps its offset and count. A successful single returns the last value of its own group. |
 | [Selection](../../../crates/tunnel-catalog/src/redis/batch.rs#L386) | A receiver observed closed or an item sampled at or after its deadline skips the driver's claim. A previously cancelled ticket also fails. The item is removed and a timeout is attempted. Skipping the claim alone leaves a fresh word waiting. |
 | [FIFO](../../../crates/tunnel-catalog/src/redis/batch.rs#L373) | In receive order, the selected prefix followed by the eligible portion of the unprocessed suffix equals the eligible input. A nonfitting head is deferred **before** its eligibility check, then reconsidered first. Pipelines stand alone. Rejection consumes no command capacity. The cap is 64 items, and the 16 KiB test uses estimated sizes. A large first single can go alone. |
 | [Replies](../../../crates/tunnel-catalog/src/redis/batch.rs#L426) | For ordered, exact-sized successful results, accepted single `i` owns `[i, i+1)` within its call, starting at zero. A lone pipeline forwards its own `offset` and `count` and owns the entire returned group for `[offset, offset+count)`. Splitting work and senders keeps their order. Reversing the senders and popping answers preserves the pairing. A failed send still consumes that sender's group. |
@@ -49,23 +55,50 @@ These schedules describe the wrapper with a synthetic clock and sink.
    Cross-batch sink FIFO requires ordered reservation on first poll or
    equivalent serialization. No acceptance, progress or completion time
    follows from the poll or ticket alone.
-3. **A short success would shift replies.** In
-   `short_success_would_align_the_remaining_answer_to_the_right` the senders
-   are A and B. Supply just A's group as a successful result. B receives
-   A's group and A gets `closed()`. The loop returns true. This deliberately
-   violates the successful-result premise. Whether such a result can arise
-   in a real client remains unproved. The wrapper also trusts the length of
-   a lone pipeline's vector.
+3. **A malformed success distinguishes the snapshots.** In
+   `malformed_groups_at_delivery` the senders are A and B. At `d7223d51`,
+   supplying just A's group gives it to B and reports `closed()` to A.
+   Supplying A, B, C gives B to A and C to B. Both schedules return true.
+   At `356dab14`, both senders get a parse error and delivery returns false
+   in either case. In `malformed_pipeline_at_request`, return zero or two
+   values for a one-value EXEC. The original forwards the vector unchanged.
+   The second snapshot rejects either length. These are injected contract
+   violations. No real-client short success has been demonstrated.
 4. **Receiver loss alone has no atomic cutoff.** The receiver can disappear
    between `is_closed` and the driver CAS. If the caller wins the CAS first,
    the driver loses. If the driver wins, dropping the wait or losing the
    answer cannot restore a definite unsent outcome. The two timeout
    outcomes are exercised in `the_same_timeout_has_different_ticket_outcomes`.
+5. **Only accepted work counts toward 64.** Repeatedly replenish the queue
+   with expired followers as the driver removes them. The finite-queue
+   progress theorem gives no bound on that synchronous turn.
 
 The tests use synthetic data only. These observations make no claim about
 redis-rs internals. The stronger guarantees of a hard wall-clock handoff
-cutoff, transport acceptance order and rejection of malformed successful
-reply counts remain open.
+cutoff, transport acceptance order and fairness under replenishment remain open.
+
+## Adapter schedules
+
+Both [boundary tests](rust/tests.rs) enter the actual `ConnectionLike`
+implementation on five independent handles. The tests poll each caller,
+inspect its queued command, deadline and range, then supply the queue in
+order. A, B and C are claimed together. B drops its future **after** the
+claim. Its ticket still says sent. P is the deferred pipeline and S is a
+sentinel. Neither can complete with the first group.
+
+| Synthetic sink call | Top-level replies | Expected adapter result |
+| --- | --- | --- |
+| Singles 11, 12, 13 | 101, 102, 103 | A gets 101 and C gets 103. The failed delivery to B consumes 102. |
+| P, two-command transaction `(3, 1)` | MULTI OK, QUEUED, QUEUED, EXEC([201, 202]) | One nested EXEC value in one group |
+| P, four ordinary commands `(0, 4)` | 211, 212, 213, 214 | All four values in that order in one group |
+| S, single 99 | 250 | S gets 250 and the stream is empty |
+
+Each test uses one of the two P rows. The scripted stream is shared across
+calls, with tags independent of the submitted commands. The tests compare
+the recorded call, exact vector contents, sentinel and exhaustion separately.
+At deadline equality both request methods return a timeout and
+neither ticket reports sent. The call shapes are test inputs. No pipeline
+builder, RESP decoder or server is part of the fixture.
 
 ## Proof correspondence
 
@@ -73,22 +106,29 @@ reply counts remain open.
 extracting anything. Missing or ambiguous source boundaries fail the run.
 The temporary dependency-free crate has its own workspace and lockfile.
 `Ticket` uses standard atomics. `Ticket`, `Work`, `Work::size`, `send_before`,
-`has_sent`, `next`, `gather`, `poll_once` and `request` use the pinned Rust
-bodies. The deterministic tests also import `Batches::ask`. For `send`,
-the runner takes the original `unzip` and `match results` blocks, makes the
-latter generic over a reply group, and directly awaits `request` in place
-of the external silence race. The error classification stub only recognizes
-the fixture's closed error.
+`has_sent`, `Batches::ask`, the entire `impl ConnectionLike`, `next`, `gather`,
+`poll_once` and `request` use the pinned Rust bodies. The synthetic trait
+and boxed future have single-threaded signatures. The tests retain the
+`unzip` in `send` and directly await `request` in place of the silence race.
+At `d7223d51` the runner makes the original `match results` block generic
+over one group's type. At `356dab14` it extracts the production `distribute`
+and `exact_count` functions verbatim. The fixture treats closed and parse
+errors as lane loss. It does not model the full lane policy.
 
 The [fixtures](rust/fixture.rs) supply single-argument length tags, byte
 ticks, a FIFO input, observable reply slots, an uninhabited alternate carrier
 and an identity `unconstrained` wrapper. [Manual polls](rust/runtime.rs)
-use a one-slot mailbox and an explicitly pausable sink. Kani uses a two-item
-input behind the first item, opaque pipeline contents for direct forwarding,
-and at most two command tags for a generated pipeline. The three
+use a one-slot mailbox and an explicitly pausable sink. The adapter harnesses
+use a successful reservation and a permanently pending answer. They check
+the first poll, shared ticket and queued fields. The request harnesses use
+an independent expected sink call and symbolic answers. Only the executable
+Rust tests compose the adapter, selection, request, delivery and sentinel.
+The bounded queue holds two items behind the first. The three
 [FIFO checks](rust/fifo.rs) instantiate the same `next` and `gather` with
 inline atomic tickets and always-open recipients. The other selection checks
 and Rust regressions keep `Waiting` and real `Arc<Ticket>` sharing.
+
+The pending inventory has 15 harnesses, 43 cover sites and 20 mutations.
 
 | Kani harness | Domain | Unwind | Covers |
 | --- | --- | ---: | ---: |
@@ -96,13 +136,17 @@ and Rust regressions keep `Waiting` and real `Arc<Ticket>` sharing.
 | `reset` | Prior sent or waiting, arbitrary new deadline | 4 | 2 |
 | `admission` | Open/closed, cancellation, optional byte deadline at tick 1 | 3 | 6 |
 | `follower` | Accepted single then independently cancelled or timed single | 3 | 3 |
-| `fifo::boundary` | A, deferred pipeline with arbitrary `usize` offset and count, B | 2 | 2 |
-| `fifo::live_pipeline` | Pipeline due after tick 1, then B | 2 | 2 |
-| `fifo::refused_pipeline` | Pipeline due at 0 or 1, then B | 2 | 2 |
+| `fifo::boundary` | A, deferred pipeline with arbitrary `usize` offset and count, B. Includes both real shapes. | 2 | 3 |
+| `fifo::live_pipeline` | Transaction due after tick 1, then B | 2 | 2 |
+| `fifo::refused_pipeline` | Ordinary pipeline due at 0 or 1, timeout observed, then B | 2 | 2 |
 | `first_poll` | Immediate answer or pending on first poll | 3 | 2 |
-| `coalesced` | Two single-command tags with two ordered answers | 4 | 2 |
-| `pipeline_range` | Arbitrary forwarded offset, count two, two symbolic values | 4 | 2 |
+| `adapter_single` | Command tag and optional byte deadline through the first poll | 4 | 3 |
+| `adapter_pipeline` | Transaction or ordinary, commands, range and optional byte deadline | 5 | 4 |
+| `coalesced` | Two single-command tags with two ordered answers | 5 | 2 |
+| `atomic_pipeline` | Two commands, `(3, 1)`, one EXEC with two symbolic members | 5 | 2 |
+| `ordinary_pipeline` | Four commands, `(0, 4)`, four symbolic values | 6 | 2 |
 | `reply_pair` | Two symbolic groups, independent receiver loss | 4 | 4 |
+| `reply_three` | Three symbolic groups, live ends and optional loss of the middle receiver | 5 | 2 |
 
 [Ticket](lean/CatalogTicket.lean) counts actual dispatch effects across
 arbitrary finite lists of linearized events. [Batch](lean/CatalogBatch.lean)
@@ -111,6 +155,9 @@ the observations made when it is finally considered. Deferred work uses
 the later sample. [Replies](lean/CatalogReplies.lean) compares the reverse
 pop loop with an independent forward assignment, for any set of live
 receiver IDs. Assume distinct logical IDs and one queue entry per submission.
+The general theorem includes both ranges. It does not prove nested EXEC
+contents, adapter forwarding or count rejection. The `shortSuccess` witness
+describes the unguarded pop loop.
 The [comparison](Comparison.lean.in) checks actual Rust gather boundaries,
 including empty rounds, against Lean for all 216 length-three queues over
 six choices per entry. The choices are a small single, an empty pipeline,
@@ -126,14 +173,33 @@ exclude concurrent memory-model verification, Tokio scheduling, queue
 fairness and wakeups, encoding, transport, silence and reconnect behavior,
 Redis execution, replay above this wrapper and application side effects.
 
+## Report checks
+
+[reports.py](reports.py) wraps the private copy of the pinned reader in
+memory. A positive result requires zero unreachable checks, including
+helper and closure assertions, and every distinct cover. Both modes check
+warnings, proof and unwind settings, unsupported-operation guards, unresolved
+statuses, IDs, counts and the run summary. A successful unsupported-operation
+guard alone cannot establish a proof. The audit also checks the expected
+names, cover sites, mutation anchors and assertion diagnostics in source.
+
+Each catalog control must produce exactly one matching assertion or panic,
+with the expected class, ID suffix, status and complete diagnostic. A second
+failure, including an unwind, invalidates the control. Later assertions and
+covers cut off by a negative run earn no credit. The synthetic reports include
+the unreachable sink helper and mixed failure from the first review. They
+check the validator independently of the solver. The earlier run used the
+original reader and has not been reclassified.
+
 ## Reproduce
 
-Use a fresh shell at the checkout root with Python 3, rustup, curl, shasum,
-tar and zstd. The installer requires 11 GiB free, leaving 6 GiB for other
-work. The only downloads are the pinned public tools. Fetch the three
-scripts from the local Git object, independent of the sibling's current
-files. The new private directory under ignored `work/` holds all toolchains,
-the one Cargo target, staged source and reports.
+### Static audit and isolated Rust
+
+Use a fresh shell at the checkout root. Materialize the pinned reader
+from local Git. The source and synthetic report audit needs only Python 3
+and the local objects. The default reads the checkout and refuses unknown
+file bytes. `--source 356dab14` reads only the second pinned file via
+`git show`. This never checks out a branch.
 
 ```sh
 set -eu
@@ -141,8 +207,36 @@ umask 077
 mkdir -p work
 work=$(mktemp -d "$PWD/work/catalog.XXXXXXXX")
 pin=541dd60d651e31a79238f4a0b97217e0e3cbc25f
-for file in install.sh verify-kani.py verify-lean.py; do
-    git -C ../switchyard-formal show "$pin:formal/redis/$file" > "$work/$file"
+git show "${pin}:formal/redis/verify-kani.py" > "$work/verify-kani.py"
+verify=formal/redis/catalog/verify.py
+python3 -I -B "$verify" "$work" --only audit
+python3 -I -B "$verify" "$work" --only audit --source 356dab14
+```
+
+With Rust 1.100.1, rustfmt and Clippy already installed, put their actual
+binary directory first for this shell. The verifier uses an isolated Cargo
+home, offline lockfile, one job and one target under `$work`. The following
+checks require no solver setup. Each negative test must fail on its
+designated assertion. The original snippet is restored after the controls.
+
+```sh
+export PATH="$(dirname "$(rustup which --toolchain 1.100.1 rustc)"):$PATH"
+export CARGO_HOME="$work/tools/cargo"
+export TMPDIR="$work" CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR="$work/target"
+python3 -I -B "$verify" "$work" --only rust --negative
+python3 -I -B "$verify" "$work" --only rust --negative --source 356dab14
+```
+
+### Combined verification after a solver slot is reserved
+
+First reconcile the reviewed `batch.rs` digest with the integration target.
+Use the static setup in a fresh shell, then the commands below. They require
+rustup, curl, shasum, tar and zstd. The installer requires 11 GiB free,
+leaving 6 GiB for other work. Keep this installation private.
+
+```sh
+for file in install.sh verify-lean.py; do
+    git show "${pin}:formal/redis/$file" > "$work/$file"
 done
 printf '%s  %s\n' bcc5ce27e3ac0ea388335430fb42169f86d33a1815f2d616dc58b815b2a44e92 \
     "$work/install.sh" | shasum -a 256 -c -
@@ -152,13 +246,13 @@ export RUSTUP_HOME="$work/tools/rustup" CARGO_HOME="$work/tools/cargo"
 export RUSTUP_TOOLCHAIN=1.100.1 CARGO_TARGET_DIR="$work/target"
 rustup toolchain install 1.100.1 --profile minimal --no-self-update \
     --component rustfmt --component clippy
-python3 -I -B formal/redis/catalog/verify.py "$work" --negative
+python3 -I -B "$verify" "$work" --negative
 ```
 
 Run `--only rust` for Rust checks alone, `--only lean` for the three static
 modules, or `--only compare --negative` for both and the generated theorem.
-For a short Kani subset use `--only kani --harness ticket --harness admission
---negative`. Use one invocation at a time.
+For a short Kani subset use `--only kani --harness adapter_pipeline
+--harness atomic_pipeline --negative`. Use one invocation at a time.
 
 The runner verifies both helper scripts by digest. It reuses the pinned
 item extractor, Kani JSON validator and Lean proof auditor. Kani has one
@@ -170,13 +264,17 @@ With `--negative`, expect Kani to print `FAILED` for each deliberate change.
 Only the named counterexample in a complete run counts. Lean must fail on
 the specified proof diagnostic. The originals stay untouched.
 
-After all processes have finished, clean the dedicated target and this
-run's directory in the same shell.
+### Cleanup
+
+After all processes have finished, clean only this run's dedicated target
+and directory in the same shell.
 
 ```sh
-test "$CARGO_TARGET_DIR" = "$work/target"
-cargo clean --locked --offline --target-dir "$CARGO_TARGET_DIR"
-test ! -e "$CARGO_TARGET_DIR"
+if test -d "$work/target"; then
+    test "$CARGO_TARGET_DIR" = "$work/target"
+    cargo clean --locked --offline --target-dir "$CARGO_TARGET_DIR"
+    test ! -e "$CARGO_TARGET_DIR"
+fi
 unset TMPDIR CARGO_TARGET_DIR RUSTUP_HOME RUSTUP_TOOLCHAIN CARGO_HOME
 rm -r -- "$work"
 ```
@@ -193,6 +291,17 @@ cases with shared tickets. No workspace build, live Redis, hosted CI or
 deployment is part of this check.
 
 ## Local evidence
+
+### Review follow-up
+
+The expanded Kani inventory and combined Lean comparison await a reserved
+solver slot and a final source check. A counted cover site does not imply
+the solver reached it. The negative Rust controls exercise both adapter
+deadlines, adapter and sink offsets and counts, lost EXEC, reordered
+ordinary values, skipped middle answer and missing sentinel. The second
+snapshot adds removal of each count check.
+
+### Historical combined run
 
 At `2026-12-28T12:37:49+10:00` on macOS 27.0 arm64 the complete command
 `python3 -I -B formal/redis/catalog/verify.py "$work" --negative` passed

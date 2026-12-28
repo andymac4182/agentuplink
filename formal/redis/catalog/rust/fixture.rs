@@ -14,15 +14,43 @@ use std::{
 enum RedisError {
     Timeout,
     Closed,
+    Parse,
 }
 
-type Value = u8;
+impl From<(redis::ErrorKind, &str)> for RedisError {
+    fn from((redis::ErrorKind::Parse, _): (redis::ErrorKind, &str)) -> Self {
+        Self::Parse
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Value {
+    Tag(u8),
+    #[cfg(test)]
+    MultiOk,
+    #[cfg(test)]
+    Queued,
+    // One top-level value containing the two transaction answers.
+    Exec([u8; 2]),
+}
 type RedisResult<T> = Result<T, RedisError>;
+// Only the interface used by the extracted impl. This fixture is single-threaded.
+type RedisFuture<'a, T> = Pin<Box<dyn Future<Output = RedisResult<T>> + 'a>>;
+trait ConnectionLike {
+    fn req_packed_command<'a>(&'a mut self, command: &'a Cmd) -> RedisFuture<'a, Value>;
+    fn req_packed_commands<'a>(
+        &'a mut self,
+        pipeline: &'a Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> RedisFuture<'a, Vec<Value>>;
+    fn get_db(&self) -> i64;
+}
 fn redis_timeout() -> RedisError {
     RedisError::Timeout
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Instant(u8);
 
 impl Instant {
@@ -42,6 +70,10 @@ impl Instant {
 }
 
 mod redis {
+    #[allow(dead_code)]
+    pub enum ErrorKind {
+        Parse,
+    }
     pub struct Bytes(pub usize);
     impl Bytes {
         pub fn len(self) -> usize {
@@ -55,7 +87,7 @@ mod redis {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Cmd(u8, usize);
 impl Cmd {
     fn args_iter(&self) -> impl Iterator<Item = redis::Arg> {
@@ -64,8 +96,10 @@ impl Cmd {
 }
 
 #[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Pipeline {
     cmds: Vec<Cmd>,
+    atomic: bool,
 }
 
 mod mpsc {
@@ -105,6 +139,19 @@ mod oneshot {
         (sender, answer)
     }
 
+    // In the bounded adapter checks observe the first poll and the enqueued
+    // Waiting. A later answer is exercised by the deterministic tests.
+    #[cfg(kani)]
+    pub fn channel<T>() -> (Sender<T>, impl Future<Output = Result<T, ()>>) {
+        (
+            Sender {
+                closed: false,
+                slot: None,
+            },
+            std::future::pending(),
+        )
+    }
+
     pub struct Sender<T> {
         pub closed: bool,
         #[cfg(test)]
@@ -136,8 +183,47 @@ mod oneshot {
     }
 }
 
+#[derive(Default)]
+struct Mailbox {
+    #[cfg(test)]
+    blocked: bool,
+    #[cfg(kani)]
+    slot: Cell<Option<Waiting>>,
+    #[cfg(test)]
+    slot: Rc<Cell<Option<Waiting>>>,
+}
+impl Mailbox {
+    async fn reserve(&self) -> Result<&Self, ()> {
+        #[cfg(test)]
+        if self.blocked {
+            std::future::pending().await
+        }
+        Ok(self)
+    }
+    fn send(&self, w: Waiting) {
+        assert!(self.slot.replace(Some(w)).is_none());
+    }
+}
+
+// The mailbox cannot close and has no silence interval. The adapter
+// checks require a pending caller and a queued item after the poll.
+struct Silence;
+impl Silence {
+    fn borrow(&self) -> &Option<Instant> {
+        &None
+    }
+}
+impl Instant {
+    fn elapsed(&self) -> u8 {
+        Instant::now().0.saturating_sub(self.0)
+    }
+}
+const HANDOVER: u8 = 0;
+const REDIS_OPERATION_TIMEOUT: u8 = 1;
+
 struct BatchedConnection {
     carrier: Carrier,
+    database: i64,
     deadline: Option<Instant>,
 }
 enum Carrier {
@@ -153,11 +239,20 @@ impl Never {
     fn forget(&self) {
         match *self {}
     }
+    async fn command(&mut self, _: &Cmd, _: Option<Instant>) -> RedisResult<Vec<Value>> {
+        match *self {}
+    }
+    async fn pipeline(
+        &mut self,
+        _: &Pipeline,
+        _: usize,
+        _: Option<Instant>,
+    ) -> RedisResult<Vec<Value>> {
+        match *self {}
+    }
 }
 struct Batches {
-    #[cfg(test)]
     commands: Mailbox,
-    #[cfg(test)]
     silent: Silence,
     ticket: Arc<Ticket>,
 }
@@ -165,12 +260,11 @@ struct Batches {
 fn connection(ticket: &Arc<Ticket>) -> BatchedConnection {
     BatchedConnection {
         carrier: Carrier::Batches(Batches {
-            #[cfg(test)]
             commands: Mailbox::default(),
-            #[cfg(test)]
             silent: Silence,
             ticket: Arc::clone(ticket),
         }),
+        database: 7,
         deadline: None,
     }
 }
@@ -216,20 +310,21 @@ fn tag(w: &Waiting) -> u8 {
 
 fn ready<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
-    match future
+    let result = match future
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))
     {
-        Poll::Ready(v) => v,
-        Poll::Pending => panic!("fixture expected an immediately ready future"),
-    }
+        Poll::Ready(v) => Some(v),
+        Poll::Pending => None,
+    };
+    result.expect("fixture expected an immediately ready future")
 }
 
 fn closed() -> RedisError {
     RedisError::Closed
 }
 fn lane_lost(error: &RedisError) -> bool {
-    *error == RedisError::Closed
+    matches!(error, RedisError::Closed | RedisError::Parse)
 }
 
 mod tokio {
@@ -245,6 +340,7 @@ impl Pipeline {
     fn with_capacity(n: usize) -> Self {
         Self {
             cmds: Vec::with_capacity(n),
+            atomic: false,
         }
     }
     fn add_command(&mut self, cmd: Cmd) {
@@ -255,20 +351,41 @@ impl Pipeline {
     }
 }
 
-// Opaque for an incoming pipeline. Record up to two tags when the wrapper
-// builds a new one. Exceeding the proof fixture's capacity fails the check.
+// The request checks use fixed command tags. The coalescing branch builds a
+// fresh pipeline of two. No loop is needed to construct incoming pipelines.
 #[cfg(kani)]
+#[derive(Clone, PartialEq, Eq)]
 struct Pipeline {
-    cmds: [u8; 2],
+    cmds: [u8; 4],
     len: usize,
+    atomic: bool,
+    // Compare the requested capacity in the coalescing check only.
+    capacity: usize,
 }
 #[cfg(kani)]
 impl Pipeline {
-    fn with_capacity(n: usize) -> Self {
-        assert!(n <= 2);
+    fn atomic() -> Self {
         Self {
-            cmds: [0, 0],
+            cmds: [21, 22, 0, 0],
+            len: 2,
+            atomic: true,
+            capacity: 2,
+        }
+    }
+    fn ordinary() -> Self {
+        Self {
+            cmds: [31, 32, 33, 34],
+            len: 4,
+            atomic: false,
+            capacity: 4,
+        }
+    }
+    fn with_capacity(n: usize) -> Self {
+        Self {
+            cmds: [0; 4],
             len: 0,
+            atomic: false,
+            capacity: n,
         }
     }
     fn add_command(&mut self, cmd: Cmd) {
@@ -280,15 +397,19 @@ impl Pipeline {
     }
 }
 
-// Expect either the given pipeline offset, or two coalesced singles at
-// offset zero. The two returned tags stand for the entire successful result.
+// The expected call and its answers are supplied separately by the harness.
+// Check the actual arguments even if the resulting values would look right.
 #[cfg(kani)]
-struct MultiplexedConnection(Option<usize>, u8, u8);
-
+struct MultiplexedConnection {
+    expected: Pipeline,
+    offset: usize,
+    count: usize,
+    answers: Vec<Value>,
+}
 #[cfg(kani)]
 impl MultiplexedConnection {
     async fn send_packed_command(&mut self, _: &Cmd) -> RedisResult<Value> {
-        panic!("unexpected singleton")
+        Err(closed())
     }
 
     async fn send_packed_commands(
@@ -297,17 +418,9 @@ impl MultiplexedConnection {
         offset: usize,
         count: usize,
     ) -> RedisResult<Vec<Value>> {
-        assert!(
-            offset == self.0.unwrap_or(0) && count == 2,
-            "changed pipeline range"
-        );
-        if self.0.is_none() {
-            assert!(pipeline.len() == 2);
-            assert!(
-                pipeline.cmds[0] == self.1 && pipeline.cmds[1] == self.2,
-                "changed FIFO order"
-            );
-        }
-        Ok(vec![self.1, self.2])
+        assert!(offset == self.offset, "request pipeline offset");
+        assert!(count == self.count, "request pipeline count");
+        assert!(*pipeline == self.expected, "request command order");
+        Ok(std::mem::take(&mut self.answers))
     }
 }

@@ -5,45 +5,16 @@ thread_local! {
     static ADVANCE: Cell<bool> = const { Cell::new(false) };
 }
 
-#[derive(Default)]
-struct Mailbox {
-    blocked: bool,
-    slot: Rc<Cell<Option<Waiting>>>,
-}
-impl Mailbox {
-    async fn reserve(&self) -> Result<&Self, ()> {
-        if self.blocked {
-            std::future::pending().await
-        } else {
-            Ok(self)
-        }
-    }
-    fn send(&self, w: Waiting) {
-        assert!(self.slot.replace(Some(w)).is_none());
-    }
-}
-
-// The reservation never returns Err. A fixture reaching the silence path
-// would be invalid.
-struct Silence;
-impl Silence {
-    fn borrow(&self) -> &Option<Instant> {
-        unreachable!("closed mailbox")
-    }
-}
-impl Instant {
-    fn elapsed(&self) -> u8 {
-        unreachable!("silence check")
-    }
-}
-const HANDOVER: u8 = 0;
-const REDIS_OPERATION_TIMEOUT: u8 = 1;
-
 #[derive(Debug, PartialEq, Eq)]
 enum Call {
     Single(u8),
     Group(Vec<u8>, usize, usize),
+    Atomic(Vec<u8>, usize, usize),
 }
+
+// A shared stream of scripted top-level answers. No request arguments or
+// command tags are used to create them. A later call sees any leftovers.
+type Stream = Rc<Cell<std::collections::VecDeque<Value>>>;
 
 #[derive(Clone, Default)]
 struct MultiplexedConnection {
@@ -51,9 +22,22 @@ struct MultiplexedConnection {
     // by this synthetic sink, distinct from dispatch or the first poll.
     accepted: Rc<Cell<Option<(u8, Call)>>>,
     pause: Rc<Cell<bool>>,
+    stream: Option<Stream>,
+    // Inject an invalid successful return independently of the request.
+    malformed: Option<Vec<Value>>,
 }
 
 impl MultiplexedConnection {
+    fn read(stream: &Stream, offset: usize, count: usize) -> Vec<Value> {
+        let mut unread = stream.take();
+        for _ in 0..offset {
+            unread.pop_front().expect("missing skipped answer");
+        }
+        let values = unread.drain(..count).collect();
+        stream.set(unread);
+        values
+    }
+
     async fn record(&mut self, call: Call) {
         poll_fn(|_| {
             if self.pause.take() {
@@ -68,7 +52,10 @@ impl MultiplexedConnection {
 
     async fn send_packed_command(&mut self, cmd: &Cmd) -> RedisResult<Value> {
         self.record(Call::Single(cmd.0)).await;
-        Ok(cmd.0)
+        match &self.stream {
+            Some(stream) => Ok(Self::read(stream, 0, 1)[0]),
+            None => Ok(Value::Tag(cmd.0)),
+        }
     }
 
     async fn send_packed_commands(
@@ -78,8 +65,23 @@ impl MultiplexedConnection {
         count: usize,
     ) -> RedisResult<Vec<Value>> {
         let tags: Vec<_> = pipeline.cmds.iter().map(|cmd| cmd.0).collect();
-        let range = tags[offset..offset + count].to_vec();
-        self.record(Call::Group(tags, offset, count)).await;
-        Ok(range)
+        self.record(if pipeline.atomic {
+            Call::Atomic(tags.clone(), offset, count)
+        } else {
+            Call::Group(tags.clone(), offset, count)
+        })
+        .await;
+        if let Some(values) = self.malformed.take() {
+            return Ok(values);
+        }
+        if let Some(stream) = &self.stream {
+            return Ok(Self::read(stream, offset, count));
+        }
+        assert!(!pipeline.atomic, "transaction requires scripted replies");
+        Ok(tags[offset..offset + count]
+            .iter()
+            .copied()
+            .map(Value::Tag)
+            .collect())
     }
 }
