@@ -396,6 +396,41 @@ retries. Likewise a rejected subscription checks lane integrity without
 covering message delivery. The source-specific limitations in the TSV
 apply even when another check on the same row passes.
 
+## Offline verification at ef168563
+
+Both pinned inventories matched the historical inventories byte for
+byte. The only change of disposition was the excluded mock queue
+extension. Both sets of registered integration tests matched the
+mapping and the eleven local-only checks. The filtered runs below use
+the same code and identical seed bytes for both pins. Count them once.
+
+| Client | Crate tests passed | Contract tests passed | Registered contract tests | In-memory probe cases passed |
+| --- | ---: | ---: | ---: | ---: |
+| Transport | 35 | 81 | 211 | 78 |
+| Twin | 28 | 77 | 128 | 78 |
+
+The contract counts include the 24 parser seeds and six local-only
+checks per client. The [short commands](#repeat-the-focused-offline-checks)
+above are a subset. The broader selection also covered scripted setup,
+retained replies, parser framing, command encoding, queue limits and
+stream status guards. Both formatting checks, serial strict Clippy for
+each client and both standalone feature sets, and 16 Python tests passed.
+
+For each mapped client, intersect the named links in the TSV with
+successful test names, the complete probe families and the named
+Transport crate tests that ran. The breakdown is the same for both pins.
+
+| Client | All linked checks observed | Some observed | None observed | Mapped |
+| --- | ---: | ---: | ---: | ---: |
+| Transport | 70 | 25 | 416 | 511 |
+| Twin | 67 | 20 | 157 | 244 |
+
+Across clients, 71 of 520 source rows had every linked check observed
+for every client mapped to that row. This is a filtered observation.
+Neither full audit ran. No live Redis, ignored test, upstream executable
+or workspace build ran in this verification. Keep REDIS-RS-01 open for
+the combined fixtures and see REDIS-RS-07 for the separate timing gap.
+
 ## Local verification at 5513f5d9
 
 These historical results predate the mock queue correction and retained
