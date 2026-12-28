@@ -90,6 +90,12 @@ fn transport_interrupted() {
 
 #[kani::proof]
 #[kani::unwind(4)]
+fn transport_resume() {
+    mailbox::shutdown::resume();
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
 fn transport_gap() {
     mailbox::shutdown::gap();
 }

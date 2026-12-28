@@ -33,6 +33,11 @@ impl<T> UnboundedReceiver<T> {
             Poll::Ready(None)
         }
     }
+    // A send that already had a place in the closed FIFO completes.
+    fn publish_pending(&mut self) {
+        assert!(self.closed && self.ready.is_none() && self.pending.is_some());
+        self.ready = self.pending.take();
+    }
     // Called by the last publisher. Its formerly pending message is
     // now visible, behind any already visible message.
     fn try_recv(&mut self) -> Result<T, ()> {
@@ -81,7 +86,8 @@ impl<S> Driver<S> {
     // Begin at the step that ends the connection. Reentering the I/O
     // loop instead of resuming pending cleanup is an error.
     fn step(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Kind>> {
-        Poll::Ready(self.step_result.take().expect("repeated terminal step"))
+        assert!(self.step_result.is_some(), "repeated terminal step");
+        Poll::Ready(self.step_result.take().unwrap())
     }
 }
 
@@ -167,6 +173,74 @@ pub(crate) fn terminal() {
     assert!(matches!(room.outcome.get(), Some(Err(Kind::TimedOut))));
     kani::cover!(detached, "already expired debt gets no second reply");
     kani::cover!(!detached, "unanswered owner stays ambiguous");
+}
+
+// Resume through Future::poll while the driver is still alive. Starting
+// open exercises publication of SILENT. A prior drain already closed
+// admission but must not mask the terminal timeout for earlier owners.
+pub(crate) fn resume() {
+    let draining: bool = kani::any();
+    let mut driver = driver(Err(Kind::TimedOut));
+    let room = driver.room.clone();
+    let share = Taken::share(1, PING.len());
+    // Waiting, paused inside publication and one unrelated reservation.
+    assert!(room.taken.enter(share + share) && room.taken.enter(share));
+    driver.waiting.0 = Some(command(1, false, 2));
+    driver.mailbox.ready = Some(if draining {
+        room.close(false);
+        Mail::Drain
+    } else {
+        Mail::Sweep
+    });
+    let publisher = driver.publishers.clone();
+    driver.mailbox.pending = Some(Mail::Command(command(0, false, 2)));
+    let initial = if draining { Room::CLOSED } else { 0 };
+    assert!(room.closed.load(Ordering::Acquire) == initial);
+
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+    assert!(driver.step_result.is_none() && driver.ending == draining);
+    assert!(matches!(driver.ended, Some(Err(Kind::TimedOut))));
+    assert!(room.outcome.get().is_none() && room.notifications() == 0);
+    let admission = if draining { Room::CLOSED } else { Room::SILENT };
+    let cause = if draining {
+        Kind::Closed
+    } else {
+        Kind::TimedOut
+    };
+    assert!(
+        room.closed.load(Ordering::Acquire) == admission,
+        "timeout lost silent admission"
+    );
+    assert!(room.queue_failure() == cause);
+    assert!(receipt(1) == TIMEOUT && receipt(0) == 0);
+    // A refill measures Taken directly, without reopening admission.
+    assert!(room.taken.enter(share), "first poll lost waiting credit");
+    full(&room.taken);
+
+    driver.mailbox.publish_pending();
+    drop(publisher);
+    assert!(receipt(0) == 0 && driver.publishers.0.get().is_none());
+    full(&room.taken);
+    assert!(Pin::new(&mut driver).poll(&mut context).is_ready());
+    assert!(driver.mailbox.ready.is_none() && driver.mailbox.pending.is_none());
+    assert!(driver.publishers.0.get().is_none() && driver.step_result.is_none());
+    assert!(
+        matches!(room.outcome.get(), Some(Err(Kind::TimedOut))),
+        "resumed cleanup lost timeout"
+    );
+    assert!(room.notifications() == 1);
+    assert!(receipt(0) == if draining { CLOSED } else { TIMEOUT });
+    assert!(receipt(1) == TIMEOUT && room.taken.enter(share));
+    full(&room.taken);
+    let wakes = room.line.count();
+    drop(driver);
+    assert!(room.notifications() == 1 && room.line.count() == wakes);
+    assert!(room.closed.load(Ordering::Acquire) == admission);
+    assert!(room.queue_failure() == cause);
+    full(&room.taken);
+    kani::cover!(!draining && receipt(0) == TIMEOUT, "open timeout resumed");
+    kani::cover!(draining && receipt(0) == CLOSED, "resumed after cutoff");
 }
 
 pub(crate) fn gap() {

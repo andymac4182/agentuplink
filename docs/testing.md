@@ -23,7 +23,13 @@ in `redis-transport` and `redis-twin`. For the Transport driver at `6c128114`
 the checks include explicit parcel loss, sender removal before reuse,
 the earliest drain deadline and cleanup by the last publisher. They probe
 command and byte capacity separately after both cancellation and refused
-publication. Lean connects terminal outcomes to FIFO dispatch, matches
+publication. The [new proof inputs](../formal/redis/README.md#pending-checks-on-c5e60ea9)
+add open-admission timeout and resumed cleanup after a pending receive.
+Run `python3 -I -B formal/redis/test_verify_kani.py` to test the report
+reader alone. Results for the earlier driver predate the stricter checks
+on helper reachability and collateral failures.
+
+Lean connects terminal outcomes to FIFO dispatch, matches
 refunds to outstanding owners and ties slot reuse to the final physical
 reply. It also proves that the drain cutoff and ordered refunds survive
 a split at any point in mailbox cleanup. The mapping to Rust is manual.

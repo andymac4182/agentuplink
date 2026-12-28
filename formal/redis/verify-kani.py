@@ -36,6 +36,7 @@ PROOFS = {
             "transport_notices": 3,
             "transport_drain": 4,
             "transport_terminal": 2,
+            "transport_resume": 2,
             "transport_gap": 2,
             "transport_interrupted": 2,
         },
@@ -137,6 +138,19 @@ CONTROLS = {
     "transport_interrupted": (
         "Some(Err(kind)) => kind,", "Some(Err(_)) => Kind::Closed,",
         "interrupted cleanup lost protocol failure",
+    ),
+    "transport_resume.silent": (
+        "let cause = if silent { Self::SILENT } else { Self::CLOSED };",
+        "let _ = silent; let cause = Self::CLOSED;",
+        "timeout lost silent admission",
+    ),
+    "transport_resume.repoll": (
+        "Some(ended) => ended,", "Some(_) => ready!(self.step(context)),",
+        "repeated terminal step",
+    ),
+    "transport_resume.result": (
+        "Some(ended) => ended,", "Some(_) => Err(Kind::Closed),",
+        "resumed cleanup lost timeout",
     ),
     "transport_gap": (
         "ending: self.ending,", "ending: false,",

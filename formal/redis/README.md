@@ -147,7 +147,7 @@ or recovery across connections.
 temporary workspace in the dedicated target. It preserves `Cargo.toml`, `Cargo.lock`,
 the workspace membership and the path dependencies. In each selected private
 module it appends one child module pointing at a checked-in proof. Nineteen
-harnesses call production methods directly in the two library crates. Twenty-five
+harnesses call production methods directly in the two library crates. Twenty-six
 more check the Transport caller and driver and the Twin handoff, cache and deadlines
 with the abstractions below. The normal build has no proof feature or test
 hook. A local Cargo wrapper supplies `--locked` for Kani's own Cargo invocations.
@@ -160,7 +160,7 @@ hook. A local Cargo wrapper supplies `--locked` for Kani's own Cargo invocations
 | [Transport drain](clock.rs) | Three calls to `Room::shorten` retain the earliest deadline with one pending notice. A shorter deadline after collection wakes the driver again. The request deadline remains binding. `finish` rechecks the cutoff, publishes once and seals the result. |
 | [Transport caller](caller.rs) | The real `Shared::run` resets a previous sent marker, publishes once, refunds a refusal without signalling loss, and observes explicit parcel loss as unsent or unknown. A pending future owns its receiver until cancellation. Only a winning withdrawal with no earlier notice publishes a sweep. |
 | [Transport collection](mailbox.rs) | `Driver::collect` must detect an abandoned command even after its coalesced notification was consumed. A sweep reclaims only cancelled work. A drain notice seals the waiting queue while allowing earlier deadline notices. Later commands are rejected as unsent. The credit probes preserve an unrelated reservation. |
-| [Transport shutdown](shutdown.rs) | Driver drop closes the line and signals the head, preserving prior causes. `end` must distinguish unanswered from queued work and skip detached recipients. A pending final poll transfers FIFO rejection and outstanding credit to the last publisher. Timeout or protocol failure survives interruption. An unfinished normal cleanup reports closure. |
+| [Transport shutdown](shutdown.rs) | Driver drop closes the line and signals the head, preserving prior causes. `end` must distinguish unanswered from queued work and skip detached recipients. A timeout with open admission must publish `SILENT`. Cleanup can resume on a second ordinary poll or transfer the remaining FIFO rejection and credit to the last publisher on drop. Timeout or protocol failure survives interruption. An unfinished normal cleanup reports closure. |
 | [Transport reply debt](replies.rs) | A detached pipeline owes one or two more frames before the next live caller. `Driver::answer`, `settle`, `deliver` and `progress` must consume the debt, renew the byte budget at the group boundary, return only the next owner's result once and reject a surplus frame. A drain at equality changes the outcome without changing frame ownership. |
 | [Transport replies](kani/redis-transport/reply.rs) | `Scanner::fits`, `whole` and `renew` match widened arithmetic for two lengths, an optional request boundary and element costs of one or three bytes. `value_ends` decrements two nested array counts and reports a complete reply only on the final element of both. `Values::next` on a fixed status pair consumes only its allowed prefix of zero or one frame, even on repeated calls after exhaustion. |
 | [Twin capacity](kani/redis-twin/capacity.rs) | The harness calls `Capacity::claim` with preloaded queue, byte, slot, waiter and closure fields, including up to 65,536 items, 2³² − 1 bytes and 67,585 caller slots. The oracle checks the exact queue or slot wait reason, component limits, rollback of provisional wide credit, separate queue and permit drops and `Waiting` cleanup. Two accumulated reservations refund at once with three older slots held. A new full-size request waits for a caller slot. |
@@ -228,8 +228,16 @@ the surrounding channels, clock and observers. They do not start a runtime.
   The model supplies a single terminal result from `step`. The real poll
   method records that result across a pending receive. The inbox has one
   ready position and one possible publication gap.
-  Closing cannot skip a pending message. After the driver returns, release
-  of the last real `Arc` makes the delayed message available to `try_recv`.
+  In `transport_resume` the first ordinary poll rejects a waiter and
+  encounters a gap. Open admission must become `SILENT` and report
+  `TimedOut`. A prior drain keeps admission `CLOSED` and reports `Closed`
+  for a later command, while the earlier waiter still sees `TimedOut`.
+  The model makes the command visible before the second ordinary poll.
+  The driver must reuse the saved timeout, return exactly the remaining
+  command and byte credit, and complete once before drop. An independent
+  reservation remains charged at each refill. No publisher handoff occurs.
+  In the separate drop path, release of the last real `Arc` makes the
+  delayed message available to `try_recv`.
   The modeled publication guard uses a sequential cell, and the poll
   wrapper imposes no task budget. We assume all active publishers finish.
   Receipt tags observe a single rejection per owner. The model excludes
@@ -348,7 +356,9 @@ operation or different assertion cannot substitute for that failure.
   Others retain a sender on refusal or return, lose the explicit loss
   signal, ignore an earlier drain deadline, confirm a late answer, discard
   a protocol failure, forget the pending result or lose the FIFO cutoff
-  on handoff.
+  on handoff. The three `transport_resume` controls force `CLOSED` on
+  timeout, repeat `step` on the second poll, or substitute `Closed` for
+  the saved timeout.
 - Twin controls accept a stale hint, free an index early, cache a shared
   cell, retain a ready signal, mark the wrong index, reverse the sent-bit
   classification or leave a producer attached at expiry.
@@ -463,9 +473,30 @@ Loom suite first to populate the build cache.
 
 ## Local verification
 
-The results below predate the stricter helper and collateral diagnostic
-checks. The synthetic fixtures validate the report reader only. A new
-solver run is pending.
+### Pending checks on `c5e60ea9`
+
+The join at `6e42b35a` includes the driver at `95915fec`. Comparing the
+14 staged Rust files at the two production revisions changed only the
+call in `Driver::answer` to `self.scanner.scan(rest, owed.left)?`.
+The lease changes are outside these excerpts. With `transport_resume`,
+all 30 mutation sites matched once and restaging restored the original
+excerpts. The scanner adapters and actual parser verification are separate
+from this comparison.
+
+The [synthetic fixtures](test_verify_kani.py) exercise the report reader
+only. A private native fixture with concrete inputs exercised the two
+resumption paths and detected each of the three mutations. It supplies a
+terminal step and a delayed publication, with no executor, I/O or solver.
+To check both paths and the three mutations with the pinned verifier, use
+the reproduction environment above and run
+
+```sh
+python3 -I -B formal/redis/verify-kani.py "$work/tools" --negative \
+  --harness transport_resume
+```
+
+A new solver run is pending. The results below predate both the new
+harness and the stricter checks on helpers and collateral diagnostics.
 
 ### Driver at `6c128114`
 
@@ -489,10 +520,6 @@ mutation sites matched once and were restored after extraction.
 | Loom | Seven models passed. Both claim models passed before and after the two expected counterexamples. Formatting and strict all-targets Clippy passed for the standalone crate. | `loomFinal-20261228T021647Z-41445` |
 | Clients | 92 Transport and 138 Twin tests passed, including two Twin doctests. The two live Twin tests stayed ignored. Workspace and proof formatting, shell syntax, ShellCheck and strict all-targets Clippy for both clients passed. | `clientFinal-20261228T021627Z-40738` |
 | In-memory contract | 78 passing probes per client on paused time. | `contractFinal-20261228T021722Z-42996` |
-
-The reply harness adaptation for `39ba9f39` expects 75 Transport covers
-and 131 covers overall. Its added cover exercises a nonfinal pipeline reply
-that spends the last byte. The counts below record the earlier run.
 
 Kani verified all 44 distinct harnesses and reached all 130 coverage
 targets. Transport accounts for 26 harnesses, 74 covers and 20 mutations.
