@@ -439,8 +439,84 @@ Loom suite first to populate the build cache.
 
 ## Local verification
 
-The driver at `6c128114` changed the return sender, drain notices and
-interrupted cleanup. The earlier results below are historical.
+### Driver at `6c128114`
+
+The checked revision was `9947c02e4a897282b049003a264896a639cc9f9e`.
+The Transport and Twin client sources and the shared contract tests match
+`6c128114fd2ba0d1de3770e0c142226e1f160245` (includes `d7223d51`).
+The source tree IDs under `crates/redis-transport/src` and
+`crates/redis-twin/src` are `bb975e211433d833d101b9cf28931d5de6a9dc80` and
+`443498979dbe24cad4f247fcba7a892fa3e35630`, respectively.
+The checks ran on macOS 27.0 arm64 with project Rust 1.100.1, one build job,
+one test thread, a single target and the isolated verifier versions above.
+The client checks had a 75 s outer cap, Lean 45 s, Loom 65 s and the
+contract pair 65 s. The Lean runner allows 30 s per source file.
+A separate staging comparison matched the manifest, lockfile, original
+source bytes apart from proof imports, and 67 full excerpts. All 27
+mutation sites matched once and were restored after extraction.
+
+| Check | Local result | Run |
+| --- | --- | --- |
+| Lean | All 77 theorems passed the axiom audit. All seven mutations were rejected. | `leanFinal-20261228T021707Z-42432` |
+| Loom | Seven models passed. Both claim models passed before and after the two expected counterexamples. Formatting and strict all-targets Clippy passed for the standalone crate. | `loomFinal-20261228T021647Z-41445` |
+| Clients | 92 Transport and 138 Twin tests passed, including two Twin doctests. The two live Twin tests stayed ignored. Workspace and proof formatting, shell syntax, ShellCheck and strict all-targets Clippy for both clients passed. | `clientFinal-20261228T021627Z-40738` |
+| In-memory contract | 78 passing probes per client on paused time. | `contractFinal-20261228T021722Z-42996` |
+
+Kani verified all 44 distinct harnesses and reached all 130 coverage
+targets. Transport accounts for 26 harnesses, 74 covers and 20 mutations.
+Twin accounts for 18 harnesses, 56 covers and seven mutations.
+Each mutation failed at its specified assertion. In particular, both
+`transport_collect` and `transport_caller_refusal` rejected each of the
+`.bytes` and `.commands` mutants independently.
+
+To reproduce a row, pass one `--harness` per name to the Kani command
+above. Use `--negative` when the control count is nonzero. The two
+refusal runs repeat the same positive case, counted once in the totals.
+For `finalK16` select `--control transport_caller_refusal.bytes` and
+`--control transport_caller_refusal.commands`. For `finalK17` use
+`--control transport_caller_refusal` and `--control transport_caller_refusal.sender`.
+The two limits are the per-harness `--timeout-seconds` value and an outer
+wall cap on the whole group (GNU timeout, three-second kill grace).
+The longest time is Kani's reported verification time for a single case
+in the group, including controls, rounded to milliseconds.
+
+`finalK13-20261228T023019Z-73053` was inconclusive at 45 s. The caller
+retry below used the same sources, assertions, covers and unwind bounds.
+Only completed runs appear in this table.
+
+| Run | Selected harnesses | Covers | Controls | Limits (s) | Longest (s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `finalK01-20261228T021737Z-43586` | `transport_lost_reply`, `transport_reservation`, `transport_partial_refund`, `transport_claim`, `transport_withdrawals` | 12 | 1 | 45 / 94 | 2.126 |
+| `finalK02-20261228T021753Z-44278` | `transport_script_code` | 2 | 0 | 45 / 94 | 26.860 |
+| `finalK03-20261228T021822Z-45383` | `transport_reply_budget`, `transport_reply_cursor`, `transport_nested_reply` | 9 | 0 | 45 / 94 | 6.197 |
+| `finalK04-20261228T021836Z-45950` | `transport_collect` | 3 | 3 | 45 / 112 | 28.914 |
+| `finalK05-20261228T022025Z-49168` | `transport_shutdown`, `transport_notices`, `transport_drain` | 11 | 2 | 45 / 98 | 32.645 |
+| `finalK06-20261228T022141Z-53111` | `transport_gap` | 2 | 2 | 45 / 106 | 26.628 |
+| `finalK07-20261228T022304Z-57521` | `transport_terminal`, `transport_interrupted` | 4 | 2 | 45 / 108 | 30.724 |
+| `finalK08-20261228T022434Z-62562` | `transport_dispatch` | 5 | 1 | 45 / 100 | 34.725 |
+| `finalK09-20261228T022604Z-65647` | `transport_dispatch_swap` | 5 | 0 | 45 / 94 | 38.292 |
+| `finalK10-20261228T022709Z-66665` | `transport_queued_expiry`, `transport_owed_expiry` | 6 | 0 | 45 / 102 | 28.171 |
+| `finalK11-20261228T022826Z-68697` | `transport_ready_reply` | 4 | 2 | 45 / 108 | 7.475 |
+| `finalK12-20261228T022904Z-70087` | `transport_reply_debt` | 4 | 1 | 45 / 94 | 39.014 |
+| `finalK13-20261228T023533Z-88695` | `transport_caller_loss` | 2 | 1 | 55 / 118 | 43.059 |
+| `finalK14-20261228T023634Z-90816` | `transport_caller_drop` | 2 | 1 | 55 / 118 | 39.066 |
+| `finalK15-20261228T023749Z-96107` | `transport_sent_drop` | 2 | 0 | 55 / 75 | 30.795 |
+| `finalK16-20261228T023824Z-96816` | `transport_caller_refusal` | 1 | 2 | 45 / 118 | 30.011 |
+| `finalK17-20261228T024000Z-99793` | `transport_caller_refusal` | 1 | 2 | 45 / 118 | 32.346 |
+| `finalK18-20261228T023112Z-74722` | `twin_hint_bounds`, `twin_hint_drain`, `twin_claim`, `twin_batch_refund` | 12 | 0 | 45 / 94 | 7.686 |
+| `finalK19-20261228T023147Z-76655` | `twin_commit`, `twin_lost_reply`, `twin_owned_delivery`, `twin_hint_owner` | 9 | 1 | 45 / 94 | 3.478 |
+| `finalK20-20261228T023209Z-77772` | `twin_recycle`, `twin_checkout` | 7 | 2 | 45 / 102 | 7.252 |
+| `finalK21-20261228T023253Z-80013` | `twin_indexed` | 4 | 1 | 45 / 106 | 33.512 |
+| `finalK22-20261228T023404Z-85194` | `twin_expiry`, `twin_script_fallback`, `twin_bulk_prefix` | 10 | 1 | 45 / 94 | 2.600 |
+| `finalK23-20261228T023421Z-86241` | `twin_timer_withdrawal`, `twin_timer_priority` | 7 | 1 | 45 / 94 | 7.895 |
+| `finalK24-20261228T023449Z-87677` | `twin_timer_retirement` | 4 | 0 | 45 / 94 | 7.610 |
+| `finalK25-20261228T023458Z-87829` | `twin_reply_debt` | 3 | 1 | 45 / 94 | 13.342 |
+
+The formal results exclude the [incomplete experiments](#limits-observed-while-developing-the-proofs),
+lease acquisition and return, and progress for a publisher that never
+completes. The 13 ordinary Transport lease tests are part of the client
+count. This run used no live Redis, autoscaling, full workspace tests or
+hosted CI.
 
 ### Earlier driver on `d9e25628`
 
