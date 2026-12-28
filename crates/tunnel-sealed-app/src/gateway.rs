@@ -167,7 +167,11 @@ pub(crate) struct Gateway {
 
 impl Gateway {
     /// `within` ends this one too.
-    pub(crate) async fn start(options: Options, within: &CancellationToken) -> io::Result<Self> {
+    pub(crate) async fn start(
+        options: Options,
+        within: &CancellationToken,
+        away: bool,
+    ) -> io::Result<Self> {
         let stop = within.child_token();
         let door = Door::new(&stop).await?;
         let (asks, asked) = mpsc::channel(64);
@@ -185,16 +189,20 @@ impl Gateway {
             opened: 0,
             local: Arc::new(Semaphore::new(MOST_LOCAL)),
             use_: watch::Sender::new(Use::default()),
-            away: None,
+            away: away.then(Away::new),
             let_in: false,
         };
         tokio::spawn(owner.run(asked));
         Ok(gateway)
     }
 
+    pub(crate) fn watch_network(&self) -> watch::Receiver<()> {
+        self.network.subscribe()
+    }
+
     /// Where the machine answers, once it lets this app in.
     pub(crate) async fn open(&self) -> Result<Address, Failed> {
-        let mut network = self.network.subscribe();
+        let mut network = self.watch_network();
         loop {
             // No connection for an app that is not there.
             self.ask(Ask::Address).await??;
@@ -475,7 +483,7 @@ impl Owner {
         let started = opening.clone();
         let options = self.options.clone();
         let gateway = self.gateway.clone();
-        let mut network = gateway.network.subscribe();
+        let mut network = gateway.watch_network();
         let drive = async move {
             let Ok(opened) = started.await else { return };
             if opened.ready.await.is_err() {

@@ -141,6 +141,10 @@ struct Mood {
     full: AtomicBool,
     /// The first request connection and the first WebSocket connection.
     ends: [CancellationToken; 2],
+    /// Stop a single new dial without pausing the installed gateway.
+    hold_next: AtomicBool,
+    held: Notify,
+    release: Notify,
 }
 
 struct Relay {
@@ -229,6 +233,10 @@ impl Relay {
                         head.push(byte);
                     }
                     let number = mood.came.fetch_add(1, Ordering::SeqCst);
+                    if mood.hold_next.swap(false, Ordering::SeqCst) {
+                        mood.held.notify_one();
+                        mood.release.notified().await;
+                    }
                     let end = mood.ends.get(number).cloned().unwrap_or_default();
                     let text = String::from_utf8_lossy(&head).to_lowercase();
                     if mood.full.load(Ordering::SeqCst) && !text.contains("x-sealed-ticket:") {
@@ -731,6 +739,157 @@ async fn a_conflicting_saved_key_cannot_displace_an_invitations_first_key() {
 }
 
 #[tokio::test]
+async fn a_first_wrong_key_leaves_the_link_free_for_a_saved_key() {
+    for close in [false, true] {
+        let (relay, home) = Relay::new().await;
+        let machine = home.at(&relay.hostname);
+        let saved = removed_key(&relay, &home).await;
+        let app = relay.app();
+        let link = home.link();
+        let other = Home::new(&relay.hostname, || {}).await;
+        relay.machine.send_replace(other.machine.clone());
+        assert_eq!(
+            failure(by_link(&app, &machine, &link).await),
+            Failure::WrongKey
+        );
+        if close {
+            assert!(matches!(
+                app.call(Call::Close {
+                    machine: machine.clone()
+                })
+                .await,
+                Answer::Done
+            ));
+        }
+        relay.machine.send_replace(home.machine.clone());
+        let retry = opened(
+            app.call(invitation(&machine, &link, Some(saved.clone())))
+                .await,
+        );
+        assert!(retry.key == saved);
+        retry.works().await;
+        assert!(opened(by_link(&app, &machine, &link).await).key == saved);
+    }
+}
+
+/// Once a welcome could have been sent, a later WrongKey must not release
+/// the original binding. An invitation-only retry needs the first key.
+async fn assert_original_key_kept(relay: &Relay, home: &Home, app: &App, call: Call) -> Opened {
+    relay.machine.send_replace(home.machine.clone());
+    let mut conflicting = call.clone();
+    let Call::Open(open) = &mut conflicting else {
+        unreachable!()
+    };
+    open.app_key = Some(removed_key(relay, home).await);
+    assert_eq!(failure(app.call(conflicting).await), Failure::LinkInvalid);
+    let retry = opened(app.call(call).await);
+    retry.works().await;
+    assert_eq!(home.store.approved().unwrap().len(), 1);
+    retry
+}
+
+#[tokio::test]
+async fn a_later_wrong_key_keeps_an_uncertain_or_accepted_invitation() {
+    for accepted in [false, true] {
+        let (relay, home, app, call, first) = before_welcome().await;
+        let original = if accepted {
+            relay.hold_first.send_replace(0);
+            Some(opened(first.await).key)
+        } else {
+            expect_unanswered(first).await;
+            None
+        };
+        let machine = home.at(&relay.hostname);
+        assert!(matches!(
+            app.call(Call::Close { machine }).await,
+            Answer::Done
+        ));
+        let other = Home::new(&relay.hostname, || {}).await;
+        relay.machine.send_replace(other.machine.clone());
+        assert_eq!(failure(app.call(call.clone()).await), Failure::WrongKey);
+        let retry = assert_original_key_kept(&relay, &home, &app, call).await;
+        if let Some(original) = original {
+            assert!(retry.key == original);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_key_on_redial_keeps_the_unanswered_attempts_key() {
+    let (relay, home, app, call, first) = before_welcome().await;
+    let other = Home::new(&relay.hostname, || {}).await;
+    relay.machine.send_replace(other.machine.clone());
+    assert!(matches!(app.call(Call::Redial).await, Answer::Done));
+    let result = tokio::time::timeout(Duration::from_secs(3), first)
+        .await
+        .expect("the first network is still stalled");
+    assert_eq!(failure(result), Failure::WrongKey);
+    assert_original_key_kept(&relay, &home, &app, call).await;
+}
+
+#[tokio::test]
+async fn a_saved_key_reopens_the_healthy_gateway_while_the_same_key_pairs_again() {
+    let (relay, home) = Relay::new().await;
+    let machine = home.at(&relay.hostname);
+    let app = relay.app();
+    let live = opened(by_link(&app, &machine, &home.link()).await);
+    let mut socket = live.socket(&format!("{}ws", live.inside)).await.unwrap();
+    socket.next().await.unwrap().unwrap();
+    relay.mood.hold_next.store(true, Ordering::SeqCst);
+    let pairing = app
+        .ask(invitation(&machine, &home.link(), Some(live.key.clone())))
+        .await;
+    tokio::time::timeout(Duration::from_secs(3), relay.mood.held.notified())
+        .await
+        .expect("the new invitation never dialed");
+
+    let same = tokio::time::timeout(Duration::from_secs(1), by_key(&app, &machine, &live.key))
+        .await
+        .expect("the saved key waited for a replacement");
+    let same = opened(same);
+    assert!(same.inside == live.inside && same.authority == live.authority);
+    same.works().await;
+    socket.send(Message::text("still here")).await.unwrap();
+    assert_eq!(
+        socket.next().await.unwrap().unwrap(),
+        Message::text("still here")
+    );
+    relay.mood.release.notify_one();
+    let paired = opened(pairing.await);
+    assert!(paired.key == live.key);
+    paired.works().await;
+}
+
+#[tokio::test]
+async fn a_gateway_opened_after_away_goes_quiet_until_back() {
+    let (relay, home) = Relay::new().await;
+    let machine = home.at(&relay.hostname);
+    let app = relay.app();
+    assert!(matches!(app.call(Call::Away).await, Answer::Done));
+    let address = opened(by_link(&app, &machine, &home.link()).await);
+    idle_past_quiet().await;
+    let closed = TcpStream::connect(&address.authority)
+        .await
+        .expect_err("the listener stayed open");
+    assert_eq!(closed.kind(), io::ErrorKind::ConnectionRefused);
+    assert!(matches!(app.call(Call::Back).await, Answer::Done));
+    let same = opened(by_key(&app, &machine, &address.key).await);
+    assert!(same.authority == address.authority && same.inside == address.inside);
+    same.works().await;
+
+    let new = opened(by_link(&app, &machine, &home.link()).await);
+    idle_past_quiet().await;
+    new.works().await;
+}
+
+/// Cross the quiet interval without letting the phone sleep for real.
+async fn idle_past_quiet() {
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
 async fn a_pending_gateway_observes_away_and_back() {
     for back_while_opening in [false, true] {
         let (relay, home, app, _call, first) = before_welcome().await;
@@ -740,10 +899,7 @@ async fn a_pending_gateway_observes_away_and_back() {
         }
         relay.hold_first.send_replace(0);
         let address = opened(first.await);
-        // Cross the quiet interval without letting the phone sleep for real.
-        tokio::time::pause();
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        tokio::time::resume();
+        idle_past_quiet().await;
         if !back_while_opening {
             let closed = TcpStream::connect(&address.authority)
                 .await
@@ -813,9 +969,7 @@ async fn two_opens_of_the_same_invitation_share_one_gateway() {
     assert_eq!(home.store.approved().unwrap().len(), 1);
 }
 
-#[tokio::test]
-async fn an_unanswered_welcome_expires_and_the_same_invitation_can_retry() {
-    let (relay, home, app, call, first) = before_welcome().await;
+async fn expect_unanswered(first: impl Future<Output = Answer>) {
     // The peer has already accepted the link. Advance only the silent wait.
     tokio::time::pause();
     let answer = tokio::time::timeout(Duration::from_secs(16), first)
@@ -823,6 +977,12 @@ async fn an_unanswered_welcome_expires_and_the_same_invitation_can_retry() {
         .expect("the gateway never gave up on the welcome");
     tokio::time::resume();
     assert_eq!(failure(answer), Failure::Unreachable);
+}
+
+#[tokio::test]
+async fn an_unanswered_welcome_expires_and_the_same_invitation_can_retry() {
+    let (relay, home, app, call, first) = before_welcome().await;
+    expect_unanswered(first).await;
     let before = relay.came();
     relay.hold_first.send_replace(0);
     opened(app.call(call).await).works().await;

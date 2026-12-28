@@ -12,7 +12,7 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tunnel_sealed::{Fingerprint, Invite, app::AppKey};
 use zeroize::Zeroizing;
@@ -157,6 +157,9 @@ impl Opened {
 
 struct Opening {
     candidate: Opened,
+    /// Only the first attempt can rule out sending the invitation. After a
+    /// redial, even a WrongKey says nothing about the previous connection.
+    first_attempt: Option<watch::Receiver<()>>,
     /// Each caller holds its own receiver for the single answer.
     answer: broadcast::Sender<Answer>,
 }
@@ -186,6 +189,7 @@ impl App {
             tickets: Tickets::kept_in(config.tickets.clone()),
             machines: HashMap::new(),
             opening: HashMap::new(),
+            away: false,
             keys_of_links: HashMap::new(),
             asks: asks.downgrade(),
             stop: CancellationToken::new(),
@@ -219,6 +223,7 @@ struct Owner {
     tickets: Tickets,
     machines: HashMap<String, Opened>,
     opening: HashMap<String, Opening>,
+    away: bool,
     /// A machine may let this app in and the answer get lost.  The same link
     /// then works again, but only for the same key.
     keys_of_links: HashMap<String, Arc<Zeroizing<String>>>,
@@ -256,12 +261,14 @@ impl Owner {
                 Answer::Done
             }
             Call::Away => {
+                self.away = true;
                 for gateway in self.gateways() {
                     gateway.away().await;
                 }
                 Answer::Done
             }
             Call::Back => {
+                self.away = false;
                 for gateway in self.gateways() {
                     gateway.back().await;
                 }
@@ -309,6 +316,13 @@ impl Owner {
                 reply
             }
             Err(failed) => {
+                if failed.failure == Failure::WrongKey
+                    && let Some(first) = opening.first_attempt
+                    && matches!(first.has_changed(), Ok(false))
+                    && let Some(secret) = &candidate.invite
+                {
+                    self.keys_of_links.remove(secret);
+                }
                 candidate.gateway.close();
                 failed.into()
             }
@@ -325,27 +339,19 @@ impl Owner {
                 return;
             }
         };
-        if let Some(secret) = &open.invite_secret {
-            // The machine can have accepted the first key before we hear its
-            // welcome. A conflicting call must leave that key and waiter alone.
-            let bound = self
-                .keys_of_links
-                .entry(secret.clone())
-                .or_insert_with(|| app_key.clone());
-            if *bound != app_key {
-                let failed =
-                    Failed::new(Failure::LinkInvalid, "this link belongs to another app key");
-                let _ = tell.send(Reply::Now(failed.into()));
-                return;
-            }
-        }
-        let matches = |it: &Opened| it.matches(&app_key, open.invite_secret.as_deref());
-        if let Some(opening) = self.opening.get(&id)
-            && matches(&opening.candidate)
+        // The machine can have accepted the first key before we hear its
+        // welcome. A conflicting call must leave that key and waiter alone.
+        if let Some(secret) = &open.invite_secret
+            && let Some(bound) = self.keys_of_links.get(secret)
+            && *bound != app_key
         {
-            let _ = tell.send(Reply::Opening(opening.answer.subscribe()));
+            let failed = Failed::new(Failure::LinkInvalid, "this link belongs to another app key");
+            let _ = tell.send(Reply::Now(failed.into()));
             return;
         }
+        // A saved key alone can still use its working gateway while a fresh
+        // invitation for that very key is waiting for a welcome.
+        let matches = |it: &Opened| it.matches(&app_key, open.invite_secret.as_deref());
         if let Some(opened) = self.machines.get(&id).filter(|it| matches(it)).cloned() {
             tokio::spawn(async move {
                 let answer = match opened.gateway.open().await {
@@ -356,10 +362,16 @@ impl Owner {
             });
             return;
         }
+        if let Some(opening) = self.opening.get(&id)
+            && matches(&opening.candidate)
+        {
+            let _ = tell.send(Reply::Opening(opening.answer.subscribe()));
+            return;
+        }
 
         // A saved key can be refused too. Keep the current address working
         // until the owner sees this particular replacement succeed.
-        let gateway = match Gateway::start(options, &self.stop).await {
+        let gateway = match Gateway::start(options, &self.stop, self.away).await {
             Ok(gateway) => gateway,
             Err(error) => {
                 let failed = Failed::new(Failure::Unreachable, error);
@@ -367,6 +379,15 @@ impl Owner {
                 return;
             }
         };
+        let first_attempt = open.invite_secret.as_ref().and_then(|secret| {
+            match self.keys_of_links.entry(secret.clone()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(app_key.clone());
+                    Some(gateway.watch_network())
+                }
+                Entry::Occupied(_) => None,
+            }
+        });
         let candidate = Opened {
             app_key,
             invite: open.invite_secret,
@@ -375,6 +396,7 @@ impl Owner {
         let (answer, waiting) = broadcast::channel(1);
         let opening = Opening {
             candidate,
+            first_attempt,
             answer: answer.clone(),
         };
         if let Some(previous) = self.opening.insert(id.clone(), opening) {
