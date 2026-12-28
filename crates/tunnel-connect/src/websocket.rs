@@ -1172,6 +1172,55 @@ mod tests {
         (on_time, wire.split_off(prefix.len()), done)
     }
 
+    /// Start closing with a heartbeat already blocked on a full transport.
+    /// Neither end can renew the other's ten seconds by closing later.
+    async fn overlapping_linger(udp: bool, owner_first: bool) -> Duration {
+        let (mut peer, server) = tokio::io::duplex(256);
+        let mut socket = upgraded(server, &mut peer).await;
+        socket
+            .send(Message::Binary(Buffer::from(vec![0; 252])))
+            .await
+            .unwrap();
+        let (sink, stream) = socket.split();
+        let (tx, inbound) = mpsc::channel(INBOUND);
+        let (outbound, rx) = mpsc::channel(1);
+        let (lifetime, left) = oneshot::channel();
+        let connection = Socket::from_channels(inbound, outbound, lifetime);
+        let mut task = std::pin::pin!(pump(sink, stream, tx, rx, left, connection.sent.clone()));
+        let mut owner = Some(reply_client(connection, udp));
+        assert!(task.as_mut().now_or_never().is_none());
+        tokio::time::sleep(PING).await;
+        assert!(task.as_mut().now_or_never().is_none());
+
+        let began = Instant::now();
+        for dropping in [owner_first, !owner_first] {
+            if dropping {
+                drop(owner.take().unwrap());
+            } else {
+                peer.write_all(&[0x88, 0x80, 1, 2, 3, 4]).await.unwrap();
+            }
+            assert!(task.as_mut().now_or_never().is_none());
+            if dropping == owner_first {
+                tokio::time::sleep(LINGER - Duration::from_secs(1)).await;
+            }
+        }
+        tokio::time::timeout(LINGER + Duration::from_secs(1), task)
+            .await
+            .unwrap();
+        began.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_peer_close_cannot_restart_the_owners_linger() {
+        let mut elapsed = Vec::new();
+        for udp in [false, true] {
+            for owner_first in [false, true] {
+                elapsed.push(overlapping_linger(udp, owner_first).await.as_secs());
+            }
+        }
+        assert_eq!(elapsed, [LINGER.as_secs(); 4]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn peer_first_close_is_answered_before_device_eof() {
         let mut observed = Vec::new();
