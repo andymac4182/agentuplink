@@ -155,9 +155,12 @@ HTTP request or device socket for the selection also invalidates the trial.
 
 A connect 200 must name the same environment and endpoint and contain a credential.
 The first HTTPS request to that device, excluding CORS preflight, must
-complete with a 2xx status before the WebSocket. The observer reports
-`firstHttp` without reading device response content. A second HTTP request
-cannot substitute for a failed, lost, interrupted or pending first one.
+start after the credential reply (`credentialBeforeHttp`) and complete with
+a 2xx status before the WebSocket. If the app requests environment status,
+the first such request for the selection must also succeed. The observer
+reports `firstHttp` and `firstStatus` without reading response content.
+A second request cannot substitute for a failed, lost, cancelled or pending
+first one. HTTP success alone says nothing about the reported health.
 The first WebSocket to that device's exact `/ws` address must follow the
 completed response, receive a server frame and stay open through Connected.
 The harness records frame arrival without inspecting content. It checks for
@@ -169,7 +172,8 @@ Times are milliseconds from Start. Compare `postDurationMs` with
 The observer uses browser request timing when available. Otherwise it uses
 Playwright event times and the end of the JSON read for a response.
 `connectingMs`, `flashedMs` and `connectedMs` mark each first observed DOM
-transition. `firstUi` records which result appeared first. A premature
+transition. `firstUi` preserves the order of changes to a single label
+even when the page delivers them together. A premature
 Connected remains a failure even if a later locator check at `observedMs`
 would have succeeded. The first result stays in request order. Observation
 waits up to 25 seconds for that
@@ -185,7 +189,7 @@ The observer checks order before rounding. A late event whose request started
 before release invalidates the sequence. `symptomObserved` requires the
 typed first 502 followed by the selected row's endpoint error as its first
 result. `recovered` separately requires an ordered negative release, a later
-matching credential reply, successful first device HTTP, a live first socket
+matching credential reply before successful first device HTTP, a live first socket
 with a frame and the selected Connected transition. A recovery can occur
 without a visible error. Record both flags and the timings independently.
 

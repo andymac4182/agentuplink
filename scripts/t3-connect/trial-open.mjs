@@ -61,15 +61,25 @@ export function watchOpen() {
     }
   };
   const changes = (records) => {
+    // All mutations of one text node share its final textContent. The
+    // next mutation's oldValue gives the text at each intermediate step.
+    const before = new Map();
+    const after = new Map();
+    for (let index = records.length - 1; index >= 0; index--) {
+      const record = records[index];
+      if (record.type !== "characterData" || !row.contains(record.target)) continue;
+      after.set(record, before.get(record.target) ?? record.target.textContent ?? "");
+      before.set(record.target, record.oldValue ?? "");
+    }
     for (const record of records) {
       if (!row.contains(record.target)) continue;
       const local = controls.contains(record.target);
       if (record.type === "characterData") {
         read(record.oldValue ?? "", local, false);
-        read(record.target.textContent ?? "", local, true);
+        read(after.get(record), local, true);
       } else {
         for (const node of record.removedNodes) read(node.textContent ?? "", local, false);
-        for (const node of record.addedNodes) read(node.textContent ?? "", local, true);
+        for (const node of record.addedNodes) read(before.get(node) ?? node.textContent ?? "", local, true);
       }
     }
   };
@@ -173,8 +183,12 @@ async function readAttempt(request, relay, attempt, clock, changed) {
   }
 }
 
-// The first selected HTTP request must finish successfully. The device's
-// response can contain a token, so observe completion without reading it.
+// The first selected HTTP and status requests must finish successfully.
+// Observe completion without reading content, which can include a token.
+export function completedHttp(result) {
+  return result?.status >= 200 && result.status < 300 && !result.code;
+}
+
 async function readHttp(request, attempt, clock) {
   const response = await request.response();
   const { startTime } = request.timing();
@@ -184,7 +198,7 @@ async function readHttp(request, attempt, clock) {
     return;
   }
   const status = response.status();
-  const failed = await response.finished().catch(() => true);
+  const failed = await response.finished().catch(() => true) || request.failure?.();
   attempt.answered = responseTime(request, clock());
   attempt.result = failed ? { status, code: "body_failed" } : { status };
 }
@@ -282,7 +296,9 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     const socket = device[0];
     // A later 200 can precede a recovered socket after a 502 or lost reply.
     // Show temporal order only. Never guess which credential the app used.
-    const replies = socket ? after.filter((entry) => entry.host === host && entry.answered <= socket.at) : [];
+    const matched = after.filter((entry) => entry.host === host && Number.isFinite(entry.answered));
+    const replies = socket ? matched.filter((entry) => entry.answered <= socket.at) : [];
+    const credentialBeforeHttp = Boolean(firstHttp && matched.filter((entry) => entry.answered <= firstHttp.sent).length === 1);
     const gate = connector?.evidence();
     const uiOrdered = Boolean(opened <= connectingAt && connectingAt <= connectedAt && socket?.frame <= connectedAt);
     const trafficAfterRelease = gate && [...requests, ...status, ...after.slice(1)].every((item) => item.sent >= gate.released)
@@ -300,7 +316,9 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       beforeOpen: selected.length - after.length + [...requests, ...status].filter((item) => item.sent < opened).length
         + device.filter((item) => item.at < opened).length,
       statusRequests: status.length, statusMs: ms(status[0]?.sent),
+      firstStatus: status.length ? report(status[0], started) : null,
       deviceRequests: requests.length, firstHttp: firstHttp ? report(firstHttp, started) : null,
+      credentialBeforeHttp,
       httpBeforeSocket: Boolean(firstHttp && socket && firstHttp.answered <= socket.at),
       linkBeforePost: Boolean(first && linked <= first.sent),
       ...(first ? report(first, started, host) : { status: 0, code: "no_matching_post" }),
@@ -322,8 +340,8 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       // A typed relay failure does not prove that the UI displayed it.
       symptomObserved: Boolean(first?.result?.typedTunnelDown && firstUi === "endpoint_error"
         && first.answered <= flashedAt && (connectedAt === undefined || flashedAt <= connectedAt)),
-      recovered: Boolean(ordered && gate.cause === "typed_502" && replies.length === 1 && replies[0] !== first
-        && firstHttp?.result?.status >= 200 && firstHttp.result.status < 300 && !firstHttp.result.code
+      recovered: Boolean(ordered && gate.cause === "typed_502" && credentialBeforeHttp && replies.length === 1
+        && replies[0] !== first && (!status.length || completedHttp(status[0].result)) && completedHttp(firstHttp.result)
         && firstHttp.answered <= socket.at && !socket.failed && !socket.closed && uiOrdered),
     };
   }
@@ -387,14 +405,11 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     if (!target && !device) return;
     const { startTime } = request.timing();
     const sent = startTime > 0 ? startTime : clock();
-    if (target?.operation === "status") {
-      add(statuses, { sent, environment: target.environment });
-    } else {
-      const attempt = device ? { sent, host: url.host } : { sent, environment: target.environment };
-      if (add(device ? http : attempts, attempt)) {
-        const reading = device ? readHttp(request, attempt, clock) : readAttempt(request, relay, attempt, clock, changed);
-        reading.catch(() => { attempt.result = { status: 0, code: "no_response" }; }).then(changed);
-      }
+    const list = device ? http : target.operation === "status" ? statuses : attempts;
+    const attempt = device ? { sent, host: url.host } : { sent, environment: target.environment };
+    if (add(list, attempt)) {
+      const reading = list === attempts ? readAttempt(request, relay, attempt, clock, changed) : readHttp(request, attempt, clock);
+      reading.catch(() => { attempt.result = { status: 0, code: "no_response" }; }).then(changed);
     }
     changed();
   };

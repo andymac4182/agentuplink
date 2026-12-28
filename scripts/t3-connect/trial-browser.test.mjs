@@ -14,7 +14,7 @@ test("Open requires a subsequent socket and one verified opted-in mint in both r
   const machine = { down: 1, unreachable: 0, prepared: 1, verified: 1 };
   const open = {
     ...selected, replyMatches: true, soleReplyAttempt: 1, firstFrameMs: 460, otherRequests: 0,
-    firstHttp: { status: 200 }, httpBeforeSocket: true, firstUi: "connected", uiOrdered: true,
+    firstHttp: { status: 200 }, credentialBeforeHttp: true, httpBeforeSocket: true, firstUi: "connected", uiOrdered: true,
     requests: 1, status: 200, connecting: true, flashed: false,
     relayAgeMs: 1250, responseMs: 400, socketMs: 450, connectedMs: 500,
   };
@@ -36,6 +36,7 @@ test("Open requires a subsequent socket and one verified opted-in mint in both r
     assert.throws(() => check({ connecting: false }), /connecting state/u);
     assert.throws(() => check({ connectedMs: null }), /never reached/u);
     assert.throws(() => check({ firstHttp: null }), /first selected device HTTP/u);
+    assert.throws(() => check({ credentialBeforeHttp: false }), /before the first device HTTP/u);
     assert.throws(() => check({ uiOrdered: false }), /out of order/u);
     assert.throws(() => check({ machine: { ...machine, prepared: 2 } }), /prepared mint/u);
     assert.throws(() => check({ machine: { ...machine, verified: 0 } }), /verified mint/u);

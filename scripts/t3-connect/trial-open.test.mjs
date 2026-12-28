@@ -67,6 +67,11 @@ function openingRow() {
   assert.deepEqual({ ...state.clicks() }, click);
   assert.ok(observing);
   return {
+    replaceText(time, ...values) {
+      at = time;
+      const target = { row, textContent: values.pop() };
+      emit(values.map((oldValue) => ({ type: "characterData", oldValue, target })));
+    },
     show(time, textContent, area = "controls", oldValue) {
       at = time;
       const target = { row: area === "controls" ? row : area === "item" ? item : {}, textContent };
@@ -138,19 +143,25 @@ async function fixture({ marks = click, timeoutMs = 50, ui = {}, hold } = {}) {
       response: async () => reply,
     });
   }
-  function status(at, environment = running.environmentId) {
+  function status(at, environment = running.environmentId, { code = 200, start = at } = {}) {
     time = at;
+    let sent = start === at ? at : -1;
     page.emit("request", {
-      method: () => "POST", timing: () => ({ startTime: at }),
+      method: () => "POST", timing: () => ({ startTime: sent, responseEnd: 1 }),
       url: () => relay.origin + "/v1/environments/" + encodeURIComponent(environment) + "/status",
+      response: async () => {
+        sent = start;
+        return { status: () => code, finished: async () => null };
+      },
     });
   }
-  function http(at, code = 200, { host = device, method = "POST", start = at, end = 1, finish } = {}) {
+  function http(at, code = 200, { host = device, method = "POST", start = at, end = 1, finish, failure } = {}) {
     time = at;
     page.emit("request", {
       method: () => method,
       url: () => "https://" + host + "/oauth/token?private-query",
       timing: () => ({ startTime: start, responseEnd: end }),
+      failure: () => failure,
       response: async () => code === null ? null : { status: () => code, finished: async () => finish },
     });
   }
@@ -427,6 +438,15 @@ test("the selected item's actual error and eventual Connected have separate time
   assert.throws(() => verifyStartup(report, {}), /flashed/u);
 });
 
+test("a batch of changes to one label retains the first selected UI result", bounded, () => {
+  for (const [first, last, expected] of [[flash, "Connected", "endpoint_error"], ["Connected", flash, "connected"]]) {
+    const row = openingRow();
+    row.replaceText(180, "Connecting…", first, last);
+    const ui = row.stop();
+    assert.deepEqual([ui.firstUi, ui.flashedAt, ui.connectedAt], [expected, 180, 180]);
+  }
+});
+
 for (const [name, before] of [
   ["status", (trial) => trial.status(124)],
   ["device HTTP", (trial) => trial.http(124)],
@@ -443,6 +463,7 @@ for (const [name, code, options, expected] of [
   ["failed", 502, {}, 502],
   ["lost", null, {}, "no_response"],
   ["interrupted", 200, { finish: new Error("private-error") }, "body_failed"],
+  ["cancelled", 200, { failure: { errorText: "private-error" } }, "body_failed"],
   ["pending", 200, { finish: new Promise(() => {}) }, "pending"],
 ]) {
   test("a later 200 cannot hide a " + name + " first device request", bounded, async () => {
@@ -457,6 +478,30 @@ test("a successful HTTP body that completes after the first socket fails orderin
   const report = await sequence({ deviceStep: (trial) => trial.http(160, 200, { end: 30 }) });
   assert.throws(() => verifyStartup(report, {}), /finish before/u);
 });
+
+test("a pre-credential 200 cannot stand in for the selected device exchange", bounded, async () => {
+  const report = await sequence({ deviceStep: (trial) => trial.http(145) });
+  assert.deepEqual([report.responseMs, report.firstHttp.requestMs], [50, 45]);
+  assert.throws(() => verifyStartup(report, {}), /before the first device HTTP/u);
+});
+
+test("a status request with late browser timing still reveals a pre-click contact", bounded, async () => {
+  const report = await sequence({ before: (trial) => trial.status(136, running.environmentId, { start: 125 }) });
+  assert.deepEqual([report.beforeOpen, report.statusMs], [1, 25]);
+  assert.throws(() => verifyStartup(report, {}), /before Open/u);
+});
+
+for (const code of [200, 502]) {
+  test("the first selected status response is retained when it returns " + code, bounded, async () => {
+    const report = await sequence({ before(trial) {
+      trial.status(135, running.environmentId, { code });
+      trial.status(138);
+    } });
+    assert.deepEqual([report.statusRequests, report.firstStatus.status], [2, code]);
+    if (code === 200) verifyStartup(report, {});
+    else assert.throws(() => verifyStartup(report, {}), /first selected status/u);
+  });
+}
 
 test("a device 502 followed by a 200 before the POST still fails the first HTTP check", bounded, async () => {
   const report = await sequence({ before(trial) {
@@ -737,5 +782,16 @@ test("late delivery of a pre-release retry never counts as recovery", bounded, a
   trial.socket(190).emit("framereceived");
   const report = await trial.stop();
   assert.equal(report.connector.ordered, false);
+  assert.equal(report.recovered, false);
+});
+
+test("device HTTP before the successful retry reply cannot establish recovery", bounded, async () => {
+  const { trial } = await negativeControl();
+  assert.equal(await trial.release(), true);
+  trial.post(170, answer(200, success), running.environmentId, 170, 10);
+  trial.http(175);
+  trial.socket(190).emit("framereceived");
+  const report = await trial.stop();
+  assert.equal(report.connector.ordered, true);
   assert.equal(report.recovered, false);
 });

@@ -1,7 +1,7 @@
 // The pinned fork's web UI. No browser, packages, or network on import.
 import assert from "node:assert/strict";
 
-import { deviceName, observeOpen } from "./trial-open.mjs";
+import { completedHttp, deviceName, observeOpen } from "./trial-open.mjs";
 
 // Route both HTTP and WebSockets. The resolver setting below also blocks
 // background name lookups outside the fixture domain.
@@ -62,9 +62,9 @@ export function verifyStartup(evidence, options) {
   assert.ok(Number.isFinite(firstFrameMs) && socketMs <= firstFrameMs && firstFrameMs <= connectedMs,
     "no server frame on the selected WebSocket");
   assert.ok(evidence.uiOrdered, "Connected appeared out of order on the selected row");
-  const { firstHttp } = evidence;
-  assert.ok(firstHttp && firstHttp.status >= 200 && firstHttp.status < 300 && !firstHttp.code,
-    "the first selected device HTTP request must succeed");
+  assert.ok(!evidence.statusRequests || completedHttp(evidence.firstStatus), "the first selected status request must succeed");
+  assert.ok(completedHttp(evidence.firstHttp), "the first selected device HTTP request must succeed");
+  assert.ok(evidence.credentialBeforeHttp, "the credential must arrive before the first device HTTP request");
   assert.ok(evidence.httpBeforeSocket, "the first device HTTP request must finish before the WebSocket");
   if (options.waitForReady) {
     assert.equal(evidence.otherRequests, 0, "other connects make the relay-wide mint counts ambiguous");
