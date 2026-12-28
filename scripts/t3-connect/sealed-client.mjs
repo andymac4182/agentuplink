@@ -46,18 +46,22 @@ async function echo(connection) {
     ":path": "/seen",
   });
   const response = once(stream, "response");
+  // The body can finish before HTTP/2 releases the stream.
+  const drained = once(stream, "close");
+  drained.catch(() => {});
   stream.end(body);
   const [head] = await response;
   assert.equal(head[":status"], 200);
   let answer = "";
   for await (const chunk of stream) answer += chunk;
+  await drained;
   const seen = JSON.parse(answer);
   assert.ok(seen.body === body && seen.headers["x-t3-relay-request"]);
 }
 
 async function close(connection) {
   const closed = once(connection.http, "close");
-  connection.http.destroy();
+  connection.http.close();
   await closed;
 }
 
@@ -210,7 +214,13 @@ async function gatewayTest(options, port) {
       await fallback();
     }
   } finally {
-    for (const ws of sockets) ws.terminate();
+    for (const ws of sockets) {
+      if (ws.readyState !== WebSocket.CLOSED) {
+        const ended = once(ws, "close");
+        ws.terminate();
+        await ended;
+      }
+    }
     gateway.close();
   }
   phase = "gateway cleanup";
@@ -238,6 +248,7 @@ async function run() {
   assert.deepEqual(said.direct, []);
   assert.ok(!said.passing);
   await echo(first);
+  phase = "first close";
   await close(first);
   if (mode === "previous") {
     console.error("previous: sealed relay echo, no direct offer");
@@ -274,10 +285,14 @@ async function run() {
   phase = "direct";
   const way = await openDirectWay(options, offer.direct);
   assert.equal(way.direct, true);
+  phase = "direct welcome";
   const direct = await way.connection.welcomed;
   assert.ok(!direct.passing && !direct.direct.length);
+  phase = "direct echo";
   await echo(way.connection);
+  phase = "direct close";
   await close(way.connection);
+  phase = "relay close";
   await close(byRelay);
   console.error("ask: passing offer, sealed relay and direct TCP echoes, no recursive offer");
   await gatewayTest(options, port);
@@ -285,17 +300,19 @@ async function run() {
 }
 
 const deadline = setTimeout(() => {
-  console.error(mode, phase, "deadline");
+  console.error(mode, phase, "deadline", process.getActiveResourcesInfo());
   process.exit(1);
 }, 18_000);
 try {
   const port = await run();
   console.log(port);
+  phase = "process exit";
 } catch (error) {
   // Never dump an invitation, request, body, key or ticket, even on a failed check.
   console.error(mode, phase, error.name, error.code ?? error.failure ?? "", error.cause?.code ?? "",
     error.stack?.split("\n").find((s) => s.includes("sealed-client.mjs:"))?.trim() ?? "");
   process.exitCode = 1;
 } finally {
-  clearTimeout(deadline);
+  // Let Node exit naturally. Any remaining referenced work must still fail.
+  deadline.unref();
 }
