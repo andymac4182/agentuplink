@@ -11,7 +11,7 @@ SHARED = ("trial", "shard", "deployment", "incarnation", "redis", "redis_run", "
 DISTINCT = ("host", "node", "boot")
 ROW = ("relay", "at_ms", "offset_ms", *SHARED, *DISTINCT)
 # Only the workload fields needed to identify the documented comparison.
-# The capacity checker owns traffic, latency, sample slots and drain scoring.
+# The capacity checker owns traffic, latency, sampling policy and drain scoring.
 PROFILE = {
     "scope": "loopback", "relays": RELAYS, "transport": "websocket", "placement": "fixed",
     "http": "HTTP/1.1 GET", "request_body_bytes": 0, "response": "exact path",
@@ -111,11 +111,14 @@ def capacity_shape(receipt, shape):
     if "status" in receipt and receipt["status"] not in ("loopback_control", "failed", "incomplete"):
         raise ValueError()
     window = receipt.get("window", {})
-    shape.fields(window, {"schema", "profile", "start_ms", "end_ms", "seconds", *PROFILE}, extra=True)
+    shape.fields(window, {"schema", "profile", "start_ms", "end_ms", "seconds",
+                          "sample_offsets_ms", "sample_timeout_ms", *PROFILE}, extra=True)
     if window.get("schema") not in (None, 1):
         raise ValueError()
-    for key in ("schema", "start_ms", "end_ms", "seconds"):
+    for key in ("schema", "start_ms", "end_ms", "seconds", "sample_timeout_ms"):
         shape.integer(window.get(key), key)
+    for offset in shape.array(window.get("sample_offsets_ms", []), 2, "sample offset"):
+        shape.integer(offset, "sample offset")
     for key, expected in {"profile": "echo", **PROFILE}.items():
         if isinstance(expected, int):
             shape.integer(window.get(key), key)
@@ -143,6 +146,10 @@ def compare(data, receipt):
     if (window["start_ms"] != start or window["end_ms"] != start + 1000 * seconds
             or window["seconds"] != seconds):
         raise Inconsistent("different measured interval")
+    offsets = window["sample_offsets_ms"]
+    timeout = window["sample_timeout_ms"]
+    if not offsets[0] < offsets[1] or not timeout:
+        raise Inconsistent("invalid observation schedule")
     for i, bucket in enumerate(receipt["seconds"]):
         at = start + 1000 * i
         if (bucket["second"], bucket["start_ms"], bucket["end_ms"]) != (i, at, at + 1000):
@@ -154,6 +161,9 @@ def compare(data, receipt):
             first, last = row["observed_ms"]
             if not at <= first < last < at + 1000:
                 raise Inconsistent(f"second {i}: observations out of order or outside interval")
+            for stamp, offset in zip(row["observed_ms"], offsets):
+                if not 0 <= stamp - at - offset < timeout:
+                    raise Inconsistent(f"second {i}: observation outside declared slot")
         # A lower history minimum can reveal a dip between samples. Do not
         # equate the aggregate sample minimum to a sum of independent lows.
         for relay, live in enumerate(data["live_min"][i]):
@@ -161,6 +171,10 @@ def compare(data, receipt):
             if live != sampled:
                 direction = "below" if live < sampled else "above"
                 raise Inconsistent(f"second {i} relay {relay}: history minimum {direction} sample")
+            if live == 0 and receipt["status"] == "loopback_control":
+                raise Inconsistent(f"second {i} relay {relay}: zero occupancy contradicts successful control")
+        if bucket["aggregate"]["sessions_min"] < sum(data["live_min"][i]):
+            raise Inconsistent(f"second {i}: aggregate below declared history minima")
 
 
 def check(data, seconds, max_skew_ms, *, shape=None):

@@ -1,8 +1,9 @@
 # Offline preflight for one healthy shard
 
 The [preflight](../scripts/check-shard-topology.py) checks whether three synthetic
-relay histories describe the same trial. It reads one JSON object from stdin,
-opens no connections and reports no names, addresses or supplied identifiers.
+relay histories agree. It reads one JSON object from stdin and optionally
+compares it with a saved capacity report. It opens no connections and
+reports no names, addresses or supplied identifiers.
 **Every report has `production_pass: false`.** A consistent fixture proves
 neither physical separation nor capacity.
 
@@ -20,10 +21,15 @@ exits 1. Without an explicit budget the check reports skew only.
 
 | Exit | Meaning |
 |---|---|
-| 0 | The declarations are consistent. No capacity verdict. |
-| 1 | A binding, time, requested duration or explicit skew budget disagrees. |
-| 2 | Invalid arguments or malformed input, including duplicate keys or extra fields. |
-| 3 | Missing fields, boundaries, relays or session history. |
+| 0 | Consistent declarations. If requested, the compared fields agree with a reported loopback control. |
+| 1 | Conflicting declarations, a comparison difference or a failed control. |
+| 2 | Invalid arguments, malformed input or an invalid checker report. |
+| 3 | Missing evidence or an incomplete checker report with otherwise matching fields. |
+
+Malformed input takes precedence over gaps. For example, a missing host
+alone gives 3. A missing host plus a boolean count or `NaN` gives 2, even
+when the bad value appears in a later row. Duplicate keys, unknown topology
+fields, fractional numbers and infinities also give 2.
 
 ## Input
 
@@ -52,9 +58,44 @@ in this document.
   only. It cannot establish the source of a minimum or enforce a traffic
   floor. All numbers are unsigned 64-bit integers except signed offsets.
 
-Keep the topology input separate from the [capacity checker's JSONL receipts](https://github.com/andymac4182/agentuplink/blob/44ddfeef99670559389b900518109e1c9e2c7bff/docs/shard-capacity.md).
-Use the same relay indices, profile and window. Neither tool binds the two
-files or proves freshness. A consistent timeline cannot promote loopback.
+## Compare a saved capacity report
+
+Use `--capacity-report` with the single JSON object printed by the
+[capacity checker](https://github.com/andymac4182/agentuplink/blob/a15e29be10bb9b6070f4fddb9186208833cca027/docs/shard-capacity.md).
+The original JSONL goes to that checker. The topology stays on stdin.
+For example, with both scripts available and the five-second synthetic
+fixed WebSocket control saved locally, run
+
+```sh
+python3 -I -B scripts/check-shard-capacity.py --control --seconds 5 --profile echo \
+  --target-exits-per-host 3 --target-rps-per-host 10 small.jsonl > capacity.json
+python3 -I -B scripts/check-shard-topology.py --seconds 5 \
+  --capacity-report capacity.json < topology.json
+```
+
+That example declares three exits per relay and 60 scheduled offers/s
+across the shard after three seconds of warmup. The comparison accepts
+the schema 1 loopback profile with fixed WebSocket placement, bodyless
+HTTP/1.1 GETs to randomly selected exits, exact path echoes, registered
+device Host identity and ingress attribution. It compares the start and
+end of the window and every full second. Each relay and aggregate must
+have increasing observations within the declared sampling slots.
+
+The comparison pairs `live_min` with `sessions_min` by second and relay.
+A lower history minimum can reveal a dip between samples. A higher one
+conflicts with the sample for the same cohort. Both return `different`.
+The aggregate minimum can exceed the sum of individual lows, which may
+occur at different times. A missing minimum stays unknown. A measured
+zero is a known value and contradicts a claimed successful control.
+
+`capacity_comparison.status` is `aligned`, `different` or `not_compared`.
+An aligned report keeps the checker's `failed` or `incomplete` result.
+The checker alone scores traffic, latency, admission, timeouts and drain.
+The preflight reads only comparison fields and cannot authenticate either
+document. Shifting one timeline is detectable. Shifting both together or
+replaying both can still align. Neither a match nor a supplied label
+establishes freshness, physical placement, a shared Redis or continuous
+occupancy. Schema 1 never authorizes release.
 
 ## Route to a physical measurement
 

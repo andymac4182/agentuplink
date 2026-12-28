@@ -39,7 +39,8 @@ def capacity(seconds=2, start=4500):
                   placement="fixed", http="HTTP/1.1 GET", request_body_bytes=0,
                   response="exact path", selection="random exit", attribution="ingress",
                   identity="registered device Host",
-                  sessions="sampled active data carriers without rotation")
+                  sessions="sampled active data carriers without rotation",
+                  sample_offsets_ms=[0, 600], sample_timeout_ms=250)
     buckets = []
     for i in range(seconds):
         at = start + i * 1000
@@ -99,6 +100,16 @@ class Topology(unittest.TestCase):
         receipt["seconds"].pop()
         self.compare(receipt, 3)
 
+    def test_shifting_both_documents_together_does_not_prove_freshness(self):
+        data = example()
+        data["start_ms"] += 120_000
+        for rows in data["boundaries"]:
+            for row in rows:
+                row["at_ms"] += 120_000
+        result = self.compare(capacity(start=data["start_ms"]), 0, data)
+        self.assertEqual(result["capacity_comparison"]["status"], "aligned")
+        self.assertIsNone(result["evidence"]["replay_excluded"])
+
     def test_comparison_requires_history_and_sampled_minima(self):
         for target in ("relay", "aggregate"):
             receipt = capacity()
@@ -136,6 +147,40 @@ class Topology(unittest.TestCase):
                 row = bucket["aggregate"] if target == "aggregate" else bucket["relays"][0]
                 row["observed_ms"] = stamps
                 self.compare(receipt, 1)
+
+    def test_each_observation_must_land_inside_its_declared_slot(self):
+        for stamps in ([5750, 6100], [5501, 6099], [5501, 6350]):
+            for lane in range(4):
+                receipt = capacity()
+                bucket = receipt["seconds"][1]
+                rows = [*bucket["relays"], bucket["aggregate"]]
+                rows[lane]["observed_ms"] = stamps
+                self.compare(receipt, 1)
+        receipt = capacity()
+        receipt["seconds"][0]["relays"][0]["observed_ms"] = [4749, 5349]
+        receipt["seconds"][0]["aggregate"]["observed_ms"] = [4749, 5349]
+        self.compare(receipt, 0)
+        del receipt["window"]["sample_timeout_ms"]
+        self.compare(receipt, 3)
+
+    def test_matching_zero_is_known_but_cannot_support_a_successful_control(self):
+        for triple in ([3, 0, 3], [0, 0, 0]):
+            data, receipt = example(), capacity()
+            data["live_min"][1] = triple
+            bucket = receipt["seconds"][1]
+            for row, count in zip(bucket["relays"], triple):
+                row["sessions_min"] = count
+            bucket["aggregate"]["sessions_min"] = sum(triple)
+            self.compare(receipt, 1, data)
+            receipt["status"] = "failed"
+            result = self.compare(receipt, 1, data)
+            self.assertEqual(result["capacity_comparison"]["status"], "aligned")
+            self.assertEqual(result["status"], "failed")
+
+    def test_pooled_minimum_cannot_undercut_three_history_minima(self):
+        receipt = capacity()
+        receipt["seconds"][0]["aggregate"]["sessions_min"] = 8
+        self.compare(receipt, 1)
 
     def test_comparison_rejects_incompatible_profiles_and_claims(self):
         for key, value in (("profile", "MARKER"), ("placement", "any"), ("transport", "masque"),

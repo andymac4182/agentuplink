@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T14:52:10+10:00
+Last updated: 2026-12-29T09:51:26+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1875,7 +1875,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | AU-REDIS-DRIVER-07 | [x] Preserve FIFO rejection and refund queue credit if the driver drops during mailbox cleanup. | verified local | codex-kookaburra | [Interrupted cleanup checks](testing.md#shared-redis-drain-schedules). Before the cutoff, queued work keeps the timeout. Later publications get Closed. The driver returns without waiting for publication and the last active sender releases remaining credit. | 2026-12-28T10:53:08+10:00 |
 | AU-HTTP-PIN-01 | [x] Distinguish the historical HTTP pin from current recovery controls. | verified local | codex-teal | Checked the [HTTP pin qualification](production-readiness.md#verified-http-build) against the pinned and current source and operator docs. Documentation scope only. Artifact and target acceptance remain open. | 2026-12-28T13:28:16+10:00 |
 | AU-SHARD-TOPOLOGY-01 | [ ] Check the consistency of synthetic three-relay identities, shared Redis and aligned full seconds offline. | in progress | codex-fulmar | A missing field can hide malformed values. Reject invalid data before reporting gaps and rerun the [offline preflight tests](shard-topology.md#try-the-two-second-fixture). | — |
-| AU-SHARD-TOPOLOGY-02 | [ ] Compare a topology with a separate saved capacity report offline. | in progress | codex-fulmar | Compare the profile, window, observation order and per-relay minima against the checker at `a15e29be`. Keep capacity scoring and physical verification separate. | — |
+| AU-SHARD-TOPOLOGY-02 | [ ] Compare a topology with a separate saved capacity report offline. | in progress | codex-fulmar | At `d871c7ae` check stale observations within a second, zero occupancy in a claimed successful control and aggregate contradictions in addition to profile, interval, order and coverage. Keep capacity scoring separate. | — |
 
 On macOS arm64 at `f85eba7e`, Rust 1.100.1 and Node 26.15.1, 14 focused Rust tests and 21 AI SDK tests passed.
 Workspace formatting and strict all-targets Clippy for the eight named crates passed.
@@ -5848,3 +5848,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T14:41:14+10:00 | AU-SHARD-TOPOLOGY-01 | first completion | On macOS with Python 3.14.5 at `530475b3`, `python3 -I -B scripts/test_shard_topology.py -v` passed 13 tests. The [two-second fixture](shard-topology.md#try-the-two-second-fixture) passed a 5 ms skew budget and failed at 4 ms. Duplicate hosts, changed boots and primary runs, shifted boundaries, corrected clock overflow and missing history were rejected. The separate checker at `44ddfeef` kept its synthetic 20-second echo trial incomplete. No service, hardware or capacity verification. |
 | 2026-12-28T14:52:10+10:00 | AU-SHARD-TOPOLOGY-01 | reopening | At `677c841e`, a missing host field hid a nonfinite number or an invalid integer in the same record. Each returned incomplete instead of invalid. |
 | 2026-12-28T14:52:10+10:00 | AU-SHARD-TOPOLOGY-02 | new scope | Add an optional comparison against the saved schema 1 capacity report. A shifted control can be internally consistent on its own. No physical or freshness verdict. |
+| 2026-12-29T09:51:26+10:00 | AU-SHARD-TOPOLOGY-02 | additional comparison cases | At `d871c7ae`, edited synthetic reports with a second observation at +599 ms for a +600 ms slot, aligned zero occupancy labelled successful, or a pooled minimum below the declared host minima all returned aligned. Cover these cases without scoring traffic. |
