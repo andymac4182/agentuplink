@@ -149,6 +149,42 @@ timeout -k 5s 30s python3 -I -B -m unittest discover -s tests/redis-transport-co
 test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
 ```
 
+#### Offline cleanup results
+
+At `84404c2a0060eb92fe5aa54ed78a6a868211c072` on macOS 27.0 arm64 with Rust
+1.100.1, the offline commands above and exact contract filters passed.
+The counts below include each test once per binary. The three focused
+repeats also passed. Both format checks, strict all-target Clippy, locked
+offline compilation and 18 Python tests passed. The first development
+Clippy run caught an unchecked read in the scripted supervisor. It now
+requires EOF.
+
+| Target | Passed offline | Ignored and unrun | Seeds compiled only |
+| --- | ---: | ---: | ---: |
+| Transport crate | 108 | 19 | 0 |
+| Twin crate, including two doc tests | 143 | 5 | 0 |
+| Transport contract | 64 | 133 | 24 |
+| Twin contract | 60 | 54 | 24 |
+
+Both clients passed 78 in-memory probe cases each. The name lists
+from `--list` and `--list --ignored` matched both checked-in case
+mappings. The seeded binaries list 211 Transport and 128 Twin names,
+plus eight supervisor tests and two contract guards each. The Transport
+crate's TLS cancellation test also receives no upstream credit.
+
+The stalled close returned a timeout while the scripted child still
+held its resources. Releasing the gate allowed the deferred waiter to
+collect its exit. The simulated kill, parent EOF and malformed readiness
+report all released the port and private directory. The shell wrapper
+detected a synthetic leftover on both successful and failing commands.
+No fixture directories remained after the trials.
+
+All Redis, module and live fault cases remain on hold for follow-up
+review. In particular, verify real supervisor cleanup and the TLS
+reconnect and replication paths. Forced exit during active TLS or
+replication remains untested. Neither full pin audit, upstream execution,
+workspace build nor hosted CI ran.
+
 #### Offline result on `7f9fa4d8`
 
 Before the cleanup changes, the offline checks at

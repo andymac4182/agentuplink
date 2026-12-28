@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T13:03:28+10:00
+Last updated: 2026-12-28T13:13:42+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5918,3 +5918,6 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T12:50:03+10:00 | AU-REDIS-FIXTURE-02 | reopened | Review at `c7e9a821` identified cancellation before accept as a gap in the TLS reconnect evidence at `1e575559`. A shared listener can queue a stale socket for the next handshake. |
 | 2026-12-28T12:50:03+10:00 | AU-REDIS-FIXTURE-03 | reopened | The deadline check at `1e575559` covered a wait in isolation. Exercise a stalled close directly and verify eventual reaping. Cover loss of the runner after the simulated owner reports readiness, including cleanup when the test fails. |
 | 2026-12-28T13:03:28+10:00 | AU-REDIS-FIXTURE-05 | cleanup follow-up | Review of the combined fixtures cleared the previous integration blockers. Fix the remaining shutdown and TLS cancellation schedules on `c7e9a821`. Require the new local checks in the audit without crediting any upstream source. The live hold continues through follow-up review. |
+| 2026-12-28T13:13:42+10:00 | AU-REDIS-FIXTURE-02 | offline verification | At `84404c2a0060eb92fe5aa54ed78a6a868211c072` the [synthetic TLS check](testing.md#offline-cleanup-results) waited for socket readiness without polling accept again, cancelled after a ClientHello on a second attempt and verified a third connection through the same factory. Three further repeats passed. Keep open for follow-up review and the live child, certificate, replacement and replica checks. |
+| 2026-12-28T13:13:42+10:00 | AU-REDIS-FIXTURE-03 | offline verification | On `84404c2a` a gated child remained owned past a timed-out close, then exited and was reaped. The scripted forced exit, pipe EOF and malformed startup report all released the listener and directory. The cleanup checks passed across five binaries and three more focused runs. Confirm live Redis teardown after review. |
+| 2026-12-28T13:13:42+10:00 | AU-REDIS-FIXTURE-05 | offline verification | [Checks at `84404c2a`](testing.md#offline-cleanup-results) passed on macOS 27.0 arm64 with Rust 1.100.1. Transport and Twin passed 108 and 143 distinct crate checks, 64 and 60 filtered contract checks, and 78 in-memory probe cases each. Both formatting checks, strict all-target Clippy, locked seeded compilation and 18 Python tests passed. Both checked-in case lists reconcile with compiled names. No ignored or live tests, seed execution, full source audits, workspace build or hosted CI. |
