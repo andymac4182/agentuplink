@@ -1,9 +1,10 @@
 # Small macOS idle relay RSS trial
 
-AU-IDLE-TRIAL-01 through AU-IDLE-TRIAL-05 are open. Only synthetic Python checks
-have run. This trial estimates the resident memory of **one relay process**
-on loopback. It gives no fleet capacity, CPU, swap, application response,
-rotation or acceptance result.
+[AU-IDLE-TRIAL-01 through AU-IDLE-TRIAL-07](tasks.md#idle-connections-on-the-relay)
+remain open. The checks for this wrapper revision use synthetic Python fixtures.
+This trial estimates the resident memory of **one relay process** on loopback.
+It gives no fleet capacity, CPU, swap, application response, rotation or
+acceptance result.
 
 ## Before a run
 
@@ -106,10 +107,13 @@ a control. The only larger pair is `--levels 128,512`.
   Earlier drivers use `LocalProgress`. The wrapper owns the macOS sampler,
   per-second relay checks, timing and arithmetic on both paths. No sibling
   checkout is loaded at runtime.
-* Each preparation command has 60 seconds, each join has 45 scheduled
-  checks and the trial has a 360-second alarm and clock deadline.
-  File preparation runs in its own process
-  group. Redis leads a fresh group for the remaining fixture and samplers.
+* Each preparation command must finish before 60 seconds from launch.
+  The wrapper rechecks the Darwin clock after each wait, even on exit zero.
+  Each join has 45 scheduled checks. The last plateau report must finish
+  before the 360-second trial deadline. The wrapper checks the clock again
+  before disarming the alarm, so sleep cannot turn a late return into success.
+* File preparation runs in its own process group. Redis leads a fresh group
+  for the remaining fixture and samplers.
   The wrapper defers interruptions during child registration and shutdown.
   It checks the original child handles and process group around each read.
 * Shutdown signals the dedicated group only with a confirmed live member,

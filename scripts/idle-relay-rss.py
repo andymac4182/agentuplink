@@ -264,9 +264,14 @@ class Trial(fleet["Fleet"]):
         if not self.protected:
             raise InvalidTrial(reason)
 
+    def check_deadline(self):
+        now = clock_ns()
+        require(now < self.deadline, "360 second trial deadline")
+        return now
+
     def alive(self):
         require(not self.interrupted, self.interrupted)
-        require(clock_ns() < self.deadline, "360 second trial deadline")
+        self.check_deadline()
         for child, pid in self.children.items():
             require(child.pid == pid and child.poll() is None, f"child PID {pid} exited or changed")
             require(os.getpgid(pid) == self.group, "child left the trial process group")
@@ -306,11 +311,14 @@ class Trial(fleet["Fleet"]):
             require(f"process_id:{self.redis.pid}" in info.splitlines(), "wrong disposable Redis PID")
             words = (*words[:2], "private-catalog", *words[3:])
         step = words[2]
+        deadline = min(self.deadline, clock_ns() + 60 * SECOND)
         worker = self.spawn(step, self.program(*words))
-        status = worker.wait(timeout=60)
+        status = worker.wait(timeout=remaining(deadline))
         del self.children[worker]
         if not self.children:
             self.group = 0
+        # A successful wait can still be late after macOS sleep.
+        require(self.check_deadline() < deadline, f"fleet {step} missed 60 second deadline")
         require(status == 0, f"fleet {step} failed")
         if step == "files":
             self.check_fixture()
@@ -544,6 +552,7 @@ def main(argv):
                          reader=Progress.__name__, rate=RATE, settle_s=SETTLE, samples=SAMPLES)
             signal.alarm(360)
             result = measure(trial)
+            trial.check_deadline()
         finally:
             if trial is not None:
                 try:

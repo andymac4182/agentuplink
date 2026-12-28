@@ -187,6 +187,7 @@ class LocalTrial(unittest.TestCase):
             self.args.extend(["--" + role, str(binary)])
         self.now = 0
         self.suspended = 0
+        self.wait_suspensions = {}
         self.slow_reads = set()
         self.next_report = {}
         self.children = {}
@@ -294,6 +295,11 @@ class LocalTrial(unittest.TestCase):
             if name == "prepare":
                 name = flags["--step"]
                 self.assertEqual(flags["--device-host"], "")
+                if name in self.wait_suspensions:
+                    def finish(*, timeout):
+                        self.suspended += self.wait_suspensions[name]
+                        return 0
+                    child.wait.side_effect = finish
                 if name == "files":
                     self.assertNotIn("quiet_tls", flags["--settings"])
                     self.files(flags["--settings"])
@@ -492,6 +498,8 @@ class LocalTrial(unittest.TestCase):
                 self.children[name].wait.assert_called_once_with(timeout=0)
         if self.fault == "interrupted wait":
             self.assertEqual(self.children["redis"].wait.call_count, 2)
+        if self.fault == "suspended deadline":
+            self.children["files"].wait.assert_called_once_with(timeout=0)
         if self.fault in ("nonzero", "legacy", "unsupported", "missing line", "short manifest",
                           "nonempty t3", "missing t3", "catalog error"):
             self.assertNotIn("relay", self.children)
@@ -525,6 +533,63 @@ class LocalTrial(unittest.TestCase):
                 for group in following["generators"]:
                     self.assertGreater(group["earliest_ns"], row["after_ps_ns"])
             self.assertEqual(len(origins), 1)
+
+    def reject_late_wait(self, step, seconds):
+        self.wait_suspensions[step] = seconds
+        self.fault = "late preparation"
+        rows = self.simulate()
+        self.assertEqual([row["step"] for row in rows], ["start", "failed"])
+        self.assertIn(step, rows[-1]["reason"])
+        self.assertIn("60 second", rows[-1]["reason"])
+        self.children[step].wait.assert_called_once_with(timeout=60)
+        self.assertNotIn("redis" if step == "files" else "origin", self.children)
+
+    def test_suspend_during_files_wait(self):
+        self.reject_late_wait("files", 61)
+
+    def test_suspend_during_private_catalog_wait(self):
+        self.reject_late_wait("private-catalog", 61)
+
+    def test_wait_at_deadline_is_late(self):
+        self.reject_late_wait("private-catalog", 60)
+
+    def finish_at(self, seconds):
+        report = Trial.report
+        checks = []
+
+        def after_report(name):
+            checks.append(self.alarm.call_count)
+            return self.clock_ns(name)
+
+        def delayed(trial, step, **values):
+            report(trial, step, **values)
+            if step == "plateau" and values["ready"] == self.high:
+                self.suspended = seconds - self.now
+                self.clock.clock_gettime_ns = after_report
+
+        with patch.object(Trial, "report", delayed):
+            rows = self.simulate()
+        self.assertIn(1, checks, "no clock check between the final report and alarm(0)")
+        return rows
+
+    def test_both_waits_and_completion_just_inside_deadlines(self):
+        self.wait_suspensions = {"files": 59.999999999, "private-catalog": 59.999999999}
+        rows = self.finish_at(359.999999999)
+        self.assertEqual(rows[-1]["step"], "summary")
+
+    def reject_late_completion(self, seconds):
+        self.fault = "late completion"
+        rows = self.finish_at(seconds)
+        self.assertEqual(self.ps_calls, 90)
+        self.assertEqual([row["step"] for row in rows[-2:]], ["plateau", "failed"])
+        self.assertEqual(rows[-1]["reason"], "360 second trial deadline")
+        self.assertFalse(any(row["step"] == "summary" for row in rows))
+
+    def test_final_report_at_deadline_is_late(self):
+        self.reject_late_completion(360)
+
+    def test_suspend_during_final_report_without_alarm_delivery(self):
+        self.reject_late_completion(365)
 
     def test_slow_ps_waits_for_strictly_newer_heartbeats_in_the_same_tick(self):
         self.slow_reads = {31, 61, 90}
