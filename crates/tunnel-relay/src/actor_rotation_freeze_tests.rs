@@ -883,6 +883,93 @@ impl FreezeFixture {
     }
 }
 
+/// M6-C955: what waited for more frames leaves before the writer's barrier,
+/// and during the attempt each frame is confirmed at once.
+#[cfg(feature = "relay-confirmation-batching")]
+#[tokio::test]
+async fn waiting_acks_leave_before_the_barrier_of_a_rotation() {
+    for full in [false, true] {
+        let mut fixture = FreezeFixture::new("waiting-acks", false);
+        let _reader = attach_http_stream(
+            &mut fixture,
+            STREAM_ID,
+            super::HTTP_FORWARD_STREAM_OPERATION,
+        );
+        let session = fixture
+            .actor
+            .sessions
+            .get_mut(&fixture.key.scope())
+            .expect("fixture session");
+        session.http_response_growth = true;
+        let settled = session.rotation.take();
+        let data = |sequence| Frame::data(1, 1, STREAM_ID, sequence, 0, vec![1; 100]);
+        for sequence in 1..=3 {
+            fixture.connector_frame(data(sequence)).await;
+        }
+        assert!(drain_data(&mut fixture.old_rx).is_empty(), "all three wait");
+
+        fixture
+            .actor
+            .sessions
+            .get_mut(&fixture.key.scope())
+            .expect("fixture session")
+            .rotation = settled;
+        if full {
+            let writer = fixture.session().data_tx().unwrap();
+            while writer.try_send(DataOutbound::Close).is_ok() {}
+            fixture.actor.begin_rotation_quiesce(&fixture.key);
+            assert_eq!(fixture.phase(), RotationPhase::Preparing);
+            assert_eq!(fixture.session().owed_acks[&STREAM_ID].sequence, 3);
+            assert!(
+                drain_data(&mut fixture.old_rx)
+                    .iter()
+                    .all(|item| matches!(item, Observed::Close))
+            );
+        }
+        fixture.quiesce();
+        let items = drain_data(&mut fixture.old_rx);
+        assert!(
+            matches!(
+                items.as_slice(),
+                [Observed::Frame(ack), Observed::Barrier(_)]
+                    if ack.kind == FrameKind::Ack && ack.ack == 3
+            ),
+            "the ACK is ahead of the barrier"
+        );
+        fixture.connector_frame(data(4)).await;
+        assert!(matches!(
+            drain_data(&mut fixture.old_rx).as_slice(),
+            [Observed::Frame(ack)] if ack.kind == FrameKind::Ack && ack.ack == 4
+        ));
+    }
+}
+
+#[cfg(feature = "relay-confirmation-batching")]
+#[tokio::test]
+async fn response_growth_never_delays_filesystem_acks_or_credit() {
+    let mut f = FreezeFixture::new("filesystem-acks", false);
+    let _watchers = attach_http_stream(&mut f, STREAM_ID, super::FS_STREAM_OPERATION);
+    let session = f.actor.session_mut(&f.key).unwrap();
+    session.http_response_growth = true;
+    session.rotation = None;
+    let before = f
+        .stream()
+        .sequence
+        .direction(Direction::ConnectorToRelay)
+        .receive_credit();
+    f.connector_frame(Frame::data(1, 1, STREAM_ID, 1, 0, vec![7; 32]))
+        .await;
+    let (tx, mut rx) = oneshot::channel();
+    f.actor
+        .read_http_stream(&f.key, STREAM_ID, OPERATION_ID, tx);
+    assert!(matches!(rx.try_recv(), Ok(super::HttpRead::Data(body)) if body.len() == 32));
+    assert!(matches!(drain_data(&mut f.old_rx).as_slice(),
+        [Observed::Frame(ack), Observed::Frame(credit)]
+            if ack.kind == FrameKind::Ack && ack.ack == 1
+                && credit.kind == FrameKind::WindowUpdate && credit.window == before + 32
+    ));
+}
+
 #[tokio::test]
 async fn socket_counts_follow_attachment_through_commit_retirement_and_abort() {
     let mut fixture = FreezeFixture::new("metric-commit", false);

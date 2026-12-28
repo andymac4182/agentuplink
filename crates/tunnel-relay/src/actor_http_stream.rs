@@ -149,9 +149,10 @@ pub(crate) struct HttpStreamState {
     parked_high_water: usize,
     replay_high_water: usize,
     delivered_bytes: u64,
-    /// Receive credit released by reads but not yet advertised because the
-    /// data queue refused the WINDOW_UPDATE.
+    /// Credit released by reads but still waiting for a WINDOW_UPDATE.
     credit_owed: u64,
+    #[cfg(feature = "relay-confirmation-batching")]
+    pub(super) pending_ack: confirm::PendingAck,
     reader: Option<oneshot::Sender<HttpRead>>,
     /// The connector→owner half-close (FIN buffered/delivered, RESET).
     receive: ReceiveHalf,
@@ -997,6 +998,10 @@ pub(super) fn enqueue_http_chunk(
         encoded,
         budget.clone(),
     )));
+    #[cfg(feature = "relay-confirmation-batching")]
+    if let Some(http) = stream.http.as_mut() {
+        http.pending_ack.settle(ack);
+    }
     budget.pressure().record_data_enqueue(bytes);
     budget
         .pressure()
@@ -1036,6 +1041,8 @@ impl HttpStreamState {
                 replay_high_water: 0,
                 delivered_bytes: 0,
                 credit_owed: 0,
+                #[cfg(feature = "relay-confirmation-batching")]
+                pending_ack: confirm::PendingAck::default(),
                 reader: None,
                 receive: ReceiveHalf::Open,
                 send: SendHalf::default(),
@@ -1369,6 +1376,16 @@ impl HttpStreamState {
         }
     }
 
+    #[cfg(feature = "relay-confirmation-batching")]
+    pub(super) const fn receive_window(&self) -> usize {
+        self.receive_window
+    }
+
+    #[cfg(all(test, feature = "relay-confirmation-batching"))]
+    pub(super) const fn set_receive_window_for_test(&mut self, window: usize) {
+        self.receive_window = window;
+    }
+
     pub(crate) const fn credit_owed(&self) -> u64 {
         self.credit_owed
     }
@@ -1506,6 +1523,8 @@ impl RelayActor {
             let _ = response.send(HttpRead::Closed);
             return;
         };
+        #[cfg(feature = "relay-confirmation-batching")]
+        let batch_credit = session.can_batch_confirmations();
         let Some(stream) = session
             .streams
             .get_mut(&stream_id)
@@ -1537,6 +1556,24 @@ impl RelayActor {
         // about. Track a refused update once, even when the reader
         // consumes several more chunks while the writer is full.
         // With no carrier the activation path reissues credit.
+        #[cfg(feature = "relay-confirmation-batching")]
+        if batch_credit
+            && !stream.credit_reissue_pending
+            && let Some(http) = stream.http.as_mut().filter(|http| http.is_http_forward())
+        {
+            if http.receive.fin_received() {
+                http.settle_credit();
+                return;
+            }
+            // Never skip the read that triggers a wide WebSocket window,
+            // or delay a previous refusal that is already due for retry.
+            if !bulk
+                && confirm::credit_can_wait(http.credit_owed, http.receive_window)
+                && !session.http_credit_waiting.contains(&stream_id)
+            {
+                return;
+            }
+        }
         if let Some(carrier) = &session.active_carrier {
             let reissue = stream.credit_reissue_pending;
             // A slot may have opened after an earlier refusal. Leave

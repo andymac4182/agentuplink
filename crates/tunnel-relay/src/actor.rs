@@ -82,6 +82,9 @@ mod admission_turns;
 #[path = "actor_candidate_failure.rs"]
 mod candidate_failure;
 pub use candidate_failure::CandidateFailureReports;
+#[cfg(feature = "relay-confirmation-batching")]
+#[path = "actor_confirm.rs"]
+mod confirm;
 #[path = "actor_warm.rs"]
 mod warm;
 pub use warm::WarmCandidateCounters;
@@ -11777,6 +11780,23 @@ impl RelayActor {
         sequence: u64,
     ) -> Result<(), &'static str> {
         self.retry_owed_acks(key);
+        let ack = tunnel_protocol::rotation_control::StreamAck::new(stream_id, sequence);
+        self.queue_ack_after_retry(key, data_tx, budget, bytes, generation, ack)
+    }
+
+    /// A batch retries existing debt once before its first ACK. Retrying
+    /// the entire table between streams is quadratic on a full writer.
+    fn queue_ack_after_retry(
+        &mut self,
+        key: &SessionKey,
+        data_tx: &mpsc::Sender<DataOutbound>,
+        budget: &QueueBudget,
+        bytes: Vec<u8>,
+        generation: u64,
+        ack: tunnel_protocol::rotation_control::StreamAck,
+    ) -> Result<(), &'static str> {
+        let stream_id = ack.stream_id;
+        let sequence = ack.acknowledged;
         match queue_flow_control(data_tx, budget, bytes) {
             Ok(()) => {
                 // A later cumulative ACK for the stream supersedes the owed
@@ -11792,10 +11812,9 @@ impl RelayActor {
                         session.flow_control_owed_deadline.clear();
                     }
                 }
-                Ok(())
             }
             Err(QueueRefusal::Closed) if !self.disconnect_pending(key, stream_id, data_tx) => {
-                Err(QueueRefusal::Closed.flow_control_close_reason())
+                return Err(QueueRefusal::Closed.flow_control_close_reason());
             }
             Err(QueueRefusal::Budget | QueueRefusal::Full | QueueRefusal::Closed) => {
                 let limit = self.owed_ack_limit(key);
@@ -11822,9 +11841,11 @@ impl RelayActor {
                 session
                     .flow_control_owed_deadline
                     .arm_once(|| Instant::now() + OWNER_FORGET_FAILURE_TIMEOUT);
-                Ok(())
             }
         }
+        #[cfg(feature = "relay-confirmation-batching")]
+        self.settle_batched_ack(key, stream_id, sequence);
+        Ok(())
     }
 
     /// Hard bound on the ACKs one session may owe at once (review of #199).
@@ -12537,6 +12558,8 @@ impl RelayActor {
             return false;
         }
         if let Some(http) = stream.http.as_mut() {
+            #[cfg(feature = "relay-confirmation-batching")]
+            http.pending_ack.settle(ack);
             http.note_terminal_sequenced(terminal, sequence, generation);
         }
         true
@@ -15774,6 +15797,12 @@ impl RelayActor {
         if !self.flush_owner_stream_forgets(key) {
             return;
         }
+        // A refused ACK must get a writer slot before the old barrier.
+        // The tick retries PREPARING and fences a failed writer.
+        #[cfg(feature = "relay-confirmation-batching")]
+        if !matches!(self.flush_batched_acks(key), Ok(true)) {
+            return;
+        }
         let configured_limit = self.options.limits.max_streams_per_device;
         let (quiesce, active_tx, prepared_state, max_roster_entries) = {
             let Some(session) = self.session_for(key) else {
@@ -18984,6 +19013,11 @@ impl RelayActor {
         // the carrier that died was lost with it (M4-52): reissue each live
         // stream's whole credit, owed debt included, on the successor, or the
         // connector's next write waits for it forever.
+        #[cfg(feature = "relay-confirmation-batching")]
+        if let Err(reason) = self.flush_batched_acks(key) {
+            self.protocol_failure(key, reason).await;
+            return;
+        }
         self.reissue_receive_credit_after_recovery(key);
         self.answer_late_resets(key);
     }
@@ -21618,6 +21652,10 @@ impl RelayActor {
                 return;
             };
             let writer_frozen = Self::rotation_frozen(session);
+            #[cfg(feature = "relay-confirmation-batching")]
+            let batch_acks = !carrier_is_candidate
+                && session.can_batch_confirmations()
+                && !session.owed_acks.contains_key(&received_stream_id);
             // docs/protocol.md "Freeze each writer": once the connector has
             // attested its immutable fence with ROTATE_FROZEN, no sequenced
             // frame may follow it on the old carrier unless the coordinator
@@ -21873,6 +21911,19 @@ impl RelayActor {
                                 stream_terminal_receipt_observed = true;
                                 stream.clean_close.apply(CleanCloseEvent::ConnectorTerminal);
                                 http.accept_fin();
+                                // Credit held before FIN is no longer useful.
+                                // Leave any successor's explicit reissue intact.
+                                #[cfg(feature = "relay-confirmation-batching")]
+                                if session.http_response_growth
+                                    && http.is_http_forward()
+                                    && http.credit_owed() != 0
+                                    && !stream.credit_reissue_pending
+                                {
+                                    http.settle_credit();
+                                    session
+                                        .http_credit_waiting
+                                        .retain(|&id| id != received_stream_id);
+                                }
                             }
                             FrameKind::Reset => {
                                 stream_terminal_receipt_observed = true;
@@ -22059,7 +22110,16 @@ impl RelayActor {
                     }
                 }
             }
-            if !invalid && Self::should_ack_m2_frame(frame_kind) {
+            let ack_now = !invalid && Self::should_ack_m2_frame(frame_kind);
+            // A gap, repeat, discard or terminal always elicits the current
+            // contiguous cursor. Only ordinary in-order HTTP DATA can wait.
+            #[cfg(feature = "relay-confirmation-batching")]
+            let ack_now = ack_now
+                && !(batch_acks
+                    && frame_kind == FrameKind::Data
+                    && disposition == ReceiveDisposition::Accepted
+                    && stream.defer_http_ack(frame_sequence, input_bytes));
+            if ack_now {
                 let ack_sequence = stream
                     .sequence
                     .direction(Direction::ConnectorToRelay)
@@ -22545,6 +22605,11 @@ impl RelayActor {
                 self.retry_writer_held_http_for(key);
             }
             self.retry_failed_terminals(key);
+            #[cfg(feature = "relay-confirmation-batching")]
+            if let Err(reason) = self.flush_batched_acks(key) {
+                self.protocol_failure(key, reason).await;
+                continue;
+            }
             // Quiet sessions may see neither another read nor a session
             // command to retry a refused WINDOW_UPDATE (M4-29, M6-C474).
             self.redrive_owed_http_credit(key);

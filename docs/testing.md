@@ -1019,6 +1019,70 @@ Property tests generate event sequences with reordered, repeated, and dropped ev
 
 Use reproducible seeds and preserve minimized failing event traces. Add a regression case for each discovered failure rather than relying on a longer random run alone.
 
+### Relay confirmation batching
+
+For M6-C955 (Switchyard 6A), the relay's `relay-confirmation-batching`
+Cargo feature is off by default. It requires the existing two-sided
+`small-256` response-growth negotiation. That path already allows up to
+128 unacknowledged frames per HTTP stream. Ordinary exits and 9P retain
+their immediate ACK and credit behavior. The join keeps the HELLO,
+replay limits and UUID sources from `d7223d51`.
+
+The [actor tests](../crates/tunnel-relay/src/actor_confirm_tests.rs)
+set the negotiation result directly. They separate contiguous receipt from
+read credit and cover sibling streams, ACKs carried on DATA, refusals,
+terminals, duplicates, gaps and a replacement writer. The
+[threshold tests](../crates/tunnel-relay/src/actor_confirm.rs) check the
+eighth frame and the lesser of 64 KiB or one eighth of the window. In the
+128 KiB fixture, 100 reads of 200 bytes should produce 12 ACKs and one
+WINDOW_UPDATE, then one of each on the maintenance tick. The
+[rotation fixture](../crates/tunnel-relay/src/actor_rotation_freeze_tests.rs)
+requires the last held ACK ahead of the barrier even after queue pressure.
+It also checks 9P on a growth-enabled session.
+
+Run these commands from this worktree root in the serial unit slot.
+Use one dedicated target directory throughout. The five
+[leaving-device checks](../crates/tunnel-relay/src/http/leaving_device_tests.rs)
+use synthetic loopback sockets and have a separate filter so their results
+can be compared with the source report.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/work/target-bellbird-6a"
+export CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+export CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true RUST_TEST_THREADS=1
+cargo test --locked -j 1 -p tunnel-relay --lib -- --test-threads=1 \
+  actor::data_budget_boundary_tests:: actor::rotation_freeze_tests:: \
+  m2_ack_ m6c160_ recovery_activation_reissues_credit a_refused_recovery_credit_reissue
+cargo test --locked -j 1 -p tunnel-relay --lib --features relay-confirmation-batching -- --test-threads=1 \
+  actor::confirm::tests:: actor::data_budget_boundary_tests:: actor::rotation_freeze_tests:: \
+  m2_ack_ m6c160_ recovery_activation_reissues_credit a_refused_recovery_credit_reissue
+cargo clippy --locked -j 1 -p tunnel-relay --all-targets -- -D warnings
+cargo clippy --locked -j 1 -p tunnel-relay --all-targets --features relay-confirmation-batching -- -D warnings
+cargo clippy --locked -j 1 -p tunnel-relay --lib --no-default-features --features relay-confirmation-batching,relay-local-tickets -- -D warnings
+cargo test --locked -j 1 -p tunnel-relay --lib -- --test-threads=1 http::leaving_device_tests::
+cargo test --locked -j 1 -p tunnel-relay --lib --features relay-confirmation-batching -- --test-threads=1 http::leaving_device_tests::
+```
+
+**Historical evidence only.** The [source history](tasks.md#completion-history)
+on `e5cdf06f` includes an extra HELLO capability, increased exit replay
+limits and M6-C956's identifier changes. Its first report gave 190 → 81
+relay writes and 172 → 104 exit reads for 100 pieces, and 2.4 → 0.33 s
+at 80 ms with 1% loss, including a new exit with an older relay.
+On the `6485c97f` train the reported medians of three runs at that
+delay and loss were 0.76–0.81 → 0.27–0.30 s for one
+stream and 0.85–0.90 → 0.32–0.33 s for eight. System calls fell from
+708 to 578 on the relay and 478 to 323 on the exit. The report describes
+unchanged downloads, an older exit at 2.3–2.5 s, fourteen passing M2/M3/M4/M7
+gates and Clippy, and five leaving-device failures on both sides of the
+comparison at the control task size assertion. It reports no hosted CI.
+
+On the joined relay tree `750ba2e88b98` (macOS arm64, Rust 1.100.1),
+`cargo fmt --all -- --check` and `git diff --cached --check` passed.
+The serial checks above are pending. A unit pass would still leave the
+full locked workspace, [M1 and M2 acceptance](m2-verification.md#validation-commands),
+HTTP forwarding, filesystem recovery, [M7 edge cases](m7-edge-cases.md)
+including EC-030 and EC-044, mixed releases and performance reruns open.
+
 ### Shared Redis driver schedules
 
 The [driver tests](../crates/redis-transport/src/shared/schedules.rs) poll the
