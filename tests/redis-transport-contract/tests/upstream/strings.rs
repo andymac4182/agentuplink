@@ -329,7 +329,9 @@ async fn increments() {
         );
         assert!(matches!(run(&lane, "TTL k").await, Int(1..=100)));
         for (start, flags, expiration) in [("5", "", "EX 999"), ("10", "SATURATE", "EX 999 ENX")] {
-            assert_eq!(run(&lane, &format!("SET k {start} EX 100")).await, ok());
+            assert_eq!(run(&lane, &format!("SETEX k 100 {start}")).await, ok());
+            expect_error(&lane, "SETEX k 0 invalid", "ERR").await;
+            assert_eq!(run(&lane, "GET k").await, bulk(start));
             let before = run(&lane, "PEXPIRETIME k").await;
             check(
                 &lane,

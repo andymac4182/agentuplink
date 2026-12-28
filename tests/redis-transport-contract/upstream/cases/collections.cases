@@ -15,7 +15,7 @@
 2717 2852 2919 3103 | sorted::aggregate | - | Intersections and unions, unweighted and weighted SUM, MIN, MAX and COUNT. Check name-only, scores, stored cardinality and readback. Twin has no sorted-set algebra.
 3153 3185 5087 | sorted::scores_and_sampling | - | Inclusive lexical removal, random positive, negative and absent count with and without scores, ZMSCORE with holes. Twin has none of these commands.
 3233 3251 3388 | collections::sets | - collections::sets | Membership false and true, ordered multi-membership, rename and union count. Twin supports the initial SADD and SMEMBERS but lacks the tested commands.
-3262 3291 | collections::object_details | - | Inspect encoding, idle time, references and LFU counter before and after a read. Twin omits OBJECT.
+3262 3291 | collections::object_details | - runtime::excluded_verbs | Inspect encoding, idle time and references. Set the dedicated child to allkeys-lfu via CONFIG and check its counter before and after a read. Twin omits CONFIG and OBJECT.
 4761 4969 | sorted::pop | - | Single and multiple blocking pops, ordered nonblocking pops in both directions, remaining lengths, timeout and missing key. No sorted-set pops on Twin.
 4796 | sorted::updates | = | NX, XX, CH, LT, GT, unqualified updates and INCR. Check retained scores via ZRANGE and also ZSCORE on transport.
 4956 | - sorted::ranges sorted::pop | - sorted::ranges | No tuple decoder for synthetic flat or nested scores. Preserve the actual RESP2 shapes.
@@ -60,7 +60,8 @@
 [redis/src/lib.rs]
 52 | - | = | Crate import example without a Redis operation.
 70 | transaction::conflict | = | SET and GET on a leased connection. No r2d2 dependency or adapter.
-139 171 197 223 511 | strings::ordered_keys | = | Scalar operations, nil reads and MGET bytes. No implicit Rust target-type conversion.
+139 171 197 511 | strings::ordered_keys | = | Scalar operations, nil reads and MGET bytes. No implicit Rust target-type conversion.
+223 | strings::ordered_keys binary_round_trip collections::hashes collections::sets | strings::ordered_keys binary_round_trip collections::hashes collections::sets runtime::excluded_verbs | Scalar, nil, binary, HGETALL, SMEMBERS and MGET replies. HKEYS returns the remaining fields on Transport and Twin refuses it. Neither coerces results into typed Rust collections.
 153 | collections::object_details | - | MEMORY USAGE as separate arguments. Twin has no MEMORY command.
 305 | scan::values | - | Full SSCAN cursor traversal. No Twin SSCAN.
 329 377 | group::ordered_updates | = | SETs and GETs in a non-atomic group.

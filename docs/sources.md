@@ -31,6 +31,8 @@ both pins. The inventory verifies the Git tree and notice bytes before
 replaying the pinned parser inputs. Neither revision is a new dependency.
 
 - The [redis crate manifest](https://github.com/redis-rs/redis-rs/blob/beae89b8cf8880bb69520421cdba8a68344efda3/redis/Cargo.toml) names redis-rs/redis-rs and version 2.0.0-rc.7. SHA-256 of that file `8e4b76087dc1c9b02bf2c5bd41c45172df89772321bbd641441fd0cfd1ccc829`.
+- The [original streams file](https://github.com/redis-rs/redis-rs/blob/beae89b8cf8880bb69520421cdba8a68344efda3/redis/src/commands/streams.rs) has SHA-256 4c8225de298dd2198ce75f0bb7c0105f916abeb543d47df3ee2ee9fdcf80b2e1.
+- The [new streams file with two added status checks](https://github.com/redis-rs/redis-rs/blob/50ff1eb9bc9fa41ea6282022769bb3693f592d79/redis/src/commands/streams.rs) has SHA-256 ef5eab7a79aa95b395b0de92d53adf3fe94fe2bc185514c8514d3787005ccee1.
 - The [root BSD-3-Clause notice](https://github.com/redis-rs/redis-rs/blob/beae89b8cf8880bb69520421cdba8a68344efda3/LICENSE) has SHA-256 `500d6bc35e93b68ea9c8b41c37ba2de9357b19f701e1e0acb66a13e92b88144d`.
 - The [async cluster MIT notice](https://github.com/redis-rs/redis-rs/blob/beae89b8cf8880bb69520421cdba8a68344efda3/redis/src/cluster_handling/async_connection/LICENSE) has SHA-256 `7f4d8ae1bbfc175954345b1596873417dd9d9ecea31862137e5e2af0d0ccde64`.
 

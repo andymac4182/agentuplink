@@ -66,10 +66,12 @@ async fn large_line() {
     #[cfg(feature = "transport")]
     {
         let (lane, mut peer) = boundary::pair(data.len());
-        let got = peer
-            .exchange(group(&lane, &["PING", "PING"]), 2, &data, &[7])
-            .await;
-        assert_eq!(got, [Simple(vec![b'a'; 5000]), Int(1)]);
+        for width in [data.len(), 7] {
+            let got = peer
+                .exchange(group(&lane, &["PING", "PING"]), 2, &data, &[width])
+                .await;
+            assert_eq!(got, [Simple(vec![b'a'; 5000]), Int(1)]);
+        }
     }
     #[cfg(not(feature = "transport"))]
     invalid(&data).await;
@@ -78,6 +80,19 @@ async fn large_line() {
 #[tokio::test(start_paused = true)]
 async fn pipeline() {
     let data = input("pipeline");
+    // Submit the entire six-frame input in one write. A RESP3 map and
+    // push precede its trailing integer. The mixed batch must fail as a
+    // unit and that integer must never reach a subsequent caller.
+    let (lane, mut peer) = boundary::pair(256);
+    let batch = vec![args("PING"); 6];
+    assert_eq!(
+        peer.exchange(crate::pipeline(&lane, &batch), 6, &data, &[data.len()])
+            .await,
+        Err(Error::OutcomeUnknown)
+    );
+    assert_eq!(command(&lane, "PING").await, Err(Error::NotDispatched));
+
+    // Also establish exactly which prefix survives if already delivered.
     let (supported, tail) = data.split_at(data.iter().position(|&b| b == b'%').unwrap());
     let (io, mut peer) = duplex(256);
     let lane = open(io);

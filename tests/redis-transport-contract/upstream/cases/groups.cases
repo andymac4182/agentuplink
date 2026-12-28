@@ -3,7 +3,7 @@
 201 | strings::copy_and_type | - | TYPE for absent, string, list, set, sorted set and hash. Twin has no TYPE.
 293 616 1438 | strings::ordered_keys | = | Integer increment, distinct bare and argument PING replies and single and multi-key UNLINK counts.
 302 | - strings::increments | - | No IncrexOptions serializer. Exercise the flags directly only on transport.
-326 459 | strings::increments | - | INCREX value and actual increment for integer and float paths, saturation, rejected changes, expiry and ENX. Twin lacks INCREX.
+326 459 | strings::increments | - runtime::excluded_verbs | INCREX value and actual increment for integer and float paths, saturation, rejected changes, SETEX deadlines and ENX. Twin lacks INCREX and SETEX.
 572 | strings::increments | - | Match four full error lines as well as codes. Twin cannot issue INCREX.
 627 4107 | strings::copy_and_type | - | GETDEL and COPY with absent source, occupied target and REPLACE. Neither command is on Twin's list.
 642 4135 | strings::expiration | - | GETEX expiry and persistence, exact EXAT and PXAT timestamps. Twin lacks GETEX and expiry-time reads.

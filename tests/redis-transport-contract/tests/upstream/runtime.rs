@@ -215,18 +215,25 @@ async fn abandoned_watchdog() {
 async fn cancelled_rejection() {
     let (io, mut peer) = duplex(128);
     let lane = open(io);
-    let other = lane.clone();
-    let query = tokio::spawn(async move { command(&other, "GET a").await });
-    receive(&mut peer, GET).await;
-    query.abort();
-    assert!(query.await.unwrap_err().is_cancelled());
-    peer.write_all(b"-WRONGTYPE synthetic\r\n").await.unwrap();
-    let (answer, ()) = tokio::join!(command(&lane, "PING"), async {
-        receive(&mut peer, PING).await;
-        peer.write_all(b"+PONG\r\n").await.unwrap();
-    });
-    assert_eq!(answer, Ok(Simple(b"PONG".to_vec())));
-    assert!(timeout(TICK, peer.read_u8()).await.is_err());
+    for response in [
+        b"-WRONGTYPE synthetic\r\n".as_slice(),
+        b"-TRYAGAIN busy\r\n",
+    ] {
+        abandon(lane.clone(), &mut peer).await;
+        peer.write_all(response).await.unwrap();
+        // No repeat GET even beyond the reference's 64ms retry interval.
+        assert!(
+            timeout(Duration::from_millis(100), peer.read_u8())
+                .await
+                .is_err()
+        );
+        let (answer, ()) = tokio::join!(command(&lane, "PING"), async {
+            receive(&mut peer, PING).await;
+            peer.write_all(b"+PONG\r\n").await.unwrap();
+        });
+        assert_eq!(answer, Ok(Simple(b"PONG".to_vec())));
+        assert!(timeout(TICK, peer.read_u8()).await.is_err());
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -725,6 +732,8 @@ async fn excluded_verbs() {
     let (io, mut peer) = duplex(256);
     let lane = open(io);
     for family in [
+        "HKEYS HSCAN HMSET HINCRBY HINCRBYFLOAT",
+        "CONFIG OBJECT SETEX INCREX",
         "GEOADD GEODIST GEOHASH GEOPOS GEORADIUS GEORADIUSBYMEMBER",
         "VADD VCARD VDIM VEMB VGETATTR VINFO VLINKS VRANDMEMBER VREM VSETATTR VSIM",
         "HOTKEYS CLUSTER ROLE PUBLISH SPUBLISH PUBSUB",

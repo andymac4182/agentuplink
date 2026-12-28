@@ -48,10 +48,22 @@ async fn hashes() {
     )
     .await;
     #[cfg(feature = "transport")]
-    assert_eq!(
-        run(&lane, "HSCAN card 0").await,
-        Array(vec![bulk("0"), list(&["c", "4", "d", "8"])])
-    );
+    {
+        assert_eq!(
+            run(&lane, "HSCAN card 0").await,
+            Array(vec![bulk("0"), list(&["c", "4", "d", "8"])])
+        );
+        let mut fields: Vec<_> = array(run(&lane, "HKEYS card").await)
+            .into_iter()
+            .map(bytes)
+            .collect();
+        fields.sort();
+        assert_eq!(fields, [b"c", b"d"]);
+        assert_eq!(run(&lane, "HKEYS absent").await, Array(vec![]));
+        assert_eq!(run(&lane, "SET scalar s").await, ok());
+        expect_error(&lane, "HKEYS scalar", "WRONGTYPE").await;
+        assert_eq!(run(&lane, "GET scalar").await, bulk("s"));
+    }
 }
 
 #[tokio::test]
@@ -251,10 +263,14 @@ async fn object_details() {
         &[("FLUSHALL SYNC", ok()), ("EXISTS text number", Int(0))],
     )
     .await;
-    let lfu = Redis::with(&["--maxmemory-policy", "allkeys-lfu"]).await;
     check(
-        &lfu.lane().await,
+        &lane,
         &[
+            ("CONFIG SET maxmemory-policy allkeys-lfu", ok()),
+            (
+                "CONFIG GET maxmemory-policy",
+                list(&["maxmemory-policy", "allkeys-lfu"]),
+            ),
             ("SET text example", ok()),
             ("OBJECT FREQ text", Int(5)),
             ("GET text", bulk("example")),
