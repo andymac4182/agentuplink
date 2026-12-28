@@ -188,9 +188,13 @@ accepts negative bulk and array lengths as nil. Both local clients accept
 `$-1` and `*-1` and reject `$-2` and `*-2`. Transport accepts `$-01` and
 `*-01` as nulls. Twin rejects both. The tests exercise top-level and
 nested forms including padded nonnegative lengths and forced read splits.
-For a payload of length one, Transport accepts a 19-digit padded length
-and rejects a 20-digit length. Twin accepts both. For an integer ending
-in 1, both accept 4,095 leading zeroes. One more zero exceeds Twin's
+Both reject negative zero and padded negative two. For a bulk of one
+byte or an array of one item, Transport accepts a 19-digit padded
+length. The 20th digit alone produces a protocol syntax error with
+unknown dispatch outcome. Twin accepts 20 digits and up to 4,096.
+Its decoder and driver reject the 4,097th digit. Neither client needs
+a line terminator to detect the excess. For an integer ending in 1,
+both accept 4,095 leading zeroes. One more zero exceeds Twin's
 4,096-byte line limit, while Transport admits it within the overall
 byte budget. These two limit comparisons earn no upstream credit.
 

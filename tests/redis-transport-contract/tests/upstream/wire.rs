@@ -139,6 +139,37 @@ async fn signed_integers() {
     }
 }
 
+// Check the native failure before the shared adapter collapses all
+// post-dispatch protocol failures into OutcomeUnknown.
+async fn reject_length(wire: &[u8], split: usize) {
+    #[cfg(not(feature = "transport"))]
+    {
+        let mut decoder = fixture::wire::Decoder::default();
+        assert_eq!(decoder.decode_ref(&wire[..split]), Ok(None));
+        assert_eq!(decoder.decode_ref(wire), Err(Error::OutcomeUnknown));
+    }
+    for first in [wire.len(), split] {
+        let (lane, mut peer) = boundary::pair(wire.len());
+        let sizes = [first, wire.len()];
+        #[cfg(feature = "transport")]
+        {
+            let query = lane.0.run(transport::Request::new("PING"), end());
+            let error = peer.exchange(query, 1, wire, &sizes).await.unwrap_err();
+            assert_eq!(error.sent(), transport::Sent::Unknown);
+            assert!(matches!(
+                error.kind(),
+                transport::Kind::Protocol(transport::Violation::Syntax)
+            ));
+        }
+        #[cfg(not(feature = "transport"))]
+        assert_eq!(
+            peer.ping(&lane, wire, &sizes).await,
+            Err(Error::OutcomeUnknown)
+        );
+        assert_eq!(command(&lane, "PING").await, Err(Error::NotDispatched));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn length_forms() {
     // The upstream parser treats any negative length as nil. Local clients
@@ -153,6 +184,10 @@ async fn length_forms() {
         ("*-01\r\n", cfg!(feature = "transport").then_some(NullArray)),
         ("$-2\r\n", None),
         ("*-2\r\n", None),
+        ("$-0\r\n\r\n", None),
+        ("*-0\r\n", None),
+        ("$-02\r\n", None),
+        ("*-02\r\n", None),
         ("$+1\r\nx\r\n", None),
         ("*+1\r\n:5\r\n", None),
         ("$01\r\nx\r\n", Some(bulk("x"))),
@@ -172,18 +207,8 @@ async fn length_forms() {
             if let Some(value) = value {
                 valid(wire.as_bytes(), value).await;
             } else {
-                // Deliver once contiguously and once with a forced Pending
-                // immediately after the length marker, before any bad byte.
-                for prefix in [wire.len(), if nested { 5 } else { 1 }] {
-                    let (lane, mut peer) = boundary::pair(128);
-                    assert_eq!(
-                        peer.ping(&lane, wire.as_bytes(), &[prefix, wire.len()])
-                            .await,
-                        Err(Error::OutcomeUnknown),
-                        "{header:?}"
-                    );
-                    assert_eq!(command(&lane, "PING").await, Err(Error::NotDispatched));
-                }
+                // Split immediately after the length marker.
+                reject_length(wire.as_bytes(), if nested { 5 } else { 1 }).await;
             }
         }
     }
@@ -193,7 +218,12 @@ async fn length_forms() {
 async fn padded_lengths() {
     // Length fields have their own grammar. Test one byte and a one-item
     // array with different amounts of header padding.
-    for digits in [18, 19, 20, 21] {
+    let limit = if cfg!(feature = "transport") {
+        19
+    } else {
+        4096
+    };
+    for digits in [18, 19, 20, 21, 4096, 4097] {
         let length = format!("{:0digits$}", 1);
         for (header, want) in [
             (format!("${length}\r\nx\r\n"), bulk("x")),
@@ -203,18 +233,12 @@ async fn padded_lengths() {
                 (header.clone(), want.clone()),
                 (format!("*2\r\n{header}+OK\r\n"), Array(vec![want, ok()])),
             ] {
-                if cfg!(feature = "transport") && digits > 19 {
-                    // Stop immediately before the twentieth digit, including
-                    // when the padded field belongs to a nested item.
-                    let first = wire.find(&length).unwrap() + 19;
-                    let (lane, mut peer) = boundary::pair(128);
-                    assert_eq!(
-                        peer.ping(&lane, wire.as_bytes(), &[first, wire.len()])
-                            .await,
-                        Err(Error::OutcomeUnknown)
-                    );
-                    assert_eq!(command(&lane, "PING").await, Err(Error::NotDispatched));
-                    invalid(wire.as_bytes()).await;
+                if digits > limit {
+                    // The first excess digit suffices. No CRLF, body, sibling
+                    // or EOF should be necessary to retire the connection.
+                    let split = wire.find(&length).unwrap() + limit;
+                    reject_length(&wire.as_bytes()[..=split], split).await;
+                    reject_length(wire.as_bytes(), split).await;
                 } else {
                     valid(wire.as_bytes(), expected).await;
                 }
