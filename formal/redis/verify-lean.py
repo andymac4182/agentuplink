@@ -19,12 +19,34 @@ THEOREMS = {
         "deliveryBound atMostOnce noLateDelivery"
     ),
     "Script": "doneSilent sourceOnce exactFallback neverRetryUnknown",
+    "Bridge": "emitted dispatchCount oneDelivery unchanged noReplay retired cutoff arbitration",
+    "Debt": "detach beforeLast finalFrame nextOwner shutdown",
+    "Owned": (
+        "sumAppend splitBill otherOwner sameOwner lengthClear lengthAdmit older removeCharge "
+        "preserveBook fromEmptyBook staysSettled noSecondRefund"
+    ),
 }
+
+CONTROLS = [
+    ("Owned", "keep p a :: rest", "a :: rest", "⊢ owner (clear p (a :: xs) 0) 0 r = keep"),
+    ("Lifecycle", "(drainingTimeout, .finish .uncertain)",
+     "(waiting, .finish .uncertain)", "case sent.timeout"),
+    ("Reuse", "    | .withdrawn => ⟨s.epoch, retire k⟩",
+     "    | .live | .withdrawn => ⟨s.epoch, retire k⟩", "Event.hint :: rest"),
+    ("Bridge", ".finish .unsent => .expire 0 :: tail",
+     ".finish .unsent => .dispatch 0 extra :: tail", "emit n tail (Lifecycle.Effect.finish"),
+    ("Debt", "some _, .remove | some _, .install => s",
+     "some _, .install => s", "step (owed epoch n) (Event.control Reuse.Event.remove extra)"),
+]
 
 
 def verify(lean, source, *, reject=None):
+    args = [lean, "-j1", "-DwarningAsError=true"]
+    if reject is None:
+        # Subsequent modules import these exact, audited definitions.
+        args.extend(["-o", Path(os.environ["LEAN_PATH"]) / (source.stem + ".olean")])
     result = subprocess.run(
-        [lean, "-j1", "-DwarningAsError=true", source],
+        [*args, source.name], cwd=source.parent, timeout=30,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
     )
     if reject is not None:
@@ -56,7 +78,7 @@ def mutation(lean, name, old, new, reject):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tools", type=Path, help="Directory populated by install.sh")
-    parser.add_argument("--negative", action="store_true", help="Also require both mutations to fail")
+    parser.add_argument("--negative", action="store_true", help="Also require each mutation to fail")
     args = parser.parse_args()
     lean = args.tools.resolve() / "lean/bin/lean"
     os.environ.pop("LEAN_PATH", None)
@@ -67,18 +89,16 @@ def main():
     print(version, flush=True)
     if {p.stem for p in SOURCES.glob("*.lean")} != set(THEOREMS):
         raise SystemExit("Lean file inventory has changed")
-    for name in THEOREMS:
-        verify(lean, SOURCES / f"{name}.lean")
-    if args.negative:
-        # A connection that requeues an ambiguous write would permit replay.
-        mutation(lean, "Lifecycle", "(drainingTimeout, .finish .uncertain)",
-                 "(waiting, .finish .uncertain)", "case sent.timeout")
-        # Treat a stale hint as authority to remove a fresh live owner.
-        mutation(lean, "Reuse", "    | .withdrawn => ⟨s.epoch, retire k⟩",
-                 "    | .live | .withdrawn => ⟨s.epoch, retire k⟩", "Event.hint :: rest")
+    with tempfile.TemporaryDirectory(prefix="redis-imports-") as temp:
+        os.environ["LEAN_PATH"] = temp
+        for name in THEOREMS:
+            verify(lean, SOURCES / f"{name}.lean")
+        if args.negative:
+            for control in CONTROLS:
+                mutation(lean, *control)
     count = sum(len(names.split()) for names in THEOREMS.values())
     print(f"Lean verified {count} axiom-free theorems "
-          f"and detected {2 if args.negative else 0} deliberate mutations")
+          f"and detected {len(CONTROLS) if args.negative else 0} deliberate mutations")
 
 
 if __name__ == "__main__":

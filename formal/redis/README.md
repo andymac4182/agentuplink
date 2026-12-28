@@ -60,39 +60,58 @@ used Apple Silicon.
 
 The Lean files are executable specifications. The correspondence to Rust is
 manual. The checker requires every named theorem to pass `#print axioms`
-with no dependencies and treats warnings as errors. Two controls change private copies.
-Requeuing a timed-out dispatched request must break lifecycle accounting.
-Letting a stale hint retire a live owner must break the reuse proof.
+with no dependencies and treats warnings as errors. It builds imports in a
+private directory. Five controls change temporary copies. They must fail the
+corresponding proof when a timeout requeues dispatched work, a stale hint
+retires a live owner, rejection emits a dispatch, removal releases a slot
+with debt, or a refund leaves the charge available to return again.
 
 | Specification | Rust correspondence and guarantee |
 | --- | --- |
 | [Lifecycle](lean/Lifecycle.lean) | One submission from its wait for capacity through `Driver::gather` or `Request::commit_at`, expiry, receiver loss, a final frame or disconnect. For any finite event list the independent emission counts agree with the phase. At most one admission, handoff and terminal outcome occur. A terminal outcome survives any suffix. A pre-dispatch timeout is unsent. A dispatched timeout is uncertain, including a final frame sampled exactly at the deadline. Withdrawal records the caller leaving, without promising a notification to that caller. |
 | [Credit](lean/Credit.lean) | Transport `Taken` charges commands and bytes, with zero caller charge in this abstraction. Twin `Capacity` charges one item, encoded bytes and a caller slot. A queue return and a later slot return are separate events. At every legal prefix, each charge total equals returned plus held and held never exceeds its limit. A closed gate rejects future admissions even after refunds. |
-| [Reuse](lean/Reuse.lean) | Twin `Driver::withdraw`, `Deadlines::disarm`, `remove` and `vacant`. A waiting index can be released on confirmed withdrawal. A dispatched index must survive until its debt is drained. Arbitrary stale hints and earlier owners' withdrawals leave a replacement live. After removal the old owner can never reoccupy the index. |
-| [Wire](lean/Wire.lean) | Transport `Owed.left` and optional parcel, Twin `replies`, `Target::Pipeline.count` and optional producer. Expiry detaches a consumer without deleting a physical position. Expanding grouped requests into one owner per reply commutes with every finite schedule of dispatch, expiry, complete frames and connection loss. Draining one group emits exactly one delivery for a live owner or none for an expired one, and leaves the suffix intact. An independent count of deliveries across interleaved events is bounded by the number of submissions for that identity. With fresh identities this excludes duplicate delivery and any delivery after expiry. An observed unsolicited frame ends the connection. |
-| [Script](lean/Script.lean) | `Shared::script` and Twin `Call::use_source`. A hash call may fall back to source once, only on a complete top-level Redis `NOSCRIPT`. An unknown result never authorizes another attempt. |
+| [Owned](lean/Owned.lean) | Each successful admission adds a fresh logical ticket. Queue, caller or combined refunds can return only the ticket's remaining components. For arbitrary finite action lists, held credit equals the sum of outstanding tickets and stays within each limit. Other tickets are unchanged by a refund, even with equal charges. A returned component stays zero across every suffix. |
+| [Reuse](lean/Reuse.lean) | Twin `Driver::withdraw`, `Deadlines::disarm`, `remove` and `vacant`. A waiting index can be released on confirmed withdrawal. This model alone requires the driver to delay removal of a dispatched index until its debt is drained. Arbitrary stale hints and earlier owners' withdrawals leave a replacement live. After removal the old owner can never reoccupy the index. |
+| [Wire](lean/Wire.lean) | Transport `Owed.left` and optional parcel, Twin `replies`, `Target::Pipeline.count` and optional producer. Expiry detaches a consumer without deleting a physical position. Expanding grouped requests into one owner per reply commutes with every finite schedule of dispatch, expiry, complete frames and connection loss. Draining one group emits exactly one delivery for a live owner or none for an expired one, and leaves the suffix intact. An independent count of deliveries across interleaved events is bounded by the number of submissions for that identity. Fresh identities exclude duplicate delivery. Excluding a late delivery also requires zero future dispatches for the expired identity. An observed unsolicited frame ends the connection. |
+| [Bridge](lean/Bridge.lean) | For one logical submission and arbitrarily interleaved other groups, only a lifecycle commit creates a wire position. Either withdrawal wins and there are no sends or handoff wins and there is exactly one. Terminal stability implies zero further dispatches, which gives zero deliveries from a retired queue. At most one delivery occurs from an empty queue. Rejection at the deadline also precludes later delivery. |
+| [Debt](lean/Debt.lean) | For one active index, expiry or a confirmed withdrawal detaches the recipient. While connected, `Wire.consume` must consume the final frame before the index can be reused, even with arbitrary intervening attempts to remove or install. The next installation advances the epoch. Closing discards the index permanently. |
+| [Script](lean/Script.lean) | `Shared::script` and Twin `Call::use_source`. Only a complete top-level Redis `NOSCRIPT` authorizes a source attempt, at most once. An unknown result never authorizes another attempt. |
 
-A submission has a fresh logical identity, distinct from a reusable storage
-index. Reuse labels successive owners with a logical epoch. The Rust bitmap
-stores only an index and the waiting or active bit. The argument assumes each
-withdrawal marks its own `Cell`, the driver checks the current owner's flag,
-and only the driver removes an active slot after the last frame or on close.
-A script fallback is a separate submission. Assume genuine cache misses
-before any script effect, one ordered RESP2 reply per command and correct
-identification of complete frames. `Credit.legal` requires that each return
-fits the current aggregate balance. Individual ownership of the credit is a
-caller obligation. The model samples deadlines at the driver's decisions.
-For a late frame the FIFO model processes expiry before consuming that frame.
-It treats dispatch as possible execution even before a successful socket write
-and counts an error reply as an answer. It abstracts a dropped receiver as a
-detached target even if Transport keeps its parcel until a failed send. Closing the gate means the
-driver has stopped admitting new work. It does not reverse claims made before
-closure was observed. Once a pre-admission failure or withdrawal is observed,
-a later refund cannot revive that logical submission. Transport's `Room::enter`
-can reserve temporary space past a wall-clock deadline. Its driver checks
-expiry again before handing off. The model makes no claim of zero temporary
-occupancy past the deadline. No proof covers scheduling, liveness, application
-side effects, exactly-once execution at Redis or recovery across connections.
+### How to interpret the models
+
+- A submission has a fresh logical identity distinct from a reusable storage
+  index. `Reuse` labels successive owners with a logical epoch. Rust's bitmap
+  stores only an index and the waiting or active bit. We assume a withdrawal
+  marks its own `Cell` and the driver consults the current owner's flag.
+  `Debt` tracks one group's complete frames in FIFO order. It models the guard
+  on removal. Applying this result to Rust depends on correct frame boundaries,
+  routing, counts and driver removal decisions.
+- The standalone `Credit.legal` premise only bounds a refund by the aggregate
+  balance. `Owned` derives that bound for each return from the remaining
+  components on the selected ticket. Matching a Rust drop or a summed batch
+  refund to the correct tickets remains a correspondence obligation. Uncharged
+  drain markers are outside this accounting.
+- `Bridge` distinguishes physical frames from caller observations. It assumes
+  one ordered RESP2 reply per command, an expiry before consuming a late
+  frame, and a successful handoff as the point of possible execution even
+  before the first socket write. An error reply counts as an answer. A dropped
+  receiver is abstracted as detached even if Transport keeps its parcel until
+  a failed send. The proof does not reconstruct caller observations from bytes.
+- A script fallback is a separate submission subject to admission and the
+  original deadline. Assume a matching script and identifier, and reserve
+  top-level `NOSCRIPT` for a genuine Redis miss before any script effect.
+  The model begins after error parsing. Twin splits on ASCII whitespace,
+  while Transport splits on a space. For example, Twin recognizes
+  `NOSCRIPT\tmessage` with a tab and Transport rejects it.
+- Closing the gate means the driver has stopped admitting work. It does not
+  reverse earlier claims. Once a pre-admission failure or withdrawal is
+  observed, a later refund cannot revive that submission. Transport's
+  `Room::enter` can reserve temporary space past a wall-clock deadline.
+  Its driver samples the deadline again before handing off.
+
+Temporary occupancy past the deadline is possible. No proof covers liveness,
+Tokio scheduling, application side effects, exactly-once execution at Redis
+or recovery across connections.
 
 ## What Kani checks
 

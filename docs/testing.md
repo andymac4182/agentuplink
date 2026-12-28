@@ -19,8 +19,9 @@ Read [the protocol plan](protocol.md) for authoritative connection and rotation 
 The [Redis verification guide](../formal/redis/README.md) gives isolated
 toolchain installation, exact commands, negative controls, assumptions and
 cleanup for AU-FORMAL-01. Kani checks selected production Rust transitions
-in `redis-transport` and `redis-twin`. Lean checks general lifecycle, credit,
-FIFO, slot reuse and script fallback properties of the corresponding models.
+in `redis-transport` and `redis-twin`. Lean connects terminal outcomes to
+FIFO dispatch, matches refunds to outstanding owners and ties slot reuse
+to the final physical reply. The mapping to Rust is manual.
 Both run locally without a Redis process. The separate
 [Loom checks](../crates/redis-transport/loom/tests/claims.rs) exercise the
 production claim and notification words across two threads, including a
