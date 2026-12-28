@@ -9,6 +9,13 @@ let factory = Arc::new(Factory::new(endpoint, login, my_check, ConnectConfig::de
 // Many callers, one connection.
 let (shared, identity) = factory.connect(deadline).await?.share(SharedConfig::default());
 let reply = shared.run(Request::new("GET").arg(key), deadline).await?;
+
+// The same factory, kept and replaced when the socket fails.
+let owner = Owner::new(factory, OwnerConfig::default());
+let reply = owner.run(Request::new("GET").arg(key), deadline).await?;
+let again = owner
+    .run_with(Request::new("GET").arg(key), deadline, RetryPolicy::SafeRead)
+    .await?;
 if let Value::Bulk(bytes) = reply.value() { /* read where it lies */ }
 
 // WATCH to EXEC, blocking reads, WAIT.

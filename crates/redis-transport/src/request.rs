@@ -390,6 +390,24 @@ impl Request {
         self.caller.as_mut()?.parcel_mut()
     }
 
+    /// Finish encoding and copy the frame so a later attempt can send it again.
+    pub(crate) fn duplicate(&mut self) -> Option<Self> {
+        self.finish();
+        let parcel = self.caller.as_ref()?.parcel.as_deref()?;
+        let mut copy = Self {
+            caller: Some(Caller::take()),
+            head: self.head,
+            arguments: self.arguments,
+            place: self.place,
+            look: self.look,
+            short_get: false,
+        };
+        let dest = copy.caller.as_mut()?.parcel_mut()?;
+        dest.bytes.clone_from(&parcel.bytes);
+        dest.commands = parcel.commands;
+        Some(copy)
+    }
+
     fn begin(&mut self, name: &str) {
         match place_by_name(name.as_bytes()) {
             Some(place) => self.place = self.place.max(place),
