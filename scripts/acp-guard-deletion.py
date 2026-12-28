@@ -656,10 +656,11 @@ class Suite:
 
 EXPORT = REPO / "crates" / "tunnel-acp-export"
 FIXTURE = REPO / "crates" / "tunnel-acp-fixture"
+CHILD_PROCESS_CRATE = REPO / "crates" / "tunnel-child-process"
 LIFECYCLE = CRATE / "src" / "lifecycle.rs"
 CHILD = EXPORT / "src" / "child.rs"
-CHILD_PROCESS = REPO / "crates" / "tunnel-child-process" / "src" / "process.rs"
-CHILD_STDIO = REPO / "crates" / "tunnel-child-process" / "src" / "stdio.rs"
+CHILD_PROCESS = CHILD_PROCESS_CRATE / "src" / "process.rs"
+CHILD_STDIO = CHILD_PROCESS_CRATE / "src" / "stdio.rs"
 SUPERVISOR = EXPORT / "src" / "supervisor.rs"
 
 C2_CARGO_TEST = [
@@ -1254,33 +1255,44 @@ C3_CASES: list[tuple[str, list[Edit], bool]] = [
         False,
     ),
     (
-        # **Two edits, because the rule is written in two places**, and the
-        # first run of this case proved why: a pump blocked on its queue is
-        # woken by the shutdown signal, and a pump whose queue ran dry checks
-        # the signal itself. Which one fires is a race, so defeating either
-        # alone leaves the other standing and reports the rule as not
-        # load-bearing when it is. The same shape as the m8c2 suite's "only a
-        # permission expires on a permission deadline".
+        # **Two edits, covering both the queue-wait/EOF shutdown branches and
+        # the pre-reserved failure permit (`f85eba7e`).**  `pump_stream`
+        # reserves a terminal failure slot before entering its loop and breaks
+        # to `failure.send(Err(StreamFailure::Interrupted))` on every shutdown
+        # path (waiting on `queue.recv()`, observing a closed queue after
+        # `shutdown` was cancelled, or waiting on a full body in
+        # `sender.send()`).  Returning directly from the queue branches and
+        # dropping `failure` without sending `Err(StreamFailure::Interrupted)`
+        # turns every broken-stream shutdown into a clean end of stream while
+        # leaving the full-body `break` reachable with no compiler warning.
         "a broken stream errors its body rather than ending cleanly",
         [
             (
                 BRIDGE,
-                """            () = shutdown.cancelled() => {
-                // A connection that ended while a stream was open fails the
-                // body rather than ending it cleanly: `docs/acp.md` refuses to
-                // let a broken ACP stream look like an orderly one.
-                sender.fail(StreamFailure::Interrupted).await;
-                return;
-            }""",
-                "            () = shutdown.cancelled() => return,",
+                """        let compact = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            message = queue.recv() => message,
+        };
+        let Some(compact) = compact else {
+            if shutdown.is_cancelled() {
+                break;
+            }
+            return;
+        };""",
+                """        let compact = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            message = queue.recv() => message,
+        };
+        let Some(compact) = compact else {
+            return;
+        };""",
             ),
             (
                 BRIDGE,
-                """            if shutdown.is_cancelled() {
-                sender.fail(StreamFailure::Interrupted).await;
-            }
-            return;""",
-                "            return;",
+                """    failure.send(Err(StreamFailure::Interrupted));""",
+                """    drop(failure);""",
             ),
         ],
         False,
@@ -2823,12 +2835,12 @@ C7_CASES: list[tuple[str, list[Edit], bool]] = [
 
 SUITES: list[Suite] = [
     Suite("m8c1", [CRATE], CARGO_TEST, CASES),
-    Suite("m8c2", [CRATE, EXPORT, FIXTURE], C2_CARGO_TEST, C2_CASES, build=C2_BUILD),
+    Suite("m8c2", [CRATE, CHILD_PROCESS_CRATE, EXPORT, FIXTURE], C2_CARGO_TEST, C2_CASES, build=C2_BUILD),
     Suite("m8c3", [EXPORT, FIXTURE], C3_CARGO_TEST, C3_CASES, build=C2_BUILD),
     Suite("m8c3-relay", [RELAY_CRATE], C3_RELAY_TEST, C3_RELAY_CASES),
     Suite("m8c4", [CRATE, EXPORT, FIXTURE], C4_CARGO_TEST, C4_CASES, build=C2_BUILD),
     Suite("m8c5", [HARNESS_CRATE], C5_CARGO_TEST, C5_CASES),
-    Suite("m8c7", [DEADMAN, EXPORT, FIXTURE], C7_CARGO_TEST, C7_CASES, build=C7_BUILD),
+    Suite("m8c7", [DEADMAN, CHILD_PROCESS_CRATE, EXPORT, FIXTURE], C7_CARGO_TEST, C7_CASES, build=C7_BUILD),
 ]
 
 

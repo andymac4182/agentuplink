@@ -91,6 +91,7 @@ from guard_outcomes import unusable as unusable_outcomes  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 DEADMAN = REPO / "crates" / "tunnel-deadman"
+CHILD_PROCESS_CRATE = REPO / "crates" / "tunnel-child-process"
 EXPORT = REPO / "crates" / "tunnel-mcp-export"
 FIXTURE = REPO / "crates" / "tunnel-mcp-fixture"
 
@@ -98,7 +99,7 @@ CLIENT = REPO / "crates" / "tunnel-exit-node"
 EXIT_CORE = REPO / "crates" / "tunnel-exit-core"
 
 DEADMAN_LIB = DEADMAN / "src" / "lib.rs"
-CHILD_PROCESS = REPO / "crates" / "tunnel-child-process" / "src" / "process.rs"
+CHILD_PROCESS = CHILD_PROCESS_CRATE / "src" / "process.rs"
 FIXTURE_LIB = FIXTURE / "src" / "lib.rs"
 DOCTOR = CLIENT / "src" / "doctor.rs"
 HARNESS = REPO / "crates" / "tunnel-test-harness"
@@ -732,7 +733,7 @@ ROUTE_PROOF_TEST = [
     "cargo",
     "test",
     "-p",
-    "tunnel-relay",
+    "tunnel-cluster-runtime",
     "--locked",
     "--no-fail-fast",
     "--lib",
@@ -774,9 +775,11 @@ ROUTE_PROOF_CASES: list[Case] = [
                 "                }\n"
                 "                route.available_capacity = None;\n"
                 "                route.proven_spki = None;\n"
+                "                route.load = None;\n"
                 "            }\n",
                 "                }\n"
                 "                route.available_capacity = None;\n"
+                "                route.load = None;\n"
                 "            }\n",
             )
         ],
@@ -863,7 +866,7 @@ MEMBERSHIP_REBIND_UNIT_TEST = [
     "cargo",
     "test",
     "-p",
-    "tunnel-relay",
+    "tunnel-cluster-runtime",
     "--locked",
     "--no-fail-fast",
     "--lib",
@@ -1077,7 +1080,7 @@ RETIRING_ADMISSION_TEST = [
     "cargo",
     "test",
     "-p",
-    "tunnel-exit-node",
+    "tunnel-exit-core",
     "--locked",
     "--no-fail-fast",
     "--lib",
@@ -1111,7 +1114,7 @@ RETIRING_ADMISSION_CASES: list[Case] = [
         ],
         frozenset(
             {
-                "m2_runtime::tests::"
+                "m2_runtime::tests::handover_and_c274::"
                 "an_open_admitted_by_the_owner_while_retiring_is_not_refused_as_draining"
             }
         ),
@@ -1144,7 +1147,7 @@ RETIRING_ADMISSION_CASES: list[Case] = [
         ],
         frozenset(
             {
-                "m2_runtime::tests::"
+                "m2_runtime::tests::handover_and_c274::"
                 "an_open_after_the_active_carrier_dies_while_retiring_is_refused_as_draining"
             }
         ),
@@ -1173,7 +1176,7 @@ RETIRING_ADMISSION_CASES: list[Case] = [
         ],
         frozenset(
             {
-                "m2_runtime::tests::"
+                "m2_runtime::tests::handover_and_c274::"
                 "an_output_after_the_active_carrier_dies_while_retiring_is_retained_not_written"
             }
         ),
@@ -1621,6 +1624,7 @@ M7_CONNECTOR_RELAY_TEST = [
 PEER_H3 = "http::peer_cleanup_tests::peer_cleanup_h3_tests::"
 PEER_RUNTIME = CLUSTER_RUNTIME / "src" / "peer_runtime.rs"
 RELAY_HTTP = RELAY / "src" / "http.rs"
+RELAY_PEER_INGRESS = RELAY / "src" / "http" / "peer_ingress.rs"
 M7_CONNECTOR_RELAY_CASES: list[Case] = [
     Case(
         # M7-C109: count a closed stream until the connector's own terminal.
@@ -1650,8 +1654,8 @@ M7_CONNECTOR_RELAY_CASES: list[Case] = [
         "a superseded owner token is answered OWNER_CHANGED on its own stream",
         [
             (
-                RELAY_HTTP,
-                "        let _ = request.reject_owner_changed().await;\n"
+                RELAY_PEER_INGRESS,
+                "        let _ = admission(request.reject_owner_changed().await);\n"
                 "        return Err(PeerRuntimeError::Membership(\n"
                 "            \"peer request is not for this owner\".to_owned(),\n"
                 "        ));\n"
@@ -1778,11 +1782,11 @@ M7_CONNECTOR_RELAY_CASES.append(
         "an owner that cannot read its catalog refuses as owner-not-ready, not 403",
         [
             (
-                RELAY_HTTP,
+                RELAY_PEER_INGRESS,
                 "    if is_transient_owner_refusal(error) {\n"
-                "        let _ = request.reject_owner_not_ready().await;\n",
-                "    if false {\n"
-                "        let _ = request.reject_owner_not_ready().await;\n",
+                "        request.reject_owner_not_ready().await\n",
+                "    if false && is_transient_owner_refusal(error) {\n"
+                "        request.reject_owner_not_ready().await\n",
             )
         ],
         frozenset(
@@ -1906,7 +1910,7 @@ HTTP_FORWARD_REPLY_TEST = [
     "cargo",
     "test",
     "-p",
-    "tunnel-exit-node",
+    "tunnel-exit-core",
     "--locked",
     "--no-fail-fast",
     "--lib",
@@ -1976,7 +1980,7 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         ],
         frozenset(
             {
-                "m2_runtime::tests::"
+                "m2_runtime::tests::read_gate_and_loop::"
                 "closing_a_carrier_whose_writer_already_exited_does_not_wait_for_a_reply",
             }
         ),
@@ -1995,7 +1999,8 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         ],
         frozenset(
             {
-                "m2_runtime::tests::paused_control_reads_pause_the_open_retention_give_up_clock",
+                "m2_runtime::tests::read_gate_and_loop::"
+                "paused_control_reads_pause_the_open_retention_give_up_clock",
             }
         ),
     ),
@@ -2014,7 +2019,8 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         ],
         frozenset(
             {
-                "m2_runtime::tests::paused_control_reads_pause_the_open_retention_give_up_clock",
+                "m2_runtime::tests::read_gate_and_loop::"
+                "paused_control_reads_pause_the_open_retention_give_up_clock",
             }
         ),
     ),
@@ -2031,7 +2037,8 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         ],
         frozenset(
             {
-                "m2_runtime::tests::paused_control_reads_pause_the_open_retention_give_up_clock",
+                "m2_runtime::tests::read_gate_and_loop::"
+                "paused_control_reads_pause_the_open_retention_give_up_clock",
             }
         ),
     ),
@@ -2051,9 +2058,9 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         ],
         frozenset(
             {
-                "m2_runtime::tests::"
+                "m2_runtime::tests::read_gate_and_loop::"
                 "a_busy_session_at_its_live_limit_is_not_given_up_for_retention",
-                "m2_runtime::tests::"
+                "m2_runtime::tests::read_gate_and_loop::"
                 "m6c196_retention_exhausted_while_busy_gives_up_once_the_live_streams_drain",
             }
         ),
@@ -2074,11 +2081,11 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         ],
         frozenset(
             {
-                "m2_runtime::tests::"
+                "m2_runtime::tests::read_gate_and_loop::"
                 "a_busy_session_at_its_live_limit_is_not_given_up_for_retention",
-                "m2_runtime::tests::"
+                "m2_runtime::tests::read_gate_and_loop::"
                 "m6c196_retention_exhausted_while_busy_gives_up_once_the_live_streams_drain",
-                "m2_runtime::tests::"
+                "m2_runtime::tests::read_gate_and_loop::"
                 "m6c196_retention_exhausted_at_the_live_limit_gives_up_after_the_streams_end",
             }
         ),
@@ -2099,7 +2106,7 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         ],
         frozenset(
             {
-                "m2_runtime::tests::"
+                "m2_runtime::tests::read_gate_and_loop::"
                 "m6c196_a_full_stream_table_at_the_live_limit_gives_up_once_the_live_streams_drain",
             }
         ),
@@ -2122,7 +2129,7 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         ],
         frozenset(
             {
-                "m2_runtime::tests::"
+                "m2_runtime::tests::read_gate_and_loop::"
                 "m6c196_retention_exhausted_while_busy_gives_up_once_the_live_streams_drain",
             }
         ),
@@ -2139,9 +2146,9 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         ],
         frozenset(
             {
-                "m2_runtime::tests::"
+                "m2_runtime::tests::read_gate_and_loop::"
                 "a_stop_inside_the_forget_barrier_tick_is_reported_as_stopped_by_the_real_loop",
-                "m2_runtime::tests::"
+                "m2_runtime::tests::forget_and_reclaim::"
                 "a_stop_during_a_pending_forget_barrier_ends_the_session_as_stopped",
             }
         ),
@@ -2165,31 +2172,35 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
             (
                 EXIT_CORE / "src" / "m2_runtime" / "data_io.rs",
                 "        if self.admission.writes_frozen() {\n"
-                "            return self.defer_pending_output_with(output, reserved_terminal);\n"
+                "            return self.defer_pending_output_with(output, reservation);\n"
                 "        }\n",
                 "        if self.admission.writes_frozen()\n"
                 "            || self.rotation.phase() == RotationPhase::Retiring\n"
                 "        {\n"
-                "            return self.defer_pending_output_with(output, reserved_terminal);\n"
+                "            return self.defer_pending_output_with(output, reservation);\n"
                 "        }\n",
             ),
             (
                 EXIT_CORE / "src" / "m2_runtime" / "data_io.rs",
-                "        while !self.admission.writes_frozen() {\n"
-                "            if self.flush_one_pending_output()?.is_none() {\n"
+                "        while !self.admission.writes_frozen()\n"
+                "            && let Some((index, prefix)) = self.next_pending_output()\n"
+                "        {\n"
+                "            if self.flush_one_pending_output(index, prefix)?.is_none() {\n"
                 "                break;\n"
                 "            }\n",
                 "        while !self.admission.writes_frozen()\n"
                 "            && self.rotation.phase() != RotationPhase::Retiring\n"
+                "            && let Some((index, prefix)) = self.next_pending_output()\n"
                 "        {\n"
-                "            if self.flush_one_pending_output()?.is_none() {\n"
+                "            if self.flush_one_pending_output(index, prefix)?.is_none() {\n"
                 "                break;\n"
                 "            }\n",
             ),
         ],
         frozenset(
             {
-                "m2_runtime::tests::the_writer_resumes_on_the_activated_carrier_after_committed",
+                "m2_runtime::tests::handover_and_c274::"
+                "the_writer_resumes_on_the_activated_carrier_after_committed",
             }
         ),
     ),
@@ -2207,7 +2218,7 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         ],
         frozenset(
             {
-                "m2_runtime::tests::"
+                "m2_runtime::tests::read_gate_and_loop::"
                 "an_owner_that_never_forgets_makes_the_session_give_up_with_a_typed_cause",
             }
         ),
@@ -2433,51 +2444,51 @@ STREAM_OBSERVATIONS_CASES: list[Case] = [
 ]
 
 SUITES: list[Suite] = [
-    Suite("m3c09", [DEADMAN, EXPORT, FIXTURE], CARGO_TEST, CASES),
+    Suite("m3c09", [DEADMAN, CHILD_PROCESS_CRATE, EXPORT, FIXTURE], CARGO_TEST, CASES),
     Suite("m3c09-deadman", [DEADMAN], DEADMAN_TEST, DEADMAN_CASES),
     Suite("m6c08-doctor", [CLIENT], DOCTOR_TEST, DOCTOR_CASES),
     Suite("m3c25-resign-pin-wait", [HARNESS], PIN_WAIT_TEST, PIN_WAIT_CASES),
-    Suite("m7c89-readiness-pins", [RELAY], READINESS_PINS_TEST, READINESS_PINS_CASES),
-    Suite("m8c30-route-proof", [RELAY], ROUTE_PROOF_TEST, ROUTE_PROOF_CASES),
+    Suite("m7c89-readiness-pins", [RELAY, CLUSTER_RUNTIME], READINESS_PINS_TEST, READINESS_PINS_CASES),
+    Suite("m8c30-route-proof", [CLUSTER_RUNTIME], ROUTE_PROOF_TEST, ROUTE_PROOF_CASES),
     Suite(
         "m7-membership-resign",
-        [RELAY],
+        [RELAY, CLUSTER_RUNTIME],
         MEMBERSHIP_RESIGN_TEST,
         MEMBERSHIP_RESIGN_CASES,
     ),
     Suite(
         "m7-membership-rebind-unit",
-        [RELAY],
+        [CLUSTER_RUNTIME],
         MEMBERSHIP_REBIND_UNIT_TEST,
         MEMBERSHIP_REBIND_UNIT_CASES,
     ),
     Suite("m7c92-unary-echo", [RELAY], UNARY_ECHO_TEST, UNARY_ECHO_CASES),
     Suite(
         "m7c97-retiring-admission",
-        [CLIENT],
+        [EXIT_CORE],
         RETIRING_ADMISSION_TEST,
         RETIRING_ADMISSION_CASES,
     ),
     Suite("m3c32-release", [BRIDGE], RELEASE_TEST, RELEASE_CASES),
     Suite("m3c32-release-race", [BRIDGE], RELEASE_RACE_TEST, RELEASE_RACE_CASES),
     Suite("m3c33-m3c15-freeze-resend", [HARNESS], WIRE_TEST, WIRE_CASES),
-    Suite("m3c15-freeze-hold", [RELAY], FREEZE_HOLD_TEST, FREEZE_HOLD_CASES),
+    Suite("m3c15-freeze-hold", [RELAY, CLUSTER_RUNTIME], FREEZE_HOLD_TEST, FREEZE_HOLD_CASES),
     Suite("m3c31-forget-at-close", [RELAY], FORGET_AT_CLOSE_TEST, FORGET_AT_CLOSE_CASES),
     Suite(
         "m7-connector-relay",
-        [RELAY],
+        [RELAY, CLUSTER_RUNTIME],
         M7_CONNECTOR_RELAY_TEST,
         M7_CONNECTOR_RELAY_CASES,
     ),
     Suite(
         "m7-connector-client",
-        [CLIENT],
+        [EXIT_CORE],
         RETIRING_ADMISSION_TEST,
         M7_CONNECTOR_CLIENT_CASES,
     ),
     Suite(
         "m6c162-http-forward-replies",
-        [CLIENT],
+        [EXIT_CORE],
         HTTP_FORWARD_REPLY_TEST,
         HTTP_FORWARD_REPLY_CASES,
     ),

@@ -5,13 +5,14 @@ or Cargo patches.** Enabling the [MASQUE client](device-transports.md)
 or embedding a relay requires [three root overrides](#distribution). To build a smaller endpoint, start with
 `tunnel-protocol` and choose the supporting libraries below.
 
-The workspace has 45 members. Six libraries separate device signing, identity,
-authority values, device-side computer-use dispatch, CONNECT-UDP and direct
-service calling
-from the runtimes and fixtures. HTTP profiles and filesystem records now
-live beside their codecs. Existing imports use re-exports of the same Rust
-types. The [data-flow diagram](crate-data-flow.md) shows how these libraries
-fit together and where each service crosses the private HTTP/3 link.
+The workspace has 53 members. Nine libraries separate device signing, identity,
+authority values, device-side computer-use dispatch, supervised child-process
+mechanics, CONNECT-UDP, direct service calling, the relay cluster control plane
+and the core M2 device session runtime from the full node facades and fixtures.
+HTTP profiles and filesystem records now live beside their codecs. Existing
+imports use re-exports of the same Rust types. The [data-flow diagram](crate-data-flow.md)
+shows how these libraries fit together and where each service crosses the
+private HTTP/3 link.
 
 ## What to depend on today
 
@@ -23,12 +24,15 @@ fit together and where each service crosses the private HTTP/3 link.
 | A catalog, publisher or relay component | [`tunnel-authority-core`](../crates/tunnel-authority-core/src/lib.rs) for identity values, clock bounds and recovery proofs. [`tunnel-cluster`](../crates/tunnel-cluster/src/lib.rs) adds verified membership and peer framing. | Perform online token, grant and ownership checks through the catalog. |
 | A gateway or HTTP adapter | [`tunnel-http-forward`](../crates/tunnel-http-forward/src/lib.rs) for `Profile`, records, validation and progress. Add [`tunnel-http-bridge`](../crates/tunnel-http-bridge/src/lib.rs) for asynchronous bodies and carrier pumps. | Choose a trusted profile locally. Supply bounded [`CarrierReader` and `CarrierWriter`](../crates/tunnel-http-bridge/src/carrier.rs) implementations and handle cancellation. |
 | A filesystem tool | [`tunnel-fs-core`](../crates/tunnel-fs-core/src/lib.rs) for paths, capabilities, descriptors, limits and outcomes. [`tunnel-fs-ninep`](../crates/tunnel-fs-ninep/src/lib.rs) adds the message and record codecs and session state. | Check negotiated capabilities and supply transport. Only devices serving files need the host adapter. |
-| A computer-use device | [`tunnel-cua-device`](../crates/tunnel-cua-device/src/lib.rs) for dispatch, leases and session state. [`tunnel-cua-export`](../crates/tunnel-cua-export/src/lib.rs) manages the backend process. | Select a permitted local endpoint, enforce policy and opt in explicitly. |
+| A computer-use device | [`tunnel-cua-device`](../crates/tunnel-cua-device/src/lib.rs) for dispatch, leases and session state. [`tunnel-cua-export`](../crates/tunnel-cua-export/src/lib.rs) manages the backend process over `tunnel-child-process`. | Select a permitted local endpoint, enforce policy and opt in explicitly. |
+| A device-side stdio or child supervisor | [`tunnel-child-process`](../crates/tunnel-child-process/src/lib.rs) for `ChildPhase`, `ProcessSpec`, `SupervisedChild`, `StdioChild`, process-group teardown, `tunnel-deadman` arming/stand-down and bounded stdio pipe drivers | Supply command allowlists, line parsers and session state. Group kills and the parent-death sentinel close trigger, not `setsid`/double-fork reach. |
 | A direct device transport | [`tunnel-masque`](../crates/tunnel-masque/src/lib.rs) for HTTP/3 and HTTP/2 CONNECT-UDP, bounded capsules and socket adaptation | Supply mTLS identity, role and admission. Use the [client feature](device-transports.md) for transport selection and session management. |
 | A server that must not start more TLS handshakes than it can finish | [`tunnel-rush`](../crates/tunnel-rush/src/lib.rs) says when the next may start | Ask it before each handshake, on every listener of the process |
-| A custom device | [`tunnel-exit-node`](../crates/tunnel-exit-node/src/lib.rs) with `ConnectOptions`, [`HttpHandlers::with_export`](../crates/tunnel-exit-node/src/http_forward.rs) and `connect_with_http_handlers` | Configure the matching local export, identity and cancellation. M2 is the default. Built-in exporters still compile. |
+| A minimal embedded M2 device | [`tunnel-exit-core`](../crates/tunnel-exit-core/src/lib.rs) for `SessionConnectOptions`, `SessionConfig`, `ServiceHandlers`, `StreamExporter`, `StatusProjection` and `connect_session` | Supply TLS/key-proof material, local service handlers and cancellation without linking built-in MCP, ACP, 9P, CUA or sealed exporters, `tunnel-deadman` or `tunnel-device-key`. |
+| A full or custom device node | [`tunnel-exit-node`](../crates/tunnel-exit-node/src/lib.rs) with `ConnectOptions`, [`HttpHandlers::with_export`](../crates/tunnel-exit-node/src/http_forward.rs) and `connect_with_http_handlers` | Configure the matching local export, identity and cancellation. M2 is the default. Retains the CLI, credentials, supervisor, IPC and built-in exporters. |
 | Local caching or a bounded mesh cache | [`mesh-cache`](../crates/mesh-cache/README.md) and [`mesh-cache-distributed`](../crates/mesh-cache-distributed/README.md) | Choose byte limits, a store and a maximum local age. Keep versioned names, placement policy and cross-process invalidation in the application. The Redis store is optional. |
 | A direct HTTPS service caller | [`tunnel-caller`](../crates/tunnel-caller/src/lib.rs) for bounded origins, service routes, target IDs, authorization and response collection | Choose the origin trust roots, target and service route. For repeated proxy calls, share a [bounded HTTP/2 caller](sdks.md#reuse-a-connection-for-repeated-http-requests) within one tenant. The caller uses AWS-LC server-auth TLS and does not open device sockets or link the relay runtime. |
+| A relay cluster control plane | [`tunnel-cluster-runtime`](../crates/tunnel-cluster-runtime/src/lib.rs) for `MembershipRuntime`, `PeerRuntime`, `PeerReadiness`, `routing::OwnerRouter`, `RelayLiveness`, node fencing and recovery workflows | Supply public HTTP/WebSocket listeners, service forwarding routes and the device session actor, or embed [`tunnel-relay`](../crates/tunnel-relay/src/lib.rs). |
 | A server embedding a relay | [`tunnel-relay`](../crates/tunnel-relay/src/lib.rs) and its `EmbeddedIngress` API, or the [Node bindings](embedding.md) | Supply the cluster, Redis, trust and lifecycle configuration. An embedded relay is a full participant. |
 | A relay whose services have public addresses | [`tunnel-public`](../crates/tunnel-public/src/lib.rs) has the tenants, sign-in, joining and edge of [public services](public-services.md) as a service beside a relay. | Lend it consumer and device routers over your relay's actor, as [`tunnel-relay`](../crates/tunnel-relay/src/public.rs) does. Supply Redis, an identity provider, a wildcard name and its certificate. An `Adapter` adds another program's contract. |
 | A T3 Connect server or client | [`t3-connect`](../crates/t3-connect/src/lib.rs) is such an adapter. Its `contract` module has T3 Code's wire types, signed tokens and DPoP proofs. | As above. |
@@ -91,9 +95,10 @@ The following snapshot is historical. Its baseline is [`4dc46f03`](https://githu
 with 27 members. Counts are distinct normal dependency **name and version pairs** below each
 root on `aarch64-apple-darwin`, including workspace libraries, with default
 features. They measure dependency reach. Build time and binary size were
-outside this measurement. The current 33-member workspace and the
-`tunnel-caller` boundary are checked by the offline script below; they were
-not part of this historical count.
+outside this measurement. The current 53-member workspace and the `tunnel-caller`,
+`tunnel-child-process`, `tunnel-cluster-runtime` and `tunnel-exit-core`
+boundaries are checked by the offline script below; they were not part of this
+historical count.
 
 | Root | Baseline | Current | Change that matters |
 | --- | ---: | ---: | --- |
@@ -126,7 +131,7 @@ cargo tree --locked -p tunnel-cluster --edges normal --target aarch64-apple-darw
   | awk '{print $1, $2}' | LC_ALL=C sort -u | awk 'END {print NR - 1}'
 ```
 
-## Seven reusable boundaries
+## Ten reusable boundaries
 
 Arrows show normal Cargo dependencies. Compatibility re-exports let
 callers mix the original and new paths without conversions.
@@ -136,26 +141,35 @@ flowchart LR
     profiles["MCP, ACP and CUA profiles"] --> http["tunnel-http-forward"]
     bridge["tunnel-http-bridge"] --> http
     relay["tunnel-relay"] --> ninep["tunnel-fs-ninep"]
+    relay --> clusterRuntime["tunnel-cluster-runtime"]
+    clusterRuntime --> cluster["tunnel-cluster"]
+    clusterRuntime --> catalog["tunnel-catalog"]
+    clusterRuntime --> transport["tunnel-transport"]
     provider["tunnel-fs-provider"] --> ninep
     ninep --> fs["tunnel-fs-core"]
-    client["tunnel-exit-node"] --> tls["tunnel-identity"]
+    client["tunnel-exit-node"] --> exitCore["tunnel-exit-core"]
     client --> signer["tunnel-device-key"]
     signer --> providerKey["Secure Enclave / TPM"]
+    exitCore --> tls["tunnel-identity"]
+    exitCore --> protocol["tunnel-protocol"]
+    exitCore --> bridge
     caller["tunnel-caller"] --> http
     caller --> tls
-    transport["tunnel-transport"] --> tls
-    client -->|masque feature| masque["tunnel-masque"]
+    transport --> tls
+    exitCore -->|masque feature| masque["tunnel-masque"]
     relay --> masque
     masque --> tls
-    masque --> protocol["tunnel-protocol"]
+    masque --> protocol
     transport --> rush["tunnel-rush"]
     masque --> rush
     publisher["tunnel-authority"] --> tls
-    cluster["tunnel-cluster"] --> values["tunnel-authority-core"]
-    catalog["tunnel-catalog"] --> values
+    cluster --> values["tunnel-authority-core"]
+    catalog --> values
     client -->|cua feature| dispatch["tunnel-cua-device"]
     fixture["tunnel-cua-fixture"] --> dispatch
     dispatch --> supervisor["tunnel-cua-export"]
+    exports["MCP, ACP and CUA exports"] --> child["tunnel-child-process"]
+    child --> deadman["tunnel-deadman"]
 ```
 
 ### 1. Put profile data beside HTTP policy
@@ -185,9 +199,10 @@ records before forwarding a [response over HTTP/3](crate-data-flow.md#9p-forward
 The [mutation runner](../scripts/fs-guard-deletion.py) checks the decoder's
 length bound, first-error latch and close-code vocabulary in its new home.
 
-The [device runtime](../crates/tunnel-exit-node/src/m2_runtime.rs) calls
+The [device facade](../crates/tunnel-exit-node/src/lib.rs) calls
 [`fs_export::intersect`](../crates/tunnel-exit-node/src/fs_export.rs) to limit
-grants to local policy. The provider rechecks authority
+grants to local policy before handing the bounded stream exporter to
+[`tunnel-exit-core`](../crates/tunnel-exit-core/src/m2_runtime/mod.rs). The provider rechecks authority
 after queue waits and owns the mutation ledger. The host confines operations
 to the export root. Any ready relay can accept the public upgrade.
 
@@ -195,10 +210,10 @@ to the export root. Any ready relay can accept the public upgrade.
 
 [PEM handling](../crates/tunnel-identity/src/pem.rs) and
 [TLS and key proof](../crates/tunnel-identity/src/tls.rs) are available
-to the [device dialer](../crates/tunnel-exit-node/src/device_transport.rs) and
+to the [device dialer](../crates/tunnel-exit-core/src/device_transport.rs) and
 [operator service](../crates/tunnel-authority/src/online.rs) without a server
-or QUIC. `tunnel-transport` re-exports the original names. The client only
-needs that dependency for tests that start listeners.
+or QUIC. `tunnel-transport` re-exports the original names. The core device
+runtime only needs `tunnel-transport` for tests that start listeners.
 
 The optional [peer API](../crates/tunnel-identity/src/peer.rs) distinguishes
 `PeerCredential::from_pem_at_startup` from `StagedPeerIdentity::from_pem`.
@@ -277,61 +292,85 @@ targets the relay’s own device endpoint. It needs no additional deployment.
 `tunnel-protocol` owns the shared control and data protocol identifiers.
 
 The [device](../crates/tunnel-exit-node/src/lib.rs) selects one transport
-per session. [Relay admission](../crates/tunnel-relay/src/http/masque.rs)
+per session through `tunnel-exit-core`. [Relay admission](../crates/tunnel-relay/src/http/masque.rs)
 checks identity and reserves the same permits as the WebSocket path.
 Ticket consumption, grant checks, rotation, replay and private peer routing
 remain in the existing actors. See the [selection rules](device-transports.md#when-auto-can-switch).
 
+### 7. Share supervised child-process mechanics in `tunnel-child-process`
+
+[`tunnel-child-process`](../crates/tunnel-child-process/src/lib.rs) owns the
+protocol-neutral process lifecycle shared by [`tunnel-mcp-export`](../crates/tunnel-mcp-export/src/lib.rs),
+[`tunnel-acp-export`](../crates/tunnel-acp-export/src/lib.rs) and
+[`tunnel-cua-export`](../crates/tunnel-cua-export/src/lib.rs): the explicit
+[`ChildPhase`](../crates/tunnel-child-process/src/phase.rs) transition table,
+cleared-environment process-group spawning, synchronous group `SIGKILL` in
+[`SupervisedChild`](../crates/tunnel-child-process/src/process.rs) and
+`ReapGuard`, [`tunnel-deadman`](../crates/tunnel-deadman/src/lib.rs) arming and
+post-reap stand-down, and bounded stdio pipe drivers
+([`StdioChild`](../crates/tunnel-child-process/src/stdio.rs)). It carries no
+Axum, Hyper, rustls, Quinn, H3 or `tunnel-protocol` dependencies. MCP revision
+and SSE rules, ACP prompts and permission callbacks, and CUA leases and backend
+health stay in their respective export crates.
+
+### 8. Extract the relay cluster control plane into `tunnel-cluster-runtime`
+
+[`tunnel-cluster-runtime`](../crates/tunnel-cluster-runtime/src/lib.rs) separates
+[`MembershipRuntime`](../crates/tunnel-cluster-runtime/src/membership_runtime.rs),
+[`PeerRuntime`](../crates/tunnel-cluster-runtime/src/peer_runtime.rs),
+[`PeerReadiness`](../crates/tunnel-cluster-runtime/src/peer_readiness.rs),
+[`OwnerRouter`](../crates/tunnel-cluster-runtime/src/routing.rs),
+[`RelayLiveness`](../crates/tunnel-cluster-runtime/src/relay_beacon.rs),
+[`OwnerTask`](../crates/tunnel-cluster-runtime/src/owner_task.rs), node fencing
+and operator recovery workflows from [`tunnel-relay`](../crates/tunnel-relay/src/lib.rs).
+It depends on `tunnel-cluster`, `tunnel-catalog` and `tunnel-transport` while
+excluding `tunnel-http-bridge`, the 9P filesystem crates, `tunnel-public`,
+`t3-connect`, `tunnel-relay` and `tunnel-exit-node` (and forbidding `axum` as a
+direct dependency; `axum` enters transitively only while `tunnel-transport`
+bundles its public listener alongside the HTTP/3 peer driver).
+
+### 9. Separate `tunnel-exit-core` from the full `tunnel-exit-node` facade
+
+[`tunnel-exit-core`](../crates/tunnel-exit-core/src/lib.rs) owns the M2 device
+session actor ([`m2_runtime`](../crates/tunnel-exit-core/src/m2_runtime/mod.rs)),
+carrier dialing and liveness, [`SessionConfig`](../crates/tunnel-exit-core/src/config.rs),
+and the bounded [`ServiceRegistry`](../crates/tunnel-exit-core/src/http_forward.rs),
+`StreamExporter` and `StatusProjection` traits. It requires `tunnel-protocol`,
+`tunnel-identity` and `tunnel-http-bridge` and builds without Axum, Quinn, H3,
+`tunnel-relay`, `tunnel-transport`, built-in MCP/ACP/9P/CUA/sealed exporters,
+`tunnel-deadman`, `tunnel-device-key` or `tunnel-masque` (unless the `masque`
+feature is enabled). [`tunnel-exit-node`](../crates/tunnel-exit-node/src/lib.rs)
+remains the full CLI, credential-lifecycle, supervisor, IPC and built-in
+exporter facade and re-exports the core types for compatibility.
+
 ## Where further splits would pay off
 
-**Consolidate the protocol conversions.** The [client](../crates/tunnel-exit-node/src/m2_runtime.rs)
-and [relay](../crates/tunnel-relay/src/actor.rs) both implement
-`direction_snapshot_from_resume`. Put that conversion beside
+**Consolidate the protocol conversions.** The [client](../crates/tunnel-exit-core/src/m2_runtime/mod.rs)
+and [relay](../crates/tunnel-relay/src/actor.rs) both convert resume sequence
+snapshots. Keep conversions beside
 [`ResumeDirectionState::from_sequence_snapshot`](../crates/tunnel-protocol/src/rotation_control.rs).
 Test terminal sequences and zeroed local replay and reorder counters.
 Centralize the `owner-fencing-v1` feature and direction indexing. Test the conversion from
 configuration seconds to protocol milliseconds. Keep the private rotation
 attempt and validators with the transition functions.
 
-**Partition the relay by decisions it owns.** The relay's `actor.rs` and
-client's `m2_runtime.rs` span 57,030 lines together, including tests. Moving
-them together would couple the [coordinator's recovery](../crates/tunnel-relay/src/actor_recovery_state.rs)
-to the [device's different handshake](../crates/tunnel-exit-node/src/m2_runtime/recovery_state.rs).
-Keep those state machines as modules with transition-table tests. Start by
-narrowing the inputs to each relay module.
+**Keep narrowing the relay and transport seams.** `tunnel-cluster-runtime` and
+`tunnel-exit-core` split the cluster control plane and M2 device session engine
+away from the node facades, while keeping the
+[coordinator's recovery](../crates/tunnel-relay/src/actor_recovery_state.rs)
+separate from the
+[device's different handshake](../crates/tunnel-exit-core/src/m2_runtime/recovery_state.rs).
+Keep those state machines as modules with transition-table tests, and preserve
+the boundaries below when factoring `tunnel-relay` or `tunnel-transport`
+further.
 
-| Relay code | Interface worth preserving |
+| Relay / cluster code | Interface worth preserving |
 | --- | --- |
-| [`OwnerRouter`](../crates/tunnel-relay/src/routing.rs) and [`PeerBindingProvider`](../crates/tunnel-relay/src/peer_runtime.rs) | Resolve the authoritative owner and verify the destination before forwarding. Carry the full owner token in the first charged envelope. Keep membership and routing decisions out of the H3 driver. |
+| [`OwnerRouter`](../crates/tunnel-cluster-runtime/src/routing.rs) and [`PeerBindingProvider`](../crates/tunnel-cluster-runtime/src/peer_runtime.rs) | Resolve the authoritative owner and verify the destination before forwarding. Carry the full owner token in the first charged envelope. Keep membership and routing decisions out of the H3 driver. |
+| [`tunnel-transport`](../crates/tunnel-transport/src/lib.rs) listener vs. peer HTTP/3 | Gating or splitting the Axum public listener out of `tunnel-transport` would let `tunnel-cluster-runtime` drop transitive `axum` and WebSocket patch dependencies as well as its direct `axum` exclusion. |
 | [HTTP forwarding](../crates/tunnel-relay/src/http/forward.rs) | Separate profile selection, peer credit and carrier handling behind the existing reader and writer interfaces. Keep a single accounting owner for each hop. |
 | [Catalog ticket digest](../crates/tunnel-catalog/src/cluster.rs) and [relay locator](../crates/tunnel-relay/src/runtime.rs) | Give the catalog one digest function used by both callers. A digest locates a ticket. Only atomic consumption of the original ticket authorizes attachment. |
-| [`OwnerTask`](../crates/tunnel-relay/src/owner_task.rs) and [consumer framing](../crates/tunnel-relay/src/consumer_framing.rs) | Already reused within the relay. Keep the lazy bounded sender and public echo framing as modules until another runtime needs them. |
-
-**If a minimal embedded device is the goal, narrow `tunnel-exit-node` next.**
-A custom handler still builds `tunnel-mcp-export`, `tunnel-acp-export` and
-the filesystem stack. Three couplings must be removed together.
-
-1. Translate [`ExportConfig`](../crates/tunnel-exit-node/src/config.rs) into
-   validated local service descriptors. Keep adapter configuration and
-   command lines with the supervisor.
-2. Separate the bounded handler interface from the concrete
-   [registry](../crates/tunnel-exit-node/src/http_forward.rs). Keep one owner
-   responsible for ending sessions and reaping children even if diagnostics
-   handles survive. Replace direct provider statistics in the connector with
-   a bounded status projection.
-3. Keep `ConnectOptions`, connection readiness, cancellation, socket pairing
-   and M2 stream ownership together. Retain the CLI, credentials, supervisor,
-   IPC and built-ins behind the `tunnel-exit-node` facade. Prove a standalone
-   custom device connects, rotates and stops with no exporter, host or
-   fixture in its normal tree.
-
-**Share process mechanics only where behavior matches.** The
-[ACP](../crates/tunnel-acp-export/src/child.rs) and
-[MCP](../crates/tunnel-mcp-export/src/child.rs) child phase transitions,
-bounded stdin writes and process-group cleanup overlap. Test a common stdio
-supervisor with malformed output, cancellation and process residue. Keep
-`tunnel-deadman` as the sibling executable. Preserve MCP revision and SSE
-rules, ACP prompts and callbacks, and CUA leases, capture and backend health.
+| [`OwnerTask`](../crates/tunnel-cluster-runtime/src/owner_task.rs) and [consumer framing](../crates/tunnel-relay/src/consumer_framing.rs) | `OwnerTask` now lives in `tunnel-cluster-runtime`; keep public echo framing in `tunnel-relay` until another runtime needs it. |
 
 ## Where to keep ownership
 
@@ -362,12 +401,15 @@ rules, ACP prompts and callbacks, and CUA leases, capture and backend health.
 
 ## Verification
 
-The [boundary check](../scripts/check-crate-boundaries.py) creates seven
-independent Cargo projects for the default, CUA-enabled and MASQUE-enabled
-device builds, service profiles, cluster, relay and the direct HTTPS caller. It copies the repository lock into each temporary root and checks sources,
-dependency exclusions and allowed versions offline. The Linux CI job also
-compiles those projects and checks compatibility imports. [Task history](tasks.md) tracks the current
-workspace, socket and Redis acceptance runs.
+The [boundary check](../scripts/check-crate-boundaries.py) creates ten
+independent Cargo projects covering the default, CUA-enabled and MASQUE-enabled
+device builds, service profiles, cluster authority values, relay, direct HTTPS
+caller, supervised child-process runtime (`tunnel-child-process`), relay cluster
+control plane (`tunnel-cluster-runtime`) and minimal M2 device runtime
+(`tunnel-exit-core`). It copies the repository lock into each temporary root and
+checks sources, dependency exclusions and allowed versions offline. The Linux CI
+job also compiles those projects and checks compatibility imports. [Task history](tasks.md)
+tracks the current workspace, socket and Redis acceptance runs.
 
 ### Historical review baseline
 
@@ -445,13 +487,14 @@ export RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links -D rustdoc::private_intr
 cargo doc --locked --no-deps --lib --keep-going \
   -p tunnel-protocol -p tunnel-authority-core -p tunnel-device-key -p tunnel-identity \
   -p tunnel-http-forward -p tunnel-fs-core -p tunnel-fs-ninep \
-  -p tunnel-cluster -p tunnel-mcp -p tunnel-acp -p tunnel-cua -p tunnel-caller
+  -p tunnel-cluster -p tunnel-mcp -p tunnel-acp -p tunnel-cua -p tunnel-caller \
+  -p tunnel-child-process
 cargo doc --locked --no-deps --lib --keep-going \
   -p tunnel-protocol -p tunnel-authority-core -p tunnel-device-key -p tunnel-identity \
   -p tunnel-http-forward -p tunnel-http-bridge -p tunnel-fs-core \
-  -p tunnel-fs-ninep -p tunnel-fs-provider -p tunnel-cluster -p tunnel-catalog \
-  -p tunnel-transport -p tunnel-mcp -p tunnel-acp -p tunnel-cua \
-  -p tunnel-exit-node -p tunnel-relay
+  -p tunnel-fs-ninep -p tunnel-fs-provider -p tunnel-cluster -p tunnel-cluster-runtime \
+  -p tunnel-catalog -p tunnel-transport -p tunnel-mcp -p tunnel-acp -p tunnel-cua \
+  -p tunnel-child-process -p tunnel-exit-core -p tunnel-exit-node -p tunnel-relay
 cargo doc --locked --no-deps --lib --keep-going \
   -p tunnel-cua-device -p tunnel-cua-export -p tunnel-exit-node --features tunnel-exit-node/cua
 python3 scripts/test_guard_anchors.py

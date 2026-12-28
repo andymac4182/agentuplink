@@ -94,7 +94,7 @@ to B. Neither forwards through the other.
 | Echo | HTTPS `/echo` or WSS `/stream` | [Unary and streaming echo](../crates/tunnel-relay/src/http.rs) use the consumer peer route with `echo:invoke`. |
 | MCP, ACP, opt-in computer use | HTTPS `/http/…`. ACP and computer use require HTTP/2. | [HTTP forwarding](../crates/tunnel-relay/src/http/forward.rs) carries framed `http-forward/1` records with `http:invoke`. The owner selects the profile independently. |
 | Filesystem | HTTPS descriptor and 9P WebSocket on `/fs` | Ingress serves the descriptor. The [owner accepts the 9P profile](../crates/tunnel-relay/src/http/fs/peer.rs) over HTTP/3 before ingress returns `101`. |
-| Device control and data | Two outbound [WebSocket or MASQUE](device-transports.md) connections, each with device key proof | [Separate private paths](../crates/tunnel-relay/src/peer_runtime.rs) carry complete control text or binary data to the same owner. This already works for a device serving 9P. |
+| Device control and data | Two outbound [WebSocket or MASQUE](device-transports.md) connections, each with device key proof | [Separate private paths](../crates/tunnel-cluster-runtime/src/peer_runtime.rs) carry complete control text or binary data to the same owner. This already works for a device serving 9P. |
 
 Keep the public consumer HTTPS/WSS and [embedded](embedding.md) contracts. Moving
 devices onto the relay-only listener would change enrollment, trust and
@@ -120,7 +120,7 @@ returns an empty success response. It cannot resolve an uncertain write.
    `/internal/v1/streams` request to a remote owner. The
    [admission envelope](../crates/tunnel-cluster/src/envelope.rs) binds
    `fs:connect` to exactly `9P/1` followed by the eight-byte big-endian grant
-   revision. The [dispatcher](../crates/tunnel-relay/src/http.rs) checks the
+   revision. The [dispatcher](../crates/tunnel-relay/src/http/peer_ingress.rs) checks the
    operation and profile together. A successful owner response must be
    `200` with one `x-agent-tunnel-stream-profile: 9P/1` header.
 2. **Check authority.** The owner verifies peer membership, the complete
@@ -199,11 +199,16 @@ cover their own protocols. The computer-use path was traced in code.
 <details>
 <summary>Local verification commands and fixture differences</summary>
 
-The diagram is a selected runtime and support view of the 33-member workspace.
-It omits the test harness and the MCP, ACP and computer-use fixtures. The
-direct HTTPS caller is documented in [the reusable-crate guide](reusable-crates.md)
-and does not join the device socket path. The optional computer-use path links
-`tunnel-cua-device`.
+The diagram is a selected runtime and support view of the 53-member workspace.
+It omits the test harness and the MCP, ACP and computer-use fixtures. In the
+current crate layout, `tunnel-relay` delegates cluster membership, peer
+readiness, owner routing and recovery to `tunnel-cluster-runtime`;
+`tunnel-exit-node` layers CLI, credentials, supervisor and built-in exports over
+`tunnel-exit-core`; and `tunnel-mcp-export`, `tunnel-acp-export` and
+`tunnel-cua-export` share supervised process-group and `tunnel-deadman`
+plumbing through `tunnel-child-process`. The direct HTTPS caller is documented
+in [the reusable-crate guide](reusable-crates.md) and does not join the device
+socket path. The optional computer-use path links `tunnel-cua-device`.
 
 ```sh
 cargo metadata --no-deps --locked --format-version 1
@@ -245,10 +250,19 @@ evidence and does not establish a hosted deployment result.
 
 ## Crate boundaries
 
-`tunnel-relay` handles routing, grants, public errors and the owner pump.
-`tunnel-cluster` owns peer envelopes, record kinds and budgets.
-`tunnel-transport` owns QUIC and HTTP/3 I/O. `tunnel-fs-ninep` and
-`tunnel-fs-core` let the owner decode replies without linking the provider
-or host filesystem. `tunnel-identity` and `tunnel-authority-core` supply
-the shared credential and authority types. `tunnel-rush` paces the TLS
-handshakes of all listeners of a relay. See the [crate guide](reusable-crates.md).
+`tunnel-relay` handles public Axum/WebSocket admission, grants, service
+forwarding, public errors and the device owner actor, while
+`tunnel-cluster-runtime` owns membership reconciliation, peer readiness, owner
+routing, relay liveness beacons and recovery workflows. `tunnel-cluster` owns
+peer envelopes, record kinds and budgets. `tunnel-transport` owns listener TLS
+plumbing plus QUIC and HTTP/3 I/O. `tunnel-exit-core` owns the M2 device
+session runtime, carrier dialing/rotation and bounded exporter traits without
+linking built-in exporters, while `tunnel-exit-node` layers the CLI,
+credentials, supervisor and built-in MCP, ACP, 9P, CUA and sealed exports on
+top. `tunnel-child-process` shares supervised child-process lifecycles,
+process-group teardown, `tunnel-deadman` sentinel wiring and bounded stdio
+pipes across the device-side exports. `tunnel-fs-ninep` and `tunnel-fs-core`
+let the owner decode replies without linking the provider or host filesystem.
+`tunnel-identity` and `tunnel-authority-core` supply the shared credential and
+authority types. `tunnel-rush` paces the TLS handshakes of all listeners of a
+relay. See the [crate guide](reusable-crates.md).

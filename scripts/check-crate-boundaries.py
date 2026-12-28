@@ -47,6 +47,7 @@ class Fixture:
     direct: dict[str, frozenset[str]]
     present: dict[str, frozenset[str]]
     forbidden: dict[str, frozenset[str]]
+    forbidden_direct: dict[str, frozenset[str]] = field(default_factory=dict)
     patches: dict[str, str] = field(default_factory=dict)
     features: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
@@ -191,6 +192,64 @@ fn main() {
 }
 """
 
+CHILD_PROCESS_SOURCE = """\
+fn main() {
+    let phase = tunnel_child_process::ChildPhase::Running;
+    let next = phase.on_event(tunnel_child_process::ChildTransition::KillRequested);
+    assert_eq!(next, Ok(tunnel_child_process::ChildPhase::KillRequested));
+    let _ = tunnel_child_process::PhaseCell::default();
+    let _ = tunnel_child_process::ChildCounters::default();
+    let _: Option<tunnel_child_process::ProcessSpec<'_>> = None;
+    let _: Option<tunnel_child_process::SupervisedChild> = None;
+    let _: Option<tunnel_child_process::StdioChild> = None;
+    let _ = tunnel_child_process::ChildEnd::<()>::OversizedLine;
+    let _ = tunnel_child_process::DrainStream::Stderr;
+    let _: usize = tunnel_child_process::STDIN_QUEUE + tunnel_child_process::STDOUT_QUEUE;
+    let _ = tunnel_child_process::spawn_process_group;
+    let _ = tunnel_child_process::supervise;
+}
+"""
+
+CLUSTER_RUNTIME_SOURCE = """\
+fn main() {
+    let _: Option<tunnel_cluster_runtime::ClusterConfig> = None;
+    let _: Option<tunnel_cluster_runtime::MembershipRuntime> = None;
+    let _: Option<tunnel_cluster_runtime::MembershipRuntimeHandle> = None;
+    let _: Option<tunnel_cluster_runtime::MembershipReadiness> = None;
+    let _: Option<tunnel_cluster_runtime::PeerRuntime> = None;
+    let _: Option<tunnel_cluster_runtime::PeerReadiness> = None;
+    let _: Option<tunnel_cluster_runtime::PeerReadinessSnapshot> = None;
+    let _: Option<tunnel_cluster_runtime::RecoveryWorkflowConfig> = None;
+    let _: Option<tunnel_cluster_runtime::RelayLiveness> = None;
+    let _: Option<tunnel_cluster_runtime::routing::OwnerScope> = None;
+    let _: Option<tunnel_cluster_runtime::routing::OwnerRouter> = None;
+    let _ = tunnel_cluster_runtime::monotonic_millis;
+    let _: Option<tunnel_cluster::membership::MembershipRecord> = None;
+    let _: Option<tunnel_catalog::OwnerToken> = None;
+    let _: Option<tunnel_transport::PeerClient> = None;
+}
+"""
+
+EXIT_CORE_SOURCE = """\
+fn main() {
+    let _: Option<tunnel_exit_core::SessionConnectOptions> = None;
+    let _: Option<tunnel_exit_core::SessionConfig> = None;
+    let _: Option<tunnel_exit_core::ConnectionHandle> = None;
+    let _: Option<tunnel_exit_core::ConnectionStatus> = None;
+    let _: Option<tunnel_exit_core::ConnectCancellation> = None;
+    let _: Option<tunnel_exit_core::DeviceTransport> = None;
+    let _: Option<tunnel_exit_core::ServiceHandlers> = None;
+    let _: Option<tunnel_exit_core::DefaultStatusProjection> = None;
+    let _ = tunnel_exit_core::ConnectionTransport::WebSocket;
+    let _ = tunnel_exit_core::Readiness::Connecting;
+    let _ = tunnel_exit_core::connect_session;
+    let _ = tunnel_exit_core::max_candidate_dials(std::time::Duration::from_secs(5));
+    let _: Option<tunnel_protocol::Frame> = None;
+    let _: Option<tunnel_identity::TlsIdentity> = None;
+    let _: Option<tunnel_http_bridge::Profile> = None;
+}
+"""
+
 
 def names(*names: str) -> frozenset[str]:
     return frozenset(names)
@@ -298,6 +357,80 @@ FIXTURES = (
             ),
         },
     ),
+    Fixture(
+        "m0-25-child-process-consumer",
+        ("tunnel-child-process",),
+        CHILD_PROCESS_SOURCE,
+        {"tunnel-child-process": names("tunnel-deadman")},
+        {},
+        {
+            "tunnel-child-process": names(
+                "axum",
+                "hyper",
+                "rustls",
+                "quinn",
+                "h3",
+                "tunnel-protocol",
+                "tunnel-relay",
+                "tunnel-exit-node",
+            ),
+        },
+    ),
+    Fixture(
+        "m0-25-cluster-runtime-consumer",
+        ("tunnel-cluster-runtime", "tunnel-cluster", "tunnel-catalog", "tunnel-transport"),
+        CLUSTER_RUNTIME_SOURCE,
+        {"tunnel-cluster-runtime": names("tunnel-cluster", "tunnel-catalog", "tunnel-transport")},
+        {"tunnel-cluster-runtime": names(*PATCHES)},
+        {
+            "tunnel-cluster-runtime": names(
+                "tunnel-http-bridge",
+                "tunnel-fs-core",
+                "tunnel-fs-ninep",
+                "tunnel-fs-provider",
+                "tunnel-fs-host",
+                "tunnel-public",
+                "t3-connect",
+                "tunnel-relay",
+                "tunnel-exit-node",
+            ),
+        },
+        # `tunnel-cluster-runtime` itself must not depend on `axum`; `axum` and
+        # `WEBSOCKET_PATCH` enter transitively only because `tunnel-transport`
+        # still bundles its public listener alongside the HTTP/3 peer driver.
+        forbidden_direct={"tunnel-cluster-runtime": names("axum")},
+        patches=PATCHES | WEBSOCKET_PATCH,
+    ),
+    Fixture(
+        "m0-25-exit-core-consumer",
+        ("tunnel-exit-core", "tunnel-protocol", "tunnel-identity", "tunnel-http-bridge"),
+        EXIT_CORE_SOURCE,
+        {"tunnel-exit-core": names("tunnel-protocol", "tunnel-identity", "tunnel-http-bridge")},
+        {},
+        {
+            "tunnel-exit-core": names(
+                "axum",
+                "quinn",
+                "h3",
+                "tunnel-relay",
+                "tunnel-transport",
+                "tunnel-mcp-export",
+                "tunnel-acp-export",
+                "tunnel-fs-core",
+                "tunnel-fs-ninep",
+                "tunnel-fs-provider",
+                "tunnel-fs-host",
+                "tunnel-cua",
+                "tunnel-cua-device",
+                "tunnel-cua-export",
+                "tunnel-cua-fixture",
+                "tunnel-sealed",
+                "tunnel-deadman",
+                "tunnel-device-key",
+                "tunnel-masque",
+            ),
+        },
+    ),
 )
 
 
@@ -401,7 +534,13 @@ def check_fixture(
 
         graph = {
             package: tree(cargo, root, package, target, env)
-            for package in set(fixture.dependencies) | set(fixture.direct) | set(fixture.present) | set(fixture.forbidden)
+            for package in (
+                set(fixture.dependencies)
+                | set(fixture.direct)
+                | set(fixture.present)
+                | set(fixture.forbidden)
+                | set(fixture.forbidden_direct)
+            )
         }
         for package, required in fixture.direct.items():
             names, direct = graph[package]
@@ -415,6 +554,12 @@ def check_fixture(
             present = forbidden & graph[package][0]
             if present:
                 raise GateError(f"{fixture.name}: {package} reached forbidden dependencies {sorted(present)}")
+        for package, forbidden in fixture.forbidden_direct.items():
+            present = forbidden & graph[package][1]
+            if present:
+                raise GateError(
+                    f"{fixture.name}: {package} reached forbidden direct dependencies {sorted(present)}"
+                )
 
         # Exactly these, so any other patched copy fails too.  A registry
         # copy that the repository's lock does not record failed as drift.
