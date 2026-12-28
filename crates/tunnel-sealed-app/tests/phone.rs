@@ -1217,6 +1217,54 @@ async fn an_open_after_redial_does_not_wait_for_the_silent_old_network() {
 }
 
 #[tokio::test]
+async fn repeated_redials_keep_the_original_deadline_for_both_openers() {
+    async fn expect_expiry(started: tokio::time::Instant, pending: impl Future<Output = Answer>) {
+        assert_eq!(failure(pending.await), Failure::Unreachable);
+        assert!(
+            started.elapsed() >= Duration::from_secs(30),
+            "Open ended early"
+        );
+    }
+
+    let started = tokio::time::Instant::now();
+    let (relay, home, app, call, first) = before_welcome().await;
+    let latest = tokio::time::Instant::now() + Duration::from_secs(31);
+    // The machine accepted the first key. Stall each replacement before TLS
+    // and observe the new dial before advancing the clock again.
+    let redial = async || {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(8)).await;
+        tokio::time::resume();
+        relay.mood.hold_tls.store(true, Ordering::SeqCst);
+        assert!(matches!(app.call(Call::Redial).await, Answer::Done));
+        tokio::time::timeout(Duration::from_secs(3), relay.mood.held.notified())
+            .await
+            .expect("the replacement dial never arrived");
+    };
+    redial().await;
+    let second = app.ask(call.clone()).await;
+    redial().await;
+    redial().await;
+
+    // At 24s the newest dial still has 15s, but both callers have only 6s.
+    tokio::time::pause();
+    let both = async {
+        tokio::join!(
+            expect_expiry(started, first),
+            expect_expiry(started, second)
+        )
+    };
+    tokio::time::timeout_at(latest, both)
+        .await
+        .expect("Redial extended the shared Open deadline");
+    tokio::time::resume();
+
+    relay.mood.release.notify_waiters();
+    relay.hold_first.send_replace(0);
+    assert_original_key_kept(&relay, &home, &app, call).await;
+}
+
+#[tokio::test]
 async fn two_opens_of_the_same_invitation_share_one_gateway() {
     let (relay, home, app, call, first) = before_welcome().await;
     let second = app.ask(call).await;

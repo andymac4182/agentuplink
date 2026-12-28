@@ -41,6 +41,8 @@ use crate::{
 };
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// One setup and one welcome budget, shared across all redials of an Open.
+const TOTAL_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// An app that comes back after this gets a new address and new connections.
 /// Its old ones are likely gone without a word, and somebody else had time to
 /// take the port.
@@ -209,6 +211,14 @@ impl Gateway {
 
     /// Where the machine answers, once it lets this app in.
     pub(crate) async fn open(&self) -> Result<Address, Failed> {
+        // An earlier network may have delivered the invitation even if the
+        // final dial is still in setup when the shared deadline expires.
+        tokio::time::timeout(TOTAL_OPEN_TIMEOUT, self.open_across_networks())
+            .await
+            .map_err(Failed::unreachable)?
+    }
+
+    async fn open_across_networks(&self) -> Result<Address, Failed> {
         let mut network = self.watch_network();
         loop {
             // No connection for an app that is not there.
