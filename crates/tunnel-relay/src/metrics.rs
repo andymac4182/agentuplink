@@ -244,6 +244,8 @@ pub(crate) struct SessionSockets {
 #[derive(Default, Debug, Eq, PartialEq)]
 pub(crate) struct SessionTotals {
     count: u64,
+    #[cfg(feature = "test-hooks")]
+    pub(crate) shard_ready: Option<u64>,
     pub(crate) sockets: u64,
     pub(crate) socket_slots: u64,
     streams: u64,
@@ -1347,6 +1349,15 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         "Live device sessions this relay owns.",
         sessions.count,
     );
+    #[cfg(feature = "test-hooks")]
+    if let Some(ready) = sessions.shard_ready {
+        gauge(
+            &mut out,
+            "tunnel_relay_shard_admission_ready_sessions",
+            "Nonrotating sessions eligible for a new OPEN before request and queue checks.",
+            ready,
+        );
+    }
     gauge(
         &mut out,
         "tunnel_relay_device_sockets",

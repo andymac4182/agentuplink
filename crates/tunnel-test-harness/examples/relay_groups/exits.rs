@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 use super::{
     group::{Group, Shared, private_directory},
-    run::{Options, Outcome},
+    run::{Options, Outcome, shard::SessionChanges},
     script::Witness,
 };
 
@@ -54,6 +54,7 @@ pub struct Exit {
     /// When it last lost a session, on the same clock, how often it tried
     /// since, and for how many milliseconds the lost relay's claim refused it.
     pub lost_at: AtomicU64,
+    pub shard_changes: SessionChanges,
     pub tries: AtomicU64,
     pub refused_for: AtomicU64,
 }
@@ -488,6 +489,7 @@ impl Exit {
             ready_at: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             lost_at: AtomicU64::new(0),
+            shard_changes: SessionChanges::default(),
             tries: AtomicU64::new(0),
             refused_for: AtomicU64::new(0),
         }
@@ -516,12 +518,15 @@ impl Exit {
                     if let Ok(Ok(_)) = timeout(Duration::from_secs(30), handle.wait_ready()).await {
                         self.sessions.fetch_add(1, Relaxed);
                         let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
+                        self.shard_changes.observe(now);
                         self.ready_at.store(now, Relaxed);
                         self.ready.store(true, Relaxed);
                         let mut readiness = handle.readiness();
                         tokio::select! {
                             () = stop.cancelled() => {}
-                            _ = readiness.wait_for(|state| !state.is_ready()) => {}
+                            _ = readiness.wait_for(|state| !state.is_ready()) => {
+                                self.shard_changes.observe(start.elapsed().as_millis() as u64);
+                            }
                         }
                         self.ready.store(false, Relaxed);
                         if stop.is_cancelled() {

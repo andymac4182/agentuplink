@@ -46,6 +46,7 @@ pub struct Plan {
 pub struct Holder {
     commands: ChildStdin,
     process: Child,
+    mirror_task: tokio::task::JoinHandle<bool>,
 }
 
 impl Holder {
@@ -64,34 +65,73 @@ impl Holder {
             .map_err(|error| error.to_string())?;
         let commands = process.stdin.take().ok_or("no input")?;
         let mut reports = BufReader::new(process.stdout.take().ok_or("no output")?).lines();
-        tokio::spawn(async move {
-            while let Ok(Some(line)) = reports.next_line().await {
+        let mirror_task = tokio::spawn(async move {
+            let mut valid = true;
+            loop {
+                let line = match reports.next_line().await {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(_) => {
+                        valid = false;
+                        break;
+                    }
+                };
                 let numbers: Vec<u64> = line.split(' ').filter_map(|it| it.parse().ok()).collect();
                 let [index, ready, sessions, errors, tries, refused_for] = numbers[..] else {
+                    valid = false;
                     continue;
                 };
                 let Some(exit) = usize::try_from(index).ok().and_then(|n| mirrors.get(n)) else {
+                    valid = false;
                     continue;
                 };
                 let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
-                if exit.sessions.swap(sessions, Relaxed) != sessions {
+                let previous = exit.sessions.swap(sessions, Relaxed);
+                if previous != sessions {
                     exit.ready_at.store(now, Relaxed);
                 }
                 exit.errors.store(errors, Relaxed);
                 exit.tries.store(tries, Relaxed);
                 exit.refused_for.store(refused_for, Relaxed);
-                if exit.ready.swap(ready == 1, Relaxed) && ready == 0 {
+                let was_ready = exit.ready.swap(ready == 1, Relaxed);
+                if was_ready && ready == 0 {
                     exit.lost_at.store(now, Relaxed);
                 }
+                exit.shard_changes.observe_report(
+                    now,
+                    (was_ready, previous),
+                    (ready == 1, sessions),
+                );
             }
+            let now = start.elapsed().as_millis() as u64;
             for exit in mirrors {
-                exit.ready.store(false, Relaxed);
+                if exit.ready.swap(false, Relaxed) {
+                    exit.shard_changes.observe(now);
+                }
             }
+            valid
         });
-        let mut holder = Self { commands, process };
+        let mut holder = Self {
+            commands,
+            process,
+            mirror_task,
+        };
         let plan = serde_json::to_string(plan).map_err(|error| error.to_string())?;
         holder.say(&plan).await?;
         Ok(holder)
+    }
+
+    /// EOF ends the existing hold loop. Wait for all upstream sockets to
+    /// close before the opt-in recorder drains its origin.
+    pub async fn finish(mut self) -> bool {
+        drop(self.commands);
+        let stopped = self
+            .process
+            .wait()
+            .await
+            .is_ok_and(|status| status.success());
+        let mirrored = self.mirror_task.await;
+        stopped && matches!(mirrored, Ok(true))
     }
 
     pub fn id(&self) -> Option<u32> {
