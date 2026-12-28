@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T13:12:10+10:00
+Last updated: 2026-12-28T13:37:09+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1879,7 +1879,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | AU-REDIS-DRIVER-11 | [x] Track leased transaction state across every command and reply. | verified local | codex-kookaburra | [Lifecycle checks](testing.md#redis-lease-lifecycle-correspondence). Ordered reply transitions keep a failed discard and queued unwatch dirty. A confirmed terminal reply permits reuse, including after earlier command errors. | 2026-12-28T12:13:13+10:00 |
 | AU-REDIS-DRIVER-12 | [x] Reject expired lease acquisitions at assignment and receipt. | verified local | codex-kookaburra | [Lifecycle checks](testing.md#redis-lease-lifecycle-correspondence). Carry the deadline through the owner line, expire before assignment and receipt, and wake the blocked owner for expiry or cancellation. Skip expired callers when reporting a dial failure. | 2026-12-28T12:21:04+10:00 |
 | AU-REDIS-DRIVER-13 | [x] Preserve FIFO when the first blocked acquisition exhausts its cooperative budget. | verified local | codex-kookaburra | [Lifecycle checks](testing.md#redis-lease-lifecycle-correspondence). Use a single FIFO turn through publication. A constrained first poll kept its place on Tokio 1.54.2. Overlapping polls could bypass the turn after observing stale availability. Verified cancellation, expiry and shutdown while the head is paused. | 2026-12-28T12:27:26+10:00 |
-| AU-REDIS-LEASE-01 | [ ] Prove the Redis connection pool’s waiting, order, return and shutdown bounds in Lean. | in progress | codex-grebe | [Lease model](../formal/redis/lease/README.md). Reopen for Rhea14 against `72d9d269`. Link deadlines to receipts, model service cadence and separate publication from guard release. | — |
+| AU-REDIS-LEASE-01 | [ ] Prove the Redis connection pool’s waiting, order, return and shutdown bounds in Lean. | implemented awaiting verification | codex-grebe | [Rhea14 revisions](../formal/redis/lease/README.md#rhea14-correspondence-changes) on `72d9d269`. Static only. Preserve deadlines and expiry replies, enforce service between selections and track guards after collection. Lean 4.22.0, axiom reports and all 40 controls pending. | — |
 
 On macOS arm64 at `f85eba7e`, Rust 1.100.1 and Node 26.15.1, 14 focused Rust tests and 21 AI SDK tests passed.
 Workspace formatting and strict all-targets Clippy for the eight named crates passed.

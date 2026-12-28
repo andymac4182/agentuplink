@@ -10,11 +10,14 @@ structure Want where
   deadline : Nat
   closed : Bool := false
 
-inductive Verdict | abandoned | expired | live
+-- The rejection is an attempted oneshot send. Both errors are unsent at
+-- Stage::Lease. A receiver that has already left gets no attempted reply.
+inductive LeaseError | timedOutLeaseNo | closedLeaseNo
+inductive Verdict | abandoned | expired (reply : LeaseError) | live
 
 def waiting (w : Want) (now : Nat) : Verdict :=
   if w.closed then .abandoned
-  else if w.deadline ≤ now then .expired else .live
+  else if w.deadline ≤ now then .expired .timedOutLeaseNo else .live
 
 -- One quiet connection, or one dial failure while another chance remains.
 -- Sample the clock again for *each* head, after any stream probe.
@@ -47,7 +50,7 @@ def earliest : List Want → Option Nat
     | some d => some (if w.deadline < d then w.deadline else d)
 
 inductive Answer | failure (cause : Nat) | lease (id : Nat)
-inductive Outcome | failed (cause : Nat) | timedOut | success (id : Nat)
+inductive Outcome | failed (cause : Nat) | timedOut | closed | success (id : Nat)
 
 -- A ready error is already established. Only a late success is converted.
 -- The second component records any Leased::drop caused by that decision.
@@ -72,6 +75,10 @@ theorem eligible (w : Want) (now : Nat) :
   · constructor
     · intro h; cases h
     · intro h; cases h.1
+
+theorem expiryResponse (w : Want) (now : Nat) (openReply : w.closed = false)
+    (late : w.deadline ≤ now) : waiting w now = .expired .timedOutLeaseNo := by
+  rw [waiting, openReply, if_neg (by intro h; cases h), if_pos late]
 
 theorem first (vs : List Visit) (v : Visit) (selected : choose vs = some v) :
     ∃ before rest, vs = before ++ (v :: rest) ∧ skipped before ∧

@@ -8,7 +8,7 @@ namespace Redis.Lease.Backlog
 open Tickets Waiting
 
 def sweepOne : Phase → Phase
-  | .abandoned => .done
+  | .abandoned _ => .done
   | x => x
 
 def trim : List Phase → List Phase

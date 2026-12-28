@@ -5,27 +5,35 @@ import Tickets
 namespace Redis.Lease.Waiting
 open Tickets
 
+-- The publication turn and the oneshot belong to one acquisition. Carry
+-- its original absolute deadline through the mailbox and owner line.
+structure Ticket where
+  id : Nat
+  deadline : Nat
+
 inductive Phase
-  | seeking | reserved | sampled | posted | stale | lined | abandoned | answered | done
+  | seeking | reserved
+  | sampled (t : Ticket) | posted (t : Ticket) | stale (t : Ticket)
+  | lined (t : Ticket) | abandoned (t : Ticket) | answered | done
 
 def charged : Phase → Nat
-  | .seeking | .reserved | .sampled | .posted | .lined | .answered => 1
+  | .seeking | .reserved | .sampled _ | .posted _ | .lined _ | .answered => 1
   | _ => 0
 
 def physical : Phase → Nat
-  | .reserved | .sampled | .posted | .stale => 1
+  | .reserved | .sampled _ | .posted _ | .stale _ => 1
   | _ => 0
 
 def message : Phase → Nat
-  | .posted | .stale => 1
+  | .posted _ | .stale _ => 1
   | _ => 0
 
 def onLine : Phase → Nat
-  | .lined | .abandoned => 1
+  | .lined _ | .abandoned _ => 1
   | _ => 0
 
 inductive Op
-  | reserve | sample (now deadline : Nat) | publish | collect | respond | leave
+  | reserve | sample (now : Nat) (t : Ticket) | publish | collect | respond | leave
 
 inductive Change | take | keep | give
 
@@ -44,20 +52,28 @@ def move (room : Bool) (x : Phase) (op : Op) : Move :=
   match x, op with
   | .seeking, .reserve =>
     if room then ⟨.reserved, false, .take⟩ else ⟨x, false, .keep⟩
-  | .reserved, .sample now deadline =>
-    if now < deadline then ⟨.sampled, false, .keep⟩ else ⟨.done, true, .give⟩
-  | .sampled, .publish => ⟨.posted, false, .keep⟩
-  | .posted, .collect => ⟨.lined, false, .give⟩
-  | .stale, .collect => ⟨.abandoned, false, .give⟩
-  | .lined, .respond => ⟨.answered, false, .keep⟩
-  | .abandoned, .respond => ⟨.done, false, .keep⟩
+  | .reserved, .sample now t =>
+    if now < t.deadline then ⟨.sampled t, false, .keep⟩ else ⟨.done, true, .give⟩
+  | .sampled t, .publish => ⟨.posted t, false, .keep⟩
+  | .posted t, .collect => ⟨.lined t, false, .give⟩
+  | .stale t, .collect => ⟨.abandoned t, false, .give⟩
+  | .lined _, .respond => ⟨.answered, false, .keep⟩
+  | .abandoned _, .respond => ⟨.done, false, .keep⟩
   | .seeking, .leave | .answered, .leave => ⟨.done, true, .keep⟩
-  | .reserved, .leave | .sampled, .leave => ⟨.done, true, .give⟩
-  | .posted, .leave => ⟨.stale, true, .keep⟩
-  | .lined, .leave => ⟨.abandoned, true, .keep⟩
+  | .reserved, .leave | .sampled _, .leave => ⟨.done, true, .give⟩
+  | .posted t, .leave => ⟨.stale t, true, .keep⟩
+  | .lined t, .leave => ⟨.abandoned t, true, .keep⟩
   | _, _ => ⟨x, false, .keep⟩
 
 def refund (n : Nat) (m : Move) : Nat := if m.refund then n.pred else n
+
+-- Order.send starts with a permit. Its only input after registration is
+-- the clock sample. Extract exactly the packet produced by the two moves.
+def submit (t : Ticket) (now : Nat) : Option Ticket :=
+  let checked := (move true .reserved (.sample now t)).next
+  match (move true checked .publish).next with
+  | .posted packet => some packet
+  | _ => none
 
 structure State where
   calls : List Phase := []
@@ -180,7 +196,7 @@ theorem cancellation (maximum w : Nat) (s : State) (i : Nat)
     (ok : valid maximum w s) (live : charged (attempt s i) = 1) :
     let after := step maximum w s (.act i .leave)
     after.live + 1 = s.live ∧ after.used ≤ s.used ∧
-    (attempt s i = .posted → after.used = s.used ∧ attempt after i = .stale) := by
+    (∀ t, attempt s i = .posted t → after.used = s.used ∧ attempt after i = .stale t) := by
   obtain ⟨rest, old, _⟩ := frame charged .done s.calls i .done (fun _ => rfl) rfl
   have pos : s.live = rest + 1 := ok.1.trans (old.trans (congrArg (rest + ·) live))
   let room := decide (s.used < capacity maximum w)
@@ -193,15 +209,30 @@ theorem cancellation (maximum w : Nat) (s : State) (i : Nat)
   refine ⟨?_, lost.2, ?_⟩
   · rw [refund, lost.1, pos]
     rfl
-  · intro sent
-    change adjust s.used m.slot = s.used ∧ read .done (put s.calls i m.next) i = .stale
-    have stale : m = ⟨.stale, true, .keep⟩ := by unfold m; rw [sent]; rfl
+  · intro t sent
+    change adjust s.used m.slot = s.used ∧ read .done (put s.calls i m.next) i = .stale t
+    have stale : m = ⟨.stale t, true, .keep⟩ := by unfold m; rw [sent]; rfl
     rw [stale]
-    exact ⟨rfl, same .done s.calls i .stale (fun h => by cases h.symm.trans sent)⟩
+    exact ⟨rfl, same .done s.calls i (.stale t) (fun h => by cases h.symm.trans sent)⟩
 
-theorem expired (room : Bool) (now deadline : Nat) (late : deadline ≤ now) :
-    move room .reserved (.sample now deadline) = ⟨.done, true, .give⟩ := by
+theorem expired (room : Bool) (now : Nat) (t : Ticket) (late : t.deadline ≤ now) :
+    move room .reserved (.sample now t) = ⟨.done, true, .give⟩ := by
   rw [move, if_neg (Nat.not_lt_of_ge late)]
+
+theorem submitted (t : Ticket) (now : Nat) :
+    submit t now = if now < t.deadline then some t else none := by
+  by_cases early : now < t.deadline
+  · have checked : move true .reserved (.sample now t) = ⟨.sampled t, false, .keep⟩ := by
+      rw [move, if_pos early]
+    rewrite [submit, checked, if_pos early]
+    rfl
+  · rewrite [submit, expired true now t (Nat.le_of_not_lt early), if_neg early]
+    rfl
+
+theorem collected (t : Ticket) :
+    (move true (.posted t) .collect).next = .lined t ∧
+    (move true (move true (.posted t) .leave).next .collect).next = .abandoned t :=
+  ⟨rfl, rfl⟩
 
 theorem refused (m w : Nat) (s : State) (full : w ≤ raw s) :
     let rejected := step m w s .enter

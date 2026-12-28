@@ -2,9 +2,9 @@ import Waiting
 import Pool
 import Guard
 
-/- Refine each ticket move into actual guarded channel operations. At an
-   operation boundary all active guards hold permits. Guard.valid also
-   holds at intermediate steps and after closing at any of those steps. -/
+/- Refine each ticket move to a guarded channel operation. Visibility and
+   guard release are separate. A receiver can collect, reissue a lease and
+   see another return before an earlier publisher leaves send. -/
 namespace Redis.Lease.Link
 open Tickets
 
@@ -20,8 +20,8 @@ def queued : Place → Nat
 
 def events : Place → Place → List Guard.Event
   | .outside, .reserved => [.reserve, .protect]
-  | .reserved, .posted => [.beginSend, .publish, .finish]
-  | .reserved, .outside => [.abandon, .finish]
+  | .reserved, .posted => [.beginSend, .publish]
+  | .reserved, .outside => [.abandon]
   | .posted, .outside => [.receive]
   | _, _ => []
 
@@ -30,24 +30,77 @@ def possible (cap used : Nat) : Place → Place → Prop
   | .outside, .posted | .posted, .reserved => False
   | _, _ => True
 
-def inbox (a q sent freed : Nat) : Guard.State :=
-  { armed := a, queued := q, strong := a + 1, posted := sent, released := freed }
+-- A guard after visibility has no slot. Its owner still has to drop it.
+def inbox (a q tails sent freed : Nat) : Guard.State :=
+  { armed := a, queued := q, tail := tails, strong := tails + a + 1,
+    posted := sent, released := freed }
+
+def nextTail (n : Nat) : Place → Place → Nat
+  | .reserved, .posted | .reserved, .outside => n+1
+  | _, _ => n
+
+def finish (c : Nat) (g : Guard.State) := Guard.step c g .finish
+
+-- Repeat the guard operations for one slot with each sender stopped
+-- inside send after publication. Receive the item and recycle the slot.
+def cycles : Nat → Guard.State
+  | 0 => {}
+  | n+1 => run (Guard.step 1) (cycles n)
+      (events .outside .reserved ++ events .reserved .posted ++ events .posted .outside)
+
+theorem publicationTail (c a q n sent freed : Nat) :
+    run (Guard.step c) (inbox (a+1) q n sent freed) (events .reserved .posted) =
+      inbox a (q+1) (n+1) (sent+1) freed := by
+  have shift : n+1+a = (n+a)+1 := Nat.succ_add n a
+  unfold inbox
+  rewrite [shift]
+  rfl
+
+theorem abandonedTail (c a q n sent freed : Nat) :
+    run (Guard.step c) (inbox (a+1) q n sent freed) (events .reserved .outside) =
+      inbox a q (n+1) sent freed := by
+  have shift : n+1+a = (n+a)+1 := Nat.succ_add n a
+  unfold inbox
+  rewrite [shift]
+  rfl
+
+theorem finishOpen (c a q n sent freed : Nat) :
+    finish c (inbox a q n sent freed) = inbox a q n.pred sent freed := by
+  cases n with
+  | zero => rfl
+  | succ k =>
+    unfold inbox
+    rewrite [Nat.succ_add k a]
+    rfl
+
+theorem surviving (n : Nat) : cycles n = inbox 0 0 n n n := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    rewrite [cycles, ih]
+    rfl
+
+theorem independent (n : Nat) :
+    Guard.occupied (cycles n) = 0 ∧ (cycles n).tail = n ∧ (cycles n).strong = n+1 := by
+  rw [surviving]
+  exact ⟨rfl, rfl, rfl⟩
 
 -- All guard operations must actually succeed, including Weak::upgrade.
-theorem localStep (c a q sent freed : Nat) (x y : Place)
+theorem localStep (c a q tails sent freed : Nat) (x y : Place)
     (can : possible c (a + held x + (q + queued x)) x y) :
     ∃ sent' freed',
-      run (Guard.step c) (inbox (a + held x) (q + queued x) sent freed) (events x y) =
-        inbox (a + held y) (q + queued y) sent' freed' := by
+      run (Guard.step c) (inbox (a + held x) (q + queued x) tails sent freed) (events x y) =
+        inbox (a + held y) (q + queued y) (nextTail tails x y) sent' freed' := by
   cases x <;> cases y <;> first
     | exact ⟨sent, freed, rfl⟩
-    | exact ⟨sent+1, freed, rfl⟩
+    | exact ⟨sent+1, freed, publicationTail c a q tails sent freed⟩
+    | exact ⟨sent, freed, abandonedTail c a q tails sent freed⟩
     | exact ⟨sent, freed+1, rfl⟩
     | exact False.elim can
     | skip
   refine ⟨sent, freed, ?_⟩
   change a + q < c at can
-  have room : Guard.occupied (inbox (a+0) (q+0) sent freed) < c := by
+  have room : Guard.occupied (inbox (a+0) (q+0) tails sent freed) < c := by
     dsimp only [Guard.occupied, inbox]
     rw [Nat.zero_add, Nat.zero_add]
     exact can
@@ -59,7 +112,14 @@ theorem localStep (c a q sent freed : Nat) (x y : Place)
 variable {α : Type}
 
 def matchBox (whereIs : α → Place) (xs : List α) (g : Guard.State) : Prop :=
-  ∃ sent freed, g = inbox (total (held ∘ whereIs) xs) (total (queued ∘ whereIs) xs) sent freed
+  ∃ tails sent freed,
+    g = inbox (total (held ∘ whereIs) xs) (total (queued ∘ whereIs) xs) tails sent freed
+
+theorem finishBox (loc : α → Place) (xs : List α) (c : Nat) (g : Guard.State)
+    (h : matchBox loc xs g) : matchBox loc xs (finish c g) := by
+  obtain ⟨n, sent, freed, eq⟩ := h
+  rw [eq]
+  exact ⟨n.pred, sent, freed, finishOpen _ _ _ _ _ _⟩
 
 theorem partition (loc : α → Place) (w : α → Nat)
     (piece : ∀ x, w x = held (loc x) + queued (loc x)) (xs : List α) :
@@ -74,15 +134,15 @@ theorem partition (loc : α → Place) (w : α → Nat)
 theorem matched (loc : α → Place) (w : α → Nat)
     (piece : ∀ x, w x = held (loc x) + queued (loc x)) (xs : List α)
     (g : Guard.State) (h : matchBox loc xs g) : Guard.occupied g = total w xs := by
-  obtain ⟨sent, freed, eq⟩ := h
+  obtain ⟨tails, sent, freed, eq⟩ := h
   rw [eq, partition loc w piece]
   dsimp only [Guard.occupied, inbox]
   rw [Nat.zero_add, Nat.zero_add]
 
 theorem append (loc : α → Place) (xs : List α) (a : α) (g : Guard.State)
     (h : matchBox loc xs g) (new : loc a = .outside) : matchBox loc (xs ++ [a]) g := by
-  obtain ⟨sent, freed, eq⟩ := h
-  refine ⟨sent, freed, ?_⟩
+  obtain ⟨tails, sent, freed, eq⟩ := h
+  refine ⟨tails, sent, freed, ?_⟩
   rw [issue, issue]
   dsimp only [Function.comp]
   rw [new]
@@ -94,7 +154,7 @@ theorem replace (loc : α → Place) (absent : α) (zero : loc absent = .outside
     (can : possible c (Guard.occupied g) (loc (read absent xs i)) (loc a)) :
     matchBox loc (put xs i a)
       (run (Guard.step c) g (events (loc (read absent xs i)) (loc a))) := by
-  obtain ⟨sent, freed, eq⟩ := h
+  obtain ⟨tails, sent, freed, eq⟩ := h
   obtain ⟨b, oldB, newB⟩ := frame (held ∘ loc) absent xs i a noCreate (by
     change held (loc absent) = 0
     rw [zero]; rfl)
@@ -106,11 +166,11 @@ theorem replace (loc : α → Place) (absent : α) (zero : loc absent = .outside
   rw [eq, oldB, oldQ] at can
   dsimp only [Guard.occupied, inbox] at can
   rw [Nat.zero_add, Nat.zero_add] at can
-  exact localStep _ _ _ _ _ _ _ can
+  exact ⟨nextTail tails (loc (read absent xs i)) (loc a), localStep _ _ _ _ _ _ _ _ can⟩
 
 def incoming : Waiting.Phase → Place
-  | .reserved | .sampled => .reserved
-  | .posted | .stale => .posted
+  | .reserved | .sampled _ => .reserved
+  | .posted _ | .stale _ => .posted
   | _ => .outside
 
 def returned (t : Pool.Claim) : Place :=
@@ -213,32 +273,49 @@ def paired {σ ε : Type} (c : Nat) (step : σ → ε → σ) (emit : σ → ε 
     (p : σ × Guard.State) (e : ε) : σ × Guard.State :=
   (step p.1 e, run (Guard.step c) p.2 (emit p.1 e))
 
-theorem acquisitions (m w : Nat) (es : List Waiting.Event) :
+-- The publisher can leave send at any later step. Tail guards are
+-- interchangeable for Arc counts and carry no packet or checkout credit.
+inductive Event (ε : Type) | call (e : ε) | finish
+
+def interleave {σ ε : Type} (c : Nat) (step : σ → ε → σ)
+    (emit : σ → ε → List Guard.Event) (p : σ × Guard.State) : Event ε → σ × Guard.State
+  | .call e => paired c step emit p e
+  | .finish => (p.1, finish c p.2)
+
+theorem acquisitions (m w : Nat) (es : List (Event Waiting.Event)) :
     let c := capacity m w
-    let p := run (paired c (Waiting.step m w) (waitEvents m w)) ({}, {}) es
+    let p := run (interleave c (Waiting.step m w) (waitEvents m w)) ({}, {}) es
     Waiting.valid m w p.1 ∧ Guard.valid c p.2 ∧ matchBox incoming p.1.calls p.2 := by
   let c := capacity m w
   let P := fun p : Waiting.State × Guard.State =>
     Waiting.valid m w p.1 ∧ Guard.valid c p.2 ∧ matchBox incoming p.1.calls p.2
   apply invariant (P := P)
   · intro p e h
-    exact ⟨Waiting.preserve m w p.1 e h.1,
-      invariant (Guard.preserve c) p.2 _ h.2.1, waitBox _ _ _ _ _ h.1 h.2.2⟩
-  · exact ⟨Waiting.reachable m w [], Guard.reachable c [], 0, 0, rfl⟩
+    cases e with
+    | finish =>
+      exact ⟨h.1, Guard.preserve c _ .finish h.2.1, finishBox incoming _ _ _ h.2.2⟩
+    | call e =>
+      exact ⟨Waiting.preserve m w p.1 e h.1,
+        invariant (Guard.preserve c) p.2 _ h.2.1, waitBox _ _ _ _ _ h.1 h.2.2⟩
+  · exact ⟨Waiting.reachable m w [], Guard.reachable c [], 0, 0, 0, rfl⟩
 
-theorem returns (c : Nat) (es : List Pool.Event) :
-    let p := run (paired c (Pool.step c) poolEvents) ({}, {}) es
+theorem returns (c : Nat) (es : List (Event Pool.Event)) :
+    let p := run (interleave c (Pool.step c) poolEvents) ({}, {}) es
     Pool.valid c p.1 ∧ Guard.valid c p.2 ∧ matchBox returned p.1.leases p.2 := by
   let P := fun p : Pool.State × Guard.State =>
     Pool.valid c p.1 ∧ Guard.valid c p.2 ∧ matchBox returned p.1.leases p.2
   apply invariant (P := P)
   · intro p e h
-    exact ⟨Pool.preserve c p.1 e h.1,
-      invariant (Guard.preserve c) p.2 _ h.2.1, poolBox _ _ _ _ h.1 h.2.2⟩
-  · exact ⟨Pool.reachable c [], Guard.reachable c [], 0, 0, rfl⟩
+    cases e with
+    | finish =>
+      exact ⟨h.1, Guard.preserve c _ .finish h.2.1, finishBox returned _ _ _ h.2.2⟩
+    | call e =>
+      exact ⟨Pool.preserve c p.1 e h.1,
+        invariant (Guard.preserve c) p.2 _ h.2.1, poolBox _ _ _ _ h.1 h.2.2⟩
+  · exact ⟨Pool.reachable c [], Guard.reachable c [], 0, 0, 0, rfl⟩
 
-theorem actualSpace (c : Nat) (es : List Pool.Event) (i : Nat) :
-    let p := run (paired c (Pool.step c) poolEvents) ({}, {}) es
+theorem actualSpace (c : Nat) (es : List (Event Pool.Event)) (i : Nat) :
+    let p := run (interleave c (Pool.step c) poolEvents) ({}, {}) es
     (Pool.claim p.1 i).phase = .held → Guard.occupied p.2 < c := by
   have h := returns c es
   dsimp only
@@ -246,10 +323,10 @@ theorem actualSpace (c : Nat) (es : List Pool.Event) (i : Nat) :
   rw [matched _ _ returnSlots _ _ h.2.2, ← h.1.2.1]
   exact Pool.room c _ i h.1 heldNow
 
--- At any open boundary, refine any further sequence of permit, send,
+-- After any open prefix, including outstanding tails, refine further permit, send,
 -- guard and close steps. No raw permit can undo the last release.
-theorem shutdown (c : Nat) (es : List Pool.Event) (race later : List Guard.Event) :
-    let p := run (paired c (Pool.step c) poolEvents) ({}, {}) es
+theorem shutdown (c : Nat) (es : List (Event Pool.Event)) (race later : List Guard.Event) :
+    let p := run (interleave c (Pool.step c) poolEvents) ({}, {}) es
     let g := run (Guard.step c) p.2 race
     g.mode = .detached → Guard.guards g = 0 →
       Guard.drained g.posted (run (Guard.step c) g later) := by

@@ -1,31 +1,32 @@
-import Tickets
+import Waiting
 
 /- One publication turn for every entrant. Registration, permission,
    publication and the owner's offer are independent linearization points.
    A delayed head is allowed to keep its turn indefinitely. -/
 namespace Redis.Lease.Order
 open Tickets
+open Waiting (Ticket)
 
 structure State where
-  joined : List Nat := []
-  turns : List Nat := []
-  granted : List Nat := []
+  joined : List Ticket := []
+  turns : List Ticket := []
+  granted : List Ticket := []
   releasing : Bool := false
   closed : Bool := false
-  sent : List Nat := []
-  box : List Nat := []
-  line : List Nat := []
-  offered : List Nat := []
+  sent : List Ticket := []
+  box : List Ticket := []
+  line : List Ticket := []
+  offered : List Ticket := []
 
 -- Cancellations can remove any position. For the owner this also projects
 -- expiry, failures and closed receivers. None may reorder the survivors.
-def erase : List Nat → Nat → List Nat
+def erase : List Ticket → Nat → List Ticket
   | [], _ => []
   | _ :: rest, 0 => rest
   | x :: rest, i+1 => x :: erase rest i
 
 inductive Event
-  | join (id : Nat) | grant (id : Nat) | send (id : Nat) | release
+  | join (t : Ticket) | grant (id : Nat) | send (id now : Nat) | release
   | leave (position : Nat) | abandon | close
   | receive | prune (position : Nat) | offer
 
@@ -36,15 +37,19 @@ def step (s : State) : Event → State
     match s.turns with
     | [] => s
     | x :: xs =>
-      if i == x && s.granted.isEmpty && !s.releasing then
+      if i == x.id && s.granted.isEmpty && !s.releasing then
         { s with granted := x :: s.granted, turns := xs }
       else s
-  | .send i =>
+  | .send i now =>
     match s.granted with
     | [] => s
     | x :: xs =>
-      if i == x then
-        { s with granted := xs, releasing := true, sent := s.sent ++ [x], box := s.box ++ [x] }
+      if i == x.id then
+        match Waiting.submit x now with
+        | none => { s with granted := [] }
+        | some packet =>
+          { s with granted := xs, releasing := true,
+                   sent := s.sent ++ [packet], box := s.box ++ [packet] }
       else s
   | .release => { s with releasing := false }
   | .leave k => { s with turns := erase s.turns k }
@@ -74,7 +79,7 @@ theorem assoc {α : Type} (xs ys zs : List α) :
   | nil => rfl
   | cons a xs ih => exact congrArg (List.cons a) ih
 
-theorem eraseOrder (xs : List Nat) (k : Nat) : (erase xs k).Sublist xs := by
+theorem eraseOrder (xs : List Ticket) (k : Nat) : (erase xs k).Sublist xs := by
   induction xs generalizing k with
   | nil => exact .slnil
   | cons a xs ih =>
@@ -107,22 +112,28 @@ theorem preserve (s : State) (e : Event) (h : valid s) : valid (step s e) := by
           cases eq.symm.trans (stopped closed)
         | cons y ys =>
           rw [free] at allowed
-          cases test : (i == x) <;> rw [test] at allowed <;> cases allowed
+          cases test : (i == x.id) <;> rw [test] at allowed <;> cases allowed
       · exact h
-  case send i =>
+  case send i now =>
     split
     · exact h
     · rename_i x xs eq
       split
-      · rw [eq] at turn one
-        refine ⟨Nat.le_trans (Nat.le_succ _) one, ?_, ?_, stopped⟩
-        · have more := fifo.append_right [x]
-          unfold visible at more
-          rw [assoc, assoc s.line] at more
-          exact more
-        · change ((s.sent ++ [x]) ++ (xs ++ s.turns)).Sublist s.joined
-          rw [assoc]
-          exact turn
+      · rw [Waiting.submitted]
+        by_cases early : now < x.deadline
+        · rw [if_pos early]
+          rw [eq] at turn one
+          refine ⟨Nat.le_trans (Nat.le_succ _) one, ?_, ?_, stopped⟩
+          · have more := fifo.append_right [x]
+            unfold visible at more
+            rw [assoc, assoc s.line] at more
+            exact more
+          · change ((s.sent ++ [x]) ++ (xs ++ s.turns)).Sublist s.joined
+            rw [assoc]
+            exact turn
+        · rw [if_neg early]
+          exact ⟨Nat.zero_le _, fifo,
+            ((List.sublist_append_right _ _).append_left _).trans turn, stopped⟩
       · exact h
   case release => exact h
   case leave k =>
@@ -188,16 +199,16 @@ theorem untilRelease (s : State) (i : Nat) (h : s.releasing = true) :
   · rfl
   · rename_i x xs _
     rw [h]
-    cases i == x <;> cases s.granted.isEmpty <;> rfl
+    cases i == x.id <;> cases s.granted.isEmpty <;> rfl
 
-theorem closeFollowers (s : State) (i : Nat) :
+theorem closeFollowers (s : State) (i : Ticket) :
     let closed := step s .close
     closed.turns = [] ∧ closed.granted = s.granted ∧
-    step closed (.join i) = closed ∧ step closed (.grant i) = closed :=
+    step closed (.join i) = closed ∧ step closed (.grant i.id) = closed :=
   ⟨rfl, rfl, rfl, rfl⟩
 
 -- Once an ID is registered, its position cannot be reused by later callers.
-theorem beforePending (t : Nat) (prior later issued rest : List Nat)
+theorem beforePending (t : Ticket) (prior later issued rest : List Ticket)
     (fresh : t ∉ later) (waits : t ∈ rest)
     (ordered : (issued ++ rest).Sublist (prior ++ (t :: later))) :
     issued.Sublist prior := by
@@ -222,7 +233,7 @@ theorem beforePending (t : Nat) (prior later issued rest : List Nat)
 
 def outstanding (s : State) := (s.line ++ s.box) ++ pending s
 
-theorem noBypass (es : List Event) (t : Nat) (prior later : List Nat) :
+theorem noBypass (es : List Event) (t : Ticket) (prior later : List Ticket) :
     let s := run step {} es
     s.joined = prior ++ (t :: later) → t ∉ later → t ∈ outstanding s →
     s.offered.Sublist prior ∧ s.offered.length ≤ prior.length := by
