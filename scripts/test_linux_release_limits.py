@@ -80,7 +80,7 @@ class LimitsTests(unittest.TestCase):
             limits.run_stage(self.docker, self.command, self.root, 2)
         proc.kill.assert_called_once()
         self.assertEqual(proc.wait.call_args_list[0].kwargs["timeout"], 2)
-        self.assertIn(f"name=^/{self.name}$", lookup.call_args.args[0])
+        self.assertTrue(all(f"id={self.cid}" in call.args[0] for call in lookup.call_args_list))
         self.assertEqual([call.args[0] for call in cleanup.call_args_list],
                          [[*self.docker, "stop", "--time", "5", self.cid], [*self.docker, "rm", self.cid]])
         self.assertTrue(all(call.kwargs["timeout"] <= 12 for call in cleanup.call_args_list))
@@ -108,7 +108,55 @@ class LimitsTests(unittest.TestCase):
             cleanup.assert_not_called()
 
     def test_already_removed_container_needs_no_cleanup(self):
+        (self.root / "build.cid").write_text(self.cid)
         with patch.object(subprocess, "check_output", return_value=""), patch.object(subprocess, "run") as cleanup:
+            limits.stop_owned(self.docker, self.command)
+        cleanup.assert_not_called()
+
+    def test_early_empty_listing_without_confirmed_creation_is_inconclusive(self):
+        for content in (None, "", "partial"):
+            if content is not None:
+                (self.root / "build.cid").write_text(content)
+            with (self.subTest(content=content), patch.object(subprocess, "check_output", return_value="") as lookup,
+                  patch.object(subprocess, "run") as cleanup, self.assertRaises(limits.CleanupUnconfirmed)):
+                limits.stop_owned(self.docker, self.command)
+            self.assertEqual(lookup.call_count, 2)
+            self.assertTrue(all(call.kwargs["timeout"] <= 8 for call in lookup.call_args_list))
+            cleanup.assert_not_called()
+
+    def test_id_arriving_during_empty_lookup_requires_a_fresh_check(self):
+        selectors = []
+
+        def listing(argv, **kwargs):
+            selectors.append(argv[argv.index("--filter") + 1])
+            if len(selectors) == 1:
+                (self.root / "build.cid").write_text(self.cid)
+                return ""
+            return self.row if len(selectors) == 2 else ""
+
+        with patch.object(subprocess, "check_output", side_effect=listing), patch.object(subprocess, "run") as cleanup:
+            limits.stop_owned(self.docker, self.command)
+        self.assertEqual(selectors, [f"name=^/{self.name}$", f"id={self.cid}", f"id={self.cid}"])
+        self.assertEqual(cleanup.call_args.args[0], [*self.docker, "stop", "--time", "5", self.cid])
+
+    def test_changed_id_after_stop_cannot_authorize_removal(self):
+        replacement = self.row.replace(self.cid, "c" * 64)
+        with (patch.object(subprocess, "check_output", side_effect=[self.row, replacement]),
+              patch.object(subprocess, "run") as cleanup, self.assertRaises(limits.CleanupUnconfirmed)):
+            limits.stop_owned(self.docker, self.command)
+        cleanup.assert_called_once()
+        self.assertEqual(cleanup.call_args.args[0], [*self.docker, "stop", "--time", "5", self.cid])
+
+    def test_changed_cidfile_invalidates_an_empty_lookup(self):
+        cidfile = self.root / "build.cid"
+        cidfile.write_text(self.cid)
+
+        def listing(*args, **kwargs):
+            cidfile.write_text("c" * 64)
+            return ""
+
+        with (patch.object(subprocess, "check_output", side_effect=listing),
+              patch.object(subprocess, "run") as cleanup, self.assertRaises(limits.CleanupUnconfirmed)):
             limits.stop_owned(self.docker, self.command)
         cleanup.assert_not_called()
 

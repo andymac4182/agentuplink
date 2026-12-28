@@ -101,7 +101,7 @@ class RuntimeTests(unittest.TestCase):
     def test_reproduction_hands_off_one_digest_and_keeps_archive_through_last_stage(self):
         order = []
 
-        def stage(docker, argv, root, deadline):
+        def stage(docker, argv, root, deadline, guard):
             order.append(argv[0])
             dist = root / "work/dist"
             install = root / "runtime"

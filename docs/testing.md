@@ -3239,6 +3239,8 @@ architectures, malformed input, the 2.28 boundary, reader failures, loaders,
 library names, search paths and the default path. POSIX shell stand-ins
 exercise the sentinel substitution. [Runner tests](../scripts/test_linux_release_trial.py)
 simulate the build, verification failure, cleanup and installed CLI probes.
+They invoke the runner's signal handlers during launch, polling and ownership
+lookup, including a disk limit failure followed by a stop during recovery.
 [Limit tests](../scripts/test_linux_release_limits.py) simulate resource
 exhaustion and ownership mismatches. [Runtime tests](../scripts/test_linux_release_runtime.py)
 use small archives to check the installation and mock the root change, UID
@@ -3351,11 +3353,23 @@ The host checks its own scratch tree and available disk between stages and
 at five-second polling intervals. It stops a stage above 8 GiB of scratch
 or below 12 GiB free. Writes can overshoot these thresholds between checks.
 
-On timeout or interruption the runner checks the unique container name,
-owner label and any recorded ID before stopping that full ID. It preserves
-the private directory if removal cannot be confirmed. After the last stage
-it allows 90 seconds for `cargo clean --locked --offline --target-dir` on
-its own target and removes its scratch files, including the archive.
+The runner records SIGINT and SIGTERM during launch and cleanup. It acts
+on a stop request once it has the client handle or at the next poll. The
+Docker client and cleanup commands run in separate sessions so a terminal
+interrupt cannot cut short the ownership check. On failure the runner
+allows five seconds to reap the client and checks the unique container
+name, owner label and any recorded ID before stopping that full ID.
+
+An empty listing can race container creation. The runner retries the
+initial lookup once if interrupted or if the listing is empty without a
+previously observed full ID. Each lookup has an eight-second timeout.
+It confirms removal by ID after `docker stop` (12 seconds) and, if needed,
+`docker rm` (eight seconds). If launch, client exit or removal remains
+uncertain, the runner prints the private path and leaves the whole tree
+alone. Confirm the client and container are gone before recovering it.
+For a confirmed idle target, the runner allows 90 seconds for
+`cargo clean --locked --offline --target-dir` on its own target. It removes
+the scratch tree, including the archive, only after successful cleanup.
 No trial changes the supported release baseline.
 
 ## Gates by milestone

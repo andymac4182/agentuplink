@@ -9,7 +9,6 @@ import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tarfile
@@ -17,6 +16,7 @@ import tempfile
 import time
 import tomllib
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 import linux_release_limits as limits
@@ -210,6 +210,22 @@ def verified_install(dist, digest, directory, target):
     return hashes
 
 
+@contextmanager
+def trial_scratch():
+    with limits.guarded_run() as guard:
+        root = Path(tempfile.mkdtemp(dir=limits.scratch_parent(), prefix="agentuplink-toucan-"))
+        try:
+            yield root, guard
+        except limits.CleanupUnconfirmed:
+            guard.may_clean = False
+            raise
+        finally:
+            if guard.may_clean:
+                clean_scratch(root)
+            else:
+                print(f"cleanup unconfirmed, preserving private scratch {root}", file=sys.stderr)
+
+
 def reproduce(docker, platform, image, toolchain, registry, target):
     deadline = time.monotonic() + limits.TRIAL_SECONDS
     if output("git", "status", "--porcelain"):
@@ -217,29 +233,21 @@ def reproduce(docker, platform, image, toolchain, registry, target):
     sha = output("git", "rev-parse", "--verify", "HEAD")
     print(f"local trial source {sha}", flush=True)
     limits.check_disk()
-    root = Path(tempfile.mkdtemp(dir=limits.scratch_parent(), prefix="agentuplink-toucan-"))
-    work = root / "work"
-    cleanup = True
-    try:
+    with trial_scratch() as (root, guard):
+        work = root / "work"
         for part in ("cache", "index"):
             (work / "cargo" / "registry" / part).mkdir(parents=True)
+        guard.checkpoint()
         snapshot(sha, root / "src")
         install = root / "runtime"
         install.mkdir()
         install.chmod(0o755)  # inside the private 0700 parent, traversable after the UID drop
         build_cmd, verify_cmd, clean_cmd = commands(docker, platform, image, root, toolchain, registry, target, sha)
-        limits.run_stage(docker, build_cmd, root, deadline)
+        limits.run_stage(docker, build_cmd, root, deadline, guard)
         _, digest = archive_identity(work / "dist")
-        limits.run_stage(docker, [*verify_cmd, digest], root, deadline)
+        limits.run_stage(docker, [*verify_cmd, digest], root, deadline, guard)
         hashes = verified_install(work / "dist", digest, install, target)
-        limits.run_stage(docker, [*clean_cmd, json.dumps(hashes)], root, deadline)
-    except limits.CleanupUnconfirmed:
-        cleanup = False
-        print(f"container state unknown, preserving private scratch {root}", file=sys.stderr)
-        raise
-    finally:
-        if cleanup:
-            clean_scratch(root)
+        limits.run_stage(docker, [*clean_cmd, json.dumps(hashes)], root, deadline, guard)
 
 
 def clean_scratch(root):
@@ -247,10 +255,11 @@ def clean_scratch(root):
     try:
         if target_dir.is_dir() and not target_dir.is_symlink():
             subprocess.run(["cargo", "clean", "--locked", "--offline", "--target-dir", str(target_dir)],
-                           cwd=ROOT, check=True, timeout=90,
+                           cwd=ROOT, check=True, timeout=90, **limits.CHILD_OPTIONS,
                            env={**host_cargo_env(), "CARGO_TARGET_DIR": str(target_dir)})
-    finally:
-        shutil.rmtree(root)
+    except (OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+        raise limits.CleanupUnconfirmed(f"host cleanup failed, preserving private scratch {root}") from error
+    shutil.rmtree(root)
 
 
 def require_runtime(target):
@@ -382,14 +391,7 @@ def main():
         registry = (Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry").resolve()
         docker, platform = preflight(args.target, toolchain, registry, image)
         if args.run:
-            def interrupt(signum, frame):
-                raise KeyboardInterrupt
-
-            previous = signal.signal(signal.SIGTERM, interrupt)
-            try:
-                reproduce(docker, platform, image, toolchain, registry, args.target)
-            finally:
-                signal.signal(signal.SIGTERM, previous)
+            reproduce(docker, platform, image, toolchain, registry, args.target)
         else:
             print("local inputs found, no container started; use --run for the live trial")
         return 0

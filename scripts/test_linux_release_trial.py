@@ -1,6 +1,7 @@
 """Exercise the offline trial without starting Docker, Cargo or the packaged programs."""
 import io
 import os
+import signal
 import subprocess
 import tempfile
 import tomllib
@@ -303,6 +304,184 @@ class TrialTests(unittest.TestCase):
         probes.assert_not_called()
         self.assertEqual(run.call_args.args[0][-2:], ["--check-glibc-2-28", "--self-test"])
         self.assertTrue(run.call_args.kwargs["check"])
+
+
+class InterruptedTrialTests(unittest.TestCase):
+    """Exercise the whole --run failure path with synthetic processes and private files."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "trial"
+        self.target = self.root / "work/target"
+        self.target.mkdir(parents=True)
+        self.owner = "a" * 32
+        self.cid = "b" * 64
+        self.command = ["docker", "run", *trial.limits.options("build", self.owner, self.root)]
+        name = self.command[self.command.index("--name") + 1]
+        self.row = f"{self.cid} {name} {self.owner}"
+        self.enterContext(patch("sys.argv", ["trial", "--target", ARM, "--run"]))
+        self.enterContext(patch.object(trial, "preflight", return_value=(["docker"], "linux/arm64")))
+        self.enterContext(patch.object(trial, "output", side_effect=["", SHA]))
+        self.enterContext(patch.object(trial.tempfile, "mkdtemp", return_value=str(self.root)))
+        self.enterContext(patch.object(trial, "snapshot"))
+        self.enterContext(patch.object(trial, "commands", return_value=(self.command, [], [])))
+        self.disk = self.enterContext(patch.object(trial.limits, "check_disk"))
+        self.start = self.enterContext(patch.object(subprocess, "Popen"))
+        self.proc = self.start.return_value
+        self.proc.poll.return_value = None
+        self.proc.wait.side_effect = [subprocess.TimeoutExpired("docker", 5), 0]
+        self.lookup = self.enterContext(patch.object(subprocess, "check_output"))
+        self.run = self.enterContext(patch.object(subprocess, "run"))
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.err = self.enterContext(redirect_stderr(io.StringIO()))
+
+    def interrupt(self, signum=signal.SIGTERM):
+        # Invoke this runner's registered Python callback, never send a signal.
+        handler = signal.getsignal(signum)
+        self.assertTrue(callable(handler))
+        handler(signum, None)
+
+    def stopped(self):
+        previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            self.assertEqual(trial.main(), 1)
+        except KeyboardInterrupt:
+            self.fail("interruption escaped the cleanup protocol")
+        self.start.assert_called_once()
+        for command in (self.start, self.lookup, self.run):
+            for call in command.call_args_list:
+                self.assertTrue(call.kwargs["start_new_session"])
+                self.assertEqual(call.kwargs["stdin"], subprocess.DEVNULL)
+        for sig, handler in previous.items():
+            self.assertIs(signal.getsignal(sig), handler)
+
+    def assert_preserved(self):
+        self.assertTrue(self.target.is_dir())
+        self.assertIn("preserving private scratch", self.err.getvalue())
+        self.assertFalse(any(c.args[0][0] == "cargo" for c in self.run.call_args_list))
+
+    def test_disk_pressure_then_sigterm_during_ownership_lookup(self):
+        events = []
+        self.disk.side_effect = [None, None, ValueError("disk budget")]
+
+        def lookup(*args, **kwargs):
+            if not events:
+                self.interrupt()
+                events.append("owner")
+                return self.row
+            self.assertTrue(self.target.exists())
+            events.append("absent")
+            return ""
+
+        def cleanup(argv, **kwargs):
+            if argv[0] == "cargo":
+                self.assertIn("absent", events)
+                self.interrupt(signal.SIGINT)
+                events.append("clean")
+            else:
+                self.assertEqual(argv, ["docker", "stop", "--time", "5", self.cid])
+                events.append("stop")
+
+        self.lookup.side_effect = lookup
+        self.run.side_effect = cleanup
+        self.stopped()
+        self.proc.kill.assert_called_once()
+        self.assertEqual(events, ["owner", "stop", "absent", "clean"])
+        self.assertIn("disk budget", self.err.getvalue())
+        self.assertFalse(self.root.exists())
+
+    def test_interrupted_launch_without_process_handle_preserves_scratch(self):
+        self.start.side_effect = KeyboardInterrupt()
+        self.lookup.return_value = ""
+        self.stopped()
+        self.assert_preserved()
+        self.lookup.assert_called()
+        self.run.assert_not_called()
+
+    def test_sigterm_during_launch_waits_for_process_handle_before_cleanup(self):
+        def launch(*args, **kwargs):
+            self.interrupt()
+            return self.proc
+
+        self.start.side_effect = launch
+        self.proc.wait.side_effect = [0]
+        self.lookup.side_effect = [self.row, ""]
+        self.stopped()
+        self.proc.kill.assert_called_once()
+        self.proc.wait.assert_called_once_with(timeout=5)
+        self.assertEqual(self.run.call_args_list[0].args[0], ["docker", "stop", "--time", "5", self.cid])
+        self.assertIn("SIGTERM", self.err.getvalue())
+        self.assertFalse(self.root.exists())
+
+    def test_interrupted_lookup_keeps_the_target(self):
+        self.disk.side_effect = [None, None, ValueError("disk budget")]
+        self.lookup.side_effect = KeyboardInterrupt()
+        self.stopped()
+        self.assert_preserved()
+        self.run.assert_not_called()
+
+    def test_sigint_during_wait_then_unconfirmed_removal_skips_cleanup(self):
+        def wait(**kwargs):
+            self.interrupt(signal.SIGINT)
+            return 0
+
+        self.proc.wait.side_effect = wait
+        self.proc.poll.return_value = 0
+        self.lookup.side_effect = [self.row, self.row, self.row]
+        self.stopped()
+        self.assert_preserved()
+        self.proc.kill.assert_not_called()
+        self.assertEqual([call.args[0] for call in self.run.call_args_list],
+                         [["docker", "stop", "--time", "5", self.cid], ["docker", "rm", self.cid]])
+        self.assertIn("still present", self.err.getvalue())
+
+    def test_repeated_signals_and_unavailable_lookup_keep_the_target(self):
+        self.disk.side_effect = [None, None, ValueError("disk budget")]
+
+        def lookup(*args, **kwargs):
+            self.interrupt()
+            self.interrupt(signal.SIGINT)
+            raise InterruptedError()
+
+        self.lookup.side_effect = lookup
+        self.stopped()
+        self.assert_preserved()
+        self.assertEqual(self.lookup.call_count, 2)
+        self.run.assert_not_called()
+
+    def test_unconfirmed_client_reap_still_stops_owned_container_and_keeps_target(self):
+        self.disk.side_effect = [None, None, ValueError("disk budget")]
+        self.proc.wait.side_effect = subprocess.TimeoutExpired("docker", 5)
+        self.lookup.side_effect = [self.row, ""]
+        self.stopped()
+        self.assert_preserved()
+        self.proc.kill.assert_called_once()
+        self.assertEqual(self.proc.wait.call_count, 2)
+        self.run.assert_called_once()
+        self.assertEqual(self.run.call_args.args[0], ["docker", "stop", "--time", "5", self.cid])
+
+    def test_missing_handle_retains_scratch_even_if_container_is_removed(self):
+        self.start.side_effect = KeyboardInterrupt()
+        self.lookup.side_effect = [self.row, ""]
+        self.stopped()
+        self.assert_preserved()
+        self.run.assert_called_once()
+        self.assertEqual(self.run.call_args.args[0], ["docker", "stop", "--time", "5", self.cid])
+
+    def test_timeout_cleaning_confirmed_idle_target_does_not_remove_scratch(self):
+        self.disk.side_effect = [None, None, ValueError("disk budget")]
+        self.lookup.side_effect = [InterruptedError(), self.row, ""]
+        self.run.side_effect = [None, subprocess.TimeoutExpired("cargo", 90)]
+        self.stopped()
+        self.assertEqual(self.run.call_args.args[0][:2], ["cargo", "clean"])
+        self.assertIn("preserving private scratch", self.err.getvalue())
+        self.assertTrue(self.target.is_dir())
+
+    def test_late_stop_is_reported_after_successful_host_cleanup(self):
+        self.run.side_effect = lambda *args, **kwargs: self.interrupt()
+        with self.assertRaisesRegex(InterruptedError, "SIGTERM"), trial.trial_scratch():
+            self.assertTrue(self.target.is_dir())
+        self.assertEqual(self.run.call_args.args[0][:2], ["cargo", "clean"])
+        self.assertFalse(self.root.exists())
 
 
 if __name__ == "__main__":
