@@ -30,7 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::even_out::LoadSample;
+use crate::even_out::{LoadSample, PeerLoads, usable};
 use chrono::{DateTime, Utc};
 use tokio::sync::{mpsc, oneshot, watch};
 use tunnel_cluster::membership::VerifiedMembership;
@@ -546,6 +546,9 @@ struct RouteTable {
     /// Counts what [`RequiredRoute::heard`] dates.  One count for all routes
     /// and never reset, so a route that comes back cannot repeat a number.
     news: u64,
+    /// The most recent `news` at which a peer began reporting a load,
+    /// including after a lapse shorter than the rebalancer's poll interval.
+    load_generation: u64,
 }
 
 /// One change to the route table.  A change is applied whole by the owning
@@ -697,6 +700,9 @@ impl RouteTable {
         }
         if issued.withdrawals.capacity_clears != self.folded.capacity_clears {
             self.available_capacity = None;
+            for route in self.routes.values_mut() {
+                route.load = None;
+            }
         }
         self.folded = issued.withdrawals;
     }
@@ -747,6 +753,7 @@ impl RouteTable {
                 {
                     published = false;
                 } else {
+                    let ttl = self.probe_ttl;
                     let required = self.required_route_mut(&target)?;
                     if probe == PeerProbeState::Reachable
                         && stamp
@@ -766,6 +773,17 @@ impl RouteTable {
                         } else {
                             probe
                         };
+                        // A normal successful refresh extends the same
+                        // evidence. A new load after a failure, a missing
+                        // header, stale proof or a peer restart cannot.
+                        let now = Instant::now();
+                        let continuing = required.load.zip(load).is_some_and(|(old, new)| {
+                            usable(old, now)
+                                && new.0.ready_for >= old.0.ready_for
+                                && required
+                                    .last_probe
+                                    .is_some_and(|at| now.saturating_duration_since(at) <= ttl)
+                        });
                         required.heard = news;
                         required.state = probe;
                         required.proven_spki =
@@ -789,6 +807,9 @@ impl RouteTable {
                         // that is present again, a failed beacon read and a
                         // successful probe all arrive here.
                         required.clear_absence();
+                        if required.load.is_some() && !continuing {
+                            self.load_generation = news;
+                        }
                         self.news = news;
                     }
                 }
@@ -806,6 +827,9 @@ impl RouteTable {
                 } else {
                     let required = self.required_route_mut(&target)?;
                     if required.beacon_boot.as_ref() != Some(&boot_id) {
+                        if required.beacon_boot.is_some() {
+                            required.load = None;
+                        }
                         required.heard = news;
                         required.beacon_boot = Some(boot_id);
                         self.news = news;
@@ -912,6 +936,7 @@ impl RouteTable {
                         required.available_capacity = Some(available_capacity);
                         if available_capacity < required_capacity {
                             required.state = PeerProbeState::CapacityExhausted;
+                            required.load = None;
                             required.clear_absence();
                         }
                     }
@@ -1291,6 +1316,7 @@ impl PeerReadiness {
             route_installs: 0,
             folded: Withdrawals::default(),
             news: 0,
+            load_generation: 0,
         }));
         Ok(Self {
             shared: Arc::new(ReadinessShared {
@@ -2118,9 +2144,9 @@ impl PeerReadiness {
 
     /// One snapshot for the entire decision. Missing, changed or withdrawn
     /// routes withhold their loads, including those tolerated for admission.
-    pub(super) fn peer_loads(&self, targets: &[PeerRouteTarget]) -> Vec<Option<LoadSample>> {
+    pub(super) fn peer_loads(&self, targets: Vec<PeerRouteTarget>) -> PeerLoads {
         let table = self.current_table();
-        targets
+        let samples = targets
             .iter()
             .map(|target| {
                 let route = table.routes.get(&target.key())?;
@@ -2128,7 +2154,12 @@ impl PeerReadiness {
                     .load
                     .filter(|_| route.target == *target && table.proves(route))
             })
-            .collect()
+            .collect();
+        PeerLoads {
+            generation: table.load_generation,
+            targets,
+            samples,
+        }
     }
 
     /// Return whether all current bounded peer prerequisites hold.
@@ -2212,6 +2243,68 @@ mod tests {
         (readiness, old)
     }
 
+    /// A failed probe or admitted request can recover in 100 ms. The
+    /// one-second rebalancer must still see that it lost a count (M7-C269).
+    #[tokio::test]
+    async fn even_out_observes_a_probe_lapse_between_ticks() {
+        use crate::even_out::{EvenOut, LOOK, RelayLoad};
+
+        let (readiness, first) = ready_with_one_route(true).await;
+        let second = target_with_pins("relay-b", &["aa"]);
+        let revision = readiness
+            .replace_required_routes_with_revision([first.clone(), second.clone()])
+            .await
+            .expect("two routes");
+        let loads = || readiness.peer_loads(vec![first.clone(), second.clone()]);
+        let report = async |route: &PeerRouteTarget, held, at| {
+            let count = RelayLoad {
+                held,
+                ready_for: 60,
+            };
+            assert!(
+                readiness
+                    .record_probe_with_load_at(revision, route, "aa", Some((count, at)))
+                    .await
+                    .expect("probe result")
+            );
+        };
+        for failed_open in [false, true] {
+            let mut even = EvenOut::new(10);
+            even.went(100, 0);
+            let now = Instant::now();
+            let start = now.checked_sub(Duration::from_secs(31)).expect("settled");
+            assert_eq!(even.may_go_for(start, true, PeerLoads::default()), 0);
+            report(&first, 100, now).await;
+            report(&second, 0, now).await;
+            let generation = loads().generation;
+            assert_eq!(even.may_go_for(now, true, loads()), 10);
+            even.went(90, 10);
+
+            if failed_open {
+                assert!(readiness.mark_route_unreachable(&second).await);
+            } else {
+                readiness
+                    .record_probe(&second, PeerProbeState::Unreachable)
+                    .await
+                    .expect("failed probe");
+            }
+            report(&second, 100, now + Duration::from_millis(100)).await;
+            assert!(readiness.is_ready());
+            assert_ne!(loads().generation, generation);
+            assert_eq!(even.may_go_for(now + LOOK, true, loads()), 0);
+            assert_eq!(even.keep(), 90, "the old allowance is gone");
+
+            // An ordinary refresh keeps the new generation. Until the
+            // first peer also answers again, the old 100 must not count.
+            let restored = loads().generation;
+            report(&second, 0, now + LOOK * 2).await;
+            assert_eq!(even.may_go_for(now + LOOK * 2, true, loads()), 0);
+            report(&first, 100, now + LOOK * 3).await;
+            assert_eq!(loads().generation, restored);
+            assert_eq!(even.may_go_for(now + LOOK * 3, true, loads()), 10);
+        }
+    }
+
     #[tokio::test]
     async fn a_load_is_published_and_invalidated_with_its_exact_route_proof() {
         let (readiness, route) = ready_with_one_route(true).await;
@@ -2223,7 +2316,7 @@ mod tests {
             },
             Instant::now(),
         );
-        let loads = || readiness.peer_loads(std::slice::from_ref(&route));
+        let loads = || readiness.peer_loads(vec![route.clone()]).samples;
         assert!(
             readiness
                 .record_probe_with_load_at(revision, &route, "aa", Some(sample))
@@ -2233,7 +2326,7 @@ mod tests {
         assert_eq!(loads(), [Some(sample)]);
         let overlap = target_with_pins("relay-a", &["aa", "bb"]);
         assert_eq!(
-            readiness.peer_loads(std::slice::from_ref(&overlap)),
+            readiness.peer_loads(vec![overlap.clone()]).samples,
             [None],
             "signed target changed"
         );
@@ -2246,7 +2339,7 @@ mod tests {
             "the approved proof remains valid for routing"
         );
         assert_eq!(
-            readiness.peer_loads(&[overlap]),
+            readiness.peer_loads(vec![overlap]).samples,
             [None],
             "wait for a fresh count"
         );

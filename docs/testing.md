@@ -124,7 +124,7 @@ the opt-in immediate reopen, sidecar repair and retirement cases.
 
 ```sh
 cargo fmt --all -- --check
-cargo test --locked -p tunnel-relay --lib --features rolling-update -- membership_version_state:: leaving:: leaving_releases_an_owner even_out:: a_load_is_published a_relay_tells_its_peers peer_exit_wait_tests:: open_retry:: a_cluster_tolerates_lost_peers
+cargo test --locked -p tunnel-relay --lib --features rolling-update -- membership_version_state:: leaving:: leaving_releases_an_owner even_out a_load_is_published a_relay_tells_its_peers peer_exit_wait_tests:: open_retry:: a_cluster_tolerates_lost_peers
 cargo test --locked -p tunnel-relay --test m7_membership_persistence
 cargo test --locked -p tunnel-relay --test m7_membership_persistence --features rolling-update
 export TUNNEL_CATALOG_REDIS_URL="${TEST_REDIS_URL:?set the disposable loopback Redis URL}"

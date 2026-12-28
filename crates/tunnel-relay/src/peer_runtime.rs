@@ -2423,8 +2423,7 @@ impl PeerRuntime {
     pub(crate) fn peer_loads(&self) -> Option<PeerLoads> {
         let readiness = self.readiness.as_ref()?;
         let targets = self.required_route_targets()?;
-        let samples = readiness.peer_loads(&targets);
-        Some(PeerLoads { targets, samples })
+        Some(readiness.peer_loads(targets))
     }
 
     /// Resolves once this relay stops.  A request that only waits must not

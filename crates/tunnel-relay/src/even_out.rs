@@ -72,9 +72,16 @@ impl RelayLoad {
 /// sample, so it cannot outlive the corresponding signed route.
 pub(crate) type LoadSample = (RelayLoad, Instant);
 
+/// Only a fresh count from a settled peer can continue a release round.
+pub(crate) fn usable((load, at): LoadSample, now: Instant) -> bool {
+    now.saturating_duration_since(at) <= FRESH && u64::from(load.ready_for) >= SETTLED.as_secs()
+}
+
 /// Each count belongs to one route in this exact signed target set.
 #[derive(Default)]
 pub(crate) struct PeerLoads {
+    /// Changes if a peer's count disappeared and returned between ticks.
+    pub(crate) generation: u64,
     pub(crate) targets: Vec<PeerRouteTarget>,
     pub(crate) samples: Vec<Option<LoadSample>>,
 }
@@ -85,6 +92,7 @@ pub(crate) struct EvenOut {
     /// Since when this relay has been ready without a break.
     ready_since: Option<Instant>,
     held: u32,
+    generation: u64,
     targets: Vec<PeerRouteTarget>,
     /// How many may still go before the others are heard again.
     budget: u32,
@@ -108,6 +116,7 @@ impl EvenOut {
             per_second,
             ready_since: None,
             held: 0,
+            generation: 0,
             targets: Vec::new(),
             budget: 0,
             seen: None,
@@ -119,9 +128,11 @@ impl EvenOut {
     /// A change in the number or identity of peers invalidates the old
     /// average. Wait for every current peer to answer after the change.
     pub(crate) fn may_go_for(&mut self, now: Instant, ready: bool, peers: PeerLoads) -> u32 {
-        if self.targets != peers.targets && self.seen.is_some() {
+        let changed = self.targets != peers.targets || self.generation != peers.generation;
+        if changed && self.seen.is_some() {
             (self.budget, self.seen, self.round) = (0, Some(now), None);
         }
+        self.generation = peers.generation;
         self.targets = peers.targets;
         self.may_go(now, ready, &peers.samples)
     }
@@ -139,11 +150,7 @@ impl EvenOut {
         let paused = self.paused_until.is_some_and(|until| now < until);
         let heard = peers
             .iter()
-            .map(|peer| {
-                peer.filter(|(load, at)| {
-                    since(*at) <= FRESH && u64::from(load.ready_for) >= SETTLED.as_secs()
-                })
-            })
+            .map(|peer| peer.filter(|sample| usable(*sample, now)))
             .collect::<Option<Vec<_>>>()
             .filter(|heard| !heard.is_empty() && settled && !paused);
         let Some(heard) = heard else {
@@ -267,7 +274,11 @@ mod tests {
                 targets.push(target(id));
                 samples.push(Some((load(held), at)));
             }
-            PeerLoads { targets, samples }
+            PeerLoads {
+                generation: 1,
+                targets,
+                samples,
+            }
         };
         for change in [None, Some(("three", 100))] {
             let mut even = EvenOut::new(10);
