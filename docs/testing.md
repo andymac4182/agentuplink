@@ -102,6 +102,10 @@ accept the setting. Every TERM must end in an orderly exit. Check each
 withdrawal precedes TERM and cannot supply this coverage. On every rolling
 run with users, inspect `user_outcomes_including_drain` for the per-kind
 `all`, `well` and `wrong` counts from steady state through the end of drain.
+With positive `--rps`, check `forward_outcomes_including_drain` for positive
+`all`, matching `answered` and zero `failed`. This includes calls offered
+during the final metrics read after the timed measurement ends. The same
+outcomes determine the rolling verdict.
 In rolling runs, callers finish their last requests before the harness stops
 its in-process exits. Both steps share the original 20-second limit. A timeout,
 failed task or failed relay update fails verification even when all recorded

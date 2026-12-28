@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T13:24:48+10:00
+Last updated: 2026-12-28T13:34:01+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5899,3 +5899,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T13:08:27+10:00 | M7-C263 / M7-C266 | dispatch timeout classification, reruns pending | codex-heron records whether the actor command was posted or the peer envelope write started. Earlier opt-in deadlines now return not_dispatched. A pending submitted command or partial envelope remains ambiguous and cannot trigger replay. Added paused actor queue and real H3 permit exhaustion cases. Static checks only pending coordinator validation, HTTP admission cleanup integration and transport confirmation. |
 | 2026-12-28T13:19:19+10:00 | M7-C263 / M7-C266 | deadline and queue readiness collision, coordinator rerun pending | codex-heron found that the operation timer could poll a newly available OPEN first, and a sub-millisecond deadline could pass before the timer woke. Opt-in submission checks the earlier absolute deadline before each poll. The paused-clock regression includes the ordinary ready-first default and both timer orders. No builds in this worktree. |
 | 2026-12-28T13:24:48+10:00 | M7-C263 | transport timeout before envelope, awaiting validation | codex-heron distinguishes a peer stream checkout deadline from a timeout after submission even when the transport timer fires first. The original fault and the existing exit-group selection rules are retained. Added a three-case response regression, and the focused open_retry filter now also selects the actor queue tests. Coordinator reruns pending. |
+| 2026-12-28T13:34:01+10:00 | M7-C266 | rolling calls during the final metrics read, rerun pending | codex-heron found that calls offered during the last metrics read could fail outside the rolling verdict. Count every group outcome from steady state through caller drain, reject empty forward evidence with positive RPS, and emit the same counts on success and failure. Added a boundary regression covering warmup, late offers, another group and empty evidence. Traffic timing and deadlines are unchanged. Coordinator reruns pending. |

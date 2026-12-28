@@ -252,6 +252,30 @@ fn part(sorted: &[u64], percent: usize) -> f64 {
     sorted.get(index).map_or(0.0, |it| *it as f64 / 1_000.0)
 }
 
+// The final metrics read can take place while callers are still offering work.
+// Verify every result from steady state through the end of the caller drain.
+fn rolling_forward_outcomes(
+    samples: &[Sample],
+    steady: u64,
+    failures: &mut Vec<String>,
+) -> serde_json::Value {
+    let mut answered = 0_usize;
+    let mut failed = 0_usize;
+    for sample in samples.iter().filter(|it| it.at >= steady) {
+        if sample.status == 200 {
+            answered += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        failures.push(format!("{failed} forward calls failed"));
+    } else if answered == 0 {
+        failures.push("missing forward calls".to_owned());
+    }
+    json!({"all": answered + failed, "answered": answered, "failed": failed})
+}
+
 /// What came of the requests that ended in a span, beside how many were due in
 /// it.  When answers come late the two differ, and what ended says little
 /// about what was asked.
@@ -1053,13 +1077,11 @@ pub async fn run() -> Outcome {
         if let Some(error) = waiting.task_failure() {
             failures.push(error);
         }
-        // Include late outcomes of calls offered during the run.
-        let failed = samples
-            .iter()
-            .filter(|it| it.offered_at < ended && it.at >= steady && it.status != 200)
-            .count();
-        if failed > 0 {
-            failures.push(format!("{failed} forward calls failed"));
+        if options.rps > 0 {
+            say(
+                "forward_outcomes_including_drain",
+                rolling_forward_outcomes(&samples, steady, &mut failures),
+            );
         }
         let users = streams::summary(&done, steady, u64::MAX);
         if users
@@ -1146,6 +1168,41 @@ pub async fn run() -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolling_counts_forward_failures_during_the_final_metrics_read_and_drain() {
+        let sample = |group, offered_at, at, status| Sample {
+            group,
+            relay: 0,
+            exit: 0,
+            offered_at,
+            at,
+            micros: 0,
+            status,
+            refusal: String::new(),
+            path: String::new(),
+        };
+        let steady = 10;
+        let ended = 20;
+        let calls = [
+            sample(0, 1, steady - 1, 503),
+            sample(0, 2, steady, 200),
+            sample(0, ended - 1, ended + 3, 502),
+            sample(0, ended, ended + 1, 503),
+            sample(1, ended + 1, ended + 2, 0),
+        ];
+        let mut failures = Vec::new();
+        let counts = rolling_forward_outcomes(&calls[..2], steady, &mut failures);
+        assert_eq!(counts, json!({"all": 1, "answered": 1, "failed": 0}));
+        assert!(failures.is_empty());
+        let counts = rolling_forward_outcomes(&calls, steady, &mut failures);
+        assert_eq!(counts, json!({"all": 4, "answered": 1, "failed": 3}));
+        assert_eq!(failures, ["3 forward calls failed"]);
+        failures.clear();
+        let counts = rolling_forward_outcomes(&calls[..1], steady, &mut failures);
+        assert_eq!(counts["all"], 0);
+        assert_eq!(failures, ["missing forward calls"]);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn rolling_keeps_exits_serving_through_the_final_traffic_outcome() {
