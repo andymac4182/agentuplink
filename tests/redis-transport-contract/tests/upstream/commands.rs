@@ -63,10 +63,67 @@ async fn sorted_counts_and_removal() {
     assert_eq!(run(&lane, "GET rank").await, bulk("string"));
 }
 
+async fn expire_and_reject(lane: &Lane) {
+    check(
+        lane,
+        &[
+            ("EXPIRE x 60", Int(0)),
+            ("SET x value", ok()),
+            ("EXPIRE x 60", Int(1)),
+        ],
+    )
+    .await;
+    expect_error(lane, "EXPIRE x invalid", "ERR").await;
+    let answer = pipeline(lane, &[args("HSET x f v")]).await;
+    #[cfg(feature = "transport")]
+    assert_eq!(answer, Err(Error::Server("WRONGTYPE".into())));
+    #[cfg(not(feature = "transport"))]
+    assert_eq!(answer, Ok(vec![rejected("WRONGTYPE")]));
+    check(
+        lane,
+        &[
+            ("GET x", bulk("value")),
+            ("EXPIRE x 0", Int(1)),
+            ("GET x", Bulk(None)),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn shared_expire_and_single_error() {
+    use tokio::io::AsyncWriteExt;
+    let (io, mut peer) = tokio::io::duplex(128);
+    let lane = open(io);
+    let script = async {
+        for (cmd, reply) in [
+            ("EXPIRE x 60", ":0\r\n"),
+            ("SET x value", "+OK\r\n"),
+            ("EXPIRE x 60", ":1\r\n"),
+            ("EXPIRE x invalid", "-ERR invalid expiry\r\n"),
+            ("HSET x f v", "-WRONGTYPE string\r\n"),
+            ("GET x", "$5\r\nvalue\r\n"),
+            ("EXPIRE x 0", ":1\r\n"),
+            ("GET x", "$-1\r\n"),
+        ] {
+            let mut bytes = Vec::new();
+            wire::encode(&Array(args(cmd).iter().map(bulk).collect()), &mut bytes);
+            wire::receive(&mut peer, &bytes).await;
+            peer.write_all(reply.as_bytes()).await.unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_millis(50), async {
+        tokio::join!(expire_and_reject(&lane), script);
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn milliseconds() {
     let server = Redis::start().await;
     let lane = server.lane().await;
+    expire_and_reject(&lane).await;
     check(
         &lane,
         &[

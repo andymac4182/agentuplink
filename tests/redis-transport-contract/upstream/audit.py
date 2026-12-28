@@ -17,7 +17,7 @@ MANIFEST = HERE.parent / "Cargo.toml"
 # on each client without attaching them to source rows.
 LOCAL_ONLY = {
     "commands::set_removal", "commands::sorted_counts_and_removal", "commands::milliseconds",
-    "commands::server_time", "commands::leased_wait",
+    "commands::server_time", "commands::leased_wait", "commands::shared_expire_and_single_error",
     "wire::incomplete_at_cap", "wire::numeric_line_limit", "wire::padded_lengths",
     "wire::alignment::malformed_after_dispatch",
 }

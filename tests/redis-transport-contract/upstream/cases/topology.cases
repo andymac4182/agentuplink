@@ -84,7 +84,7 @@
 249 | - wire::refuses_resp3 | = | RESP3 hash map representation unavailable.
 265 | - strings::ordered_keys group::direct_slots | = | No multi-shard split or merge. Guard MGET order and explicit cross-slot refusal on the single node.
 297 313 | group::ordered_updates | = | One SET, then HSET/ZADD and HGET/ZCARD in order. No cross-node routing.
-378 | group::ordered_updates | = | Order 100 writes and reads. Twin rejects a 100-command group by default and succeeds with batch_commands raised to 100. Transport accepts it by default. Both retain write replies.
+378 | group::ordered_updates group::hundred_reads | = | Order 100 writes and reads. Twin rejects a 100-command group by default and succeeds with batch_commands raised to 100. Transport accepts it by default. Both retain write replies.
 350 | - | = | No cluster-pipeline routing blacklist for SCRIPT KILL and related administrative commands.
 403 451 | - wire::truncated_or_clean_end | = | No cross-node pipeline or reading replies across automatic replacement. Terminal stream closure is tested.
 526 | group::middle_failure | = | Upstream ignored. Wrong-arity HSET among ten writes must preserve every other value and the next query.

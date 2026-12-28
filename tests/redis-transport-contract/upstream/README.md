@@ -206,7 +206,7 @@ client to consume the entire prefix and poll its socket to `Pending`
 before sending the next fragment. Tests check that the final bytes
 suffice without advancing virtual time. Other scripted writes alone
 make no claim about read boundaries. The generated RESP2 cases use an
-separate value oracle. For each generated tree Twin's public
+independent value oracle. For each generated tree Twin's public
 `Decoder::decode_ref` must report every shorter prefix as incomplete,
 consume exactly one frame and leave the next reply intact. The tests
 cover part of the parser scenarios and
@@ -228,11 +228,18 @@ a minus check related boundaries only. The final column explains what
 transfers or why the upstream behavior is outside the client API.
 
 The [additional command checks](../tests/upstream/commands.rs) exercise
-SREM, ZREM, ZCOUNT, PEXPIRE and TIME on both clients. They also verify
-leased WAIT and shared-lane refusal. WAITAOF runs on a Transport lease
-with persistence disabled and is refused by Twin. These are five required
-local tests with no corresponding upstream assertion. The audit rejects
-linking them to a source row. Redis has no replica in this fixture.
+SREM, ZREM, ZCOUNT, EXPIRE, PEXPIRE and TIME on both clients. They also
+verify leased WAIT and shared-lane refusal. WAITAOF runs on a Transport
+lease with persistence disabled and is refused by Twin. Redis has no
+replica in this fixture. The audit requires six local command tests and
+four local parser checks and rejects linking them to a source row.
+
+Two pipeline differences affect callers. With a [single failing HSET](../tests/upstream/commands.rs),
+Transport returns a server error for the call and Twin returns a
+one-element vector with a rejected value. Both preserve the position
+of an error among several replies. Transport accepts an [explicit group
+of 100 reads](../tests/upstream/group.rs) by default. Twin refuses it
+without sending any prefix until its command limit is raised to 100.
 
 For blocking commands the shared lanes reject dispatch. An independent
 CLIENT LIST observer verifies that a leased read blocks before its owner

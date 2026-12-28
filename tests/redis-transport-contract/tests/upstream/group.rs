@@ -56,6 +56,59 @@ async fn ordered_updates() {
     assert_eq!(run(&lane, "GET k99").await, bulk("v99"));
 }
 
+#[tokio::test(start_paused = true)]
+async fn hundred_reads() {
+    #[cfg(not(feature = "transport"))]
+    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncWriteExt, duplex};
+    let commands: Vec<_> = (0..100).map(|i| args(&format!("GET k{i}"))).collect();
+    let values: Vec<_> = (0..100).map(|i| bulk(format!("v{i}"))).collect();
+    let (io, mut peer) = duplex(4096);
+    let lane = open(io);
+    #[cfg(not(feature = "transport"))]
+    let (lane, mut peer) = {
+        assert_eq!(pipeline(&lane, &commands).await, Err(Error::NotDispatched));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), peer.read_u8())
+                .await
+                .is_err()
+        );
+        let (pong, ()) = tokio::join!(command(&lane, "PING"), async {
+            wire::receive(&mut peer, wire::PING).await;
+            peer.write_all(b"+PONG\r\n").await.unwrap();
+        });
+        assert_eq!(pong, Ok(Simple(b"PONG".to_vec())));
+        let (io, peer) = duplex(4096);
+        let lane = fixture::Session::with_config(
+            io,
+            fixture::Config {
+                batch_commands: 100,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .into_lane()
+        .unwrap();
+        (lane, peer)
+    };
+    let mut request = Vec::new();
+    let mut replies = Vec::new();
+    for (cmd, value) in commands.iter().zip(&values) {
+        wire::encode(&Array(cmd.iter().map(bulk).collect()), &mut request);
+        wire::encode(value, &mut replies);
+    }
+    let (got, ()) = tokio::join!(pipeline(&lane, &commands), async {
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            wire::receive(&mut peer, &request),
+        )
+        .await
+        .unwrap();
+        peer.write_all(&replies).await.unwrap();
+    });
+    assert_eq!(got.unwrap(), values);
+}
+
 #[tokio::test]
 async fn reuse() {
     let server = Redis::start().await;
