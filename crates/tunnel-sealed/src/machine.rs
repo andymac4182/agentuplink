@@ -111,6 +111,18 @@ struct Offer {
     receipt: Option<oneshot::Sender<Instant>>,
 }
 
+impl Offer {
+    fn welcome(self, tickets: Vec<String>) -> (Answer, Option<oneshot::Sender<Instant>>) {
+        let answer = Answer::Welcome {
+            zstd: true,
+            tickets,
+            passing: self.passing,
+            direct: self.direct,
+        };
+        (answer, self.receipt)
+    }
+}
+
 /// Those that wait at once.
 const ASKED: usize = 16;
 /// For a port to open.
@@ -648,16 +660,7 @@ impl Machine {
                 // Finish potentially slow storage work before asking the
                 // owner to bind a provisional listener.
                 let tickets = self.tickets(app).await;
-                let offer = self.direct_for(here).await;
-                (
-                    Answer::Welcome {
-                        zstd: true,
-                        tickets,
-                        passing: offer.passing,
-                        direct: offer.direct,
-                    },
-                    offer.receipt,
-                )
+                self.direct_for(here).await.welcome(tickets)
             }
             Err(why) => (Answer::Refused { why }, None),
         };
@@ -753,12 +756,47 @@ mod tests {
     use crate::app::{AppKey, connect};
 
     fn welcome() -> Answer {
-        Answer::Welcome {
-            zstd: true,
-            tickets: Vec::new(),
-            direct: Vec::new(),
-            passing: false,
-        }
+        Offer::default().welcome(Vec::new()).0
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn address_only_callers_and_welcome_json_stay_compatible() {
+        use serde_json::{json, to_value};
+
+        let directory = tempfile::tempdir().unwrap();
+        let origin = LoopbackOrigin::new("127.0.0.1", 3000).unwrap();
+        let machine = Machine::open(Store::in_state(directory.path()), origin, |_| {}).unwrap();
+        let hints = || Some(vec!["127.0.0.1".to_string()]);
+        let at = "127.0.0.1:7443";
+        let (plain, receipt) = machine.direct_for(hints()).await.welcome(Vec::new());
+        assert!(receipt.is_none());
+        assert_eq!(
+            to_value(plain).unwrap(),
+            json!({"answer":"welcome","zstd":true})
+        );
+
+        let mut requests: mpsc::Receiver<Asked> = machine.asked();
+        let respond = async {
+            let Asked { here, answer } = timeout(STEP, requests.recv()).await.unwrap().unwrap();
+            assert_eq!(here, [IpAddr::from([127, 0, 0, 1])]);
+            answer.send(vec![at.to_owned()]).unwrap();
+        };
+        let (offer, ()) = tokio::join!(machine.direct_for(hints()), respond);
+        let (temporary, receipt) = offer.welcome(Vec::new());
+        assert!(receipt.is_none());
+        assert_eq!(
+            to_value(temporary).unwrap(),
+            json!({
+                "answer":"welcome", "zstd":true, "direct":[at], "passing":true
+            })
+        );
+
+        machine.direct.send_replace(vec![at.to_owned()]);
+        let (fixed, receipt) = machine.direct_for(hints()).await.welcome(Vec::new());
+        assert!(receipt.is_none());
+        let saved = json!({"answer":"welcome", "zstd":true, "direct":[at]});
+        assert_eq!(to_value(&fixed).unwrap(), saved);
+        assert_eq!(serde_json::from_value::<Answer>(saved).unwrap(), fixed);
     }
 
     async fn tracked_place() -> (Arc<DirectActivity>, Place) {
@@ -883,17 +921,17 @@ mod tests {
             };
             let (offer, mut flushed) =
                 tokio::join!(machine.direct_for(Some(vec!["127.0.0.1".into()])), owner);
-            assert!(offer.passing);
-            let answer = Answer::Welcome {
-                zstd: true,
-                tickets: Vec::new(),
-                direct: offer.direct,
-                passing: offer.passing,
-            };
+            let (answer, receipt) = offer.welcome(Vec::new());
+            assert_eq!(
+                serde_json::to_value(&answer).unwrap(),
+                serde_json::json!({
+                    "answer":"welcome", "zstd":true, "direct":["127.0.0.1:7443"], "passing":true
+                })
+            );
             // The whole frame fits in the buffer. Only flush has to wait.
             let (writer, mut reader) = duplex(1);
             let mut writer = BufWriter::new(writer);
-            let mut write = Box::pin(send_answer(&mut writer, &answer, STEP, None, offer.receipt));
+            let mut write = Box::pin(send_answer(&mut writer, &answer, STEP, None, receipt));
             assert!(futures_util::poll!(&mut write).is_pending());
             assert!(matches!(
                 flushed.try_recv(),

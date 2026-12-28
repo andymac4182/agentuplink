@@ -48,9 +48,7 @@ pub(crate) fn parse(args: &[OsString]) -> Result<Action, CliError> {
     let listen = listen.to_str().ok_or_else(usage)?;
     Ok(Action {
         // With no relay there is no other way for an app to ask by.
-        direct: Direct::parse(listen, from, at)
-            .filter(|direct| direct.listen.is_some())
-            .ok_or_else(usage)?,
+        direct: Direct::parse(listen, from, at).ok_or_else(usage)?,
         origin: to.and_then(join_command::origin).ok_or_else(usage)?,
         name: join_command::plain_name(name.ok_or_else(usage)?)?,
     })

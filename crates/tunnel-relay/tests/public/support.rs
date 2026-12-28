@@ -654,6 +654,16 @@ web_origins = ["https://app.example.test"]
         machine: &str,
         sealing: Option<Sealing>,
     ) -> Connector {
+        self.connect_with_direct_requests(token, machine, sealing, connector::DirectRequests::Off)
+    }
+
+    pub fn connect_with_direct_requests(
+        &self,
+        token: &str,
+        machine: &str,
+        sealing: Option<Sealing>,
+        requests: connector::DirectRequests,
+    ) -> Connector {
         let stop = CancellationToken::new();
         let (sender, events) = mpsc::unbounded_channel();
         let connected = watch::Sender::new(false);
@@ -669,9 +679,19 @@ web_origins = ["https://app.example.test"]
             sender,
             connected: connected.clone(),
         });
+        let task = if requests == connector::DirectRequests::Off {
+            tokio::spawn(connector::run(options, observer, stop.clone()))
+        } else {
+            tokio::spawn(connector::run_with_direct_requests(
+                options,
+                observer,
+                stop.clone(),
+                requests,
+            ))
+        };
         Connector {
             connected: connected.subscribe(),
-            task: tokio::spawn(connector::run(options, observer, stop.clone())),
+            task,
             stop,
             events,
         }

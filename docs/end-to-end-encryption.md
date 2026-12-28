@@ -180,6 +180,11 @@ tunnel-exit-node apps invite --name desk
 by the relay first and names its local addresses in its encrypted hello. Where the machine finds a
 possible match, it lets the system choose a port and names it in the welcome. That costs no extra round trip.
 
+Rust callers keep `Direct { listen: SocketAddr, from, at }` for a fixed address. The ordinary
+`connector::run` leaves temporary requests off. To opt in, use `connector::run_with_direct_requests`
+with `DirectRequests::On` and sealing enabled with `direct: None`. The command remembers ask mode as
+an explicit null `listen` inside the saved direct setting. A missing direct setting remains off.
+
 - It listens only at the machine's private, link-local and Tailscale addresses, and never at one that the internet knows.
 - The machine binds a new port provisionally. It starts accepting after it flushes the relay welcome
   locally. That flush starts the 30-second offer. It does not prove that the app received the welcome.
