@@ -106,6 +106,11 @@ class TrialTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "Docker trial runs on Unix")
     def test_both_native_plans_are_offline_and_isolate_the_verifier(self):
         workflow = (trial.ROOT / ".github/workflows/napi.yml").read_text()
+        scripts = self.root / "src" / "scripts"
+        scripts.mkdir(parents=True)
+        (scripts / "linux_release_runtime.py").write_text(Path(trial.runtime.__file__).read_text())
+        (scripts.parent / "Cargo.toml").write_text('[workspace.package]\nversion="0.2.0"\n')
+        names = set()
         for target in trial.verify.GLIBC_TARGETS:
             image = trial.addon_image(target, workflow)
             self.assertIn(f"manylinux_2_28_{target.split('-')[0]}@sha256:", image)
@@ -113,21 +118,36 @@ class TrialTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "digest-pinned"):
                     trial.addon_image(target, broken)
             platform = "linux/arm64" if target == ARM else "linux/amd64"
-            build, check = trial.commands(["docker"], platform, image, self.root,
-                                          self.root / "toolchain", self.root / "registry", target, SHA)
-            for cmd in (build, check):
+            build, check, clean = trial.commands(["docker"], platform, image, self.root, self.root / "toolchain",
+                                                 self.root / "registry", target, SHA)
+            for phase, cmd in (("build", build), ("verify_install", check), ("clean_install", clean)):
                 self.assertEqual(cmd[:5], ["docker", "run", "--rm", "--pull=never", "--network=none"])
                 self.assertEqual(cmd[cmd.index("--platform") + 1], platform)
                 self.assertIn(image, cmd)
-                self.assertEqual(cmd[-2:], [target, SHA])
+                self.assertIn("--cpus=1", cmd)
+                self.assertIn("--read-only", cmd)
+                self.assertIn("--init", cmd)
+                self.assertIn(f"signal.alarm({trial.limits.LIMITS[phase][0]})", cmd[cmd.index("-c") + 1])
+                self.assertEqual(cmd[-2:], ["0.2.0" if cmd is clean else target, SHA])
+                name = cmd[cmd.index("--name") + 1]
+                self.assertNotIn(name, names)
+                names.add(name)
+                self.assertIn(cmd[cmd.index("--label") + 1].split("=")[1], name)
             self.assertIn("dst=/src,readonly", " ".join(build))
             self.assertIn("dst=/rust,readonly", " ".join(build))
             self.assertIn("dst=/work/cargo/registry/cache,readonly", " ".join(build))
             self.assertIn("dst=/work/cargo/registry/index,readonly", " ".join(build))
             self.assertIn("dst=/dist,readonly", " ".join(check))
-            self.assertTrue(all(arg.endswith(",readonly") for arg in check if arg.startswith("type=bind,")))
+            install = f"type=bind,src={self.root}/runtime,dst=/runtime"
+            self.assertEqual([arg for arg in check if arg.startswith("type=bind,") and
+                              not arg.endswith(",readonly")], [install])
             for forbidden in ("dst=/work", "dst=/rust,", "dst=/src,", "/registry/"):
                 self.assertNotIn(forbidden, " ".join(check))
+            self.assertEqual([arg for arg in clean if arg.startswith("type=bind,")], [install + ",readonly"])
+            self.assertEqual({arg for arg in clean if arg.startswith("--cap-add=")},
+                             {"--cap-add=SYS_CHROOT", "--cap-add=SETUID", "--cap-add=SETGID"})
+            self.assertFalse(any(arg.startswith("--cap-add") for arg in build + check))
+            self.assertIn("clean_install(*sys.argv[1:])", clean[clean.index("-c") + 1])
             cargo = trial.build_command(target)
             self.assertEqual(cargo[:5], ["cargo", "build", "--release", "--locked", "--offline"])
             self.assertEqual(cargo[cargo.index("--target") + 1], target)
@@ -154,7 +174,7 @@ class TrialTests(unittest.TestCase):
                              ["-p", names[0], "--bin", names[0], "-p", names[1], "--bin", names[1]])
             version = tomllib.loads((trial.ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
             run.return_value = subprocess.CompletedProcess([], 0, f"tunnel-exit-node {version}", "")
-            trial.installed_probes(src.parent, self.root, ARM, SHA)
+            trial.installed_probes(src.parent, self.root, ARM, SHA, self.root / "install")
             install = self.root / "install" / "bin"
             self.assertEqual({p.name for p in install.iterdir()}, set(names))
             pin.assert_called_once_with(install / "tunnel-deadman", self.root, glibc_trial=True)
@@ -199,11 +219,12 @@ class TrialTests(unittest.TestCase):
     def test_failed_verification_cleans_only_the_private_target_after_the_last_stage(self):
         def plan(docker, platform, image, root, *args):
             (root / "work" / "target").mkdir()
-            return [["simulated-build"], ["simulated-verification"]]
+            return [["simulated-build"], ["simulated-verification"], ["simulated-clean-root"]]
 
         error = ValueError("simulated-verification")
         with (patch.object(trial, "output", side_effect=["", SHA]), patch.object(trial, "snapshot") as snapshot,
               patch.object(trial, "commands", side_effect=plan),
+              patch.object(trial, "archive_identity", return_value=(None, "digest")),
               patch.object(trial.limits, "run_stage", side_effect=[None, error]) as stages,
               patch.object(trial.subprocess, "run") as run, redirect_stdout(io.StringIO()),
               self.assertRaisesRegex(ValueError, "simulated-verification")):
@@ -211,7 +232,7 @@ class TrialTests(unittest.TestCase):
         temp = snapshot.call_args.args[1].parent
         target = str(temp / "work" / "target")
         self.assertEqual([call.args[1] for call in stages.call_args_list],
-                         [["simulated-build"], ["simulated-verification"]])
+                         [["simulated-build"], ["simulated-verification", "digest"]])
         self.assertEqual(stages.call_args_list[0].args[3], stages.call_args_list[1].args[3])
         self.assertEqual(run.call_count, 1)
         self.assertEqual(run.call_args.args[0], ["cargo", "clean", "--locked", "--offline", "--target-dir", target])
@@ -225,7 +246,8 @@ class TrialTests(unittest.TestCase):
         private = self.root / "private"
         with (patch.object(trial, "output", side_effect=["", SHA]),
               patch.object(trial.tempfile, "mkdtemp", return_value=str(private)),
-              patch.object(trial, "snapshot"), patch.object(trial.limits, "run_stage",
+              patch.object(trial, "snapshot"), patch.object(trial, "commands", return_value=([], [], [])),
+              patch.object(trial.limits, "run_stage",
                            side_effect=trial.limits.CleanupUnconfirmed("engine down")) as stages,
               patch.object(trial, "clean_scratch") as clean, redirect_stdout(io.StringIO()),
               redirect_stderr(io.StringIO()), self.assertRaises(trial.limits.CleanupUnconfirmed)):
@@ -261,7 +283,7 @@ class TrialTests(unittest.TestCase):
             with (self.subTest(case=case), patch.object(trial.subprocess, "run", side_effect=probe) as run,
                   redirect_stdout(io.StringIO())):
                 if case == "ok":
-                    trial.installed_probes(src.parent, work, ARM, SHA)
+                    trial.installed_probes(src.parent, work, ARM, SHA, work / "install")
                     self.assertEqual(run.call_count, 6)
                     self.assertEqual([c.args[0][1:] for c in run.call_args_list
                                       if Path(c.args[0][0]).name == "tunnel-deadman"],
@@ -270,13 +292,14 @@ class TrialTests(unittest.TestCase):
                     want = {"wrong-commit": "tunnel-relay", "bad-usage": "sentinel-not-the-sentinel",
                             "authority-as-sentinel": "sentinel-pin"}[case]
                     with self.assertRaisesRegex(ValueError, want):
-                        trial.installed_probes(src.parent, work, ARM, SHA)
+                        trial.installed_probes(src.parent, work, ARM, SHA, work / "install")
 
     def test_runtime_never_installs_after_failed_archive_verification(self):
-        with (patch.object(trial, "require_runtime"), patch.object(Path, "glob", return_value=[Path("a.tar.gz")]),
+        with (patch.object(trial, "require_runtime"),
+              patch.object(trial, "archive_identity", return_value=(Path("a.tar.gz"), "digest")),
               patch.object(trial.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "verify")) as run,
               patch.object(trial, "installed_probes") as probes, self.assertRaises(subprocess.CalledProcessError)):
-            trial.verify_install(ARM, SHA)
+            trial.verify_install(ARM, SHA, "digest")
         probes.assert_not_called()
         self.assertEqual(run.call_args.args[0][-2:], ["--check-glibc-2-28", "--self-test"])
         self.assertTrue(run.call_args.kwargs["check"])

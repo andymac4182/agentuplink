@@ -1,9 +1,10 @@
 """Preflight a local, offline Linux release trial on glibc 2.28 (E1-81).
 
-Only --run starts containers. Both use the native, already cached addon
-image. The second receives just the verifier, manifest and packed output.
+Only --run starts containers. Build, verify and exercise the same installed
+files in a minimal root using the native, already cached addon image.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -19,6 +20,7 @@ import uuid
 from pathlib import Path
 
 import linux_release_limits as limits
+import linux_release_runtime as runtime
 import package_release as pack
 import verify_release_archive as verify
 
@@ -131,15 +133,24 @@ def commands(docker, platform, image, root, toolchain, registry, target, sha):
     for part in ("cache", "index"):
         build_mounts += mount(registry / part, f"/work/cargo/registry/{part}")
     check_mounts = [*mount(source / "scripts", "/src/scripts"), *mount(source / "Cargo.toml", "/src/Cargo.toml"),
-                    *mount(work / "dist", "/dist")]
-    # The runtime container needs the pinned version for the same module import.
-    check_mounts += mount(source / "rust-toolchain.toml", "/src/rust-toolchain.toml")
-    return [
+                    *mount(source / "rust-toolchain.toml", "/src/rust-toolchain.toml"),
+                    *mount(work / "dist", "/dist"), *mount(root / "runtime", "/runtime", writable=True)]
+    build_cmd, verify_cmd = [
         [*base, *limits.options(stage, owner, root), "--user", f"{os.getuid()}:{os.getgid()}",
          "--workdir", "/src/scripts", *mounts, image, "-B", "-c",
-         f"import sys, linux_release_trial as trial; trial.{stage}(*sys.argv[1:])", target, sha]
+         limits.watchdog(stage) + f"import sys, linux_release_trial as trial; trial.{stage}(*sys.argv[1:])",
+         target, sha]
         for stage, mounts in (("build", build_mounts), ("verify_install", check_mounts))
     ]
+    # Only the installed tree crosses into the final container. The small
+    # controller comes from the same Git snapshot, with no checkout mount.
+    controller = (source / "scripts/linux_release_runtime.py").read_text()
+    version = tomllib.loads((source / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+    clean_cmd = [*base, *limits.options("clean_install", owner, root), "--user", "0:0",
+                 "--cap-add=SYS_CHROOT", "--cap-add=SETUID", "--cap-add=SETGID",
+                 *mount(root / "runtime", "/runtime"), image, "-I", "-B", "-c",
+                 limits.watchdog("clean_install") + controller + "\nclean_install(*sys.argv[1:])", version, sha]
+    return build_cmd, verify_cmd, clean_cmd
 
 
 def snapshot(sha, destination):
@@ -149,6 +160,54 @@ def snapshot(sha, destination):
         stream.seek(0)
         with tarfile.open(fileobj=stream, mode="r|") as archive:
             archive.extractall(destination, filter="data")
+
+
+def archive_identity(dist, expected=None):
+    archives = list(dist.glob("*.tar.gz"))
+    if len(archives) != 1:
+        raise ValueError("expected exactly one trial archive")
+    archive = archives[0]
+    checksum = archive.with_name(archive.name + ".sha256")
+    if archive.is_symlink() or checksum.is_symlink() or not archive.is_file() or not checksum.is_file():
+        raise ValueError("expected a regular trial archive and checksum")
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if checksum.read_bytes() != f"{digest}  {archive.name}\n".encode() or (expected is not None and expected != digest):
+        raise ValueError("trial archive or checksum changed")
+    return archive, digest
+
+
+def verified_install(dist, digest, directory, target):
+    """Bind the minimal root to the archive pinned before verification."""
+    archive, _ = archive_identity(dist, digest)
+    hashes = runtime.hashes(directory)
+    loader = verify.GLIBC_LOADERS[verify.target_os_arch(target)[1]]
+    bins = {"/bin/" + name for name in pack.binaries_for(target)}
+    expected = bins | {loader}
+    for library in verify.GLIBC_LIBRARIES:
+        matches = {prefix + library for prefix in ("/lib/", "/lib64/")} & hashes.keys()
+        if len(matches) != 1:
+            raise ValueError(f"expected one system copy of {library}")
+        expected.update(matches)
+    if hashes.keys() != expected:
+        raise ValueError("unexpected runtime contents")
+    seen = set()
+    with tarfile.open(archive, mode="r|gz") as bundle:
+        for member in bundle:
+            path = "/" + member.name
+            if path in bins:
+                if not member.isfile() or path in seen:
+                    raise ValueError(f"invalid archive member {path}")
+                with bundle.extractfile(member) as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != hashes[path]:
+                        raise ValueError(f"installed {path} differs from archive")
+                seen.add(path)
+    if seen != bins:
+        raise ValueError("archive lacks an installed binary")
+    print(f"installed files match archive SHA-256 {digest}", flush=True)
+    for path in sorted(hashes):
+        print(f"runtime {path} SHA-256 {hashes[path]}", flush=True)
+    return hashes
 
 
 def reproduce(docker, platform, image, toolchain, registry, target):
@@ -165,8 +224,15 @@ def reproduce(docker, platform, image, toolchain, registry, target):
         for part in ("cache", "index"):
             (work / "cargo" / "registry" / part).mkdir(parents=True)
         snapshot(sha, root / "src")
-        for command in commands(docker, platform, image, root, toolchain, registry, target, sha):
-            limits.run_stage(docker, command, root, deadline)
+        install = root / "runtime"
+        install.mkdir()
+        install.chmod(0o755)  # inside the private 0700 parent, traversable after the UID drop
+        build_cmd, verify_cmd, clean_cmd = commands(docker, platform, image, root, toolchain, registry, target, sha)
+        limits.run_stage(docker, build_cmd, root, deadline)
+        _, digest = archive_identity(work / "dist")
+        limits.run_stage(docker, [*verify_cmd, digest], root, deadline)
+        hashes = verified_install(work / "dist", digest, install, target)
+        limits.run_stage(docker, [*clean_cmd, json.dumps(hashes)], root, deadline)
     except limits.CleanupUnconfirmed:
         cleanup = False
         print(f"container state unknown, preserving private scratch {root}", file=sys.stderr)
@@ -223,7 +289,7 @@ def build(target, sha):
     print(archive.with_name(archive.name + ".sha256").read_text().strip(), flush=True)
 
 
-def installed_probes(unpacked, work, target, sha):
+def installed_probes(unpacked, work, target, sha, install):
     """Exercise a bin-only installation away from the archive with eager binding."""
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     probes = {
@@ -232,10 +298,12 @@ def installed_probes(unpacked, work, target, sha):
         "tunnel-authority": ("--help", None),
     }
     names = pack.binaries_for(target)
-    directory = work / "install" / "bin"
+    directory = install / "bin"
     directory.mkdir(parents=True)
+    directory.chmod(0o755)
     for name in names:
         shutil.copy2(unpacked / "bin" / name, directory / name)
+        (directory / name).chmod(0o555)
     for name in names:
         if name == "tunnel-deadman":
             sentinel = verify.check_sentinel(directory / name, work, glibc_trial=True)
@@ -252,10 +320,38 @@ def installed_probes(unpacked, work, target, sha):
         print(f"installed {name} {arg} exit 0, LD_BIND_NOW=1" + (f", matched {expected}" if expected else ""))
 
 
-def verify_install(target, sha):
+def stage_system_runtime(install, target, system=Path("/")):
+    """Flatten only base OS loader and library symlinks. Never search /opt or LD_LIBRARY_PATH."""
+    arch = verify.target_os_arch(target)[1]
+    loader = verify.GLIBC_LOADERS[arch]
+    roots = [system / name for name in ("lib64", "lib", "usr/lib64", "usr/lib")]
+
+    def copy(source, relative):
+        resolved = source.resolve(strict=True)
+        if resolved.parent not in roots or not resolved.is_file() or verify.binary_format(resolved) != ("elf", arch):
+            raise ValueError(f"expected a base system {arch} ELF for {relative}")
+        dest = install / relative
+        dest.parent.mkdir(exist_ok=True)
+        dest.parent.chmod(0o755)
+        shutil.copyfile(resolved, dest)
+        dest.chmod(0o555)
+        print(f"runtime /{relative} from {resolved}", flush=True)
+
+    copy(system / loader[1:], loader[1:])
+    for name in sorted(verify.GLIBC_LIBRARIES):
+        for directory in roots:
+            source = directory / name
+            if source.is_file():
+                copy(source, f"{directory.name}/{name}")
+                break
+        else:
+            raise ValueError(f"missing base system library {name}")
+
+
+def verify_install(target, sha, digest):
     """In a fresh container with neither the build tree nor the Rust mount."""
     require_runtime(target)
-    archive, = Path("/dist").glob("*.tar.gz")
+    archive, _ = archive_identity(Path("/dist"), digest)
     subprocess.run([sys.executable, "-B", str(ROOT / "scripts/verify_release_archive.py"),
                     "--archive", str(archive), "--target", target, "--sha", sha, "--run", RUN,
                     "--check-glibc-2-28", "--self-test"], check=True)
@@ -265,7 +361,9 @@ def verify_install(target, sha):
         verify.unpack(archive, unpacked)
         if pack.GLIBC_TRIAL_NOTE not in (unpacked / "README.txt").read_text():
             raise ValueError("missing local trial label")
-        installed_probes(unpacked, work, target, sha)
+        install = Path("/runtime")
+        installed_probes(unpacked, work, target, sha, install)
+        stage_system_runtime(install, target)
 
 
 def main():

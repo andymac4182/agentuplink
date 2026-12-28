@@ -3231,6 +3231,7 @@ python3 -B scripts/test_package_release.py
 python3 -B scripts/test_verify_release_archive.py
 python3 -B scripts/test_linux_release_trial.py
 python3 -B scripts/test_linux_release_limits.py
+python3 -B scripts/test_linux_release_runtime.py
 ```
 
 The [ELF fixtures](../scripts/test_verify_release_archive.py) cover both
@@ -3238,7 +3239,10 @@ architectures, malformed input, the 2.28 boundary, reader failures, loaders,
 library names, search paths and the default path. POSIX shell stand-ins
 exercise the sentinel substitution. [Runner tests](../scripts/test_linux_release_trial.py)
 simulate the build, verification failure, cleanup and installed CLI probes.
-These tests need neither Docker nor a compiler.
+[Limit tests](../scripts/test_linux_release_limits.py) simulate resource
+exhaustion and ownership mismatches. [Runtime tests](../scripts/test_linux_release_runtime.py)
+use small archives to check the installation and mock the root change, UID
+drop and CLI launches. These tests need neither Docker nor a compiler.
 
 The separate [preflight](../scripts/linux_release_trial.py) checks host
 Cargo before inspecting the local Docker engine and its image cache. Without
@@ -3281,7 +3285,7 @@ python3 -B scripts/linux_release_trial.py --toolchain "$LINUX_RUST" &&
   python3 -B scripts/linux_release_trial.py --toolchain "$LINUX_RUST" --run
 ```
 
-Only `--run` starts containers. The two phases use `--rm --pull=never
+Only `--run` starts containers. The three phases use `--rm --pull=never
 --network=none` and check for glibc **exactly 2.28**. The build reads a
 snapshot from `git archive`, sets `AGENTUPLINK_BUILD_COMMIT` to that SHA
 and checks the Linux compiler and Cargo versions. It runs
@@ -3291,29 +3295,56 @@ selects its package and executable with `-p NAME --bin NAME`. This excludes
 other binaries in those packages. The packager writes the archive and checksum with a
 local trial label in `README.txt`. The run number 1 is a format placeholder.
 
-The second container gets the archive and checksum, scripts and manifests
-read-only. It has no mounted Rust toolchain or target directory. Require
-all archive checks and applicable controls to pass, including the shipped
-config dry runs. A second unpack copies just the selected executables to a
-fresh install prefix. With `LD_BIND_NOW=1` the client must report its version,
-the relay must also report the exact source SHA, the authority must answer
-`--help` and the sentinel must pass all three probes. No listener,
-Redis instance, publishing or hosted run is involved.
+The host pins the archive SHA-256 against its sidecar. The second container
+gets the archive, checksum, scripts and manifests read-only, with no Rust
+toolchain or target mount. It checks that digest before archive verification,
+including the controls and shipped config dry runs. Only after success does
+it copy the selected programs into a fresh installation. With `LD_BIND_NOW=1`
+the client must report its version, the relay must also report the exact
+source SHA, the authority must answer `--help` and the sentinel must pass
+all three probes.
+
+The verifier adds the target loader and six system libraries to that same
+installation. It resolves symlinks only to regular native ELF files directly
+in `/lib`, `/lib64`, `/usr/lib` or `/usr/lib64` in the pinned image. The
+library set is `libc.so.6`, `libm.so.6`, `libdl.so.2`, `libpthread.so.0`,
+`librt.so.1` and `libgcc_s.so.1`. The host checks the original archive
+digest again, matches each installed executable byte-for-byte by SHA-256
+against its archive member and records the hashes of all eleven files.
+
+The third container's only bind mount is that installation, read-only.
+Its [controller](../scripts/linux_release_runtime.py) runs from the Git
+snapshot as an inline Python command outside the installed root. It has
+only the capabilities needed for `chroot` and the GID and UID changes.
+It enters the root, changes directory to `/`, clears supplementary groups,
+sets GID and UID to 65534 and rechecks every hash before executing anything
+there. The installed libc must report 2.28. All four programs repeat their
+startup probes with eager binding and a fresh environment. No SDK, source,
+compiler, shell, Python executable, library cache, device nodes or `/proc`
+are available to those programs. No listener or Redis service is started.
 
 Record the SHA, target, image digest, archive SHA-256, per-program glibc
 maxima, loaders, libraries, control results, installed CLI outcomes and
 relay commit separately for each native run in [E1-81](tasks.md). Record
 missing prerequisites, compilation failures and reader disagreements
-separately from a demonstrated runtime incompatibility. Both containers
-use the same manylinux image. Before claiming wider compatibility, repeat
-the install and startup probes on a clean glibc 2.28 runtime without the
-manylinux build tools.
+separately from a demonstrated runtime incompatibility. This isolates the
+base libraries from the manylinux toolset while retaining the same image's
+libc build and the same Docker kernel. A passing run establishes startup
+in this minimal root only. It cannot establish compatibility with another
+distribution's packages, user database, certificate store or service setup.
 
 Capture output outside the checkout. The runner uses a unique directory
 under `/private/tmp` on macOS or `/tmp` on Linux. After preflight the stages
-share a 45-minute deadline. The build gets up to 40 minutes, 2816 MiB RAM
-and 512 MiB of temporary storage. Verification gets up to four minutes,
-1536 MiB RAM and 768 MiB of temporary storage. Each runs alone with one CPU,
+share a 45-minute deadline. The host enforces it across all three stages.
+Each controller also sets its own timer in case the host disconnects.
+
+| Stage | Time limit | Memory including tmpfs | Container `/tmp` |
+| --- | ---: | ---: | ---: |
+| Build and package | 40 min | 2816 MiB | 512 MiB |
+| Verify and install | 4 min | 1536 MiB | 768 MiB |
+| Minimal root | 1 min | 384 MiB | 32 MiB |
+
+Each runs alone with one CPU,
 256 PIDs, no extra swap, a read-only image, a bounded `/tmp` in memory,
 32 MiB shared memory, a 1 GiB per-file limit and Docker logging disabled.
 The host checks its own scratch tree and available disk between stages and

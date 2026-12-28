@@ -62,6 +62,13 @@ def options(phase, owner, root):
             "--cap-drop=ALL", "--security-opt=no-new-privileges", "--init"]
 
 
+def watchdog(phase):
+    # With --init the Python controller is not PID 1. Its kernel timer also
+    # ends the stage if the host runner disappears while Docker is attached.
+    return ("import signal\nsignal.signal(signal.SIGALRM, signal.SIG_DFL)\n"
+            f"signal.alarm({LIMITS[phase][0]})\n")
+
+
 def stop_owned(docker, command):
     """On CLI failure, identify our container again before stopping it by full ID."""
     name = command[command.index("--name") + 1]
