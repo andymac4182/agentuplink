@@ -175,7 +175,10 @@ async function relaySmoke() {
     raw += chunk;
     if (raw.length > 65536) throw Error('configuration');
   }
-  const {id, service, bearer, ca, port, metricsPort, originPort, idlePort, phase} = JSON.parse(raw);
+  console.log(JSON.stringify(await relayWave(JSON.parse(raw))));
+}
+
+async function relayWave({id, service, bearer, ca, port, metricsPort, originPort, idlePort, phase}) {
   const {width, calls, receipts, start, accept} = smokeLedger(phase, id);
   const fixture = {uploadBytes:65536, downloadBytes:65536, delayMs:1900, close:true, pathTiming:true};
   const {server} = createOrigin({...fixture, label:'a'});
@@ -192,9 +195,10 @@ async function relaySmoke() {
       if (!req.complete) throw Error('incomplete smoke upload');
       receipts.push(index);
       if (phase === 2) setTimeout(() => {
-        if (res.destroyed || res.headersSent) return;
-        injected = true;
+        const socket = res.socket;
+        if (res.destroyed || res.headersSent || !socket || socket.destroyed) return;
         res.destroy();
+        injected = res.destroyed && socket.destroyed;
       }, 1500);
     });
   });
@@ -202,7 +206,12 @@ async function relaySmoke() {
   https.request = options => {
     const call = start(options);
     const client = request(options);
-    client.on('response', res => observeResponse(call, res));
+    client.on('response', res => {
+      // A later close during body delivery or shutdown cannot explain a
+      // response whose headers the caller has already parsed.
+      if (phase === 2) call.injectedAtHead = injected;
+      observeResponse(call, res);
+    });
     return client;
   };
   let step, a, b;
@@ -218,8 +227,7 @@ async function relaySmoke() {
     https.request = request;
     [a, b] = await Promise.all([server, idle].map(s => s.listening && s.shutdown()));
   }
-  console.log(JSON.stringify({step, cap:server.maxConnections, calls, receipts, injected,
-    accepted, idleConnections, origins:{a,b}}));
+  return {step, cap:server.maxConnections, calls, receipts, injected, accepted, idleConnections, origins:{a,b}};
 }
 
 if (require.main === module && process.argv[2] === '--relay-smoke') {
@@ -241,6 +249,87 @@ if (require.main === module && process.argv[2] === '--relay-smoke') {
 }
 
 if (process.argv[2] !== '--relay-smoke') {
+  // Keep both HTTP parsers, the real upload validator and the caller's error
+  // classifier. Substitute in-memory byte streams for the relay and sockets.
+  for (const [name, headMs, bodyMs, expected, peerClosed = false] of [
+    ['502 after delayed upload, close during drain', 1715, 1716, false],
+    ['502 headers before close, body after close', 2115, 2117, false],
+    ['close before 502 headers', 2116, 2117, true],
+    ['an earlier peer close is never an injection', 2117, 2118, false, true],
+  ]) test('offline smoke ' + name, {timeout:2000}, async t => {
+    const {Duplex} = require('node:stream');
+    const {setImmediate: turn} = require('node:timers/promises');
+    t.mock.timers.enable({apis:['setTimeout']});
+    t.mock.method(require('node:net').Socket.prototype, 'connect', () => assert.fail('unexpected connection'));
+    t.mock.method(require('node:os'), 'cpus', () => []);
+    t.mock.method(metrics, 'sample', async () => ({at:0}));
+    t.mock.method(metrics, 'summarize', () => ({sampled:{ready:{min:1,max:1}, deviceSessions:{min:2,max:2}},
+      httpOpenings:{ordinary:1, reserved:0, early_data:0}}));
+    const servers = [], upload = [];
+    t.mock.method(http.Server.prototype, 'listen', function() {
+      servers.push(this);
+      Object.defineProperty(this, 'listening', {value:true});
+      process.nextTick(() => this.emit('listening'));
+      return this;
+    });
+    const caller = new Duplex({read() {}, write(bytes, _, done) { upload.push(bytes); done(); }});
+    const origin = new Duplex({read() {}, write() { assert.fail('unexpected origin response'); }});
+    origin.setTimeout = () => origin;
+    t.after(() => { caller.destroy(); origin.destroy(); });
+    let client;
+    t.mock.method(https, 'request', ({method, path, headers}) => {
+      assert.equal(client, undefined, 'no replay');
+      caller.connecting = true;
+      client = http.request({method, path, headers:{'content-length':headers['content-length']},
+        createConnection:() => caller});
+      client.once('socket', () => process.nextTick(() => {
+        caller.connecting = false;
+        caller.emit('connect');
+        caller.emit('secureConnect');
+      }));
+      return client;
+    });
+    const wave = relayWave({phase:2, id:randomUUID(), service:randomUUID(), bearer:'synthetic-only',
+      ca:'-----BEGIN CERTIFICATE-----', port:8443, metricsPort:9443});
+    await turn();
+    assert.ok(client.writableFinished);
+    const request = Buffer.concat(upload);
+    const shutdown = t.mock.method(servers[0], 'shutdown');
+    servers[0].emit('connection', origin);
+    origin.push(request.subarray(0, -1));
+    await turn();
+    t.mock.timers.tick(616);
+    origin.push(request.subarray(-1));
+    await turn(); // The last byte starts the 1,500 ms close timer.
+    if (peerClosed) {
+      origin.destroy();
+      await turn();
+    }
+    t.mock.timers.tick(headMs - 616);
+    assert.equal(origin.destroyed, expected || peerClosed);
+    const body = JSON.stringify({error:{code:'HTTP_STREAM_INTERRUPTED', execution:'dispatched'}});
+    const head = once(client, 'response');
+    caller.push(Buffer.from('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: ' + body.length + '\r\n\r\n'));
+    const [response] = await head;
+    assert.equal(response.complete, false);
+    t.mock.timers.tick(bodyMs - headMs);
+    caller.push(Buffer.from(body));
+    await turn();
+    assert.equal(shutdown.mock.callCount(), 1);
+    t.mock.timers.tick(2118 - bodyMs);
+    await turn(); // Deliver the origin close before the drain timeout.
+    t.mock.timers.tick(2516 - 2118);
+    const result = await wave;
+    assert.equal(result.injected, !peerClosed);
+    assert.deepEqual([result.accepted, result.idleConnections, result.step.connections, result.step.unknownPosts],
+      [1, 0, 1, 1]);
+    assert.deepEqual(result.receipts, [0]);
+    assert.deepEqual(result.origins.a.responseCounters.phases[2], [0, 0, 1, 0]);
+    assert.deepEqual(result.step.errors, {HTTP_INTERRUPTED_AFTER_DISPATCH:1});
+    assert.deepEqual(result.calls, [{index:0, status:502, code:'HTTP_STREAM_INTERRUPTED',
+      execution:'dispatched', injectedAtHead:expected}]);
+  });
+
   test('offline smoke blocks retries before sending or accepting a duplicate', () => {
     const {start, accept} = smokeLedger(0, 'a');
     const path = '/load/0/5?upload=65536&download=65536';

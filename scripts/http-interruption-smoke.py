@@ -145,8 +145,10 @@ def check_wave(case, raw):
             exact(call, dict(index=call["index"], status=200), "Unexpected success fields.")
             accepted.append(call["index"])
         else:
-            exact(call, dict(index=call["index"], status=502, code=INTERRUPTED, execution=call["execution"]),
-                  "Unexpected public error.")
+            error = dict(index=call["index"], status=502, code=INTERRUPTED, execution=call["execution"])
+            if witness:
+                error["injectedAtHead"] = True
+            exact(call, error, "Unexpected public error or missing proof of origin close before witness headers.")
             executions[call["execution"]] += 1
     require(executions == Counter(dispatched=case.dispatched, unknown=case.unknown),
             "Public execution tally differs from the control.")
@@ -167,11 +169,13 @@ def check_wave(case, raw):
     load.reconcile([step], origins, warmup=0, response_deltas=deltas)
     exact(step["failures"], flags + (["RECEIPT_MISMATCH"] if witness else []),
           "Unexpected receipt reconciliation.")
-    return dict(name=case.name, attempted=width, ok=step["ok"], errors=step["errors"],
-                failures=step["failures"], unknownPosts=step["unknownPosts"], elapsedMs=step["elapsedMs"],
-                receipts=step["originReceipts"], drops=step["originDroppedConnections"]["a"],
-                responses=step["originResponses"]["a"],
-                public502=dict(executions))
+    report = dict(name=case.name, attempted=width, ok=step["ok"], errors=step["errors"],
+                  failures=step["failures"], unknownPosts=step["unknownPosts"], elapsedMs=step["elapsedMs"],
+                  receipts=step["originReceipts"], drops=step["originDroppedConnections"]["a"],
+                  responses=step["originResponses"]["a"], public502=dict(executions))
+    if witness:
+        report["injectedAtHead"] = calls[0]["injectedAtHead"]
+    return report
 
 
 OWNER = "http_forward_owner_stream_unfinished"

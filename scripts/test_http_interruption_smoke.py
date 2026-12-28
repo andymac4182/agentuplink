@@ -34,6 +34,8 @@ def wave(phase):
         else:
             calls.append(dict(index=index, status=502, code="HTTP_STREAM_INTERRUPTED",
                               execution="unknown" if index == 7 else "dispatched"))
+    if phase == 2:
+        calls[0]["injectedAtHead"] = True
     counts = dict(received=received, unique=received, duplicates=0, connections=received)
     a = dict(invalid=0, aborted=0, rejected=0, phases={str(phase): counts},
              responseCounters=dict(clientErrors=0, droppedConnections=drops,
@@ -123,8 +125,20 @@ class WaveChecks(unittest.TestCase):
         for key, total in (("attempted", 17), ("ok", 12), ("unknownPosts", 5), ("drops", 4)):
             self.assertEqual(sum(report[key] for report in reports), total)
         self.assertEqual([r["receipts"]["a"] for r in reports], [4, 8, 1])
+        self.assertIs(reports[2]["injectedAtHead"], True)
         self.assertEqual([r["failures"] for r in reports],
                          [["REQUEST_ERRORS"], [], ["REQUEST_ERRORS", "RECEIPT_MISMATCH"]])
+
+    def test_final_close_cannot_validate_an_earlier_or_unobserved_502_head(self):
+        for value in (False, 1, "true", None, "absent"):
+            data = wave(2)
+            self.assertIs(data["injected"], True)
+            if value == "absent":
+                del data["calls"][0]["injectedAtHead"]
+            else:
+                data["calls"][0]["injectedAtHead"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(Rejected, "before witness headers"):
+                smoke.check_wave(smoke.CASES[2], json.dumps(data))
 
     def test_bad_phase_or_session_stops_before_next_caller(self):
         valid = json.dumps(wave(0))

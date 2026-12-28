@@ -3,7 +3,9 @@
 'use strict';
 const http = require('node:http');
 const {createCipheriv} = require('node:crypto');
-const {setTimeout: delay} = require('node:timers/promises');
+// Look up the timer at use time so offline controls can advance the origin
+// and the deliberate close on the same virtual clock.
+const timers = require('node:timers/promises');
 
 const FLEET = ['0:256', '65536:65536', '1048576:256', '0:4194304'];
 const SHARED = new Set(FLEET);
@@ -110,7 +112,7 @@ function bodySource(kind, size, reply) {
 async function sendEvents(res, body, readyNs) {
   for (let n = 0; n < EVENTS.count; ++n) {
     const due = readyNs + BigInt(n * EVENTS.intervalMs) * 1_000_000n;
-    for (let left; (left = due - process.hrtime.bigint()) > 0n;) await delay(Math.ceil(Number(left) / 1e6));
+    for (let left; (left = due - process.hrtime.bigint()) > 0n;) await timers.setTimeout(Math.ceil(Number(left) / 1e6));
     if (res.destroyed) return;
     res.write(body.subarray(n * EVENTS.bytes, (n + 1) * EVENTS.bytes));
   }
@@ -292,7 +294,7 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
     const pathBody = pathTiming ? process.hrtime.bigint() : undefined;
     mark(phase, index, req.socket);
     const response = responseCounters && trackResponse(phase, res);
-    if (delayMs) await delay(delayMs);
+    if (delayMs) await timers.setTimeout(delayMs);
     if (res.destroyed) return;
     const prefix = label + ':' + phase + ':' + index + '\n';
     const responseHeaders = {
