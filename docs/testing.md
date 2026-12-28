@@ -76,8 +76,12 @@ drive two overlapping HTTP streams through their FIN, ACK and FORGET proofs.
 Run `cargo test --locked -p tunnel-relay --lib leaving_stream_tests` in both
 feature modes. In the same modes, run the relay library tests matching
 `leaving_peer_writers` and `leaving_waits_for_the_last_forwarded_response_writer`.
-One holds a writer past the deadline. The other stalls the final peer DATA
-through FORGET. The client and both peer endpoints must finish within the
+Hold the actor queue full for half the leave window. The idle exit must
+then leave without waiting another half-window. Release the last writer
+one millisecond before, exactly at and one millisecond after the cutoff.
+Only the first may report completion. Also hold one writer indefinitely and
+stall the final peer DATA through FORGET in the loopback case.
+The client and both peer endpoints must finish within the
 original departure window after the last exit leaves. Also run
 `leaving_waits_for_the_incoming_authorization_and_refusal`, which holds a
 second request in the first owner-side catalog read while the only active

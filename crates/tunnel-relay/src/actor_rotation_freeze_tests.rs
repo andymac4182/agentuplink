@@ -7843,7 +7843,7 @@ async fn an_exit_with_only_old_streams_is_let_go_first() {
         let (done, _gone) = oneshot::channel();
         fixture
             .actor
-            .begin_leaving(StdDuration::from_secs(20), done);
+            .begin_leaving(began, StdDuration::from_secs(20), done);
         // The fixture's own stream is older still.
         if old_one {
             fixture.add_stream(fixture.session().next_stream_id);

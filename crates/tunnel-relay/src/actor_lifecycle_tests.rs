@@ -686,6 +686,78 @@ async fn leaving_peer_writers_share_the_actor_deadline() {
     handle.shutdown().await.expect("stop after drain");
 }
 
+/// Waiting for the command queue must not give the actor a new first half.
+#[tokio::test(start_paused = true)]
+async fn leaving_peer_writers_and_exits_share_the_command_queue_wait() {
+    let catalog = HeldCatalog::new();
+    let handle = test_handle_with_catalog(
+        CancellationToken::new(),
+        Arc::new(catalog.clone()),
+        Duration::from_secs(30),
+    );
+    let (_, _, _registrations) = register_live_sessions(&handle, &catalog, 1).await;
+    let peers = handle.http_hop_aggregates();
+    peers.track_responses();
+    let writers = peers.responses().expect("enabled");
+    let pending = writers.token();
+    let window = Duration::from_secs(2);
+    let full = timeout(window, handle.tx.reserve_many(handle.tx.max_capacity()))
+        .await
+        .expect("command queue drains")
+        .expect("actor running");
+    let mut drain = Box::pin(handle.let_exits_go(window));
+    tokio::select! {
+        biased;
+        result = &mut drain => panic!("command still queued: {result:?}"),
+        () = tokio::time::sleep(window / 2) => {}
+    }
+    assert!(!writers.is_closed());
+    drop(full);
+    tokio::select! {
+        biased;
+        result = &mut drain => panic!("writer still pending: {result:?}"),
+        () = tokio::time::sleep(window / 4) => {}
+    }
+    assert!(
+        writers.is_closed(),
+        "idle exit due at the original midpoint"
+    );
+    drop(pending);
+    let went = drain.await.expect("exit and writer finished on time");
+    assert_eq!((went.idle, went.cut), (1, 0));
+    handle.shutdown().await.expect("stop after drain");
+}
+
+/// Stop polling the drain while the last writer and the timer become ready.
+#[tokio::test(start_paused = true)]
+async fn leaving_peer_writers_must_finish_before_the_original_deadline() {
+    let window = Duration::from_secs(2);
+    let tick = Duration::from_millis(1);
+    for release in [window - tick, window, window + tick] {
+        let handle = test_handle();
+        let peers = handle.http_hop_aggregates();
+        peers.track_responses();
+        let writers = peers.responses().expect("enabled");
+        let pending = writers.token();
+        let began = tokio::time::Instant::now();
+        let mut drain = Box::pin(handle.let_exits_go(window));
+        tokio::select! {
+            biased;
+            result = &mut drain => panic!("writer still pending: {result:?}"),
+            () = tokio::time::sleep(window / 2) => {}
+        }
+        assert!(writers.is_closed());
+        tokio::time::advance(release - began.elapsed()).await;
+        drop(pending);
+        assert!(writers.is_empty());
+        assert_eq!(
+            drain.await,
+            (release < window).then_some(super::ExitsLetGo::default())
+        );
+        handle.shutdown().await.expect("stop after drain");
+    }
+}
+
 /// A registration already in Redis is absent from the drain snapshot.
 #[tokio::test]
 async fn leaving_releases_an_owner_claim_that_finishes_after_the_drain() {

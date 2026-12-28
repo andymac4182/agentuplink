@@ -793,6 +793,11 @@ A departed boot never writes its beacon again: the process stops refreshing befo
 - **Third quarter:** an exit goes as soon as nothing is open on it.
 - **Last quarter:** the others go too, spread evenly. What is still open on them is cut, as it is without this setting. An exit on which only something from before the stop is open, a WebSocket as a rule, goes before one with a newer call.
 
+The leave window begins before the stop command waits for an actor queue
+slot. Exit pacing and the final peer writers use that same clock. If the
+relay first observes completion at or after the cutoff, it reports
+`all_gone = false` even if the last writer has just left the tracker.
+
 The actor checks for idle exits every 100 ms and after commands that affect
 an individual session. It counts an outstanding rotation hold as busy. When
 an older HTTP stream finishes and a newer one is still open, one exit at a

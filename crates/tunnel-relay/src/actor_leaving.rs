@@ -137,15 +137,19 @@ pub(super) fn next_step(leaving: &Option<Leaving>) -> Option<tokio::time::Instan
 }
 
 impl RelayActor {
-    pub(super) fn begin_leaving(&mut self, window: Duration, done: oneshot::Sender<ExitsLetGo>) {
+    pub(super) fn begin_leaving(
+        &mut self,
+        began: tokio::time::Instant,
+        window: Duration,
+        done: oneshot::Sender<ExitsLetGo>,
+    ) {
         // Every exit's owner entry waits for its release from here on, as in
         // `close_all`.
         self.owner_backlog.lift_cap();
-        let now = tokio::time::Instant::now();
         let since = (self.sessions.iter())
             .map(|(scope, session)| (scope.clone(), session.next_stream_id))
             .collect();
-        self.leaving = Some(Leaving::new(now, window, since, done));
+        self.leaving = Some(Leaving::new(began, window, since, done));
     }
 
     /// Whether an exit may no longer join this relay.
@@ -582,7 +586,7 @@ mod tests {
             }
             let (done, mut gone) = oneshot::channel();
             let began = tokio::time::Instant::now();
-            actor.begin_leaving(Duration::from_secs(20), done);
+            actor.begin_leaving(began, Duration::from_secs(20), done);
 
             actor.let_exits_go(began).await;
             actor.let_exits_go(began + Duration::from_secs(14)).await;

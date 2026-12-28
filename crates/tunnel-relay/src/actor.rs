@@ -5874,6 +5874,7 @@ enum Command {
     /// Let every exit go within `window`, before a planned stop
     /// ([`leaving`]). Answers once the last one has gone.
     LetExitsGo {
+        began: tokio::time::Instant,
         window: Duration,
         done: oneshot::Sender<ExitsLetGo>,
     },
@@ -7779,8 +7780,16 @@ impl RelayHandle {
     /// open on it. The relay takes no new exit from then on. What is left at
     /// the end is closed by [`Self::shutdown`].
     pub(crate) async fn let_exits_go(&self, window: Duration) -> Option<ExitsLetGo> {
+        // Queueing the command, pacing the exits and awaiting the last
+        // response all consume the same leave window.
+        let began = tokio::time::Instant::now();
+        let deadline = began.checked_add(window)?;
         let (done, gone) = oneshot::channel();
-        let command = Command::LetExitsGo { window, done };
+        let command = Command::LetExitsGo {
+            began,
+            window,
+            done,
+        };
         let all_gone = async {
             self.tx.send(command).await.ok()?;
             let went = self.reply(gone).await?;
@@ -7796,9 +7805,11 @@ impl RelayHandle {
                     () = responses.wait() => {}
                 }
             }
-            Some(went)
+            // A late poll can see both the timer and the last receipt
+            // ready. The timeout polls its inner future first.
+            (tokio::time::Instant::now() < deadline).then_some(went)
         };
-        tokio::time::timeout(window, all_gone).await.ok()?
+        tokio::time::timeout_at(deadline, all_gone).await.ok()?
     }
 
     /// How many exits are left, and how many of `most` went.
@@ -8928,7 +8939,11 @@ impl RelayActor {
                 };
                 let _ = response.send(surrendered);
             }
-            Command::LetExitsGo { window, done } => self.begin_leaving(window, done),
+            Command::LetExitsGo {
+                began,
+                window,
+                done,
+            } => self.begin_leaving(began, window, done),
             Command::LetSomeGo {
                 most,
                 keep,

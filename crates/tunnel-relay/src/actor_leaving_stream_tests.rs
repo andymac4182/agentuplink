@@ -69,7 +69,7 @@ async fn leaving_an_overlapping_pair_can_finish_between_polls() {
     let (done, mut gone) = oneshot::channel();
     fixture
         .actor
-        .begin_leaving(StdDuration::from_secs(20), done);
+        .begin_leaving(Clock::now(), StdDuration::from_secs(20), done);
     advance(StdDuration::from_secs(10)).await;
     let polled = Clock::now();
     fixture.actor.let_exits_go(polled).await;
@@ -115,7 +115,7 @@ async fn leaving_a_stuck_transfer_cannot_keep_new_calls_paused() {
     let (done, mut gone) = oneshot::channel();
     fixture
         .actor
-        .begin_leaving(StdDuration::from_secs(20), done);
+        .begin_leaving(Clock::now(), StdDuration::from_secs(20), done);
     advance(StdDuration::from_secs(10)).await;
     finish(&mut fixture, STREAM_ID).await;
     let ready = fixture.actor.freeze_hold.when_ready(fixture.key.scope());
@@ -151,9 +151,11 @@ async fn leaving_never_pauses_before_an_idle_place_is_due_or_with_no_drain() {
         let _older = attach_http(&mut fixture);
         let _newer = attach_http_stream(&mut fixture, NEWER, HTTP_FORWARD_STREAM_OPERATION);
         if leaving {
-            fixture
-                .actor
-                .begin_leaving(StdDuration::from_secs(20), oneshot::channel().0);
+            fixture.actor.begin_leaving(
+                Clock::now(),
+                StdDuration::from_secs(20),
+                oneshot::channel().0,
+            );
         }
         finish(&mut fixture, STREAM_ID).await;
         assert!(matches!(
@@ -177,7 +179,7 @@ async fn leaving_a_rotation_hold_is_not_an_idle_exit() {
     let (done, mut gone) = oneshot::channel();
     fixture
         .actor
-        .begin_leaving(StdDuration::from_secs(20), done);
+        .begin_leaving(Clock::now(), StdDuration::from_secs(20), done);
     advance(StdDuration::from_secs(10)).await;
     fixture.quiesce_roster(&[]);
     let mut held = fixture.open();
