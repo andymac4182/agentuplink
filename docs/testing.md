@@ -141,12 +141,25 @@ cargo test --locked -j 1 -p tunnel-transport --test quiet_tls_listener --test or
 cargo clippy --locked -j 1 -p tunnel-transport --all-targets -- -D warnings
 ```
 
-Check [relay configuration](../crates/tunnel-relay/src/config.rs) and the
-harness separately when the larger build can run.
+The `serve` and `check-serve-config` commands both use
+[`ServeFile::parse`](../crates/tunnel-relay/src/config.rs). Library callers
+opting in must keep the returned file through `.start()` or `.start_cluster()`.
+Its `.config` is the original `ServeConfig` for administrative use. Existing
+`ServeConfig` starts use buffered TLS. Its parser accepts an omitted or false
+key and rejects true with guidance to use `ServeFile`. Reloading Redis
+transport settings does not switch the device listener.
+
+When relay checks resume, verify both valid modes, strict parsing, redacted
+errors and rejection on a listenerless relay. Compile the complete
+[cluster literal](../crates/tunnel-test-harness/src/production_cluster.rs)
+and fleet preparation with the `fleet` feature. The typed cluster harness
+uses buffered TLS, so run opt-in acceptance through `serve` with an explicit
+file for both standalone and cluster startup.
 
 ```sh
-cargo test --locked -p tunnel-relay --lib device_quiet_tls_
-cargo clippy --locked --all-targets -p tunnel-transport -p tunnel-relay -p tunnel-test-harness -- -D warnings
+cargo test --locked -j 1 -p tunnel-relay --lib -- --test-threads=1 device_quiet_tls_ serve_toml_errors
+cargo check --locked -j 1 -p tunnel-test-harness --all-targets --features fleet
+cargo clippy --locked -j 1 -p tunnel-relay -p tunnel-test-harness --all-targets --features tunnel-test-harness/fleet -- -D warnings
 ```
 
 The handoff covers TLS negotiation through the callback. Full relay sessions,
