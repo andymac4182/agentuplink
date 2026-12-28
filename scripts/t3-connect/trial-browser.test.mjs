@@ -11,7 +11,7 @@ const device = "001122334455abcd--home.t3-connect.test:47001";
 const selected = { selection: "matched", overflow: false, beforeOpen: 0, openedMs: 200, requestMs: 300, linkBeforePost: true };
 
 test("Open requires a subsequent socket and one verified opted-in mint in both return modes", () => {
-  const machine = { down: 1, unreachable: 0, prepared: 1, verified: 1 };
+  const machine = { down: 1, unreachable: 0, prepared: 1, verified: 1, matched: true, valid: true, ordered: true, atReply: true };
   const open = {
     ...selected, replyMatches: true, soleReplyAttempt: 1, firstFrameMs: 460, otherRequests: 0,
     firstHttp: { status: 200 }, credentialBeforeHttp: true, httpBeforeSocket: true, firstUi: "connected", uiOrdered: true,
@@ -43,6 +43,9 @@ test("Open requires a subsequent socket and one verified opted-in mint in both r
     assert.throws(() => check({ machine: { ...machine, verified: 0 } }), /verified mint/u);
     assert.throws(() => check({ machine: { ...machine, down: 0 } }), /probed offline/u);
     assert.throws(() => check({ machine: { ...machine, partial: true } }), /incomplete/u);
+    for (const key of ["matched", "valid", "ordered", "atReply"]) {
+      assert.throws(() => check({ machine: { ...machine, [key]: false } }), /ordered Open trace/u);
+    }
     assert.throws(() => check({ connector: undefined }), /fresh offline probe/u);
     assert.throws(() => check({ connector: { cause: "typed_502", ordered: true } }), /fresh offline probe/u);
     assert.throws(() => check({ connector: { cause: "offline_probe", ordered: false } }), /fresh offline probe/u);

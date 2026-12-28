@@ -3,7 +3,8 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fixtureChecks, machineCounts, relayCounters, revision, seedRepository, trialResources, waitingForConnector } from "./trial-local.mjs";
+import { fixtureChecks, relayCounters, revision, seedRepository, trialResources } from "./trial-local.mjs";
+import { openTrace } from "./trial-trace.mjs";
 
 test("the staged fixture check rejects empty builds, wrong pins and a substitute connector", (t) => {
   const directory = mkdtempSync(join(process.cwd(), ".jay-fixture-"));
@@ -17,20 +18,6 @@ test("the staged fixture check rejects empty builds, wrong pins and a substitute
   writeFileSync(join(directory, "REVISION"), revision + "\n");
   assert.ok(fixtureChecks(directory)["fork revision"]);
   assert.deepEqual(readdirSync(directory).sort(), ["REVISION", "t3", "tunnel-exit-node", "web"]);
-});
-
-test("the relay trace yields only machine probe and mint counts", () => {
-  const record = (message, failure) => JSON.stringify({
-    target: "t3_connect::environment", fields: { message: "t3-connect: " + message, failure, attempt: 1, discard: "omit" },
-  });
-  const lines = [
-    record("waiting for machine health", "TunnelDown"),
-    record("waiting for machine health", "OriginUnreachable"),
-    record("machine mint prepared"), record("machine mint verified"),
-    record("machine mint verified").replace("t3_connect::environment", "elsewhere"),
-    record("machine mint verified").slice(0, -1),
-  ];
-  assert.deepEqual(machineCounts(lines.join("\n")), { down: 1, unreachable: 1, prepared: 1, verified: 1 });
 });
 
 test("the disposable Git fixture has only the setup example and no remote", (t) => {
@@ -49,20 +36,55 @@ test("the disposable Git fixture has only the setup example and no remote", (t) 
   assert.match(read("log", "-1", "--format=%s"), /\[skip ci\]/u);
 });
 
-test("only an actual relay health retry counts as an offline event", () => {
-  const event = {
-    target: "t3_connect::environment",
-    fields: { message: "t3-connect: waiting for machine health", failure: "TunnelDown", attempt: 1 },
-  };
-  const line = JSON.stringify(event);
-  assert.ok(waitingForConnector(line));
-  assert.ok(!waitingForConnector(line.slice(0, -1)));
-  assert.ok(!waitingForConnector(line.replace("TunnelDown", "OriginUnreachable")));
-  assert.ok(!waitingForConnector(line.replace("t3_connect::environment", "elsewhere")));
-  for (const attempt of [undefined, 0, 1.5, 20, "1"]) {
-    assert.ok(!waitingForConnector(JSON.stringify({ ...event, fields: { ...event.fields, attempt } })));
+function record(trace, message, fields = {}) {
+  return JSON.stringify({
+    target: "t3_connect::environment", level: "DEBUG",
+    fields: {
+      trace_id: trace.traceparent.split("-")[1], open_id: "b".repeat(32),
+      message: "t3-connect: " + message, discard: "private", ...fields,
+    },
+  });
+}
+const wait = "waiting for machine health";
+const probe = { failure: "TunnelDown", attempt: 1 };
+const empty = { down: 0, unreachable: 0, prepared: 0, verified: 0, matched: false, valid: true, ordered: false };
+
+test("only the requested trace contributes ordered health and mint evidence", () => {
+  const trace = openTrace();
+  const lines = [
+    record(openTrace(), wait, probe), record(trace, wait, probe),
+    record(trace, wait, { failure: "OriginUnreachable", attempt: 2 }),
+    record(trace, "machine mint prepared"), record(trace, "machine mint verified"),
+    record(trace, "machine mint verified").replace("t3_connect::environment", "elsewhere"),
+    record(trace, "machine mint verified").slice(0, -1),
+  ];
+  assert.deepEqual(trace.read(lines.join("\n")), {
+    down: 1, unreachable: 1, prepared: 1, verified: 1, matched: true, valid: true, ordered: true,
+  });
+});
+
+test("a selected health record requires a valid retry ordinal and Open ID", () => {
+  for (const fields of [
+    ...[undefined, 0, 1.5, 20, "1"].map((attempt) => ({ ...probe, attempt })),
+    ...[undefined, null, "invalid", "0".repeat(32), "A".repeat(32)].map((open_id) => ({ ...probe, open_id })),
+  ]) {
+    const trace = openTrace();
+    const sample = trace.read(record(trace, wait, fields));
+    assert.equal(sample.valid, false);
+    assert.equal(sample.down, 0);
   }
-  assert.ok(!waitingForConnector(JSON.stringify({ ...event, fields: { failure: "TunnelDown" } })));
+});
+
+test("an armed trace cannot be rewritten, truncated or switched to a different Open", () => {
+  for (const mode of ["rewrite", "truncate", "switch"]) {
+    const trace = openTrace();
+    const original = record(trace, wait, probe);
+    assert.ok(trace.read(original).valid);
+    const next = mode === "rewrite" ? original.replace("TunnelDown", "OriginUnreachable")
+      : mode === "truncate" ? "" : original.replace("b".repeat(32), "c".repeat(32));
+    assert.equal(trace.read(next).valid, false);
+    assert.equal(trace.read(original).valid, false);
+  }
 });
 
 test("the bounded relay reader excludes an unfinished line and cancels on overflow", (t) => {
@@ -70,20 +92,16 @@ test("the bounded relay reader excludes an unfinished line and cancels on overfl
   t.after(() => rmSync(directory, { recursive: true }));
   using cleanup = new DisposableStack();
   const file = join(directory, "relay.log");
-  const line = JSON.stringify({
-    target: "t3_connect::environment",
-    fields: { message: "t3-connect: waiting for machine health", failure: "TunnelDown", attempt: 2, discard: "omit" },
-  });
-  writeFileSync(file, line);
+  const trace = openTrace();
+  writeFileSync(file, record(trace, wait, probe));
   let cancelled = false;
   const counters = relayCounters(file, cleanup, () => { cancelled = true; });
-  const empty = { down: 0, unreachable: 0, prepared: 0, verified: 0 };
-  assert.deepEqual(counters(), { ...empty, partial: true });
+  assert.deepEqual(counters(trace), { ...empty, partial: true });
   writeFileSync(file, "\n", { flag: "a" });
-  assert.deepEqual(counters(), { ...empty, down: 1, partial: false });
+  assert.deepEqual(counters(trace), { ...empty, down: 1, matched: true, partial: false });
   assert.equal(cancelled, false);
   writeFileSync(file, Buffer.alloc(1024 * 1024), { flag: "a" });
-  assert.deepEqual(counters(), { unreadable: true });
+  assert.deepEqual(counters(trace), { unreadable: true });
   assert.equal(cancelled, true);
 });
 

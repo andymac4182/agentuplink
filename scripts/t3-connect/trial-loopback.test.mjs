@@ -23,7 +23,7 @@ test("the networkless guest reaches exactly the three local fixtures over its st
     stdio: ["pipe", "pipe", "inherit"],
   });
   t.after(() => child.kill());
-  const counts = { down: 0 };
+  const counts = { down: 0, valid: true, matched: true };
   const connector = connectorGate({ waitForReady: true, counters: () => counts });
   t.after(() => connector.close());
   const blocked = Promise.withResolvers();
@@ -46,8 +46,8 @@ test("the networkless guest reaches exactly the three local fixtures over its st
   await Promise.all([blocked.promise, ...["relay", "git", "relay"].map(post)]);
   assert.equal(connected, false, "link and checkout do not imply a ready connector");
   assert.ok(Number.isFinite(connector.evidence().blocked));
-  connector.observe(0);
+  connector.observe({ started: 0, trace: {}, refresh: async () => true });
   counts.down++;
-  assert.ok(connector.logChanged());
+  assert.ok(await connector.logChanged());
   await waiting;
 });

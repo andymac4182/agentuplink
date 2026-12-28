@@ -1,9 +1,8 @@
-// One isolated machine, one relay. The debug event has no request ID.
-// It can only release a live connector while the selected POST is the sole
-// operation in flight. Sample the log *after* both conditions become true.
+// The selected POST must still be in flight, with a real connector
+// stream blocked, when its own ordered health wait reaches the log.
 export function connectorGate({ waitForReady, counters, clock = () => performance.timeOrigin + performance.now() }) {
   const waiting = new Map();
-  let started;
+  let active;
   let armed;
   let release;
   let closed = false;
@@ -11,19 +10,26 @@ export function connectorGate({ waitForReady, counters, clock = () => performanc
   const blocked = () => [...waiting.values()].find((entry) => live(entry.stream));
 
   function arm() {
-    if (!waitForReady || !Number.isFinite(started) || closed || release) {
+    if (!waitForReady || !active || closed || release) {
       armed = undefined;
       return;
     }
     const entry = blocked();
-    if (entry === armed?.entry) return;
+    if (entry && entry === armed?.entry && active.trace === armed.trace) return;
     armed = undefined;
-    if (!entry || entry.at < started) return;
-    const sample = counters();
+    if (!entry || !(entry.at >= active.started)) return;
+    const sample = counters(active.trace);
     // A line that began before arming isn't a fresh probe. Re-sample
     // after the line completes, without counting it towards release.
-    if (sample.partial || sample.unreadable || sample.prepared || sample.verified) return;
-    armed = { entry, baseline: sample.down, at: clock() };
+    if (!sample.valid || sample.partial || sample.unreadable || sample.prepared || sample.verified) return;
+    armed = { entry, trace: active.trace, baseline: sample.down, at: clock() };
+  }
+
+  function fresh(candidate) {
+    if (!candidate || candidate !== armed || !live(candidate.entry.stream)) return false;
+    const sample = counters(candidate.trace);
+    return sample.valid && sample.matched && !sample.partial && !sample.unreadable
+      && !sample.prepared && !sample.verified && sample.down > candidate.baseline;
   }
 
   function finish(allow) {
@@ -62,16 +68,24 @@ export function connectorGate({ waitForReady, counters, clock = () => performanc
       arm();
       return promise;
     },
-    observe(start) {
-      started = start;
+    observe(selected) {
+      active = selected;
       arm();
     },
-    logChanged() {
+    async logChanged() {
       arm();
-      if (!armed) return false;
-      const { down, prepared, verified, partial, unreadable } = counters();
-      if (partial || unreadable || prepared || verified || !(down > armed.baseline)) return false;
-      return allow(armed.entry, "offline_probe", clock());
+      const candidate = armed;
+      if (candidate?.checking || !fresh(candidate)) return false;
+      candidate.checking = true;
+      try {
+        // A retry, an early Connected, a replacement link or a different
+        // open_id can arrive during the browser round trip. Recheck both
+        // sources and release in a single turn.
+        if (!await active.refresh() || !fresh(candidate)) return false;
+        return allow(candidate.entry, "offline_probe", clock());
+      } finally {
+        candidate.checking = false;
+      }
     },
     // The observer validates the fresh, typed control immediately before
     // calling this. A stream that arrived after the failure cannot explain it.
@@ -87,6 +101,7 @@ export function connectorGate({ waitForReady, counters, clock = () => performanc
     },
     close() {
       closed = true;
+      active = undefined;
       finish(false);
     },
   };

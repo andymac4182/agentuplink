@@ -86,8 +86,10 @@ async function run({ binaries, socketPath, web, chrome, require, ...inputs }, op
   if (connector) {
     cleanup.defer(() => connector.close());
     if (options.waitForReady) {
-      const watcher = fs.watch(log, () => {
-        if (connector.logChanged()) watcher.close();
+      const watcher = fs.watch(log, async () => {
+        try {
+          if (await connector.logChanged()) watcher.close();
+        } catch { cancel(); }
       });
       watcher.on("error", cancel);
       cleanup.defer(() => watcher.close());

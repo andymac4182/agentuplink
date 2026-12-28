@@ -32,51 +32,19 @@ export function fixtureChecks(inputs) {
   };
 }
 
-function machineEvent(line) {
-  if (!line.includes("t3-connect:")) return null;
-  // The last line can still be incomplete when fs.watch fires.
-  try {
-    const { target, fields } = JSON.parse(line);
-    return target === "t3_connect::environment" ? fields : null;
-  } catch { return null; }
-}
-
-function healthCheck(fields) {
-  return fields?.message === "t3-connect: waiting for machine health"
-    && Number.isInteger(fields.attempt) && fields.attempt > 0 && fields.attempt < 20;
-}
-
-export function machineCounts(log) {
-  const counts = { down: 0, unreachable: 0, prepared: 0, verified: 0 };
-  for (const line of log.split("\n")) {
-    const fields = machineEvent(line);
-    if (healthCheck(fields)) {
-      if (fields.failure === "TunnelDown") counts.down++;
-      if (fields.failure === "OriginUnreachable") counts.unreachable++;
-    }
-    if (fields?.message === "t3-connect: machine mint prepared") counts.prepared++;
-    if (fields?.message === "t3-connect: machine mint verified") counts.verified++;
-  }
-  return counts;
-}
-
-export function waitingForConnector(line) {
-  return machineCounts(line).down === 1;
-}
-
 // The isolated relay appends newline-delimited JSON. Read a bounded
 // snapshot and expose only counters, even on a partial or oversized log.
 export function relayCounters(file, cleanup, cancel) {
   const fd = fs.openSync(file, "r");
   cleanup.defer(() => fs.closeSync(fd));
   const buffer = Buffer.alloc(1024 * 1024 + 1);
-  return () => {
+  return (trace) => {
     try {
       const size = fs.fstatSync(fd).size;
       const bytes = fs.readSync(fd, buffer, 0, buffer.length, 0);
       if (bytes === buffer.length || bytes < size) throw new Error("Incomplete relay log");
       const end = buffer.subarray(0, bytes).lastIndexOf(10) + 1;
-      return { ...machineCounts(buffer.toString("utf8", 0, end)), partial: end !== bytes };
+      return { ...trace.read(buffer.toString("utf8", 0, end)), partial: end !== bytes };
     } catch {
       cancel();
       return { unreadable: true };

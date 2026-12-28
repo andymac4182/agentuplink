@@ -100,22 +100,42 @@ test("the real click handler ignores untrusted and other-row events and catches 
 
 // The observer receives events as Playwright would deliver them. Advance
 // an explicit clock without sleeping and resolve HTTP bodies independently.
-async function fixture({ marks = click, timeoutMs = 50, ui = {}, hold } = {}) {
+async function fixture({ marks = click, timeoutMs = 50, ui = {}, hold, ready = hold === "positive", routeFirst = false } = {}) {
   const page = new EventEmitter();
   let time = 100;
   let disposed = false;
   const sockets = [];
   page.evaluateHandle = async () => ({
     evaluate: async (read) => read({
-      clicks: () => marks,
+      clicks: () => ({ ...marks }),
       stop: () => ({ ...marks, connectingAt: 132, connectedAt: 250, firstUi: "connected", ...ui }),
     }),
     dispose: async () => { disposed = true; },
   });
   const clock = () => time;
-  const counts = { down: 0, prepared: 0, verified: 0 };
-  const connector = hold && connectorGate({ waitForReady: hold === "positive", counters: () => counts, clock });
-  const trace = await observeOpen(page, relay, { clock, timeoutMs, connector, account });
+  let route;
+  const parents = [];
+  page.route = async (match, handle) => { route = { match, handle }; };
+  page.unroute = async (match, handle) => {
+    assert.deepEqual(route, { match, handle });
+    route = undefined;
+  };
+  const log = { text: "", partial: false };
+  const counters = (trace) => ({ ...trace.read(log.text), partial: log.partial });
+  const probes = new Map();
+  function record(kind, { trace = parents[0] ?? "f".repeat(32), open = "a".repeat(32), attempt } = {}) {
+    const wait = kind === "down" || kind === "unreachable";
+    if (wait) probes.set(trace, (probes.get(trace) ?? 0) + 1);
+    log.text += JSON.stringify({
+      level: "DEBUG", target: "t3_connect::environment", fields: {
+        message: "t3-connect: " + (wait ? "waiting for machine health" : "machine mint " + kind),
+        trace_id: trace, open_id: open, discard: "private-line",
+        ...(wait && { attempt: attempt ?? probes.get(trace), failure: kind === "down" ? "TunnelDown" : "OriginUnreachable" }),
+      },
+    }) + "\n";
+  }
+  const connector = hold && connectorGate({ waitForReady: ready, counters, clock });
+  const trace = await observeOpen(page, relay, { clock, timeoutMs, connector, account, counters: ready ? counters : undefined });
   function block(at) {
     time = at;
     const stream = new EventEmitter();
@@ -137,12 +157,25 @@ async function fixture({ marks = click, timeoutMs = 50, ui = {}, hold } = {}) {
   }
   function post(at, reply, environment = running.environmentId, startTime = at, responseEnd) {
     time = at;
-    page.emit("request", {
+    const request = {
       method: () => "POST",
+      headers: () => ({ traceparent: "private-original", "content-type": "application/json" }),
       url: () => relay.origin + "/v1/environments/" + encodeURIComponent(environment) + "/connect?private-query",
       timing: () => ({ startTime, responseEnd }),
       response: async () => reply,
-    });
+    };
+    const tag = () => {
+      if (!route) return;
+      assert.equal(route.match(new URL(request.url())), true);
+      route.handle({ request: () => request, fallback: ({ headers }) => {
+        assert.equal(headers["content-type"], "application/json");
+        assert.match(headers.traceparent, /^00-[a-f0-9]{32}-[a-f0-9]{16}-01$/u);
+        parents.push(headers.traceparent.split("-")[1]);
+      } });
+    };
+    if (routeFirst) tag();
+    page.emit("request", request);
+    if (!routeFirst) tag();
   }
   function status(at, environment = running.environmentId, { code = 200, start = at } = {}) {
     time = at;
@@ -180,14 +213,14 @@ async function fixture({ marks = click, timeoutMs = 50, ui = {}, hold } = {}) {
     await drain();
     const result = await trace.stop();
     connector?.close();
-    assert.ok(disposed);
+    assert.ok(disposed && !route);
     for (const target of [page, ...sockets]) assert.deepEqual(target.eventNames(), []);
-    assert.doesNotMatch(JSON.stringify(result), /private|home\.t3-connect|github\.com|example\/app/u);
+    assert.doesNotMatch(JSON.stringify(result), /private|home\.t3-connect|github\.com|example\/app|[a-f0-9]{32}/u);
     return result;
   }
   return {
     first: trace.firstAnswer, list, select, post, status, http, ticket, socket, stop, at: (at) => { time = at; },
-    block, release, connector, counts,
+    block, release, connector, record, log, parents,
   };
 }
 
@@ -600,26 +633,26 @@ for (const streamFirst of [true, false]) {
     const reply = Promise.withResolvers();
     trial.select();
     let block = streamFirst && trial.block(136);
-    trial.counts.down++;
-    assert.equal(trial.connector.logChanged(), false);
+    trial.record("down");
+    assert.equal(await trial.connector.logChanged(), false);
     trial.post(140, reply.promise);
     const first = trial.first();
     await drain();
     if (!streamFirst) {
-      trial.counts.down++;
-      assert.equal(trial.connector.logChanged(), false);
+      trial.record("down");
+      assert.equal(await trial.connector.logChanged(), false);
       block = trial.block(143);
     }
-    assert.equal(trial.connector.logChanged(), false, "replaying a previous event must not release");
+    assert.equal(await trial.connector.logChanged(), false, "replaying a previous event must not release");
     trial.at(145);
-    trial.counts.down++;
-    assert.equal(trial.connector.logChanged(), true);
+    trial.record("down");
+    assert.equal(await trial.connector.logChanged(), true);
     assert.equal(await block.waiting, true);
     assert.deepEqual(block.stream.eventNames(), []);
-    assert.equal(trial.connector.logChanged(), false);
+    assert.equal(await trial.connector.logChanged(), false);
     trial.at(155);
-    trial.counts.prepared++;
-    trial.counts.verified++;
+    trial.record("prepared");
+    trial.record("verified");
     reply.resolve(answer(200, success));
     assert.equal((await first).status, 200);
     trial.http(165);
@@ -632,16 +665,16 @@ for (const streamFirst of [true, false]) {
     });
     assert.equal(report.symptomObserved, false);
     assert.equal(report.recovered, false);
-    verifyStartup({ ...report, machine: trial.counts }, positive);
+    verifyStartup(report, positive);
   });
 }
 
 for (const [name, change] of [
   ["a closed stream", (_trial, block) => block.stream.emit("close")],
   ["a destroyed stream", (_trial, block) => { block.stream.destroyed = true; }],
-  ["a partial health record", (trial) => { trial.counts.partial = true; }],
-  ["a prepared mint", (trial) => { trial.counts.prepared++; }],
-  ["a verified mint", (trial) => { trial.counts.verified++; }],
+  ["a partial health record", (trial) => { trial.log.partial = true; }],
+  ["a prepared mint", (trial) => { trial.record("prepared"); }],
+  ["a verified mint", (trial) => { trial.record("verified"); }],
   ["a selected status request", (trial) => trial.status(142)],
   ["a selected HTTP request", (trial) => trial.http(142)],
   ["an early selected socket", (trial) => trial.socket(142)],
@@ -661,8 +694,8 @@ for (const [name, change] of [
     assert.equal(trial.connector.evidence().armed, 140);
     change(trial, block, reply);
     await drain();
-    trial.counts.down++;
-    assert.equal(trial.connector.logChanged(), false);
+    trial.record("down");
+    assert.equal(await trial.connector.logChanged(), false);
     assert.equal(trial.connector.evidence().cause, null);
     reply.resolve(answer(200, success));
     await first;
@@ -679,13 +712,13 @@ test("a partial line begun before the connector was blocked cannot release it", 
   trial.post(140, reply.promise);
   const first = trial.first();
   await drain();
-  trial.counts.partial = true;
+  trial.log.partial = true;
   const block = trial.block(141);
-  trial.counts.partial = false;
-  trial.counts.down++;
-  assert.equal(trial.connector.logChanged(), false);
-  trial.counts.down++;
-  assert.equal(trial.connector.logChanged(), true);
+  trial.log.partial = false;
+  trial.record("down");
+  assert.equal(await trial.connector.logChanged(), false);
+  trial.record("down");
+  assert.equal(await trial.connector.logChanged(), true);
   assert.equal(await block.waiting, true);
   reply.resolve(answer(200, success));
   await first;
@@ -699,7 +732,7 @@ test("the connector hold is bounded and fails closed on overflow", bounded, asyn
     assert.equal(await waiting, false);
     assert.deepEqual(stream.eventNames(), []);
   }
-  assert.equal(trial.connector.logChanged(), false);
+  assert.equal(await trial.connector.logChanged(), false);
   await trial.stop();
 });
 
@@ -937,4 +970,154 @@ test("an intervening origin failure leaves the selected error unattributed throu
   assert.deepEqual([report.flashed, report.symptomObserved, report.recovered], [true, false, true]);
   assert.equal(report.retries, 2);
   assert.throws(() => verifyStartup(report, { hold: true }), /first connect/u);
+});
+
+// Keep the selected POST pending until the test chooses the exact log
+// prefix visible to the gate and at response headers. No relay or browser.
+async function opening({ held = true, routeFirst = false } = {}) {
+  const marks = { ...click };
+  const trial = await fixture({ ready: true, hold: held ? "positive" : undefined, marks, routeFirst, timeoutMs: 500 });
+  const reply = Promise.withResolvers();
+  trial.select();
+  const block = held && trial.block(136);
+  trial.post(140, reply.promise);
+  const first = trial.first();
+  await drain();
+  if (held) assert.equal(trial.connector.evidence().armed, 140);
+  trial.at(145);
+  const finish = async (afterHeaders) => {
+    trial.at(155);
+    reply.resolve(answer(200, success));
+    assert.equal((await first).status, 200);
+    afterHeaders?.();
+    trial.http(165);
+    trial.ticket(168);
+    trial.socket(180).emit("framereceived");
+    const report = await trial.stop();
+    if (block) {
+      assert.equal(await block.waiting, Boolean(report.connector.cause));
+      assert.deepEqual(block.stream.eventNames(), []);
+    }
+    return report;
+  };
+  async function cancel() {
+    const report = await trial.stop();
+    reply.resolve(null);
+    await first;
+    assert.equal(await block.waiting, false);
+    return report;
+  }
+  return { trial, marks, finish, cancel };
+}
+
+for (const routeFirst of [false, true]) {
+  test("only the selected trace releases and verifies with " + (routeFirst ? "route" : "request") + " first", bounded, async () => {
+    const { trial, finish } = await opening({ routeFirst });
+    trial.record("down", { trace: "e".repeat(32) });
+    assert.equal(await trial.connector.logChanged(), false);
+    assert.equal(trial.connector.evidence().cause, null);
+    trial.record("down");
+    assert.equal(await trial.connector.logChanged(), true);
+    trial.record("prepared");
+    trial.record("verified", { trace: "e".repeat(32) });
+    trial.record("verified");
+    const report = await finish();
+    assert.deepEqual(report.machine, {
+      down: 1, unreachable: 0, prepared: 1, verified: 1, matched: true, valid: true, ordered: true, atReply: true, partial: false,
+    });
+    verifyStartup(report, positive);
+  });
+}
+
+for (const [name, change] of [
+  ["another Open ID on the same trace", (trial) => trial.record("down", { open: "b".repeat(32) })],
+  ["another trace with the same Open ID", (trial) => trial.record("down", { trace: "e".repeat(32) })],
+  ["a missing Open ID", (trial) => trial.record("down", { open: null })],
+  ["a repeated health ordinal", (trial) => trial.record("down", { attempt: 1 })],
+  ["an already visible Connected", (trial, marks) => { marks.connectedAt = 144; trial.record("down"); }],
+  ["a selected error", (trial, marks) => { marks.flashedAt = 144; trial.record("down"); }],
+]) {
+  test("the positive gate rejects " + name, bounded, async () => {
+    const { trial, finish, marks } = await opening();
+    trial.record("unreachable");
+    assert.equal(await trial.connector.logChanged(), false);
+    change(trial, marks);
+    assert.equal(await trial.connector.logChanged(), false);
+    assert.equal(trial.connector.evidence().cause, null);
+    trial.record("prepared");
+    trial.record("verified");
+    const report = await finish();
+    assert.equal(report.connector.ordered, false);
+    assert.throws(() => verifyStartup(report, positive));
+  });
+}
+
+for (const [name, race] of [
+  ["a second Open ID", (trial) => trial.record("down", { open: "c".repeat(32) })],
+  ["a premature mint", (trial) => trial.record("prepared")],
+  ["a retry", (trial) => trial.post(146, answer(200, success))],
+  ["an early socket", (trial) => trial.socket(146)],
+  ["a new link generation", (trial) => trial.list(146, "/v1/environments",
+    { environments: [{ ...link, linkedAt: "2026-01-01T01:02:03Z" }] })],
+]) {
+  test("a positive release is cancelled when the UI read races " + name, bounded, async () => {
+    const { trial, cancel } = await opening();
+    trial.record("down");
+    const release = trial.connector.logChanged();
+    race(trial);
+    assert.equal(await release, false);
+    assert.equal(trial.connector.evidence().cause, null);
+    assert.equal((await cancel()).connector.releasedMs, null);
+  });
+}
+
+test("a healthy unheld Open has a prepared and verified mint without an offline wait", bounded, async () => {
+  const { trial, finish } = await opening({ held: false });
+  trial.record("prepared");
+  trial.record("verified");
+  verifyStartup(await finish(), { waitForReady: true });
+});
+
+for (const [name, record] of [
+  ["reversed mints", (trial) => { trial.record("verified"); trial.record("prepared"); }],
+  ["a repeated prepared mint", (trial) => { trial.record("prepared"); trial.record("prepared"); trial.record("verified"); }],
+  ["a repeated verified mint", (trial) => { trial.record("prepared"); trial.record("verified"); trial.record("verified"); }],
+  ["a probe after preparing", (trial) => { trial.record("prepared"); trial.record("down"); trial.record("verified"); }],
+  ["a different Open preparing", (trial) => { trial.record("prepared", { open: "c".repeat(32) }); trial.record("verified"); }],
+  ["a different Open verifying", (trial) => { trial.record("prepared"); trial.record("verified", { open: "c".repeat(32) }); }],
+  ["a different trace verifying", (trial) => { trial.record("prepared"); trial.record("verified", { trace: "e".repeat(32) }); }],
+]) {
+  test("a framed socket cannot excuse " + name, bounded, async () => {
+    const { trial, finish } = await opening();
+    trial.record("down");
+    assert.equal(await trial.connector.logChanged(), true);
+    record(trial);
+    const report = await finish();
+    assert.equal(report.connector.ordered, true);
+    assert.equal(report.machine.ordered, false);
+    assert.throws(() => verifyStartup(report, positive), /mint|ordered Open/u);
+  });
+}
+
+test("a late verified event cannot qualify a response already received", bounded, async () => {
+  const { trial, finish } = await opening();
+  trial.record("down");
+  assert.equal(await trial.connector.logChanged(), true);
+  trial.record("prepared");
+  const report = await finish(() => trial.record("verified"));
+  assert.equal(report.machine.ordered, true);
+  assert.equal(report.machine.atReply, false);
+  assert.throws(() => verifyStartup(report, positive), /ordered Open/u);
+});
+
+test("every opt-in POST has a fresh parent and a retry cannot supply the first mint", bounded, async () => {
+  const { trial, finish } = await opening({ held: false });
+  trial.post(146, answer(200, success));
+  assert.equal(new Set(trial.parents).size, 2);
+  trial.record("prepared", { trace: trial.parents[1] });
+  trial.record("verified", { trace: trial.parents[1] });
+  const report = await finish();
+  assert.equal(report.machine.matched, false);
+  assert.equal(report.connectRetries, 1);
+  assert.throws(() => verifyStartup(report, { waitForReady: true }), /only one/u);
 });

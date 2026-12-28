@@ -1,5 +1,7 @@
 // Observe only the isolated page's own traffic. No probes, retries or browser
 // dependencies. Keep the machine, environment and device identities private.
+import { openTrace } from "./trial-trace.mjs";
+
 export const deviceName = /^[0-9a-f]{16}--home\.t3-connect\.test$/u;
 
 function environmentRequest(request, relay) {
@@ -154,13 +156,15 @@ function responseTime(request, observed) {
   return startTime > 0 && responseEnd >= 0 ? startTime + responseEnd : observed;
 }
 
-async function readAttempt(request, relay, attempt, clock, changed) {
+async function readAttempt(request, relay, attempt, clock, changed, counters) {
   const response = await request.response();
   const { startTime } = request.timing();
   if (startTime > 0) attempt.sent = startTime;
   // A late JSON body is not evidence that health checks are still running.
   attempt.headers = true;
   changed();
+  // A late pair of log lines cannot retroactively validate a credential.
+  if (attempt.trace?.routed && response) attempt.atReply = counters(attempt.trace);
   if (!response) {
     attempt.answered = clock();
     attempt.result = { status: 0, code: "no_response" };
@@ -244,7 +248,7 @@ function bootstrapReport(requests, started, replies, socket) {
 
 // Match the new machine to its running row and to that row's environment.
 // The list, changes and link JSON can finish decoding in any order.
-export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000, connector, account } = {}) {
+export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000, connector, account, counters } = {}) {
   const watcher = await page.evaluateHandle(watchOpen);
   const created = [];
   const updates = [];
@@ -260,6 +264,25 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
   let clicks;
   let order = 0;
   let pending = 0;
+
+  // The page request event and the Playwright route can arrive in either
+  // order. Give that exact Request one fresh parent and keep the context's
+  // existing allowlist in force via fallback. Only readiness trials opt in.
+  const traces = new WeakMap();
+  function traceFor(request) {
+    if (!traces.has(request)) traces.set(request, openTrace());
+    return traces.get(request);
+  }
+  const connectPath = (url) => url.origin === relay.origin && /^\/v1\/environments\/[^/]+\/connect$/u.test(url.pathname);
+  const tagConnect = (route) => {
+    const request = route.request();
+    if (stopped || !isConnect(request, relay)) return route.fallback();
+    const trace = traceFor(request);
+    const before = counters(trace);
+    trace.routed = before.valid && !before.matched && !before.unreadable;
+    changed();
+    return route.fallback({ headers: { ...request.headers(), traceparent: trace.traceparent } });
+  };
 
   const add = (list, record) => {
     if (list.length >= maxRecords) {
@@ -333,6 +356,7 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     const selected = attempts.filter((attempt) => attempt.environment === environment);
     const after = selected.filter((attempt) => attempt.sent >= opened).sort(byRequestTime);
     const first = after[0];
+    const machine = stopped && first?.trace?.routed ? counters(first.trace) : undefined;
     const status = statuses.filter((item) => item.environment === environment).sort(byRequestTime);
     const requests = http.filter((item) => item.host === host).sort(byRequestTime);
     const firstHttp = requests[0];
@@ -365,6 +389,9 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     ));
     return {
       selection, overflow, openedMs: ms(opened), linkedMs: ms(linked),
+      ...(machine && { machine: {
+        ...machine, atReply: Boolean(first.atReply?.ordered && !first.atReply.partial && !first.atReply.unreadable),
+      } }),
       requests: after.length, otherRequests: attempts.length - selected.length,
       beforeOpen: selected.length - after.length + [...requests, ...status].filter((item) => item.sent < opened).length
         + device.filter((item) => item.at < opened).length,
@@ -404,15 +431,24 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     };
   }
 
+  async function refresh() {
+    const latest = await watcher.evaluate((state) => state.clicks());
+    if (stopped) return false;
+    clicks = latest;
+    return changed();
+  }
+
   function changed() {
-    if (!clicks || stopped) return;
+    if (!clicks || stopped) return false;
     const result = snapshot();
     const inFlight = !overflow && !result.beforeOpen && result.linkBeforePost && result.requests === 1
       && !result.otherRequests && !attempts[0].headers && !attempts[0].result
-      && !result.statusRequests && !result.deviceRequests && !result.sockets && result.connectedMs === null;
-    connector?.observe(inFlight ? clicks.started : undefined);
+      && !result.statusRequests && !result.deviceRequests && !result.sockets && result.connectedMs === null
+      && !result.flashed && !result.firstUi && attempts[0].trace?.routed;
+    connector?.observe(inFlight ? { started: clicks.started, trace: attempts[0].trace, refresh } : undefined);
     if (overflow || result.selection === "missing_or_ambiguous_click" || result.beforeOpen
         || (result.requests && result.code !== "pending")) ready.resolve(result);
+    return Boolean(inFlight);
   }
 
   async function onResponse(response) {
@@ -472,7 +508,9 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     const attempt = device ? { sent, host: url.host, operation: deviceOperation(request.method(), url.pathname) }
       : { sent, environment: target.environment };
     if (add(list, attempt)) {
-      const reading = list === attempts ? readAttempt(request, relay, attempt, clock, changed) : readHttp(request, attempt, clock);
+      if (list === attempts && counters) attempt.trace = traceFor(request);
+      const reading = list === attempts ? readAttempt(request, relay, attempt, clock, changed, counters)
+        : readHttp(request, attempt, clock);
       reading.catch(() => { attempt.result = { status: 0, code: "no_response" }; }).then(changed);
     }
     changed();
@@ -496,13 +534,13 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       ws.off("close", closed);
     });
   };
+  if (counters) await page.route(connectPath, tagConnect);
   page.on("request", onRequest);
   page.on("response", onResponse);
   page.on("websocket", onSocket);
   return {
     async firstAnswer() {
-      clicks = await watcher.evaluate((state) => state.clicks());
-      changed();
+      await refresh();
       const timer = setTimeout(() => ready.resolve(snapshot()), timeoutMs);
       try { return await ready.promise; } finally { clearTimeout(timer); }
     },
@@ -526,10 +564,16 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       try {
         flags = await watcher.evaluate((state) => state.stop());
       } finally {
-        await watcher.dispose();
+        try {
+          if (counters) await page.unroute(connectPath, tagConnect);
+        } finally {
+          await watcher.dispose();
+        }
       }
       clicks = flags;
-      return { ...snapshot(), observedMs: elapsed(clicks.started, end) };
+      const final = { ...snapshot(), observedMs: elapsed(clicks.started, end) };
+      ready.resolve(final);
+      return final;
     },
   };
 }

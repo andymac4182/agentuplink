@@ -70,10 +70,12 @@ export function verifyStartup(evidence, options) {
   assert.ok(evidence.bootstrap?.ordered && evidence.retries === 0,
     "expected one successful token exchange then one successful ticket before the WebSocket, without retries");
   if (options.waitForReady) {
-    assert.equal(evidence.otherRequests, 0, "other connects make the relay-wide mint counts ambiguous");
-    assert.ok(!machine.unreadable && !machine.partial, "the relay trace was incomplete");
+    assert.equal(evidence.otherRequests, 0, "other connects make the selection ambiguous");
+    assert.ok(machine && !machine.unreadable && !machine.partial, "the relay trace was incomplete");
     assert.equal(machine.prepared, 1, "expected one prepared mint");
     assert.equal(machine.verified, 1, "expected one verified mint reply");
+    assert.ok(machine.matched && machine.valid && machine.ordered && machine.atReply,
+      "the selected POST needs a single ordered Open trace by reply headers");
     if (options.hold) {
       assert.ok(machine.down > 0, "the held machine was never probed offline");
       assert.ok(evidence.connector?.cause === "offline_probe" && evidence.connector.ordered,
@@ -157,7 +159,9 @@ async function startAndOpen(page, relay, { connector, counters, relayStarted, op
 
   const actions = button(page, "Actions for example/app");
   const controls = actions.locator("..");
-  const trace = await observeOpen(page, relay, { connector, account: saved.account.subject });
+  const trace = await observeOpen(page, relay, {
+    connector, account: saved.account.subject, counters: options.waitForReady ? counters : undefined,
+  });
   const relayAgeMs = Math.floor(performance.now() - relayStarted);
   let evidence;
   try {
@@ -184,10 +188,7 @@ async function startAndOpen(page, relay, { connector, counters, relayStarted, op
     }
   } finally {
     const final = await trace.stop();
-    evidence = {
-      ...final, relayAgeMs,
-      ...(options.waitForReady && { machine: counters() }),
-    };
+    evidence = { ...final, relayAgeMs };
     console.log("step 6", JSON.stringify(evidence));
   }
   verifyStartup(evidence, options);
