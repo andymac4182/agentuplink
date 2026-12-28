@@ -170,23 +170,20 @@ fn logs_and_metrics_never_echo_error_text_or_custom_names() {
     assert_eq!(snapshot(&counts), [("device", "peer_handshake_alert", 500)]);
 }
 
-#[tokio::test]
-async fn loopback_key_exchange_mismatch_counts_served_and_over_capacity_once_each() {
-    use super::super::{ListenerTimeouts, accept_tls, refuse_connection};
+fn server_identity(name: &str) -> (String, String) {
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("server key");
-    let certificate = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
-        .expect("parameters")
-        .self_signed(&key)
-        .expect("certificate")
-        .pem();
-    let server = crate::load_direct_device_server_config_from_pem(
-        certificate.as_bytes(),
-        key.serialize_pem().as_bytes(),
-        certificate.as_bytes(),
-    )
-    .expect("direct listener");
-    // The older client offers only a classical group. The real listener
-    // refuses it before either side authenticates a certificate.
+    let mut params =
+        rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("parameters");
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, name);
+    let certificate = params.self_signed(&key).expect("certificate");
+    (certificate.pem(), key.serialize_pem())
+}
+
+// The client offers a group supported by the consumer, but not the direct
+// device listener. Each fixture chooses the one root trusted by the client.
+fn connector(certificate: &str) -> TlsConnector {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
     let config = rustls::ClientConfig::builder_with_provider(provider.into())
@@ -196,19 +193,65 @@ async fn loopback_key_exchange_mismatch_counts_served_and_over_capacity_once_eac
             crate::require_root_certificates(certificate.as_bytes()).expect("root"),
         )
         .with_no_client_auth();
-    let connector = TlsConnector::from(Arc::new(config));
+    TlsConnector::from(Arc::new(config))
+}
+
+#[tokio::test]
+async fn loopback_key_exchange_mismatch_counts_served_and_over_capacity_once_each() {
+    let (certificate, key) = server_identity("device");
+    let server = crate::load_direct_device_server_config_from_pem(
+        certificate.as_bytes(),
+        key.as_bytes(),
+        certificate.as_bytes(),
+    )
+    .expect("direct listener");
+    check_paths(
+        "device",
+        "no_common_key_exchange",
+        server,
+        connector(&certificate),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn loopback_consumer_alert_counts_served_and_over_capacity_once_each() {
+    let (certificate, key) = server_identity("consumer");
+    let server =
+        crate::load_consumer_server_config_from_pem(certificate.as_bytes(), key.as_bytes(), None)
+            .expect("consumer listener");
+    let (unrelated, _) = server_identity("unrelated");
+    check_paths(
+        "consumer",
+        "peer_refused_server_certificate_unknown_ca",
+        server,
+        connector(&unrelated),
+    )
+    .await;
+}
+
+// Exercise both implementations of the shared helpers. Only the device
+// listener can opt in to quiet TLS through the relay configuration.
+async fn check_paths(
+    name: &'static str,
+    reason: &'static str,
+    server: Arc<rustls::ServerConfig>,
+    connector: TlsConnector,
+) {
+    use super::super::{ListenerTimeouts, accept_tls, refuse_connection};
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
     let address = listener.local_addr().expect("address");
-    let count = || {
+    // These counters are process-wide. Check both listeners for this
+    // fixture's reason, leaving other concurrently tested reasons alone.
+    let counts = || {
         tls_refusals()
             .into_iter()
-            .find_map(|(listener, reason, total)| {
-                (listener == "device" && reason == "no_common_key_exchange").then_some(total)
-            })
-            .unwrap_or(0)
+            .filter_map(|(listener, label, total)| (label == reason).then_some((listener, total)))
+            .collect::<std::collections::BTreeMap<_, _>>()
     };
     for (quiet, over_capacity) in [(false, false), (false, true), (true, false), (true, true)] {
-        let before = count();
+        let mut expected = counts();
+        *expected.entry(name).or_default() += 1;
         let client = async {
             let tcp = TcpStream::connect(address).await.expect("connect");
             assert!(
@@ -231,14 +274,14 @@ async fn loopback_key_exchange_mismatch_counts_served_and_over_capacity_once_eac
                     cancel,
                     Duration::from_secs(5),
                     timeouts,
-                    "device",
+                    name,
                     &limiter,
                 )
                 .await;
-                assert_eq!(limiter.admit("no_common_key_exchange"), None);
+                assert_eq!(limiter.admit(reason), None);
             } else {
                 assert!(
-                    accept_tls(tcp, acceptor, &cancel, timeouts, "device")
+                    accept_tls(tcp, acceptor, &cancel, timeouts, name)
                         .await
                         .is_none()
                 );
@@ -249,6 +292,10 @@ async fn loopback_key_exchange_mismatch_counts_served_and_over_capacity_once_eac
         })
         .await
         .expect("handshakes finished");
-        assert_eq!(count(), before + 1);
+        assert_eq!(
+            counts(),
+            expected,
+            "{name}, quiet={quiet}, over_capacity={over_capacity}"
+        );
     }
 }

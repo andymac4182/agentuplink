@@ -34,20 +34,104 @@ errors out of metrics and logs.
 ## Acceptance
 
 The [loopback fixture](../crates/tunnel-transport/src/server/refusals/tests.rs)
-drives `accept_tls` and `refuse_connection` directly. For both buffered and
-quiet TLS, require one device `no_common_key_exchange` increment per failed
-handshake in each path. The over-capacity case also consumes one log slot.
-Use the [relay scrape](../crates/tunnel-relay/tests/m6_listener_capacity_metrics.rs)
-to verify the public listener names, consumer alert and capacity distinction.
-These are synthetic loopback checks, independent of Redis.
+calls the normal `accept_tls` and over-capacity `refuse_connection` helpers
+with both TLS implementations. The consumer quiet case exercises the shared
+helper only. Production consumer HTTPS stays buffered with either device
+setting.
 
-Run the [default and typed listener checks](testing.md#opt-in-idle-tls-on-device-tcp-sockets-au-idle-01)
-and these focused commands serially in the isolated target when builds resume.
+| Listener | Synthetic failure | Expected reason in each of the four cases |
+| --- | --- | --- |
+| Device | The client offers no group shared with the device listener | `no_common_key_exchange` |
+| Consumer | The client trusts a different issuer | `peer_refused_server_certificate_unknown_ca` |
+
+For each failed handshake, compare the process-wide counters for that
+reason before and after both halves finish. Only the expected listener may
+increase, by exactly one. Over capacity, also check that the first log
+slot was used. The two cases have separate reasons so that an unrelated
+certificate test cannot change their deltas.
+
+## Serial checks after build authorization
+
+Use the workspace root, pinned Rust 1.100.1, one low-priority job and one
+private target for this worktree. Create the target once at the start of
+the authorized run. Reuse it until every authorized check finishes.
 
 ```sh
-nice -n 15 cargo test --locked -j 1 -p tunnel-transport --features tls-refusal-diagnostics --lib server::refusals::tests:: -- --test-threads=1
-nice -n 15 cargo test --locked -j 1 -p tunnel-relay --test m6_listener_capacity_metrics -- --test-threads=1
-nice -n 15 cargo test --locked -j 1 -p tunnel-relay --features tls-refusal-diagnostics --test m6_listener_capacity_metrics -- --test-threads=1
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
+export CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1
+CARGO_TARGET_DIR=$(mktemp -d /private/tmp/switchyard-idle-shearwater.XXXXXXXX)
+export CARGO_TARGET_DIR
+nice -n 15 cargo --locked fmt --all -- --check
+python3 -I -B deploy/monitoring/validate.py
+```
+
+Run the short transport checks first. In the diagnostic build both
+`loopback_` tests must run, each with four cases. Check the typed HTTP/2
+handoff, pinned origin, capacity refusals, session resumption and permit
+release in both builds. The default build must still use the existing
+certificate log path.
+
+```sh
+(
+set -e
+test -d "${CARGO_TARGET_DIR:?}"
+for mode in default diagnostics; do
+    set --
+    if [ "$mode" = diagnostics ]; then
+        set -- --features tls-refusal-diagnostics
+        nice -n 15 cargo test --locked -j 1 -p tunnel-transport "$@" --lib server::refusals::tests:: -- --test-threads=1
+    fi
+    nice -n 15 cargo test --locked -j 1 -p tunnel-transport "$@" --lib -- --test-threads=1 \
+        quiet_tls:: server::accept_error_tests:: \
+        server::tests::tls_refusal server::tests::only_certificate \
+        server::tests::refusal_phase server::tests::accepted_socket \
+        server::tests::invalid_accepted_socket server::tests::invalid_listener_timeouts \
+        server::tests::a_connection_refused_for_capacity
+    nice -n 15 cargo test --locked -j 1 -p tunnel-transport "$@" --test quiet_tls_listener \
+        --test origin_pinning --test m6_listener_capacity \
+        --test m6_consumer_resumption --test m6_listener_room \
+        --test m7_listener_permits -- --test-threads=1
+    nice -n 15 cargo clippy --locked -j 1 -p tunnel-transport "$@" --all-targets -- -D warnings
+done
+)
+```
+
+The [relay scrape](../crates/tunnel-relay/tests/m6_listener_capacity_metrics.rs)
+uses an in-memory catalog, synthetic certificates and loopback sockets.
+Run this block only when the larger relay checks are authorized. Confirm the
+diagnostic family is absent by default. Repeat the
+[relay configuration checks](testing.md#opt-in-idle-tls-on-device-tcp-sockets-au-idle-01)
+in the same target when authorized.
+
+```sh
+(
+set -e
+test -d "${CARGO_TARGET_DIR:?}"
+for mode in default diagnostics; do
+    set --
+    if [ "$mode" = diagnostics ]; then
+        set -- --features tls-refusal-diagnostics
+    fi
+    nice -n 15 cargo test --locked -j 1 -p tunnel-relay "$@" --lib -- --test-threads=1 \
+        tls_refusal_metrics_are_opt_in m6c193_listener_pressure \
+        device_quiet_tls_ serve_toml_errors
+    nice -n 15 cargo test --locked -j 1 -p tunnel-relay "$@" --test m6_listener_capacity_metrics \
+        --test m6_device_tcp_start_metrics -- --test-threads=1
+    nice -n 15 cargo clippy --locked -j 1 -p tunnel-relay "$@" --all-targets -- -D warnings
+done
+)
+```
+
+When all work on this target has finished, clean only the directory
+created above. Keep the [idle RSS comparisons](idle-exit-measurements.md)
+and full WebSocket and HTTP/2 acceptance separate.
+
+```sh
+case "${CARGO_TARGET_DIR:?}" in
+    /private/tmp/switchyard-idle-shearwater.????????)
+        nice -n 15 cargo --locked clean --target-dir "$CARGO_TARGET_DIR"
+        ;;
+esac
 ```
 
 ## Source check at `9ae63cb9`
