@@ -22,7 +22,7 @@ test("Open requires a subsequent socket and one verified opted-in mint in both r
     verifyStartup(open, { deviceReturn });
     const options = { deviceReturn, waitForReady: true, hold: true };
     const check = (change = {}) => {
-      const evidence = { ...open, machine, ...change };
+      const evidence = { ...open, machine, connector: { cause: "offline_probe", ordered: true }, ...change };
       verifyStartup(evidence, options);
     };
     check();
@@ -40,6 +40,10 @@ test("Open requires a subsequent socket and one verified opted-in mint in both r
     assert.throws(() => check({ machine: { ...machine, prepared: 2 } }), /prepared mint/u);
     assert.throws(() => check({ machine: { ...machine, verified: 0 } }), /verified mint/u);
     assert.throws(() => check({ machine: { ...machine, down: 0 } }), /probed offline/u);
+    assert.throws(() => check({ machine: { ...machine, partial: true } }), /incomplete/u);
+    assert.throws(() => check({ connector: undefined }), /fresh offline probe/u);
+    assert.throws(() => check({ connector: { cause: "typed_502", ordered: true } }), /fresh offline probe/u);
+    assert.throws(() => check({ connector: { cause: "offline_probe", ordered: false } }), /fresh offline probe/u);
     if (deviceReturn) assert.throws(() => check({ relayAgeMs: 900 }), /startup grace/u);
   }
 });

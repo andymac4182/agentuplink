@@ -25,7 +25,7 @@ export function verifyOpen({ requests, status, connecting, flashed, connectedMs,
 
 // Validate the negative control before releasing the connector. A different
 // 502 or a missing response would make subsequent recovery inconclusive.
-export function verifyFirst(first, options) {
+export function verifyFirst(first, options, { beforeRelease = true } = {}) {
   const { relayAgeMs, status, reason, failure } = first;
   assert.equal(first.overflow, false, "the bounded observation overflowed");
   assert.equal(first.selection, "matched", "missing or ambiguous selection");
@@ -42,6 +42,7 @@ export function verifyFirst(first, options) {
     assert.equal(reason, "endpoint_request_failed");
     assert.equal(failure, "tunnel_down");
     assert.ok(first.typedTunnelDown && !first.extraError, "expected the typed tunnel_down response alone");
+    if (!beforeRelease) return;
     assert.ok(first.requests === 1 && !first.otherRequests && !first.retries, "another connect preceded release");
     assert.ok(!first.sockets && !first.deviceRequests && !first.statusRequests, "device traffic preceded release");
     assert.equal(first.connectedMs, null, "the UI already reported Connected before release");
@@ -49,7 +50,9 @@ export function verifyFirst(first, options) {
 }
 
 export function verifyStartup(evidence, options) {
-  verifyFirst(evidence, options);
+  // The negative control's no-retry checks apply at release. A retry
+  // observed afterwards must still leave the first POST as a failure.
+  verifyFirst(evidence, options, { beforeRelease: false });
   verifyOpen(evidence);
   const { responseMs, socketMs, firstFrameMs, connectedMs, machine } = evidence;
   assert.equal(evidence.replyMatches, true, "the reply must identify the selected environment and endpoint");
@@ -65,9 +68,14 @@ export function verifyStartup(evidence, options) {
   assert.ok(evidence.httpBeforeSocket, "the first device HTTP request must finish before the WebSocket");
   if (options.waitForReady) {
     assert.equal(evidence.otherRequests, 0, "other connects make the relay-wide mint counts ambiguous");
+    assert.ok(!machine.unreadable && !machine.partial, "the relay trace was incomplete");
     assert.equal(machine.prepared, 1, "expected one prepared mint");
     assert.equal(machine.verified, 1, "expected one verified mint reply");
-    if (options.hold) assert.ok(machine.down > 0, "the held machine was never probed offline");
+    if (options.hold) {
+      assert.ok(machine.down > 0, "the held machine was never probed offline");
+      assert.ok(evidence.connector?.cause === "offline_probe" && evidence.connector.ordered,
+        "no fresh offline probe while the selected Open and connector were blocked");
+    }
   }
 }
 
@@ -134,7 +142,7 @@ async function configure(page, { image, clientId, privateKey }) {
   }
 }
 
-async function startAndOpen(page, relay, { afterFirst, counters, relayStarted, options }) {
+async function startAndOpen(page, relay, { connector, counters, relayStarted, options }) {
   step(5, "start synthetic machine");
   const dialog = page.getByRole("dialog");
   await button(page, "New machine").click();
@@ -146,7 +154,7 @@ async function startAndOpen(page, relay, { afterFirst, counters, relayStarted, o
 
   const actions = button(page, "Actions for example/app");
   const controls = actions.locator("..");
-  const trace = await observeOpen(page, relay);
+  const trace = await observeOpen(page, relay, { connector });
   const relayAgeMs = Math.floor(performance.now() - relayStarted);
   let evidence;
   try {
@@ -158,8 +166,9 @@ async function startAndOpen(page, relay, { afterFirst, counters, relayStarted, o
     console.log("first connect", JSON.stringify(first));
     verifyFirst(first, options);
     if (options.hold && !options.waitForReady) {
-      step(6, "expected tunnel_down control, releasing connector");
-      afterFirst();
+      const released = await trace.releaseControl((latest) => verifyFirst({ ...latest, relayAgeMs }, options));
+      assert.ok(released, "the connector was not blocked at the first failure");
+      step(6, "expected tunnel_down control, released connector");
     }
     // A supervisor can retry even after an uncertain mint. Keep observing
     // through Connected or the bounded UI wait, without driving a retry.

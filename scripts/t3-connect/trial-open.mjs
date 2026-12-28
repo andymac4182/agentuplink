@@ -135,6 +135,7 @@ const fixture = "github.com/example/app";
 const maxRecords = 32;
 const elapsed = (from, to) => Number.isFinite(from) && Number.isFinite(to) ? Math.round(to - from) : null;
 const chronological = (a, b) => a.at - b.at || a.order - b.order;
+const byRequestTime = (a, b) => a.sent - b.sent;
 
 // responseEnd is relative to startTime. If Chromium can't supply it, use
 // the time we finished reading the body. Headers alone are insufficient.
@@ -143,10 +144,13 @@ function responseTime(request, observed) {
   return startTime > 0 && responseEnd >= 0 ? startTime + responseEnd : observed;
 }
 
-async function readAttempt(request, relay, attempt, clock) {
+async function readAttempt(request, relay, attempt, clock, changed) {
   const response = await request.response();
   const { startTime } = request.timing();
   if (startTime > 0) attempt.sent = startTime;
+  // A late JSON body is not evidence that health checks are still running.
+  attempt.headers = true;
+  changed();
   if (!response) {
     attempt.answered = clock();
     attempt.result = { status: 0, code: "no_response" };
@@ -199,7 +203,7 @@ function report(attempt, started, host) {
 
 // Match the new machine to its running row and to that row's environment.
 // The list, changes and link JSON can finish decoding in any order.
-export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000 } = {}) {
+export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000, connector } = {}) {
   const watcher = await page.evaluateHandle(watchOpen);
   const created = [];
   const updates = [];
@@ -269,16 +273,27 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     const { started, opened, connectingAt, flashedAt, connectedAt, firstUi } = clicks;
     const ms = (at) => elapsed(started, at);
     const selected = attempts.filter((attempt) => attempt.environment === environment);
-    const after = selected.filter((attempt) => attempt.sent >= opened);
+    const after = selected.filter((attempt) => attempt.sent >= opened).sort(byRequestTime);
     const first = after[0];
-    const status = statuses.filter((item) => item.environment === environment);
-    const requests = http.filter((item) => item.host === host);
+    const status = statuses.filter((item) => item.environment === environment).sort(byRequestTime);
+    const requests = http.filter((item) => item.host === host).sort(byRequestTime);
     const firstHttp = requests[0];
     const device = sockets.filter((socket) => socket.host === host);
     const socket = device[0];
     // A later 200 can precede a recovered socket after a 502 or lost reply.
     // Show temporal order only. Never guess which credential the app used.
     const replies = socket ? after.filter((entry) => entry.host === host && entry.answered <= socket.at) : [];
+    const gate = connector?.evidence();
+    const uiOrdered = Boolean(opened <= connectingAt && connectingAt <= connectedAt && socket?.frame <= connectedAt);
+    const trafficAfterRelease = gate && [...requests, ...status, ...after.slice(1)].every((item) => item.sent >= gate.released)
+      && device.every((item) => item.at >= gate.released) && (connectedAt === undefined || connectedAt >= gate.released);
+    const ordered = Boolean(gate && !overflow && selected.length === attempts.length && selected.length === after.length
+      && started <= gate.blocked && first && linked <= first.sent && trafficAfterRelease && (
+      gate.cause === "offline_probe" && first.sent <= gate.armed && gate.blocked <= gate.armed
+        && gate.armed <= gate.released && gate.released <= first.answered
+      || gate.cause === "typed_502" && first.result?.typedTunnelDown && gate.blocked <= first.answered
+        && first.sent <= first.answered && first.answered <= gate.released
+    ));
     return {
       selection, overflow, openedMs: ms(opened), linkedMs: ms(linked),
       requests: after.length, otherRequests: attempts.length - selected.length,
@@ -299,13 +314,27 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       connecting: Number.isFinite(connectingAt), connectingMs: ms(connectingAt),
       flashed: Number.isFinite(flashedAt), flashedMs: ms(flashedAt),
       firstUi: firstUi ?? null, connectedMs: ms(connectedAt),
-      uiOrdered: Boolean(opened <= connectingAt && connectingAt <= connectedAt && socket?.frame <= connectedAt),
+      uiOrdered,
+      ...(gate && { connector: {
+        cause: gate.cause, blockedMs: ms(gate.blocked), armedMs: ms(gate.armed), releasedMs: ms(gate.released), ordered,
+      } }),
+      // Keep the selected error separate from both release and recovery.
+      // A typed relay failure does not prove that the UI displayed it.
+      symptomObserved: Boolean(first?.result?.typedTunnelDown && firstUi === "endpoint_error"
+        && first.answered <= flashedAt && (connectedAt === undefined || flashedAt <= connectedAt)),
+      recovered: Boolean(ordered && gate.cause === "typed_502" && replies.length === 1 && replies[0] !== first
+        && firstHttp?.result?.status >= 200 && firstHttp.result.status < 300 && !firstHttp.result.code
+        && firstHttp.answered <= socket.at && !socket.failed && !socket.closed && uiOrdered),
     };
   }
 
   function changed() {
     if (!clicks || stopped) return;
     const result = snapshot();
+    const inFlight = !overflow && !result.beforeOpen && result.linkBeforePost && result.requests === 1
+      && !result.otherRequests && !attempts[0].headers && !attempts[0].result
+      && !result.statusRequests && !result.deviceRequests && !result.sockets && result.connectedMs === null;
+    connector?.observe(inFlight ? clicks.started : undefined);
     if (overflow || result.selection === "missing_or_ambiguous_click" || result.beforeOpen
         || (result.requests && result.code !== "pending")) ready.resolve(result);
   }
@@ -321,10 +350,12 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     if (!start && !list && !linked) return;
     if (overflow || pending >= maxRecords) {
       overflow = true;
+      changed();
       return;
     }
     const sequence = ++order;
     pending++;
+    changed();
     const body = await response.json().catch(() => null);
     pending--;
     if (stopped) return;
@@ -361,7 +392,7 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     } else {
       const attempt = device ? { sent, host: url.host } : { sent, environment: target.environment };
       if (add(device ? http : attempts, attempt)) {
-        const reading = device ? readHttp(request, attempt, clock) : readAttempt(request, relay, attempt, clock);
+        const reading = device ? readHttp(request, attempt, clock) : readAttempt(request, relay, attempt, clock, changed);
         reading.catch(() => { attempt.result = { status: 0, code: "no_response" }; }).then(changed);
       }
     }
@@ -371,7 +402,9 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     const host = socketHost(ws.url(), relay);
     if (!host) return;
     const socket = { host, at: clock() };
-    if (!add(sockets, socket)) return;
+    const added = add(sockets, socket);
+    changed();
+    if (!added) return;
     const frame = () => { socket.frame = clock(); };
     const failed = () => { socket.failed = true; };
     const closed = () => { socket.closed = true; };
@@ -394,9 +427,18 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       const timer = setTimeout(() => ready.resolve(snapshot()), timeoutMs);
       try { return await ready.promise; } finally { clearTimeout(timer); }
     },
+    async releaseControl(verify) {
+      // During the Playwright round trip the supervisor can retry or
+      // the selected link can change. Check again and release in one turn.
+      clicks = await watcher.evaluate((state) => state.clicks());
+      const latest = snapshot();
+      verify(latest);
+      return connector.afterFailure(clicks.started, attempts[0].sent, attempts[0].answered);
+    },
     async stop() {
       const end = clock();
       stopped = true;
+      connector?.observe(undefined);
       page.off("request", onRequest);
       page.off("response", onResponse);
       page.off("websocket", onSocket);

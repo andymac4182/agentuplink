@@ -93,19 +93,31 @@ node scripts/t3-connect/browser-trial.mjs --check
 ## Run only after the preflight passes
 
 The focused run seeds the synthetic admin settings locally, then executes
-steps 5 and 6. The first command is a **negative control**. It deliberately
-withholds the connector and expects the first POST to return the typed
+steps 5 and 6. In each held run the [gate](trial-gate.mjs) pauses actual
+connector streams before the stdio bridge opens its proxy connection. An
+absent or closed stream cannot establish a hold. The trial permits one
+machine, caps pending streams at 32 and reads at most 1 MiB of relay logs.
+
+The first command is a **negative control**. It expects the first POST to return the typed
 `RelayEnvironmentEndpointUnavailableError` 502 with code
 `environment_endpoint_unavailable`, reason `endpoint_request_failed` and
 failure `tunnel_down`. A conflicting code, extra `error` field, upstream
-status, earlier retry or socket invalidates the control. Only that result prints
-`expected tunnel_down control` and releases the connector to observe automatic
-recovery. The failed first POST still makes this run exit 1. Exit 1 alone
-does not establish the control. The second run releases the
-connector only on the relay's first logged `TunnelDown` health result.
-The third uses natural startup
-timing and covers all twelve steps. Neither timing mode sleeps before Open,
-calls status for the app or retries a failed POST in the harness.
+status, earlier retry, selected traffic or premature Connected invalidates the
+control. Immediately before release the observer checks the selection and
+traffic again. A stream must have been blocked by the time the response ended
+and still be waiting. Require `connector.cause` of `typed_502` and
+`connector.ordered` in the final report. The first failed POST still makes
+this run exit 1. Exit 1 alone does not establish the control.
+
+The second command releases the connector on a fresh `TunnelDown` health
+event. The relay event has no request ID. The observer samples the dedicated
+relay's counters once both a live blocked stream and the selected, unanswered
+POST are present. The count must increase before response headers and before
+any mint. An old event, a partial line at that boundary, a second connect or
+a withdrawn link cannot satisfy the gate. Require `connector.cause` of
+`offline_probe` and `connector.ordered`. The third command uses natural
+startup timing and covers all twelve steps. The harness never sleeps before
+Open, calls status for the app or retries a failed POST.
 
 ```sh
 node scripts/t3-connect/browser-trial.mjs --run --focus --hold-connector
@@ -125,7 +137,7 @@ a previously connected machine returning after departure.
 | --- | --- |
 | 1–4 | Empty admin, local Docker, invalid and valid limits, synthetic provider rejection and masking after reload |
 | 5 | Change the memory estimate and start `example/app` |
-| 6 | Click Open at the first opportunity. See Connecting then Connected, one matching POST returning 200, a frame on the selected device socket and no transient endpoint error. With readiness enabled expect one prepared mint and one verified reply |
+| 6 | Click Open at the first opportunity. See Connecting then Connected, one matching POST returning 200, a successful first device HTTP exchange, a frame on the first selected device socket and no transient endpoint error. With readiness enabled expect one prepared mint and one verified reply |
 | 7–9 | Wait for setup consent, check the setup user, close, pause, resume, cancel deletion of one unsaved file, then confirm deletion |
 | 10–12 | Observe old settings on an open page and after reload, resave the old size, then check creation is enabled |
 
@@ -166,6 +178,16 @@ result and up to 30 seconds for Connected.
 window. `retryResults` shows the first four. A retry cannot turn the
 first failure into a pass. Exceeding 32 records per collection fails the
 trial. An absence of observed retries says nothing about later activity.
+
+In the held controls, compare `connector.blockedMs`, `armedMs` (positive
+only) and `releasedMs` with the first response, first retry and UI times.
+The observer checks order before rounding. A late event whose request started
+before release invalidates the sequence. `symptomObserved` requires the
+typed first 502 followed by the selected row's endpoint error as its first
+result. `recovered` separately requires an ordered negative release, a later
+matching credential reply, successful first device HTTP, a live first socket
+with a frame and the selected Connected transition. A recovery can occur
+without a visible error. Record both flags and the timings independently.
 
 `repliesBeforeSocket` counts matching credential replies completed before the
 first selected socket. Exactly one such reply yields a one-based

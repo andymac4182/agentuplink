@@ -5,6 +5,7 @@ import { setImmediate as drain } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 
 import { verifyFirst, verifyOpen, verifyStartup } from "./trial-browser.mjs";
+import { connectorGate } from "./trial-gate.mjs";
 import { observeOpen, watchOpen } from "./trial-open.mjs";
 
 const relay = new URL("https://home.t3-connect.test:47001");
@@ -93,7 +94,7 @@ test("the real click handler ignores untrusted and other-row events and catches 
 
 // The observer receives events as Playwright would deliver them. Advance
 // an explicit clock without sleeping and resolve HTTP bodies independently.
-async function fixture({ marks = click, timeoutMs = 50, ui = {} } = {}) {
+async function fixture({ marks = click, timeoutMs = 50, ui = {}, hold } = {}) {
   const page = new EventEmitter();
   let time = 100;
   let disposed = false;
@@ -105,7 +106,16 @@ async function fixture({ marks = click, timeoutMs = 50, ui = {} } = {}) {
     }),
     dispose: async () => { disposed = true; },
   });
-  const trace = await observeOpen(page, relay, { clock: () => time, timeoutMs });
+  const clock = () => time;
+  const counts = { down: 0, prepared: 0, verified: 0 };
+  const connector = hold && connectorGate({ waitForReady: hold === "positive", counters: () => counts, clock });
+  const trace = await observeOpen(page, relay, { clock, timeoutMs, connector });
+  function block(at) {
+    time = at;
+    const stream = new EventEmitter();
+    return { stream, waiting: connector.wait(stream) };
+  }
+  const release = () => trace.releaseControl((report) => verifyFirst(report, { hold: true }));
   function list(at, path, body, method = "GET") {
     time = at;
     page.emit("response", {
@@ -135,12 +145,12 @@ async function fixture({ marks = click, timeoutMs = 50, ui = {} } = {}) {
       url: () => relay.origin + "/v1/environments/" + encodeURIComponent(environment) + "/status",
     });
   }
-  function http(at, code = 200, { host = device, method = "POST", end = 1, finish } = {}) {
+  function http(at, code = 200, { host = device, method = "POST", start = at, end = 1, finish } = {}) {
     time = at;
     page.emit("request", {
       method: () => method,
       url: () => "https://" + host + "/oauth/token?private-query",
-      timing: () => ({ startTime: at, responseEnd: end }),
+      timing: () => ({ startTime: start, responseEnd: end }),
       response: async () => code === null ? null : { status: () => code, finished: async () => finish },
     });
   }
@@ -156,12 +166,16 @@ async function fixture({ marks = click, timeoutMs = 50, ui = {} } = {}) {
     time = 300;
     await drain();
     const result = await trace.stop();
+    connector?.close();
     assert.ok(disposed);
     for (const target of [page, ...sockets]) assert.deepEqual(target.eventNames(), []);
     assert.doesNotMatch(JSON.stringify(result), /private|home\.t3-connect|github\.com|example\/app/u);
     return result;
   }
-  return { first: trace.firstAnswer, list, select, post, status, http, socket, stop, at: (at) => { time = at; } };
+  return {
+    first: trace.firstAnswer, list, select, post, status, http, socket, stop, at: (at) => { time = at; },
+    block, release, connector, counts,
+  };
 }
 
 const answer = (status, body) => ({ status: () => status, json: async () => body });
@@ -453,6 +467,18 @@ test("a device 502 followed by a 200 before the POST still fails the first HTTP 
   assert.throws(() => verifyStartup(report, {}), /first selected device HTTP/u);
 });
 
+test("the earliest device request stays first even when its event arrives late", bounded, async () => {
+  const report = await sequence({ socketStep: (trial) => trial.http(175, 502, { start: 161 }) });
+  assert.deepEqual([report.firstHttp.requestMs, report.firstHttp.status], [61, 502]);
+  assert.throws(() => verifyStartup(report, {}), /first selected device HTTP/u);
+});
+
+test("the earliest connect stays first even when its event arrives late", bounded, async () => {
+  const report = await sequence({ deviceStep: (trial) => trial.post(155, answer(502, down), running.environmentId, 138, 8) });
+  assert.deepEqual([report.requestMs, report.responseMs, report.status, report.soleReplyAttempt], [38, 46, 502, 2]);
+  assert.throws(() => verifyStartup(report, {}), /first connect/u);
+});
+
 test("a first socket with no frame cannot be replaced by a working socket", bounded, async () => {
   const report = await sequence({ socketStep: (trial) => trial.socket(175) });
   assert.deepEqual([report.sockets, report.firstFrameMs], [2, null]);
@@ -512,3 +538,204 @@ for (const [name, change] of [
     await trial.stop();
   });
 }
+
+const positive = { hold: true, waitForReady: true };
+
+for (const streamFirst of [true, false]) {
+  test("only a fresh probe releases the positive control with " + (streamFirst ? "stream" : "POST") + " first", bounded, async () => {
+    const trial = await fixture({ hold: "positive", timeoutMs: 500 });
+    const reply = Promise.withResolvers();
+    trial.select();
+    let block = streamFirst && trial.block(136);
+    trial.counts.down++;
+    assert.equal(trial.connector.logChanged(), false);
+    trial.post(140, reply.promise);
+    const first = trial.first();
+    await drain();
+    if (!streamFirst) {
+      trial.counts.down++;
+      assert.equal(trial.connector.logChanged(), false);
+      block = trial.block(143);
+    }
+    assert.equal(trial.connector.logChanged(), false, "replaying a previous event must not release");
+    trial.at(145);
+    trial.counts.down++;
+    assert.equal(trial.connector.logChanged(), true);
+    assert.equal(await block.waiting, true);
+    assert.deepEqual(block.stream.eventNames(), []);
+    assert.equal(trial.connector.logChanged(), false);
+    trial.at(155);
+    trial.counts.prepared++;
+    trial.counts.verified++;
+    reply.resolve(answer(200, success));
+    assert.equal((await first).status, 200);
+    trial.http(165);
+    trial.socket(180).emit("framereceived");
+    const report = await trial.stop();
+    assert.deepEqual(report.connector, {
+      blockedMs: streamFirst ? 36 : 43, armedMs: streamFirst ? 40 : 43, releasedMs: 45,
+      cause: "offline_probe", ordered: true,
+    });
+    assert.equal(report.symptomObserved, false);
+    assert.equal(report.recovered, false);
+    verifyStartup({ ...report, machine: trial.counts }, positive);
+  });
+}
+
+for (const [name, change] of [
+  ["a closed stream", (_trial, block) => block.stream.emit("close")],
+  ["a destroyed stream", (_trial, block) => { block.stream.destroyed = true; }],
+  ["a partial health record", (trial) => { trial.counts.partial = true; }],
+  ["a prepared mint", (trial) => { trial.counts.prepared++; }],
+  ["a verified mint", (trial) => { trial.counts.verified++; }],
+  ["a selected status request", (trial) => trial.status(142)],
+  ["a selected HTTP request", (trial) => trial.http(142)],
+  ["an early selected socket", (trial) => trial.socket(142)],
+  ["a second connect", (trial) => trial.post(142, answer(200, success))],
+  ["another environment's connect", (trial) => trial.post(142, answer(200, success), "private-other")],
+  ["a withdrawn link", (trial) => trial.list(142, "/v1/environments", { environments: [] })],
+  ["response headers alone", (_trial, _block, reply) => reply.resolve(answer(200, new Promise(() => {})))],
+]) {
+  test("an offline event cannot release the positive control after " + name, bounded, async () => {
+    const trial = await fixture({ hold: "positive", timeoutMs: 10 });
+    trial.select();
+    const block = trial.block(136);
+    const reply = Promise.withResolvers();
+    trial.post(140, reply.promise);
+    const first = trial.first();
+    await drain();
+    assert.equal(trial.connector.evidence().armed, 140);
+    change(trial, block, reply);
+    await drain();
+    trial.counts.down++;
+    assert.equal(trial.connector.logChanged(), false);
+    assert.equal(trial.connector.evidence().cause, null);
+    reply.resolve(answer(200, success));
+    await first;
+    await trial.stop();
+    assert.equal(await block.waiting, false);
+    assert.deepEqual(block.stream.eventNames(), []);
+  });
+}
+
+test("a partial line begun before the connector was blocked cannot release it", bounded, async () => {
+  const trial = await fixture({ hold: "positive" });
+  trial.select();
+  const reply = Promise.withResolvers();
+  trial.post(140, reply.promise);
+  const first = trial.first();
+  await drain();
+  trial.counts.partial = true;
+  const block = trial.block(141);
+  trial.counts.partial = false;
+  trial.counts.down++;
+  assert.equal(trial.connector.logChanged(), false);
+  trial.counts.down++;
+  assert.equal(trial.connector.logChanged(), true);
+  assert.equal(await block.waiting, true);
+  reply.resolve(answer(200, success));
+  await first;
+  await trial.stop();
+});
+
+test("the connector hold is bounded and fails closed on overflow", bounded, async () => {
+  const trial = await fixture({ hold: "positive" });
+  const blocks = Array.from({ length: 33 }, (_, index) => trial.block(100 + index));
+  for (const { waiting, stream } of blocks) {
+    assert.equal(await waiting, false);
+    assert.deepEqual(stream.eventNames(), []);
+  }
+  assert.equal(trial.connector.logChanged(), false);
+  await trial.stop();
+});
+
+async function negativeControl({ ui, marks, body = down, blockedAt = 136 } = {}) {
+  const trial = await fixture({ hold: "negative", ui, marks });
+  trial.select();
+  const block = blockedAt && trial.block(blockedAt);
+  trial.post(140, answer(502, body), running.environmentId, 140, 10);
+  trial.at(150);
+  const first = await trial.first();
+  trial.at(160);
+  return { trial, block, first };
+}
+
+for (const flashed of [true, false]) {
+  test("a typed 502 and recovery are distinct from " + (flashed ? "a selected error" : "an unrelated error"), bounded, async () => {
+    const row = openingRow();
+    row.show(132, "Connecting…");
+    row.show(155, flash, flashed ? "item" : "other");
+    row.show(230, "Connected");
+    const { trial, block, first } = await negativeControl({ ui: row.stop() });
+    assert.equal(first.typedTunnelDown, true);
+    assert.equal(first.connector.releasedMs, null);
+    assert.equal(await trial.release(), true);
+    assert.equal(await block.waiting, true);
+    trial.post(170, answer(200, success), running.environmentId, 170, 5);
+    await drain();
+    trial.http(180);
+    trial.socket(190).emit("framereceived");
+    const report = await trial.stop();
+    assert.deepEqual(report.connector, { cause: "typed_502", blockedMs: 36, armedMs: null, releasedMs: 60, ordered: true });
+    assert.deepEqual([report.status, report.responseMs, report.flashedMs, report.retryResults[0].requestMs,
+      report.retryResults[0].responseMs, report.soleReplyAttempt, report.connectedMs], [502, 50, flashed ? 55 : null, 70, 75, 2, 130]);
+    assert.equal(report.symptomObserved, flashed);
+    assert.equal(report.recovered, true);
+    assert.throws(() => verifyStartup(report, { hold: true }), /first connect/u);
+  });
+}
+
+for (const [name, race, message] of [
+  ["a retry", (trial) => trial.post(155, answer(200, success)), /another connect/u],
+  ["a socket", (trial) => trial.socket(155), /device traffic/u],
+  ["device HTTP", (trial) => trial.http(155), /device traffic/u],
+  ["a status check", (trial) => trial.status(155), /device traffic/u],
+  ["a withdrawn link", (trial) => trial.list(155, "/v1/environments", { environments: [] }), /selection/u],
+  ["early Connected", (_trial, marks) => { marks.connectedAt = 155; }, /Connected/u],
+]) {
+  test("recheck the held negative control if " + name + " races release", bounded, async () => {
+    const marks = { ...click };
+    const { trial, block, first } = await negativeControl({ marks });
+    verifyFirst(first, { hold: true });
+    race(trial, marks);
+    trial.at(160);
+    await assert.rejects(trial.release(), message);
+    const report = await trial.stop();
+    assert.equal(report.connector.releasedMs, null);
+    assert.equal(await block.waiting, false);
+  });
+}
+
+for (const [kind, blockedAt] of [["absent", null], ["closed", 136], ["late", null], ["pre-start", 97]]) {
+  test("the held 502 control fails when the connector is " + kind, bounded, async () => {
+    const { trial, block, first } = await negativeControl({ blockedAt });
+    verifyFirst(first, { hold: true });
+    if (kind === "closed") block.stream.emit("close");
+    if (kind === "late") trial.block(155);
+    assert.equal(await trial.release(), false);
+    assert.equal((await trial.stop()).connector.ordered, false);
+  });
+}
+
+test("an auth diagnostic alongside tunnel_down cannot release the live connector", bounded, async () => {
+  const { trial, block, first } = await negativeControl({ body: { ...down, error: "auth_invalid" } });
+  assert.equal(first.extraError, true);
+  assert.equal(first.typedTunnelDown, false);
+  await assert.rejects(trial.release(), /typed/u);
+  const report = await trial.stop();
+  assert.equal(report.connector.releasedMs, null);
+  assert.equal(await block.waiting, false);
+  assert.doesNotMatch(JSON.stringify(report), /auth_invalid/u);
+});
+
+test("late delivery of a pre-release retry never counts as recovery", bounded, async () => {
+  const { trial } = await negativeControl();
+  assert.equal(await trial.release(), true);
+  trial.post(170, answer(200, success), running.environmentId, 159, 10);
+  await drain();
+  trial.http(180);
+  trial.socket(190).emit("framereceived");
+  const report = await trial.stop();
+  assert.equal(report.connector.ordered, false);
+  assert.equal(report.recovered, false);
+});
