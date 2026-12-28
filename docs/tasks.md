@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T12:39:16+10:00
+Last updated: 2026-12-28T12:53:40+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1873,6 +1873,8 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | AU-REDIS-DRIVER-05 | [x] Stop Redis dispatch and completion at drain expiry. | verified local | codex-kookaburra | [Drain checks at `129be2e4`](testing.md#shared-redis-drain-schedules). The queued INCR sent zero bytes. A partial write stopped after one byte with an uncertain outcome. Equality, cancellation and a shorter cutoff between reply deliveries all prevented late success. | 2026-12-27T21:21:38+10:00 |
 | AU-REDIS-DRIVER-06 | [x] Preserve an established Redis failure when shutdown interrupts final mailbox cleanup. | verified local | codex-kookaburra | [Driver drop checks](testing.md#shared-redis-drain-schedules). A timeout or protocol failure survives driver loss for every drain. The dispatched write remains uncertain. Interrupted cleanup without a failure returns Closed to drains. | 2026-12-28T10:33:54+10:00 |
 | AU-REDIS-DRIVER-07 | [x] Preserve FIFO rejection and refund queue credit if the driver drops during mailbox cleanup. | verified local | codex-kookaburra | [Interrupted cleanup checks](testing.md#shared-redis-drain-schedules). Before the cutoff, queued work keeps the timeout. Later publications get Closed. The driver returns without waiting for publication and the last active sender releases remaining credit. | 2026-12-28T10:53:08+10:00 |
+| AU-CATALOG-BATCH-01 | [ ] Check reply counts and first-poll ordering in the [default Redis batcher](../crates/tunnel-catalog/src/redis/batch.rs). | implemented awaiting verification | codex-oriole | [Static review and pending checks](#default-redis-batch-replies). Reject the entire malformed batch, preserve exact groups and the [EC-014](m7-edge-cases.md#numbered-edge-case-inventory) unknown outcome for dispatched writes. | — |
+| AU-CATALOG-ORDER-01 | [ ] Check a delayed owner claim while the relay stays up. | planned | Unassigned | Hold a dispatched claim past its reply deadline, let cleanup read no owner on the catalog connection, then deliver the claim before lease expiry. Check for a busy lease, continued refusal of admission, no replay and no release of a successor. See [EC-020](m7-edge-cases.md#numbered-edge-case-inventory). | — |
 
 On macOS arm64 at `f85eba7e`, Rust 1.100.1 and Node 26.15.1, 14 focused Rust tests and 21 AI SDK tests passed.
 Workspace formatting and strict all-targets Clippy for the eight named crates passed.
@@ -1885,6 +1887,43 @@ cargo clippy --locked --all-targets -p tunnel-exit-node -p tunnel-connect -p tun
 cargo fmt --all -- --check
 node --test --test-reporter=spec packages/client/test/adapters/ai-sdk.test.ts
 ```
+
+### Default Redis batch replies
+
+For AU-CATALOG-BATCH-01 the local redis-rs 1.8.5 source matched the
+`Cargo.lock` archive checksum. In `src/aio/multiplexed_connection.rs`,
+`PipelineSink::send_result` skips `offset` replies, then adds one value at a
+time up to the positive `count`. In `src/pipeline.rs`, `query_async` requests
+`(0, n)` for n commands or `(n + 1, 1)` for one EXEC after MULTI and n queued
+commands. Nil, an empty array and a server error each occupy one slot.
+Ignored results are filtered later.
+
+An empty plain pipeline fails before enqueue. Forcing `count = 0` on a
+nonempty request could return one value because the comparison follows
+the append. Subscription confirmations also have their own count. Neither
+case occurs on the catalog path.
+
+At `d7223d51`, a synthetic short or extra success could shift replies
+between callers. No such success was found on this client path. The new
+checks reject a count mismatch before delivery, retire the connection and
+preserve `WriteOutcomeUnknown(InvalidReply)` for affected owner writes.
+They cannot identify missing or surplus wire replies that still produce
+an exact-sized vector.
+
+The dedicated connection has at most two outstanding batches. Each needs
+one of 50 channel slots, with no concurrency limiter. Tokio 1.54.2's
+unconstrained first poll reaches the enqueue on the open channel before
+the wait is spawned. The driver's `forward` holds the next item until the
+sink is ready. A full channel or a limiter would invalidate this argument.
+This orders surviving requests on one connection only. Completions can
+race. [Owner writes](../crates/tunnel-catalog/src/redis.rs) share a device
+lane while [claim cleanup](../crates/tunnel-relay/src/actor.rs) reads
+`current_owner` on the catalog lane. AU-CATALOG-ORDER-01 remains untested.
+
+Focused rustfmt and `git diff --check` passed. Pending the build slot, run
+`cargo test --locked -p tunnel-catalog --lib redis::batch::tests` and
+`cargo test --locked -p tunnel-catalog --lib redis::lane::tests`, then
+the required workspace and Redis acceptance checks. No test run is claimed.
 
 ## Updating rules
 
@@ -5839,3 +5878,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T10:53:08+10:00 | AU-REDIS-DRIVER-07 | first completion | Both regressions reproduced on `abaa4ddc`. [Client tree `245f698cf59d`](testing.md#shared-redis-drain-schedules) passed eight cleanup checks and 17 drain tests including simulated publication gaps, exact command and byte credit and shutdown without a runtime. On macOS 27.0 arm64 with Rust 1.100.1, client and workspace formatting, the default library check, strict client Clippy and all 86 default tests passed. All 92 passed with disposable loopback Redis 8.10.3. AU-FORMAL-01 remains separate. |
 | 2026-12-28T12:12:32+10:00 | T3C-72 | new scope and implementation | Copied the generated contract and updated the non-scheduled T3 Code pin. Byte comparison and five synthetic property checks passed. Local acceptance is pending. |
 | 2026-12-28T12:34:49+10:00 | T3C-72 | first completion | On macOS arm64, `0a890a3e` with T3 Code `061f64d7` passed the strict contract comparison, the 45-operation inventory check with its existing push-address exclusions, 41 unit and nine store tests, formatting and strict workspace Clippy. The two local `verify.mjs` runs passed 13 steps each on Redis 8.10.3 and Node 26.15.1 with OpenID Connect and with passkeys behind the CloudFront stand-in. Both included pairing, WebSocket calls, relay and host restarts and unlinking. Hosted CI remains unverified for this revision. |
+| 2026-12-28T12:40:40+10:00 | AU-CATALOG-BATCH-01 | new scope | The synthetic short success in `9d688cbd:formal/redis/catalog/README.md` would shift answers at `d7223d51`. Check reachability on the catalog path and guard reply ownership. Check the limits of first-poll ordering. No live failure established. |
+| 2026-12-28T12:52:05+10:00 | AU-CATALOG-ORDER-01 | new scope | Check a cleanup read that precedes execution of an uncertain claim on another connection. Existing committed-then-lost-reply coverage starts after execution. No live failure established. |
