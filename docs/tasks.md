@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T12:08:00+10:00
+Last updated: 2026-12-28T12:11:23+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5891,3 +5891,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T11:58:31+10:00 | REDIS-RS-01 | Length failure timing | At 896661b7 plus edits four exact wire tests per client, standalone formatting and both strict contract Clippy checks passed. For a one-byte bulk and one-element array, including nested forms, Transport reports protocol Syntax and unknown dispatch at digit 20. Twin rejects digit 4097. No terminator, EOF or timer is needed. Both reject negative zero and padded negative two. No new source credit. |
 | 2026-12-28T12:04:39+10:00 | REDIS-RS-07 | New scope | At a2dda806 an offline two-PING probe with nine reply bytes and only a complete nine-byte first reply waited 100 ms of virtual time to TimedOut with unknown outcome on both Transport paths. Adding a second marker failed immediately. The new local-only pipeline test checks an exact fit, an unfinished second reply and an excess marker on both clients. Only Twin checks immediate failure between values. Three targeted tests per client and strict contract Clippy passed. Driver overlap flagged. |
 | 2026-12-28T12:08:00+10:00 | REDIS-RS-01 | Configuration checks | At 8a411be4 plus edits the six client configuration mappings now point to exact offline checks. Both clients dispatched with queue depth 100 and a 16 MiB batch target. Transport accepted a batch count of 128. Twin accepted 16 and refused 17 and 128 before writing. Three targeted tests per client, standalone formatting and strict contract Clippy passed. Both static disposition counts held. The real SET and GET remain separate and unrun. |
+| 2026-12-28T12:11:23+10:00 | REDIS-RS-01 | Search matrix guard | At ba3e86bc plus edits a pure test read the same 744 matrix schemas and four targeted positive examples as the live Search tests. All 748 have distinct field, algorithm, missing-index flag and option combinations even after sorting option keys. Argument counts and mandatory fields passed. Both strict standalone Clippy checks and formatting passed. This remains a guard on an excluded builder case. No server execution or performance claim. |

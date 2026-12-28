@@ -47,7 +47,7 @@
 [redis/src/commands/search/create/vector/hnsw.rs]
 147 164 | - search::vector::hnsw | - runtime::excluded_verbs | No automatic attribute count or HNSW builder. Check accepted six, eight, twelve and fourteen argument blocks.
 [redis/src/commands/search/create/vector/mod.rs]
-149 | - search::vector::flat search::vector::hnsw search::vector::vamana | - runtime::excluded_verbs | No typed algorithm factory. Exercise all three concrete algorithms.
+149 | - search::vector::distinct_schemas search::vector::flat search::vector::hnsw search::vector::vamana | - runtime::excluded_verbs | No typed algorithm factory. Check argument counts and schema uniqueness offline, then exercise each concrete algorithm with Search.
 274 | - search::vector::flat | - runtime::excluded_verbs | No local DIM builder. Confirm zero dimension reaches Redis and is rejected by the server.
 [redis/src/commands/search/create/vector/vamana.rs]
 257 281 299 323 351 | - search::vector::vamana | - runtime::excluded_verbs | No typed compression constraints, argument counts or setter reordering. Check all explicit compression and data types, conditional parameters and zero reduction error.

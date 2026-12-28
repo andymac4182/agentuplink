@@ -64,10 +64,43 @@ fn distinct(cases: &mut Vec<String>, expected: usize) {
     assert_eq!(cases.len(), expected);
 }
 
-#[tokio::test]
-async fn flat() {
-    let server = Redis::modules(&["redisearch"]).await;
-    let l = server.lane().await;
+#[test]
+fn distinct_schemas() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // Compare the actual lists passed to schemas(), including targeted
+    // examples. Option order alone must not make a definition unique.
+    let lists = [
+        ("FLAT", flat_cases(), 108 + 1),
+        ("HNSW", hnsw_cases(), 216 + 2),
+        ("SVS-VAMANA", vamana_cases(), 420 + 1),
+    ];
+    let mut seen = BTreeSet::new();
+    for (algorithm, cases, expected) in &lists {
+        assert_eq!(cases.len(), *expected);
+        for definition in cases {
+            let (field, rest) = definition.split_once(" VECTOR ").unwrap();
+            assert!(matches!(field, "v" | "v AS embedding"));
+            let stripped = rest.strip_suffix(" INDEXMISSING");
+            let mut words = stripped.unwrap_or(rest).split_ascii_whitespace();
+            assert_eq!(words.next(), Some(*algorithm));
+            let count = words.next().unwrap().parse::<usize>().unwrap();
+            let args: Vec<_> = words.collect();
+            assert_eq!(args.len(), count);
+            let (pairs, rest) = args.as_chunks::<2>();
+            assert!(rest.is_empty());
+            let options: BTreeMap<_, _> = pairs.iter().map(|&[k, v]| (k, v)).collect();
+            assert_eq!(options.len(), pairs.len());
+            for required in ["TYPE", "DIM", "DISTANCE_METRIC"] {
+                assert!(options.contains_key(required));
+            }
+            assert!(seen.insert((field, algorithm, stripped.is_some(), options)));
+        }
+    }
+    assert_eq!(seen.len(), 748);
+}
+
+fn flat_cases() -> Vec<String> {
     let mut cases = Vec::new();
     for kind in TYPES {
         for metric in METRICS {
@@ -76,6 +109,14 @@ async fn flat() {
     }
     distinct(&mut cases, 108);
     cases.push("v VECTOR FLAT 6 TYPE FLOAT32 DIM 1 DISTANCE_METRIC IP".into());
+    cases
+}
+
+#[tokio::test]
+async fn flat() {
+    let server = Redis::modules(&["redisearch"]).await;
+    let l = server.lane().await;
+    let cases = flat_cases();
     schemas(&l, &cases).await;
     rejection(
         &l,
@@ -86,10 +127,7 @@ async fn flat() {
     .await;
 }
 
-#[tokio::test]
-async fn hnsw() {
-    let server = Redis::modules(&["redisearch"]).await;
-    let l = server.lane().await;
+fn hnsw_cases() -> Vec<String> {
     let mut cases = Vec::new();
     for kind in TYPES {
         for metric in METRICS {
@@ -109,13 +147,18 @@ async fn hnsw() {
     distinct(&mut cases, 216);
     cases.push("v VECTOR HNSW 6 TYPE FLOAT32 DIM 2 DISTANCE_METRIC L2".into());
     cases.push("v VECTOR HNSW 12 TYPE FLOAT32 DIM 2 DISTANCE_METRIC L2 M 40 EF_CONSTRUCTION 250 EF_RUNTIME 20".into());
-    schemas(&l, &cases).await;
+    cases
 }
 
 #[tokio::test]
-async fn vamana() {
+async fn hnsw() {
     let server = Redis::modules(&["redisearch"]).await;
     let l = server.lane().await;
+    let cases = hnsw_cases();
+    schemas(&l, &cases).await;
+}
+
+fn vamana_cases() -> Vec<String> {
     let mut cases = Vec::new();
     for kind in ["FLOAT16", "FLOAT32"] {
         for metric in METRICS {
@@ -137,6 +180,14 @@ async fn vamana() {
     }
     distinct(&mut cases, 420);
     cases.push("v VECTOR SVS-VAMANA 20 TYPE FLOAT32 DIM 1024 DISTANCE_METRIC COSINE COMPRESSION LeanVec4x8 CONSTRUCTION_WINDOW_SIZE 300 GRAPH_MAX_DEGREE 128 SEARCH_WINDOW_SIZE 20 EPSILON 0.02 TRAINING_THRESHOLD 2048 REDUCE 512".into());
+    cases
+}
+
+#[tokio::test]
+async fn vamana() {
+    let server = Redis::modules(&["redisearch"]).await;
+    let l = server.lane().await;
+    let cases = vamana_cases();
     schemas(&l, &cases).await;
     for (count, parameters, detail) in [
         (

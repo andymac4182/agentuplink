@@ -45,6 +45,8 @@ for features in upstream upstream,transport; do
     wire::generated_round_trips wire::completed_error_once commands::shared_expire_and_single_error \
     group::hundred_reads
 done
+cargo test --offline --locked --manifest-path "$M/Cargo.toml" --features upstream,transport \
+  --test upstream -- --test-threads=1 --exact search::vector::distinct_schemas
 ```
 
 The full mapping audit deliberately rejects these filtered results.
@@ -314,7 +316,11 @@ the timer. A separate check keeps a handle alive through expiry.
 
 The Search vector matrix issues each distinct schema once (108 FLAT,
 216 HNSW and 420 SVS-VAMANA). Four further targeted positive examples
-and the negative cases sit outside those 744 combinations.
+and the negative cases sit outside those 744 combinations. An [offline
+guard](../tests/upstream/search/vector.rs) checks the 748 positive
+definitions passed to the live tests for duplicate options, incorrect
+argument counts and duplicate schemas regardless of option order. It
+does not establish server acceptance or measure elapsed time.
 
 ## Verify the case mapping
 
