@@ -164,8 +164,8 @@ async fn check_range(
 type Reply = oneshot::Sender<Response<Body>>;
 type Answer = JoinHandle<io::Result<Response<Body>>>;
 
-/// Only one outer WebSocket and one HTTP/2 handshake. Force a fresh HTTP/1
-/// connection per request so a pooled connection cannot mask a leaked permit.
+/// Only one outer WebSocket and one HTTP/2 handshake. Ordinary requests
+/// close their HTTP/1 socket unless a test explicitly exercises the pool.
 struct Session {
     _directory: tempfile::TempDir,
     app: Connection,
@@ -223,13 +223,27 @@ impl Session {
     /// Give the test the service's request and control of its response.
     async fn start(&mut self, request: Request<Body>) -> (Request<Incoming>, Reply, Answer) {
         let upgrade = request.method() == http::Method::CONNECT;
+        let (mut requests, answer) = self.new_socket(request, upgrade).await;
+        let (request, reply) = requests.recv().await.expect("no request at the service");
+        (request, reply, answer)
+    }
+
+    fn send(&self, request: Request<Body>) -> Answer {
         let mut app = self.app.clone();
-        let mut answer = tokio::spawn(async move { app.send(request).await });
+        tokio::spawn(async move { app.send(request).await })
+    }
+
+    async fn new_socket(
+        &mut self,
+        request: Request<Body>,
+        keep_alive: bool,
+    ) -> (mpsc::Receiver<(Request<Incoming>, Reply)>, Answer) {
+        let mut answer = self.send(request);
         let socket = tokio::select! {
             accepted = self.origin.accept() => accepted.unwrap().0,
             early = &mut answer => panic!("no service connection, status {:?}", early.unwrap().unwrap().status()),
         };
-        let (send, mut requests) = mpsc::channel(1);
+        let (send, requests) = mpsc::channel(1);
         self.serving.spawn(async move {
             let service = service_fn(move |request| {
                 let send = send.clone();
@@ -243,13 +257,12 @@ impl Session {
             });
             // A cancelled transfer can close this socket mid-body.
             let _ = http1::Builder::new()
-                .keep_alive(upgrade)
+                .keep_alive(keep_alive)
                 .serve_connection(TokioIo::new(socket), service)
                 .with_upgrades()
                 .await;
         });
-        let (request, reply) = requests.recv().await.expect("no request at the service");
-        (request, reply, answer)
+        (requests, answer)
     }
 
     async fn small(&mut self) {
@@ -259,10 +272,7 @@ impl Session {
             .unwrap();
         let (request, reply, answer) = self.start(request).await;
         assert_eq!(request.uri().path(), "/small");
-        let sent = request.into_body().collect().await.unwrap().to_bytes();
-        assert!(sent == "ping");
-        reply.send(Response::new(body("pong"))).unwrap();
-        check_reply(answer).await;
+        answer_ping(request, reply, answer).await;
     }
 
     async fn close(mut self) {
@@ -272,6 +282,13 @@ impl Session {
             done.unwrap();
         }
     }
+}
+
+async fn answer_ping(request: Request<Incoming>, reply: Reply, answer: Answer) {
+    let sent = request.into_body().collect().await.unwrap().to_bytes();
+    assert!(sent == "ping");
+    reply.send(Response::new(body("pong"))).unwrap();
+    check_reply(answer).await;
 }
 
 async fn check_reply(answer: Answer) {
@@ -382,16 +399,26 @@ async fn download(finish: Finish) {
     session.close().await;
 }
 
+fn upload_request(data: Body) -> Request<Body> {
+    Request::post(format!("https://{HOST}/upload"))
+        .header(header::CONTENT_ENCODING, "identity")
+        .header(header::CONTENT_LENGTH, LENGTH)
+        .body(data)
+        .unwrap()
+}
+
+async fn abort_upload(answer: Answer, made: &mut watch::Receiver<Progress>) {
+    answer.abort();
+    assert!(answer.await.unwrap_err().is_cancelled());
+    cancelled(made).await;
+}
+
 async fn upload(finish: Finish) {
     let mut session = finish.session().await;
     let wire = session.up.clone();
     let before = wire.borrow().bytes;
     let (data, mut made) = producer(&wire, before);
-    let request = Request::post(format!("https://{HOST}/upload"))
-        .header(header::CONTENT_ENCODING, "identity")
-        .header(header::CONTENT_LENGTH, LENGTH)
-        .body(data)
-        .unwrap();
+    let request = upload_request(data);
     let (request, reply, answer) = session.start(request).await;
     finish.paused(&mut session, &mut made, wire, before).await;
     match finish {
@@ -402,9 +429,7 @@ async fn upload(finish: Finish) {
             session.small().await;
         }
         Finish::Cancel => {
-            answer.abort();
-            assert!(answer.await.unwrap_err().is_cancelled());
-            cancelled(&mut made).await;
+            abort_upload(answer, &mut made).await;
             // Neither reading nor closing the service side may be necessary
             // for the next request to get the app's only place.
             session.small().await;
@@ -439,6 +464,62 @@ async fn cancelling_a_blocked_download_releases_the_service_slot() {
 #[tokio::test]
 async fn cancelling_a_blocked_upload_releases_the_service_slot() {
     timeout(LIMIT, upload(Finish::Cancel)).await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_a_pooled_upload_leaves_other_uploads_writable() {
+    timeout(LIMIT, async {
+        let mut session = Finish::Resume.session().await;
+        // Hold two of the three places with uploads that still need to write.
+        let mut siblings = Vec::new();
+        for _ in 0..2 {
+            let (resume, wait) = oneshot::channel();
+            let data = futures_util::stream::once(async move {
+                wait.await.map_err(io::Error::other)?;
+                Ok::<_, io::Error>(Frame::data(Bytes::from_static(b"ping")))
+            });
+            let request = Request::post(format!("https://{HOST}/sibling"))
+                .header(header::CONTENT_LENGTH, "4")
+                .body(StreamBody::new(data).boxed())
+                .unwrap();
+            siblings.push((resume, session.start(request).await));
+        }
+
+        // Complete an ordinary POST and take the next request from that
+        // very same HTTP/1 socket. No further place is available.
+        let warm = Request::post(format!("https://{HOST}/warm"))
+            .body(body("ping"))
+            .unwrap();
+        let (mut requests, warm) = session.new_socket(warm, true).await;
+        let (request, reply) = requests.recv().await.unwrap();
+        answer_ping(request, reply, warm).await;
+
+        let wire = session.up.clone();
+        let before = wire.borrow().bytes;
+        let (data, mut made) = producer(&wire, before);
+        let answer = session.send(upload_request(data));
+        let blocked = requests
+            .recv()
+            .await
+            .expect("service socket was not reused");
+        assert_eq!(blocked.0.uri().path(), "/upload");
+        Finish::Cancel
+            .paused(&mut session, &mut made, wire, before)
+            .await;
+        abort_upload(answer, &mut made).await;
+        assert!(made.borrow().upload_within_limit());
+
+        // Demand a new socket before unblocking either sibling or the reader.
+        session.small().await;
+        drop(blocked);
+        for (resume, (request, reply, answer)) in siblings {
+            resume.send(()).unwrap();
+            answer_ping(request, reply, answer).await;
+        }
+        session.close().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

@@ -1290,8 +1290,8 @@ cargo clippy --locked -p tunnel-sealed --all-targets -- -D warnings
 [The flow tests](../crates/tunnel-sealed/src/tests/flow.rs) open one sealed
 WebSocket over bounded in-memory streams. They use the real app and machine,
 TLS, HTTP/2 and a TCP service on `127.0.0.1`. A small exchange completes before
-each case. The service closes each ordinary HTTP/1 connection after its reply
-so a pooled socket cannot hide a leaked permit.
+each case. The service normally closes the HTTP/1 socket after its reply so a
+pooled socket cannot hide a leaked permit. One case explicitly tests reuse.
 
 For each direction, the generator produces 18 MiB plus 17 bytes in 32 KiB
 pieces with the offset in every word. Identity encoding keeps these bodies
@@ -1316,8 +1316,18 @@ final lead is 32 KiB. The recorded peak must still exceed the limit.
 
 On resume, compare every byte and require EOF. On cancellation, require the
 producer to drop early and another request to use the app's only service
-slot on the same sealed connection. Separate tests check the outer upgrade,
-inner HTTP compression and inner WebSocket extension and frame forwarding.
+slot on the same sealed connection. The upload reader stays stopped and
+keeps its response sender until the next request succeeds.
+
+`cancelling_a_pooled_upload_leaves_other_uploads_writable` reserves two of
+three service slots for requests whose bodies have yet to arrive. The test
+sends a small POST on the third socket, reuses it for a blocked upload and
+cancels before response headers arrive. A fresh socket must serve the next
+request before either sibling resumes. Both siblings must then deliver
+their bodies and receive their own replies.
+
+Separate tests check the outer upgrade, inner HTTP compression and inner
+WebSocket extension and frame forwarding.
 On a warm connection, a fixed POST without a Content-Length header must
 stay plain at 511 bytes and compress at 512 bytes for repetitive text. In
 both cases the service must receive the original length and bytes.

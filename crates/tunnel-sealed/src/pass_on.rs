@@ -10,7 +10,10 @@ use hyper::{
     ext::Protocol,
 };
 use hyper_util::{
-    client::legacy::{Client, connect::HttpConnector},
+    client::legacy::{
+        Client, ResponseFuture,
+        connect::{CaptureConnection, HttpConnector, capture_connection},
+    },
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use tokio::{io::AsyncWriteExt, time::timeout};
@@ -23,7 +26,7 @@ use tunnel_connector::LoopbackOrigin;
 use crate::{
     link::Io,
     packed::{self, Pack, Unpack},
-    share::{Connector, Share, is_full},
+    share::{Connector, Share, cancel_upload, is_full},
 };
 
 pub(crate) type Body = BoxBody<Bytes, Failure>;
@@ -84,6 +87,21 @@ pub(crate) struct Service {
     /// The WebSockets of this connection, which end with it.
     bridges: TaskTracker,
     ended: CancellationToken,
+}
+
+/// Keep the HTTP/1 checkout alive until cancellation has marked that
+/// connection unusable. Once headers arrive, normal response handling owns it.
+struct PendingRequest {
+    response: ResponseFuture,
+    upload: Option<CaptureConnection>,
+}
+
+impl Drop for PendingRequest {
+    fn drop(&mut self) {
+        if let Some(upload) = &self.upload {
+            cancel_upload(upload);
+        }
+    }
 }
 
 pub(crate) fn nothing() -> Body {
@@ -265,7 +283,15 @@ impl Service {
         } else {
             boxed(body)
         };
-        let mut answer = match self.client.request(Request::from_parts(head, body)).await {
+        let mut request = Request::from_parts(head, body);
+        let upload = (!request.body().is_end_stream()).then(|| capture_connection(&mut request));
+        let mut pending = PendingRequest {
+            response: self.client.request(request),
+            upload,
+        };
+        let response = (&mut pending.response).await;
+        pending.upload = None;
+        let mut answer = match response {
             Ok(answer) => answer,
             Err(error) => return failed(&error),
         };

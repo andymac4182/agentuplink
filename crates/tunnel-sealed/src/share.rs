@@ -12,10 +12,10 @@ use std::{
     time::Duration,
 };
 
-use http::Uri;
+use http::{Extensions, Uri};
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::{
-    client::legacy::connect::{Connected, Connection, HttpConnector},
+    client::legacy::connect::{CaptureConnection, Connected, Connection, HttpConnector},
     rt::TokioIo,
 };
 use tokio::{
@@ -23,6 +23,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     time::timeout,
 };
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tower_service::Service;
 
 use crate::Fingerprint;
@@ -170,8 +171,32 @@ impl Service<Uri> for Connector {
             let taken = share.take().await.ok_or(Full)?;
             std::future::poll_fn(|cx| http.poll_ready(cx)).await?;
             let io = http.call(uri).await?;
-            Ok(Held { io, _taken: taken })
+            let stop = CancellationToken::new();
+            Ok(Held {
+                io,
+                _taken: taken,
+                stopped: Box::pin(stop.clone().cancelled_owned()),
+                stop,
+            })
         })
+    }
+}
+
+/// Only this connector puts this handle in the connection metadata.
+#[derive(Clone)]
+struct StopUpload(CancellationToken);
+
+/// The HTTP/1 driver can still be flushing a request to a stopped reader
+/// after the app has cancelled it. Wake that socket even if the service
+/// never reads again. A request waiting for a slot has no socket to stop.
+pub(crate) fn cancel_upload(capture: &CaptureConnection) {
+    if let Some(connection) = capture.connection_metadata().as_ref() {
+        connection.poison();
+        let mut extras = Extensions::new();
+        connection.get_extras(&mut extras);
+        if let Some(StopUpload(stop)) = extras.get::<StopUpload>() {
+            stop.cancel();
+        }
     }
 }
 
@@ -180,11 +205,22 @@ impl Service<Uri> for Connector {
 pub(crate) struct Held {
     io: TokioIo<TcpStream>,
     _taken: [OwnedSemaphorePermit; 2],
+    stop: CancellationToken,
+    stopped: Pin<Box<WaitForCancellationFutureOwned>>,
+}
+
+impl Held {
+    fn writer(&mut self, cx: &mut Context<'_>) -> io::Result<Pin<&mut TokioIo<TcpStream>>> {
+        if self.stopped.as_mut().poll(cx).is_ready() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(Pin::new(&mut self.io))
+    }
 }
 
 impl Connection for Held {
     fn connected(&self) -> Connected {
-        self.io.connected()
+        self.io.connected().extra(StopUpload(self.stop.clone()))
     }
 }
 
@@ -204,7 +240,7 @@ impl Write for Held {
         cx: &mut Context<'_>,
         some: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, some)
+        self.writer(cx)?.poll_write(cx, some)
     }
 
     fn poll_write_vectored(
@@ -212,7 +248,7 @@ impl Write for Held {
         cx: &mut Context<'_>,
         pieces: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write_vectored(cx, pieces)
+        self.writer(cx)?.poll_write_vectored(cx, pieces)
     }
 
     fn is_write_vectored(&self) -> bool {
