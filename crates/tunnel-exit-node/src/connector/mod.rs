@@ -12,6 +12,7 @@ mod forward;
 mod handler;
 mod join;
 mod key;
+mod on_request;
 mod proxy;
 mod sealed;
 
@@ -90,6 +91,18 @@ pub struct ConnectorOptions {
     pub sealing: Option<Sealing>,
 }
 
+/// Whether an approved app can request a temporary listener by the relay.
+/// Separate from [`Direct`] so every existing socket address stays fixed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DirectRequests {
+    #[default]
+    Off,
+    On,
+    /// Restrict the paired fixture to IPv4 loopback without discovery.
+    #[cfg(feature = "test-hooks")]
+    Loopback,
+}
+
 /// What the session, the heartbeat and the streams see of each other.
 struct Shared {
     observer: Arc<dyn Observer>,
@@ -150,6 +163,25 @@ pub async fn run(
     observer: Arc<dyn Observer>,
     stop: CancellationToken,
 ) -> Result<(), String> {
+    run_with_direct_requests(options, observer, stop, DirectRequests::Off).await
+}
+
+/// Like [`run`], with an explicit choice about temporary listeners.
+///
+/// # Errors
+/// As for [`run`]. Temporary listeners require sealing and cannot be
+/// combined with a fixed listener.
+pub async fn run_with_direct_requests(
+    options: ConnectorOptions,
+    observer: Arc<dyn Observer>,
+    stop: CancellationToken,
+    requests: DirectRequests,
+) -> Result<(), String> {
+    if requests != DirectRequests::Off
+        && !matches!(&options.sealing, Some(Sealing { direct: None, .. }))
+    {
+        return Err("direct requests need sealing without a fixed listener".into());
+    }
     observer.event(&Event::Started {
         protocol: PROTOCOL,
         version: env!("CARGO_PKG_VERSION"),
@@ -184,7 +216,7 @@ pub async fn run(
     let serve = serve(&options, &shared, &stop);
     let direct = async {
         match &shared.sealed {
-            Some(sealed) => sealed.serve_directly(&*shared.observer).await,
+            Some(sealed) => sealed.serve_directly(&*shared.observer, requests).await,
             None => std::future::pending().await,
         }
     };
@@ -213,7 +245,7 @@ pub async fn run_directly(
     let sealed = sealed::Sealed::open(sealing, state_dir, observer.clone()).await?;
     tokio::select! {
         () = stop.cancelled() => Ok(()),
-        () = sealed.serve_directly(&*observer) => Ok(()),
+        () = sealed.serve_directly(&*observer, DirectRequests::Off) => Ok(()),
     }
 }
 

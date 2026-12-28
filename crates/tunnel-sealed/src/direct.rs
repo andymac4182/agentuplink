@@ -4,7 +4,11 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::Arc,
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -49,6 +53,94 @@ const PAST_TOGETHER: u32 = 4;
 #[derive(Debug)]
 pub struct Place {
     _held: OwnedSemaphorePermit,
+    port: Option<Arc<DirectActivity>>,
+}
+
+/// Activity on one temporary listener. An entire visit can fall between
+/// two of the listener owner's checks.
+#[derive(Debug, Default)]
+pub struct DirectActivity {
+    // A hold spans the welcome write and the entire visit. Idle expiry
+    // can take the gate only with no holds and no unobserved departure.
+    gate: AtomicUsize,
+    connected: AtomicUsize,
+}
+
+impl DirectActivity {
+    const CLOSED: usize = 1;
+    const DEPARTED: usize = 2;
+    const HOLD: usize = 4;
+
+    /// Called by the listener owner. Pending handshakes never count.
+    #[must_use]
+    pub fn used_since_last_check(&self) -> bool {
+        self.connected.load(Ordering::Acquire) != 0
+            || self.gate.fetch_and(!Self::DEPARTED, Ordering::AcqRel) & Self::DEPARTED != 0
+    }
+
+    /// At the idle deadline, race a welcome for the same gate. If a visit
+    /// came and went since the check, the owner must observe it first.
+    #[must_use]
+    pub fn close_if_idle(&self) -> bool {
+        self.gate
+            .compare_exchange(0, Self::CLOSED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Address loss, sleep and shutdown override even an active visit.
+    pub fn close(&self) {
+        self.gate.fetch_or(Self::CLOSED, Ordering::AcqRel);
+    }
+}
+
+impl Place {
+    /// Attribute an admitted connection to the listener that accepted it.
+    pub fn track(&mut self, port: &Arc<DirectActivity>) {
+        self.port = Some(port.clone());
+    }
+
+    /// Called with the app's inside permits, before the first welcome byte.
+    pub(crate) fn reserve(&self) -> io::Result<Option<Visit>> {
+        let Some(port) = &self.port else {
+            return Ok(None);
+        };
+        port.gate
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |gate| {
+                (gate & DirectActivity::CLOSED == 0).then_some(gate + DirectActivity::HOLD)
+            })
+            .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+        Ok(Some(Visit {
+            port: port.clone(),
+            admitted: false,
+        }))
+    }
+}
+
+pub(crate) struct Visit {
+    port: Arc<DirectActivity>,
+    admitted: bool,
+}
+
+impl Visit {
+    pub(crate) fn admit(&mut self) {
+        self.port.connected.fetch_add(1, Ordering::Release);
+        self.admitted = true;
+    }
+}
+
+impl Drop for Visit {
+    fn drop(&mut self) {
+        if self.admitted {
+            self.port
+                .gate
+                .fetch_or(DirectActivity::DEPARTED, Ordering::Release);
+            self.port.connected.fetch_sub(1, Ordering::Release);
+        }
+        // A failed or cancelled welcome releases only its hold.
+        self.port
+            .gate
+            .fetch_sub(DirectActivity::HOLD, Ordering::Release);
+    }
 }
 
 #[derive(Debug)]
@@ -89,6 +181,10 @@ pub(crate) struct Handshake {
     _of_one: OwnedSemaphorePermit,
     _of_all: OwnedSemaphorePermit,
 }
+
+/// A direct connection reserves its app's place and a machine-wide place
+/// before the machine promises it can serve requests.
+pub(crate) type Inside = [OwnedSemaphorePermit; 2];
 
 /// So many a time, and some at once after a quiet while.
 #[derive(Clone, Debug)]
@@ -169,7 +265,10 @@ impl Bounds {
     /// Waits for as long as all are taken.
     pub(crate) async fn place(&self) -> Place {
         match self.arriving.clone().acquire_owned().await {
-            Ok(permit) => Place { _held: permit },
+            Ok(permit) => Place {
+                _held: permit,
+                port: None,
+            },
             // Nobody closes it.
             Err(_) => std::future::pending().await,
         }
@@ -177,10 +276,14 @@ impl Bounds {
 
     /// `None` when `app` has all that it may have, or all are taken.  Such an
     /// app goes by the relay.
-    pub(crate) fn inside(&self, app: Fingerprint) -> Option<[OwnedSemaphorePermit; 2]> {
+    pub(crate) fn inside(&self, app: Fingerprint) -> Option<Inside> {
         let of_one = self.inside_of_one.of(app).try_acquire_owned().ok()?;
         let of_all = self.inside.clone().try_acquire_owned().ok()?;
         Some([of_one, of_all])
+    }
+
+    pub(crate) fn count_inside(&self) -> usize {
+        INSIDE.saturating_sub(self.inside.available_permits())
     }
 
     /// Whether nobody came with this before.  `first` is how the TLS of `id`
@@ -230,6 +333,37 @@ impl Bounds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_admitted_visits_count_even_if_they_end_between_checks() {
+        let bounds = Bounds::new();
+        let port = Arc::new(DirectActivity::default());
+        let arriving = async || {
+            let mut place = bounds.place().await;
+            place.track(&port);
+            place
+        };
+        drop(arriving().await);
+        assert!(!port.used_since_last_check());
+        let admitted = async || {
+            let mut visit = arriving().await.reserve().unwrap().unwrap();
+            visit.admit();
+            visit
+        };
+        drop(admitted().await);
+        assert!(!port.close_if_idle());
+        assert!(port.used_since_last_check());
+        assert!(!port.used_since_last_check());
+        let (first, second) = (admitted().await, admitted().await);
+        drop(first);
+        assert!(port.used_since_last_check());
+        assert!(port.used_since_last_check());
+        drop(second);
+        assert!(port.used_since_last_check());
+        assert!(!port.used_since_last_check());
+        assert!(port.close_if_idle());
+        assert!(arriving().await.reserve().is_err());
+    }
 
     #[test]
     fn some_come_at_once_and_the_rest_one_after_another() {

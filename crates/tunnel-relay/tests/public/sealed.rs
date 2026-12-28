@@ -441,3 +441,204 @@ async fn a_sealed_connection_goes_on_while_the_path_changes() {
     host.stop();
     deployment.stop().await;
 }
+
+/// Pair two client controls and one caller-selected candidate with the connector.
+/// Kept out of the ordinary public suite, which does not require Node or a fork.
+#[cfg(feature = "sealed-client-test")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the local sealed clients and disposable loopback Redis (docs/testing.md)"]
+async fn paired_sealed_client() {
+    use std::{net::SocketAddr, process::Stdio};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        process::{Child, Command},
+        time::timeout,
+    };
+    use tunnel_exit_node::connector::DirectRequests;
+
+    const DEADLINE: Duration = Duration::from_secs(25);
+
+    let clients = std::env::var_os("T3_SEALED_CLIENTS").expect("prepared clients");
+    let redis = std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("disposable Redis");
+    assert!(
+        redis
+            .strip_prefix("redis://")
+            .and_then(|s| s.parse::<SocketAddr>().ok())
+            .is_some_and(|at| at.ip().is_loopback())
+    );
+
+    let deployment = Deployment::start().await;
+    let home = deployment.tenant("home");
+    let host = Host::start(&home.relay_url).await;
+    let (token, _) = join(&home, &host, ("app", "service", None), ("ann", "yes"))
+        .await
+        .expect("an address");
+    let store = Store::in_state(&deployment.directory.join("machine"));
+    let client = async |variant: &str, mode: &str, flag: Option<&str>, prior_port: u16| {
+        let invite = store.invite(INVITE_LASTS).unwrap().unwrap();
+        assert!(invite.direct.is_empty());
+        let mut command = Command::new("node");
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("NODE_EXTRA_CA_CERTS", deployment.directory.join("ca.pem"));
+        // No parent environment or connector setting may opt in a client.
+        if let Some(value) = flag {
+            command.env("T3CODE_SEALED_DIRECT_ON_REQUEST", value);
+        }
+        let mut child = command
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../scripts/t3-connect/sealed-client.mjs"
+            ))
+            .arg(&clients)
+            .arg(variant)
+            .arg(mode)
+            .arg(deployment.address.port().to_string())
+            .arg(prior_port.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start the TypeScript client");
+        // Never put an invitation in argv, the environment or diagnostics.
+        let input = child.stdin.as_mut().unwrap();
+        input.write_all(invite.encode().as_bytes()).await.unwrap();
+        input.write_all(b"\n").await.unwrap();
+        child
+    };
+    let finish = async |child: Child| {
+        let output = timeout(DEADLINE, child.wait_with_output())
+            .await
+            .expect("client deadline")
+            .expect("client exited");
+        assert!(output.status.success(), "paired client failed");
+        std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .trim()
+            .parse::<u16>()
+            .expect("port or zero")
+    };
+
+    // Wait for the bytes of this upload, even if the headers arrived first.
+    // Detach stdin before wait() can close it when the other branch wins.
+    let uploading = async |child: &mut Child, id: &str| {
+        let mut input = child.stdin.take().unwrap();
+        let mut hooks = host.hooks.subscribe();
+        let prefix = format!("{id} prefix");
+        let started = async {
+            tokio::select! {
+                _ = child.wait() => panic!("client exited before {id}"),
+                seen = hooks.wait_for(|seen| seen.contains(&prefix)) => {
+                    seen.unwrap();
+                }
+            }
+            input.write_all(b"upload-started\n").await.unwrap();
+        };
+        timeout(DEADLINE, started).await.expect("upload deadline");
+        input
+    };
+    let start = |requests| {
+        deployment.connect_with_direct_requests(
+            &token,
+            "machine",
+            Some(sealing(&host, false)),
+            requests,
+        )
+    };
+    for variant in ["control", "candidate"] {
+        let running = start(DirectRequests::Loopback);
+        running.ready().await;
+        assert_eq!(
+            is_proxied(&deployment).await,
+            !crate::support::by_byte_streams()
+        );
+        let enabled = (variant == "candidate").then_some("1");
+        if variant == "control" {
+            let previous = client("previous", "relay", None, 0).await;
+            assert_eq!(finish(previous).await, 0);
+        } else {
+            for (mode, flag) in [("unset", None), ("zero", Some("0"))] {
+                let opted_out = client(variant, mode, flag, 0).await;
+                assert_eq!(finish(opted_out).await, 0);
+            }
+        }
+
+        // Drop both direct carriers only after the origin has the POST.
+        let mut loss = client(variant, "ask", enabled, 0).await;
+        drop(uploading(&mut loss, &format!("{variant}-loss")).await);
+        let port = finish(loss).await;
+        assert_ne!(port, 0);
+
+        // Separately, let the network watcher promote new traffic while
+        // the first upload and WebSocket continue using their relay lanes.
+        let mut watcher = client(variant, "watch", enabled, port).await;
+        let mut input = uploading(&mut watcher, &format!("{variant}-watch")).await;
+        let mut ready = [0; b"restart\n".len()];
+        let output = watcher.stdout.as_mut().unwrap();
+        timeout(DEADLINE, output.read_exact(&mut ready))
+            .await
+            .expect("watcher deadline")
+            .expect("watcher exited before restart");
+        assert!(&ready == b"restart\n", "expected restart signal");
+        assert!(
+            store
+                .invite(INVITE_LASTS)
+                .unwrap()
+                .unwrap()
+                .direct
+                .is_empty()
+        );
+        running.stop().await;
+        let refused = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect_err("the temporary listener must close before restart");
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+
+        // Keep the watcher key across restart, without another invitation.
+        let running = start(DirectRequests::Off);
+        running.ready().await;
+        input.write_all(b"restarted\n").await.unwrap();
+        drop(input);
+        assert_eq!(finish(watcher).await, 0);
+        if variant == "candidate" {
+            let disabled = client(variant, "disabled", None, port).await;
+            assert_eq!(finish(disabled).await, 0);
+        }
+        running.stop().await;
+    }
+    let off = deployment.connect_sealed(&token, "unsealed", None);
+    off.ready().await;
+    assert_eq!(plainly(&deployment).await.status, StatusCode::OK);
+    assert!(!deployment.directory.join("unsealed/sealed").exists());
+    off.stop().await;
+    // Count at the origin after all clients and connectors have stopped.
+    // An earlier start or a second delivery cannot satisfy another case.
+    {
+        let mut hooks = host.hooks.subscribe();
+        let events = timeout(DEADLINE, hooks.wait_for(|seen| seen.len() >= 12))
+            .await
+            .expect("upload outcomes")
+            .unwrap();
+        assert_eq!(events.len(), 12);
+        for variant in ["control", "candidate"] {
+            for (case, outcome) in [("loss", "broke off"), ("watch", "whole 11")] {
+                let id = format!("{variant}-{case} ");
+                let observed: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| event.strip_prefix(id.as_str()))
+                    .collect();
+                assert_eq!(observed, ["began", "prefix", outcome], "{variant} {case}");
+            }
+            eprintln!("{variant} origin: interrupted once, completed once, no replay");
+        }
+    }
+    let route = if crate::support::by_byte_streams() {
+        "streams"
+    } else {
+        "proxy"
+    };
+    eprintln!("paired {route}: 10 client cases and 1 plain control passed");
+    host.stop();
+    deployment.stop().await;
+}

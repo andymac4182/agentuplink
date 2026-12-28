@@ -32,6 +32,7 @@ use crate::{
 };
 
 mod crowd;
+mod flow;
 mod review;
 mod share;
 mod smaller;
@@ -40,6 +41,16 @@ mod storm;
 const HOST: &str = "app--home.example.test";
 const SECRET: &str = "the-secret-of-this-test";
 const HOUR: Duration = Duration::from_secs(3600);
+
+#[test]
+fn the_app_sends_interface_hints_only_on_request_and_within_the_limit() {
+    let key = AppKey::generate().unwrap();
+    let plain = key.hello(&[0; 32], None, None).unwrap();
+    assert!(serde_json::to_value(plain).unwrap().get("here").is_none());
+    let addresses = [std::net::IpAddr::from([127, 0, 0, 1]); crate::MOST_HERE + 1];
+    let ask = key.hello(&[0; 32], None, Some(&addresses)).unwrap();
+    assert_eq!(ask.here.unwrap().len(), crate::MOST_HERE);
+}
 
 /// A service that says what it got, echoes WebSockets and counts both.
 #[derive(Clone, Default)]
@@ -375,6 +386,49 @@ async fn an_approved_app_reaches_the_service_and_who_carries_it_reads_nothing() 
 }
 
 #[tokio::test]
+async fn no_direct_welcome_without_a_place_and_the_relay_keeps_working() {
+    let home = Home::new().await;
+    let (key, mut relay, _serving) = home.entered().await;
+    ask(&mut relay, "before").await.unwrap();
+    let direct = async || {
+        let (app, machine) = duplex(1 << 16);
+        let place = home.machine.place().await;
+        let serving = home.machine.serve_directly(place, machine, HOST.to_owned());
+        let ended = tokio::spawn(serving);
+        let opened = open(app, home.machine.fingerprint(), &key, None).await;
+        (opened, ended)
+    };
+
+    let mut held = Vec::new();
+    for _ in 0..crate::direct::INSIDE_OF_ONE {
+        let (opened, ended) = direct().await;
+        let mut app = opened.unwrap();
+        ask(&mut app, "direct").await.unwrap();
+        assert!(app.direct().is_some());
+        held.push((app, ended));
+    }
+    assert_eq!(home.machine.inside_directly(), held.len());
+    let (another, ended) = direct().await;
+    if let Ok(mut another) = another {
+        assert!(ask(&mut another, "unavailable").await.is_err());
+        assert!(another.direct().is_none(), "got a welcome without a place");
+    }
+    assert!(matches!(ended.await.unwrap(), Ended::Crowded));
+    assert!(ask(&mut relay, "after").await.unwrap().ends_with("after"));
+    assert_eq!(home.requests(), held.len() + 2);
+
+    let (leaving, ended) = held.pop().unwrap();
+    drop(leaving);
+    let finished = tokio::time::timeout(Duration::from_secs(3), ended)
+        .await
+        .unwrap();
+    assert!(matches!(finished.unwrap(), Ended::Closed));
+    let mut again = direct().await.0.unwrap();
+    ask(&mut again, "returned").await.unwrap();
+    assert_eq!(home.machine.inside_directly(), held.len() + 1);
+}
+
+#[tokio::test]
 async fn cancelling_connect_releases_a_silent_websocket_carrier() {
     let home = Home::new().await;
     let key = AppKey::generate().unwrap();
@@ -648,7 +702,7 @@ async fn a_proof_for_one_connection_is_worth_nothing_on_another() {
         link::stream(socket),
         home.machine.fingerprint(),
         None,
-        |_| key.hello(&[7; 32], None),
+        |_| key.hello(&[7; 32], None, None),
     );
     let mut http = foreign.await.unwrap();
     assert!(ask(&mut http, "").await.is_err());

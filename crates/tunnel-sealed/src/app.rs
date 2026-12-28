@@ -3,6 +3,7 @@
 
 use std::{
     io,
+    net::IpAddr,
     pin::Pin,
     sync::{Arc, OnceLock, Weak},
     task::{Context, Poll, ready},
@@ -18,7 +19,7 @@ use bytes::Bytes;
 use futures_util::task::AtomicWaker;
 use http::{Request, Response};
 use http_body_util::{BodyExt, combinators::BoxBody};
-use hyper::{body::Body as _, client::conn::http2::SendRequest};
+use hyper::{body::Body as _, client::conn::http2::SendRequest, rt::Executor};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::{
     DigitallySignedStruct, SignatureScheme,
@@ -38,11 +39,11 @@ use zeroize::Zeroizing;
 
 use crate::{
     ALPN, Answer, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, Invite, LARGE_FRAME, MAX_FRAME,
-    PATH, Refusal,
+    MOST_HERE, PATH, Refusal,
     link::{self, Io},
     packed::{self, Pack, Unpack},
     pass::{PASS, PassKey},
-    provider, to_sign, write_frame,
+    provider, to_sign, upload, write_frame,
 };
 
 pub type Body = BoxBody<Bytes, io::Error>;
@@ -108,6 +109,7 @@ impl AppKey {
         &self,
         exported: &[u8; 32],
         invite: Option<(&Invite, &str)>,
+        here: Option<&[IpAddr]>,
     ) -> io::Result<Hello> {
         let signature = self
             .0
@@ -119,6 +121,12 @@ impl AppKey {
             invite: invite.map(|(invite, _)| invite.secret()),
             name: invite.map(|(_, name)| name.to_owned()),
             zstd: true,
+            here: here.map(|here| {
+                here.iter()
+                    .take(MOST_HERE)
+                    .map(ToString::to_string)
+                    .collect()
+            }),
         })
     }
 }
@@ -195,18 +203,19 @@ enum Progress {
 #[derive(Clone)]
 struct OpeningExecutor(Weak<AtomicWaker>);
 
-impl<F> hyper::rt::Executor<F> for OpeningExecutor
+impl<F> Executor<F> for OpeningExecutor
 where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
+    F: Future<Output = ()> + Send + 'static,
 {
     fn execute(&self, task: F) {
         if self.0.strong_count() == 0 {
-            tokio::spawn(task);
+            upload::AppExecutor.execute(task);
             return;
         }
+        // An upload can start before the welcome and SETTINGS arrive.
+        // Keep its cancellation scope on both sides of this transition.
         let observer = self.0.clone();
-        tokio::spawn(async move {
+        upload::AppExecutor.execute(async move {
             let mut task = std::pin::pin!(task);
             std::future::poll_fn(|cx| {
                 let result = task.as_mut().poll(cx);
@@ -281,6 +290,16 @@ impl Connection {
         }
     }
 
+    /// Whether [`Connection::direct`] is only for now: the machine opened that
+    /// for this app and closes it again.
+    #[must_use]
+    pub fn direct_is_passing(&self) -> bool {
+        matches!(
+            self.answered.get(),
+            Some(Answer::Welcome { passing: true, .. })
+        )
+    }
+
     /// Send a request once there is room for it.  Its body is packed if the
     /// machine has said that it can unpack it and that is worth it, and the
     /// answer is as the service gave it.
@@ -296,22 +315,24 @@ impl Connection {
             Some(Answer::Welcome { zstd: true, .. })
         );
         let (mut head, mut body) = request.into_parts();
-        if unpacks
-            && head.method != http::Method::CONNECT
-            && !body.is_end_stream()
-            && packed::packs_request(head.uri.path(), &head.headers)
-        {
-            // Said now, because it would be gone after.
-            if let Some(length) = body.size_hint().exact() {
-                head.headers
-                    .insert(http::header::CONTENT_LENGTH, length.into());
+        if unpacks && head.method != http::Method::CONNECT && !body.is_end_stream() {
+            // Hyper has not yet supplied Content-Length for a fixed body.
+            let exact = body.size_hint().exact();
+            if packed::packs_request(head.uri.path(), &head.headers, exact) {
+                // Preserve the original length before packing hides it.
+                if let Some(length) = exact {
+                    head.headers
+                        .insert(http::header::CONTENT_LENGTH, length.into());
+                }
+                packed::mark(&mut head.headers);
+                body = Pack::new(body)?.map_err(io::Error::other).boxed();
             }
-            packed::mark(&mut head.headers);
-            body = Pack::new(body)?.map_err(io::Error::other).boxed();
         }
         self.http.ready().await.map_err(io::Error::other)?;
+        let (body, guard) = upload::from_app(body);
         let answer = self.http.send_request(Request::from_parts(head, body));
         let (mut head, body) = answer.await.map_err(io::Error::other)?.into_parts();
+        let body = upload::Reply::new(body, guard);
         let body = if packed::unmark(&mut head.headers)? {
             Unpack::new(body)?.map_err(io::Error::other).boxed()
         } else {
@@ -338,7 +359,7 @@ pub async fn connect<S: Io + 'static>(
     server_name: Option<&str>,
 ) -> io::Result<Connection> {
     connect_with(io, machine, server_name, |exported| {
-        key.hello(exported, invite)
+        key.hello(exported, invite, None)
     })
     .await
 }
@@ -361,6 +382,35 @@ pub async fn connect_websocket<S: Io + 'static>(
     key: &AppKey,
     invite: Option<(&Invite, &str)>,
     ticket: Option<&str>,
+) -> io::Result<Connection> {
+    open_websocket(io, hostname, machine, key, invite, ticket, None).await
+}
+
+/// The same, by the relay, for an app that the machine knows and that would
+/// like to come to the machine itself.  Its computer has the addresses `here`,
+/// of which the machine hears the first 32.  [`Connection::direct`] says where it can
+/// come, once there was an answer.
+///
+/// # Errors
+/// As [`connect_websocket`].
+pub async fn connect_and_ask<S: Io + 'static>(
+    io: S,
+    hostname: &str,
+    machine: Fingerprint,
+    key: &AppKey,
+    here: &[IpAddr],
+) -> io::Result<Connection> {
+    open_websocket(io, hostname, machine, key, None, None, Some(here)).await
+}
+
+async fn open_websocket<S: Io + 'static>(
+    io: S,
+    hostname: &str,
+    machine: Fingerprint,
+    key: &AppKey,
+    invite: Option<(&Invite, &str)>,
+    ticket: Option<&str>,
+    here: Option<&[IpAddr]>,
 ) -> io::Result<Connection> {
     let mut request = format!("wss://{hostname}{PATH}")
         .into_client_request()
@@ -415,7 +465,9 @@ pub async fn connect_websocket<S: Io + 'static>(
         });
         Ok(())
     };
-    let connecting = connect(near, machine, key, invite, None);
+    let connecting = connect_with(near, machine, None, |exported| {
+        key.hello(exported, invite, here)
+    });
     let (connection, ()) = tokio::try_join!(connecting, carried)?;
     Ok(connection)
 }

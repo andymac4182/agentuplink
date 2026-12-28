@@ -28,6 +28,7 @@ mod private;
 mod room;
 mod share;
 mod store;
+mod upload;
 
 use std::fmt;
 
@@ -35,9 +36,9 @@ use aws_lc_rs::digest::{SHA256, digest};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub use direct::Place;
+pub use direct::{DirectActivity, Place};
 pub use invite::{Invite, InviteError, is_direct};
-pub use machine::{Ended, Machine};
+pub use machine::{Asked, Ended, Machine, PortRequest};
 pub use store::{Approved, Store};
 
 /// Where a machine takes these connections.
@@ -47,6 +48,8 @@ const ALPN: &[u8] = b"agentuplink-sealed/0";
 const EXPORTER: &[u8] = b"EXPORTER-agentuplink-sealed-app-0";
 /// The largest [`Hello`] or [`Answer`].
 const MAX_FRAME: u16 = 4096;
+/// How many interface addresses an app sends or a machine considers.
+const MOST_HERE: usize = 32;
 /// What each end takes as one HTTP/2 frame: with its head, four whole TLS
 /// records.  HTTP/2 begins with 16 KiB, which is one and a bit.
 const LARGE_FRAME: u32 = 4 * 16_384 - 9;
@@ -101,6 +104,10 @@ struct Hello {
     /// The app can unpack bodies ([`packed`]).
     #[serde(default)]
     zstd: bool,
+    /// The app would like to come to the machine itself, and has these
+    /// addresses.  One that cannot be read is no reason to refuse it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    here: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -117,6 +124,10 @@ enum Answer {
         /// Where the machine itself takes connections now ([`Invite::direct`]).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         direct: Vec<String>,
+        /// These were opened because this app asked, and close again.  It is
+        /// to use them now and never keep them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        passing: bool,
     },
     Refused {
         why: Refusal,

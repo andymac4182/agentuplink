@@ -1,6 +1,6 @@
 //! The machine's end.
 
-use std::{io, sync::Arc, time::Duration};
+use std::{io, net::IpAddr, sync::Arc, time::Duration};
 
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -10,9 +10,9 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rcgen::PublicKeyData;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::watch,
-    time::timeout,
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{mpsc, oneshot, watch},
+    time::{Instant, timeout},
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_tungstenite::{
@@ -22,9 +22,9 @@ use tokio_tungstenite::{
 use tunnel_connector::{Door, LoopbackOrigin};
 
 use crate::{
-    ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, LARGE_FRAME, PATH,
-    Refusal, Store, ask,
-    direct::{Bounds, Handshake, Place},
+    ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, LARGE_FRAME,
+    MOST_HERE, PATH, Refusal, Store, ask,
+    direct::{Bounds, Handshake, Inside, Place, Visit},
     invite::MOST_DIRECT,
     link::{self, Io},
     pass::{Expected, PASS, PassKey, whose},
@@ -42,6 +42,8 @@ pub(crate) const ASK: Duration = Duration::from_secs(5);
 const STEP: Duration = Duration::from_secs(15);
 /// The same with no relay between, where it holds one of a few turns.
 const STEP_DIRECTLY: Duration = Duration::from_secs(5);
+/// Allow the direct peer to finish its WebSocket close after HTTP/2 ends.
+const CLOSE_DIRECTLY: Duration = Duration::from_millis(500);
 /// For an app to read why it was refused.
 const LEAVE: Duration = Duration::from_secs(5);
 /// How soon a removed app is out.
@@ -57,14 +59,111 @@ const STREAMS: u32 = 256;
 /// finds no place at the relay.
 const TICKETS: usize = 8;
 
+/// Dropping direct TCP with the app's last writes unread can reset it
+/// before the app sees HTTP/2 close. After TLS shutdown, wait for the
+/// WebSocket close underneath it. Deliver no more bytes to the service.
+async fn close_directly(mut tls: TlsStream<impl Io>) {
+    let close = async {
+        let _ = tls.shutdown().await;
+        let mut remaining = tls.get_mut().0.take(64 * 1024);
+        let _ = tokio::io::copy(&mut remaining, &mut tokio::io::sink()).await;
+    };
+    let _ = timeout(CLOSE_DIRECTLY, close).await;
+}
+
 /// How an app's TLS begins, from the header of its request.
 fn read_first(header: &HeaderValue) -> Option<Vec<u8>> {
     let first = URL_SAFE_NO_PAD.decode(header).ok()?;
     (first.first() == Some(&0x16)).then_some(first)
 }
 
+/// An app that is in by the relay would like to come to the machine itself.
+#[derive(Debug)]
+pub struct Asked {
+    /// The addresses that its computer has.
+    pub here: Vec<IpAddr>,
+    /// Where it can come, as an address with a port each.
+    pub answer: oneshot::Sender<Vec<String>>,
+}
+
+/// The connector's temporary listener owner needs the outcome of the
+/// welcome, in addition to the address request. No part of this receipt
+/// is sent to the app.
+#[derive(Debug)]
+pub struct PortRequest {
+    pub asked: Asked,
+    /// Time sampled after the local welcome flush. Closure without a
+    /// timestamp cancels the offer.
+    pub flushed: oneshot::Receiver<Instant>,
+    /// Bound the provisional socket even if the writer stops being polled.
+    pub deadline: Instant,
+}
+
+#[derive(Clone)]
+enum Opener {
+    Addresses(mpsc::Sender<Asked>),
+    Ports(mpsc::Sender<PortRequest>),
+}
+
+#[derive(Default)]
+struct Offer {
+    direct: Vec<String>,
+    passing: bool,
+    receipt: Option<oneshot::Sender<Instant>>,
+}
+
+impl Offer {
+    fn welcome(self, tickets: Vec<String>) -> (Answer, Option<oneshot::Sender<Instant>>) {
+        let answer = Answer::Welcome {
+            zstd: true,
+            tickets,
+            passing: self.passing,
+            direct: self.direct,
+        };
+        (answer, self.receipt)
+    }
+}
+
+/// Those that wait at once.
+const ASKED: usize = 16;
+/// For a port to open.
+const OPENS: Duration = Duration::from_millis(500);
+
 /// What a connection that came directly holds until its app is in.
 type Turn = (Place, Option<Handshake>);
+
+struct Admission {
+    app: Fingerprint,
+    unpacks: bool,
+    _visit: Option<Visit>,
+    direct: Option<Inside>,
+}
+
+/// Reserve a temporary listener before publishing a welcome. A stalled
+/// write holds it for at most one step and earns no idle time on failure.
+async fn send_answer(
+    io: &mut (impl AsyncWrite + Unpin),
+    answer: &Answer,
+    step: Duration,
+    place: Option<&Place>,
+    receipt: Option<oneshot::Sender<Instant>>,
+) -> io::Result<Option<Visit>> {
+    let mut visit = match (answer, place) {
+        (Answer::Welcome { .. }, Some(place)) => place.reserve()?,
+        _ => None,
+    };
+    timeout(step, write_frame(io, answer)).await??;
+    // No await here, but the writer can be preempted between sampling
+    // the clock and publishing. Only the send makes the sample visible
+    // to the listener owner. A failed write drops the sender instead.
+    if let Some(receipt) = receipt {
+        let _ = receipt.send(Instant::now());
+    }
+    if let Some(visit) = &mut visit {
+        visit.admit();
+    }
+    Ok(visit)
+}
 
 /// How a connection ended.
 #[derive(Debug)]
@@ -93,6 +192,8 @@ pub struct Machine {
     pub(crate) before_settings: Option<Arc<tokio::sync::Notify>>,
     pub(crate) room: Room,
     direct: watch::Sender<Vec<String>>,
+    /// Who opens a port when an app asks for it.
+    opener: watch::Sender<Option<Opener>>,
     expected: Expected,
     bounds: Bounds,
     shares: Shares,
@@ -151,6 +252,7 @@ impl Machine {
             before_settings: None,
             room: Room::default(),
             direct: watch::Sender::default(),
+            opener: watch::Sender::default(),
             expected: Expected::new(),
             bounds: Bounds::new(),
             shares: Shares::new(FEW_FILES),
@@ -258,6 +360,76 @@ impl Machine {
             }
             Ok(Err(error)) => Ended::Failed(io::Error::other(error)),
             Err(_) => Ended::Failed(io::ErrorKind::TimedOut.into()),
+        }
+    }
+
+    /// From now on, what apps ask that are in by the relay and would like to
+    /// come to this machine itself.  Nobody else hears of the answers.
+    pub fn asked(&self) -> mpsc::Receiver<Asked> {
+        let (opener, asked) = mpsc::channel(ASKED);
+        self.opener.send_replace(Some(Opener::Addresses(opener)));
+        asked
+    }
+
+    /// Like [`Self::asked`], with a receipt for each local welcome flush.
+    /// A temporary port must stay provisional until it has this receipt.
+    pub fn requested_ports(&self) -> mpsc::Receiver<PortRequest> {
+        let (opener, asked) = mpsc::channel(ASKED);
+        self.opener.send_replace(Some(Opener::Ports(opener)));
+        asked
+    }
+
+    /// How many connections of apps came to this machine itself and are open.
+    #[must_use]
+    pub fn inside_directly(&self) -> usize {
+        self.bounds.count_inside()
+    }
+
+    /// Where an app at `here` can come now, and whether only now.
+    async fn direct_for(&self, here: Option<Vec<String>>) -> Offer {
+        let kept = self.direct.borrow().clone();
+        let opener = self.opener.borrow().clone();
+        let (true, Some(here), Some(opener)) = (kept.is_empty(), here, opener) else {
+            return Offer {
+                direct: kept,
+                ..Offer::default()
+            };
+        };
+        let here = here.iter().take(MOST_HERE);
+        let here: Vec<IpAddr> = here.filter_map(|ip| ip.parse().ok()).collect();
+        if here.is_empty() {
+            return Offer::default();
+        }
+        let (answer, answered) = oneshot::channel();
+        // The app waits for its welcome meanwhile, and does well without.
+        let asked = Asked { here, answer };
+        let receipt = match opener {
+            Opener::Addresses(sender) => {
+                if sender.try_send(asked).is_err() {
+                    return Offer::default();
+                }
+                None
+            }
+            Opener::Ports(sender) => {
+                let (receipt, flushed) = oneshot::channel();
+                let request = PortRequest {
+                    asked,
+                    flushed,
+                    deadline: Instant::now() + OPENS + STEP,
+                };
+                if sender.try_send(request).is_err() {
+                    return Offer::default();
+                }
+                Some(receipt)
+            }
+        };
+        match timeout(OPENS, answered).await {
+            Ok(Ok(direct)) if !direct.is_empty() => Offer {
+                direct,
+                passing: true,
+                receipt,
+            },
+            _ => Offer::default(),
         }
     }
 
@@ -387,22 +559,20 @@ impl Machine {
         };
         let let_in = tokio::select! {
             () = guest.has_to_leave() => return Ended::Crowded,
-            let_in = self.let_in(io, step) => let_in,
+            let_in = self.let_in(io, step, direct.as_ref().map(|(place, _)| place)) => let_in,
         };
-        let (tls, app, unpacks) = match let_in {
+        let (mut tls, admitted) = match let_in {
             Ok(found) => found,
             Err(ended) => return ended,
         };
+        let app = admitted.app;
         guest.is(app);
-        // It gives back what it had to arrive with, and is counted here.
-        let inside = direct.map(|_| self.bounds.inside(app));
-        if matches!(inside, Some(None)) {
-            return Ended::Crowded;
-        }
+        // Admission now holds the visit and the inside permits.
+        drop(direct);
         let Ok(host) = HeaderValue::try_from(hostname) else {
             return Ended::Failed(io::ErrorKind::InvalidInput.into());
         };
-        let service = Service::new(self.origin, host, unpacks, self.shares.of(app));
+        let service = Service::new(self.origin, host, admitted.unpacks, self.shares.of(app));
         let _guard = service.guard();
         let mut http = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
         http.timer(TokioTimer::new())
@@ -419,7 +589,7 @@ impl Machine {
             resume.notified().await;
         }
         let connection = http.serve_connection(
-            TokioIo::new(tls),
+            TokioIo::new(&mut tls),
             service_fn(|request| {
                 let service = service.clone();
                 async move { Ok::<_, std::convert::Infallible>(service.pass_on(request).await) }
@@ -430,7 +600,13 @@ impl Machine {
             () = self.until_removed(app) => Ended::Removed(app),
             () = guest.has_to_leave() => Ended::Crowded,
         };
-        service.end().await;
+        if admitted.direct.is_some() && matches!(ended, Ended::Closed) {
+            // Keep the admission permits while the two ends close.
+            tokio::join!(service.end(), close_directly(tls));
+        } else {
+            drop(tls);
+            service.end().await;
+        }
         ended
     }
 
@@ -465,13 +641,14 @@ impl Machine {
         &self,
         io: S,
         step: Duration,
-    ) -> Result<(TlsStream<S>, Fingerprint, bool), Ended> {
+        place: Option<&Place>,
+    ) -> Result<(TlsStream<S>, Admission), Ended> {
         let in_time = |_| Ended::Failed(io::ErrorKind::TimedOut.into());
         let mut tls = timeout(step, self.tls.accept(io))
             .await
             .map_err(in_time)?
             .map_err(Ended::Failed)?;
-        let hello: Hello = timeout(step, read_frame(&mut tls))
+        let mut hello: Hello = timeout(step, read_frame(&mut tls))
             .await
             .map_err(in_time)?
             .map_err(Ended::Failed)?;
@@ -480,22 +657,36 @@ impl Machine {
             .1
             .export_keying_material([0; 32], EXPORTER, None)
             .map_err(|error| Ended::Failed(io::Error::other(error)))?;
-        let unpacks = hello.zstd;
+        let (unpacks, here) = (hello.zstd, hello.here.take().filter(|_| place.is_none()));
         let app = self.check(&exported, hello).await;
-        let answer = match app {
-            Ok(app) => Answer::Welcome {
-                zstd: true,
-                tickets: self.tickets(app).await,
-                direct: self.direct.borrow().clone(),
-            },
-            Err(why) => Answer::Refused { why },
+        // A client can retire its working relay after a welcome. Check the
+        // existing limits first, keeping the same close on a full machine.
+        let inside = match app {
+            Ok(app) if place.is_some() => Some(self.bounds.inside(app).ok_or(Ended::Crowded)?),
+            _ => None,
         };
-        timeout(step, write_frame(&mut tls, &answer))
+        let (answer, receipt) = match app {
+            Ok(app) => {
+                // Finish potentially slow storage work before asking the
+                // owner to bind a provisional listener.
+                let tickets = self.tickets(app).await;
+                self.direct_for(here).await.welcome(tickets)
+            }
+            Err(why) => (Answer::Refused { why }, None),
+        };
+        let visit = send_answer(&mut tls, &answer, step, place, receipt)
             .await
-            .map_err(in_time)?
             .map_err(Ended::Failed)?;
         match app {
-            Ok(app) => Ok((tls, app, unpacks)),
+            Ok(app) => Ok((
+                tls,
+                Admission {
+                    app,
+                    unpacks,
+                    _visit: visit,
+                    direct: inside,
+                },
+            )),
             Err(why) => {
                 // An end that leaves while the app still writes can take the
                 // answer with it.
@@ -561,6 +752,272 @@ impl Machine {
                 Err(_) => Err(Refusal::Unavailable),
             },
             _ => Err(Refusal::Unavailable),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{BufWriter, copy_bidirectional, duplex};
+    use tokio::sync::Barrier;
+
+    use super::*;
+    use crate::DirectActivity;
+    use crate::app::{AppKey, connect};
+
+    fn welcome() -> Answer {
+        Offer::default().welcome(Vec::new()).0
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn address_only_callers_and_welcome_json_stay_compatible() {
+        use serde_json::{json, to_value};
+
+        let directory = tempfile::tempdir().unwrap();
+        let origin = LoopbackOrigin::new("127.0.0.1", 3000).unwrap();
+        let machine = Machine::open(Store::in_state(directory.path()), origin, |_| {}).unwrap();
+        let hints = || Some(vec!["127.0.0.1".to_string()]);
+        let at = "127.0.0.1:7443";
+        let (plain, receipt) = machine.direct_for(hints()).await.welcome(Vec::new());
+        assert!(receipt.is_none());
+        assert_eq!(
+            to_value(plain).unwrap(),
+            json!({"answer":"welcome","zstd":true})
+        );
+
+        let mut requests: mpsc::Receiver<Asked> = machine.asked();
+        let respond = async {
+            let Asked { here, answer } = timeout(STEP, requests.recv()).await.unwrap().unwrap();
+            assert_eq!(here, [IpAddr::from([127, 0, 0, 1])]);
+            answer.send(vec![at.to_owned()]).unwrap();
+        };
+        let (offer, ()) = tokio::join!(machine.direct_for(hints()), respond);
+        let (temporary, receipt) = offer.welcome(Vec::new());
+        assert!(receipt.is_none());
+        assert_eq!(
+            to_value(temporary).unwrap(),
+            json!({
+                "answer":"welcome", "zstd":true, "direct":[at], "passing":true
+            })
+        );
+
+        machine.direct.send_replace(vec![at.to_owned()]);
+        let (fixed, receipt) = machine.direct_for(hints()).await.welcome(Vec::new());
+        assert!(receipt.is_none());
+        let saved = json!({"answer":"welcome", "zstd":true, "direct":[at]});
+        assert_eq!(to_value(&fixed).unwrap(), saved);
+        assert_eq!(serde_json::from_value::<Answer>(saved).unwrap(), fixed);
+    }
+
+    async fn tracked_place() -> (Arc<DirectActivity>, Place) {
+        let port = Arc::new(DirectActivity::default());
+        let mut place = Bounds::new().place().await;
+        place.track(&port);
+        (port, place)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_expiry_and_direct_welcome_in_both_orders() {
+        for expiry_first in [true, false] {
+            let (port, place) = tracked_place().await;
+            let at_deadline = Barrier::new(2);
+            let expired = Barrier::new(2);
+            let (mut writer, mut reader) = duplex(1);
+            let publish = async {
+                at_deadline.wait().await;
+                if expiry_first {
+                    expired.wait().await;
+                }
+                let result =
+                    send_answer(&mut writer, &welcome(), STEP_DIRECTLY, Some(&place), None).await;
+                drop(writer);
+                result
+            };
+            let expire = async {
+                // The owner's last read found no visit. Stop just before
+                // deciding whether to drop the listener and its tasks.
+                assert!(!port.used_since_last_check());
+                at_deadline.wait().await;
+                let mut bytes = Vec::new();
+                if !expiry_first {
+                    // A single byte proves publication has started. The
+                    // rest of the frame cannot fit until we drain it.
+                    bytes.push(reader.read_u8().await.unwrap());
+                }
+                assert!(!port.used_since_last_check());
+                assert_eq!(port.close_if_idle(), expiry_first);
+                if expiry_first {
+                    expired.wait().await;
+                }
+                reader.read_to_end(&mut bytes).await.unwrap();
+                bytes
+            };
+            let (result, bytes) = tokio::join!(publish, expire);
+            if expiry_first {
+                assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::ConnectionAborted));
+                assert!(bytes.is_empty());
+            } else {
+                let visit = result.unwrap().unwrap();
+                assert_eq!(
+                    read_frame::<Answer>(&mut bytes.as_slice()).await.unwrap(),
+                    welcome()
+                );
+                assert!(port.used_since_last_check());
+                assert!(!port.close_if_idle());
+                drop(visit);
+                assert!(!port.close_if_idle());
+                assert!(port.used_since_last_check());
+                assert!(port.close_if_idle());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unfinished_direct_flush_releases_its_hold_without_a_visit() {
+        for cancel in [true, false] {
+            let (port, place) = tracked_place().await;
+            let (writer, _reader) = duplex(1);
+            let mut writer = BufWriter::new(writer);
+            let answer = welcome();
+            let mut write = Box::pin(send_answer(
+                &mut writer,
+                &answer,
+                STEP_DIRECTLY,
+                Some(&place),
+                None,
+            ));
+            assert!(futures_util::poll!(&mut write).is_pending());
+            assert!(!port.used_since_last_check());
+            assert!(!port.close_if_idle());
+            if cancel {
+                drop(write);
+            } else {
+                assert!(matches!(write.await, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+            }
+            assert!(!port.used_since_last_check());
+            assert!(port.close_if_idle());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_port_receipt_requires_a_successful_local_welcome_flush() {
+        enum Finish {
+            Cancel,
+            Disconnect,
+            Timeout,
+            Flush,
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let origin = LoopbackOrigin::new("127.0.0.1", 3000).unwrap();
+        let machine = Machine::open(Store::in_state(directory.path()), origin, |_| {}).unwrap();
+        let mut requests = machine.requested_ports();
+        for finish in [
+            Finish::Cancel,
+            Finish::Disconnect,
+            Finish::Timeout,
+            Finish::Flush,
+        ] {
+            let start = Instant::now();
+            let owner = async {
+                let request = timeout(STEP, requests.recv()).await.unwrap().unwrap();
+                assert_eq!(request.deadline, start + OPENS + STEP);
+                request
+                    .asked
+                    .answer
+                    .send(vec!["127.0.0.1:7443".into()])
+                    .unwrap();
+                request.flushed
+            };
+            let (offer, mut flushed) =
+                tokio::join!(machine.direct_for(Some(vec!["127.0.0.1".into()])), owner);
+            let (answer, receipt) = offer.welcome(Vec::new());
+            assert_eq!(
+                serde_json::to_value(&answer).unwrap(),
+                serde_json::json!({
+                    "answer":"welcome", "zstd":true, "direct":["127.0.0.1:7443"], "passing":true
+                })
+            );
+            // The whole frame fits in the buffer. Only flush has to wait.
+            let (writer, mut reader) = duplex(1);
+            let mut writer = BufWriter::new(writer);
+            let mut write = Box::pin(send_answer(&mut writer, &answer, STEP, None, receipt));
+            assert!(futures_util::poll!(&mut write).is_pending());
+            assert!(matches!(
+                flushed.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            match finish {
+                Finish::Cancel => drop(write),
+                Finish::Disconnect => {
+                    drop(reader);
+                    assert!(write.await.is_err());
+                }
+                Finish::Timeout => {
+                    assert!(matches!(write.await, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+                }
+                Finish::Flush => {
+                    tokio::time::advance(Duration::from_secs(1)).await;
+                    let (sent, received) = timeout(STEP, async {
+                        tokio::join!(write, read_frame::<Answer>(&mut reader))
+                    })
+                    .await
+                    .unwrap();
+                    assert!(sent.unwrap().is_none());
+                    assert_eq!(received.unwrap(), answer);
+                    assert_eq!(flushed.try_recv().unwrap(), Instant::now());
+                    continue;
+                }
+            }
+            assert!(matches!(
+                flushed.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_close_waits_for_the_carrier_but_only_briefly() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::in_state(directory.path());
+        let origin = LoopbackOrigin::new("127.0.0.1", 3000).unwrap();
+        let machine = Machine::open(store, origin, |_| {}).unwrap();
+        let key = AppKey::generate().unwrap();
+
+        for responds in [true, false] {
+            // Carry the real handshake, then control when the carrier ends.
+            let (app, mut near) = duplex(1 << 16);
+            let (mut far, peer) = duplex(1 << 16);
+            let opening = async {
+                tokio::try_join!(
+                    connect(app, machine.fingerprint(), &key, None, None),
+                    machine.tls.accept(peer),
+                )
+            };
+            let (_app, tls) = tokio::select! {
+                opened = opening => opened.unwrap(),
+                _ = copy_bidirectional(&mut near, &mut far) => panic!("carrier ended early"),
+            };
+            let started = Instant::now();
+            let close = close_directly(tls);
+            tokio::pin!(close);
+            assert!(
+                timeout(Duration::from_millis(10), &mut close)
+                    .await
+                    .is_err()
+            );
+            if responds {
+                far.shutdown().await.unwrap();
+            }
+            timeout(Duration::from_secs(1), close).await.unwrap();
+            let elapsed = started.elapsed();
+            if responds {
+                assert!(elapsed < CLOSE_DIRECTLY);
+            } else {
+                assert!(
+                    (CLOSE_DIRECTLY..=CLOSE_DIRECTLY + Duration::from_millis(1)).contains(&elapsed)
+                );
+            }
         }
     }
 }

@@ -1,8 +1,9 @@
 # End-to-end encryption
 
-Status, 26 December 2026: an experiment. The [machine's end](#the-machines-end) is in
-`tunnel-exit-node` and off unless you ask for it. No app speaks it yet, so the relay can still read
-what it carries for everyone. Nobody outside has reviewed it, and its protocol can still change.
+As of 27 December 2026 this is an experiment. The [machine's end](#the-machines-end) is in
+`tunnel-exit-node` and off unless you ask for it. The [paired loopback test](testing.md#paired-sealed-client-on-loopback-e2ee-15)
+uses the desktop connection from a fork. This is not a released app. Nobody outside has reviewed
+the experiment, and its protocol can still change.
 [What was tested](#what-was-tested).
 
 The recommended way is a second encrypted connection, from the app to the machine, inside the one that exists today. The relay and CloudFront keep carrying it but can no longer open it.
@@ -174,6 +175,44 @@ tunnel-exit-node apps invite --name desk
 `RELAY_CONNECTOR_DIRECT`, `RELAY_CONNECTOR_DIRECT_FROM` and `RELAY_CONNECTOR_DIRECT_AT`
 ([connector protocol](public-services.md#connector-protocol)).
 
+**`--direct ask` keeps the port closed until an app asks for it.** Set it explicitly with `--sealed on` or
+`--sealed only`. A later `join` remembers the choice. Use `--direct off` to forget it. The app comes in
+by the relay first and names its local addresses in its encrypted hello. Where the machine finds a
+possible match, it lets the system choose a port and names it in the welcome. That costs no extra round trip.
+
+Rust callers keep `Direct { listen: SocketAddr, from, at }` for a fixed address. The ordinary
+`connector::run` leaves temporary requests off. To opt in, use `connector::run_with_direct_requests`
+with `DirectRequests::On` and sealing enabled with `direct: None`. The command remembers ask mode as
+an explicit null `listen` inside the saved direct setting. A missing direct setting remains off.
+
+- It listens only at the machine's private, link-local and Tailscale addresses, and never at one that the internet knows.
+- The machine binds a new port provisionally. After flushing the relay welcome locally, the writer
+  samples the clock and sends that time to the listener owner. The owner starts accepting only after
+  it receives a valid receipt. The 30-second offer runs from the sample. This gives no proof that
+  the app received the welcome. A failed or cancelled write adds no time. The machine waits up to
+  500 ms for addresses and 15 seconds to write a relay welcome.
+- At most 16 offers can await confirmation. The owner fixes one expiry cutoff before scanning the
+  receipts. It rescans without waiting while each pass removes at least one receipt, then processes
+  the collected batch in timestamp order. Each sample must precede its request deadline. A renewal
+  must also precede the listener deadline, including any extension earned earlier in the batch.
+- A writer can pause between sampling the clock and sending the receipt. Sampling alone cannot
+  extend an existing offer or reserve a place in the batch. A later batch can use the sample
+  only while the owner still has the request and the same listener. It cannot reopen an expired
+  listener or make the owner reconsider an earlier rejection.
+- Each listener checks for expiry once a second. An app that wins admission holds the port before the
+  first byte of its direct welcome. If idle expiry wins, the machine sends no welcome on that connection.
+  A successful direct welcome keeps the port open through the visit and for five minutes after the
+  last app leaves. Even a visit between checks counts. TCP alone and a failed welcome earn no idle time.
+- The machine drops the listener when its address disappears and drops all temporary listeners on shutdown
+  or a detected sleep, including those still waiting for a welcome.
+- The fork keeps temporary addresses in memory. It compares local addresses when choosing a route.
+  A change during an outstanding request or delayed retry is a separate client case.
+- The machine checks at most 32 hints. It compares the first half of a private IPv4 address or the `/64` of a
+  private IPv6 address. Shared IPv4 space and Tailscale's IPv6 prefix have special rules. These guesses can
+  open a port unnecessarily or leave the app on the relay.
+- A port that can't be opened isn't named, and everything goes on by the relay. Without the relay there is no direct way
+  either, so a machine that has to work without it needs a fixed port.
+
 **It is the same connection, over plain TCP:** the same request, the same TLS inside, the same key and the same list
 of apps. Nothing new decides who gets in. Only the first request can be read on the network, and it says nothing
 about the machine, the app or the link: how TLS begins, and a pass that looks new each time.
@@ -197,8 +236,11 @@ second try.
 of them together after a quiet while. Nobody waits longer than a second for a turn: the machine closes the connection
 instead, and the app goes by the relay or asks again. Who leaves while waiting gives the turn back. An app that takes
 a turn and says nothing loses it after 5 seconds, so it takes 16 such apps or links to hold all turns. Once inside,
-one app has at most 8 of the 64 places. An app needs two. Beyond that its new connections are closed, and it goes by
-the relay.
+one app has at most 8 of the 64 places. An app needs two. The machine reserves both the app's place and a
+machine-wide place before it sends a direct welcome. If either is unavailable, it closes the new connection.
+An app should keep its working relay until direct admission succeeds. When HTTP/2 ends on a direct
+connection, the machine waits up to 500 ms for the app to finish its WebSocket close, holding both places.
+It discards at most 64 KiB of remaining data without forwarding it to the service.
 
 **What an app gives away by looking.** Each time it connects or changes networks it asks at all addresses it knows for
 the machine. In a café somebody else can have `192.168.1.5`, or listen. They learn that address and port, and that
@@ -253,7 +295,8 @@ some of its places. They hear nothing back, so this port doesn't tell them what 
 from another café. They can't read a connection, open one without an approved key or an unused link, or push out an app that is
 in. With enough traffic they can still slow new connections down. Then the app goes by the relay.
 
-**So for a laptop that travels,** listen at its Tailscale address in place of `0.0.0.0`, or leave this off. `0.0.0.0`
+**So for a laptop that travels,** take `--direct ask`, listen at its Tailscale address in place of `0.0.0.0`, or leave
+this off. `0.0.0.0`
 takes connections on every network it ever joins. Tailscale's is hidden from most strangers, but some systems also
 answer there for whoever is on the same Wi-Fi and knows the address. A home address such as `192.168.1.5` is no
 protection: another network can hand out the same one.
@@ -480,6 +523,20 @@ Everything stays off until it's switched on for a machine.
 Steps 1 to 3 show whether it's pleasant to use. Step 4 shows whether it holds.
 
 ## What was tested
+
+### On-demand direct TCP
+
+The [paired test](testing.md#paired-sealed-client-on-loopback-e2ee-15) on macOS used the fork at
+`6d4597b2` and the client before it at `061f64d7`. The earlier client continued over the relay.
+With the current client, a GET and a new WebSocket echo succeeded over the relay after both direct
+sockets were lost. In a separate run the client's own watcher promoted new traffic to direct TCP
+while a relayed upload and WebSocket continued. The connector supplied only loopback as a candidate.
+This does not establish which interfaces a real machine would discover.
+
+The test configures the Rust connector directly. In that fork, the managed server's
+`SealedConnections.ts` accepts only a fixed listen address, so its settings cannot yet select
+`RELAY_CONNECTOR_DIRECT=ask`. The desktop's `sealedConnection.ts` sends interface hints with
+every sealed relay hello. A separate client choice would be needed to opt in to sending them.
 
 ### Size and speed
 

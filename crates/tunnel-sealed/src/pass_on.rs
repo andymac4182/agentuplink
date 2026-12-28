@@ -24,6 +24,7 @@ use crate::{
     link::Io,
     packed::{self, Pack, Unpack},
     share::{Connector, Share, is_full},
+    upload,
 };
 
 pub(crate) type Body = BoxBody<Bytes, Failure>;
@@ -265,10 +266,11 @@ impl Service {
         } else {
             boxed(body)
         };
-        let mut answer = match self.client.request(Request::from_parts(head, body)).await {
-            Ok(answer) => answer,
-            Err(error) => return failed(&error),
-        };
+        let mut answer =
+            match upload::to_service(&self.client, Request::from_parts(head, body)).await {
+                Ok(answer) => answer,
+                Err(error) => return failed(&error),
+            };
         clean(answer.headers_mut());
         // Only this end says that.
         if packed::unmark(answer.headers_mut()).unwrap_or(true) {
@@ -279,7 +281,7 @@ impl Service {
             && !body.is_end_stream()
             && packed::packs_answer(&method, asked.path(), head.status, &head.headers);
         if !packs {
-            return Response::from_parts(head, boxed(body));
+            return Response::from_parts(head, body.map_err(Into::into).boxed());
         }
         let Ok(body) = Pack::new(body) else {
             return plain(StatusCode::SERVICE_UNAVAILABLE);

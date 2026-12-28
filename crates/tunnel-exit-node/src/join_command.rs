@@ -12,13 +12,14 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tunnel_connector::LoopbackOrigin;
 use tunnel_exit_node::connector::{
-    Asked, ConnectorOptions, Direct, Event, Observer, Rejection, Request, Sealing, ask, leave, run,
+    Asked, ConnectorOptions, DirectRequests, Event, Observer, Rejection, Request, Sealing, ask,
+    leave, run_with_direct_requests,
 };
 use url::Url;
 
 use crate::{
     CliError, allow_command,
-    connector_command::{config_error, sealed_mode, stop_on_signal, text, variable},
+    connector_command::{DirectSetting, config_error, sealed_mode, stop_on_signal, text, variable},
     open_files,
 };
 
@@ -32,7 +33,7 @@ pub(crate) enum Action {
         sealed: Option<Sealed>,
         /// As `sealed`.  Then `None` is off.
         #[allow(clippy::option_option)]
-        direct: Option<Option<Direct>>,
+        direct: Option<Option<DirectSetting>>,
     },
     Leave {
         server: String,
@@ -70,12 +71,24 @@ impl Sealed {
         }
     }
 
-    fn at(self, origin: LoopbackOrigin, direct: Option<Direct>) -> Option<Sealing> {
-        (self != Self::Off).then_some(Sealing {
+    fn at(
+        self,
+        origin: LoopbackOrigin,
+        direct: Option<DirectSetting>,
+    ) -> Result<(Option<Sealing>, DirectRequests), CliError> {
+        if self == Self::Off {
+            return Ok((None, DirectRequests::Off));
+        }
+        let mut sealing = Sealing {
             origin,
             only: self == Self::Only,
-            direct,
-        })
+            direct: None,
+        };
+        let requests = match direct {
+            Some(direct) => direct.apply(&mut sealing)?,
+            None => DirectRequests::Off,
+        };
+        Ok((Some(sealing), requests))
     }
 }
 
@@ -89,7 +102,7 @@ struct Saved {
     #[serde(default)]
     sealed: Sealed,
     #[serde(default)]
-    direct: Option<Direct>,
+    direct: Option<DirectSetting>,
 }
 
 /// `https://home.example.com`, and nothing after the host.
@@ -196,14 +209,14 @@ pub(crate) fn parse(command: &str, args: &[OsString]) -> Result<Action, CliError
             (Some("off"), None) => Some(None),
             (Some("off") | None, Some(_)) => return Err(CliError::usage(DIRECT)),
             (Some(listen), _) => {
-                let direct = Direct::parse(listen, from, at);
+                let direct = DirectSetting::parse(listen, from, at);
                 Some(Some(direct.ok_or_else(|| CliError::usage(DIRECT))?))
             }
         },
     })
 }
 
-pub(crate) const DIRECT: &str = "--direct is off, or an address and a port of this machine such as 0.0.0.0:7443; --direct-from is near or anywhere, and --direct-at takes hosts with ports, with commas between";
+pub(crate) const DIRECT: &str = "--direct is off, ask, or an address and a port of this machine such as 0.0.0.0:7443; without ask, --direct-from is near or anywhere, and --direct-at takes hosts with ports, with commas between";
 
 /// Where a person's things are on this machine.
 pub(crate) fn home() -> Result<PathBuf, CliError> {
@@ -371,6 +384,13 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
         }
     };
 
+    // Resolve the saved mode before asking the relay to create an address.
+    let sealed = asked_sealed
+        .or_else(|| before.as_ref().map(|saved| saved.sealed))
+        .unwrap_or_default();
+    if sealed == Sealed::Off && matches!(asked_direct, Some(Some(_))) {
+        return Err(CliError::usage("--direct needs --sealed on or only"));
+    }
     let stop = CancellationToken::new();
     tokio::spawn(stop_on_signal(stop.clone()));
     let origin = wanted.origin;
@@ -418,17 +438,14 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
             }
         }
     };
-    let sealed = asked_sealed.unwrap_or(kept.sealed);
-    let direct = asked_direct.clone().unwrap_or_else(|| kept.direct.clone());
-    if sealed == Sealed::Off && matches!(asked_direct, Some(Some(_))) {
-        return Err(CliError::usage("--direct needs --sealed on or only"));
-    }
+    let direct = asked_direct.unwrap_or_else(|| kept.direct.clone());
     if (sealed, &direct) != (kept.sealed, &kept.direct) {
         (kept.sealed, kept.direct) = (sealed, direct);
         save(&directory, &kept).map_err(|error| config_error(error.to_string()))?;
     }
+    let (sealing, requests) = kept.sealed.at(origin, kept.direct)?;
     let options = ConnectorOptions {
-        sealing: kept.sealed.at(origin, kept.direct),
+        sealing,
         token: kept.token,
         state_dir: directory,
         extra_ca_file,
@@ -438,7 +455,7 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
     if options.sealing.is_some() {
         open_files::ask_for_more();
     }
-    run(options, Arc::new(terminal), stop)
+    run_with_direct_requests(options, Arc::new(terminal), stop, requests)
         .await
         .map_err(config_error)
 }
@@ -473,17 +490,61 @@ mod tests {
     }
 
     #[test]
+    fn ask_is_explicit_and_can_be_turned_off() {
+        let join = |flags: &str| {
+            let options = format!("https://home.example.com --to 3000 --name app {flags}");
+            let Action::Join { direct, .. } = parse("join", &words(&options)).unwrap() else {
+                panic!("join");
+            };
+            direct
+        };
+        let direct = join("--sealed on --direct ask").unwrap().unwrap();
+        let kept = serde_json::to_value(&direct).unwrap();
+        assert_eq!(
+            kept,
+            serde_json::json!({"listen":null,"from":"near","at":[]})
+        );
+        let restored = serde_json::from_value::<DirectSetting>(kept).unwrap();
+        assert_eq!(restored, direct);
+        let origin = origin("3000").unwrap();
+        let (sealed, requests) = Sealed::On.at(origin, Some(restored)).unwrap();
+        assert!(sealed.unwrap().direct.is_none());
+        assert_eq!(requests, DirectRequests::On);
+        assert_eq!(
+            Sealed::Off.at(origin, Some(direct)).unwrap(),
+            (None, DirectRequests::Off)
+        );
+        let fixed =
+            serde_json::from_str::<DirectSetting>(r#"{"listen":"127.0.0.1:7443"}"#).unwrap();
+        assert_eq!(
+            join("--sealed on --direct 127.0.0.1:7443"),
+            Some(Some(fixed))
+        );
+        assert_eq!(join("--sealed on"), None);
+        assert_eq!(join("--direct off"), Some(None));
+        assert!(serde_json::from_str::<DirectSetting>("{}").is_err());
+        let invalid =
+            serde_json::from_str::<DirectSetting>(r#"{"listen":null,"from":"anywhere"}"#).unwrap();
+        assert!(Sealed::Only.at(origin, Some(invalid)).is_err());
+    }
+
+    #[test]
     fn what_an_older_version_kept_has_no_sealed_connections() {
         let kept = r#"{"wanted":{"server":"https://home.example.com","name":"app",
             "origin":{"localHttpHost":"127.0.0.1","localHttpPort":3000},"access":"owner",
             "webhooks":null},"token":"t","hostname":"app--home.example.com"}"#;
         let mut kept: Saved = serde_json::from_str(kept).unwrap();
         let origin = kept.wanted.origin;
-        assert_eq!(kept.sealed.at(origin, kept.direct.clone()), None);
+        assert_eq!(
+            kept.sealed.at(origin, kept.direct.clone()).unwrap(),
+            (None, DirectRequests::Off)
+        );
         kept.sealed = Sealed::Only;
-        kept.direct = Direct::parse("0.0.0.0:7443", None, None);
+        kept.direct = DirectSetting::parse("0.0.0.0:7443", None, None);
         let kept: Saved = serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
-        let sealing = kept.sealed.at(origin, kept.direct).unwrap();
+        let (sealing, requests) = kept.sealed.at(origin, kept.direct).unwrap();
+        assert_eq!(requests, DirectRequests::Off);
+        let sealing = sealing.unwrap();
         assert!(sealing.only && sealing.direct.is_some());
     }
 
@@ -517,6 +578,8 @@ mod tests {
             "https://home.example.com --to 3000 --name app --direct 7443",
             "https://home.example.com --to 3000 --name app --direct-from near",
             "https://home.example.com --to 3000 --name app --direct off --direct-at a:1",
+            "https://home.example.com --to 3000 --name app --direct ask --direct-from anywhere",
+            "https://home.example.com --to 3000 --name app --direct ask --direct-at a:1",
         ] {
             assert!(parse("join", &words(wrong)).is_err(), "{wrong}");
         }

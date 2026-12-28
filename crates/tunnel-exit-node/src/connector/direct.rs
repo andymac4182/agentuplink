@@ -14,7 +14,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use tokio::{net::TcpListener, task::JoinSet};
-use tunnel_sealed::{Machine, is_direct};
+use tunnel_sealed::{DirectActivity, Machine, is_direct};
 
 use super::{Event, Observer};
 
@@ -91,7 +91,7 @@ impl Direct {
 
 /// The addresses this machine would use on its networks.  Nothing is sent for
 /// it: the system only says where it would send from.
-fn own_addresses(ipv6: bool) -> Vec<IpAddr> {
+pub(super) fn own_addresses(ipv6: bool) -> Vec<IpAddr> {
     // Addresses for documentation, for wherever most of its traffic goes, and
     // Tailscale's own, for its network beside that.
     let everywhere = [
@@ -127,7 +127,7 @@ fn own_addresses(ipv6: bool) -> Vec<IpAddr> {
 
 /// 100.64.0.0/10 is Tailscale's, and that of providers who share one address
 /// among customers.
-const fn is_shared(ip: Ipv4Addr) -> bool {
+pub(super) const fn is_shared(ip: Ipv4Addr) -> bool {
     let [first, second, ..] = ip.octets();
     first == 100 && second & 0xc0 == 64
 }
@@ -185,15 +185,20 @@ pub(super) async fn serve(direct: &Direct, machine: &Arc<Machine>, observer: &dy
             tokio::time::sleep(LOOK_AGAIN).await;
         }
     };
-    tokio::join!(accept(&listener, direct.from, machine), telling);
+    tokio::join!(accept(&listener, direct.from, machine, None), telling);
 }
 
-async fn accept(listener: &TcpListener, from: From, machine: &Arc<Machine>) {
+pub(super) async fn accept(
+    listener: &TcpListener,
+    from: From,
+    machine: &Arc<Machine>,
+    activity: Option<&Arc<DirectActivity>>,
+) {
     let mut open = JoinSet::new();
     loop {
         // Whoever comes while there is none waits with the system, and costs
         // this program nothing.
-        let place = machine.place().await;
+        let mut place = machine.place().await;
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
             Some(_) = open.join_next() => continue,
@@ -210,6 +215,9 @@ async fn accept(listener: &TcpListener, from: From, machine: &Arc<Machine>) {
             continue;
         }
         let _ = socket.set_nodelay(true);
+        if let Some(activity) = activity {
+            place.track(activity);
+        }
         let serving = machine.serve_directly(place, socket, here.to_string());
         // How it ended is the app's to tell.  A line here for each would let a
         // stranger fill a disk.
@@ -270,6 +278,9 @@ mod tests {
             ]
         );
         for (listen, from, at) in [
+            ("ask", None, None),
+            ("ask", Some("anywhere"), None),
+            ("ask", None, Some("home.example.com:7443")),
             ("7443", None, None),
             ("0.0.0.0:0", None, None),
             ("localhost:7443", None, None),

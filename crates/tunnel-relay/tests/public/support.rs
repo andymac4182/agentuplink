@@ -654,6 +654,16 @@ web_origins = ["https://app.example.test"]
         machine: &str,
         sealing: Option<Sealing>,
     ) -> Connector {
+        self.connect_with_direct_requests(token, machine, sealing, connector::DirectRequests::Off)
+    }
+
+    pub fn connect_with_direct_requests(
+        &self,
+        token: &str,
+        machine: &str,
+        sealing: Option<Sealing>,
+        requests: connector::DirectRequests,
+    ) -> Connector {
         let stop = CancellationToken::new();
         let (sender, events) = mpsc::unbounded_channel();
         let connected = watch::Sender::new(false);
@@ -669,9 +679,19 @@ web_origins = ["https://app.example.test"]
             sender,
             connected: connected.clone(),
         });
+        let task = if requests == connector::DirectRequests::Off {
+            tokio::spawn(connector::run(options, observer, stop.clone()))
+        } else {
+            tokio::spawn(connector::run_with_direct_requests(
+                options,
+                observer,
+                stop.clone(),
+                requests,
+            ))
+        };
         Connector {
             connected: connected.subscribe(),
-            task: tokio::spawn(connector::run(options, observer, stop.clone())),
+            task,
             stop,
             events,
         }
@@ -846,7 +866,10 @@ impl Host {
             .route("/large", post(|body: Bytes| async move { body }))
             .route("/api/hooks/{hook}/{token}", any(hook))
             .route("/upload/{id}", post(upload))
-            .route("/slow/{id}", any(slow))
+            .route("/slow/{id}", any(slow));
+        #[cfg(feature = "sealed-client-test")]
+        let app = app.route("/paired-upload/{id}", post(paired_upload));
+        let app = app
             .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
             .with_state(state);
         let task = tokio::spawn(async move {
@@ -1000,6 +1023,90 @@ async fn hook(
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     seen(request).await
+}
+
+/// The paired fixture keeps the last five bytes back until the origin
+/// receives the exact first six. Preserve every frame for the usual digest
+/// and interruption checks, including when the prefix spans several reads.
+#[cfg(feature = "sealed-client-test")]
+async fn paired_upload(
+    state: State<HostState>,
+    id: Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let hooks = state.hooks.clone();
+    let prefix = format!("{} prefix", id.0);
+    let request = request.map(|body| {
+        let mut remaining = b"before".as_slice();
+        axum::body::Body::new(body.map_frame(move |frame| {
+            if !remaining.is_empty()
+                && let Some(bytes) = frame.data_ref()
+            {
+                match remaining.strip_prefix(bytes.as_ref()) {
+                    Some(rest) => {
+                        remaining = rest;
+                        if rest.is_empty() {
+                            hooks.send_modify(|events| events.push(prefix.clone()));
+                        }
+                    }
+                    // No later frame can repair an incorrect prefix.
+                    None => remaining = &[],
+                }
+            }
+            frame
+        }))
+    });
+    upload(state, id, request).await
+}
+
+#[cfg(feature = "sealed-client-test")]
+#[tokio::test]
+async fn paired_upload_waits_for_the_exact_prefix() {
+    let key = Arc::new(SigningKey::from_pem(&SigningKey::generate_pem().unwrap()).unwrap());
+    for (middle, complete) in [("ore", true), ("ore", false), ("bad", false)] {
+        let hooks = watch::Sender::new(Vec::new());
+        let state = HostState {
+            hooks: hooks.clone(),
+            key: key.clone(),
+            relay_url: String::new(),
+        };
+        let (send, receive) = mpsc::channel::<std::io::Result<Bytes>>(1);
+        let chunks = futures_util::stream::unfold(receive, |mut receive| async move {
+            receive.recv().await.map(|part| (part, receive))
+        });
+        let request = Request::new(axum::body::Body::from_stream(chunks));
+        let mut read = Box::pin(paired_upload(State(state), Path("one".into()), request));
+        assert!(futures_util::poll!(&mut read).is_pending());
+        assert_eq!(hooks.borrow().as_slice(), ["one began"]);
+        send.try_send(Ok(Bytes::from_static(b"bef"))).unwrap();
+        assert!(futures_util::poll!(&mut read).is_pending());
+        assert_eq!(hooks.borrow().as_slice(), ["one began"]);
+        send.try_send(Ok(Bytes::from_static(middle.as_bytes())))
+            .unwrap();
+        assert!(futures_util::poll!(&mut read).is_pending());
+        let mut expected = vec!["one began"];
+        if middle == "ore" {
+            expected.push("one prefix");
+        }
+        assert_eq!(hooks.borrow().as_slice(), expected);
+        if complete {
+            send.try_send(Ok(Bytes::from_static(b"after"))).unwrap();
+            expected.push("one whole 11");
+        } else {
+            send.try_send(Err(std::io::ErrorKind::ConnectionReset.into()))
+                .unwrap();
+            expected.push("one broke off");
+        }
+        drop(send);
+        let response = read.await;
+        assert_eq!(hooks.borrow().as_slice(), expected);
+        if complete {
+            let digest = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(digest, base64url(&sha256(b"beforeafter")));
+        } else {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+    }
 }
 
 /// Note when an upload arrives, and again when all of it has.
