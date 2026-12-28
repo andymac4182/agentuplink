@@ -15,6 +15,7 @@ use tokio::{
 use super::*;
 use crate::{ConnectConfig, Fresh, Login};
 
+mod backlog;
 mod deadlines;
 mod fifo;
 mod transactions;

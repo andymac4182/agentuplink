@@ -130,6 +130,13 @@ mod tests {
 
     use super::*;
 
+    impl<T> Inbox<T> {
+        /// Count published messages without receiving one or freeing a slot.
+        pub(crate) fn queued(&self) -> usize {
+            self.receiver.as_ref().unwrap().len()
+        }
+    }
+
     #[test]
     fn only_a_sender_inside_send_keeps_cleanup_alive() {
         use std::{

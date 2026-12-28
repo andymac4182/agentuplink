@@ -38,8 +38,18 @@ pub struct LeaseConfig {
     /// Idle, in use and being made, all together. Clamped to one through
     /// Tokio's maximum channel capacity.
     pub connections: usize,
-    /// Callers that wait for one. The next is refused at once. Also
-    /// bounds queued acquisition messages, including cancelled requests.
+    /// Maximum admitted acquisitions. The next caller is refused at once.
+    /// Zero refuses all callers. Admission lasts until the acquisition
+    /// future completes or is dropped, even if its answer is ready.
+    ///
+    /// Cancellation frees admission immediately. Published messages still
+    /// occupy mailbox slots until received. There are at most `waiting`
+    /// usable slots, capped at Tokio's maximum channel capacity.
+    ///
+    /// The owner's separate line retains up to `waiting` entries after a
+    /// sweep and can receive one more before the next sweep. With
+    /// `waiting = 1`, two cancelled entries can be on the line
+    /// while one message occupies the mailbox.
     pub waiting: usize,
     /// How long one stays without use.
     pub idle: Duration,
