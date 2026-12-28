@@ -231,6 +231,10 @@ def known(rev=None):
         found = types.names(name, path, prefix)
         if not found:
             raise Unreadable(f"no settings in {name} of {path}")
+        # ServeFile takes this file-only key out before decoding ServeConfig.
+        # Check the reader in the revision being compared, including older ones.
+        if name == "ServeConfig" and '.remove("device_quiet_tls")' in types.texts[path]:
+            found["device_quiet_tls"] = "Use unbuffered TLS on the relay's device TCP listener."
         out |= {(program, setting): doc for setting, doc in found.items()}
     return out
 

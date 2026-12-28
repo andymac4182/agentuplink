@@ -897,17 +897,16 @@ with `stage=connection_establishment class=timeout`.
 <a id="redis-transport"></a>
 #### The client that talks to Redis (REDIS-01)
 
-`redis_transport`, a top-level key, decides which of the relay's connections to
-Redis go over the workspace's own client,
-[`redis-transport`](../crates/redis-transport/README.md), in place of redis-rs:
+The top-level `redis_transport` setting chooses which connections to Redis
+use the workspace's [`redis-transport` client](redis-transport-switch.md).
+The other connections use redis-rs.
 
 - `"off"`, the same as no key: none.
 - `"maintenance"`: the two that renew owners and check devices.
 - `"authorization"`: those, and the four that authorize.
 
-**Leave it off for now.** It is being compared, see the
-[plan](redis-transport-switch.md). Redis holds the same data either way, and
-the relays of a cluster can differ.
+**Leave it off for now.** The comparison is still in progress. Redis holds
+the same data either way, and the relays of a cluster can differ.
 
 To change it while the relay serves, edit the key and send `SIGHUP`. No device
 is disconnected and no call fails for it. The relay logs `Redis transport in
@@ -1968,6 +1967,11 @@ before that setting existed.
    can run beside the newer ones.
 3. Install the older bundle and start it.
 
+When rolling back to a version without [quiet TLS](quiet-tls-refusals.md),
+remove `device_quiet_tls` even if its value is `false`. That version rejects
+the key itself. The separate refusal diagnostics option is a build feature
+and has no file key to remove.
+
 <!-- settings-since: written by scripts/settings-since.py --write -->
 New since 69a34bf1:
 
@@ -1981,6 +1985,7 @@ New since 69a34bf1:
 | exit node | `exports.ID.proxy.options.connect` | Open connections to where a caller says, as far as the device's owner allows (`connect_policies`). |
 | exit node | `limits.http_open_renew` | Offer to keep a permission offer fresh for 30 seconds after a call, with one small message a second. |
 | relay | `device_follow_network` | Keep up with a device that changes network. |
+| relay | `device_quiet_tls` | Use unbuffered TLS on the relay's device TCP listener. |
 | relay | `device_tcp_congestion` | How the relay's operating system paces WebSocket and HTTP/2 replies to exits on the relay's own device listener: `"system"` (default), `"cubic"` or the opt-in `"bbr"`. |
 | relay | `exit_group_list_ms` | How long in milliseconds, `0..=1000`, the relay may choose from what it last read of a group. |
 | relay | `exit_group_move` | Whether a group's call may go to another exit, once, when the way to its exit's relay failed before anything of the request was sent. |
@@ -1988,6 +1993,7 @@ New since 69a34bf1:
 | relay | `http_body_zstd_max_busy_percent` | Leave the bodies of new calls plain while this relay's threads are at least this busy, in percent, `1..=100`. |
 | relay | `http_open_renew` | Keep an offer fresh for the exits in use. |
 | relay | `max_waiting_calls` | Calls that may wait up to 2 seconds for one of the relay's own `max_pending_operations` places, `0..=8192`. |
+| relay | `redis_transport` | Which connections to Redis `redis-transport` carries in place of redis-rs: `"off"`, `"maintenance"` or `"authorization"`. |
 | relay | `share_exit_between_callers` | Keep places on an exit free for callers with few calls open there. |
 <!-- settings-since: end -->
 

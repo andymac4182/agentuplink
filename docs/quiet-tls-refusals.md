@@ -13,6 +13,10 @@ upstream TLS termination are outside this setting. Existing `ServeConfig`
 literals and the original `AuthenticatedH2` callback keep the buffered path.
 To retain an explicit opt-in, use [`ServeFile` through startup](testing.md#opt-in-idle-tls-on-device-tcp-sockets-au-idle-01).
 
+Before rolling back, remove the entire `device_quiet_tls` line if the older
+relay predates the option. Validate the file with that version of
+`tunnel-relay check-serve-config --config PATH`.
+
 ## Reading the private scrape
 
 Compare `tunnel_relay_tls_handshakes_refused_total{listener,reason}` before
@@ -21,8 +25,7 @@ and starts again after a restart. Each classified handshake failure counts
 once, including a failure while the listener is full or logging is rate
 limited. An unclassified close or timeout adds nothing. A successful TLS
 handshake followed by HTTP 503 `CONNECTION_LIMIT` leaves TLS counts unchanged.
-The
-`tunnel_relay_listener_capacity_refusals_total` counter advances when the
+The `tunnel_relay_listener_capacity_refusals_total` counter advances when the
 listener assigns the connection to the over-capacity path, before TLS. It
 can rise alongside the TLS refusal counter. Check the response itself to
 confirm that the client received a 503.
@@ -74,17 +77,20 @@ continue to use the original typed `ServeConfig::start` entry point.
 
 ## Serial checks after build authorization
 
-Use the workspace root, pinned Rust 1.100.1, one low-priority job and one
+On macOS use the workspace root, Rust 1.100.1, one low-priority job and one
 private target for this worktree. Create the target once at the start of
 the authorized run. Reuse it until every authorized check finishes.
 
 ```sh
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
 export CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1
-CARGO_TARGET_DIR=$(mktemp -d /private/tmp/switchyard-idle-shearwater.XXXXXXXX)
+CARGO_TARGET_DIR=$(mktemp -d /private/tmp/agentuplink-listeners.XXXXXXXX)
 export CARGO_TARGET_DIR
 nice -n 15 cargo --locked fmt --all -- --check
-python3 -I -B deploy/monitoring/validate.py
+nice -n 15 python3 -I -B scripts/settings-since.py --check
+nice -n 15 python3 -I -B scripts/test_docs_inventory.py SettingsTable.test_file_only_device_tls_option_belongs_to_the_version_that_reads_it
+nice -n 15 python3 -I -B scripts/m6-release-artifact.py docs-inventory
+nice -n 15 python3 -I -B deploy/monitoring/validate.py
 ```
 
 Run the short transport checks first. In the diagnostic build both
@@ -150,7 +156,7 @@ and full WebSocket and HTTP/2 acceptance separate.
 
 ```sh
 case "${CARGO_TARGET_DIR:?}" in
-    /private/tmp/switchyard-idle-shearwater.????????)
+    /private/tmp/agentuplink-listeners.????????)
         nice -n 15 cargo --locked clean --target-dir "$CARGO_TARGET_DIR"
         ;;
 esac
