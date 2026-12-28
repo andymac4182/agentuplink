@@ -1,6 +1,7 @@
-"""Small synthetic stdout fixtures. No relay, Redis, load generator or network."""
+"""Synthetic relay_groups stdout based on 6e819d8e. No live traffic, Redis or Cargo."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
 import io
 import json
 from pathlib import Path
@@ -12,26 +13,87 @@ from unittest.mock import patch
 
 
 main = runpy.run_path(str(Path(__file__).with_name("check-shard-capacity.py")))["main"]
+SMALL = ("--target-exits-per-host", "3", "--target-rps-per-host", "10", "--profile", "echo")
+COUNTERS = (
+    "offered", "verified", "failed", "lost", "rejected", "invalid", "expired", "not_sent",
+    "late", "pending_start", "pending_end", "origin_receipts_for_offers",
+    "duplicate_receipts", "unverified_receipts_for_offers",
+)
 
 
 def event(name, **facts):
     return {"event": name, "facts": facts}
 
 
-def trial(seconds=2):
-    events = [event("shard_window", schema=1, scope="loopback", relays=3, seconds=seconds,
-                    profile="echo", target_exits_per_host=20_000, target_rps_per_host=1000)]
+def traffic(offered, verified, pending, late, us):
+    delay = us if verified else None
+    return dict(
+        offered=offered, verified=verified, failed=0, lost=0, rejected=0, invalid=0, expired=0,
+        not_sent=0, late=late, pending_start=pending, pending_end=pending + offered - verified,
+        p50_us=delay, p95_us=delay, p99_us=delay, origin_receipts_for_offers=offered,
+        duplicate_receipts=0, unverified_receipts_for_offers=0,
+    )
+
+
+def trial(seconds=2, *, small=False, pending=1):
+    # The small plan matches shard/contract_tests.rs. One call per relay
+    # crosses each boundary, including the final cutoff. Every offer has
+    # one receipt. All durations on a given relay are identical here.
+    exits, rps, offers, callers = (3, 10, 20, 2) if small else (20_000, 1000, 1021, 102)
+    events = [event(
+        "shard_window", schema=1, scope="loopback", relays=3, seconds=seconds, profile="echo",
+        target_exits_per_host=exits, target_rps_per_host=rps, start_ms=4500,
+        end_ms=4500 + seconds * 1000, warmup_seconds=3, exits=exits * 3, requested_rps=offers * 3,
+        callers_per_relay=[callers] * 3, transport="websocket", placement="fixed",
+        requested_exit_processes=3, shares=[1, 1, 1], http="HTTP/1.1 GET", request_body_bytes=0,
+        response="exact path", selection="random exit", attribution="ingress", patience_seconds=15,
+        sample_offsets_ms=[0, 600], sample_timeout_ms=250,
+    )]
+
+    def pooled(row):
+        result = {k: row[k] * 3 for k in COUNTERS}
+        if row["verified"]:
+            result.update(p50_us=200, p95_us=300, p99_us=300)
+        else:
+            result.update(p50_us=None, p95_us=None, p99_us=None)
+        return result
+
     for second in range(seconds):
         start = 4500 + 1000 * second
+        base = dict(schema=1, group=0, second=second, start_ms=start, end_ms=start + 1000,
+                    ready=True, samples=2)
         for relay in range(3):
-            events.append(event(
-                "shard_second", schema=1, group=0, relay=relay, second=second,
-                start_ms=start, end_ms=start + 1000, ready=True, sessions_min=20_000,
-                samples=2, offered=1030, verified=1021, failed=0,
-                pending_start=9 + 9 * second, pending_end=18 + 9 * second,
-                p50_us=123, p95_us=150, p99_us=159,
-            ))
+            row = traffic(offers, offers, pending, pending, (relay + 1) * 100)
+            events.append(event("shard_second", **base, relay=relay, sessions_min=exits,
+                                observed_ms=[start + relay + 1, start + relay + 602], **row))
+        events.append(event("shard_aggregate", **base, sessions_min=exits * 3,
+                            observed_ms=[start + 3, start + 604], **pooled(row)))
+    relays = []
+    for relay in range(3):
+        us = (relay + 1) * 100
+        warmup = traffic(offers * 3, offers * 3 - pending, 0, 0, us)
+        drain = traffic(0, pending, pending, pending, us)
+        relays.append(dict(relay=relay, warmup=warmup, drain=drain))
+    aggregate = dict(relay=None, warmup=pooled(warmup), drain=pooled(drain))
+    events.append(event("shard_drain", schema=1, group=0, joined=True, accounting_errors=0,
+                        relays=relays, aggregate=aggregate))
     return events
+
+
+def bucket(events, phase):
+    """Return the three relays followed by the aggregate for a given bucket."""
+    if isinstance(phase, int):
+        return [e["facts"] for e in events[1 + 4 * phase:5 + 4 * phase]]
+    drain = events[-1]["facts"]
+    return [r[phase] for r in [*drain["relays"], drain["aggregate"]]]
+
+
+def reconcile_sums(events, *phases):
+    # Keep aggregate counts aligned when testing a different invariant.
+    for phase in phases:
+        *hosts, total = bucket(events, phase)
+        for key in COUNTERS:
+            total[key] = sum(row[key] for row in hosts)
 
 
 def jsonl(events):
@@ -39,7 +101,7 @@ def jsonl(events):
 
 
 class Capacity(unittest.TestCase):
-    def run_check(self, events, *flags, code=0, seconds=2, control=True):
+    def run_check(self, events, *flags, code=0, seconds=2, control=True, reason=None):
         argv = ["--seconds", str(seconds), *flags]
         if control:
             argv.append("--control")
@@ -50,242 +112,496 @@ class Capacity(unittest.TestCase):
         report = json.loads(out.getvalue())
         self.assertEqual(result, code, report.get("reason", report.get("failures")))
         self.assertIs(report["production_pass"], False)
+        if reason is not None:
+            self.assertIn(reason, report["reason"])
         return report
 
-    def test_contract_and_legacy_stdout_are_loopback_even_at_release_numbers(self):
+    def test_five_seconds_of_condor_shaped_echo_with_warmup_and_drain(self):
         events = [event("relays", groups=1, relays_each=3, ready=[3], after_seconds=1.5),
-                  event("registered", exits_each=60_000), event("exits", up=[60_000]),
-                  event("steady", up=[60_000]), *reversed(trial(20)),
-                  event("result", stop="none", before={"failed": {}}, after={"failed": {}})]
+                  event("registered", exits_each=9, at_seconds=1),
+                  event("exits", up=[9], of_each=9, failed_attempts=0, spread={"sessions": [3]*3}),
+                  *trial(5, small=True)]
+        self.assertEqual(len(events), 3 + 1 + 15 + 5 + 1)
+        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
+            path = Path(directory) / "small.jsonl"
+            path.write_bytes(jsonl(events).encode())
+            report = self.run_check("", *SMALL, str(path), seconds=5)
+            path.write_bytes(b"\xff")
+            self.run_check("", *SMALL, str(path), seconds=5, code=2, reason="invalid JSON")
+        self.assertEqual(report["status"], "loopback_control")
+        self.assertEqual(report["window"]["requested_rps"], 60)
+        self.assertEqual(report["window"]["http"], "HTTP/1.1 GET")
+        self.assertEqual(report["warmup"]["aggregate"]["verified"], 177)
+        self.assertEqual(len(report["seconds"]), 5)
+        for i, second in enumerate(report["seconds"]):
+            self.assertEqual(second["start_ms"], 4500 + i * 1000)
+            self.assertEqual([r["relay"] for r in second["relays"]], [0, 1, 2])
+            total = second["aggregate"]
+            self.assertEqual(total["sessions_min"], 9)
+            self.assertEqual([total[k] for k in ("offered", "verified", "late", "pending_end")],
+                             [60, 60, 3, 3])
+            self.assertEqual([total[k] for k in ("p50_us", "p95_us", "p99_us")], [200, 300, 300])
+            self.assertIsNone(total["recomputed_latency_us"])
+        drain = report["drain"]["aggregate"]
+        self.assertEqual([drain[k] for k in ("offered", "verified", "late", "pending_end")],
+                         [0, 3, 3, 0])
+        totals = report["including_warmup_and_drain"]["aggregate"]
+        self.assertEqual([totals[k] for k in ("offered", "verified", "late", "outstanding")],
+                         [480, 480, 18, 0])
+        for key in ("retries", "unaccounted_writes"):
+            self.assertIsNone(totals[key])
+        self.assertIsNone(report["evidence"]["replay_excluded"])
+
+    def test_empty_drain_still_requires_a_receipt(self):
+        events = trial(5, small=True, pending=0)
+        report = self.run_check(events, *SMALL, seconds=5)
+        self.assertIsNone(report["drain"]["aggregate"]["p50_us"])
+        self.assertEqual(report["drain"]["aggregate"]["late"], 0)
+        self.run_check(events[:-1], *SMALL, seconds=5, code=3, reason="missing shard_drain")
+
+    def test_condor_half_open_odd_window_preserves_the_unresolved_offer(self):
+        # Transcribe the call outcomes in shard/fixture_tests.rs at 6e819d8e.
+        # Only relay zero has offers. One expires in drain, one never ends.
+        events = trial(3, pending=0)
+        for phase, offered, verified, start, late, us in (
+            ("warmup", 4, 1, 0, 0, 499_999),
+            (0, 2, 2, 3, 1, 1),
+            (1, 1, 1, 3, 1, 1),
+            (2, 1, 1, 3, 1, 1_999_999),
+            ("drain", 0, 1, 3, 2, 1),
+        ):
+            active = traffic(offered, verified, start, late, us)
+            if phase == "warmup":
+                active["origin_receipts_for_offers"] = 2
+            elif phase == 0:
+                active.update(p95_us=999_999, p99_us=999_999)
+            elif phase == "drain":
+                active.update(failed=1, lost=1, expired=1, pending_end=1)
+            first, second, third, total = bucket(events, phase)
+            first.update(active)
+            total.update(active)
+            second.update(traffic(0, 0, 0, 0, None))
+            third.update(traffic(0, 0, 0, 0, None))
+        report = self.run_check(events, seconds=3, code=1)
+        self.assertIn("relay 0: outstanding after drain", report["failures"])
+        self.assertIn("drain relay 0: lost", report["failures"])
+        total = report["including_warmup_and_drain"]["aggregate"]
+        self.assertEqual([total[k] for k in ("offered", "verified", "late", "expired", "outstanding")],
+                         [8, 6, 5, 1, 1])
+
+    def test_condor_pooled_nearest_rank_is_weighted_by_calls(self):
+        # Same 98/1/1 split and ranks as the producer's 100-call fixture.
+        events = trial(pending=0)
+        first, second, third, total = bucket(events, 0)
+        first.update(traffic(98, 98, 0, 0, 49), p95_us=94, p99_us=98)
+        second.update(traffic(1, 1, 0, 0, 99))
+        third.update(traffic(1, 1, 0, 0, 100))
+        total.update(traffic(100, 100, 0, 0, 50), p95_us=95, p99_us=99)
+        pooled = self.run_check(events, code=1)["seconds"][0]["aggregate"]
+        self.assertEqual([pooled[k] for k in ("p50_us", "p95_us", "p99_us")], [50, 95, 99])
+
+    def test_release_shaped_loopback_never_passes_production_even_if_relabelled(self):
+        events = trial(20)
         report = self.run_check(events, control=False, code=3, seconds=20)
         self.assertEqual(report["status"], "incomplete")
         self.assertIn("distinct physical", report["limitation"])
-        self.assertEqual(report["window"]["profile"], "echo")
-        self.assertEqual(len(report["seconds"]), 20)
-        for second, row in enumerate(report["seconds"]):
-            self.assertEqual(row["second"], second)
-            self.assertEqual(row["start_ms"], 4500 + 1000 * second)
-            self.assertEqual([r["relay"] for r in row["relays"]], [0, 1, 2])
-            total = row["aggregate"]
-            self.assertEqual(total["sessions_min_sum"], 60_000)
-            self.assertEqual((total["offered"], total["verified"], total["failed"]), (3090, 3063, 0))
-            self.assertEqual(total["pending_start"], 27 + 27 * second)
-            self.assertEqual(total["pending_end"], 54 + 27 * second)
-            self.assertIsNone(total["rejected"])
-        self.assertEqual(self.run_check(events, seconds=20)["status"], "loopback_control")
-
-    def test_small_control_must_match_the_explicit_plan(self):
-        events = trial()
-        events[0]["facts"].update(target_exits_per_host=2, target_rps_per_host=4, profile="small")
-        for item in events[1:]:
-            item["facts"].update(sessions_min=2, offered=4, verified=4, pending_start=0,
-                                 pending_end=0, p95_us=159)
-        flags = ["--target-exits-per-host", "2", "--target-rps-per-host", "4", "--profile", "small"]
-        report = self.run_check(events, *flags)
-        self.assertEqual(report["window"]["profile"], "small")
-        self.assertEqual(report["seconds"][0]["aggregate"]["verified"], 12)
-        self.assertIn("target", self.run_check(events, "--profile", "small", code=2)["reason"])
-        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            main(["--seconds", "2", *flags])
-
-    def test_documented_file_control_redacts_trial_ids_and_rejects_mixed_trials(self):
-        events = trial(20)
-        marker = "SYNTHETIC_TRIAL_ID"
-        for item in events:
-            item["facts"]["trial_id"] = marker
-        events[0]["facts"].update(target_exits_per_host=10, target_rps_per_host=5,
-                                  start_ms=4500, end_ms=24500)
-        for item in events[1:]:
-            item["facts"].update(sessions_min=10, offered=5, verified=5, pending_start=0,
-                                 pending_end=0, p95_us=159, lost=0, late=0, rejected=0, retries=0)
-        with TemporaryDirectory(dir=Path(__file__).parent) as directory:
-            path = Path(directory) / "small.jsonl"
-            flags = ["--profile", "echo", "--target-exits-per-host", "10",
-                     "--target-rps-per-host", "5", str(path)]
-            path.write_bytes(jsonl(events).encode())
-            report = self.run_check("", *flags, seconds=20)
-            self.assertNotIn(marker, json.dumps(report))
-            self.assertEqual(report["seconds"][-1]["aggregate"]["rejected"], 0)
-            events[-1]["facts"]["trial_id"] = "another"
-            path.write_bytes(jsonl(events).encode())
-            failed = self.run_check("", *flags, seconds=20, code=2)
-            self.assertIn("trial_id mismatch", failed["reason"])
-            self.assertNotIn(marker, json.dumps(failed))
-            path.write_bytes(b"\xff")
-            self.assertIn("invalid JSON", self.run_check("", *flags, seconds=20, code=2)["reason"])
-
-    def test_offered_is_not_an_upper_bound_when_warmup_calls_complete(self):
-        events = trial()
-        events[1]["facts"].update(offered=995, verified=1004, pending_end=0)
-        events[4]["facts"].update(pending_start=0, offered=1048)
-        self.assertEqual(self.run_check(events)["failures"], [])
-
-    def test_good_mean_and_good_shard_total_cannot_hide_one_slow_host_second(self):
-        events = trial()
-        # Carry the shortfall and clear it next second. Every offer is accounted for.
-        events[1]["facts"].update(verified=999, pending_end=40)
-        events[4]["facts"].update(verified=1043, pending_start=40)
-        report = self.run_check(events, code=1)
-        self.assertEqual(report["failures"], ["second 0 relay 0: verified below target"])
-        self.assertEqual(report["seconds"][0]["aggregate"]["verified"], 3041)
-        self.assertEqual(report["seconds"][1]["aggregate"]["verified"], 3085)
-
-    def test_session_minimum_and_readiness_are_per_relay(self):
-        events = trial()
-        events[2]["facts"]["sessions_min"] = 19_999
-        events[3]["facts"]["sessions_min"] = 20_001
-        events[6]["facts"]["ready"] = False
-        report = self.run_check(events, code=1)
         self.assertEqual(report["seconds"][0]["aggregate"]["sessions_min_sum"], 60_000)
-        self.assertIs(report["seconds"][1]["aggregate"]["ready"], False)
-        self.assertEqual(report["failures"], ["second 0 relay 1: sessions_min below target",
-                                              "second 1 relay 2: not ready"])
+        self.assertEqual(self.run_check(events, seconds=20)["status"], "loopback_control")
+        for scope, hosts in (("physical", ["one"]*3), ("physical", ["a", "b", "c"]),
+                             ("loopback", ["one"]*3)):
+            copy = deepcopy(events)
+            copy[0]["facts"].update(scope=scope, host_ids=hosts)
+            self.run_check(copy, seconds=20, code=2, control=False)
+        events[0]["facts"]["scope"] = "physical"
+        self.run_check(events, seconds=20, code=2, reason="distinct physical")
 
-    def test_rejections_losses_lateness_and_retries_are_never_success(self):
-        for key in ("rejected", "lost", "late", "retries", "unaccounted_writes"):
+    def test_review_case_cannot_finish_with_one_unresolved_offer(self):
+        events = trial(pending=0)
+        last = bucket(events, 1)[0]
+        last.update(offered=1001, verified=1000, pending_end=1, origin_receipts_for_offers=1000)
+        reconcile_sums(events, 1)
+        self.run_check(events[:-1], code=3, reason="missing shard_drain")
+        self.run_check(events, code=2, reason="carry over")
+        bucket(events, "drain")[0].update(pending_start=1, pending_end=1)
+        reconcile_sums(events, "drain")
+        report = self.run_check(events, code=1)
+        self.assertIn("relay 0: outstanding after drain", report["failures"])
+        self.assertEqual(report["including_warmup_and_drain"]["aggregate"]["outstanding"], 1)
+
+    def test_explicit_plan_must_match_supported_workload(self):
+        self.run_check(trial(5, small=True), seconds=5, code=2, reason="target")
+        for arguments in (["--seconds", "5", *SMALL], ["--seconds", "61"], ["--seconds", "1"], []):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main(arguments)
+        for key, value in (
+            ("schema", True), ("relays", 4), ("seconds", 1), ("target_rps_per_host", 999),
+            ("profile", "other"), ("start_ms", 5000), ("end_ms", 6499), ("warmup_seconds", 0),
+            ("http", "POST"), ("request_body_bytes", False), ("response", "status only"),
+            ("selection", "pinned"), ("attribution", "owner"), ("requested_rps", 0),
+            ("callers_per_relay", [102, 101, 103]), ("shares", [0, 0, 0]), ("patience_seconds", 0),
+            ("sample_offsets_ms", [0, 500]), ("sample_timeout_ms", 500), ("transport", "other"),
+        ):
             with self.subTest(key=key):
                 events = trial()
-                for item in events[1:]:
-                    item["facts"][key] = 0
-                events[3]["facts"][key] = 1
-                report = self.run_check(events, code=1)
-                self.assertIn(f"second 0 relay 2: {key}", report["failures"])
-                self.assertEqual(report["seconds"][0]["aggregate"][key], 1)
+                events[0]["facts"][key] = value
+                self.run_check(events, code=2)
+
+    def test_one_bad_second_with_a_green_shard_and_green_means(self):
         events = trial()
-        events[1]["facts"].update(failed=1, offered=1031, rejected=1)
+        bucket(events, 0)[0].update(verified=999, pending_end=23)
+        bucket(events, 1)[0].update(verified=1043, pending_start=23, late=23)
+        reconcile_sums(events, 0, 1)
         report = self.run_check(events, code=1)
-        self.assertIn("second 0 relay 0: failed", report["failures"])
-        self.assertIsNone(report["seconds"][0]["aggregate"]["rejected"])
+        self.assertEqual(report["failures"], ["second 0 relay 0: verified below target"])
+        self.assertEqual([s["aggregate"]["verified"] for s in report["seconds"]], [3041, 3085])
 
-    def test_missing_duplicate_or_unusable_receipts(self):
+    def test_minimum_of_aligned_sums_can_exceed_sum_of_minima(self):
         events = trial()
-        for data, code, fragment in (
-            ([], 3, "shard_window"), (events[1:], 3, "shard_window"),
-            (events[:2] + events[3:], 3, "expected 6"), (events[:-3], 3, "expected 6"),
-            (events + events[:1], 2, "duplicate shard_window"),
-            (events[:-1] + events[1:2], 2, "duplicate shard_second"),
-            ([event("result", stop="none", spread={"sessions": [20_000] * 3})], 3, "shard_window"),
-            (jsonl(events) + "{", 2, "invalid JSON"),
-            (jsonl(events).replace('"schema": 1', '"schema": 2, "schema": 1', 1), 2, "duplicate JSON"),
-        ):
-            with self.subTest(fragment=fragment):
-                self.assertIn(fragment, self.run_check(data, code=code)["reason"])
+        # Hosts 0 and 1 exchange one session between slots. Neither has
+        # enough in both slots, although each aligned sum reaches 60,000.
+        a, b, c, total = bucket(events, 0)
+        a["sessions_min"] = b["sessions_min"] = 19_999
+        c["sessions_min"] = 20_001
+        report = self.run_check(events, code=1)
+        self.assertEqual(len(report["failures"]), 2)
+        result = report["seconds"][0]["aggregate"]
+        self.assertEqual((result["sessions_min"], result["sessions_min_sum"]), (60_000, 59_999))
+        self.assertIsNone(result["recomputed_sessions_min"])
+        for impossible in (59_998, 60_001):
+            total["sessions_min"] = impossible
+            self.run_check(events, code=2)
 
-    def test_plan_group_relay_second_and_clock_must_match(self):
+    def test_two_fresh_slots_and_matching_aggregate_readiness(self):
+        events = trial()
+        a, b, c, total = bucket(events, 0)
+        b["observed_ms"] = [4749, 5349]
+        total["observed_ms"] = [4749, 5349]
+        self.run_check(events)
+        total["observed_ms"] = a["observed_ms"]
+        self.run_check(events, code=2, reason="aggregate observations")
+        total["observed_ms"] = b["observed_ms"]
+        c["ready"] = False
+        self.run_check(events, code=2, reason="aggregate observations")
+        total["ready"] = False
+        report = self.run_check(events, code=1)
+        self.assertIn("second 0 relay 2: not ready", report["failures"])
+        for observed in ([4499, 5100], [4750, 5100], [4500, 5099], [4500, 5350], [4500, 4500]):
+            with self.subTest(observed=observed):
+                a["observed_ms"] = observed
+                self.run_check(events, code=2, reason="stale")
+        a.update(samples=1, observed_ms=[4500, None], sessions_min=None, ready=False)
+        self.run_check(events, code=3, reason="observed_ms")
+        a.update(samples=2)
+        self.run_check(events, code=2, reason="sample count")
+
+    def test_wrong_group_relay_second_or_clock(self):
         for index, changes, fragment in (
-            (0, {"scope": "physical"}, "distinct physical"),
-            (0, {"relays": 4}, "three relays"), (0, {"seconds": 1}, "duration"),
-            (0, {"profile": "other"}, "profile"), (0, {"start_ms": 0}, "clock"),
-            (0, {"target_rps_per_host": 999}, "target"), (0, {"schema": True}, "schema"),
             (1, {"schema": 2}, "schema"), (1, {"group": 1}, "group"),
             (1, {"relay": 3}, "relay"), (2, {"relay": 0}, "duplicate"),
             (2, {"second": 2}, "second"), (2, {"second": 1}, "duplicate"),
             (2, {"end_ms": 5499}, "full second"),
             (5, {"start_ms": 5501, "end_ms": 6501}, "misaligned"),
-            (6, {"start_ms": 4500, "end_ms": 5500}, "misaligned"),
-            (6, {"trial_id": "x"}, "trial_id"),
+            (4, {"relay": None}, "unexpected"), (8, {"second": 0}, "duplicate"),
+            (8, {"start_ms": 4500}, "misaligned"), (-1, {"group": 2}, "group"),
         ):
             with self.subTest(changes=changes):
                 events = trial()
                 events[index]["facts"].update(changes)
-                self.assertIn(fragment, self.run_check(events, code=2)["reason"])
+                self.run_check(events, code=2, reason=fragment)
 
-    def test_pending_is_conserved_at_every_boundary_by_relay(self):
+    def test_replayed_observations_duplicate_trials_and_mixed_trial_ids(self):
         events = trial()
-        events[1]["facts"]["pending_end"] -= 1
-        self.assertIn("unbalanced", self.run_check(events, code=2)["reason"])
+        self.run_check(events + events, code=2, reason="duplicate")
+        # Relabel the earlier receipt and its clock, retaining its old observation times.
+        events[5] = deepcopy(events[1])
+        events[5]["facts"].update(second=1, start_ms=5500, end_ms=6500)
+        self.run_check(events, code=2, reason="stale")
+        marker = "SYNTHETIC_PRIVATE_MARKER"
         events = trial()
-        events[4]["facts"].update(pending_start=19, pending_end=28)
-        events[5]["facts"].update(pending_start=17, pending_end=26)
-        self.assertIn("carry over", self.run_check(events, code=2)["reason"])
+        for item in events:
+            item["facts"]["trial_id"] = marker
+        self.assertNotIn(marker, json.dumps(self.run_check(events)))
+        for index in (1, 4, -1):
+            copy = deepcopy(events)
+            copy[index]["facts"]["trial_id"] = "other"
+            report = self.run_check(copy, code=2, reason="trial_id mismatch")
+            self.assertNotIn(marker, json.dumps(report))
 
-    def test_unknown_or_stale_samples_and_missing_fields_are_incomplete(self):
-        for key in ("sessions_min", "ready", "samples", "offered", "failed", "verified",
-                    "pending_start", "pending_end", "p99_us"):
-            for missing in (False, True):
-                with self.subTest(key=key, missing=missing):
-                    events = trial()
-                    events[1]["facts"][key] = None
-                    if missing:
-                        del events[1]["facts"][key]
-                    self.assertEqual(self.run_check(events, code=3)["status"], "incomplete")
+    def test_missing_duplicate_unknown_and_malformed_evidence(self):
         events = trial()
-        events[1]["facts"]["samples"] = 0
-        self.assertIn("fresh", self.run_check(events, code=3)["reason"])
-        events[1]["facts"].update(samples=2, first_sample_ms=4500, last_sample_ms=5499)
-        self.run_check(events)
-        for key, value in (("first_sample_ms", 4499), ("last_sample_ms", 5500)):
+        for index in (0, 1, 4, -1):
+            with self.subTest(event=events[index]["event"]):
+                copy = deepcopy(events)
+                copy.pop(index)
+                self.run_check(copy, code=3, reason=events[index]["event"])
+                self.run_check(events + [events[index]], code=2, reason="duplicate")
+        self.run_check(events[:5] + events[-1:], code=3, reason="second 1")
+        for key in ("sessions_min", "ready", "samples", "observed_ms", "offered", "failed",
+                    "pending_start", "pending_end", "p99_us", "lost", "late",
+                    "origin_receipts_for_offers", "duplicate_receipts"):
             with self.subTest(key=key):
-                events = trial()
-                events[1]["facts"][key] = value
-                self.assertIn("stale", self.run_check(events, code=2)["reason"])
-
-    def test_latency_order_rank_clock_and_carry_are_possible(self):
-        for changes in (
-            {"p50_us": 0}, {"p95_us": 122}, {"p99_us": 149},
-            {"p99_us": 5_500_000}, {"p99_us": 1_000_000},
-            {"offered": 10, "verified": 1},
+                copy = deepcopy(events)
+                del copy[1]["facts"][key]
+                self.run_check(copy, code=3, reason=key)
+                if key != "observed_ms":
+                    copy[1]["facts"][key] = None
+                    self.run_check(copy, code=3)
+        for data, fragment in (
+            (jsonl(events) + "{", "invalid JSON"),
+            (jsonl(events).replace('"schema": 1', '"schema": 2, "schema": 1', 1), "duplicate JSON"),
+            (jsonl(events) + '["bad"]', "object"),
         ):
-            with self.subTest(changes=changes):
-                events = trial()
-                events[1]["facts"].update(changes)
-                self.assertIn("latency", self.run_check(events, code=2)["reason"])
-        events = trial()
-        events[1]["facts"].update(pending_start=11, offered=1028, p99_us=1_000_001)
-        totals = self.run_check(events)["seconds"][0]["aggregate"]
-        self.assertEqual(totals["p50_us"], 123)
-        self.assertIsNone(totals["p99_us"])
-        self.assertEqual(totals["p99_us_bounds"], [159, 1_000_001])
+            self.run_check(data, code=2, reason=fragment)
 
-    def test_no_completions_have_no_latency_and_fail_the_floor(self):
+    def test_drain_structure_join_and_accounting(self):
+        for key, value in (("joined", False), ("accounting_errors", 1)):
+            events = trial()
+            events[-1]["facts"][key] = value
+            self.assertEqual(self.run_check(events, code=1)["status"], "failed")
         events = trial()
-        events[5]["facts"].update(verified=0, pending_end=1048, p50_us=None, p95_us=None, p99_us=None)
+        footer = events[-1]["facts"]
+        footer["aggregate"]["relay"] = 0
+        self.run_check(events, code=2, reason="null relay")
+        footer["aggregate"]["relay"] = None
+        footer["relays"][1]["relay"] = 0
+        self.run_check(events, code=2, reason="duplicate drain relay")
+        footer["relays"].pop()
+        self.run_check(events, code=2, reason="three drain relays")
+        for phase in ("warmup", "drain"):
+            copy = trial()
+            del copy[-1]["facts"]["aggregate"][phase]
+            self.run_check(copy, code=3, reason=phase)
+
+    def test_aggregate_must_add_up_in_every_bucket(self):
+        for phase in ("warmup", 0, 1, "drain"):
+            for key in COUNTERS:
+                with self.subTest(phase=phase, key=key):
+                    events = trial()
+                    total = bucket(events, phase)[-1]
+                    total[key] += 1
+                    self.run_check(events, code=2)
+            events = trial()
+            total = bucket(events, phase)[-1]
+            # Still balanced in isolation. Each row has to match the others.
+            total["pending_start"] += 1
+            total["pending_end"] += 1
+            self.run_check(events, code=2, reason="aggregate mismatch")
+
+    def test_pending_cannot_move_between_relays_or_jump_a_boundary(self):
+        for phase in ("warmup", 0, 1, "drain"):
+            with self.subTest(phase=phase):
+                events = trial(pending=2)
+                a, b, _, _ = bucket(events, phase)
+                if phase == "warmup":
+                    a.update(verified=a["verified"] - 1, pending_end=3)
+                    b.update(verified=b["verified"] + 1, pending_end=1)
+                elif phase == "drain":
+                    a.update(pending_start=1, verified=1, late=1)
+                    b.update(pending_start=3, verified=3, late=3)
+                else:
+                    a.update(pending_start=3, pending_end=3)
+                    b.update(pending_start=1, pending_end=1, late=1)
+                    a["late"] = 3
+                # Aggregate remains identical at every boundary.
+                self.run_check(events, code=2, reason="carry over")
+        events = trial()
+        bucket(events, 0)[1]["pending_end"] = 0
+        self.run_check(events, code=2, reason="unbalanced")
+
+    def test_start_empty_and_no_new_drain_offers(self):
+        events = trial()
+        bucket(events, "warmup")[0].update(pending_start=1, pending_end=2)
+        reconcile_sums(events, "warmup")
+        self.run_check(events, code=2, reason="carry over")
+        events = trial()
+        bucket(events, "drain")[2].update(offered=1, verified=2, origin_receipts_for_offers=1)
+        reconcile_sums(events, "drain")
+        self.run_check(events, code=2, reason="new offer in drain")
+
+    def test_late_counts_are_crossings_not_expirations(self):
+        events = trial()
+        bucket(events, 0)[0].update(offered=999, verified=1000, pending_end=0,
+                                    origin_receipts_for_offers=999)
+        bucket(events, 1)[0].update(offered=1022, pending_start=0, late=0,
+                                    origin_receipts_for_offers=1022)
+        reconcile_sums(events, 0, 1)
+        self.assertEqual(self.run_check(events)["failures"], [])
+        for phase, late in (("warmup", 1), (0, 0), (1, 1), ("drain", 0)):
+            with self.subTest(phase=phase):
+                copy = deepcopy(events)
+                bucket(copy, phase)[0]["late"] = late
+                reconcile_sums(copy, phase)
+                self.run_check(copy, code=2, reason="late")
+
+    def test_failure_partition_and_origin_receipts(self):
+        for phase in ("warmup", 0, "drain"):
+            for key in ("lost", "rejected", "invalid"):
+                with self.subTest(phase=phase, key=key):
+                    events = trial(pending=2)
+                    row = bucket(events, phase)[2]
+                    row.update(verified=row["verified"] - 1, failed=1)
+                    row[key] = 1
+                    # A failure in drain must correspond to an offer before cutoff.
+                    offered_in = 1 if phase == "drain" else phase
+                    origin = bucket(events, offered_in)[2]
+                    origin["origin_receipts_for_offers"] -= 1
+                    reconcile_sums(events, phase, offered_in)
+                    report = self.run_check(events, code=1)
+                    self.assertTrue(any(key in f for f in report["failures"]))
+        for bad in ({"rejected": 1}, {"expired": 1}, {"not_sent": 1},
+                    {"origin_receipts_for_offers": 1022}, {"duplicate_receipts": 1},
+                    {"unverified_receipts_for_offers": 1022}):
+            events = trial()
+            bucket(events, 0)[0].update(bad)
+            self.run_check(events, code=2)
+
+    def test_late_expiry_is_charged_once_to_completion_and_receipt_to_offer(self):
+        events = trial(pending=2)
+        # One warmup request reaches the origin but expires in the drain.
+        # In measured seconds each relay carries one of its two pending calls.
+        bucket(events, "warmup")[2]["unverified_receipts_for_offers"] = 1
+        for second in (0, 1):
+            bucket(events, second)[2]["late"] = 1
+        bucket(events, "drain")[2].update(verified=1, failed=1, lost=1, expired=1)
+        reconcile_sums(events, "warmup", 0, 1, "drain")
+        report = self.run_check(events, code=1)
+        total = report["including_warmup_and_drain"]["aggregate"]
+        self.assertEqual([total[k] for k in ("failed", "expired", "lost", "outstanding")],
+                         [1, 1, 1, 0])
+        self.assertIn("warmup relay 2: unverified_receipts_for_offers", report["failures"])
+        self.assertIn("drain relay 2: lost", report["failures"])
+        # The same final totals are impossible if both warmup calls succeeded in second 0.
+        bucket(events, 0)[2]["late"] = 2
+        reconcile_sums(events, 0)
+        self.run_check(events, code=2, reason="cannot match origin receipts")
+
+    def test_duplicate_receipts_never_count_as_success(self):
+        events = trial()
+        bucket(events, 0)[0].update(verified=1020, failed=1, invalid=1, duplicate_receipts=1,
+                                    origin_receipts_for_offers=1022, unverified_receipts_for_offers=2)
+        reconcile_sums(events, 0)
+        self.run_check(events, code=2, reason="accounting_errors")
+        events[-1]["facts"]["accounting_errors"] = 1
+        report = self.run_check(events, code=1)
+        self.assertIn("second 0 relay 0: duplicate_receipts", report["failures"])
+
+    def test_zero_and_unknown_retries_or_writes_are_distinct(self):
+        for key in ("retries", "unaccounted_writes"):
+            events = trial()
+            for phase in ("warmup", 0, 1, "drain"):
+                for row in bucket(events, phase):
+                    row[key] = 0
+            self.assertEqual(self.run_check(events)["including_warmup_and_drain"]["aggregate"][key], 0)
+            for phase in ("warmup", 0, 1, "drain"):
+                with self.subTest(key=key, phase=phase):
+                    copy = deepcopy(events)
+                    first, _, _, total = bucket(copy, phase)
+                    first[key] = 1
+                    self.run_check(copy, code=2, reason="aggregate mismatch")
+                    total[key] = 1
+                    report = self.run_check(copy, code=1)
+                    self.assertEqual(report["including_warmup_and_drain"]["aggregate"][key], 1)
+                    first[key] = None
+                    self.run_check(copy, code=3, reason="partial aggregate")
+
+    def test_latency_ranks_and_clocks_include_warmup_and_drain(self):
+        for phase, key, value in (
+            ("warmup", "p99_us", 3_000_000), (0, "p50_us", 0), (0, "p95_us", 99),
+            (0, "p99_us", 4_000_000), (0, "p99_us", 1_000_000), ("drain", "p99_us", 101),
+        ):
+            with self.subTest(phase=phase, key=key, value=value):
+                events = trial()
+                bucket(events, phase)[0][key] = value
+                self.run_check(events, code=2, reason="latency")
+        events = trial(pending=0)
+        bucket(events, "drain")[0]["p50_us"] = 1
+        self.run_check(events, code=2, reason="latency without verified")
+
+    def test_one_warmup_call_cannot_be_counted_twice_even_across_seconds(self):
+        # At n=1021 each p99 implies at least 11 long completions. Both
+        # sets of long requests had to be pending at the first boundary.
+        events = trial(pending=11)
+        bucket(events, 0)[0]["p99_us"] = 1_000_000
+        bucket(events, 1)[0]["p99_us"] = 2_000_000
+        self.run_check(events, code=2, reason="more pending")
+        events = trial(pending=22)
+        bucket(events, 0)[0]["p99_us"] = 1_000_000
+        bucket(events, 1)[0]["p99_us"] = 2_000_000
+        # All 22 warmup calls were already consumed by late answers in second zero.
+        self.run_check(events, code=2, reason="more pending")
+        bucket(events, 0)[0]["late"] = 11
+        reconcile_sums(events, 0)
+        self.run_check(events)
+
+    def test_impossible_pooled_rank_within_host_extrema(self):
+        events = trial()
+        # Exactly three drain answers at 100, 200, 300. The median cannot be 150.
+        bucket(events, "drain")[-1]["p50_us"] = 150
+        self.run_check(events, code=2, reason="impossible pooled latency")
+        for phase in ("warmup", 0, "drain"):
+            events = trial()
+            bucket(events, phase)[-1].update(p95_us=301, p99_us=301)
+            self.run_check(events, code=2, reason="pooled latency")
+
+    def test_carried_calls_cannot_finish_before_their_minimum_age(self):
+        events = trial(pending=11)
+        bucket(events, 0)[0]["late"] = 0
+        reconcile_sums(events, 0)
+        # All 11 warmup calls cross the entire first second. The p99 of
+        # the next 1,021 completions cannot still be only 100 microseconds.
+        self.run_check(events, code=2, reason="too short")
+        bucket(events, 1)[0]["p99_us"] = 1_000_001
+        self.run_check(events)
+        events = trial()
+        bucket(events, 1)[0]["late"] = 0
+        reconcile_sums(events, 1)
+        self.run_check(events, code=2, reason="too short")
+        first, _, _, total = bucket(events, "drain")
+        first.update(p50_us=1_100_000, p95_us=1_100_000, p99_us=1_100_000)
+        total.update(p50_us=300, p95_us=1_100_000, p99_us=1_100_000)
+        self.run_check(events)
+
+    def test_histograms_allow_independent_recomputation_not_averaging(self):
+        events = trial()
+        *hosts, total = bucket(events, 0)
+        for index, row in enumerate(hosts, start=1):
+            row["latency_histogram_us"] = [[100 * index, 1021]]
+        pooled = self.run_check(events)["seconds"][0]["aggregate"]
+        self.assertEqual(pooled["recomputed_latency_us"],
+                         {"p50_us": 200, "p95_us": 300, "p99_us": 300})
+        total["p50_us"] = 150
+        self.run_check(events, code=2, reason="merged histograms")
+        total["p50_us"] = 200
+        for bad in ([[100, 1020]], [[100, 900], [100, 121]], [[100, True]], [[101, 1021]], 1021):
+            hosts[0]["latency_histogram_us"] = bad
+            self.run_check(events, code=2, reason="histogram")
+        # The p99 alone misses the long tail. One late call cannot cover two.
+        hosts[0]["latency_histogram_us"] = [[100, 1019], [1_000_000, 2]]
+        self.run_check(events, code=2, reason="more late")
+
+    def test_empty_measured_bucket_has_null_latency_and_misses_the_floor(self):
+        events = trial(pending=0)
+        bucket(events, 0)[0].update(verified=0, pending_end=1021, p50_us=None, p95_us=None, p99_us=None)
+        bucket(events, 1)[0].update(pending_start=1021, verified=2042, late=1021)
+        bucket(events, 1)[-1]["p50_us"] = 100
+        reconcile_sums(events, 0, 1)
         self.assertIn("verified below target", self.run_check(events, code=1)["failures"][0])
 
-    def test_different_seconds_cannot_spend_the_same_warmup_calls(self):
-        events = trial()
-        # Each p99 implies at least 11 completions offered before the first boundary.
-        events[1]["facts"].update(pending_start=11, offered=1028, p99_us=1_000_000)
-        events[4]["facts"]["p99_us"] = 2_000_000
-        self.assertIn("latency", self.run_check(events, code=2)["reason"])
-        events[1]["facts"].update(pending_start=22, offered=1017)
-        self.run_check(events)
-
-    def test_pool_only_reconciled_latency_counts(self):
-        events = trial()
-        for index, base in enumerate((10, 20, 30), start=1):
-            events[index]["facts"].update(
-                p50_us=base, p95_us=base + 1, p99_us=base + 2,
-                latency_histogram_us=[[base, 900], [base + 1, 100], [base + 2, 21]],
-            )
-        total = self.run_check(events)["seconds"][0]["aggregate"]
-        self.assertEqual([total[k] for k in ("p50_us", "p95_us", "p99_us")], [20, 30, 31])
-        del events[1]["facts"]["latency_histogram_us"]
-        self.assertIsNone(self.run_check(events)["seconds"][0]["aggregate"]["p95_us"])
-        for bad in ([[10, 1021]], [[10, 1020]], [[10, 900], [10, 121]], [[10, False]], 1021):
-            with self.subTest(bad=bad):
-                events[1]["facts"]["latency_histogram_us"] = bad
-                self.assertIn("histogram", self.run_check(events, code=2)["reason"])
-
-    def test_context_cannot_contradict_the_receipts(self):
-        for bad in (event("registered", exits_each=59_999), event("exits", up=[30_000, 30_000]),
-                    event("exits", up=[60_000], failed_attempts=1),
-                    event("steady", errors=1), event("relays", groups=1, relays_each=3, ready=[3.0]),
-                    event("steady", invalid_number=float("nan"))):
-            with self.subTest(event=bad):
-                self.run_check(trial() + [bad], code=2)
-
-    def test_invalid_types_and_errors_are_redacted(self):
+    def test_context_types_and_diagnostics_do_not_leak_input(self):
         marker = "SYNTHETIC_PRIVATE_MARKER"
-        for key, value in (("verified", True), ("ready", 1), ("relay", False), ("offered", 1030.0),
+        for key, value in (("verified", True), ("ready", 1), ("relay", False), ("offered", 1021.0),
                            ("failed", -1), ("lost", 2**64), ("samples", marker), (marker, 1)):
             with self.subTest(key=key):
                 events = trial()
                 events[1]["facts"][key] = value
                 self.assertNotIn(marker, json.dumps(self.run_check(events, code=2)))
-        for bad in (event("result", stop="kill"), event("relays", groups=2, relays_each=3, ready=[3, 3]),
-                    event("result", stop="none", after={"failed": {marker: 1}}),
-                    event("error", detail=marker)):
+        for bad in (event("registered", exits_each=59_999),
+                    event("exits", up=[30_000, 30_000], of_each=60_000),
+                    event("exits", up=[60_000], of_each=60_000, failed_attempts=1),
+                    event("relays", groups=2, relays_each=3, ready=[3, 3]),
+                    event("relays", groups=1, relays_each=3, ready=[3.0]),
+                    event("registered", exits_each=60_000, n=float("nan")),
+                    event("result", stop="kill"), event("error", detail=marker)):
             self.assertNotIn(marker, json.dumps(self.run_check(trial() + [bad], code=2)))
 
 

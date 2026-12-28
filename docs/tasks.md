@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T13:42:50+10:00
+Last updated: 2026-12-28T14:07:08+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1890,7 +1890,8 @@ node --test --test-reporter=spec packages/client/test/adapters/ai-sdk.test.ts
 
 | ID | Task | Status | Owner | Acceptance or evidence | Completed at |
 |---|---|---|---|---|---|
-| AU-SHARD-CHECK-01 | [ ] Check one healthy shard's per-relay and aggregate receipts offline. | implemented awaiting verification | codex-pelican | [Checker and evidence limits](shard-capacity.md). All 17 synthetic Python tests passed, including a 20-second echo fixture and a 999-call relay hidden in 3,041 verified calls. Compare with the opt-in Rust output when available. Three distinct hosts sharing one Redis remain unverified. | — |
+| AU-SHARD-CHECK-01 | [ ] Check one healthy shard's per-relay and aggregate receipts offline. | implemented awaiting verification | codex-pelican | [Checker and evidence limits](shard-capacity.md). Synthetic tests include a 20-second echo fixture and a 999-call relay hidden in 3,041 verified calls. Field names match the opt-in Rust source at `6e819d8e`. Still need captured stdout from the five-second control. Three distinct hosts sharing one Redis remain unverified. | — |
+| AU-SHARD-CHECK-02 | [ ] Reconcile measured seconds with pooled traffic, warmup and drain. | implemented awaiting verification | codex-pelican | Reproduced `16b2557c` accepting an unfinished control. The [updated checker](shard-capacity.md#what-the-checker-reconciles) requires two fresh slots per second, reconciles offer and completion counts through drain and rejects outstanding work. All 29 offline tests passed. Pending comparison with a live producer capture. Retry and write audits remain unknown at `6e819d8e`. | — |
 
 ## Updating rules
 
@@ -5847,3 +5848,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T12:34:49+10:00 | T3C-72 | first completion | On macOS arm64, `0a890a3e` with T3 Code `061f64d7` passed the strict contract comparison, the 45-operation inventory check with its existing push-address exclusions, 41 unit and nine store tests, formatting and strict workspace Clippy. The two local `verify.mjs` runs passed 13 steps each on Redis 8.10.3 and Node 26.15.1 with OpenID Connect and with passkeys behind the CloudFront stand-in. Both included pairing, WebSocket calls, relay and host restarts and unlinking. Hosted CI remains unverified for this revision. |
 | 2026-12-28T13:33:48+10:00 | AU-SHARD-CHECK-01 | new scope | At `4eaec5c4` the group summaries and ending session counts cannot establish 20,000 live exits and 1,000 verified HTTP calls per second on each of three hosts. Add a schema 1 JSONL checker and synthetic regressions. Physical capacity stays unverified. |
 | 2026-12-28T13:42:50+10:00 | AU-SHARD-CHECK-01 | implementation checkpoint | On macOS arm64, Python 3.14.5, `python3 -I -B scripts/test_shard_capacity.py -v` passed 17 isolated tests on checker blob `a9390c82c33f` and test blob `4eb208891ba9`. [Synthetic JSONL](shard-capacity.md) covered aligned seconds, sample freshness, call conservation, latency, failures and loopback limits. No Rust run, live sessions or physical-host evidence. |
+| 2026-12-28T13:53:42+10:00 | AU-SHARD-CHECK-02 | new scope | Review of `16b2557c` found a control could stop with one call unresolved. The producer at `6e819d8e` emits aligned aggregate rows and a terminal drain. Require those receipts and reconcile the full call ledger offline, including the five-second scaled profile. |
+| 2026-12-28T14:07:08+10:00 | AU-SHARD-CHECK-01, AU-SHARD-CHECK-02 | implementation checkpoint | macOS arm64, Python 3.14.5, `python3 -I -B scripts/test_shard_capacity.py -v` passed 29 isolated tests on checker blob `187be2e11625` and test blob `10151c901990`. All six fixture field sets matched the JSON builders in `git show 6e819d8e:crates/tunnel-test-harness/examples/relay_groups/shard.rs`. The [five-second echo control](shard-capacity.md) is synthetic. No Cargo, live trial or physical capacity check. |

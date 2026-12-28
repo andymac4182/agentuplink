@@ -1,64 +1,78 @@
 # Check one healthy shard
 
 The release target is **three distinct physical relay hosts sharing one Redis**.
-In every common full second, each must hold at least **20,000 live exit sessions**
-and complete at least **1,000 verified HTTP calls**. That requires at least
-60,000 sessions and 3,000 verified calls per second across the [shard](shards.md).
-Extra traffic on one host cannot cover another's shortfall. The
-[single-relay measurements](relay-capacity.md) do not establish this target.
+Every host must hold at least **20,000 live exit sessions** and complete at least
+**1,000 verified HTTP calls in every common full second**. That requires 60,000
+sessions and 3,000 verified calls per second across the [shard](shards.md).
+No faster host, later second or [single-relay trial](relay-capacity.md) can cover a miss.
 
-## Offline use
+## Check a saved trial offline
 
-Give the checker one opt-in `relay_groups` stdout JSONL trial, or use `-` for
-stdin. Pin the observation duration and workload before inspecting results.
-These examples use **20 full seconds of echo**. The caller sends an HTTP GET
-to a synthetic exit and verifies both status 200 and the returned path. Calls
-count at the ingress relay when verification finishes. This profile says
-nothing about large bodies or writes.
+Use one opt-in `relay_groups` stdout JSONL file or `-` for stdin. Pin the duration,
+profile and targets before inspecting results. The five-second control matches
+the producer at `6e819d8e` with nine exits, three exit-holder processes, fixed
+WebSocket placement and **60 requested calls/s across the shard**. Each relay
+must hold three exits and verify at least ten calls in each of those seconds.
 
 ```sh
+python3 -I -B scripts/check-shard-capacity.py --control --seconds 5 --profile echo \
+  --target-exits-per-host 3 --target-rps-per-host 10 small.jsonl
 python3 -I -B scripts/check-shard-capacity.py --seconds 20 --profile echo trial.jsonl
-python3 -I -B scripts/check-shard-capacity.py --control --seconds 20 --profile echo \
-  --target-exits-per-host 10 --target-rps-per-host 5 small.jsonl
 python3 -I -B scripts/test_shard_capacity.py -v
 ```
 
+Both examples use three seconds of warmup. Callers send bodyless HTTP/1.1
+GETs to randomly selected exits. Verification requires status 200, an exact
+path echo and a single matching origin receipt. Calls count at the ingress
+relay on completion. Sessions count at the owning relay. The 20-second example
+uses the full release thresholds and still cannot verify physical placement.
+
 | Exit | Meaning |
 |---|---|
-| 0 | `loopback_control` only, explicitly requested with `--control`. Only this mode allows custom targets. |
-| 1 | A ready, session, throughput or outcome check failed. See `failures` for the relay and second. |
-| 2 | Invalid invocation, malformed or contradictory receipts, plan mismatch or unsupported scope. |
-| 3 | Incomplete evidence, including a missing or unknown required measurement or an otherwise healthy loopback trial without `--control`. |
+| 0 | `loopback_control` only. Explicit `--control` allows a successful local check and custom targets. |
+| 1 | A relay missed a target, lost readiness, reported an error or failed to drain. Inspect `failures`. |
+| 2 | Malformed or contradictory receipts, plan mismatch, unsupported scope or invalid invocation. |
+| 3 | Incomplete evidence, including a missing measurement or healthy loopback without `--control`. |
 
-**Schema 1 always reports `production_pass: false`.** Three processes on one
-Mac, three labels or a changed `scope` cannot prove host placement. A release
-decision still needs independent evidence tying the same trial and clock to
-three physical hosts and one Redis, plus final call reconciliation and evidence
-of zero silent retries and unaccounted writes.
+## What the checker reconciles
 
-## Reading the receipts
+Each trial needs one `shard_window` and one `shard_drain`, even when nothing
+remains in flight. Each second needs three `shard_second` rows and one
+`shard_aggregate`. The five-second control has **1 + 15 + 5 + 1** shard records.
+Setup events may be present. A final snapshot cannot fill a hole. Keep paths,
+payloads, credentials and private identifiers out of receipts.
 
-Use one `shard_window` with the actual `scope=loopback`, `relays=3`, `seconds`,
-`profile`, `target_exits_per_host` and `target_rps_per_host`. Each `shard_second`
-must identify group 0, relay 0–2 and a second from 0 through `seconds - 1`.
-Both events carry `schema=1` under `facts`. All relays use identical contiguous
-`[start_ms, end_ms)` intervals on the trial clock. Optional window boundaries
-and a common `trial_id` are cross-checked if supplied. Never combine trials.
+* Every relay uses group 0 and the same contiguous half-open seconds. Both
+  observations must land in their slots, 0–249 and 600–849 ms into each second.
+  Aggregate times equal the latest observation in each slot. The minimum of
+  two simultaneous sums can exceed the sum of the three host minima.
+* In warmup, each measured second and drain, every additive aggregate counter
+  must equal the three relay counts. Per relay, carry all pending calls across
+  each boundary and require `pending_start + offered = verified + failed + pending_end`.
+  Failures split into lost, rejected and invalid calls. `expired` is part of
+  `lost`. `late` counts calls finishing in a later bucket, including successes.
+* Origin receipts are grouped by **offer**. Verified and failed calls are grouped
+  by **completion**. Match completions against earlier and current offers. Start
+  empty, admit no offers in drain and require joined callers, zero accounting
+  errors, no duplicate or unverified receipts and zero final outstanding calls.
+  `including_warmup_and_drain` reconciles the whole trial. Only the measured
+  `seconds` determine throughput.
 
-* Each relay needs `ready=true`, a positive count of in-window `samples` and
-  `sessions_min` at or above target. Optional `first_sample_ms` and
-  `last_sample_ms` must fall inside the interval. Without timestamps the checker
-  relies on the producer's sample count. The sum of sampled minima cannot prove
-  uninterrupted occupancy. An ending snapshot cannot fill a missing second.
-* Each row must balance `pending_start + offered = verified + failed + pending_end`.
-  Carry all pending calls forward on that relay, including warmup. A boundary
-  count is in-flight work. It gives no terminal outcome. Every failure,
-  including a rejection, counts in `failed`. Optional `lost`, `late` (past the
-  deadline), `rejected`, `retries` and `unaccounted_writes` must be zero when
-  known. Missing breakdowns remain `null` in the report.
-* The JSON report shows every second by relay and in aggregate. Latencies are
-  nearest-rank p50, p95 and p99 in microseconds over verified completions.
-  Host percentiles bound the pooled value. Where they differ the exact value
-  stays `null` unless each relay supplies an optional `latency_histogram_us`
-  of distinct `[microseconds, count]` pairs matching its count and ranks.
-  No paths, request bodies, credentials or private identifiers belong in receipts.
+## Evidence limits
+
+**Schema 1 always reports `production_pass: false`.** Changing a scope or adding
+host labels cannot promote loopback. The checker rejects duplicate rows, stale
+observations and mixed optional `trial_id` values. An internally consistent replay
+or relabelled copy needs independent trial and host evidence. Never combine trials.
+
+The report preserves the producer's pooled nearest-rank p50/p95/p99 in µs and
+checks them against the relay ranks. Exact recomputation requires the distributions
+(optional `latency_histogram_us` pairs of duration and count). Without per-slot
+session counts, independent recomputation of the pooled minimum is possible only
+when the sum of host minima reaches the exit count. Unavailable values stay `null`.
+
+At `6e819d8e` there is no retry or write audit. Optional `retries` and
+`unaccounted_writes` must reconcile and be zero when reported. Missing values
+stay unknown. Production still needs independent proof of three physical hosts,
+one Redis, trial identity, continuous session occupancy and zero silent retries
+or unaccounted writes. The Python fixtures are synthetic. No live run is implied.

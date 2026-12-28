@@ -1,25 +1,40 @@
 #!/usr/bin/env python3
-"""Check one relay_groups JSONL trial offline. Schema 1 loopback cannot prove release capacity."""
+"""Check a single relay_groups shard trial offline. Loopback cannot prove release capacity."""
 
 import argparse
 from collections import Counter
 from contextlib import nullcontext
 import json
 from pathlib import Path
-import re
 import sys
 
 
 RELAYS = 3
 EXITS = 20_000
 RPS = 1_000
+OFFSETS = [0, 600]
+TIMEOUT_MS = 250
+WARMUP = 3
 PERCENTILES = (50, 95, 99)
-OUTCOMES = ("lost", "late", "rejected", "retries", "unaccounted_writes")
-COUNTERS = ("offered", "verified", "failed", "pending_start", "pending_end")
-WINDOW = {"schema", "scope", "relays", "seconds", "profile",
-          "target_exits_per_host", "target_rps_per_host"}
-SECOND = {"schema", "group", "relay", "second", "start_ms", "end_ms", "ready",
-          "sessions_min", "samples", *COUNTERS, "p50_us", "p95_us", "p99_us"}
+LATENCY = tuple(f"p{p}_us" for p in PERCENTILES)
+COUNTERS = (
+    "offered", "verified", "failed", "lost", "rejected", "invalid", "expired", "not_sent",
+    "late", "pending_start", "pending_end", "origin_receipts_for_offers",
+    "duplicate_receipts", "unverified_receipts_for_offers",
+)
+OPTIONAL = ("retries", "unaccounted_writes")
+TRAFFIC = {*COUNTERS, *LATENCY}
+EXTRAS = {*OPTIONAL, "latency_histogram_us"}
+WINDOW = {
+    "schema", "scope", "relays", "seconds", "profile", "target_exits_per_host",
+    "target_rps_per_host", "start_ms", "end_ms", "warmup_seconds", "exits", "requested_rps",
+    "callers_per_relay", "transport", "placement", "requested_exit_processes", "shares",
+    "http", "request_body_bytes", "response", "selection", "attribution", "patience_seconds",
+    "sample_offsets_ms", "sample_timeout_ms",
+}
+HEALTH = ("ready", "sessions_min", "samples", "observed_ms")
+SECOND = {"schema", "group", "second", "start_ms", "end_ms", *HEALTH, *TRAFFIC}
+DRAIN = {"schema", "group", "joined", "accounting_errors", "relays", "aggregate"}
 
 
 class Invalid(ValueError):
@@ -51,64 +66,187 @@ def count(value, name):
     return value
 
 
-def fields(facts, required, optional):
-    if required - facts.keys():
-        raise Incomplete(f"missing {min(required - facts.keys())}")
-    if facts.keys() - required - optional:
+def counts(value, size, name):
+    if not isinstance(value, list) or len(value) != size:
+        raise Invalid(f"invalid {name}")
+    return [count(n, name) for n in value]
+
+
+def fields(facts, required, optional=()):
+    if not isinstance(facts, dict):
+        raise Invalid("expected a receipt object")
+    if missing := required - facts.keys():
+        raise Incomplete(f"missing {min(missing)}")
+    if facts.keys() - required - set(optional):
         raise Invalid("unexpected receipt field")
-    if count(facts["schema"], "schema") != 1:
+    if "schema" in required and count(facts["schema"], "schema") != 1:
         raise Invalid("unsupported schema")
+    if "group" in required and count(facts["group"], "group") != 0:
+        raise Invalid("expected group 0")
 
 
-def check_window(facts, args):
-    fields(facts, WINDOW, {"trial_id", "start_ms", "end_ms"})
-    if facts["scope"] != "loopback":
+def check_window(w, args):
+    fields(w, WINDOW, {"trial_id"})
+    if w["scope"] != "loopback":
         raise Invalid("unsupported scope: labels cannot establish distinct physical hosts")
-    if count(facts["relays"], "relays") != RELAYS:
+    if count(w["relays"], "relays") != RELAYS:
         raise Invalid("expected three relays")
-    if count(facts["seconds"], "seconds") != args.seconds or facts["profile"] != args.profile:
+    if count(w["seconds"], "seconds") != args.seconds or w["profile"] != args.profile:
         raise Invalid("observation duration or profile mismatch")
     for name in ("target_exits_per_host", "target_rps_per_host"):
-        if count(facts[name], name) != getattr(args, name):
+        if count(w[name], name) != getattr(args, name):
             raise Invalid(f"{name} differs from the requested target")
-    if "trial_id" in facts and (not isinstance(facts["trial_id"], str) or not facts["trial_id"]):
+    if "trial_id" in w and (not isinstance(w["trial_id"], str) or not w["trial_id"]):
         raise Invalid("invalid trial_id")
-    for name in ("start_ms", "end_ms"):
-        if name in facts:
-            count(facts[name], name)
+    start, end = (count(w[k], k) for k in ("start_ms", "end_ms"))
+    if (count(w["warmup_seconds"], "warmup_seconds") != WARMUP or start < WARMUP * 1000
+            or end != start + args.seconds * 1000):
+        raise Invalid("shard_window clock mismatch")
+    if (counts(w["sample_offsets_ms"], 2, "sample_offsets_ms") != OFFSETS
+            or count(w["sample_timeout_ms"], "sample_timeout_ms") != TIMEOUT_MS):
+        raise Invalid("unexpected sampling schedule")
+    if (w["http"] != "HTTP/1.1 GET" or w["response"] != "exact path"
+            or count(w["request_body_bytes"], "request_body_bytes") != 0
+            or w["selection"] != "random exit" or w["attribution"] != "ingress"):
+        raise Invalid("unexpected HTTP profile")
+    processes = count(w["requested_exit_processes"], "requested_exit_processes")
+    shares = counts(w["shares"], RELAYS, "shares")
+    if (w["transport"] not in ("websocket", "masque", "masque-h2")
+            or w["placement"] not in ("any", "same", "fixed", "direct")
+            or (w["placement"] == "direct" and not processes)
+            or not count(w["exits"], "exits") or not any(shares) or max(shares) >= 2**32
+            or not 1 <= count(w["patience_seconds"], "patience_seconds") <= 60):
+        raise Invalid("invalid trial configuration")
+    rate = count(w["requested_rps"], "requested_rps")
+    if not rate or capacity(w) > 1_000_000:
+        raise Invalid("invalid requested_rps or call capacity")
+    q, r = divmod(max(rate // 10, RELAYS), RELAYS)
+    expected = [q + (i < r) for i in range(RELAYS)]
+    if counts(w["callers_per_relay"], RELAYS, "callers_per_relay") != expected:
+        raise Invalid("unexpected callers_per_relay")
 
 
-def check_second(row, seconds):
-    fields(row, SECOND, {"trial_id", "first_sample_ms", "last_sample_ms",
-                         "latency_histogram_us", *OUTCOMES})
-    for name in ("group", "relay", "second", "start_ms", "end_ms", "samples",
-                 "sessions_min", *COUNTERS):
-        count(row[name], name)
-    if row["group"] != 0 or row["relay"] >= RELAYS or row["second"] >= seconds:
-        raise Invalid("group, relay or second outside the requested window")
+def capacity(window):
+    # Rust preallocates this many call slots, including warmup and scheduling jitter.
+    return (window["seconds"] + WARMUP + 2) * window["requested_rps"] + RELAYS
+
+
+def check_context(context, window):
+    # Only the normal setup events precede this opt-in path. They cannot replace measured rows.
+    for event, facts in context.items():
+        if any(facts.get(k) for k in ("error", "errors", "failed", "failed_attempts", *OPTIONAL)):
+            raise Invalid("harness reported errors")
+        if event == "relays":
+            if (count(facts.get("groups"), "groups") != 1
+                    or count(facts.get("relays_each"), "relays_each") != RELAYS
+                    or counts(facts.get("ready"), 1, "ready") != [RELAYS]):
+                raise Invalid("expected one ready group of three relays")
+        elif event == "registered":
+            if count(facts.get("exits_each"), "exits_each") != window["exits"]:
+                raise Invalid("registration differs from window")
+        elif event == "exits":
+            if (count(facts.get("of_each"), "of_each") != window["exits"]
+                    or counts(facts.get("up"), 1, "up")[0] > window["exits"]):
+                raise Invalid("exit count differs from window")
+
+
+def read_trial(lines, args):
+    single = {}
+    rows = {}
+    context = {}
+    for line_no, line in enumerate(lines, 1):
+        try:
+            record = json.loads(line, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+            fields(record, {"event", "facts"})
+            event, facts = record["event"], record["facts"]
+            if not isinstance(event, str) or not isinstance(facts, dict):
+                raise Invalid("expected an event and facts")
+            if event in ("shard_second", "shard_aggregate"):
+                per_relay = event == "shard_second"
+                fields(facts, SECOND | ({"relay"} if per_relay else set()), EXTRAS | {"trial_id"})
+                second = count(facts["second"], "second")
+                relay = count(facts["relay"], "relay") if per_relay else None
+                if second >= args.seconds or (per_relay and relay >= RELAYS):
+                    raise Invalid("relay or second outside the requested window")
+                if (second, relay) in rows:
+                    raise Invalid(f"duplicate {event}")
+                rows[second, relay] = facts
+            elif event in ("shard_window", "shard_drain"):
+                if event in single:
+                    raise Invalid(f"duplicate {event}")
+                single[event] = facts
+            elif event in ("relays", "registered", "exits"):
+                if event in context:
+                    raise Invalid("duplicate harness event")
+                context[event] = facts
+            else:
+                raise Invalid("unexpected event")
+        except (Invalid, Incomplete) as exc:
+            raise type(exc)(f"line {line_no}: {exc}") from None
+        except (ValueError, RecursionError):
+            raise Invalid(f"line {line_no}: invalid JSON") from None
+
+    for event in ("shard_window", "shard_drain"):
+        if event not in single:
+            raise Incomplete(f"missing {event}")
+    window, drain = single["shard_window"], single["shard_drain"]
+    check_window(window, args)
+    check_context(context, window)
+    fields(drain, DRAIN, {"trial_id"})
+    for row in [*rows.values(), drain]:
+        if (("trial_id" in row) != ("trial_id" in window)
+                or row.get("trial_id") != window.get("trial_id")):
+            raise Invalid("trial_id mismatch")
+    for second in range(args.seconds):
+        for relay in range(RELAYS):
+            if (second, relay) not in rows:
+                raise Incomplete(f"missing shard_second for second {second} relay {relay}")
+        if (second, None) not in rows:
+            raise Incomplete(f"missing shard_aggregate for second {second}")
+    return window, rows, drain
+
+
+def outside(drain):
+    if type(drain["joined"]) is not bool:
+        raise Invalid("invalid joined flag")
+    count(drain["accounting_errors"], "accounting_errors")
+    relays = drain["relays"]
+    if not isinstance(relays, list) or len(relays) != RELAYS:
+        raise Invalid("expected three drain relays")
+    entries = [*relays, drain["aggregate"]]
+    for i, entry in enumerate(entries):
+        fields(entry, {"relay", "warmup", "drain"})
+        if i == RELAYS:
+            if entry["relay"] is not None:
+                raise Invalid("drain aggregate must have a null relay")
+        elif count(entry["relay"], "relay") != i:
+            raise Invalid("wrong or duplicate drain relay")
+        for phase in ("warmup", "drain"):
+            fields(entry[phase], TRAFFIC, EXTRAS)
+    return [e["warmup"] for e in entries], [e["drain"] for e in entries]
+
+
+def check_health(row, at, exits):
+    if count(row["start_ms"], "start_ms") != at or count(row["end_ms"], "end_ms") != at + 1000:
+        raise Invalid("misaligned full second on trial clock")
     if row["ready"] is None:
         raise Incomplete("unknown readiness")
     if type(row["ready"]) is not bool:
         raise Invalid("invalid readiness")
-    start, end = row["start_ms"], row["end_ms"]
-    if end != start + 1000 or start < 1000 * row["second"]:
-        raise Invalid("expected a full second on the trial clock")
-    if not row["samples"]:
-        raise Incomplete("no fresh session samples")
-    for key in ("first_sample_ms", "last_sample_ms"):
-        if key in row and not start <= count(row[key], key) < end:
-            raise Invalid("stale session sample outside its second")
-    if "first_sample_ms" in row and "last_sample_ms" in row:
-        first, last = row["first_sample_ms"], row["last_sample_ms"]
-        if first > last or (row["samples"] == 1 and first != last):
-            raise Invalid("inconsistent session sample times")
-    for key in OUTCOMES:
-        if row.get(key) is not None:
-            count(row[key], key)
-    if start == 0 and row["pending_start"]:
-        raise Invalid("pending before trial start")
-    if row["pending_start"] + row["offered"] != row["verified"] + row["failed"] + row["pending_end"]:
-        raise Invalid("unbalanced call counts")
+    observed = row["observed_ms"]
+    if not isinstance(observed, list) or len(observed) != len(OFFSETS):
+        raise Invalid("invalid observation slots")
+    if count(row["samples"], "samples") != sum(t is not None for t in observed):
+        raise Invalid("sample count contradicts observation slots")
+    for t, offset in zip(observed, OFFSETS):
+        if not at + offset <= count(t, "observed_ms") < at + offset + TIMEOUT_MS:
+            raise Invalid("stale observation outside its sampling slot")
+    if count(row["sessions_min"], "sessions_min") > exits:
+        raise Invalid("more sessions than registered exits")
+
+
+def rank(n, p):
+    return (n * p + 99) // 100
 
 
 def percentiles(histogram):
@@ -118,12 +256,12 @@ def percentiles(histogram):
     for us, calls in sorted(histogram.items()):
         seen += calls
         for p in PERCENTILES:
-            if seen * 100 >= n * p:
+            if seen >= rank(n, p):
                 result.setdefault(f"p{p}_us", us)
     return result
 
 
-def read_histogram(row):
+def read_histogram(row, limit):
     pairs = row.get("latency_histogram_us")
     if pairs is None:
         return None
@@ -131,202 +269,284 @@ def read_histogram(row):
         raise Invalid("expected latency histogram pairs")
     histogram = Counter()
     for pair in pairs:
-        if not isinstance(pair, list) or len(pair) != 2:
-            raise Invalid("invalid latency histogram pair")
-        us, calls = (count(value, "histogram bucket") for value in pair)
-        if not 0 < us < row["end_ms"] * 1000 or not calls or us in histogram:
+        us, calls = counts(pair, 2, "histogram bucket")
+        if not 0 < us < limit or not calls or us in histogram:
             raise Invalid("invalid latency histogram bucket")
         histogram[us] = calls
     if sum(histogram.values()) != row["verified"] or any(
-            row[key] != value for key, value in percentiles(histogram).items()):
+            row[k] != value for k, value in percentiles(histogram).items()):
         raise Invalid("latency histogram disagrees with receipt")
     return histogram
 
 
-def check_latency(row, pending_delta):
-    # Nearest ranks put a lower bound on how many completions took at
-    # least each reported duration. Count disjoint rank ranges only once.
+def check_traffic(row, limit):
+    for key in COUNTERS:
+        count(row[key], key)
+    for key in OPTIONAL:
+        if row.get(key) is not None:
+            count(row[key], key)
+    if row["failed"] != row["lost"] + row["rejected"] + row["invalid"]:
+        raise Invalid("failed must partition into lost, rejected and invalid")
+    if (row["expired"] > row["lost"]
+            or row["not_sent"] + row["expired"] > row["lost"] + row["rejected"]):
+        raise Invalid("inconsistent expired or not_sent count")
+    ended = row["verified"] + row["failed"]
+    if row["pending_start"] + row["offered"] != ended + row["pending_end"]:
+        raise Invalid("unbalanced call counts")
+    if row["late"] > min(ended, row["pending_start"]) or ended - row["late"] > row["offered"]:
+        raise Invalid("impossible late completion count")
+
+    receipts = row["origin_receipts_for_offers"]
+    unverified = row["unverified_receipts_for_offers"]
+    duplicates = row["duplicate_receipts"]
+    if (not 0 <= receipts - duplicates <= row["offered"] or unverified > receipts
+            or (duplicates and unverified <= duplicates)):
+        raise Invalid("inconsistent origin receipts for offers")
+
     n = row["verified"]
-    next_rank, next_us = n + 1, row["end_ms"] * 1000 - 1
-    bounds = Counter()
-    for p in reversed(PERCENTILES):
-        key = f"p{p}_us"
-        if n == 0:
+    previous_rank, previous_us = 0, 0
+    for p, key in zip(PERCENTILES, LATENCY):
+        if not n:
             if row[key] is not None:
                 raise Invalid("latency without verified calls")
             continue
         us = count(row[key], key)
-        rank = (n * p + 99) // 100
-        if not 0 < us <= next_us or (rank == next_rank and us != next_us):
+        r = rank(n, p)
+        if not 0 < us < limit or us < previous_us or (r == previous_rank and us != previous_us):
             raise Invalid(f"impossible latency at {key}")
-        bounds[us] += next_rank - rank
-        next_rank, next_us = rank, us
-
-    # A call taking at least k full seconds had to be pending at each of
-    # the last k boundaries. Sum these requirements across completion bins.
-    histogram = read_histogram(row)
-    after = row["second"] + 1
-    for us, calls in (histogram or bounds).items():
-        span = us // 1_000_000
-        if span:
-            pending_delta[max(0, after - span)] += calls
-            pending_delta[after] -= calls
-    return histogram
+        previous_rank, previous_us = r, us
+    return read_histogram(row, limit)
 
 
-def one_group(values):
-    if not isinstance(values, list) or len(values) != 1:
-        raise Invalid("expected one group")
-    return count(values[0], "group count")
+def check_pool(hosts, total, histograms):
+    for key in (*COUNTERS, *OPTIONAL):
+        values = [r.get(key) for r in hosts]
+        if None in values:
+            if any(v is not None for v in values) or total.get(key) is not None:
+                raise Incomplete(f"partial aggregate evidence for {key}")
+        elif total.get(key) != sum(values):
+            raise Invalid(f"aggregate mismatch for {key}")
+
+    # A reported pooled rank must be possible given all three sets of ranks.
+    # Even a value between the lowest and highest host p95 can be impossible.
+    for p, key in zip(PERCENTILES, LATENCY):
+        if not total["verified"]:
+            break
+        us = total[key]
+        below = at_most = 0
+        for row in hosts:
+            n = row["verified"]
+            if not n:
+                continue
+            points = [(rank(n, q), row[k]) for q, k in zip(PERCENTILES, LATENCY)]
+            below += max((r for r, v in points if v < us), default=0)
+            at_most += min((r - 1 for r, v in points if v > us), default=n)
+        if not below < rank(total["verified"], p) <= at_most:
+            raise Invalid(f"impossible pooled latency at {key}")
+
+    # Schema 1 reports pooled percentiles but normally omits the distributions.
+    if any(h is None and row["verified"] for h, row in zip(histograms, hosts)):
+        return None
+    pooled = Counter()
+    for h in histograms[:RELAYS]:
+        pooled.update(h or {})
+    if histograms[-1] is not None and histograms[-1] != pooled:
+        raise Invalid("aggregate histogram mismatch")
+    exact = percentiles(pooled)
+    if any(total[k] != value for k, value in exact.items()):
+        raise Invalid("pooled latency differs from merged histograms")
+    return exact or None
 
 
-def check_context(event, facts):
-    # Legacy summaries can contradict a healthy run. Never use one to fill a hole.
-    if any(facts.get(key) for key in ("error", "errors", "failed", "failed_attempts", *OUTCOMES)):
-        raise Invalid("harness reported errors")
-    if event == "relays":
-        if (count(facts.get("groups"), "groups") != 1
-                or count(facts.get("relays_each"), "relays_each") != RELAYS
-                or one_group(facts.get("ready")) != RELAYS):
-            raise Invalid("expected one ready group of three relays")
-    elif event == "registered":
-        return count(facts.get("exits_each"), "exits_each")
-    elif event in ("exits", "steady"):
-        one_group(facts.get("up"))
-        if "of_each" in facts:
-            return count(facts["of_each"], "of_each")
-    elif event == "result":
-        if facts.get("stop") != "none":
-            raise Invalid("expected a healthy trial without faults")
-        for key in ("survivors_not_ready_ms", "exits_with_a_second_session"):
-            if key in facts and count(facts[key], key):
-                raise Invalid("readiness or session loss in trial")
-        for key in ("before", "after", "last_10_seconds",
-                    "after_in_the_first_group", "after_in_the_others"):
-            if key in facts and (not isinstance(facts[key], dict) or facts[key].get("failed") != {}):
-                raise Invalid("unhealthy trial summary")
-    else:
-        raise Invalid("unexpected event")
+def latency_ranges(row):
+    """Yield duration, size of this rank interval, and number at or below this duration."""
+    if row.get("latency_histogram_us") is not None:
+        r = row["verified"]
+        for us, calls in sorted(row["latency_histogram_us"], reverse=True):
+            yield us, calls, r
+            r -= calls
+    elif row["verified"]:
+        next_rank = row["verified"] + 1
+        for p in reversed(PERCENTILES):
+            r = rank(row["verified"], p)
+            yield row[f"p{p}_us"], next_rank - r, r
+            next_rank = r
 
 
-def read_trial(lines, args):
-    window = None
-    rows = {}
-    context = {}
-    for line_no, line in enumerate(lines, 1):
-        try:
-            record = json.loads(line, object_pairs_hook=unique_object, parse_constant=invalid_constant)
-            if (not isinstance(record, dict) or record.keys() != {"event", "facts"}
-                    or not isinstance(record["event"], str) or not isinstance(record["facts"], dict)):
-                raise Invalid("expected an event and facts")
-            event, facts = record["event"], record["facts"]
-            if event == "shard_window":
-                if window is not None:
-                    raise Invalid("duplicate shard_window")
-                check_window(facts, args)
-                window = facts
-            elif event == "shard_second":
-                check_second(facts, args.seconds)
-                key = (facts["second"], facts["relay"])
-                if key in rows:
-                    raise Invalid("duplicate shard_second")
-                rows[key] = facts
-            else:
-                if event in context:
-                    raise Invalid("duplicate harness event")
-                context[event] = check_context(event, facts)
-        except (Invalid, Incomplete) as exc:
-            raise type(exc)(f"line {line_no}: {exc}") from None
-        except (ValueError, RecursionError):
-            raise Invalid(f"line {line_no}: invalid JSON") from None
-    if window is None:
-        raise Incomplete("missing shard_window")
-    if len(rows) != RELAYS * args.seconds:
-        second, relay = next((s, r) for s in range(args.seconds) for r in range(RELAYS)
-                             if (s, r) not in rows)
-        raise Incomplete(f"expected {RELAYS * args.seconds} shard_second receipts, "
-                         f"missing second {second} relay {relay}")
-    registered = {n for n in context.values() if n is not None}
-    if len(registered) > 1:
-        raise Invalid("inconsistent number of registered exits")
-    return window, rows, next(iter(registered), None)
+def check_durations(rows, bounds, where):
+    """Check latency against pending successes at the start of each second and drain."""
+    carried = []
+    required = Counter()
+    for i, (row, (available, lower, upper)) in enumerate(zip(rows, bounds)):
+        phase = "drain" if i == len(rows) - 1 else f"second {i}"
+        long_calls = 0
+        for us, calls, r in latency_ranges(row):
+            # At least carried[-k] offers predate the preceding k seconds.
+            # They cannot finish in <= k seconds. At most available - lower
+            # can wait and at most verified - r can take longer.
+            k = (us + 999_999) // 1_000_000
+            if k <= len(carried) and carried[-k] > available - lower + row["verified"] - r:
+                raise Invalid(f"{where} {phase}: latency too short for carried calls")
+            # A response taking k full seconds needs an open offer at each
+            # of the preceding k boundaries. Drain has no known end time.
+            span = us // 1_000_000 if i < len(rows) - 1 else 0
+            if span:
+                long_calls += calls
+                required[max(0, i + 1 - span)] += calls
+                required[i + 1] -= calls
+        if long_calls > upper:
+            raise Invalid(f"{where} {phase}: latency requires more late completions")
+        # Short late successes also consume offers that cannot be reserved
+        # for a long response in a later bucket.
+        other_late = max(0, lower - long_calls)
+        required[i] += other_late
+        required[i + 1] -= other_late
+        carried = [max(0, n - upper) for n in carried] + [available - upper]
+
+    needed = 0
+    for i, (available, _, _) in enumerate(bounds):
+        needed += required[i]
+        if available < needed:
+            raise Invalid(f"{where} second {i}: latency requires more pending calls")
 
 
-def aggregate(rows, histograms):
-    totals = {
-        "ready": all(row["ready"] for row in rows),
-        "sessions_min_sum": sum(row["sessions_min"] for row in rows),
-    }
-    for key in (*COUNTERS, *OUTCOMES):
-        values = [row.get(key) for row in rows]
-        totals[key] = None if None in values else sum(values)
-    # A pooled nearest rank is bounded by the corresponding nonempty host
-    # ranks. The exact value generally cannot be recovered from three ranks.
-    for p in PERCENTILES:
-        key = f"p{p}_us"
-        values = [row[key] for row in rows if row["verified"]]
-        totals[key] = values[0] if len(set(values)) == 1 else None
-        totals[key + "_bounds"] = [min(values), max(values)] if values else None
-    if all(hist is not None for hist in histograms):
-        pooled = Counter()
-        for hist in histograms:
-            pooled.update(hist)
-        totals.update(percentiles(pooled))
+def reconcile_calls(rows, where, failures):
+    # rows contains warmup, every measured second, then drain for one
+    # ingress or for the shard. Track all pending calls and, within them,
+    # the offers for which the origin ledger promises a verified completion.
+    pending = awaiting_verified = 0
+    bounds = []
+    for i, row in enumerate(rows):
+        phase = "warmup" if i == 0 else f"second {i - 1}"
+        if i == len(rows) - 1:
+            phase = "drain"
+            if row["offered"]:
+                raise Invalid(f"{where}: new offer in drain")
+        if row["pending_start"] != pending:
+            raise Invalid(f"{where} {phase}: pending does not carry over")
+        successes = row["origin_receipts_for_offers"] - row["unverified_receipts_for_offers"]
+        verified, failed, late = row["verified"], row["failed"], row["late"]
+        # The lower and upper bounds are on successful late answers. Failed
+        # calls can only consume offers that have no verified receipt.
+        lower = max(0, late - min(failed, pending - awaiting_verified), verified - successes)
+        upper = min(verified, late, awaiting_verified, row["offered"] - successes - failed + late)
+        if lower > upper:
+            raise Invalid(f"{where} {phase}: late completions cannot match origin receipts")
+        if i:
+            bounds.append((awaiting_verified, lower, upper))
+        pending = row["pending_end"]
+        awaiting_verified += successes - verified
+
+    if pending:
+        failures.append(f"{where}: outstanding after drain")
+    if awaiting_verified:
+        raise Invalid(f"{where}: verified origin receipts remain after drain")
+    check_durations(rows[1:], bounds, where)
+    totals = {k: sum(row[k] for row in rows) for k in COUNTERS if not k.startswith("pending_")}
+    for key in OPTIONAL:
+        totals[key] = None if any(r.get(key) is None for r in rows) else sum(r[key] for r in rows)
+    totals["outstanding"] = pending
     return totals
 
 
-def evaluate(window, rows, registered):
-    start = rows[0, 0]["start_ms"]
-    end = start + 1000 * window["seconds"]
-    if window.get("start_ms", start) != start or window.get("end_ms", end) != end:
-        raise Invalid("shard_window clock mismatch")
-    failures = []
-    seconds = []
-    pending_delta = [Counter() for _ in range(RELAYS)]
-    for second in range(window["seconds"]):
-        at = start + 1000 * second
-        group = []
-        histograms = []
-        for relay in range(RELAYS):
-            row = rows[second, relay]
-            where = f"second {second} relay {relay}"
-            if row["start_ms"] != at:
-                raise Invalid(f"{where}: misaligned trial clock")
-            if (("trial_id" in row) != ("trial_id" in window)
-                    or row.get("trial_id") != window.get("trial_id")):
-                raise Invalid(f"{where}: trial_id mismatch")
-            if second and row["pending_start"] != rows[second - 1, relay]["pending_end"]:
-                raise Invalid(f"{where}: pending does not carry over")
-            try:
-                histograms.append(check_latency(row, pending_delta[relay]))
-            except (Invalid, Incomplete) as exc:
-                raise type(exc)(f"{where}: {exc}") from None
+def report_bucket(rows, label, limit, failures):
+    hosts, total = rows[:RELAYS], rows[-1]
+    result = {"relays": []}
+    histograms = []
+    for i, row in enumerate(rows):
+        where = f"{label} relay {i}" if i < RELAYS else f"{label} aggregate"
+        try:
+            histograms.append(check_traffic(row, limit))
+        except (Invalid, Incomplete) as exc:
+            raise type(exc)(f"{where}: {exc}") from None
+        # Report only numeric counters and fields of the known workload.
+        data = {k: row.get(k) for k in (*COUNTERS, *OPTIONAL, *LATENCY)}
+        if i < RELAYS:
+            for key in ("lost", "rejected", "invalid", "duplicate_receipts",
+                        "unverified_receipts_for_offers", *OPTIONAL):
+                if row.get(key):
+                    failures.append(f"{where}: {key}")
+            result["relays"].append({"relay": i, **data})
+        else:
+            result["aggregate"] = data
+    try:
+        result["aggregate"]["recomputed_latency_us"] = check_pool(hosts, total, histograms)
+    except (Invalid, Incomplete) as exc:
+        raise type(exc)(f"{label}: {exc}") from None
+    return result
+
+
+def measurement(rows, second, window, failures):
+    start = window["start_ms"] + second * 1000
+    label = f"second {second}"
+    for i, row in enumerate(rows):
+        where = f"{label} relay {i}" if i < RELAYS else f"{label} aggregate"
+        try:
+            check_health(row, start, window["exits"])
+        except (Invalid, Incomplete) as exc:
+            raise type(exc)(f"{where}: {exc}") from None
+        if i < RELAYS:
             if not row["ready"]:
                 failures.append(f"{where}: not ready")
             if row["sessions_min"] < window["target_exits_per_host"]:
                 failures.append(f"{where}: sessions_min below target")
-            if row["verified"] < window["target_rps_per_host"]:
+            if count(row["verified"], "verified") < window["target_rps_per_host"]:
                 failures.append(f"{where}: verified below target")
-            for key in ("failed", *OUTCOMES):
-                if row.get(key):
-                    failures.append(f"{where}: {key}")
-            # Output only known counters and flags. Never echo trace identifiers.
-            group.append({key: row.get(key) for key in (
-                "relay", "ready", "samples", "sessions_min", *COUNTERS, *OUTCOMES,
-                "p50_us", "p95_us", "p99_us")})
-        totals = aggregate(group, histograms)
-        if registered is not None and totals["sessions_min_sum"] > registered:
-            raise Invalid(f"second {second}: more sessions than registered exits")
-        seconds.append({"second": second, "start_ms": at, "end_ms": at + 1000,
-                        "relays": group, "aggregate": totals})
-    for relay, delta in enumerate(pending_delta):
-        needed = 0
-        for second in range(window["seconds"]):
-            needed += delta[second]
-            if rows[second, relay]["pending_start"] < needed:
-                raise Invalid(f"second {second} relay {relay}: latency requires more pending calls")
-    return {"window": {key: window[key] for key in sorted(WINDOW)},
-            "seconds": seconds, "failures": failures}
+    hosts, total = rows[:RELAYS], rows[-1]
+    latest = [max(r["observed_ms"][slot] for r in hosts) for slot in range(len(OFFSETS))]
+    if total["observed_ms"] != latest or total["ready"] != all(r["ready"] for r in hosts):
+        raise Invalid(f"{label}: aggregate observations disagree")
+    # The Rust minimum of two simultaneous sums may exceed the sum of
+    # individual minima when different relays dip in different slots.
+    floor = sum(row["sessions_min"] for row in hosts)
+    if total["sessions_min"] < floor:
+        raise Invalid(f"{label}: aggregate sessions below sum of minima")
+    result = report_bucket(rows, label, (WARMUP + second + 1) * 1_000_000, failures)
+    result.update(second=second, start_ms=start, end_ms=start + 1000)
+    for source, target in zip(rows, [*result["relays"], result["aggregate"]]):
+        target.update({k: source[k] for k in HEALTH})
+    result["aggregate"]["sessions_min_sum"] = floor
+    result["aggregate"]["recomputed_sessions_min"] = floor if floor == window["exits"] else None
+    return result
+
+
+def evaluate(window, rows, drain):
+    warmup, tail = outside(drain)
+    failures = []
+    if not drain["joined"]:
+        failures.append("drain: callers did not join")
+    if drain["accounting_errors"]:
+        failures.append("drain: accounting_errors")
+    before = report_bucket(warmup, "warmup", WARMUP * 1_000_000, failures)
+    measured = []
+    timeline = [warmup]
+    for second in range(window["seconds"]):
+        group = [rows[second, i] for i in (*range(RELAYS), None)]
+        measured.append(measurement(group, second, window, failures))
+        timeline.append(group)
+    # The producer supplies no drain end timestamp. All drain completions
+    # must be late and backed by the final measured pending count.
+    after = report_bucket(tail, "drain", 2**64, failures)
+    after.update(joined=drain["joined"], accounting_errors=drain["accounting_errors"])
+    timeline.append(tail)
+    totals = {"relays": []}
+    for i, lane in enumerate(zip(*timeline)):
+        if i == RELAYS:
+            totals["aggregate"] = reconcile_calls(lane, "aggregate", failures)
+        else:
+            counts_by_relay = reconcile_calls(lane, f"relay {i}", failures)
+            totals["relays"].append({"relay": i, **counts_by_relay})
+    if totals["aggregate"]["offered"] > capacity(window):
+        raise Invalid("more offers than available call slots")
+    if totals["aggregate"]["duplicate_receipts"] > drain["accounting_errors"]:
+        raise Invalid("duplicate receipts missing from accounting_errors")
+    return {
+        "window": {key: window[key] for key in sorted(WINDOW)},
+        "warmup": before, "seconds": measured, "drain": after,
+        "including_warmup_and_drain": totals, "failures": failures,
+        "evidence": {"trial_id_present": "trial_id" in window, "replay_excluded": None,
+                     "distinct_physical_hosts": None, "shared_redis_confirmed": None},
+    }
 
 
 def positive(text):
@@ -339,8 +559,8 @@ def positive(text):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("path", nargs="?", default="-", help="JSONL file or - for stdin")
-    parser.add_argument("--seconds", required=True, type=positive, help="expected full seconds")
-    parser.add_argument("--profile", default="echo", help="expected workload label")
+    parser.add_argument("--seconds", required=True, type=positive, help="expected full seconds (2..60)")
+    parser.add_argument("--profile", default="echo", choices=["echo"], help="expected workload label")
     parser.add_argument("--control", action="store_true",
                         help="allow success for a loopback control only")
     parser.add_argument("--target-exits-per-host", type=positive, default=EXITS,
@@ -348,8 +568,8 @@ def main(argv=None):
     parser.add_argument("--target-rps-per-host", type=positive, default=RPS,
                         help="expected verified calls per second (default 1000)")
     args = parser.parse_args(argv)
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", args.profile):
-        parser.error("expected a short workload label")
+    if not 2 <= args.seconds <= 60:
+        parser.error("expected 2..60 seconds")
     if not args.control and (args.target_exits_per_host, args.target_rps_per_host) != (EXITS, RPS):
         parser.error("custom targets require --control")
     report = {"production_pass": False}
