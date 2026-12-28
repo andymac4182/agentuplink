@@ -29,7 +29,8 @@ PINNED = {
 # endpoint, 5.5s for origin drain, plus process and scheduling slack.
 CALLER_SECONDS = 50
 # The pinned relay allows 5s for stream closure before logging the
-# exchange. All missing records in a wave share this one deadline.
+# exchange. Validation, session checks and traces share one deadline
+# starting when the caller returns.
 TRACE_SECONDS = 6
 TRACE_POLL_SECONDS = 0.05
 TRACE_BYTES = 1_048_576
@@ -254,7 +255,7 @@ def validate_trace(case, kind, record, fields):
             require(confirmed == 1, "Unexpected exit renewal in the cap control.")
 
 
-def check_traces(case, readers, session, seen, public, *, after_wait=None):
+def check_traces(case, readers, session, seen, public, *, deadline, after_wait=None):
     # The pinned actor starts at one and increments once per OPEN. This
     # fixture has no probes or warmups. Never assume the order within a wave.
     first = 1 + sum(previous.width for previous in CASES[:case.phase])
@@ -262,7 +263,6 @@ def check_traces(case, readers, session, seen, public, *, after_wait=None):
     required = {OWNER, EXCHANGE, PUMPS, "exit"}
     groups, window = {}, {}
     executions = Counter()
-    deadline = time.monotonic() + TRACE_SECONDS
     waited = False
     while True:
         for kind, record, fields in read_traces(readers, window):
@@ -300,7 +300,7 @@ def check_traces(case, readers, session, seen, public, *, after_wait=None):
 
     require(dict(executions) == public, "Gateway and relay execution tallies disagree.")
     if waited and after_wait is not None:
-        after_wait()
+        after_wait(deadline)
     joined = []
     for group in groups.values():
         owner, trace = group[OWNER]
@@ -311,6 +311,7 @@ def check_traces(case, readers, session, seen, public, *, after_wait=None):
                            exitExecution=device["execution"], ownerSent=trace["confirmations_sent"],
                            exitConfirmed=device["confirmations"], requestEnds=device["request_ends"],
                            outbound=pumps["outbound"], inbound=pumps["inbound"], writeRefused=REFUSED in group))
+    require(time.monotonic() < deadline, f"{case.name} trace deadline exceeded (late verification).")
     seen.update(groups)
     return joined
 
@@ -324,8 +325,15 @@ def measure(stack, settings, node, readers):
     seen = set()
     reports = []
 
-    def confirm_session():
-        exact(stack.snapshots(), baseline, "Session, epoch, rotation or recovery changed.")
+    def confirm_session(deadline):
+        try:
+            sessions = stack.snapshots(deadline=deadline)
+        except subprocess.TimeoutExpired as error:
+            if time.monotonic() >= deadline:
+                raise load.LoadError("Trace deadline exceeded during session check.") from error
+            raise load.LoadError("Exit status read timed out before trace collection completed.") from error
+        require(time.monotonic() < deadline, "Trace deadline exceeded during session check.")
+        exact(sessions, baseline, "Session, epoch, rotation or recovery changed.")
 
     for case in CASES:
         if reports:
@@ -335,10 +343,11 @@ def measure(stack, settings, node, readers):
                                 input=json.dumps(dict(settings, phase=case.phase)).encode(),
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 timeout=CALLER_SECONDS, check=True)
+        deadline = time.monotonic() + TRACE_SECONDS
         report = check_wave(case, result.stdout)
-        confirm_session()
+        confirm_session(deadline)
         report["joined"] = check_traces(case, readers, baseline["a"], seen, report["public502"],
-                                       after_wait=confirm_session)
+                                       deadline=deadline, after_wait=confirm_session)
         reports.append(report)
     return reports
 

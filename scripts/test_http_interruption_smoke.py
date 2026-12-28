@@ -90,9 +90,10 @@ def readers(relay, device, idle=()):
     return dict(relay=lines(json.dumps(dict(fields=f)) for f in relay), a=exit_lines(device), b=exit_lines(idle))
 
 
-def check(phase, evidence, seen=None):
+def check(phase, evidence, seen=None, *, after_wait=None):
     public = ({"dispatched": 3, "unknown": 1}, {}, {"dispatched": 1})[phase]
-    return smoke.check_traces(smoke.CASES[phase], evidence, SESSIONS["a"], set() if seen is None else seen, public)
+    return smoke.check_traces(smoke.CASES[phase], evidence, SESSIONS["a"], set() if seen is None else seen, public,
+                              deadline=smoke.time.monotonic() + smoke.TRACE_SECONDS, after_wait=after_wait)
 
 
 class TraceClock:
@@ -197,6 +198,7 @@ class TraceChecks(unittest.TestCase):
     def setUp(self):
         self.clock = TraceClock()
         self.enterContext(patch.object(smoke, "time", self.clock))
+        self.enterContext(patch.object(smoke.load, "time", self.clock))
 
     def test_pump_join_must_complete_in_both_directions(self):
         for direction, wrong in (("outbound", "Some(BridgeClosed)"), ("inbound", "Some(Abandoned)")):
@@ -222,18 +224,21 @@ class TraceChecks(unittest.TestCase):
             self.assertEqual(len(check(2, readers(relay, devices))), 1)
         self.assertEqual(self.clock.now, 0)
 
-    def delayed_exchange(self, stack, launched):
+    def delayed_exchange(self, stack, launched, *, delay=5, status=None):
         logs = readers([], [])
 
-        def caller(command, *, input, **kwargs):
+        def caller(command, *, input=None, **kwargs):
+            if command[1] == "status":
+                return status(**kwargs)
             phase = json.loads(input)["phase"]
             launched.append(phase)
             relay, devices = traces(phase)
             if phase == 2:
                 last = readers([relay.pop()], [])["relay"].read()
+                arrival = self.clock.now + delay
 
                 def finish():
-                    if self.clock.now >= 5:
+                    if self.clock.now >= arrival:
                         append_log(logs["relay"], last)
                         self.clock.on_sleep = None
 
@@ -243,6 +248,96 @@ class TraceChecks(unittest.TestCase):
 
         with patch.object(smoke.subprocess, "run", caller):
             return smoke.measure(stack, {}, "node", logs)
+
+    def with_status_reads(self, durations, *, delay=5):
+        # Use the actual pair of supervisor reads without initializing a
+        # stack, binding ports or starting processes. Only wave 2 is slow.
+        stack = object.__new__(smoke.Smoke)
+        stack.layout = SimpleNamespace(client_binary="exit", client_a_config=Path("a/client.toml"),
+                                       client_b_config=Path("b/client.toml"))
+        self.launched, self.limits = [], []
+        self.clock.now = 100
+        waits = iter(durations)
+
+        def status(*, cwd, timeout, **kwargs):
+            if len(self.launched) == 3:
+                duration = next(waits, 0)
+                self.limits.append((cwd.name, timeout))
+                if duration:
+                    self.clock.sleep(min(duration, timeout))
+                if duration > timeout:
+                    raise subprocess.TimeoutExpired("status", timeout)
+            else:
+                self.assertEqual(timeout, 5)
+            session = dict(session_id=SESSIONS[cwd.name][0], epoch=1, rotations_completed=0, recoveries_completed=0)
+            return SimpleNamespace(stdout=json.dumps(dict(result=dict(state="ready", session=session))))
+
+        return self.delayed_exchange(stack, self.launched, delay=delay, status=status)
+
+    def test_two_slow_status_reads_cannot_admit_a_thirteen_second_exchange(self):
+        with self.assertRaisesRegex(Rejected, "deadline"):
+            self.with_status_reads([4, 4], delay=13)
+        self.assertEqual(self.limits, [("a", 5), ("b", 2)])
+        self.assertEqual(self.clock.now, 106)
+        self.assertEqual(self.launched, [0, 1, 2])
+
+    def test_earlier_exit_timeout_still_stops_the_pair(self):
+        with self.assertRaisesRegex(Rejected, "Exit status read timed out"):
+            self.with_status_reads([6])
+        self.assertEqual(self.limits, [("a", 5)])
+        self.assertEqual(self.clock.now, 105)
+        self.assertEqual(self.launched, [0, 1, 2])
+
+    def test_validation_time_counts_before_the_first_status_read(self):
+        validate = smoke.check_wave
+
+        def slow_check(case, raw):
+            if case.phase == 2:
+                self.clock.sleep(6)
+            return validate(case, raw)
+
+        with patch.object(smoke, "check_wave", slow_check), self.assertRaisesRegex(Rejected, "deadline"):
+            self.with_status_reads([])
+        self.assertEqual(self.limits, [])
+        self.assertEqual(self.launched, [0, 1, 2])
+
+    def test_complete_evidence_at_exact_status_or_exchange_expiry_fails(self):
+        for durations, delay in (([3, 3], 5), ([2, 2], 6)):
+            with self.subTest(delay=delay), self.assertRaisesRegex(Rejected, "deadline"):
+                self.with_status_reads(durations, delay=delay)
+            self.assertEqual(self.clock.now, 106)
+            self.assertEqual(self.launched, [0, 1, 2])
+
+    def test_five_second_exchange_and_session_recheck_share_one_budget(self):
+        # Use exactly representable polling intervals at the boundary.
+        with patch.object(smoke, "TRACE_POLL_SECONDS", 0.125):
+            reports = self.with_status_reads([2, 2, 0.25, 0.25])
+        self.assertEqual(self.limits, [("a", 5), ("b", 4), ("a", 1), ("b", 0.75)])
+        self.assertEqual(self.clock.now, 105.5)
+        self.assertEqual(self.launched, [0, 1, 2])
+        self.assertEqual(reports[-1]["joined"][0]["stream"], 17)
+
+    def test_recheck_at_exact_expiry_cannot_validate_an_on_time_exchange(self):
+        with patch.object(smoke, "TRACE_POLL_SECONDS", 0.125), self.assertRaisesRegex(Rejected, "deadline"):
+            self.with_status_reads([2, 2, 0.25, 0.75])
+        self.assertEqual(self.limits, [("a", 5), ("b", 4), ("a", 1), ("b", 0.75)])
+        self.assertEqual(self.clock.now, 106)
+        self.assertEqual(self.launched, [0, 1, 2])
+
+    def test_expired_verification_never_marks_a_stream_as_joined(self):
+        relay, devices = traces(2)
+        last = readers([relay.pop()], [])["relay"].read()
+        evidence = readers(relay, devices)
+        self.clock.on_sleep = lambda: append_log(evidence["relay"], last)
+        seen = set()
+
+        def complete_at_expiry(deadline):
+            self.assertEqual(deadline, 6)
+            self.clock.now = deadline
+
+        with self.assertRaisesRegex(Rejected, "late verification"):
+            check(2, evidence, seen, after_wait=complete_at_expiry)
+        self.assertFalse(seen)
 
     def test_stream_17_delayed_final_exchange_never_relaunches_the_caller(self):
         stack, launched = Mock(), []

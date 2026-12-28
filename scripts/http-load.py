@@ -993,16 +993,20 @@ class LoadStack(demo.LocalDemo):
                 self.status[name] = Origin(port, name, *self.sizes, self.delay, self.close, self.path_timing,
                                            **({"body": self.body} if self.body else {}))
 
-    def snapshots(self):
-        return {"a": session_snapshot(self.layout.client_binary, self.layout.client_a_config),
-                "b": session_snapshot(self.layout.client_binary, self.layout.client_b_config)}
+    def snapshots(self, *, deadline=None):
+        return {"a": session_snapshot(self.layout.client_binary, self.layout.client_a_config, deadline=deadline),
+                "b": session_snapshot(self.layout.client_binary, self.layout.client_b_config, deadline=deadline)}
 
 
-def session_snapshot(binary, path):
+def session_snapshot(binary, path, *, deadline=None):
     """Keep session identifiers in memory only to distinguish reconnects."""
+    # Recompute the allowance for each exit. A slow first read can leave
+    # less than the usual five seconds for the second one.
+    timeout = 5 if deadline is None else min(5, deadline - time.monotonic())
+    require(timeout > 0, "Session status deadline exceeded.")
     response = subprocess.run([str(binary), "status", "--config", "client.toml", "--json"],
                               cwd=path.parent, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              timeout=5, check=True)
+                              timeout=timeout, check=True)
     status = json.loads(response.stdout)["result"]
     session = status["session"]
     require(status["state"] == "ready" and session and session["session_id"],
