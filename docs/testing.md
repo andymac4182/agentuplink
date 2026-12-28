@@ -1530,7 +1530,8 @@ This run used Rust 1.100.1 on shared macOS 27.0 arm64 with one build job,
 incremental compilation off and dev and test debug information disabled.
 The one-minute load averages before and after the run were 9.91 and 15.74,
 with 10,207 and 10,151 MiB of swap in use. These are local functional
-checks. The full crate and timing results below predate this fix.
+checks. The [first crate and timing run](#sealed-loopback-results-on-2026-12-28)
+predates this fix.
 
 #### Sealed upload cancellation and socket reuse
 
@@ -1630,6 +1631,52 @@ ends of the probe. The system reported 10,303.50 MiB of swap in use at
 both probe samples. These unoptimized loopback observations establish
 progress at the two points only. They do not establish continuous overlap,
 a speed advantage or deployed latency.
+
+#### Sealed verification after the upload fixes
+
+On 2026-12-28, `69b2866f0bc195cc4e71e81f683793d3236d9136` included
+`d7223d51` and both [upload corrections](#sealed-upload-cancellation-and-socket-reuse).
+The checks used Rust 1.100.1 on macOS 27.0 arm64, one build job, one test
+thread and one isolated target. Incremental compilation and dev and test
+debug information were disabled.
+
+```sh
+cargo --locked fmt -p tunnel-sealed -- --check
+cargo test --locked -p tunnel-sealed --lib tests::flow:: -- --test-threads=1
+cargo test --locked -p tunnel-sealed -- --test-threads=1
+cargo test --locked -p tunnel-sealed --lib tests::flow::probe::reuse_and_sibling_progress -- --ignored --exact --nocapture --test-threads=1
+cargo clippy --locked -p tunnel-sealed --all-targets -- -D warnings
+```
+
+Formatting and strict all-target Clippy passed. The flow selection passed
+21 cases in 2.92 s. The full crate passed 95 cases in 82.95 s and had no
+doctests. Both runs ignored the optional probe.
+
+The [probe](#optional-sealed-reuse-and-progress-probe) ran separately once
+and passed in 0.76 s. Each pair completed both POSTs on one sealed session.
+The bulk session delivered 18,874,385 bytes in order and EOF in each
+direction. Peak upload lead over the carrier was 1,146,880 bytes, within
+the 2 MiB test ceiling.
+
+| Pair | First POST including connection setup (µs) | Next POST on the same session (µs) |
+|---|---:|---:|
+| 1 | 2430 | 645 |
+| 2 | 2036 | 685 |
+| 3 | 2044 | 739 |
+
+| Direction | Reader | HTTP (µs) | WebSocket ping/pong (µs) |
+|---|---|---:|---:|
+| Upload | Paused | 1323 | 978 |
+| Upload | After resumption | 20892 | 13293 |
+| Download | Paused | 1507 | 1108 |
+| Download | After resumption | 3195 | 1432 |
+
+The shared host had ten logical CPUs and 16 GiB of memory. At the start
+and end of the full crate run the one-minute load averages were 3.90 and
+5.88, with 9,024 and 8,952 MiB of swap in use. Both probe samples showed
+a load average of 5.29 and 8,936 MiB of swap in use. The observations
+establish sibling progress during the pause and after production resumed.
+They leave continuous overlap, relative speed and deployed latency unmeasured.
 
 ### Physical versus logical queue occupancy
 
