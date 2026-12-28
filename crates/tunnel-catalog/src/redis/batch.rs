@@ -11,10 +11,10 @@
 //! Each caller has the reply to its own command, an error included, and
 //! nothing is sent twice.  What bounds a caller's wait is its own deadline:
 //! up to [`QUEUE`] commands can be ahead of it, and large ones take a batch
-//! each.  A command whose deadline has passed is not sent.  The last look at
-//! that is in the same step that hands the command to redis-rs, with nothing
-//! awaited in between.  What redis-rs then needs to write it is not known
-//! here, so from that step on its outcome counts as unknown.
+//! each.  The driver samples each deadline just before claiming that command.
+//! It finishes gathering and polls the send once in the same turn. Time can
+//! pass between the sample and that poll. From the claim on, a lost answer
+//! leaves the outcome unknown.
 //!
 //! One task owns the connection.  It gives the connection up when Redis has
 //! owed an answer and sent none for [`REDIS_OPERATION_TIMEOUT`], whether or
@@ -170,7 +170,7 @@ impl BatchedConnection {
         }
     }
 
-    /// Send none of this handle's commands from `deadline` on.
+    /// Set this handle's deadline for selecting commands to send.
     pub(super) fn send_before(&mut self, deadline: Instant) {
         self.deadline = Some(deadline);
         match &mut self.carrier {
@@ -187,8 +187,8 @@ impl BatchedConnection {
         }
     }
 
-    /// Whether the last command of this handle has left.  If not, it never
-    /// will.
+    /// Whether the driver may have sent this handle's last command.
+    /// A false answer prevents it from ever being sent.
     pub(super) fn has_sent(&self) -> bool {
         match &self.carrier {
             Carrier::Batches(batches) => {
@@ -342,10 +342,18 @@ async fn run(
                 let Some(first) = next else { return };
                 let batch = gather(first, &mut left_over, &mut waiting);
                 if batch.is_empty() {
+                    // A refilled queue of refusals must also give the
+                    // scheduler a turn. No ticket was claimed in this scan.
+                    if !waiting.is_empty() {
+                        tokio::task::yield_now().await;
+                    }
                     continue;
                 }
-                // Hands the commands to redis-rs here and now, and not when
-                // a task of its own first runs.
+                // Enqueue in gather order before spawning the wait. With
+                // redis-rs 1.8.5 the lane has no concurrency limiter and each
+                // of our two batches needs one of 50 channel slots. The
+                // unconstrained poll reaches that send even at zero budget.
+                // Socket backpressure is downstream, in the Redis driver.
                 let mut sending = Box::pin(send(connection.clone(), batch, hung.subscribe()));
                 match poll_once(sending.as_mut()).await {
                     Poll::Ready(true) => {}
@@ -404,10 +412,15 @@ fn gather(
         let _ = first.reply.send(Err(redis_timeout()));
         bytes = Some(0);
     }
-    while batch.len() < COMMANDS
+    // Each receive frees a slot. Even if every rejected command is
+    // replaced at once, examine at most QUEUE entries, including first.
+    let mut examined = 1;
+    while examined < QUEUE
+        && batch.len() < COMMANDS
         && let Some(so_far) = bytes
         && let Ok(next) = waiting.try_recv()
     {
+        examined += 1;
         let total = next.work.size().map(|size| so_far + size);
         if !batch.is_empty() && total.is_none_or(|total| total > BYTES) {
             *left_over = Some(next);
@@ -423,7 +436,7 @@ fn gather(
     batch
 }
 
-/// Whether Redis answered.
+/// Whether the lane can keep this connection.
 async fn send(
     connection: MultiplexedConnection,
     batch: Vec<Waiting>,
@@ -436,7 +449,16 @@ async fn send(
         results = request(connection, work) => results,
         _ = hung.wait_for(|hung| *hung) => Err(redis_timeout()),
     };
-    match results {
+    distribute(replies, results)
+}
+
+/// Check every slot, including those whose callers have gone, before the
+/// first delivery. A short or extra group would shift the remaining answers.
+fn distribute<G>(
+    replies: Vec<oneshot::Sender<RedisResult<G>>>,
+    results: RedisResult<Vec<G>>,
+) -> bool {
+    match results.and_then(|answers| exact_count(answers, replies.len())) {
         Ok(mut answers) => {
             // An error of one command is its value, and its caller's alone.
             for reply in replies.into_iter().rev() {
@@ -453,6 +475,15 @@ async fn send(
             answered
         }
     }
+}
+
+/// A count mismatch leaves reply ownership uncertain. A parse error retires
+/// the connection and keeps the lost-reply semantics for dispatched writes.
+fn exact_count<T>(values: Vec<T>, expected: usize) -> RedisResult<Vec<T>> {
+    if values.len() != expected {
+        return Err((redis::ErrorKind::Parse, "Redis batch reply count mismatch").into());
+    }
+    Ok(values)
 }
 
 /// The values of each piece of work.
@@ -475,7 +506,9 @@ async fn request(
             let values = connection
                 .send_packed_commands(pipeline, *offset, *count)
                 .await?;
-            Ok(vec![values])
+            // redis-rs already skipped the offset. EXEC, even nil or an
+            // empty array, occupies one position in this caller's group.
+            Ok(vec![exact_count(values, *count)?])
         }
         _ => {
             let mut pipeline = Pipeline::with_capacity(work.len());
@@ -500,6 +533,253 @@ mod tests {
     use super::*;
 
     const DEADLINE: Duration = Duration::from_secs(5);
+
+    type Answer = oneshot::Receiver<RedisResult<Vec<Value>>>;
+
+    fn ping() -> (Waiting, Answer) {
+        let (reply, answer) = oneshot::channel();
+        let item = Waiting {
+            work: Work::One(redis::cmd("PING")),
+            deadline: None,
+            ticket: Arc::default(),
+            reply,
+        };
+        (item, answer)
+    }
+
+    /// Each timeout wakes the next producer synchronously. Holding all
+    /// the receipts caps this at two queues of work even without the fix.
+    fn replenish(
+        commands: &mpsc::Sender<Waiting>,
+        since: watch::Receiver<Option<Instant>>,
+    ) -> mpsc::Receiver<(Arc<Ticket>, Answer)> {
+        use std::task::{Context, Wake, Waker};
+
+        struct Refill {
+            commands: mpsc::Sender<Waiting>,
+            answers: mpsc::Sender<(Arc<Ticket>, Answer)>,
+            since: watch::Receiver<Option<Instant>>,
+        }
+
+        impl Wake for Refill {
+            fn wake(self: Arc<Self>) {
+                let left = self.answers.capacity();
+                if left == 0 || self.answers.is_closed() || self.commands.is_closed() {
+                    return;
+                }
+                // The first scan fits the live head and 255 refusals. At
+                // refusal 256 the head must already be awaiting a reply.
+                if left == QUEUE {
+                    assert!(self.since.borrow().is_some());
+                }
+                let (mut item, mut answer) = ping();
+                if left.is_multiple_of(2) {
+                    item.deadline = Some(Instant::now());
+                } else {
+                    assert!(item.ticket.settle(Ticket::GIVEN_UP));
+                }
+                let waker = Waker::from(Arc::clone(&self));
+                let mut cx = Context::from_waker(&waker);
+                assert!(Pin::new(&mut answer).poll(&mut cx).is_pending());
+                let receipt = (Arc::clone(&item.ticket), answer);
+                assert!(self.answers.try_send(receipt).is_ok());
+                assert!(self.commands.try_send(item).is_ok());
+            }
+        }
+
+        let (answers, receipts) = mpsc::channel(2 * QUEUE);
+        Arc::new(Refill {
+            commands: commands.clone(),
+            answers,
+            since,
+        })
+        .wake();
+        receipts
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replenished_refusals_allow_handoff_then_yield() {
+        let (ours, _peer) = tokio::io::duplex(128);
+        let info = redis::RedisConnectionInfo::default().set_skip_set_lib_name();
+        // Withhold the driver so the live command loses its answer.
+        let (connection, _driver) = MultiplexedConnection::new(&info, ours).await.unwrap();
+        let (commands, waiting) = mpsc::channel(QUEUE);
+        let (mut head, mut answer) = ping();
+        head.deadline = Some(Instant::now() + Duration::from_millis(1));
+        let ticket = Arc::clone(&head.ticket);
+        assert!(commands.try_send(head).is_ok());
+        let (silent, since) = watch::channel(None);
+        let mut refused = replenish(&commands, since);
+        let mut running = Box::pin(run(connection, waiting, silent));
+
+        // Head + 255 refusals, then 256 refusals and an explicit yield.
+        // Even an unconstrained poll must leave the final replacement queued.
+        assert!(poll_once(running.as_mut()).await.is_pending());
+        assert_eq!(refused.len(), 2 * QUEUE);
+        assert_eq!(commands.capacity(), QUEUE - 1);
+        assert!(!ticket.settle(Ticket::GIVEN_UP));
+        assert_eq!(ticket.0.load(Ordering::Acquire), Ticket::SENT);
+
+        assert!(poll_once(running.as_mut()).await.is_pending());
+        assert_eq!(commands.capacity(), QUEUE);
+        for index in 0..2 * QUEUE {
+            let (ticket, mut reply) = refused.try_recv().unwrap();
+            // The expired tickets can still be given up. The others were
+            // given up before the driver saw them.
+            assert_eq!(ticket.settle(Ticket::GIVEN_UP), index.is_multiple_of(2));
+            assert_eq!(ticket.0.load(Ordering::Acquire), Ticket::GIVEN_UP);
+            assert!(reply.try_recv().unwrap().unwrap_err().is_timeout());
+        }
+        tokio::time::timeout(DEADLINE, running).await.unwrap();
+        assert!(answer.try_recv().unwrap().unwrap_err().is_timeout());
+        assert_eq!(ticket.0.load(Ordering::Acquire), Ticket::SENT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_followers_leave_the_next_live_ticket_in_fifo_order() {
+        let (commands, mut waiting) = mpsc::channel(QUEUE);
+        let (first, _first_answer) = ping();
+        for _ in 1..QUEUE {
+            let (item, gone) = ping();
+            drop(gone);
+            assert!(commands.try_send(item).is_ok());
+        }
+        let (second, _second_answer) = ping();
+        let second_ticket = Arc::clone(&second.ticket);
+        assert!(commands.try_send(second).is_ok());
+        let mut left = None;
+        assert_eq!(gather(first, &mut left, &mut waiting).len(), 1);
+        assert!(left.is_none());
+        assert_eq!(second_ticket.0.load(Ordering::Acquire), Ticket::WAITING);
+
+        let (third, _third_answer) = ping();
+        let third_ticket = Arc::clone(&third.ticket);
+        assert!(commands.try_send(third).is_ok());
+        let first = next(&mut left, &mut waiting).await.unwrap();
+        let batch = gather(first, &mut left, &mut waiting);
+        assert_eq!(batch.len(), 2);
+        assert!(Arc::ptr_eq(&batch[0].ticket, &second_ticket));
+        assert!(Arc::ptr_eq(&batch[1].ticket, &third_ticket));
+    }
+
+    /// Inject malformed successes at the client boundary. A partial read on
+    /// the socket would still be waiting for the remaining replies.
+    #[test]
+    fn short_or_extra_groups_fail_every_caller() {
+        for count in [0, 1, 3] {
+            let (a, first) = oneshot::channel();
+            let (b, second) = oneshot::channel();
+            let groups: Vec<_> = (0..count).map(|n| vec![Value::Int(n)]).collect();
+            assert!(!distribute(vec![a, b], Ok(groups)));
+            for mut answer in [first, second] {
+                let error = answer.try_recv().unwrap().unwrap_err();
+                assert_eq!(error.kind(), redis::ErrorKind::Parse);
+            }
+        }
+    }
+
+    #[test]
+    fn exact_groups_keep_their_places_after_a_caller_leaves() {
+        let (a, mut first) = oneshot::channel();
+        let (b, gone) = oneshot::channel();
+        let (c, mut last) = oneshot::channel();
+        drop(gone);
+        let groups = vec![
+            vec![Value::Nil],
+            vec![Value::Int(2)],
+            vec![Value::Array(vec![])],
+        ];
+        assert!(distribute(vec![a, b, c], Ok(groups)));
+        assert_eq!(first.try_recv().unwrap().unwrap(), [Value::Nil]);
+        assert_eq!(last.try_recv().unwrap().unwrap(), [Value::Array(vec![])]);
+    }
+
+    #[test]
+    fn a_pipeline_counts_only_top_level_values() {
+        for (count, values) in [
+            (0, vec![]),
+            (1, vec![Value::Nil]),
+            (1, vec![Value::Array(vec![])]),
+        ] {
+            assert_eq!(exact_count(values.clone(), count).unwrap(), values);
+        }
+        for values in [vec![], vec![Value::Nil, Value::Nil]] {
+            let error = exact_count(values, 1).unwrap_err();
+            assert_eq!(error.kind(), redis::ErrorKind::Parse);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_polls_queue_both_batches_in_order_without_cooperative_budget() {
+        use tokio::task::coop;
+
+        let (ours, mut peer) = tokio::io::duplex(128);
+        let info = redis::RedisConnectionInfo::default().set_skip_set_lib_name();
+        let (connection, driver) = MultiplexedConnection::new(&info, ours).await.unwrap();
+        let hung = watch::Sender::new(false);
+        let batch = |work| {
+            let (reply, answer) = oneshot::channel();
+            let item = Waiting {
+                work,
+                deadline: None,
+                ticket: Arc::default(),
+                reply,
+            };
+            (
+                send(connection.clone(), vec![item], hung.subscribe()),
+                answer,
+            )
+        };
+
+        // Make the driver flush the first batch before it can take the next.
+        let mut pipeline = redis::pipe();
+        pipeline
+            .atomic()
+            .cmd("GET")
+            .arg("x".repeat(BYTES))
+            .cmd("SMEMBERS")
+            .arg("empty");
+        let ping = redis::cmd("PING");
+        let mut expected = pipeline.get_packed_pipeline();
+        expected.extend(ping.get_packed_command());
+        let (a, mut first) = batch(Work::Pipeline {
+            pipeline,
+            offset: 3,
+            count: 1,
+        });
+        let (b, mut second) = batch(Work::One(ping));
+        tokio::pin!(a, b);
+        while coop::has_budget_remaining() {
+            coop::consume_budget().await;
+        }
+        assert!(poll_once(a.as_mut()).await.is_pending());
+        assert!(!coop::has_budget_remaining());
+        assert!(poll_once(b.as_mut()).await.is_pending());
+
+        // Only now start the driver. Neither send gets another poll until
+        // the peer has read both requests and answered them in wire order.
+        let exchange = async {
+            let mut wire = vec![0; expected.len()];
+            peer.read_exact(&mut wire).await.unwrap();
+            assert!(wire == expected, "expected the transaction before PING");
+            peer.write_all(b"+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n$-1\r\n*0\r\n+PONG\r\n")
+                .await
+                .unwrap();
+            assert!(b.await);
+            assert!(a.await);
+        };
+        tokio::select! {
+            biased;
+            () = driver => panic!("driver stopped before both answers"),
+            result = tokio::time::timeout(DEADLINE, exchange) => result.unwrap(),
+        }
+        let exec = Value::Array(vec![Value::Nil, Value::Array(vec![])]);
+        assert_eq!(first.try_recv().unwrap().unwrap(), [exec]);
+        assert_eq!(
+            second.try_recv().unwrap().unwrap(),
+            [Value::SimpleString("PONG".into())]
+        );
+    }
 
     with_each_carrier! {
         #[tokio::test(start_paused = true)]

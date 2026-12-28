@@ -1,0 +1,426 @@
+use std::{
+    cell::Cell,
+    future::{Future, poll_fn},
+    pin::Pin,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    task::{Context, Poll, Waker},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RedisError {
+    Timeout,
+    Closed,
+    Parse,
+}
+
+impl From<(redis::ErrorKind, &str)> for RedisError {
+    fn from((redis::ErrorKind::Parse, _): (redis::ErrorKind, &str)) -> Self {
+        Self::Parse
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Value {
+    Tag(u8),
+    #[cfg(test)]
+    MultiOk,
+    #[cfg(test)]
+    Queued,
+    // One top-level value containing the two transaction answers.
+    Exec([u8; 2]),
+}
+type RedisResult<T> = Result<T, RedisError>;
+// Only the interface used by the extracted impl. This fixture is single-threaded.
+type RedisFuture<'a, T> = Pin<Box<dyn Future<Output = RedisResult<T>> + 'a>>;
+trait ConnectionLike {
+    fn req_packed_command<'a>(&'a mut self, command: &'a Cmd) -> RedisFuture<'a, Value>;
+    fn req_packed_commands<'a>(
+        &'a mut self,
+        pipeline: &'a Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> RedisFuture<'a, Vec<Value>>;
+    fn get_db(&self) -> i64;
+}
+fn redis_timeout() -> RedisError {
+    RedisError::Timeout
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Instant(u8);
+
+impl Instant {
+    fn now() -> Self {
+        #[cfg(kani)]
+        let tick = 1;
+        #[cfg(test)]
+        let tick = {
+            let sample = CLOCK.get();
+            if ADVANCE.take() {
+                CLOCK.set(sample + 1);
+            }
+            sample
+        };
+        Self(tick)
+    }
+}
+
+mod redis {
+    #[allow(dead_code)]
+    pub enum ErrorKind {
+        Parse,
+    }
+    pub struct Bytes(pub usize);
+    impl Bytes {
+        pub fn len(self) -> usize {
+            self.0
+        }
+    }
+    pub enum Arg {
+        Simple(Bytes),
+        #[allow(dead_code)]
+        Other,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Cmd(u8, usize);
+impl Cmd {
+    fn args_iter(&self) -> impl Iterator<Item = redis::Arg> {
+        std::iter::once(redis::Arg::Simple(redis::Bytes(self.1)))
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pipeline {
+    cmds: Vec<Cmd>,
+    atomic: bool,
+}
+
+mod mpsc {
+    #[cfg(test)]
+    pub struct Receiver<T>(pub std::vec::IntoIter<T>);
+    #[cfg(kani)]
+    pub struct Receiver<T>(pub Option<T>, pub Option<T>);
+    impl<T> Receiver<T> {
+        pub fn try_recv(&mut self) -> Result<T, ()> {
+            #[cfg(test)]
+            let next = self.0.next();
+            #[cfg(kani)]
+            let next = self.0.take().or_else(|| self.1.take());
+            next.ok_or(())
+        }
+        pub async fn recv(&mut self) -> Option<T> {
+            self.try_recv().ok()
+        }
+    }
+}
+
+mod oneshot {
+    use super::*;
+    #[cfg(test)]
+    pub fn channel<T>() -> (Sender<T>, impl Future<Output = Result<T, ()>>) {
+        let slot = Rc::new(Cell::new(None));
+        let sender = Sender {
+            closed: false,
+            paired: true,
+            slot: Some(Rc::clone(&slot)),
+        };
+        let answer = poll_fn(move |_| match slot.take() {
+            Some(result) => Poll::Ready(Ok(result)),
+            None if Rc::strong_count(&slot) == 1 => Poll::Ready(Err(())),
+            None => Poll::Pending,
+        });
+        (sender, answer)
+    }
+
+    // In the bounded adapter checks observe the first poll and the enqueued
+    // Waiting. A later answer is exercised by the deterministic tests.
+    #[cfg(kani)]
+    pub fn channel<T>() -> (Sender<T>, impl Future<Output = Result<T, ()>>) {
+        (
+            Sender {
+                closed: false,
+                slot: None,
+            },
+            std::future::pending(),
+        )
+    }
+
+    pub struct Sender<T> {
+        pub closed: bool,
+        #[cfg(test)]
+        pub paired: bool,
+        pub slot: Option<Rc<Cell<Option<T>>>>,
+    }
+    impl<T> Sender<T> {
+        // Materialize a result cell only for checks that read it.
+        pub fn observe(&mut self) -> Rc<Cell<Option<T>>> {
+            Rc::clone(self.slot.get_or_insert_with(Rc::default))
+        }
+        pub fn is_closed(&self) -> bool {
+            #[cfg(kani)]
+            let dropped = false;
+            #[cfg(test)]
+            let dropped = self.paired && Rc::strong_count(self.slot.as_ref().unwrap()) == 1;
+            self.closed || dropped
+        }
+        pub fn send(self, result: T) -> Result<(), T> {
+            if self.is_closed() {
+                Err(result)
+            } else {
+                if let Some(slot) = self.slot {
+                    assert!(slot.replace(Some(result)).is_none());
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Mailbox {
+    #[cfg(test)]
+    blocked: bool,
+    #[cfg(kani)]
+    slot: Cell<Option<Waiting>>,
+    #[cfg(test)]
+    slot: Rc<Cell<Option<Waiting>>>,
+}
+impl Mailbox {
+    async fn reserve(&self) -> Result<&Self, ()> {
+        #[cfg(test)]
+        if self.blocked {
+            std::future::pending().await
+        }
+        Ok(self)
+    }
+    fn send(&self, w: Waiting) {
+        assert!(self.slot.replace(Some(w)).is_none());
+    }
+}
+
+// The mailbox cannot close and has no silence interval. The adapter
+// checks require a pending caller and a queued item after the poll.
+struct Silence;
+impl Silence {
+    fn borrow(&self) -> &Option<Instant> {
+        &None
+    }
+}
+impl Instant {
+    fn elapsed(&self) -> u8 {
+        Instant::now().0.saturating_sub(self.0)
+    }
+}
+const HANDOVER: u8 = 0;
+const REDIS_OPERATION_TIMEOUT: u8 = 1;
+
+struct BatchedConnection {
+    carrier: Carrier,
+    database: i64,
+    deadline: Option<Instant>,
+}
+enum Carrier {
+    Batches(Batches),
+    #[allow(dead_code)]
+    Transport(Never),
+}
+enum Never {}
+impl Never {
+    fn may_have_run(&self) -> bool {
+        match *self {}
+    }
+    fn forget(&self) {
+        match *self {}
+    }
+    async fn command(&mut self, _: &Cmd, _: Option<Instant>) -> RedisResult<Vec<Value>> {
+        match *self {}
+    }
+    async fn pipeline(
+        &mut self,
+        _: &Pipeline,
+        _: usize,
+        _: Option<Instant>,
+    ) -> RedisResult<Vec<Value>> {
+        match *self {}
+    }
+}
+struct Batches {
+    commands: Mailbox,
+    silent: Silence,
+    ticket: Arc<Ticket>,
+}
+
+fn connection(ticket: &Arc<Ticket>) -> BatchedConnection {
+    BatchedConnection {
+        carrier: Carrier::Batches(Batches {
+            commands: Mailbox::default(),
+            silent: Silence,
+            ticket: Arc::clone(ticket),
+        }),
+        database: 7,
+        deadline: None,
+    }
+}
+
+fn waiting(work: Work) -> Waiting {
+    Waiting {
+        work,
+        deadline: None,
+        ticket: Arc::default(),
+        reply: oneshot::Sender {
+            closed: false,
+            #[cfg(test)]
+            paired: false,
+            slot: None,
+        },
+    }
+}
+
+fn one(id: u8) -> Waiting {
+    waiting(Work::One(Cmd(id, 0)))
+}
+
+#[cfg(test)]
+fn queue(items: Vec<Waiting>) -> mpsc::Receiver<Waiting> {
+    mpsc::Receiver(items.into_iter())
+}
+
+#[cfg(test)]
+fn pipeline(offset: usize, count: usize) -> Waiting {
+    waiting(Work::Pipeline {
+        pipeline: Pipeline::with_capacity(0),
+        offset,
+        count,
+    })
+}
+
+fn tag(w: &Waiting) -> u8 {
+    match &w.work {
+        Work::One(command) => command.0,
+        Work::Pipeline { .. } => 0,
+    }
+}
+
+fn ready<F: Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let result = match future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Ready(v) => Some(v),
+        Poll::Pending => None,
+    };
+    result.expect("fixture expected an immediately ready future")
+}
+
+fn closed() -> RedisError {
+    RedisError::Closed
+}
+fn lane_lost(error: &RedisError) -> bool {
+    matches!(error, RedisError::Closed | RedisError::Parse)
+}
+
+mod tokio {
+    pub mod task {
+        pub fn unconstrained<F>(future: F) -> F {
+            future
+        }
+    }
+}
+
+#[cfg(test)]
+impl Pipeline {
+    fn with_capacity(n: usize) -> Self {
+        Self {
+            cmds: Vec::with_capacity(n),
+            atomic: false,
+        }
+    }
+    fn add_command(&mut self, cmd: Cmd) {
+        self.cmds.push(cmd);
+    }
+    fn len(&self) -> usize {
+        self.cmds.len()
+    }
+}
+
+// The request checks use fixed command tags. The coalescing branch builds a
+// fresh pipeline of two. No loop is needed to construct incoming pipelines.
+#[cfg(kani)]
+#[derive(Clone, PartialEq, Eq)]
+struct Pipeline {
+    cmds: [u8; 4],
+    len: usize,
+    atomic: bool,
+    // Compare the requested capacity in the coalescing check only.
+    capacity: usize,
+}
+#[cfg(kani)]
+impl Pipeline {
+    fn atomic() -> Self {
+        Self {
+            cmds: [21, 22, 0, 0],
+            len: 2,
+            atomic: true,
+            capacity: 2,
+        }
+    }
+    fn ordinary() -> Self {
+        Self {
+            cmds: [31, 32, 33, 34],
+            len: 4,
+            atomic: false,
+            capacity: 4,
+        }
+    }
+    fn with_capacity(n: usize) -> Self {
+        Self {
+            cmds: [0; 4],
+            len: 0,
+            atomic: false,
+            capacity: n,
+        }
+    }
+    fn add_command(&mut self, cmd: Cmd) {
+        self.cmds[self.len] = cmd.0;
+        self.len += 1;
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+// The expected call and its answers are supplied separately by the harness.
+// Check the actual arguments even if the resulting values would look right.
+#[cfg(kani)]
+struct MultiplexedConnection {
+    expected: Pipeline,
+    offset: usize,
+    count: usize,
+    answers: Vec<Value>,
+}
+#[cfg(kani)]
+impl MultiplexedConnection {
+    async fn send_packed_command(&mut self, _: &Cmd) -> RedisResult<Value> {
+        Err(closed())
+    }
+
+    async fn send_packed_commands(
+        &mut self,
+        pipeline: &Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> RedisResult<Vec<Value>> {
+        assert!(offset == self.offset, "request pipeline offset");
+        assert!(count == self.count, "request pipeline count");
+        assert!(*pipeline == self.expected, "request command order");
+        Ok(std::mem::take(&mut self.answers))
+    }
+}

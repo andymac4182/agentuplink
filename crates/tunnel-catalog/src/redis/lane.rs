@@ -1568,11 +1568,11 @@ impl AuthorityLane {
         if tokio::time::Instant::now() >= deadline {
             return Err(CatalogError::Database(redis_timeout()));
         }
-        // The deadline is the caller's own, for its admission, its wait for
-        // the commands before it and Redis's answer together (M6-C892).  A
-        // command that has not left by then never leaves, and is a definite
-        // failure; `dispatched` decides how the lost reply of one that has
-        // left is reported.
+        // The caller's budget covers admission, queueing and the answer.
+        // The default batcher samples the deadline before claiming each
+        // ticket. Time can pass before its first send poll (M6-C892).
+        // A caller that wins cancellation prevents dispatch. After a claim,
+        // `dispatched` decides how to report a lost reply.
         connection.send_before(deadline);
         let until = deadline + connection.patience();
         let result = tokio::time::timeout_at(until, operation(&mut connection, &run_id)).await;
@@ -1586,22 +1586,15 @@ impl AuthorityLane {
                 self.group.binding.contact();
                 Ok(value)
             }
-            // A reply that missed the deadline is a timeout however it was
-            // observed.  redis-rs's own response timeout (set to the same
-            // bound, and surfacing as an I/O `TimedOut`) and this outer
-            // deadline race for the same instant; which one wins used to
-            // decide whether the lane kept a connection that still owes the
-            // stalled reply (M7-C113).  Both now release it, so the next
-            // command re-verifies the primary on a fresh connection instead
-            // of queueing its reply behind the stalled one, and both report
-            // the typed timeout rather than, for an owner write, a lost
-            // connection.  The command itself is never replayed.
+            // The operation and the caller's timer can each report a
+            // timeout. Both use the same ticket classification and release
+            // a lost connection so the next call can verify a fresh one
+            // (M7-C113). Neither path replays the command.
             //
-            // Not so when Redis has answered others here within that time.
-            // Replies come in order, so the connection is slow and not
-            // stalled, and a new one would be no faster: releasing it failed
-            // every other command on it and made Redis slower still
-            // (M6-C892).
+            // A single caller can time out while other replies are arriving.
+            // The default batcher tracks silence separately. Retiring a
+            // connection that is still answering would interrupt unrelated
+            // work in flight (M6-C892).
             Ok(Err(error)) if error.is_timeout() => {
                 if connection.is_lost() {
                     self.release_lost(connection_generation).await;

@@ -1904,6 +1904,10 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | AU-REDIS-DRIVER-11 | [x] Track leased transaction state across every command and reply. | verified local | codex-kookaburra | [Lifecycle checks](testing.md#redis-lease-lifecycle-correspondence). Ordered reply transitions keep a failed discard and queued unwatch dirty. A confirmed terminal reply permits reuse, including after earlier command errors. | 2026-12-28T12:13:13+10:00 |
 | AU-REDIS-DRIVER-12 | [x] Reject expired lease acquisitions at assignment and receipt. | verified local | codex-kookaburra | [Lifecycle checks](testing.md#redis-lease-lifecycle-correspondence). Carry the deadline through the owner line, expire before assignment and receipt, and wake the blocked owner for expiry or cancellation. Skip expired callers when reporting a dial failure. | 2026-12-28T12:21:04+10:00 |
 | AU-REDIS-DRIVER-13 | [x] Preserve FIFO when the first blocked acquisition exhausts its cooperative budget. | verified local | codex-kookaburra | [Lifecycle checks](testing.md#redis-lease-lifecycle-correspondence). Use a single FIFO turn through publication. A constrained first poll kept its place on Tokio 1.54.2. Overlapping polls could bypass the turn after observing stale availability. Verified cancellation, expiry and shutdown while the head is paused. | 2026-12-28T12:27:26+10:00 |
+| AU-CATALOG-BATCH-01 | [ ] Check reply counts and first-poll ordering in the [default Redis batcher](../crates/tunnel-catalog/src/redis/batch.rs). | implemented awaiting verification | codex-oriole | [Static review and pending checks](#default-redis-batch-replies). Reject the entire malformed batch, preserve exact groups and the [EC-014](m7-edge-cases.md#numbered-edge-case-inventory) unknown outcome for dispatched writes. | — |
+| AU-CATALOG-BATCH-02 | [ ] Bound each gather when new callers replace expired or abandoned commands. | implemented awaiting verification | codex-oriole | [Static review and pending reruns](#default-redis-batch-replies). Bound examined candidates independently of accepted commands. Check handoff, yield, FIFO and [EC-014](m7-edge-cases.md#numbered-edge-case-inventory) dispatch uncertainty under refill. | — |
+| AU-CATALOG-ORDER-01 | [ ] Check a delayed owner claim while the relay stays up. | planned | Unassigned | Hold a dispatched claim past its reply deadline, let cleanup read no owner on the catalog connection, then deliver the claim before lease expiry. Check for a busy lease, continued refusal of admission, no replay and no release of a successor. See [EC-020](m7-edge-cases.md#numbered-edge-case-inventory). | — |
+| AU-CATALOG-PROOF-01 | [ ] Check the default catalog batcher for one dispatch per ticket, sampled deadline refusal, bounded selection, cancellation, uncertain handoff, FIFO and exact ordinary and atomic pipeline replies. | implemented awaiting verification | codex-godwit / codex-plover | [Bounded scan integration](../formal/redis/catalog/README.md#bounded-scan-integration). Compare the 256th and 257th candidates, including an empty round. Run the production regressions, isolated Rust, Lean and Kani controls on the integrated input. [Historical checks](../formal/redis/catalog/README.md#review-follow-up) cover earlier sources. | — |
 | AU-HTTP-PIN-01 | [x] Distinguish the historical HTTP pin from current recovery controls. | verified local | codex-teal | Checked the [HTTP pin qualification](production-readiness.md#verified-http-build) against the pinned and current source and operator docs. Documentation scope only. Artifact and target acceptance remain open. | 2026-12-28T13:28:16+10:00 |
 | AU-PUBLIC-01 | [x] Keep a retry from duplicating a TCP capsule after a short write. | verified local | codex-ibis | Interrupted writes after each proper prefix produced exactly one TCP capsule. A failed first write produced no bytes on the following write. Cancelling behind a blocked capsule preserved only the two accepted payloads. See `736a23c7` in Completion history. | 2026-12-28T14:35:12+10:00 |
 | AU-PUBLIC-02 | [x] Stop an evicted HTTP upgrade after a client half-close. | verified local | codex-ibis | Eviction interrupted a blocked download after the upload ended and freed its place. An ordinary half-close delivered the full response. See `736a23c7` in Completion history. | 2026-12-28T14:35:12+10:00 |
@@ -1934,6 +1938,62 @@ cargo test --locked --lib -p tunnel-exit-node -p tunnel-connect -p tunnel-public
 cargo clippy --locked --all-targets -p tunnel-exit-node -p tunnel-connect -p tunnel-public -p tunnel-relay -p tunnel-acp-export -p tunnel-connector -p tunnel-cua-device -p tunnel-mcp-export -- -D warnings
 cargo fmt --all -- --check
 node --test --test-reporter=spec packages/client/test/adapters/ai-sdk.test.ts
+```
+
+### Default Redis batch replies
+
+For AU-CATALOG-BATCH-01 the local redis-rs 1.8.5 source matched the
+`Cargo.lock` archive checksum. In `src/aio/multiplexed_connection.rs`,
+`PipelineSink::send_result` skips `offset` replies, then adds one value at a
+time up to the positive `count`. In `src/pipeline.rs`, `query_async` requests
+`(0, n)` for n commands or `(n + 1, 1)` for one EXEC after MULTI and n queued
+commands. Nil, an empty array and a server error each occupy one slot.
+Ignored results are filtered later.
+
+An empty plain pipeline fails before enqueue. Forcing `count = 0` on a
+nonempty request could return one value because the comparison follows
+the append. Subscription confirmations also have their own count. Neither
+case occurs on the catalog path.
+
+At `d7223d51`, a synthetic short or extra success could shift replies
+between callers. No such success was found on this client path. The new
+checks reject a count mismatch before delivery, retire the connection and
+preserve `WriteOutcomeUnknown(InvalidReply)` for affected owner writes.
+They cannot identify missing or surplus wire replies that still produce
+an exact-sized vector.
+
+The dedicated connection has at most two outstanding batches. Each needs
+one of 50 channel slots, with no concurrency limiter. Tokio 1.54.2's
+unconstrained first poll reaches the enqueue on the open channel before
+the wait is spawned. The driver's `forward` holds the next item until the
+sink is ready. A full channel or a limiter would invalidate this argument.
+This orders surviving requests on one connection only. Completions can
+race. [Owner writes](../crates/tunnel-catalog/src/redis.rs) share a device
+lane while [claim cleanup](../crates/tunnel-relay/src/actor.rs) reads
+`current_owner` on the catalog lane. AU-CATALOG-ORDER-01 remains untested.
+
+For AU-CATALOG-BATCH-02, each gather examines up to 256 entries including
+its first, even when every refusal immediately frees a slot for another.
+The 64-command and byte limits still apply. An empty scan with more queued
+work yields to Tokio. A claimed batch still gets its first poll in the same
+turn. This bounds the number examined, with no wall-clock guarantee between
+sampling a deadline and handing off the batch.
+
+One paused-clock regression feeds 512 expired or withdrawn requests one
+at a time. It checks the head's handoff, scheduler yield and ticket states
+after a lost reply. The other checks FIFO across 255 dropped receivers.
+Focused rustfmt and `git diff --check` passed. Execution awaits a build
+slot. Run the two short regressions first. The ignored tests below require
+`TUNNEL_CATALOG_REDIS_URL` set to a disposable local primary.
+
+```sh
+cargo test --locked -p tunnel-catalog --lib -- replenished_refusals_allow_handoff_then_yield abandoned_followers_leave_the_next_live_ticket_in_fifo_order
+cargo test --locked -p tunnel-catalog --lib -- redis::batch::tests redis::lane::tests
+cargo test --locked -p tunnel-relay --lib actor::owner_write_tests
+cargo test --locked -p tunnel-catalog --test redis_authority_lost_reply --test redis_lane_reconnect --test redis_maintenance_queue -- --ignored --test-threads=1
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
 
 ## Updating rules
@@ -6105,3 +6165,20 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T14:43:51+10:00 | AU-REDIS-FIXTURE-06 | implementation | Built the malformed password from the invalid byte and preserved all 15 rejected inputs in order. Static comparison retained every assertion. Both client runs and historical verification remain open. No scanner or exception changes. |
 | 2026-12-28T14:55:31+10:00 | REDIS-RS-03, REDIS-RS-04, REDIS-RS-05, REDIS-RS-06, REDIS-RS-07, REDIS-RS-08, REDIS-RS-09, AU-REDIS-FIXTURE-01, AU-REDIS-FIXTURE-04 | reopened | Joined the reviewed lease driver and early contract work. Applied the subsequent client, fixture and guide changes together with the corrected synthetic URL. The previously tested commits are outside this branch. Preserve their results as history and require fresh checks on this candidate. |
 | 2026-12-28T14:55:31+10:00 | AU-REDIS-FIXTURE-06 | implementation | The candidate has the same Redis code, test inputs and guides as the corrected integration. Its ancestors exclude the historical malformed fixture. Original branches still require a full-history disposition before release. |
+| 2026-12-28T12:03:43+10:00 | AU-CATALOG-PROOF-01 | new scope | codex-godwit opened the default catalog wrapper proof at `d7223d51`. Separate ticket arbitration and per-item deadline checks from the handoff poll, reply order and application effects. |
+| 2026-12-28T12:12:32+10:00 | T3C-72 | new scope and implementation | Copied the generated contract and updated the non-scheduled T3 Code pin. Byte comparison and five synthetic property checks passed. Local acceptance is pending. |
+| 2026-12-28T12:19:06+10:00 | AU-CATALOG-PROOF-01 | proof limits | Local Rust excerpts at `d7223d51` accepted A at sample 1 with deadline 2 and called the synthetic sink at tick 2. If successful groups for A and B contain only A, reverse pop gives A to B and reports A missing. A pending first poll can also precede a later batch’s acceptance. These are wrapper schedules and input assumptions, with no redis-rs behavior inferred. |
+| 2026-12-28T12:34:49+10:00 | T3C-72 | first completion | On macOS arm64, `0a890a3e` with T3 Code `061f64d7` passed the strict contract comparison, the 45-operation inventory check with its existing push-address exclusions, 41 unit and nine store tests, formatting and strict workspace Clippy. The two local `verify.mjs` runs passed 13 steps each on Redis 8.10.3 and Node 26.15.1 with OpenID Connect and with passkeys behind the CloudFront stand-in. Both included pairing, WebSocket calls, relay and host restarts and unlinking. Hosted CI remains unverified for this revision. |
+| 2026-12-28T12:34:57+10:00 | AU-CATALOG-PROOF-01 | implementation | The [private proof crate](../formal/redis/catalog/README.md#proof-correspondence) checks source-pinned methods, including FIFO at a deferred pipeline. The generated Lean theorem compared all 216 observed three-item queues. The final combined rerun remains pending. |
+| 2026-12-28T12:37:49+10:00 | AU-CATALOG-PROOF-01 | first completion | [Local verification at `9d688cbd`](../formal/redis/catalog/README.md#local-evidence). Rust 1.100.1, Lean 4.22.0 and Kani 0.69.0 passed the combined run with all 8 Lean and 12 Rust mutations detected. Dispatch means ticket selection. Wall-clock handoff, sink FIFO and malformed success handling remain outside the guarantee. |
+| 2026-12-28T12:40:40+10:00 | AU-CATALOG-BATCH-01 | new scope | The synthetic short success in `9d688cbd:formal/redis/catalog/README.md` would shift answers at `d7223d51`. Check reachability on the catalog path and guard reply ownership. Check the limits of first-poll ordering. No live failure established. |
+| 2026-12-28T12:47:37+10:00 | AU-CATALOG-PROOF-01 | reopening | Plover’s review of `9d688cbd` found missing adapter, pipeline shape and middle cancellation coverage. The previous checker could accept an unreachable helper assertion or an additional unwind failure in a negative report. Reopen for these checks and a combined rerun. |
+| 2026-12-28T12:52:05+10:00 | AU-CATALOG-ORDER-01 | new scope | Check a cleanup read that precedes execution of an uncertain claim on another connection. Existing committed-then-lost-reply coverage starts after execution. No live failure established. |
+| 2026-12-28T13:10:46+10:00 | AU-CATALOG-BATCH-02 | new scope | At `356dab14`, each dequeue returns a permit. Replenishing rejected followers could keep the driver in `gather` after it had claimed a live command. Bound the scan without moving the ticket decision. |
+| 2026-12-28T13:13:00+10:00 | AU-CATALOG-PROOF-01 | implementation | Extracted both adapter methods and the real `ask`, added exact caller results across both pipeline boundaries and a strict local Kani report check. The separate `356dab14` source rejects the short and extra synthetic successes accepted at `d7223d51`. No production edits or solver run. |
+| 2026-12-28T13:14:25+10:00 | AU-CATALOG-PROOF-01 | focused checks | [Offline checks at `6e8fdf88`](../formal/redis/catalog/README.md#review-follow-up) passed on both pinned batcher snapshots with Rust 1.100.1. The source audit counted 15 Kani harnesses, 43 cover sites and 20 mutations. Reachability, solver verdicts and the combined Lean comparison remain pending. |
+| 2026-12-28T13:28:16+10:00 | AU-HTTP-PIN-01 | new scope and first completion | Checked the historical HTTP pin and current renewal and restart witness references locally. The historical evidence is preserved. Artifact and target acceptance remain open. |
+| 2026-12-28T13:29:00+10:00 | AU-CATALOG-PROOF-01 | integration | The gather at `629b89f4` uses `QUEUE`, beyond the previous extraction boundary. Include the production limit and model the scan budget separately from the 64 accepted commands. Compare three mixed-refusal traces with Lean in addition to the 216 short queues. Build and solver checks pending. |
+| 2026-12-28T13:55:03+10:00 | T3C-72 | evidence correction | The verified row cited a sibling branch. It now cites `9dd7940a` in the history of main. Git confirmed the contract files have the same blob on both branches. The original verification date and scope are unchanged. |
+| 2026-12-28T14:20:09+10:00 | AU-CATALOG-PROOF-01 | source checks | The integrated verifier pins the complete `629b89f4` batcher. All three source audits passed with 52 synthetic reports each. The default refused historical bytes. The [new comparison](../formal/redis/catalog/README.md#bounded-scan-integration) still awaits execution with the production tests and solver controls. |
+| 2026-12-28T14:28:47+10:00 | AU-CATALOG-PROOF-01 | review correction | Review of `4fe466bd` found that a custom assertion omitted the diagnostic expected by the negative runner and that a closed head charged twice could escape detection. Use an equality assertion, compare the number consumed in four scan traces, and exercise the double charge explicitly. Clarified when a deadline is sampled in the [lane](../crates/tunnel-catalog/src/redis/lane.rs#L1571). Execution pending. |
