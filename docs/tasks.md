@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T10:33:30+10:00
+Last updated: 2026-12-28T10:37:10+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5833,3 +5833,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T20:36:55+10:00 | AU-REDIS-DRIVER-01, AU-REDIS-DRIVER-02, AU-REDIS-DRIVER-03 | re-verified | On `52758b1c`, macOS 27.0 arm64, Rust 1.100.1 and disposable loopback Redis 8.10.3, all 74 client tests passed including six real Redis cases. Workspace formatting, the default client library check, strict library and all-target client Clippy and the [three regression filters](testing.md#shared-redis-driver-schedules) passed. AU-FORMAL-01, workspace builds, relay acceptance and hosted CI remain separate. |
 | 2026-12-28T10:33:30+10:00 | REDIS-01-FLEET | earlier component results | Before joining `d9e25628`, the `ebc79a55` counter patch passed both [public Redis switch tests](testing.md#redis-transport-checks-for-fleet-measurements) on macOS arm64 with Rust 1.100.1 and dedicated loopback Redis 8.10.3. Both had failed without the counter. The repair test passed five more times. At `f63bdc21` all 20 relay binary tests passed. An earlier 100-request health smoke test does not establish fleet call overlap. The interrupted library run has no result. |
 | 2026-12-28T10:33:30+10:00 | REDIS-01-FLEET | new scope | The second review of `ebc79a55` found that a temporary 503 listener could let a retry acknowledgement stand in for a reload. With a one-second call window, all 21 signals could precede the first scheduled call. Require real listener readiness and successful call evidence around each acknowledged switch. |
+| 2026-12-28T10:37:10+10:00 | REDIS-01-FLEET | startup readiness | On the patch after `81a82011`, an explicitly configured public fleet waits for its own address after one activation. Six assertions failed on the earlier script. Python 3.14.5 on macOS arm64 passed all 23 controlled transport tests and all 46 checks after merging the driver in memory with `01c374e1`, including intermediate restarts. Traffic overlap and current Rust and live runs remain open. |

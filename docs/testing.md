@@ -186,7 +186,8 @@ cargo test --locked -p tunnel-relay --bin tunnel-relay
 cargo test --locked -p tunnel-relay --test public redis_transport_switch -- --ignored --test-threads=1
 ```
 
-The fleet tests use a controlled clock and appended logs. They cover startup,
+The fleet tests use a controlled clock and appended logs. They cover startup
+on a temporary 503 listener, duplicate activations, fresh listener records,
 21 ordered changes, a separate verification after calls finish, delayed warnings
 through shutdown, missing or malformed counters, and reuse of a log on restart.
 The relay tests check the startup watcher, the real TLS relay process across

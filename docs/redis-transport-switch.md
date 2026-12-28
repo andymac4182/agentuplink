@@ -80,7 +80,10 @@ For each comparison arm set `redis_transport` explicitly, including
 `--settings 'redis_transport = "off"'` for the baseline. With an explicit
 setting, [relay-fleet.py](../scripts/relay-fleet.py) reads the appended log
 from the start of each relay process. Startup and every change must confirm
-the expected mode with `fallbacks=0`. After the calls end, the script sends
+the expected mode with `fallbacks=0`. The public fleet needs one activation
+followed by `tunnel-relay public listening:` at its configured address.
+The temporary 503 listener can accept TCP while the relay retries startup.
+A second activation invalidates the run. After the calls end, the script sends
 one more `SIGHUP` without editing the file and waits up to 10 seconds for
 a fresh confirmation. A repaired lane still counts as a fallback. Only the
 21 requested changes appear in `signals` and `changed`.

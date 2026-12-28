@@ -175,7 +175,7 @@ class TransportLog:
             raise SystemExit("Redis transport fell back during measurement")
         return match[1].decode()
 
-    def expect(self, requested, relay=None):
+    def expect(self, requested, relay=None, *, public_address=None):
         """Wait for complete lines in order. Never count a partial or previous acknowledgement."""
         deadline = time.monotonic() + TRANSPORT_TIMEOUT
         confirmed = 0
@@ -195,6 +195,11 @@ class TransportLog:
                         log.seek(self.offset)
                         break
                     self.offset += len(line)
+                    if line.startswith(b"tunnel-relay public listening:"):
+                        if (public_address is None or confirmed != len(requested)
+                                or line != f"tunnel-relay public listening: {public_address}\n".encode()):
+                            raise SystemExit("Unexpected public listener during Redis transport verification")
+                        public_address = None
                     mode = self.confirmation(line)
                     if mode is not None:
                         if confirmed >= len(requested) or requested[confirmed] != mode:
@@ -203,11 +208,13 @@ class TransportLog:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                if confirmed == len(requested) and self.offset == end:
+                if confirmed == len(requested) and public_address is None and self.offset == end:
                     return confirmed
                 if relay is None:
                     raise SystemExit("Incomplete Redis transport log at relay exit")
                 time.sleep(min(0.05, remaining))
+        if public_address is not None and confirmed == len(requested):
+            raise SystemExit("Public listener startup timeout after Redis transport activation")
         raise SystemExit(f"Redis transport acknowledgement timeout ({confirmed}/{len(requested)})")
 
     def verify(self, relay):
@@ -344,7 +351,8 @@ class Fleet:
 
     def start_relay(self):
         environment = {**os.environ, "RUST_LOG": os.environ.get("RELAY_LOG", "warn")}
-        mode = tomllib.loads((self.directory / "relay.toml").read_text()).get("redis_transport")
+        config = tomllib.loads((self.directory / "relay.toml").read_text())
+        mode = config.get("redis_transport")
         self.transport = TransportLog(self.logs / "relay.log", mode) if mode is not None else None
         started = time.monotonic()
         cores = sorted(os.sched_getaffinity(0))[:self.options.relay_cores or None]
@@ -353,7 +361,10 @@ class Fleet:
         port = json.loads((self.directory / "fleet.json").read_text())["public_port"]
         self.until(lambda: listens(port), 60, "relay")
         if self.transport:
-            self.transport.expect([mode], self.relay)
+            # Only [public] retries startup on Redis errors. Its temporary 503
+            # listener also accepts TCP, after activation but before serving.
+            address = config["public"]["bind"] if "public" in config else None
+            self.transport.expect([mode], self.relay, public_address=address)
         return time.monotonic() - started
 
     def counts(self):

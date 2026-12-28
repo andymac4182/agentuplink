@@ -16,6 +16,9 @@ FALLBACK = ("tunnel-relay: an answer from Redis could not be read; "
 FAILED = ("tunnel-relay: Redis transport authorization is not in use on every lane it is for: "
           "failed; those stay as they were. Send SIGHUP to try again\n")
 UNCHANGED = "tunnel-relay: Redis transport unchanged; the configuration has: invalid setting\n"
+PUBLIC = '[public]\nbind = "127.0.0.1:1"\n'
+LISTENING = "tunnel-relay public listening: 127.0.0.1:1\n"
+WAITING = "tunnel-relay: Redis unavailable; not serving (class=redis), trying again every 3 s\n"
 
 
 def ack(mode, count=0):
@@ -31,7 +34,7 @@ class TransportChanges(unittest.TestCase):
         directory = Path(temporary.name)
         (directory / "fleet.json").write_text('{"public_port": 1}')
         self.config = directory / "relay.toml"
-        self.config.write_text('redis_transport = "off"\n')
+        self.config.write_text('redis_transport = "off"\n' + PUBLIC)
         options = SimpleNamespace(log=None, relay="relay", relay_cores=0, restart="kill", restart_seconds=1,
                                   program="fixture", call_seconds=1, callers=1)
         self.fleet = Fleet(options, directory)
@@ -82,7 +85,7 @@ class TransportChanges(unittest.TestCase):
         if self.startup is not None:
             self.append(self.startup)
         else:
-            self.append(ack(self.mode()) if self.mode() else "listening\n")
+            self.append((ack(self.mode()) if self.mode() else "") + LISTENING)
         return child
 
     def signal(self, kind):
@@ -120,30 +123,57 @@ class TransportChanges(unittest.TestCase):
                         check(lines[:i] + [failure] + lines[i:], requested)
 
     def test_startup_must_confirm_the_explicit_setting_without_any_fallback(self):
-        self.config.write_text(" redis_transport='authorization' # explicit\n")
+        self.config.write_text(" redis_transport='authorization' # explicit\n" + PUBLIC)
         for startup in ("", FAILED, UNCHANGED, ack("maintenance"), ack("authorization", 1),
                         ack("authorization") + FALLBACK, FALLBACK + ack("authorization"),
                         "tunnel-relay: Redis transport in use: authorization\n"):
-            self.startup = startup
+            self.startup = startup + LISTENING
             with self.subTest(startup=startup), self.assertRaises(SystemExit):
                 self.fleet.start_relay()
         self.assertFalse(self.signals)
 
     def test_no_setting_keeps_the_default_signal_disposition(self):
-        self.config.write_text('# redis_transport = "off"\n')
+        self.config.write_text('# redis_transport = "off"\n' + PUBLIC)
         self.fleet.start_relay()
         self.fleet.stop()
         self.assertFalse(self.signals)
 
     def test_previous_process_cannot_confirm_startup_or_poison_a_clean_run(self):
-        self.append(FALLBACK + FAILED + ack("off"))
+        self.append(FALLBACK + FAILED + ack("off") + LISTENING)
         self.startup = ""
         with self.assertRaisesRegex(SystemExit, "timeout"):
             self.fleet.start_relay()
-        self.startup = ack("off")
+        self.startup = ack("off") + LISTENING
         self.fleet.start_relay()
         self.fleet.stop()
         self.assertEqual(self.signals, [(signal.SIGHUP, "off", False)])
+
+    def test_activation_and_tcp_accept_are_not_public_readiness(self):
+        self.append(ack("off") + LISTENING)
+        for records in (ack("off"), ack("off") + LISTENING.rstrip(), LISTENING + ack("off"),
+                        ack("off") + LISTENING.replace(":1\n", ":2\n"),
+                        ack("off") + LISTENING * 2, ack("off") * 2 + LISTENING):
+            self.startup = records
+            with self.subTest(records=records), self.assertRaises(SystemExit):
+                self.fleet.start_relay()
+        self.assertFalse(self.signals)
+
+    def test_retry_cannot_answer_a_verification_on_the_temporary_503_listener(self):
+        self.startup = ack("off") + WAITING
+        self.on_sleep = lambda: self.append(ack("off") + LISTENING)
+        with self.assertRaises(SystemExit):
+            self.fleet.start_relay()
+        self.assertFalse(self.signals)
+
+    def test_real_listener_must_follow_activation_on_each_restart(self):
+        self.startup = ack("off")
+        self.on_sleep = lambda: self.append(LISTENING)
+        self.fleet.start_relay()
+        self.assertIsNone(self.on_sleep)
+        with self.assertRaisesRegex(SystemExit, "timeout"):
+            self.fleet.restart({"ws": 0})
+        self.assertEqual(self.signals, [(signal.SIGHUP, "off", False), (signal.SIGKILL, "off", False)])
+        self.fleet.report.assert_not_called()
 
     def test_21_switches_then_one_unchanged_reload_after_calls(self):
         self.fleet.start_relay()
