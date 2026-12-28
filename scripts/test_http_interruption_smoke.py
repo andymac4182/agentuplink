@@ -3,6 +3,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 import io
 import json
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ smoke = module_from_spec(spec)
 spec.loader.exec_module(smoke)
 Rejected = smoke.load.LoadError
 SESSIONS = {"a": ("first", 1, 0, 0), "b": ("second", 1, 0, 0)}
+RESET = "Some(Reset(ResetDetail { code: StreamInterrupted, execution: Dispatched }))"
 
 
 def wave(phase):
@@ -66,7 +68,8 @@ def traces(phase):
                      request=dict(ends=ends))
         exchange = dict(stream_id=stream, request_id=None, role="ingress_local", error_code="HTTP_STREAM_INTERRUPTED",
                         execution="unknown" if stream == 8 else "dispatched", progress_expired=None)
-        relay.extend([dict(phase=smoke.PUMPS, stream_id=stream),
+        relay.extend([dict(phase=smoke.PUMPS, stream_id=stream, outbound="Some(Finished)" if ends else "Some(CarrierClosed)",
+                           inbound=RESET.replace("Dispatched", "Unknown") if stream == 8 else RESET),
                       dict(phase=smoke.OWNER, record=json.dumps(owner), challenges_started=sent,
                            confirmations_sent=sent, writer_parks=0),
                       dict(phase=smoke.EXCHANGE, record=json.dumps(exchange))])
@@ -88,6 +91,30 @@ def readers(relay, device, idle=()):
 def check(phase, evidence, seen=None):
     public = ({"dispatched": 3, "unknown": 1}, {}, {"dispatched": 1})[phase]
     return smoke.check_traces(smoke.CASES[phase], evidence, SESSIONS["a"], set() if seen is None else seen, public)
+
+
+class TraceClock:
+    """Append bytes as if written by a daemon while the driver polls."""
+    def __init__(self):
+        self.now = 0
+        self.on_sleep = None
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        if seconds <= 0:
+            raise AssertionError("trace collection must not busy-loop")
+        self.now += seconds
+        if self.on_sleep:
+            self.on_sleep()
+
+
+def append_log(reader, data):
+    pos = reader.tell()
+    reader.seek(0, io.SEEK_END)
+    reader.write(data)
+    reader.seek(pos)
 
 
 class WaveChecks(unittest.TestCase):
@@ -153,11 +180,154 @@ class WaveChecks(unittest.TestCase):
 
 
 class TraceChecks(unittest.TestCase):
+    def setUp(self):
+        self.clock = TraceClock()
+        self.enterContext(patch.object(smoke, "time", self.clock))
+
+    def test_pump_join_must_complete_in_both_directions(self):
+        for direction, wrong in (("outbound", "Some(BridgeClosed)"), ("inbound", "Some(Abandoned)")):
+            for value in ("missing", None, "None", "Some(None)", "Some(JoinError)", "Finished",
+                          "Some(Finished) extra", False, {}, wrong, RESET.replace("StreamInterrupted", "DeadlineExceeded")):
+                relay, devices = traces(2)
+                if value == "missing":
+                    del relay[0][direction]
+                else:
+                    relay[0][direction] = value
+                seen = set()
+                with self.subTest(direction=direction, value=value), self.assertRaisesRegex(Rejected, "pump"):
+                    check(2, readers(relay, devices), seen)
+                self.assertFalse(seen)
+        self.assertEqual(self.clock.now, 0)
+
+    def test_joined_pumps_can_report_a_terminal_carrier_error(self):
+        for outbound, inbound in (("Some(Abandoned)", "Some(BridgeClosed)"),
+                                  (RESET.replace("Dispatched", "Unknown"), "Some(CarrierClosed)"),
+                                  ("Some(CarrierClosed)", RESET), (RESET, "Some(Finished)")):
+            relay, devices = traces(2)
+            relay[0].update(outbound=outbound, inbound=inbound)
+            self.assertEqual(len(check(2, readers(relay, devices))), 1)
+        self.assertEqual(self.clock.now, 0)
+
+    def delayed_exchange(self, stack, launched):
+        logs = readers([], [])
+
+        def caller(command, *, input, **kwargs):
+            phase = json.loads(input)["phase"]
+            launched.append(phase)
+            relay, devices = traces(phase)
+            if phase == 2:
+                last = readers([relay.pop()], [])["relay"].read()
+
+                def finish():
+                    if self.clock.now >= 5:
+                        append_log(logs["relay"], last)
+                        self.clock.on_sleep = None
+
+                self.clock.on_sleep = finish
+            logs.update(readers(relay, devices))
+            return SimpleNamespace(stdout=json.dumps(wave(phase)).encode())
+
+        with patch.object(smoke.subprocess, "run", caller):
+            return smoke.measure(stack, {}, "node", logs)
+
+    def test_stream_17_delayed_final_exchange_never_relaunches_the_caller(self):
+        stack, launched = Mock(), []
+        stack.snapshots.return_value = SESSIONS
+        reports = self.delayed_exchange(stack, launched)
+        self.assertEqual(launched, [0, 1, 2])
+        self.assertEqual([r["attempted"] for r in reports], [8, 8, 1])
+        self.assertEqual(reports[-1]["joined"][0]["stream"], 17)
+        self.assertGreaterEqual(self.clock.now, 5)
+        self.assertLess(self.clock.now, smoke.TRACE_SECONDS)
+
+    def test_session_change_while_waiting_invalidates_the_join(self):
+        stack, launched = Mock(), []
+        stack.snapshots.side_effect = [SESSIONS] * 6 + [dict(SESSIONS, a=("changed", 2, 0, 0))]
+        with self.assertRaisesRegex(Rejected, "Session"):
+            self.delayed_exchange(stack, launched)
+        self.assertEqual(launched, [0, 1, 2])
+
+    def test_split_last_line_keeps_the_same_byte_limit_across_polls(self):
+        relay, devices = traces(2)
+        last = readers([relay.pop()], [])["relay"].read()
+        initial = readers(relay, devices)["relay"].read()
+        for fits in (True, False):
+            evidence = readers(relay, devices)
+            append_log(evidence["relay"], last[:25])
+            self.clock.on_sleep = lambda: append_log(evidence["relay"], last[25:])
+            with patch.object(smoke, "TRACE_BYTES", len(initial) + len(last) - int(not fits)):
+                if fits:
+                    self.assertEqual(check(2, evidence)[0]["stream"], 17)
+                else:
+                    with self.assertRaisesRegex(Rejected, "Oversize"):
+                        check(2, evidence)
+
+    def test_missing_or_overdue_final_record_cannot_pass(self):
+        for late in (False, True):
+            self.clock.now = 0
+            relay, devices = traces(2)
+            last = readers([relay.pop()], [])["relay"].read()
+            evidence = readers(relay, devices)
+            if late:
+                def overrun():
+                    self.clock.now = smoke.TRACE_SECONDS + 1
+                    append_log(evidence["relay"], last)
+                self.clock.on_sleep = overrun
+            seen = set()
+            reason = "late records" if late else "missing http_forward_exchange_failed"
+            with self.subTest(late=late), self.assertRaisesRegex(Rejected, "deadline.*" + reason):
+                check(2, evidence, seen)
+            self.assertFalse(seen)
+            self.assertEqual(self.clock.now, smoke.TRACE_SECONDS + int(late))
+
+    def test_partial_progress_never_restarts_the_wave_deadline(self):
+        relay, devices = traces(0)
+        exchanges = [event for event in relay if event["phase"] == smoke.EXCHANGE]
+        logs = readers([event for event in relay if event["phase"] != smoke.EXCHANGE], devices)
+
+        def release():
+            if len(exchanges) > 1 and self.clock.now >= smoke.TRACE_SECONDS - len(exchanges):
+                append_log(logs["relay"], readers([exchanges.pop()], [])["relay"].read())
+
+        self.clock.on_sleep = release
+        seen = set()
+        with self.assertRaisesRegex(Rejected, "missing http_forward_exchange_failed"):
+            check(0, logs, seen)
+        self.assertEqual(len(exchanges), 1)
+        self.assertEqual(self.clock.now, smoke.TRACE_SECONDS)
+        self.assertFalse(seen)
+
+    def test_malformed_or_misattributed_evidence_never_waits_for_replacement(self):
+        relay, devices = traces(2)
+        for change in (dict(outbound="None"), dict(stream_id=8)):
+            with self.subTest(change=change), self.assertRaises(Rejected):
+                check(2, readers([dict(relay[0], **change)], devices))
+        with self.assertRaises(Rejected):
+            check(2, readers([relay[0], relay[0]], devices))
+        cap, devices = traces(0)
+        cap[-3]["inbound"] = "None"
+        seen = set()
+        with self.assertRaisesRegex(Rejected, "inbound pump"):
+            check(0, readers(cap, devices), seen)
+        self.assertFalse(seen)
+        self.assertEqual(self.clock.now, 0)
+
+    def test_duplicate_during_collection_fails_even_with_final_record(self):
+        relay, devices = traces(2)
+        evidence = readers(relay[:-1], devices)
+        extra = readers([relay[-1], relay[0]], [])["relay"].read()
+        self.clock.on_sleep = lambda: append_log(evidence["relay"], extra)
+        with self.assertRaisesRegex(Rejected, "Duplicate"):
+            check(2, evidence)
+        self.assertGreater(self.clock.now, 0)
+        self.assertLess(self.clock.now, smoke.TRACE_SECONDS)
+
     def test_pair_by_stream_not_log_order_or_aggregate(self):
         relay, devices = traces(0)
         joined = check(0, readers(relay, reversed(devices)))
         self.assertEqual(joined[0], dict(stream=2, ownerSent=2, exitConfirmed=1, requestEnds=0,
-                                        exitExecution="dispatched", relayExecution="dispatched", writeRefused=False))
+                                        exitExecution="dispatched", relayExecution="dispatched", writeRefused=False,
+                                        outbound="Some(CarrierClosed)", inbound=RESET))
         self.assertEqual(check(1, readers([], [])), [])
         witness, = check(2, readers(*traces(2)))
         self.assertEqual((witness["stream"], witness["exitConfirmed"], witness["requestEnds"]), (17, 3, 1))
@@ -207,6 +377,48 @@ class TraceChecks(unittest.TestCase):
 
 
 class Lifecycle(unittest.TestCase):
+    def test_pending_sigterm_delivered_only_after_last_wait_and_mask_restored(self):
+        children = [Mock(pid=i) for i in (41, 42, 43)]
+        previous = {signal.SIGHUP}
+        blocked = set(previous)
+        events = []
+
+        def mask(mode, signals):
+            if mode == signal.SIG_BLOCK:
+                blocked.update(signals)
+                return previous
+            self.assertEqual((mode, signals), (signal.SIG_SETMASK, previous))
+            blocked.clear()
+            blocked.update(signals)
+            events.append("restore")
+            raise SystemExit("pending termination")
+
+        def record(event):
+            events.append((event, signal.SIGTERM in blocked))
+
+        for child in children:
+            child.poll.return_value = None
+            child.kill.side_effect = lambda: record("kill")
+            child.wait.side_effect = lambda **kwargs: record("wait")
+        with patch.object(smoke.signal, "alarm"), patch.object(smoke.signal, "pthread_sigmask", mask), \
+                self.assertRaisesRegex(SystemExit, "pending termination"):
+            smoke.cleanup(None, children)
+        self.assertEqual(events, [("kill", True)] * 3 + [("wait", True)] * 3 + ["restore"])
+        self.assertEqual(blocked, previous)
+
+    def test_termination_in_first_kill_or_wait_propagates_after_all_children(self):
+        for method in ("kill", "wait"):
+            children = [Mock(pid=i) for i in (41, 42, 43)]
+            for child in children:
+                child.poll.return_value = None
+            getattr(children[-1], method).side_effect = SystemExit("interrupted")
+            with self.subTest(method=method), patch.object(smoke.signal, "alarm"), \
+                    self.assertRaisesRegex(SystemExit, "interrupted"):
+                smoke.cleanup(None, children)
+            for child in children:
+                child.kill.assert_called_once()
+                child.wait.assert_called_once()
+
     def test_manifest_cannot_replace_pinned_pair_or_repeat_an_entry(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory:
             root = Path(directory)

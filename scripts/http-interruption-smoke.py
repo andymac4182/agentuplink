@@ -28,6 +28,11 @@ PINNED = {
 # One wave per process. Allow 30s for the request, 2s per metrics
 # endpoint, 5.5s for origin drain, plus process and scheduling slack.
 CALLER_SECONDS = 50
+# The pinned relay allows 5s for stream closure before logging the
+# exchange. All missing records in a wave share this one deadline.
+TRACE_SECONDS = 6
+TRACE_POLL_SECONDS = 0.05
+TRACE_BYTES = 1_048_576
 WORK_SECONDS = 300
 TOKEN_SECONDS = WORK_SECONDS + 60
 CLEANUP_SECONDS = 12
@@ -176,12 +181,36 @@ REFUSED = "http_forward_actor_write_refused"
 EXIT = "tunnel-exit-node: http-exchange-failed "
 
 
-def read_traces(readers):
-    """Read only the new bytes from each daemon's own file, never the shared write offset."""
+# The relay logs Debug for the Option<OutboundEnd> and Option<InboundEnd>
+# returned by until_over.
+# A closed carrier is a completed task result. A failed join logs "None".
+# Only the reset details consistent with this interruption control qualify.
+COMMON_ENDS = (
+    "Some(Finished)",
+    "Some(CarrierClosed)",
+    "Some(Reset(ResetDetail { code: StreamInterrupted, execution: Dispatched }))",
+    "Some(Reset(ResetDetail { code: StreamInterrupted, execution: Unknown }))",
+)
+PUMP_ENDS = {
+    "outbound": (*COMMON_ENDS, "Some(Abandoned)"),
+    "inbound": (*COMMON_ENDS, "Some(BridgeClosed)"),
+}
+
+
+def read_traces(readers, window=None):
+    """Keep one byte limit and any unfinished line per daemon across polls."""
     for role, reader in readers.items():
-        data = reader.read(1_048_577)
-        require(len(data) <= 1_048_576 and (not data or data.endswith(b"\n")), "Oversize or partial trace.")
-        for line in data.decode().splitlines():
+        remaining, tail = window.get(role, (TRACE_BYTES, b"")) if window is not None else (TRACE_BYTES, b"")
+        data = reader.read(remaining + 1)
+        if not data:
+            continue
+        require(len(data) <= remaining, "Oversize trace.")
+        complete, _, tail = (tail + data).rpartition(b"\n")
+        if window is None:
+            require(not tail, "Partial trace outside a wave.")
+        else:
+            window[role] = remaining - len(data), tail
+        for line in complete.decode().splitlines():
             if EXIT in line:
                 require(role == "a", "Unexpected exit trace source.")
                 yield "exit", parse(line.partition(EXIT)[2]), None
@@ -192,54 +221,93 @@ def read_traces(readers):
                 yield kind, fields if kind in (PUMPS, REFUSED) else parse(fields["record"]), fields
 
 
-def check_traces(case, readers, session, seen, public):
-    # Local gateway errors have no request ID. Fence each wave by stopping
-    # the caller and checking both sessions before attributing any stream.
-    groups = {kind: {} for kind in (OWNER, EXCHANGE, PUMPS, "exit", REFUSED)}
-    # The pinned actor starts at one and increments once per OPEN. This
-    # fixture has no probes or warmups. Never assume the order within a wave.
-    first = 1 + sum(previous.width for previous in CASES[:case.phase])
-    for kind, record, fields in read_traces(readers):
-        stream = record["stream_id"]
-        require(type(stream) is int and first <= stream < first + case.width, "Stream outside this wave.")
-        key = ("a", *session[:2], stream)
-        require(key not in seen and key not in groups[kind], "Duplicate or stale failure trace.")
-        groups[kind][key] = record, fields
-    refused = groups.pop(REFUSED)
-    owners = groups[OWNER]
-    require(len(owners) == case.width - case.ok and all(g.keys() == owners.keys() for g in groups.values()),
-            "Owner, exchange, pump and exit stream IDs disagree.")
-    # The cap can close a stream while its last request write is in flight.
-    require(all(case.phase == 0 and key in owners and event["code"] == "STREAM_NOT_FOUND"
-                for key, (event, _) in refused.items()), "Unpaired or unexpected actor write refusal.")
-    seen.update(owners)
-    executions = Counter()
-    joined = []
-    for key, (record, fields) in owners.items():
-        exchange, _ = groups[EXCHANGE][key]
-        device, _ = groups["exit"][key]
-        require(exchange["role"] == "ingress_local" and exchange["error_code"] == INTERRUPTED
-                and record["request_id"] is None and exchange["request_id"] is None
-                and exchange["progress_expired"] is None and exchange["execution"] in ("unknown", "dispatched")
-                and device["error"] == INTERRUPTED and device["execution"] == "dispatched"
-                and device["progress_expired"] is None, "Unexpected exchange failure.")
-        executions[exchange["execution"]] += 1
-        exact([record["release"], record["reset_reason"], record["delivered_bytes"], fields["writer_parks"],
-               fields.get("authorization_failure"), device["parked_high_water"]],
-              ["reset", 4004, 0, 0, None, 0], "Unexpected reset, authorization, delivery or backpressure.")
-        started, sent = fields["challenges_started"], fields["confirmations_sent"]
-        confirmed, ends = device["confirmations"], device["request_ends"]
-        require(all(type(v) is int and v >= 0 for v in (started, sent, confirmed, ends, record["request"]["ends"]))
-                and started == sent and 1 <= confirmed <= sent <= confirmed + 1
-                and ends <= record["request"]["ends"] <= 1, "Inconsistent grant or request trace.")
+def validate_trace(case, kind, record, fields):
+    """Reject permanent failures on arrival, even while another trace is absent."""
+    if kind == PUMPS:
+        for direction, ends in PUMP_ENDS.items():
+            require(record.get(direction) in ends, f"Missing or invalid {direction} pump result.")
+    elif kind == REFUSED:
+        require(case.phase == 0 and record["code"] == "STREAM_NOT_FOUND", "Unexpected actor write refusal.")
+    elif kind == EXCHANGE:
+        require(record["role"] == "ingress_local" and record["error_code"] == INTERRUPTED
+                and record["request_id"] is None and record["progress_expired"] is None
+                and record["execution"] in ("unknown", "dispatched"), "Unexpected exchange failure.")
+    elif kind == OWNER:
+        exact([record["request_id"], record["release"], record["reset_reason"], record["delivered_bytes"],
+               fields["writer_parks"], fields.get("authorization_failure")],
+              [None, "reset", 4004, 0, 0, None], "Unexpected reset, authorization, delivery or backpressure.")
+        started, sent, ends = fields["challenges_started"], fields["confirmations_sent"], record["request"]["ends"]
+        require(type(started) is int and type(sent) is int and started == sent and sent >= 1
+                and type(ends) is int and ends in (0, 1), "Invalid owner grant or request trace.")
+    else:
+        exact([record["error"], record["execution"], record["progress_expired"], record["parked_high_water"]],
+              [INTERRUPTED, "dispatched", None, 0], "Unexpected exit failure or backpressure.")
+        confirmed, ends = record["confirmations"], record["request_ends"]
+        require(type(confirmed) is int and type(ends) is int and ends in (0, 1), "Invalid exit trace.")
         if case.phase == 2:
             require(ends == 1 and confirmed >= 2, "No completed request with a confirmed renewal.")
         else:
             require(confirmed == 1, "Unexpected exit renewal in the cap control.")
-        joined.append(dict(stream=record["stream_id"], relayExecution=exchange["execution"],
-                           exitExecution=device["execution"], ownerSent=sent, exitConfirmed=confirmed,
-                           requestEnds=ends, writeRefused=key in refused))
+
+
+def check_traces(case, readers, session, seen, public, *, after_wait=None):
+    # The pinned actor starts at one and increments once per OPEN. This
+    # fixture has no probes or warmups. Never assume the order within a wave.
+    first = 1 + sum(previous.width for previous in CASES[:case.phase])
+    expected = case.width - case.ok
+    required = {OWNER, EXCHANGE, PUMPS, "exit"}
+    groups, window = {}, {}
+    executions = Counter()
+    deadline = time.monotonic() + TRACE_SECONDS
+    waited = False
+    while True:
+        for kind, record, fields in read_traces(readers, window):
+            stream = record["stream_id"]
+            require(type(stream) is int and first <= stream < first + case.width, "Stream outside this wave.")
+            key = ("a", *session[:2], stream)
+            group = groups.setdefault(key, {})
+            require(len(groups) <= expected, "Unexpected failure stream.")
+            require(key not in seen and kind not in group, "Duplicate or stale failure trace.")
+            validate_trace(case, kind, record, fields)
+            group[kind] = record, fields
+            if kind == EXCHANGE:
+                execution = record["execution"]
+                executions[execution] += 1
+                require(executions[execution] <= public.get(execution, 0), "Unexpected relay execution tally.")
+            if OWNER in group and "exit" in group:
+                owner, trace = group[OWNER]
+                device, _ = group["exit"]
+                require(device["confirmations"] <= trace["confirmations_sent"] <= device["confirmations"] + 1
+                        and device["request_ends"] <= owner["request"]["ends"],
+                        "Inconsistent grant or request trace.")
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            missing = sorted(kind for kind in required if sum(kind in g for g in groups.values()) < expected)
+            detail = "missing " + ", ".join(missing) if missing else "late records"
+            raise load.LoadError(f"{case.name} trace deadline exceeded ({detail}).")
+        if len(groups) == expected and all(required <= group.keys() for group in groups.values()):
+            require(not any(tail for _, tail in window.values()), "Partial trace after wave.")
+            break
+        # Poll only unread diagnostic bytes. Never retry a caller or skip
+        # an invalid record in the hope that another one replaces it.
+        waited = True
+        time.sleep(min(TRACE_POLL_SECONDS, remaining))
+
     require(dict(executions) == public, "Gateway and relay execution tallies disagree.")
+    if waited and after_wait is not None:
+        after_wait()
+    joined = []
+    for group in groups.values():
+        owner, trace = group[OWNER]
+        exchange, _ = group[EXCHANGE]
+        device, _ = group["exit"]
+        pumps, _ = group[PUMPS]
+        joined.append(dict(stream=owner["stream_id"], relayExecution=exchange["execution"],
+                           exitExecution=device["execution"], ownerSent=trace["confirmations_sent"],
+                           exitConfirmed=device["confirmations"], requestEnds=device["request_ends"],
+                           outbound=pumps["outbound"], inbound=pumps["inbound"], writeRefused=REFUSED in group))
+    seen.update(groups)
     return joined
 
 
@@ -251,6 +319,10 @@ def measure(stack, settings, node, readers):
             "Two distinct ready sessions required.")
     seen = set()
     reports = []
+
+    def confirm_session():
+        exact(stack.snapshots(), baseline, "Session, epoch, rotation or recovery changed.")
+
     for case in CASES:
         if reports:
             exact(stack.snapshots(), baseline, "Session changed between waves.")
@@ -260,8 +332,9 @@ def measure(stack, settings, node, readers):
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 timeout=CALLER_SECONDS, check=True)
         report = check_wave(case, result.stdout)
-        exact(stack.snapshots(), baseline, "Session, epoch, rotation or recovery changed.")
-        report["joined"] = check_traces(case, readers, baseline["a"], seen, report["public502"])
+        confirm_session()
+        report["joined"] = check_traces(case, readers, baseline["a"], seen, report["public502"],
+                                       after_wait=confirm_session)
         reports.append(report)
     return reports
 
@@ -271,6 +344,7 @@ def reap(processes):
     # the rest alive or multiply the cleanup allowance by the spawn count.
     deadline = time.monotonic() + REAP_SECONDS
     failed = False
+    interrupted = None
     children = {child.pid: child for child in processes}
     for child in reversed(children.values()):
         try:
@@ -278,13 +352,19 @@ def reap(processes):
                 child.kill()
         except ProcessLookupError:
             pass
+        except (SystemExit, KeyboardInterrupt) as error:
+            interrupted = interrupted or error
         except Exception:
             failed = True
     for child in reversed(children.values()):
         try:
             child.wait(timeout=max(0, deadline - time.monotonic()))
+        except (SystemExit, KeyboardInterrupt) as error:
+            interrupted = interrupted or error
         except Exception:
             failed = True
+    if interrupted is not None:
+        raise interrupted
     require(not failed, "Could not reap all smoke children.")
     return len(children)
 
@@ -295,8 +375,14 @@ def cleanup(stack, processes):
         if stack is not None:
             stack.cleanup()
     finally:
-        signal.alarm(0)
-        count = reap(processes)
+        # Leave the graceful shutdown alarm active above. Defer new signals
+        # across the entire fallback, including gaps between child operations.
+        previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT, signal.SIGALRM})
+        try:
+            signal.alarm(0)
+            count = reap(processes)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
         print("reaped", count, file=sys.stderr, flush=True)
 
 
