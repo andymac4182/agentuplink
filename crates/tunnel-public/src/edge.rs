@@ -468,13 +468,21 @@ async fn carry(
             to_client.shutdown().await
         };
         let (mut up, mut down) = (std::pin::pin!(up), std::pin::pin!(down));
+        // A client can finish sending while its answer is blocked. Keep
+        // watching for eviction until the download finishes too.
+        let transfer = async {
+            tokio::select! {
+                ended = &mut down => ended,
+                ended = &mut up => match ended {
+                    Ok(()) => down.await,
+                    broken => broken,
+                },
+            }
+        };
         let ended = tokio::select! {
+            biased;
             () = held.has_to_leave() => return,
-            ended = &mut down => ended,
-            ended = &mut up => match ended {
-                Ok(()) => down.await,
-                broken => broken,
-            },
+            ended = transfer => ended,
         };
         if ended.is_err() {
             return;
@@ -795,6 +803,60 @@ impl tokio::io::AsyncWrite for TunnelConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_evicted_upgrade_stops_after_the_client_half_closes() {
+        use crate::{exchange::Why, share::Shares};
+        use futures_util::FutureExt as _;
+
+        let shares = Shares::new(1, 1);
+        let id = Uuid::from_u128(1);
+        let place = || shares.stream([192, 0, 2, 1].into(), id, "ann", id);
+        let mut held = place().unwrap();
+        let exchange = held.exchange(&mut Request::new(Body::empty()));
+        let (mut client, downstream) = tokio::io::duplex(1);
+        let (upstream, mut service) = tokio::io::duplex(2);
+        client.shutdown().await.unwrap();
+        // One byte fits. The rest stays stuck behind the slow reader.
+        service.write_all(b"ab").await.unwrap();
+        let mut carrying = std::pin::pin!(carry(downstream, upstream, held));
+        assert!(carrying.as_mut().now_or_never().is_none());
+        assert_eq!(service.read(&mut [0]).now_or_never().unwrap().unwrap(), 0);
+        assert!(place().is_none());
+
+        exchange.end(Why::TakenBack);
+        tokio::time::timeout(Duration::from_secs(1), carrying)
+            .await
+            .expect("eviction must interrupt the blocked download");
+        assert!(place().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_half_closed_upgrade_still_delivers_the_complete_answer() {
+        let shares = crate::share::Shares::new(1, 1);
+        let id = Uuid::from_u128(1);
+        let place = || shares.stream([192, 0, 2, 1].into(), id, "ann", id);
+        let mut held = place().unwrap();
+        let _exchange = held.exchange(&mut Request::new(Body::empty()));
+        let (mut client, downstream) = tokio::io::duplex(1);
+        let (upstream, mut service) = tokio::io::duplex(1);
+        let send = async {
+            client.shutdown().await.unwrap();
+            assert_eq!(service.read(&mut [0]).await.unwrap(), 0);
+            assert!(place().is_none());
+            service.write_all(b"a").await.unwrap();
+            service.shutdown().await.unwrap();
+            let mut answer = Vec::new();
+            client.read_to_end(&mut answer).await.unwrap();
+            assert_eq!(answer, b"a");
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(carry(downstream, upstream, held), send);
+        })
+        .await
+        .unwrap();
+        assert!(place().is_some());
+    }
 
     #[test]
     fn only_a_reused_connection_without_an_answer_allows_a_repeat() {

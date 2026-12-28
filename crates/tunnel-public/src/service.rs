@@ -592,17 +592,44 @@ async fn http(
 
 /// What a connection holds.  It gives the rest back when it closes.
 struct Places {
+    /// A connector's place, once this is a connector's socket. Drop this
+    /// first so an unproven socket loses its extra network allowance
+    /// before returning its listener connection to the next waiter.
+    connector: OnceLock<Held>,
     /// One of the listener's connections, and one of its client's.  Given
     /// back once a connector has proved its key: a relay holds two sockets
     /// for each of its devices, and those are counted by `connector`.
     listener: watch::Sender<Option<(OwnedSemaphorePermit, Option<Held>)>>,
     /// Tells that the key of this socket was proved.
     proven: Notify,
-    /// A connector's place, once this is a connector's socket.
-    connector: OnceLock<Held>,
 }
 
 impl Places {
+    /// A device request remains an ordinary connection unless the handler
+    /// accepts its upgrade.
+    async fn upgrade(
+        self: &Arc<Self>,
+        shares: &Shares,
+        client: ClientAddress,
+        handler: impl Future<Output = Response>,
+    ) -> Response {
+        let Some(socket) = shares.reserve_device_socket(client.0).await else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let response = handler.await;
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+            // No proof can have been seen before this answer is sent.
+            self.connector.get_or_init(|| {
+                let DeviceSocket { place, unproven } = socket.upgrade();
+                // One that closes without a proof keeps its place all the same,
+                // or a stranger could have a new one as fast as it closes them.
+                tokio::spawn(until_proven(self.clone(), unproven));
+                place
+            });
+        }
+        response
+    }
+
     /// The relay's routes have verified this connector's proof.
     fn proven(&self) {
         self.proven.notify_one();
@@ -909,10 +936,6 @@ impl Front {
         if !request.uri().path().starts_with(DEVICE_SOCKETS) {
             return StatusCode::NOT_FOUND.into_response();
         }
-        let Some(socket) = self.service.shares.device_socket(client.0).await else {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        };
-        let DeviceSocket { place, unproven } = socket;
         let proving = Arc::downgrade(places);
         let service = Arc::downgrade(&self.service);
         request.extensions_mut().insert(OnKeyProven::new(move || {
@@ -924,17 +947,13 @@ impl Front {
                 places.proven();
             }
         }));
-        let response = call(self.devices.clone(), request).await;
-        // Anything else leaves an ordinary connection behind.
-        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-            // The socket is not the relay's before this answer is sent, so
-            // no proof can have been seen yet.
-            let _ = places.connector.set(place);
-            // One that closes without a proof keeps its place all the same,
-            // or a stranger could have a new one as fast as it closes them.
-            tokio::spawn(until_proven(places.clone(), unproven));
-        }
-        response
+        places
+            .upgrade(
+                &self.service.shares,
+                client,
+                call(self.devices.clone(), request),
+            )
+            .await
     }
 
     async fn address(
@@ -1010,6 +1029,113 @@ mod tests {
 
     use super::*;
 
+    async fn check_failed_device_upgrade(cancel: bool) {
+        use futures_util::FutureExt as _;
+
+        let shares = Shares::new(100, crate::share::DEFAULT_STREAMS);
+        let client = ClientAddress("203.0.113.7".parse().unwrap());
+        let places = Arc::new(Places {
+            listener: watch::Sender::new(None),
+            proven: Notify::new(),
+            connector: OnceLock::new(),
+        });
+        let _full: Vec<_> = (0..256)
+            .map(|_| shares.connection(client.0).now_or_never().unwrap().unwrap())
+            .collect();
+        let mut next = std::pin::pin!(shares.connection(client.0));
+        assert!(next.as_mut().now_or_never().is_none());
+
+        let entered = std::cell::Cell::new(false);
+        let attempt = places.upgrade(&shares, client, async {
+            entered.set(true);
+            if cancel {
+                std::future::pending::<()>().await;
+            }
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        });
+        if cancel {
+            let mut attempt = Box::pin(attempt);
+            assert!(attempt.as_mut().now_or_never().is_none());
+            assert!(
+                next.as_mut().now_or_never().is_none(),
+                "the handler is still deciding"
+            );
+            drop(attempt);
+        } else {
+            assert_eq!(attempt.await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        assert!(entered.get());
+        assert!(places.connector.get().is_none());
+        assert!(
+            next.as_mut().now_or_never().is_none(),
+            "an unaccepted upgrade added capacity"
+        );
+
+        let accepted = async { StatusCode::SWITCHING_PROTOCOLS.into_response() };
+        assert_eq!(
+            places.upgrade(&shares, client, accepted).await.status(),
+            StatusCode::SWITCHING_PROTOCOLS
+        );
+        assert!(places.connector.get().is_some());
+        assert!(next.as_mut().now_or_never().unwrap().is_some());
+        places.proven();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_device_upgrade_cannot_open_an_extra_connection() {
+        check_failed_device_upgrade(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_device_upgrade_cannot_open_an_extra_connection() {
+        check_failed_device_upgrade(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_unproven_upgrade_cannot_grant_an_extra_connection() {
+        use futures_util::FutureExt as _;
+
+        let shares = Shares::new(100, crate::share::DEFAULT_STREAMS);
+        let client = ClientAddress("203.0.113.7".parse().unwrap());
+        let mut ordinary: Vec<_> = (0..255)
+            .map(|_| shares.connection(client.0).now_or_never().unwrap().unwrap())
+            .collect();
+        let listener = Arc::new(Semaphore::new(1));
+        let permit = listener.clone().try_acquire_owned().unwrap();
+        let connection = shares.connection(client.0).await.unwrap();
+        let places = Arc::new(Places {
+            listener: watch::Sender::new(Some((permit, Some(connection)))),
+            proven: Notify::new(),
+            connector: OnceLock::new(),
+        });
+        let mut first = std::pin::pin!(shares.connection(client.0));
+        assert!(first.as_mut().now_or_never().is_none());
+        let accepted = async { StatusCode::SWITCHING_PROTOCOLS.into_response() };
+        assert_eq!(
+            places.upgrade(&shares, client, accepted).await.status(),
+            StatusCode::SWITCHING_PROTOCOLS
+        );
+        ordinary.push(first.as_mut().now_or_never().unwrap().unwrap());
+
+        // The socket goes away. Its network place and the extra allowance
+        // stay together until the proof timer drops the final reference.
+        drop(places);
+        tokio::time::sleep(PROOF_TIME - Duration::from_secs(1)).await;
+        assert_eq!(listener.available_permits(), 0);
+        let mut second = std::pin::pin!(shares.connection(client.0));
+        assert!(second.as_mut().now_or_never().is_none());
+        let _released = tokio::time::timeout(Duration::from_secs(2), listener.acquire())
+            .await
+            .expect("the listener permit was released at proof expiry")
+            .unwrap();
+        assert!(
+            second.as_mut().now_or_never().is_none(),
+            "connection 257 was granted during teardown"
+        );
+        drop(ordinary.pop());
+        assert!(second.as_mut().now_or_never().unwrap().is_some());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn only_a_proof_gives_an_unproven_place_back_early() {
         use futures_util::FutureExt as _;
@@ -1036,6 +1162,132 @@ mod tests {
         assert!(open().is_none(), "closing without one does not");
         tokio::time::sleep(PROOF_TIME).await;
         assert!(open().is_some());
+    }
+
+    /// Exercise the real public HTTP upgrade, including its connection
+    /// guard and the WebSocket protocol selected by CONNECT.
+    async fn buffered_public_close(
+        protocol: tunnel_connector::Protocol,
+        capsules: bool,
+        device_first: bool,
+        ping: bool,
+    ) -> Vec<u8> {
+        use tokio::io::BufWriter;
+        use tunnel_connector::{Protocol, datagram};
+
+        let held = Arc::new(());
+        let (mut peer, server) = tokio::io::duplex(1024);
+        let guarded = Guarded {
+            stream: BufWriter::new(server),
+            _guard: held.clone(),
+        };
+        let (send, mut opened) = tokio::sync::mpsc::channel(1);
+        let accept = move |request: Request<Incoming>| {
+            let send = send.clone();
+            let (parts, _) = request.into_parts();
+            tunnel_connect::accept(
+                tunnel_connect::Form::WebSocket,
+                protocol,
+                parts,
+                move |client| async move {
+                    assert!(send.send(client).await.is_ok());
+                },
+            )
+        };
+        let serving = tokio::spawn(serve_http(guarded, accept, CancellationToken::new()));
+        let mut request = concat!(
+            "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n",
+            "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n",
+            "Sec-WebSocket-Key: AAECAwQFBgcICQoLDA0ODw==\r\n"
+        )
+        .to_owned();
+        if capsules {
+            request.push_str("Sec-WebSocket-Protocol: connect-tcp\r\n");
+        }
+        request.push_str("\r\n");
+        peer.write_all(request.as_bytes()).await.unwrap();
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            assert_ne!(peer.read_buf(&mut headers).await.unwrap(), 0);
+            assert!(headers.len() < 1024);
+        }
+        assert!(headers.starts_with(b"HTTP/1.1 101 "));
+        serving.await.unwrap();
+        let mut writer = opened.recv().await.unwrap();
+        assert_eq!(Arc::strong_count(&held), 2);
+
+        if capsules {
+            // An in-band FINAL_DATA half-closes only the client's stream.
+            peer.write_all(&[0x82, 0x82, 1, 2, 3, 4, 8, 2])
+                .await
+                .unwrap();
+            assert_eq!(writer.read(&mut [0]).await.unwrap(), 0);
+        }
+        if protocol == Protocol::Udp {
+            writer.write_all(&datagram(b"x")).await.unwrap();
+        } else {
+            writer.write_all(b"x").await.unwrap();
+        }
+        writer.flush().await.unwrap();
+        let expected = if capsules {
+            &[0x82, 3, 8, 1, b'x'][..]
+        } else {
+            &[0x82, 1, b'x'][..]
+        };
+        let mut reply = vec![0; expected.len()];
+        peer.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, expected);
+        if capsules {
+            writer.shutdown().await.unwrap();
+            let mut last = [0; 4];
+            peer.read_exact(&mut last).await.unwrap();
+            assert_eq!(last, [0x82, 2, 9, 0]);
+        }
+        if ping {
+            peer.write_all(&[0x89, 0x80, 1, 2, 3, 4]).await.unwrap();
+            let mut pong = [0; 2];
+            peer.read_exact(&mut pong).await.unwrap();
+            assert_eq!(pong, [0x8a, 0]);
+        }
+        if device_first {
+            writer.shutdown().await.unwrap();
+            let mut close = [0; 2];
+            peer.read_exact(&mut close).await.unwrap();
+            assert_eq!(close, [0x88, 0]);
+        }
+        peer.write_all(&[0x88, 0x82, 1, 2, 3, 4, 2, 0xea])
+            .await
+            .unwrap();
+        let mut tail = Vec::new();
+        peer.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(Arc::strong_count(&held), 1);
+        if !device_first && !capsules {
+            writer.shutdown().await.unwrap();
+        }
+        tail
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_buffered_public_upgrade_flushes_close_before_releasing_its_place() {
+        use tunnel_connector::Protocol::{Tcp, Udp};
+
+        let mut replies = Vec::new();
+        for ping in [false, true] {
+            for (protocol, capsules) in [(Tcp, false), (Udp, false), (Tcp, true)] {
+                let peer_first = buffered_public_close(protocol, capsules, false, ping);
+                replies.push(tokio::time::timeout(DRAIN, peer_first).await.unwrap());
+                if !capsules {
+                    let device_first = buffered_public_close(protocol, false, true, ping);
+                    assert!(
+                        tokio::time::timeout(DRAIN, device_first)
+                            .await
+                            .unwrap()
+                            .is_empty()
+                    );
+                }
+            }
+        }
+        assert_eq!(replies, vec![vec![0x88, 2, 3, 0xe8]; 6]);
     }
 
     #[tokio::test]

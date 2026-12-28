@@ -295,6 +295,11 @@ impl Sent {
         let ended = body.is_end_stream();
         let answer = Answer { body, _held: held };
         exchange.sent.send_replace(Some(SyncWrapper::new(answer)));
+        // end cancels before taking the answer. If it already ran before
+        // publication, the client may never poll again to give up the slot.
+        if exchange.leave.is_cancelled() {
+            drop(exchange.sent.send_replace(None));
+        }
         Self {
             leave: Box::pin(exchange.has_to_leave()),
             exchange,
@@ -385,6 +390,27 @@ mod tests {
     fn poll(sent: &mut Sent, woken: &Arc<Woken>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let waker = woken.clone().into();
         Pin::new(sent).poll_frame(&mut Context::from_waker(&waker))
+    }
+
+    #[test]
+    fn a_late_answer_cannot_hold_an_evicted_place_until_polled() {
+        let shares = crate::share::Shares::new(1, 1);
+        let id = uuid::Uuid::from_u128(1);
+        let place = || shares.stream([192, 0, 2, 1].into(), id, "ann", id);
+        let mut held = place().unwrap();
+        let exchange = held.exchange(&mut http::Request::new(Body::empty()));
+        // The answer arrives after end has already removed any body.
+        exchange.end(Why::Stalled);
+        let mut sent = Sent::new(exchange, Body::from("late"), held);
+        let next = place().expect("a stalled client might never poll its answer");
+        assert!(matches!(
+            poll(&mut sent, &Arc::default()),
+            Poll::Ready(Some(Err(_)))
+        ));
+        drop(sent);
+        assert!(place().is_none(), "the place is returned exactly once");
+        drop(next);
+        assert!(place().is_some());
     }
 
     /// Its connection asks for more just when the exchange has to leave and
