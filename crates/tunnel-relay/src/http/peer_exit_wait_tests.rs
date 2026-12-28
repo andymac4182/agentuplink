@@ -795,6 +795,104 @@ async fn a_forwarded_call_asks_for_zstd_bodies_again_and_counts_one_hop() {
     assert_eq!(labels, ["on"]);
 }
 
+/// M7-C266. FORGET settles the exit stream before the peer's DATA writer
+/// has finished. A stop in that gap must not tear down the writer.
+#[tokio::test]
+async fn leaving_waits_for_the_last_forwarded_response_writer() {
+    use tokio_util::sync::CancellationToken;
+
+    let limits = crate::RelayLimits {
+        http_open_reservations: true,
+        ..crate::RelayLimits::default()
+    };
+    let mut ingress =
+        ProxyIngress::build("peer-leaving-writer", Duration::from_secs(5), 2, limits).await;
+    ingress.slots.clear();
+    let owner = ingress.relays.fixture.handle.clone();
+    let peers = owner.http_hop_aggregates();
+    peers.track_responses();
+    let writers = peers.responses().expect("track outgoing responses");
+    let aggregate = peers
+        .for_peer(SOURCE_NODE)
+        .await
+        .expect("ingress aggregate");
+    let stalled = CancellationToken::new();
+    let resume = CancellationToken::new();
+    aggregate
+        .stall_data
+        .set((stalled.clone(), resume.clone()))
+        .expect("stall just this peer");
+
+    let call = ingress.send(&selector(), 0).await;
+    let open = ingress.offer("last-offer").await;
+    let ack = timeout(BUDGET, ingress.receive_read(&open))
+        .await
+        .expect("exit receives the full request");
+    ingress.answer_read(&open, ack).await;
+    timeout(BUDGET, stalled.cancelled())
+        .await
+        .expect("owner writer stalled");
+    timeout(BUDGET, async {
+        loop {
+            let ControlOutbound::Text(text) = ingress
+                .relays
+                .control_rx
+                .recv()
+                .await
+                .expect("control stays live")
+            else {
+                panic!("control closed before FORGET");
+            };
+            let (text, mut charge) = text.into_parts();
+            charge.release();
+            match wire::parse_control(text.as_bytes()).expect("control message") {
+                ControlMessage::StreamForget(forget)
+                | ControlMessage::HttpStreamForget(tunnel_protocol::HttpStreamForget {
+                    forget,
+                    ..
+                }) => {
+                    assert_eq!(forget.stream_id, open.stream_id);
+                    break;
+                }
+                ControlMessage::Open(_) => panic!("the admitted call was repeated"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the exit sees FORGET while DATA is still queued");
+
+    let mut drain = Box::pin(owner.let_exits_go(Duration::from_secs(1)));
+    tokio::select! {
+        biased;
+        result = &mut drain => panic!("returned before DATA was sent: {result:?}"),
+        () = until(|| async { writers.is_closed() }) => {}
+    }
+    assert!(
+        owner
+            .snapshot()
+            .await
+            .expect("owner snapshot")
+            .sessions
+            .is_empty()
+    );
+    assert_eq!(writers.len(), 1);
+    resume.cancel();
+    let went = drain
+        .await
+        .expect("writer finished within the same deadline");
+    assert_eq!((went.idle, went.cut), (1, 0));
+    assert!(writers.is_empty());
+    let reply = timeout(BUDGET, read(call)).await.expect("forwarded answer");
+    assert_eq!(reply, (200, serde_json::json!({"survived": true})));
+    let record = ingress.relays.recorded().await;
+    assert_eq!(record.request_outcome, "complete", "{record:?}");
+    assert_eq!(record.response_outcome, "complete", "{record:?}");
+    assert_eq!(record.error_code, None, "{record:?}");
+    assert_eq!(ingress.relays.more_opens(), 0);
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}
+
 /// M7-C269. The exit has the entire forwarded request and has yet to
 /// answer. Only the quiet exit may go. The original call must finish once.
 #[tokio::test]

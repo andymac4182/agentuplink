@@ -24,6 +24,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{Notify, mpsc, oneshot};
+#[cfg(test)]
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tunnel_cluster::peer_frame::CONNECTION_BYTE_BUDGET;
 
 /// The aggregate bound per direction per peer, in encoded hop bytes.
@@ -59,6 +62,9 @@ pub(crate) struct HopAggregate {
     limit: u64,
     /// Bytes of [`EARLY_POOL_BYTES`] in use.
     early: AtomicU64,
+    /// Stall this peer's DATA after the pump hands it to the real hop writer.
+    #[cfg(test)]
+    pub(crate) stall_data: OnceLock<(CancellationToken, CancellationToken)>,
 }
 
 /// One stream's part of [`EARLY_POOL_BYTES`], until its peer answers.
@@ -135,6 +141,8 @@ impl HopAggregate {
             changed: Notify::new(),
             limit: limit as u64,
             early: AtomicU64::new(0),
+            #[cfg(test)]
+            stall_data: OnceLock::new(),
         })
     }
 
@@ -255,6 +263,8 @@ pub(crate) struct HopAggregates {
     /// Set by the first lookup that found the registry task gone, so that
     /// is logged once per relay.
     registry_gone_logged: Arc<AtomicBool>,
+    /// One counter per opting-in relay. No task or response is retained.
+    responses: Arc<OnceLock<TaskTracker>>,
 }
 
 impl std::fmt::Debug for HopAggregateLookup {
@@ -264,6 +274,16 @@ impl std::fmt::Debug for HopAggregateLookup {
 }
 
 impl HopAggregates {
+    /// Enabled before serving the first request. A response can have
+    /// reached FORGET before the relay receives its stop signal.
+    pub(crate) fn track_responses(&self) {
+        self.responses.get_or_init(TaskTracker::new);
+    }
+
+    pub(crate) fn responses(&self) -> Option<&TaskTracker> {
+        self.responses.get()
+    }
+
     /// The shared aggregate for `peer_node`.  Idle entries are evicted
     /// before the bounded map grows past the peer destination bound.
     ///

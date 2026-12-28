@@ -648,6 +648,44 @@ async fn dropping_started_relay_releases_both_listener_sockets() {
     .expect("both listener addresses become reusable after relay drop");
 }
 
+/// A stalled peer writer consumes only the unused part of the original
+/// departure window, even after the actor reports that every exit went.
+#[tokio::test(start_paused = true)]
+async fn leaving_peer_writers_share_the_actor_deadline() {
+    let catalog = HeldCatalog::new();
+    let handle = test_handle_with_catalog(
+        CancellationToken::new(),
+        Arc::new(catalog.clone()),
+        Duration::from_secs(30),
+    );
+    // A single idle exit leaves near the midpoint of the window. Starting
+    // a fresh timeout for its writer would therefore take almost 3 seconds.
+    let (_, _, _registrations) = register_live_sessions(&handle, &catalog, 1).await;
+    let peers = handle.http_hop_aggregates();
+    assert!(peers.responses().is_none(), "disabled by default");
+    peers.track_responses();
+    let writers = peers.responses().expect("enabled");
+    let pending = writers.token();
+    let window = Duration::from_secs(2);
+    let began = tokio::time::Instant::now();
+    let mut drain = Box::pin(handle.let_exits_go(window));
+    tokio::select! {
+        result = &mut drain => panic!("the writer is still stalled: {result:?}"),
+        () = tokio::time::sleep(Duration::from_millis(500)) => {}
+    }
+    assert!(!writers.is_closed(), "the actor is still pacing departure");
+    tokio::select! {
+        result = &mut drain => panic!("the writer is still stalled: {result:?}"),
+        () = tokio::time::sleep(Duration::from_millis(750)) => {}
+    }
+    assert!(writers.is_closed(), "the actor has finished departure");
+    assert_eq!(drain.await, None);
+    assert!((window..window + Duration::from_millis(10)).contains(&began.elapsed()));
+    drop(pending);
+    assert!(writers.is_empty());
+    handle.shutdown().await.expect("stop after drain");
+}
+
 /// A registration already in Redis is absent from the drain snapshot.
 #[tokio::test]
 async fn leaving_releases_an_owner_claim_that_finishes_after_the_drain() {

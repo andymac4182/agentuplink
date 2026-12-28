@@ -6630,6 +6630,13 @@ impl RelayHandle {
             #[cfg(test)]
             owner_backlog: owner_backlog.clone(),
         };
+        if options
+            .cluster
+            .as_ref()
+            .is_some_and(|cluster| cluster.leave_seconds != 0)
+        {
+            handle.http_hop_aggregates.track_responses();
+        }
         let wide_credit = http_stream::WideCredit::new(options.limits.http_wide_credit_mib);
         if options.limits.http_body_zstd {
             let switch = handle.http_forward_diagnostics.body_zstd().busy();
@@ -7767,7 +7774,20 @@ impl RelayHandle {
         let command = Command::LetExitsGo { window, done };
         let all_gone = async {
             self.tx.send(command).await.ok()?;
-            self.reply(gone).await
+            let went = self.reply(gone).await?;
+            // No further OPEN can reach an exit. A response already
+            // forgotten on the device can still have DATA or FIN queued
+            // for its ingress. Keep the peer listener alive for just the
+            // remainder of this same departure window.
+            if let Some(responses) = self.http_hop_aggregates.responses() {
+                responses.close();
+                tokio::select! {
+                    () = self.cancel.cancelled() => return None,
+                    () = self.actor_completion.wait() => return None,
+                    () = responses.wait() => {}
+                }
+            }
+            Some(went)
         };
         tokio::time::timeout(window, all_gone).await.ok()?
     }

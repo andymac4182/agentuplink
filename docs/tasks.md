@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T12:06:30+10:00
+Last updated: 2026-12-28T12:13:42+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5881,3 +5881,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T12:02:21+10:00 | M7-C269 | trust expiry during publication, awaiting tests | Tern identified a lapse between checking the two signed directories and installing the renewal on `f7662099`. codex-heron now checks both trust windows at the watch replacement and interrupts settling on synchronous reads of expired trust. Expiry of an individual admission alone preserves relay readiness. Added deterministic [publication and reader schedules](testing.md#rebalancing-idle-exits), including an owner sweep that sees the renewal. Run both feature modes and the joined gates. The clock and node-fence review is separate. |
 | 2026-12-28T12:06:30+10:00 | M7-C269 | local readiness gates, awaiting tests | codex-heron wired the same clock and node-fence checks as `/readyz` into opt-in sampling, probe headers and queued releases. Actual phase changes invalidate settling synchronously, including recovery between samples. [Regression cases](testing.md#rebalancing-idle-exits) exercise one tolerated outlier, two 5,001 ms samples, rapid recovery, 29/30 seconds ready, a lost boot fence and actual HTTP/3 headers. Rerun both modes with `e1bdf3f5` and the joined gates. |
 | 2026-12-28T12:06:30+10:00 | M7-C261 through M7-C269 | coordinator results on `935b4dea` | The coordinator reports 212 focused passes including four new actor tests and 7/7 opt-in persistence. Two default persistence tests failed under pressure, including a PersistenceTimeout, then three serial reruns passed 7/7 each. These results predate the latest readiness corrections. Tern reports a peer response still flushing at departure and a late first refusal exhausting the unchanged-owner retry schedule. Both remain open pending fixes and a full rerun. |
+| 2026-12-28T12:13:42+10:00 | M7-C266 | queued peer responses, awaiting tests | codex-heron added opt-in tracking before owner OPEN through peer writer completion. A final FORGET can precede DATA and FIN on the peer link. Departure waits only within the original window. Added a real forwarded-call test that stalls DATA through FORGET and a paused deadline test. Coordinator reruns of both modes and the rolling controls are pending. |

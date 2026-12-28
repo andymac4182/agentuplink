@@ -803,7 +803,11 @@ keep running, rotation holds retain their rules and the actor adds no queue.
 If the exit stays busy, admission resumes for at least 500 ms before another
 pause. The final quarter and the overall stop deadline remain unchanged.
 
-It ends early when no exit is left. A call that stays open does not make it longer. A second stop signal ends the process at once, as in any other step. The service manager has to allow for this time and about ten seconds more: `TimeoutStopSec` is 45 s for a cluster node in `deploy/aws` and `kill_timeout` 60 s on Fly.
+The window ends early once all exits have left and the owner has finished
+writing their HTTP responses to peers. An exit can already have seen
+FORGET while DATA or FIN is queued for its ingress. Those peer writers get
+only the time left in the same window, with their existing terminal timeout.
+A call that stays open does not make the window longer. A second stop signal ends the process at once, as in any other step. The service manager has to allow for this time and about ten seconds more: `TimeoutStopSec` is 45 s for a cluster node in `deploy/aws` and `kill_timeout` 60 s on Fly.
 
 **The order of a graceful stop (task row E1-39; asserted by `verify-e1-33-graceful-departure` and by `actor_shutdown_order_tests.rs`).** The marker is readable before any peer can find the stopping relay's probe unanswered. This used to be a known gap: the private peer listener stopped on the relay's shared shutdown token, which the actor's `close_all` cancels before it closes sessions and releases owners, so the listener was gone for the whole owner release and a peer that probed in that interval read a live beacon beside an unanswered probe and was unready until its next pass. The peer listener now has its own stop signal, and the sequence is:
 

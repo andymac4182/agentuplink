@@ -74,7 +74,11 @@ rolling_control paced-sockets --cluster-settings 'leave_seconds = 20' --users 1 
 [The actor regressions](../crates/tunnel-relay/src/actor_leaving_stream_tests.rs)
 drive two overlapping HTTP streams through their FIN, ACK and FORGET proofs.
 Run `cargo test --locked -p tunnel-relay --lib leaving_stream_tests` in both
-feature modes. Also run `cargo test --locked -p tunnel-test-harness --features
+feature modes. In the same modes, run the relay library tests matching
+`leaving_peer_writers` and `leaving_waits_for_the_last_forwarded_response_writer`.
+One holds a writer past the deadline. The other stalls the final peer DATA
+through FORGET and requires a complete response after the last exit leaves.
+Also run `cargo test --locked -p tunnel-test-harness --features
 fleet --example relay_groups` for the harness shutdown tests.
 
 Zero is the default drain window. Check that the programs being stopped
@@ -157,7 +161,7 @@ cases.
 
 ```sh
 cargo fmt --all -- --check
-cargo test --locked -p tunnel-relay --lib --features rolling-update -- membership_version_state:: leaving:: leaving_stream_tests:: leaving_releases_an_owner even_out a_load_is_published a_relay_tells_its_peers peer_exit_wait_tests:: open_retry:: a_cluster_tolerates_lost_peers
+cargo test --locked -p tunnel-relay --lib --features rolling-update -- membership_version_state:: leaving:: leaving_stream_tests:: leaving_peer_writers leaving_releases_an_owner even_out a_load_is_published a_relay_tells_its_peers peer_exit_wait_tests:: open_retry:: a_cluster_tolerates_lost_peers
 cargo test --locked -p tunnel-relay --test m7_membership_persistence
 cargo test --locked -p tunnel-relay --test m7_membership_persistence --features rolling-update
 export TUNNEL_CATALOG_REDIS_URL="${TEST_REDIS_URL:?set the disposable loopback Redis URL}"
