@@ -1,8 +1,9 @@
 # End-to-end encryption
 
-Status, 26 December 2026: an experiment. The [machine's end](#the-machines-end) is in
-`tunnel-exit-node` and off unless you ask for it. No app speaks it yet, so the relay can still read
-what it carries for everyone. Nobody outside has reviewed it, and its protocol can still change.
+As of 27 December 2026 this is an experiment. The [machine's end](#the-machines-end) is in
+`tunnel-exit-node` and off unless you ask for it. The [paired loopback test](testing.md#paired-sealed-client-on-loopback-e2ee-15)
+uses the desktop connection from a fork. This is not a released app. Nobody outside has reviewed
+the experiment, and its protocol can still change.
 [What was tested](#what-was-tested).
 
 The recommended way is a second encrypted connection, from the app to the machine, inside the one that exists today. The relay and CloudFront keep carrying it but can no longer open it.
@@ -174,17 +175,19 @@ tunnel-exit-node apps invite --name desk
 `RELAY_CONNECTOR_DIRECT`, `RELAY_CONNECTOR_DIRECT_FROM` and `RELAY_CONNECTOR_DIRECT_AT`
 ([connector protocol](public-services.md#connector-protocol)).
 
-**`--direct ask` keeps the port closed until an app asks for it.** That is the choice for a laptop, and for a program
-that turns this on for people who don't know about it. The app comes in by the relay first. In its first message, which
+**`--direct ask` keeps the port closed until an app asks for it.** Set it explicitly with `--sealed on` or
+`--sealed only`. A later `join` remembers the choice. Use `--direct off` to forget it. The app comes in
+by the relay first. In its first message, which
 the relay can't read, it names the addresses its own computer has. If the machine is on what may be the same network,
 it opens a port there that the system picks, and names it in its answer. That costs no extra round trip.
 
 - It listens only at the machine's private, link-local and Tailscale addresses, and never at one that the internet knows.
 - It closes after 30 seconds if no app comes, 5 minutes after the last one left, when the address goes away, and after a
   sleep.
-- The app uses such an address for now and doesn't keep it. So it asks nobody on a foreign network for it.
-- "May be the same network" is a guess: the first half of an IPv4 address, or the `/64` of a private IPv6 one. A phone on
-  mobile data opens nothing. A wrong guess costs half a minute of an open port, or leaves the app on the relay's way.
+- The fork's gateway keeps the temporary address in memory and uses it only while the local address list matches.
+- The machine checks at most 32 hints. It compares the first half of a private IPv4 address or the `/64` of a
+  private IPv6 address. Shared IPv4 space and Tailscale's IPv6 prefix have special rules. These guesses can
+  open a port unnecessarily or leave the app on the relay.
 - A port that can't be opened isn't named, and everything goes on by the relay. Without the relay there is no direct way
   either, so a machine that has to work without it needs a fixed port.
 
@@ -495,6 +498,19 @@ Everything stays off until it's switched on for a machine.
 Steps 1 to 3 show whether it's pleasant to use. Step 4 shows whether it holds.
 
 ## What was tested
+
+### On-demand direct TCP
+
+The [paired test](testing.md#paired-sealed-client-on-loopback-e2ee-15) on macOS used the fork at
+`6d4597b2` and the client before it at `061f64d7`. The current client could use a temporary port
+and return to the relay when its synthetic network changed. The earlier client continued over the relay.
+The connector supplied only loopback as a candidate. This does not establish which interfaces a real
+machine would discover.
+
+The test configures the Rust connector directly. In that fork, the managed server's
+`SealedConnections.ts` accepts only a fixed listen address, so its settings cannot yet select
+`RELAY_CONNECTOR_DIRECT=ask`. The desktop's `sealedConnection.ts` sends interface hints with
+every sealed relay hello. A separate client choice would be needed to opt in to sending them.
 
 ### Size and speed
 

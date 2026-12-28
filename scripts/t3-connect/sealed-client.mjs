@@ -4,14 +4,16 @@ import assert from "node:assert/strict";
 import { subscribe } from "node:diagnostics_channel";
 import dns from "node:dns";
 import { EventEmitter, once } from "node:events";
-import { readFileSync } from "node:fs";
+import { request } from "node:http";
 import { createRequire, registerHooks, syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 
-const [clients, mode, relay, stale] = process.argv.slice(2);
+const [clients, mode, relay, priorPort] = process.argv.slice(2);
+const input = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 const root = join(clients, mode === "previous" ? "previous" : "current");
 const local = "127.0.0.1";
 const hostname = "app--home.t3.test";
@@ -59,13 +61,77 @@ async function close(connection) {
   await closed;
 }
 
+async function post(url, body) {
+  const response = await fetch("http://" + url + "/seen", { method: "POST", body });
+  assert.equal(response.status, 200);
+  assert.ok((await response.json()).body === body);
+}
+
+async function message(socket, body) {
+  const reply = once(socket, "message");
+  socket.send(body);
+  assert.ok((await reply)[0].toString() === body);
+}
+
+// Keep an upload and a WebSocket on the relay until the real network watcher
+// has independently requested and learned a direct way for both new lanes.
+async function watchPromotion(url, connect, until, active, on, port, welcomes) {
+  phase = "start relay streams";
+  await until(() => on(Number(relay)) === 2 && welcomes() >= 2);
+  const old = await connect();
+  await message(old, "first-relay-frame");
+  const upload = request("http://" + url + "/upload/promotion", {
+    method: "POST",
+    headers: { "content-length": 11 },
+  });
+  const response = once(upload, "response");
+  response.catch(() => {});
+  upload.write("before");
+  // The Rust origin has seen this request. Leave it unfinished during the move.
+  assert.equal((await input.next()).value, "upload-started");
+  const original = [...active];
+  assert.equal(original.length, 2);
+  const before = welcomes();
+  phase = "watcher promotion";
+  here = local;
+  // No gateway calls or socket faults to induce the change. Wait for one
+  // discovery welcome, both new welcomes and the discovery socket to close.
+  await until(() => welcomes() >= before + 3 && on(port) === 2 && active.size === 4);
+  assert.ok(original.every((s) => active.has(s)));
+  phase = "drain old streams";
+  const fresh = await connect();
+  await message(fresh, "first-direct-frame");
+  await post(url, "new-request");
+  await message(old, "still-on-relay");
+  upload.end("after");
+  const [answer] = await response;
+  assert.equal(answer.statusCode, 200);
+  answer.resume();
+  await once(answer, "end");
+  await until(() => active.size === 3 && on(port) === 2);
+  await message(old, "last-relay-frame");
+  old.terminate();
+  await until(() => active.size === 2 && on(port) === 2);
+  // A new WebSocket attached to the retired lane would have kept it alive.
+  await message(fresh, "still-on-direct");
+  await post(url, "direct-only");
+  assert.equal(on(port), 2);
+  assert.equal(active.size, 2);
+  console.error("watch: relay upload and WebSocket survived promotion, retired one at a time");
+  console.error("watch: new HTTP and WebSocket echoes continued on direct only");
+}
+
 async function gatewayTest(options, port) {
-  const { openSealedGateway } = await import(file("apps/desktop/src/sealed/sealedGateway.ts"));
-  const { WebSocket } = createRequire(file("apps/desktop/src/sealed/sealedGateway.ts"))("ws");
+  const module = file("apps/desktop/src/sealed/sealedGateway.ts");
+  const { openSealedGateway } = await import(module);
+  const { WebSocket } = createRequire(module)("ws");
   const changes = new EventEmitter();
   const active = new Set();
+  const on = (where) => [...active].filter((s) => s.remotePort === where).length;
+  const allOn = (where) => active.size === 2 && on(where) === 2;
   let direct = 0;
   let relayed = 0;
+  let welcomes = 0;
   subscribe("net.client.socket", ({ socket }) => {
     socket.once("connect", () => {
       if (![port, Number(relay)].includes(socket.remotePort)) return;
@@ -89,34 +155,31 @@ async function gatewayTest(options, port) {
       get: () => [],
       put(addresses) {
         saved.push(...addresses);
+        // The gateway reports its remembered addresses after each welcome.
+        welcomes++;
+        changes.emit("changed");
         return false;
       },
     },
   });
-  try {
+  const url = local + ":" + gateway.port;
+  const sockets = new Set();
+  const connect = async () => {
+    const ws = new WebSocket("ws://" + url + "/ws");
+    sockets.add(ws);
+    await once(ws, "open");
+    return ws;
+  };
+  const fallback = async () => {
     phase = "gateway promotion";
-    await gateway.open();
-    const allOn = (port) => active.size === 2 && [...active].every((s) => s.remotePort === port);
     await until(() => allOn(port));
     assert.ok(relayed >= 2);
-    assert.equal(active.size, 2);
-    assert.equal(saved.length, 0);
     phase = "gateway HTTP";
-    const url = local + ":" + gateway.port;
-    const body = "synthetic".repeat(400);
-    const response = await fetch("http://" + url + "/seen", { method: "POST", body });
-    assert.equal(response.status, 200);
-    assert.ok((await response.json()).body === body);
+    await post(url, "synthetic".repeat(400));
     phase = "gateway WebSocket";
-    const ws = new WebSocket("ws://" + url + "/ws");
-    try {
-      await once(ws, "open");
-      const reply = once(ws, "message");
-      ws.send(body);
-      assert.ok((await reply)[0].toString() === body);
-    } finally {
-      ws.terminate();
-    }
+    const ws = await connect();
+    await message(ws, "before-fallback");
+    ws.terminate();
     assert.equal(saved.length, 0);
     assert.ok(allOn(port));
     console.error("gateway: direct HTTP and WebSocket echoes; temporary addresses saved=0");
@@ -125,21 +188,35 @@ async function gatewayTest(options, port) {
     phase = "new network";
     here = elsewhere;
     const before = direct;
-    for (const socket of active) socket.destroy();
-    await until(() => active.size === 0);
+    const lost = [...active];
+    for (const socket of lost) socket.destroy();
+    await until(() => lost.every((socket) => !active.has(socket)));
     const again = await fetch("http://" + url + "/seen");
     assert.equal(again.status, 200);
     assert.equal((await again.json()).method, "GET");
+    phase = "fallback WebSocket";
+    const recovered = await connect();
+    await message(recovered, "after-fallback");
     await until(() => allOn(Number(relay)));
     assert.equal(direct, before);
-    assert.equal(saved.length, 0);
-    console.error("gateway: network changed, both lanes back on relay, stale connections=0");
+    console.error("gateway: relay GET and fresh WebSocket echo after loss, stale connections=0");
+  };
+  try {
+    phase = "gateway open";
+    await gateway.open();
+    if (mode === "watch") {
+      await watchPromotion(url, connect, until, active, on, port, () => welcomes);
+    } else {
+      await fallback();
+    }
   } finally {
+    for (const ws of sockets) ws.terminate();
     gateway.close();
   }
   phase = "gateway cleanup";
   await until(() => active.size === 0);
-  console.error("gateway: relay sockets=" + relayed + " direct sockets=" + direct + " open=0");
+  assert.equal(saved.length, 0);
+  console.error(mode, "relay sockets=" + relayed + " direct sockets=" + direct + " saved=0 open=0");
 }
 
 async function run() {
@@ -148,14 +225,14 @@ async function run() {
     file("apps/desktop/src/sealed/sealedConnection.ts")
   );
   const { openBestWay, openDirectWay } = await import(file("apps/desktop/src/sealed/sealedWays.ts"));
-  const link = readSealedPairingLink(readFileSync(0, "utf8") + "#token=test");
+  const link = readSealedPairingLink((await input.next()).value + "#token=test");
   assert.ok(link && !link.machine.direct);
   const machine = { ...link.machine, hostname: hostname + ":" + relay };
   assert.ok(link.machine.hostname === hostname || link.machine.hostname === machine.hostname);
   const options = { machine, appKey: generateAppKey() };
   const fresh = { ...options, invite: { secret: link.secret, name: "synthetic" } };
   phase = "relay";
-  if (mode === "ask") here = elsewhere;
+  if (mode === "ask" || mode === "watch") here = elsewhere;
   const first = await openSealedConnection(fresh);
   const said = await first.welcomed;
   assert.deepEqual(said.direct, []);
@@ -166,12 +243,16 @@ async function run() {
     console.error("previous: sealed relay echo, no direct offer");
     return 0;
   }
+  if (mode === "watch") {
+    await gatewayTest(options, Number(priorPort));
+    return 0;
+  }
   if (mode === "default") {
     phase = "listener cleanup";
-    const probe = net.connect(Number(stale), local);
+    const probe = net.connect(Number(priorPort), local);
     await assert.rejects(once(probe, "connect"), { code: "ECONNREFUSED" });
     phase = "fallback";
-    const way = await openBestWay(options, [local + ":" + stale], () => assert.fail());
+    const way = await openBestWay(options, [local + ":" + priorPort], () => assert.fail());
     assert.equal(way.direct, false);
     assert.deepEqual((await way.connection.welcomed).direct, []);
     await echo(way.connection);

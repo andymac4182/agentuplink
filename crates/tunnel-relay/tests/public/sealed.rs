@@ -467,7 +467,7 @@ async fn paired_sealed_client() {
         .await
         .expect("an address");
     let store = Store::in_state(&deployment.directory.join("machine"));
-    let client = async |mode: &str, stale: u16| {
+    let client = async |mode: &str, prior_port: u16| {
         let invite = store.invite(INVITE_LASTS).unwrap().unwrap();
         assert!(invite.direct.is_empty());
         let mut child = Command::new("node")
@@ -481,21 +481,38 @@ async fn paired_sealed_client() {
             .arg(&clients)
             .arg(mode)
             .arg(deployment.address.port().to_string())
-            .arg(stale.to_string())
+            .arg(prior_port.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .expect("start the TypeScript client");
         // Never put an invitation in argv, the environment or diagnostics.
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(invite.encode().as_bytes())
-            .await
-            .unwrap();
-        let output = tokio::time::timeout(Duration::from_secs(25), child.wait_with_output())
+        let mut input = child.stdin.take().unwrap();
+        let mut hooks = host.hooks.subscribe();
+        let feed = async move {
+            input.write_all(invite.encode().as_bytes()).await.unwrap();
+            input.write_all(b"\n").await.unwrap();
+            if mode == "watch" {
+                // Only move networks once the origin is reading the old
+                // upload. No timer or second request can stand in for this.
+                hooks
+                    .wait_for(|seen| seen.iter().any(|s| s == "promotion began"))
+                    .await
+                    .unwrap();
+                input.write_all(b"upload-started\n").await.unwrap();
+            }
+            drop(input);
+        };
+        let run = async {
+            let output = child.wait_with_output();
+            tokio::pin!(output);
+            tokio::select! {
+                result = &mut output => result,
+                () = feed => output.await,
+            }
+        };
+        let output = tokio::time::timeout(Duration::from_secs(25), run)
             .await
             .expect("client deadline")
             .expect("client exited");
@@ -528,6 +545,11 @@ async fn paired_sealed_client() {
     assert_eq!(client("previous", 0).await, 0);
     let port = client("ask", 0).await;
     assert_ne!(port, 0);
+    assert_eq!(client("watch", port).await, 0);
+    assert_eq!(
+        host.hooks.borrow().as_slice(),
+        ["promotion began", "promotion whole 11"]
+    );
     assert!(
         store
             .invite(INVITE_LASTS)
@@ -537,6 +559,10 @@ async fn paired_sealed_client() {
             .is_empty()
     );
     running.stop().await;
+    let refused = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect_err("the temporary listener must close before restart");
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
     let running = start(None);
     running.ready().await;
     assert_eq!(client("default", port).await, 0);

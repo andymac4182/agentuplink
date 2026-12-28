@@ -59,7 +59,7 @@ its parent `061f64d7`, Node 26, Python 3, Git, curl and tar. The
 revisions locally and checks four npm tarballs and two patches against the
 fork's lockfile. It runs no package scripts and leaves the checkout alone.
 
-Start a dedicated disposable loopback Redis and set
+Set `T3_FORK` to the local fork's checkout directory. Start a dedicated disposable loopback Redis and set
 `TUNNEL_CATALOG_REDIS_URL=redis://127.0.0.1:PORT` to its actual port.
 Use a debug build. The test feature supplies the connector with a loopback
 interface in place of the machine's own networks. The client sees a synthetic
@@ -83,12 +83,26 @@ is synthetic. No app or user profile is needed.
 )
 ```
 
-Require one test to pass on each route. Check the earlier client, a different
-network, a temporary offer on the same network, HTTP and WebSocket traffic,
-fallback after a network change, connector shutdown, and a restart with
-direct connections disabled. The ordinary public suite has no dependency on
-the fork. This gate does not exercise physical interfaces, a desktop UI,
-OS sleep or hosted infrastructure.
+Require one test to pass on each route. The earlier client stays on the
+sealed relay. The current client obtains a temporary port on a matching
+network. Two separate, time-bounded gateway runs check the transition.
+
+- After losing both direct connections on a different synthetic network,
+  require a GET and a distinct echo on a fresh WebSocket over the relay.
+  The original listener is still reachable, so a stale redial would work.
+- Start on the relay with a WebSocket and a partially sent upload. Wait for
+  the origin to observe the upload. Change only the synthetic interface
+  list and let the fork's watcher request a direct route. Keep using the old
+  WebSocket as the upload finishes, then close it. Require both retired
+  connections to drain separately while new HTTP and WebSocket traffic
+  continues over direct TCP.
+
+Check for zero remaining gateway connections, no persisted temporary
+addresses, and a refused connection to the old port immediately after the
+connector stops. The restart with direct disabled uses a new app key. It
+does not check stored approval continuity. The ordinary public suite has no
+dependency on the fork. Physical interfaces, OS sleep, the desktop UI and
+hosted infrastructure are outside this test.
 
 ## Direct device transport checks
 
