@@ -158,6 +158,9 @@ enum StartMode {
 struct Group {
     fixture: Fixture,
     redis: OwnRedis,
+    // The authority and the relays must stop before either side of a
+    // split goes away, including when a scenario returns an error.
+    split: Option<(OwnRedis, RedisTlsProxy)>,
     catalog: RedisCatalog,
 }
 
@@ -231,6 +234,7 @@ impl Group {
         Ok(Self {
             fixture,
             redis,
+            split: None,
             catalog,
         })
     }
@@ -265,40 +269,16 @@ impl Group {
 
     /// The authority ends by itself once it sees another run.
     async fn authority_ends(&mut self) -> GateResult {
-        let mut process = self.fixture.authority.take().ok_or("authority missing")?;
-        let status = wait_for_exit(&mut process, Duration::from_secs(50))
-            .await
-            .map_err(|_| "the authority went on with another Redis run")?;
-        let output = process.stderr();
-        let diagnostic = String::from_utf8_lossy(&output);
-        let refused = diagnostic
-            .contains("Redis run differs from independent durable approval; recovery required")
-            || diagnostic.contains(
-                "membership publication conflict; independent authority state review required",
-            );
-        process
-            .shutdown(Duration::from_millis(100))
-            .await
-            .map_err(|_| "reap the authority after refusal")?;
-        require(
-            !status.success(),
-            "authority exited successfully on a changed run",
-        )?;
-        if !refused {
-            eprintln!("unexpected authority exit before refusal: status={status}");
-            if diagnostic.contains("authority_state_failure") {
-                return Err("authority state operation failed before a changed-run refusal");
-            }
-        }
-        require(
-            refused,
-            "authority exited without the changed-run diagnostic",
-        )?;
+        let process = self.fixture.authority.take().ok_or("authority missing")?;
+        let exit = authority_exit::finish(process, authority_exit::Expected::ChangedRun).await;
+        // A state failure is not an expected refusal. Still inspect the
+        // independent approval even if the authority died prematurely.
         require(
             self.fixture.state()?["expected_redis_run_id"].as_str()
                 == Some(self.fixture.redis_run.as_str()),
             "authority approval moved without an operator command",
-        )
+        )?;
+        exit
     }
 
     /// The two commands and the authority's start, as an operator gives them.
@@ -473,13 +453,24 @@ where
     let Group {
         mut fixture,
         redis,
+        split,
         catalog,
     } = group;
     let ended = end_relays(&mut fixture).await;
     let cleanup = fixture.cleanup().await;
+    let other_way = if let Some((copy, proxy)) = split {
+        let result = proxy
+            .shutdown()
+            .await
+            .map_err(|_| "stop alternate Redis TLS proxy");
+        drop(copy);
+        result
+    } else {
+        Ok(())
+    };
     drop((catalog, redis));
     outcome.expect("the scenario");
-    ended.and(cleanup).expect("end the group");
+    ended.and(cleanup).and(other_way).expect("end the group");
 }
 
 /// Every relay ends by itself when it is asked to. One that could not release
@@ -612,12 +603,12 @@ impl Group {
 
 scenario!(
     another_restart_before_approval_requires_fenced_recovery,
-    |group| { group.interrupt_again(false).await }
+    |group| group.interrupt_again(false).await
 );
 
 scenario!(
     another_restart_after_approval_before_publication_requires_fenced_recovery,
-    |group| { group.interrupt_again(true).await }
+    |group| group.interrupt_again(true).await
 );
 
 scenario!(a_group_is_out_until_both_commands_are_given, |group| {
@@ -702,16 +693,57 @@ scenario!(
         // The authority can still answer from the last confirmed publication
         // until its next publish attempt discovers the changed Redis run.
         // Exercise that interval, without waiting for the authority to exit.
+        let before = group.fixture.publication(None)?;
+        let version = before
+            .confirmed
+            .as_ref()
+            .ok_or("no original confirmation")?
+            .membership_version;
         group.redis.kill();
         let mut admin = group.redis.start().await?;
         let next = redis_run(&mut admin).await?;
         let (done, said) = group.rebind(&DECLARED)?;
         require(done && said.contains(&next), "early rebind failed")?;
+        let pending = group.transition(&mut admin).await?;
+        require(
+            pending.0 == group.fixture.redis_run
+                && pending.1.as_deref().is_some_and(|marker| {
+                    marker.starts_with(&format!("group:{}:{next}:", group.fixture.redis_run))
+                }),
+            "early rebind did not leave the original run pinned",
+        )?;
         group
             .stays_out("relay-command-only", Duration::from_secs(8))
             .await?;
         group.all_unready().await?;
-        group.authority_ends().await?;
+        let during = group.fixture.publication(Some(&before));
+        let exit = group.authority_ends().await;
+        // Check approval and both monotonic counters even on a premature
+        // exit. The old authority may spend a reservation on the dead
+        // connection, but cannot confirm a new round or move the binding.
+        let during = during?;
+        let after = group.fixture.publication(Some(&during))?;
+        require(
+            after
+                .confirmed
+                .as_ref()
+                .is_some_and(|round| round.membership_version == version)
+                && group.transition(&mut admin).await? == pending,
+            "the unapproved run advanced confirmation or changed the staged binding",
+        )?;
+        eprintln!(
+            "fast rebind: membership {} -> {}, checkpoint {} -> {} -> {}, confirmation {version}",
+            before.membership_high_water,
+            after.membership_high_water,
+            before.checkpoint_high_water,
+            during.checkpoint_high_water,
+            after.checkpoint_high_water,
+        );
+        exit?;
+        require(
+            during.checkpoint_high_water > before.checkpoint_high_water,
+            "no checkpoint was issued from the previous confirmation during staging",
+        )?;
         require(
             group.approve(&next, &DECLARED)?.0,
             "approve after early rebind",
@@ -1192,6 +1224,14 @@ impl Group {
         let token = &self.fixture.consumer_token;
         self.fixture.canary_at(relay, phase, token, false).await
     }
+
+    async fn start_split(&mut self) -> GateResult<redis::aio::MultiplexedConnection> {
+        let alternate = self.third_relay_takes_the_other_way().await?;
+        let mut copy = self.redis.split().await?;
+        let admin = copy.start().await?;
+        self.split = Some((copy, alternate));
+        Ok(admin)
+    }
 }
 
 // The sharpest case: Redis runs twice, the third relay still works with the
@@ -1199,9 +1239,7 @@ impl Group {
 scenario!(
     two_live_redis_without_the_commands_have_one_owner,
     |group| {
-        let _other_way = group.third_relay_takes_the_other_way().await?;
-        let mut copy = group.redis.split().await?;
-        copy.start().await?;
+        group.start_split().await?;
         let split = Instant::now();
         let mut served = Duration::ZERO;
         while split.elapsed() < Duration::from_secs(75) {
@@ -1222,9 +1260,7 @@ scenario!(
 
 // The operator says that nothing reaches the old Redis, and is wrong.
 scenario!(two_live_redis_and_a_wrong_word_end_the_old_owner, |group| {
-    let _other_way = group.third_relay_takes_the_other_way().await?;
-    let mut copy = group.redis.split().await?;
-    let mut admin = copy.start().await?;
+    let mut admin = group.start_split().await?;
     let split = Instant::now();
     group.call(2, "right-after-the-split").await?;
 
@@ -1251,31 +1287,131 @@ scenario!(two_live_redis_and_a_wrong_word_end_the_old_owner, |group| {
         "two Redis, wrong word: given {:?} after the split",
         split.elapsed()
     );
-    let (mut old_served, mut new_served) = (Duration::ZERO, None);
     let mut session = None;
-    while split.elapsed() < Duration::from_secs(150) {
-        if session.is_none() {
-            session = second_session(&group.fixture, 1).await;
-        }
-        let (old, new) = tokio::join!(group.call(2, "old-owner"), group.call(1, "new-owner"));
-        if old.is_ok() {
-            old_served = split.elapsed();
-        }
-        if session.is_some() && new.is_ok() && new_served.is_none() {
-            new_served = Some(split.elapsed());
-        }
-        if new_served.is_some_and(|new| split.elapsed() > new + Duration::from_secs(40)) {
-            break;
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    if let Some(session) = session {
-        let _ = timeout(PROCESS_BOUND, session.stop()).await;
-    }
-    eprintln!("two Redis, wrong word: old owner until {old_served:?}, new one from {new_served:?}");
-    let new_served = new_served.ok_or("the relays on the copy did not serve")?;
-    require(old_served <= new_served, "two relays served one device")
+    let service = group.watch_split(split, &mut session).await;
+    let disconnected = if let Some(session) = session {
+        timeout(PROCESS_BOUND, session.stop())
+            .await
+            .map_err(|_| "second device stop deadline")
+            .and_then(|result| result.map_err(|_| "stop second device"))
+    } else {
+        Ok(())
+    };
+    // Reap and diagnose the replacement while Redis B and both TLS paths
+    // are still live, even if a service or publication assertion failed.
+    let stopped = group.fixture.stop_authority().await;
+    service.and(disconnected).and(stopped)?;
+    // Dropping the copy before shutdown used to make a clean stop depend
+    // on the publication timer. Both real runs must still answer here.
+    let mut old = admin_connection(&format!("redis://{}/0", group.redis.second_address()?)).await?;
+    require(
+        redis_run(&mut old).await? == old_run
+            && redis_run(&mut admin).await? == group.fixture.redis_run
+            && group.transition(&mut admin).await?.0 == group.fixture.redis_run,
+        "a split Redis run or its committed binding was lost during shutdown",
+    )
 });
+
+impl Group {
+    fn replacement_running(&mut self) -> GateResult {
+        let authority = self
+            .fixture
+            .authority
+            .as_mut()
+            .ok_or("missing replacement authority")?;
+        require(
+            authority
+                .try_wait()
+                .map_err(|_| "replacement authority status")?
+                .is_none(),
+            "replacement authority exited during split service",
+        )
+    }
+
+    async fn watch_split(
+        &mut self,
+        split: Instant,
+        session: &mut Option<ConnectionHandle>,
+    ) -> GateResult {
+        const SPLIT_BOUND: Duration = Duration::from_secs(150);
+        let mut old_served = Duration::ZERO;
+        let new_served = loop {
+            self.replacement_running()?;
+            require(
+                split.elapsed() < SPLIT_BOUND,
+                "the relays on the copy did not serve",
+            )?;
+            if session.is_none() {
+                *session = second_session(&self.fixture, 1).await;
+            }
+            let (old, new) = tokio::join!(self.call(2, "old-owner"), self.call(1, "new-owner"));
+            if old.is_ok() {
+                old_served = split.elapsed();
+            }
+            if session.is_some() && new.is_ok() {
+                require(
+                    old.is_err(),
+                    "two relays served one device in the takeover sample",
+                )?;
+                break split.elapsed();
+            }
+            sleep(Duration::from_millis(100)).await;
+        };
+        require(old_served <= new_served, "two relays served one device")?;
+        eprintln!(
+            "two Redis, wrong word: old owner until {old_served:?}, new one from {new_served:?}"
+        );
+
+        // One successful exchange cannot mask loss of service. Observe two
+        // distinct newer confirmations and verify the new owner's persisted
+        // checkpoint and all three node floors for each. Keep the original
+        // 40-second overlap watch even if the rounds finish early.
+        let mut latest = self.fixture.publication(None)?;
+        require(
+            latest.confirmed.is_some(),
+            "new owner served before confirmation",
+        )?;
+        let mut baseline = latest.clone();
+        let mut target = None;
+        let mut adopted = 0;
+        let mut last = Instant::now();
+        loop {
+            sleep(Duration::from_millis(100)).await;
+            self.replacement_running()?;
+            let (old, new) = tokio::join!(self.call(2, "old-owner"), self.call(1, "new-owner"));
+            require(old.is_err(), "old owner answered after takeover")?;
+            new.map_err(|_| "new owner lost service after takeover")?;
+            require(split.elapsed() < SPLIT_BOUND, "split observation deadline")?;
+            latest = self.fixture.publication(Some(&latest))?;
+            if target.is_none() {
+                target = latest.next_target(&baseline)?;
+            }
+            require(
+                last.elapsed() < PUBLISH_BOUND,
+                "new owner did not adopt the next confirmed round",
+            )?;
+            if let Some(round) = &target
+                && round.adopted_by(&self.fixture.relay_version(&self.fixture.relays[1])?)
+            {
+                require(
+                    round.expires_at > Utc::now(),
+                    "split adoption target expired",
+                )?;
+                adopted += 1;
+                eprintln!(
+                    "split: adopted round {adopted}, membership floor {}, checkpoint floor {}",
+                    round.minimum_versions["relay-b"], round.checkpoint_version
+                );
+                target = None;
+                baseline = latest.clone();
+                last = Instant::now();
+            }
+            if adopted >= 2 && split.elapsed() > new_served + Duration::from_secs(40) {
+                return self.replacement_running();
+            }
+        }
+    }
+}
 
 // The first command only stages one whole transition. The authority
 // replaces the durable state as one file. Neither may tear.

@@ -1004,8 +1004,26 @@ then a cold start that commits C before pinned peers restart. The older-copy
 test also requires a confirmation above the staged version and an unchanged
 binding and transition through the refusal probes.
 
-The split checks sample new calls. They
-cannot establish external fencing or continuity of already open streams.
+For fast rebind, the old authority must keep issuing checkpoints against
+its fixed confirmation during staging, then exit with code 1 and an exact
+run or publication refusal. Check the approved run, both counters and the
+binding even on premature exit. An authority state failure always fails
+the case. The harness reports the [state worker fields](authority.md#diagnose-a-failed-authority-write),
+publication counts, status before signalling, final code or signal and
+whether a kill was necessary. Authority and relay writers use distinct
+private directories on the same local filesystem. Their deadlines apply
+unchanged.
+
+With the old Redis still reachable after an incorrect declaration, the
+first new-owner echo starts a continuous check. Every paired sample must
+refuse the old owner and return the exact new-owner echo for at least 40 s
+and through adoption of two further confirmed rounds. Both Redis processes
+and both TLS paths stay up through explicit authority shutdown. These
+samples cannot establish external fencing or continuity of open streams.
+
+The locked affected-crate run below also tests exit classification, a
+granted checkpoint delayed beyond the one-second watchdog and an HTTP
+request that times out in the queue without touching the allocator.
 
 For the catalog cases, export `TUNNEL_CATALOG_REDIS_URL` for a **disposable**
 local Redis primary. These checks include interrupted transitions, exact

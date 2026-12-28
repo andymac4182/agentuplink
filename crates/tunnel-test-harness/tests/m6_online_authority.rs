@@ -8,6 +8,7 @@ use std::{
     env, fs,
     io::Read,
     net::SocketAddr,
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -44,6 +45,8 @@ use tunnel_test_harness::{
 use tunnel_transport::load_server_config_from_pem;
 use uuid::Uuid;
 
+#[path = "m6_online_authority/authority_exit.rs"]
+mod authority_exit;
 #[path = "common/authority_fault_proxy.rs"]
 mod authority_fault_proxy;
 #[path = "common/authority_canary_diagnostics.rs"]
@@ -367,7 +370,14 @@ impl Fixture {
                     node.peer_certificate.private_key_pem.as_bytes(),
                 )
                 .map_err(|_| "peer key file")?;
-            let relay_state = state.with_file_name(format!("{}-versions.json", node.node_id));
+            // Keep the relay renames out of the directory the authority
+            // syncs for each checkpoint. The underlying disk is still shared.
+            let directory = state.with_file_name(format!("{}-state", node.node_id));
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&directory)
+                .map_err(|_| "create private relay state directory")?;
+            let relay_state = directory.join("versions.json");
             let consumer = node.addresses.tcp;
             let device = free_tcp_addr();
             let config = ProcessConfigFixture {
@@ -688,19 +698,10 @@ impl Fixture {
     }
 
     async fn stop_authority(&mut self) -> GateResult {
-        let Some(mut process) = self.authority.take() else {
-            return Ok::<(), &'static str>(());
+        let Some(process) = self.authority.take() else {
+            return Ok(());
         };
-        let signal = process
-            .request_stop()
-            .await
-            .map_err(|_| "signal authority stop");
-        let status = process
-            .shutdown(PROCESS_BOUND)
-            .await
-            .map_err(|_| "authority stop/reap")?;
-        signal?;
-        require(status.success(), "authority did not stop successfully")
+        authority_exit::finish(process, authority_exit::Expected::RequestedStop).await
     }
 
     async fn start_relays(&mut self) -> GateResult {
@@ -853,38 +854,42 @@ impl Fixture {
         })
     }
 
-    fn relays_adopted(&self, target: &AdoptionTarget) -> GateResult<bool> {
+    fn relay_version(&self, relay: &Relay) -> GateResult<MembershipVersionState> {
         const MAX_BYTES: usize =
             tunnel_relay::membership_version_state::MAX_MEMBERSHIP_VERSION_STATE_BYTES;
+        // The running relay owns the exclusive writer lock. Read only
+        // its atomically replaced, bounded public version envelope.
+        let mut bytes = Vec::new();
+        fs::File::open(&relay.version_state)
+            .map_err(|_| "open relay version evidence")?
+            .take((MAX_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "read relay version evidence")?;
+        require(
+            bytes.len() <= MAX_BYTES,
+            "relay version evidence exceeded its byte bound",
+        )?;
+        let envelope: RelayVersionEnvelope =
+            serde_json::from_slice(&bytes).map_err(|_| "relay version evidence schema")?;
+        require(
+            envelope.schema_version == 1
+                && envelope.deployment_id == self.deployment
+                && envelope.deployment_incarnation == self.incarnation
+                && envelope.node_id == relay.node_id,
+            "relay version evidence identity mismatch",
+        )?;
+        Ok(envelope.state)
+    }
+
+    fn relays_adopted(&self, target: &AdoptionTarget) -> GateResult<bool> {
         require(target.expires_at > Utc::now(), "adoption target expired")?;
-        let mut states = Vec::with_capacity(3);
-        for relay in &self.relays {
-            // The running relay owns the exclusive writer lock. Read only
-            // its atomically replaced, bounded public version envelope.
-            let mut bytes = Vec::new();
-            fs::File::open(&relay.version_state)
-                .map_err(|_| "open relay version evidence")?
-                .take((MAX_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)
-                .map_err(|_| "read relay version evidence")?;
-            require(
-                bytes.len() <= MAX_BYTES,
-                "relay version evidence exceeded its byte bound",
-            )?;
-            let envelope: RelayVersionEnvelope =
-                serde_json::from_slice(&bytes).map_err(|_| "relay version evidence schema")?;
-            require(
-                envelope.schema_version == 1
-                    && envelope.deployment_id == self.deployment
-                    && envelope.deployment_incarnation == self.incarnation
-                    && envelope.node_id == relay.node_id,
-                "relay version evidence identity mismatch",
-            )?;
-            // A checkpoint fence is saved before the Redis records are read.
-            // Requiring every node fence too proves verified record adoption,
-            // rather than merely a successful new checkpoint fetch.
-            states.push(envelope.state);
-        }
+        // A checkpoint fence is saved before the Redis records are read.
+        // Require every node fence too, so a checkpoint alone cannot pass.
+        let states = self
+            .relays
+            .iter()
+            .map(|relay| self.relay_version(relay))
+            .collect::<GateResult<Vec<_>>>()?;
         Ok(target.adopted(&states))
     }
 

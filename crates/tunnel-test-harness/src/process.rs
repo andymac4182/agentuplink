@@ -337,6 +337,27 @@ impl ManagedProcess {
     /// the final cancellation fallback so a failed smoke test cannot leave a
     /// relay/client process running.
     pub async fn shutdown(mut self, grace: Duration) -> Result<std::process::ExitStatus> {
+        self.finish(grace).await.map(|(status, _)| status)
+    }
+
+    /// Reap as in `shutdown`, reporting whether the harness had to kill the
+    /// child and returning stderr only after both output drains have joined.
+    /// Callers looking for an exact terminal diagnostic need a complete stream.
+    pub async fn shutdown_with_stderr(
+        mut self,
+        grace: Duration,
+    ) -> Result<(std::process::ExitStatus, bool, Vec<u8>)> {
+        let (status, forced) = self.finish(grace).await?;
+        if self.stderr_overflow.load(Ordering::Acquire)
+            || self.stderr_read_error.load(Ordering::Acquire)
+        {
+            return Err(HarnessError::Process("incomplete child stderr".into()));
+        }
+        Ok((status, forced, self.stderr()))
+    }
+
+    async fn finish(&mut self, grace: Duration) -> Result<(std::process::ExitStatus, bool)> {
+        let mut forced = false;
         let status = match self.try_wait() {
             Err(error) => Err(error),
             Ok(Some(_)) => self.wait().await,
@@ -344,21 +365,24 @@ impl ManagedProcess {
                 Ok(result) => result.map_err(|error| {
                     HarnessError::Process(format!("waiting for {}: {error}", self.name))
                 }),
-                Err(_) => match self.child.start_kill() {
-                    Err(error) => Err(HarnessError::Process(format!(
-                        "stopping {}: {error}",
-                        self.name
-                    ))),
-                    Ok(()) => match timeout(FORCED_REAP_TIMEOUT, self.child.wait()).await {
-                        Ok(result) => result.map_err(|error| {
-                            HarnessError::Process(format!("reaping {}: {error}", self.name))
-                        }),
-                        Err(_) => Err(HarnessError::Process(format!(
-                            "reaping {} after kill exceeded {:?}",
-                            self.name, FORCED_REAP_TIMEOUT
+                Err(_) => {
+                    forced = true;
+                    match self.child.start_kill() {
+                        Err(error) => Err(HarnessError::Process(format!(
+                            "stopping {}: {error}",
+                            self.name
                         ))),
-                    },
-                },
+                        Ok(()) => match timeout(FORCED_REAP_TIMEOUT, self.child.wait()).await {
+                            Ok(result) => result.map_err(|error| {
+                                HarnessError::Process(format!("reaping {}: {error}", self.name))
+                            }),
+                            Err(_) => Err(HarnessError::Process(format!(
+                                "reaping {} after kill exceeded {:?}",
+                                self.name, FORCED_REAP_TIMEOUT
+                            ))),
+                        },
+                    }
+                }
             },
         };
         let output = self.join_output_tasks().await;
@@ -381,7 +405,7 @@ impl ManagedProcess {
             ))),
         };
         match (result, capture) {
-            (Ok(status), Ok(())) => Ok(status),
+            (Ok(status), Ok(())) => Ok((status, forced)),
             (Ok(_), Err(error)) | (Err(error), Ok(())) => Err(error),
             (Err(result_error), Err(capture_error)) => Err(HarnessError::Process(format!(
                 "{result_error}; {capture_error}"
@@ -541,7 +565,10 @@ mod tests {
         assert_eq!(process.stdout(), b"final-out");
         assert_eq!(process.stderr(), b"final-err");
         // The normal shutdown path still records the streams and sees the same exit.
-        assert_eq!(process.shutdown(Duration::ZERO).await.unwrap(), status);
+        let (actual, forced, stderr) = process.shutdown_with_stderr(Duration::ZERO).await.unwrap();
+        assert_eq!(actual, status);
+        assert!(!forced);
+        assert_eq!(stderr, b"final-err");
     }
 
     #[tokio::test]
@@ -555,10 +582,11 @@ mod tests {
         .await
         .expect("spawn synthetic child");
         let started = Instant::now();
-        let status = process
-            .shutdown(Duration::from_millis(20))
+        let (status, forced, _) = process
+            .shutdown_with_stderr(Duration::from_millis(20))
             .await
             .expect("forced shutdown should reap synthetic child");
+        assert!(forced);
 
         assert!(!status.success());
         assert!(started.elapsed() < Duration::from_secs(3));

@@ -490,8 +490,8 @@ fn move_to_candidate(fixture: &mut Fixture) -> GateResult {
             old.matches(&old_identity).count() == 1 && old.matches(&old_path).count() == 1,
             "candidate fixture config replacement is ambiguous",
         )?;
-        let state = fixture
-            .state
+        let state = relay
+            .version_state
             .with_file_name(format!("{}-recovered-versions.json", relay.node_id));
         require(!state.exists(), "candidate membership state already exists")?;
         let config = old
