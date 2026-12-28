@@ -20,6 +20,36 @@ only static inventory checks and focused offline tests on this branch
 until the companion fixture changes are combined. The live commands
 below include ignored tests that require that integration.
 
+### Repeat the focused offline checks
+
+Use the existing private target directory for this worktree. These filters
+select the scripted review cases by exact name. Keep the filters in place
+during the hold. Cargo's `--offline` option alone only controls dependency
+access. It does not prevent a test from starting a server.
+
+```sh
+export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+M=tests/redis-transport-contract
+cargo test --offline --locked -p redis-transport --lib -- request::tests reply::tests --test-threads=1
+cargo test --offline --locked -p redis-twin --lib -- wire::tests pool::tests --test-threads=1
+for features in upstream upstream,transport; do
+  cargo test --offline --locked --manifest-path "$M/Cargo.toml" --features "$features" --test upstream -- \
+    --test-threads=1 --exact runtime::unsupported_modes runtime::configured_batches \
+    runtime::batch_bound runtime::batch_byte_boundary runtime::dropped_handles \
+    runtime::drop_during_drain runtime::abandoned_watchdog runtime::final_handle_watchdog \
+    runtime::cancelled_rejection transaction::cancellation::retained_pool types::retained \
+    wire::incomplete_at_cap wire::pipeline_at_cap wire::numeric_line_limit wire::length_forms \
+    wire::padded_lengths wire::alignment::empty_array_depth wire::alignment::nested_loading \
+    wire::alignment::nested_loading_at_eof wire::alignment::malformed_after_dispatch \
+    wire::generated_round_trips wire::completed_error_once commands::shared_expire_and_single_error \
+    group::hundred_reads
+done
+```
+
+The full mapping audit deliberately rejects these filtered results.
+These commands do not exercise the live fixtures or supply the raw seeds.
+
 ## Reproduce the source inventory
 
 From the Agent Uplink root with Python 3.10+ and Git, use a new scratch
@@ -249,6 +279,15 @@ verify leased WAIT and shared-lane refusal. WAITAOF runs on a Transport
 lease with persistence disabled and is refused by Twin. Redis has no
 replica in this fixture. The audit requires six local command tests and
 five local parser checks and rejects linking them to a source row.
+
+The [batch checks](../tests/upstream/runtime.rs) separate queue depth,
+concurrent batches and batch bytes. They construct both lanes with a
+queue depth of 100 and a 16 MiB batching target. Transport accepts
+128 batches, while Twin accepts 16 and rejects 17 and 128. A GET proves
+dispatch for accepted configurations. These settings differ from
+redis-rs's optional per-command permits. With one batch in flight and
+a 40-byte target, two queued GETs totalling 40 bytes can leave together.
+At 41 bytes the second waits for the first answer.
 
 Two pipeline differences affect callers. With a [single failing HSET](../tests/upstream/commands.rs),
 Transport returns a server error for the call and Twin returns a

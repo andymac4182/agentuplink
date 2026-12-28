@@ -1,6 +1,6 @@
 [redis/src/aio/connection.rs]
 103 | transaction::conflict | = | Explicit compare and commit, including stale-read abort.
-190 203 | runtime::settings | = | Compile a Send and Sync assertion for the shareable connection. No monitor, push or manager type.
+190 203 | runtime::configured_batches | = | Compile a Send and Sync assertion for the shareable connection. No monitor, push or manager type.
 
 [redis/src/aio/connection_manager.rs]
 172 178 700 736 | - runtime::unsupported_modes | = | No connection manager, subscription sink or callback for push messages.
@@ -10,7 +10,9 @@
 
 [redis/src/aio/multiplexed_connection.rs]
 1090 1108 1130 1763 | - runtime::unsupported_modes | = | No subscription registration, removal or tracked pattern set.
-1206 1211 1226 1233 | runtime::settings | = | Check each client's concrete defaults and custom bounds. Twin rejects zero, transport normalizes zero counts to one. No unlimited mode.
+1206 1211 | runtime::configured_batches | = | Concrete queue depth of 1024 by default versus 50 upstream. Check custom 100 with successful GET.
+1226 | runtime::configured_batches runtime::settings | = | Twin rejects a zero batch limit before sending. Transport normalizes zero counts to one and allows a single command. No limiter constructor or typed configuration error.
+1233 | runtime::configured_batches | = | Both accept four concurrent batches and can dispatch GET. No unlimited mode or per-command permits.
 1216 | - runtime::oversized_group | = | No partial-permit vector. Verify refusal before dispatch above the configured group bound.
 1292 | runtime::batch_bound | = | With two one-command batches in flight, no third request before one response.
 1330 | - runtime::batch_bound | = | Neither accepts a per-call skip-concurrency flag.
@@ -24,9 +26,10 @@
 [redis/src/client.rs]
 294 300 | - runtime::unsupported_modes | = | No async push handler or push queue.
 435 | - | = | No Entra ID provider builder.
-746 753 | runtime::settings | = | Verify the concrete queue default of 1024 and custom depth of 100. Neither client stores an unset option.
-760 767 | runtime::settings runtime::batch_bound | = | Local projection onto concurrent batches. Check defaults (2 Transport, 8 Twin), custom 4, and block a third batch when two are outstanding. No redis-rs optional 128-permit semaphore.
-774 781 | runtime::settings runtime::batch_byte_boundary | = | Default 16 KiB and custom 16 MiB batch targets. At 40 bytes two queued GETs fit, at 41 the second waits. A batch target differs from the upstream FramedWrite buffer boundary.
+746 753 | runtime::configured_batches | = | Verify the concrete queue default of 1024 and custom depth of 100. Neither client stores an unset option.
+760 | runtime::configured_batches | = | The local concurrent batch defaults are 2 Transport and 8 Twin. Neither stores an unset permit count.
+767 | runtime::configured_batches runtime::batch_bound | = | Transport accepts 128 batches. Twin accepts 16 and rejects 17 and 128. With two batches already outstanding, block a third on both clients. No per-command semaphore or 128-way concurrency claim.
+774 781 | runtime::configured_batches runtime::batch_byte_boundary | = | Default 16 KiB and custom 16 MiB batch targets. At 40 bytes two queued GETs fit, at 41 the second waits. A batch target differs from the upstream FramedWrite buffer boundary.
 
 [redis/src/connection.rs]
 2285 | - runtime::unsupported_modes | = | No conversion to a PubSub connection.

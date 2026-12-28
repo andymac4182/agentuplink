@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T12:04:39+10:00
+Last updated: 2026-12-28T12:08:00+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5890,3 +5890,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T11:55:44+10:00 | REDIS-RS-01 | Audit process bounds | At 08c3d7c0 plus edits the 16 Python checks passed. Both static inventories and mappings reproduced byte for byte. Static audits reject credit for local-only checks. Cargo waits are limited to 180 seconds each. POSIX tests observed the grandchild writer close after timeout, a simulated interruption and a killed group leader. Live Redis cleanup, detached children and hard termination of the Python audit are outside that evidence. |
 | 2026-12-28T11:58:31+10:00 | REDIS-RS-01 | Length failure timing | At 896661b7 plus edits four exact wire tests per client, standalone formatting and both strict contract Clippy checks passed. For a one-byte bulk and one-element array, including nested forms, Transport reports protocol Syntax and unknown dispatch at digit 20. Twin rejects digit 4097. No terminator, EOF or timer is needed. Both reject negative zero and padded negative two. No new source credit. |
 | 2026-12-28T12:04:39+10:00 | REDIS-RS-07 | New scope | At a2dda806 an offline two-PING probe with nine reply bytes and only a complete nine-byte first reply waited 100 ms of virtual time to TimedOut with unknown outcome on both Transport paths. Adding a second marker failed immediately. The new local-only pipeline test checks an exact fit, an unfinished second reply and an excess marker on both clients. Only Twin checks immediate failure between values. Three targeted tests per client and strict contract Clippy passed. Driver overlap flagged. |
+| 2026-12-28T12:08:00+10:00 | REDIS-RS-01 | Configuration checks | At 8a411be4 plus edits the six client configuration mappings now point to exact offline checks. Both clients dispatched with queue depth 100 and a 16 MiB batch target. Transport accepted a batch count of 128. Twin accepted 16 and refused 17 and 128 before writing. Three targeted tests per client, standalone formatting and strict contract Clippy passed. Both static disposition counts held. The real SET and GET remain separate and unrun. |

@@ -590,14 +590,12 @@ async fn big_duplex() {
     .expect("both directions blocked");
 }
 
-#[tokio::test]
-async fn settings() {
-    fn shared<T: Send + Sync>() {}
-    shared::<Lane>();
-    let server = Redis::start().await;
-    let stream = server.stream().await;
+fn configured(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    batches: usize,
+) -> Result<Lane, Error> {
     #[cfg(feature = "transport")]
-    let lane = {
+    {
         let default = transport::SharedConfig::default();
         assert_eq!(
             (
@@ -611,17 +609,17 @@ async fn settings() {
         let custom = transport::SharedConfig {
             queue_commands: 100,
             batch_bytes: 16 * 1024 * 1024,
-            batches: 4,
+            batches,
             ..default
         };
         assert_eq!(
             (custom.queue_commands, custom.batches, custom.batch_bytes),
-            (100, 4, 16 * 1024 * 1024)
+            (100, batches, 16 * 1024 * 1024)
         );
-        Lane(transport::share_verified(stream, custom))
-    };
+        Ok(Lane(transport::share_verified(stream, custom)))
+    }
     #[cfg(not(feature = "transport"))]
-    let lane = {
+    {
         let default = fixture::Config::default();
         assert_eq!(
             (
@@ -635,18 +633,49 @@ async fn settings() {
         let custom = fixture::Config {
             queue: 100,
             batch_bytes: 16 * 1024 * 1024,
-            max_batches: 4,
+            max_batches: batches,
             ..default
         };
         assert_eq!(
             (custom.queue, custom.max_batches, custom.batch_bytes),
-            (100, 4, 16 * 1024 * 1024)
+            (100, batches, 16 * 1024 * 1024)
         );
-        fixture::Session::with_config(stream, custom)
-            .unwrap()
-            .into_lane()
-            .unwrap()
-    };
+        fixture::Session::with_config(stream, custom)?.into_lane()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn configured_batches() {
+    fn shared<T: Send + Sync>() {}
+    shared::<Lane>();
+    // The upstream setting is a permit count. Our counts refer to batches.
+    // Check acceptance and dispatch, not 128 simultaneous operations.
+    for batches in [0, 4, 16, 17, 128] {
+        let (io, mut peer) = duplex(128);
+        let configured = configured(io, batches);
+        #[cfg(not(feature = "transport"))]
+        if !(1..=16).contains(&batches) {
+            assert!(matches!(configured, Err(Error::NotDispatched)));
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            continue;
+        }
+        let lane = configured.unwrap();
+        let (result, ()) = timeout(TICK, async {
+            tokio::join!(command(&lane, "GET a"), async {
+                receive(&mut peer, GET).await;
+                peer.write_all(b"$1\r\nx\r\n").await.unwrap();
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Ok(bulk("x")));
+    }
+}
+
+#[tokio::test]
+async fn settings() {
+    let server = Redis::start().await;
+    let lane = configured(server.stream().await, 4).unwrap();
     check(&lane, &[("SET k value", ok()), ("GET k", bulk("value"))]).await;
     #[cfg(feature = "transport")]
     {
