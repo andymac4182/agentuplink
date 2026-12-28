@@ -49,10 +49,25 @@ type Value = u8;
 mod wire {
     pub struct ArrayLayout;
 }
-pub(crate) struct Producer(bool);
+struct NoWrites;
+impl NoWrites {
+    fn extend_from_slice(&mut self, _: &[u8]) {
+        panic!("detached frame copied")
+    }
+}
+pub(crate) struct Producer {
+    closed: bool,
+    buffer: NoWrites,
+}
 impl Producer {
+    fn new(closed: bool) -> Self {
+        Self {
+            closed,
+            buffer: NoWrites,
+        }
+    }
     fn is_closed(&self) -> bool {
-        self.0
+        self.closed
     }
 }
 struct Request {
@@ -68,14 +83,14 @@ include!(concat!(env!("TWIN_TRANSITIONS"), "/proof-time.rs"));
 
 fn request(closed: bool) -> Request {
     Request {
-        reply: Producer(closed),
+        reply: Producer::new(closed),
     }
 }
 
 fn slot(closed: bool) -> Slot {
     Slot {
         target: Target::Pipeline {
-            reply: Some(Producer(closed)),
+            reply: Some(Producer::new(closed)),
             values: Group::View(wire::ArrayLayout),
             count: 2,
             bytes_left: 16,
@@ -163,4 +178,12 @@ fn twin_timer_priority() {
     kani::cover!(due == 1, "queue deadline earlier");
     kani::cover!(due == 2, "active wins deadline tie");
     kani::cover!(due == 3, "active deadline earlier");
+}
+
+mod drain;
+
+#[kani::proof]
+#[kani::unwind(3)]
+fn twin_reply_debt() {
+    drain::debt();
 }

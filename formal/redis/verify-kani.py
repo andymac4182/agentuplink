@@ -49,7 +49,8 @@ PROOFS = {
         "wire": {"twin_bulk_prefix": 4},
     },
 }
-TIMERS = {"twin_timer_retirement": 4, "twin_timer_withdrawal": 4, "twin_timer_priority": 3}
+TIMERS = {"twin_timer_retirement": 4, "twin_timer_withdrawal": 4, "twin_timer_priority": 3,
+          "twin_reply_debt": 3}
 # Mutate a private copy of the production code, never the oracle.
 CONTROLS = {
     "transport_reservation": (
@@ -72,6 +73,10 @@ CONTROLS = {
     "transport_shutdown": (
         "self.line.close();", "let _ = &self.line;",
         "line waiters missed shutdown",
+    ),
+    "twin_reply_debt": (
+        "*count == 0", "*count <= 1",
+        "premature reply index reuse",
     ),
     "twin_timer_withdrawal": (
         ".is_some_and(|slot| slot.target.withdrawn())", ".is_some()",
@@ -116,6 +121,8 @@ def stage_transitions(crate):
             "}",
         ]
         (crate / "proof-time.rs").write_text("\n\n".join(timers))
+        read = item(driver, "    fn read(")
+        (crate / "proof-read.rs").write_text("impl Driver {\n" + read + "\n}\n")
         commit = item(source, "    pub fn commit_at(&self, waiting: Option<usize>, active: usize) -> bool {")
         withdraw = item((crate / "src/handoff.rs").read_text(), "    fn withdraw(&self) {")
         (crate / "proof-commit.rs").write_text(

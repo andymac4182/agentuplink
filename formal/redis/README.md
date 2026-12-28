@@ -119,7 +119,7 @@ or recovery across connections.
 temporary workspace in the dedicated target. It preserves `Cargo.toml`, `Cargo.lock`,
 the workspace membership and the path dependencies. In each selected private
 module it appends one child module pointing at a checked-in proof. Nineteen
-harnesses call production methods directly in the two library crates. Twelve
+harnesses call production methods directly in the two library crates. Thirteen
 more check the Transport driver, Twin handoff, expiry and the deadline index
 with the abstractions below. The normal build has no proof feature or test
 hook. A local Cargo wrapper supplies `--locked` for Kani's own Cargo invocations.
@@ -141,6 +141,7 @@ hook. A local Cargo wrapper supplies `--locked` for Kani's own Cargo invocations
 | [Twin bulk replies](kani/redis-twin/wire.rs) | After a validated one-byte bulk, `ArrayLayout::observe` and `following` see an arbitrary seven-byte candidate, then a valid frame. The fast path must stop at a mismatch or truncation for every cut of that suffix. This checks which complete replies qualify for batching. The driver supplies the separate group and byte limits. |
 | [Twin deadlines](timers.rs) | A standalone crate includes the production `Deadlines` index directly with ordered `u8` ticks in place of `tokio::time::Instant`. Two out-of-order insertions at ticks 2 and 1, repeated disarm, removal and reuse at tick 3 must preserve the correct owner and due result for every observation tick. |
 | [Twin driver hints and expiry](timers.rs) | `Driver::withdraw` sees a delayed active or waiting mark after both maps reuse the same index. Only a currently withdrawn owner in the indicated map may be retired. `Driver::expire` with one unit of work must handle the earlier of a queued and a dispatched request, choosing the latter on a tie. Both paths disarm the active deadline without losing its count, byte budget or occupied index. |
+| [Twin reply debt](drain.rs) | `Driver::read` consumes at most one buffered frame of an expired group with 1 to 1,024 outstanding replies and a remaining byte allowance from 0 through 2³² − 1. The driver must leave the following owner intact. Only a complete final reply makes the index available. Too little credit returns `OutcomeUnknown` without advancing the queue. |
 
 The four dispatch, expiry and reply proofs use `stage_transitions` to copy the methods
 above and `Owed` verbatim from [shared.rs](../../crates/redis-transport/src/shared.rs)
@@ -212,6 +213,15 @@ replacement starts with two replies and 16 bytes left. A flag represents
 the producer and a marker stands in for a retained layout. Prior completion
 and removal are supplied by the harness.
 
+The Twin reply check copies the entire `Driver::read` method into the same
+standalone proof crate. A disarmed pipeline precedes a live single caller
+in a real index and deque. Two four-byte status frames are already buffered.
+The decoder reports one whole frame or a short prefix. A one-frame poll
+budget forces a yield before the second frame, which can still belong to
+the pipeline. Any socket read, delivery, payload copy or batch completion
+fails this check. It covers one driver step with a fixed clock and watchdog,
+excluding frame parsing, real I/O and the bulk fast path.
+
 The runner checks Kani's JSON report against the complete selected inventory.
 Every declared coverage target must be reached. A missing harness, timeout,
 unwind failure, reachable unsupported operation, unresolved check or unreachable
@@ -219,11 +229,11 @@ harness assertion fails the run. With `--negative`, the runner also mutates a
 private copy of one production module at a time. Allowing one extra Transport
 byte, ignoring a failed dispatch claim, skipping abandonment on receipt,
 omitting the line close at shutdown, failing to renew the reply budget,
-accepting an active hint without inspecting its owner, marking the
-opposite Twin cancellation map, reversing Twin's sent-bit
+accepting an active hint without inspecting its owner, freeing a Twin index
+one reply early, marking the opposite cancellation map, reversing Twin's sent-bit
 classification and leaving a producer attached at pipeline expiry must each
 trigger the named assertion failure. The runner regenerates the copied
-transitions after each mutation. Kani prints `FAILED` for all nine controls in a full run.
+transitions after each mutation. Kani prints `FAILED` for all ten controls in a full run.
 The runner accepts each only after finding its intended counterexample.
 
 These checks do not explore scheduling, task wakeup races, the Tokio
