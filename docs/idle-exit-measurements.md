@@ -17,10 +17,15 @@ steady device connections and record any temporary third during rotation.
 
 | Case | Control and change | Population and primary measurement |
 | --- | --- | --- |
-| Default path | `9fc1ca3f` and `d0791127`, omit the new key on both | Direct WebSocket, then HTTP/2. Check the wrapper's cost even when the option is off. |
-| Quiet TLS | Same `d0791127` binary, `device_quiet_tls = false` and `true` | Compare WebSocket at 1,000 and 4,000 exits, then HTTP/2 at 500 and 2,000. Measure resident relay bytes per ready exit. Repeat HTTP/3 and T3 as unchanged controls. |
+| Default path | `d9e25628` and `9ae63cb9`, omit the new key on both | Direct WebSocket, then HTTP/2. Check the wrapper's cost even when the option is off. |
+| Quiet TLS | Same `9ae63cb9` binary, `device_quiet_tls = false` and `true` | Compare WebSocket at 1,000 and 4,000 exits, then HTTP/2 at 500 and 2,000. Measure resident relay bytes per ready exit. Repeat HTTP/3 and T3 as unchanged controls. |
 | Smaller QUIC events | Same base, quiet TLS off, compare a control build with a separate opt-in adaptation of `65ce20bb` | HTTP/3 at 500 and 2,000. Check the cost of joining, coalesced packets, busy traffic and re-idling as well as idle RSS. Use WebSocket as an unchanged control. |
 | Forwarding client | Same client base, compare its default with an opt-in 16 KiB read buffer from `0c79af10` | Hold one device, first with one forwarding WebSocket, then with 16. Measure the forwarding process per open connection, separately for TCP and UDP. Direct TCP CONNECT bypasses this buffer. Exclude this case from the relay savings. |
+
+For the TLS comparison start the relay via `serve` with the prepared file
+and change only the top-level `device_quiet_tls` setting. Check both modes
+through [listener acceptance](testing.md#opt-in-idle-tls-on-device-tcp-sockets-au-idle-01)
+first. The typed production cluster harness always selects buffered TLS.
 
 [The fleet](../crates/tunnel-test-harness/examples/relay_fleet/exits.rs)
 starts device supervisors or T3 connectors. T3 uses the

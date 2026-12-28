@@ -26,7 +26,7 @@ cargo run --locked -p tunnel-exit-node -- config check --config examples/m1-clie
 cargo run --locked -p tunnel-relay -- check-serve-config --config examples/m1-relay.toml
 ```
 
-Each checked-in example must be validated by the parser that actually loads it, not by a parser that merely accepts a similar shape. `examples/m1-relay.toml` is the relay's serving document, so only `check-serve-config --config PATH` — which constructs the same `ServeConfig` as `serve --config PATH` — is evidence for it. The executable/package is `tunnel-exit-node` and its Rust library import is `tunnel_exit_node`; `tunnel_core` holds the shared rotation settings and is not an alias for another executable. The CI workflow expands `examples/*-relay.toml` and dry-runs every match, and `crates/tunnel-relay/tests/example_configs.rs` plus `crates/tunnel-exit-node/tests/example_configs.rs` walk the examples directory and fail on any file not classified with its parser, so a newly added example cannot escape coverage. Keep a serving example's filename matching that glob.
+Each checked-in example must be validated by the parser that actually loads it, not by a parser that merely accepts a similar shape. `examples/m1-relay.toml` is the relay's serving document, so only `check-serve-config --config PATH` — which parses the same `ServeFile` as `serve --config PATH` — is evidence for it. The executable/package is `tunnel-exit-node` and its Rust library import is `tunnel_exit_node`; `tunnel_core` holds the shared rotation settings and is not an alias for another executable. The CI workflow expands `examples/*-relay.toml` and dry-runs every match, and `crates/tunnel-relay/tests/example_configs.rs` plus `crates/tunnel-exit-node/tests/example_configs.rs` walk the examples directory and fail on any file not classified with its parser, so a newly added example cannot escape coverage. Keep a serving example's filename matching that glob.
 
 Both validation commands are read-only: they open no socket, contact no Redis authority, and read no credential, key or JWKS material. `check-serve-config` exits 0 when the configuration is valid and 1 with a redacted field-level reason on stderr when it is not; validating the referenced credential material stays in `serve`'s own startup.
 
@@ -140,6 +140,10 @@ cargo test --locked -j 1 -p tunnel-transport --test quiet_tls_listener -- --test
 cargo test --locked -j 1 -p tunnel-transport --test quiet_tls_listener --test origin_pinning -- --test-threads=1
 cargo clippy --locked -j 1 -p tunnel-transport --all-targets -- -D warnings
 ```
+
+When combining with item 8, use the [fixture patch and four refusal
+cases](quiet-tls-refusals.md) before repeating these checks with
+`tls-refusal-diagnostics`. That feature comes from `e25b7849`.
 
 The `serve` and `check-serve-config` commands both use
 [`ServeFile::parse`](../crates/tunnel-relay/src/config.rs). Library callers
