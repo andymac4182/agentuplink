@@ -762,6 +762,7 @@ pub(crate) fn tile_short_gets<'a>(
 /// Redis's answer to a [`Request`], read where it lies.
 pub struct Reply {
     caller: Option<Caller>,
+    hold: Option<crate::pipeline::Held>,
 }
 
 impl Reply {
@@ -769,7 +770,30 @@ impl Reply {
         caller.fit();
         Self {
             caller: Some(caller),
+            hold: None,
         }
+    }
+
+    pub(crate) fn with_hold(mut caller: Caller, mut hold: crate::pipeline::Held) -> Self {
+        caller.fit();
+        let bytes = caller
+            .parcel
+            .as_deref()
+            .map_or(0, |parcel| parcel.bytes.len());
+        hold.charge(bytes);
+        Self {
+            caller: Some(caller),
+            hold: Some(hold),
+        }
+    }
+
+    /// Wire bytes of the retained answer, including RESP framing.
+    #[must_use]
+    pub fn wire_len(&self) -> usize {
+        self.caller
+            .as_ref()
+            .and_then(|caller| caller.parcel.as_deref())
+            .map_or(0, |parcel| parcel.bytes.len())
     }
 
     /// The answer to the only command, or to the first of several.
@@ -796,6 +820,7 @@ impl Drop for Reply {
         if let Some(caller) = self.caller.take() {
             caller.keep();
         }
+        drop(self.hold.take());
     }
 }
 

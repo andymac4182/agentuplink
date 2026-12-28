@@ -45,6 +45,7 @@ use tokio::{
 use crate::{
     error::{Error, Kind, Sent, Stage, Violation, broken},
     line::unasked,
+    pipeline::RetainedBudget,
     reply::{ReplyLimits, Scan, Scanner, Value, Values},
     request::{Caller, Parcel, Place, Reply, Request, short_get_key},
     words::{Left, Taken},
@@ -76,6 +77,10 @@ pub struct SharedConfig {
     /// [`Shared::is_lost`].
     pub handover: Duration,
     pub reply: ReplyLimits,
+    /// Reply views a caller may hold, including answers still in flight.
+    pub retained_replies: usize,
+    /// Combined wire bytes of those retained views.
+    pub retained_bytes: usize,
 }
 
 impl Default for SharedConfig {
@@ -90,6 +95,8 @@ impl Default for SharedConfig {
             silence: Duration::from_secs(2),
             handover: Duration::from_millis(50),
             reply: ReplyLimits::default(),
+            retained_replies: 1024,
+            retained_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -157,6 +164,8 @@ impl Shared {
             batch_commands: config.batch_commands.max(1),
             queue_commands: config.queue_commands.clamp(1, Taken::COMMANDS),
             queue_bytes: config.queue_bytes.clamp(1, Taken::BYTES),
+            retained_replies: config.retained_replies.max(1),
+            retained_bytes: config.retained_bytes.max(1),
             ..config
         };
         let (shared, driver) = Driver::pair(stream, config);
@@ -193,6 +202,19 @@ impl Shared {
         let mut caller = request.close().ok_or_else(|| gone(Sent::No))?;
         let parcel = caller.hand_over(deadline).ok_or_else(|| gone(Sent::No))?;
         let commands = parcel.commands;
+        if !self.room.taken.fits(commands, parcel.bytes.len()) {
+            caller.put_back(parcel);
+            caller.keep();
+            return Err(Error::unsent(Kind::TooLarge, Stage::Check));
+        }
+        let hold = match self.room.retained.reserve(deadline).await {
+            Ok(hold) => hold,
+            Err(error) => {
+                caller.put_back(parcel);
+                caller.keep();
+                return Err(error);
+            }
+        };
         if let Err(error) = self
             .room
             .enter(commands, parcel.bytes.len(), deadline)
@@ -240,7 +262,7 @@ impl Shared {
             caller.keep();
             return Err(error);
         }
-        Ok(Reply::new(caller))
+        Ok(Reply::with_hold(caller, hold))
     }
 
     /// Run a script by its name.  If Redis does not know it, nothing ran, and
@@ -351,6 +373,7 @@ impl std::fmt::Debug for Shared {
 struct Room {
     publishers: Weak<Publishers>,
     taken: Taken,
+    retained: RetainedBudget,
     closed: AtomicU8,
     line: Semaphore,
     freed: Notify,
@@ -371,6 +394,7 @@ impl Room {
         Self {
             publishers,
             taken: Taken::new(config.queue_commands, config.queue_bytes),
+            retained: RetainedBudget::new(config.retained_replies, config.retained_bytes),
             closed: AtomicU8::new(0),
             line: Semaphore::new(1),
             freed: Notify::new(),
@@ -533,6 +557,7 @@ impl Room {
         let _ = self
             .closed
             .compare_exchange(0, cause, Ordering::Release, Ordering::Relaxed);
+        self.retained.close();
         self.line.close();
         self.freed.notify_one();
     }

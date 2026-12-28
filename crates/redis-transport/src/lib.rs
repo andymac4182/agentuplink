@@ -7,11 +7,14 @@
 //! Nothing uses it yet.
 #![forbid(unsafe_code)]
 
+mod batch_reads;
 mod connect;
 mod error;
 mod inbox;
 mod lease;
 mod line;
+mod mget_snapshot;
+mod pipeline;
 mod recycle;
 mod reply;
 mod request;
@@ -22,9 +25,18 @@ mod atomics {
     pub(crate) use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 }
 
+pub use batch_reads::{BatchLimits, DrainStop, OpKind, QueuedOp, cancel_at, drain_reads};
 pub use connect::{ConnectConfig, Dial, Endpoint, Factory, Fresh, Login, Stream, Verified, Verify};
 pub use error::{Error, ErrorLine, Kind, Sent, ServerError, Stage, TlsFailure, Violation};
 pub use lease::{LeaseConfig, Leased, Leases};
+pub use mget_snapshot::{
+    Isolation, Member, Plan, Projected, SnapshotError, SnapshotLimits, SnapshotRead, encode_shared,
+    plan, project, shared_cost, unshared_cost,
+};
+pub use pipeline::{
+    Admission, Held, InFlight, Occupied, PipelineLimits, Queued, bounded_request, command_len,
+    encode_command, encode_prefixed, prefixed_command_len,
+};
 pub use reply::{ReplyLimits, Value, Values};
 pub use request::{Place, Reply, Request};
 pub use shared::{Script, Shared, SharedConfig};
