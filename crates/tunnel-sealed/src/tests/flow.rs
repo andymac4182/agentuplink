@@ -179,6 +179,13 @@ struct Session {
 
 impl Session {
     async fn open(files: u64) -> Self {
+        let mut session = Self::connecting(files, None).await;
+        // Complete welcome and the initial HTTP/2 exchange before measuring.
+        session.small().await;
+        session
+    }
+
+    async fn connecting(files: u64, before_settings: Option<Arc<tokio::sync::Notify>>) -> Self {
         let listener = TcpSocket::new_v4().unwrap();
         listener.set_recv_buffer_size(64 * 1024).unwrap();
         listener.set_send_buffer_size(64 * 1024).unwrap();
@@ -188,9 +195,10 @@ impl Session {
         let address = LoopbackOrigin::new("127.0.0.1", port).unwrap();
         let directory = tempfile::tempdir().unwrap();
         let store = Store::in_state(directory.path());
-        let machine = Machine::open(store.clone(), address, |_| {})
+        let mut machine = Machine::open(store.clone(), address, |_| {})
             .unwrap()
             .with_files(Some(files));
+        machine.before_settings = before_settings;
         machine.at(HOST).await.unwrap();
         let invite = store.invite(HOUR).unwrap().unwrap();
         let key = AppKey::generate().unwrap();
@@ -207,7 +215,7 @@ impl Session {
         let app = open(app, invite.machine, &key, Some(&invite))
             .await
             .unwrap();
-        let mut session = Self {
+        Self {
             _directory: directory,
             app,
             machine: served,
@@ -215,10 +223,7 @@ impl Session {
             down,
             origin,
             serving: JoinSet::new(),
-        };
-        // Complete welcome and the initial HTTP/2 exchange before measuring.
-        session.small().await;
-        session
+        }
     }
 
     /// Give the test the service's request and control of its response.

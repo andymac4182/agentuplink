@@ -90,11 +90,29 @@ async fn first_part(socket: &mut TcpStream, answer: Answer, tail: usize) -> Body
     body
 }
 
-async fn early(reuse: bool, reply: ReplyBody) {
-    let mut session = Finish::Cancel.session().await;
-    // Exercise cancellation after the opening observer has retired.
-    session.app.takes_websockets().await.unwrap();
-    let pooled = if reuse {
+enum UploadStart {
+    BeforeSettings,
+    Fresh,
+    Reused,
+}
+
+async fn early(start: UploadStart, reply: ReplyBody) {
+    let (mut session, resume) = match start {
+        UploadStart::BeforeSettings => {
+            let resume = Arc::new(tokio::sync::Notify::new());
+            assert_eq!(crate::share::of_one_app(8), 1);
+            let session = Session::connecting(8, Some(resume.clone())).await;
+            session.app.welcomed().await.unwrap();
+            (session, Some(resume))
+        }
+        UploadStart::Fresh | UploadStart::Reused => {
+            let session = Finish::Cancel.session().await;
+            // Exercise cancellation after the opening observer has retired.
+            session.app.takes_websockets().await.unwrap();
+            (session, None)
+        }
+    };
+    let pooled = if matches!(start, UploadStart::Reused) {
         Some(warm(&session, None).await)
     } else {
         None
@@ -103,6 +121,14 @@ async fn early(reuse: bool, reply: ReplyBody) {
     let before = wire.borrow().bytes;
     let (data, mut made) = producer(&wire, before);
     let answer = session.send(upload_request(data));
+    if let Some(resume) = resume {
+        // A spawned request alone would not prove Hyper had started the upload
+        // while the opening observer was still responsible for its tasks.
+        made.wait_for(|p| p.produced > 0).await.unwrap();
+        assert!(futures_util::poll!(std::pin::pin!(session.app.takes_websockets())).is_pending());
+        resume.notify_one();
+        session.app.takes_websockets().await.unwrap();
+    }
     let mut socket = match pooled {
         Some(socket) => socket,
         None => session.origin.accept().await.unwrap().0,
@@ -153,27 +179,38 @@ async fn early(reuse: bool, reply: ReplyBody) {
 }
 
 #[tokio::test]
+async fn early_final_cancels_an_upload_started_before_settings() {
+    timeout(LIMIT, early(UploadStart::BeforeSettings, ReplyBody::Empty))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn early_final_on_a_fresh_service_socket() {
-    timeout(LIMIT, early(false, ReplyBody::Empty))
+    timeout(LIMIT, early(UploadStart::Fresh, ReplyBody::Empty))
         .await
         .unwrap();
 }
 
 #[tokio::test]
 async fn early_final_on_a_reused_service_socket() {
-    timeout(LIMIT, early(true, ReplyBody::Empty)).await.unwrap();
+    timeout(LIMIT, early(UploadStart::Reused, ReplyBody::Empty))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn an_early_final_body_reaches_the_app_in_full() {
-    timeout(LIMIT, early(false, ReplyBody::Complete))
+    timeout(LIMIT, early(UploadStart::Fresh, ReplyBody::Complete))
         .await
         .unwrap();
 }
 
 #[tokio::test]
 async fn dropping_a_streaming_reply_stops_a_blocked_upload() {
-    timeout(LIMIT, early(true, ReplyBody::Drop)).await.unwrap();
+    timeout(LIMIT, early(UploadStart::Reused, ReplyBody::Drop))
+        .await
+        .unwrap();
 }
 
 fn waiting_upload() -> (Request<Body>, oneshot::Sender<()>) {
