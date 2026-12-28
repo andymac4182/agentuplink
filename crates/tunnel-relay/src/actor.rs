@@ -7316,9 +7316,13 @@ impl RelayHandle {
         service_id: Uuid,
         grant: GrantSnapshot,
         consumer_expires_at: chrono::DateTime<Utc>,
-        request_id: Option<String>,
+        peer: Option<(String, Option<PeerAdmissionCancellation>)>,
         capabilities: String,
     ) -> Result<HttpStreamRegistration, RelayError> {
+        let (request_id, admission) = match peer {
+            Some((id, edge)) => (Some(id), edge),
+            None => (None, None),
+        };
         let place = self.cleanup_place(RelayError::StreamLimit)?;
         let (response, receiver) = oneshot::channel();
         self.tx
@@ -7334,7 +7338,7 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        self.admitted(receiver, place, None).await
+        self.admitted(receiver, place, admission).await
     }
 
     /// The pump owns at most one unaccepted DATA chunk. Only the owner actor

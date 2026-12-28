@@ -2004,12 +2004,20 @@ async fn forwarded_admission_keeps_the_peer_edge_until_the_handler_can_take_it()
 
 #[tokio::test]
 async fn unread_forwarded_http_admission_preserves_typed_peer_expiry() {
+    for wait in [false, true] {
+        check_unread_forwarded_admission(crate::HTTP_FORWARD_OPERATION, wait).await;
+    }
+}
+
+#[tokio::test]
+async fn unread_forwarded_fs_admission_preserves_typed_peer_expiry() {
+    check_unread_forwarded_admission(crate::FS_SESSION_OPERATION, false).await;
+}
+
+async fn check_unread_forwarded_admission(operation: &str, wait: bool) {
     use crate::membership_runtime::PeerInvalidationReason::{MembershipRevoked, TrustExpired};
 
-    for (wait, reason) in [None, Some(TrustExpired), Some(MembershipRevoked)]
-        .into_iter()
-        .flat_map(|reason| [(false, reason), (true, reason)])
-    {
+    for reason in [None, Some(TrustExpired), Some(MembershipRevoked)] {
         let mut fixture = HttpFixture::new(0).await;
         if wait {
             fixture.use_legacy_queue(256 * 1024);
@@ -2017,7 +2025,8 @@ async fn unread_forwarded_http_admission_preserves_typed_peer_expiry() {
             fixture.registrations.push(first);
         }
         let handle = fixture.command_handle().await;
-        let grant = fixture.grant(Utc::now());
+        let mut grant = fixture.grant(Utc::now());
+        grant.permissions.operations = BTreeSet::from([operation.to_owned()]);
         let expires = grant.valid_until;
         let consumer = AuthenticatedConsumer {
             tenant_id: grant.tenant_id,
@@ -2026,21 +2035,35 @@ async fn unread_forwarded_http_admission_preserves_typed_peer_expiry() {
         let admission = super::PeerAdmissionCancellation::from_token(
             tokio_util::sync::CancellationToken::new(),
         );
-        let mut open = Box::pin(handle.open_http_stream(
-            consumer,
-            grant.device_id,
-            grant.service_id,
-            grant,
-            expires,
-            super::HttpRoute::Forwarded(
-                "forwarded-http-before-guard".into(),
-                super::HttpOpening::Ordinary,
-                Some(admission.clone()),
-            ),
-            false,
-        ));
+        let (device, service) = (grant.device_id, grant.service_id);
+        let request_id = "forwarded-before-guard";
+        let peer = Some(admission.clone());
+        let mut open = Box::pin(async {
+            if operation == crate::FS_SESSION_OPERATION {
+                handle
+                    .open_fs_stream(
+                        consumer,
+                        device,
+                        service,
+                        grant,
+                        expires,
+                        Some((request_id.into(), peer)),
+                        "read".into(),
+                    )
+                    .await
+            } else {
+                let route = super::HttpRoute::Forwarded(
+                    request_id.into(),
+                    super::HttpOpening::Ordinary,
+                    peer,
+                );
+                handle
+                    .open_http_stream(consumer, device, service, grant, expires, route, false)
+                    .await
+            }
+        });
         assert!(futures_util::poll!(open.as_mut()).is_pending());
-        let command = fixture.actor.rx.try_recv().expect("forwarded HTTP request");
+        let command = fixture.actor.rx.try_recv().expect("forwarded request");
         fixture.actor.handle(command).await;
         if wait {
             assert!(futures_util::poll!(open.as_mut()).is_pending());
@@ -2056,14 +2079,14 @@ async fn unread_forwarded_http_admission_preserves_typed_peer_expiry() {
             fixture.actor.handle(retry).await;
         }
         let ControlMessage::Open(sent) = fixture.recv_control().await else {
-            panic!("expected one HTTP OPEN");
+            panic!("expected one forwarded OPEN");
         };
         fixture
             .actor
             .inbound_control(
                 fixture.key.clone(),
                 ControlMessage::Opened(Opened::new(
-                    "forwarded-http-opened",
+                    "forwarded-request-opened",
                     sent.message_id,
                     fixture.key.session_id.clone(),
                     EPOCH,
@@ -2085,7 +2108,7 @@ async fn unread_forwarded_http_admission_preserves_typed_peer_expiry() {
             .actor
             .terminal_cleanup_rx
             .try_recv()
-            .expect("reserved HTTP cleanup");
+            .expect("reserved cleanup");
         let expected =
             (reason == Some(TrustExpired)).then_some(StreamTerminalCause::PeerMembershipExpired);
         let edge = if reason.is_some() {
@@ -2103,10 +2126,7 @@ async fn unread_forwarded_http_admission_preserves_typed_peer_expiry() {
             .back()
             .expect("terminal evidence");
         assert_eq!((event.stream_id, event.cause), (sent.stream_id, expected));
-        assert_eq!(
-            event.request_id.as_deref(),
-            Some("forwarded-http-before-guard")
-        );
+        assert_eq!(event.request_id.as_deref(), Some(request_id));
         assert!(fixture.actor.terminal_cleanup_rx.is_empty());
         assert!(
             matches!(fixture.drain_data().as_slice(), [frame] if frame.kind == FrameKind::Reset && frame.stream_id == sent.stream_id)

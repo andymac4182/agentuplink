@@ -343,7 +343,7 @@ pub(in crate::http) async fn at_owner(
             service_id,
             grant,
             access.expires_at,
-            Some(request_id),
+            Some((request_id, context.clone())),
             capability_metadata(capabilities),
         )
         .await
