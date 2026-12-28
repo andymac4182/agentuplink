@@ -79,7 +79,11 @@ accept the setting. Every TERM must end in an orderly exit. Check each
 withdrawal precedes TERM and cannot supply this coverage. On every rolling
 run with users, inspect `user_outcomes_including_drain` for the per-kind
 `all`, `well` and `wrong` counts from steady state through the end of drain.
-Require an empty `seen_twice` map and nonzero service receipts. A dropped socket still fails the strict traffic check.
+In rolling runs, callers finish their last requests before the harness stops
+its in-process exits. Both steps share the original 20-second limit. A timeout,
+failed task or failed relay update fails verification even when all recorded
+requests succeeded. Require an empty `seen_twice` map and nonzero service
+receipts. A dropped socket still fails the strict traffic check.
 Inspect the close code separately, including 1012 between complete frames.
 Never replay ambiguous operations. The rolling example does not sample
 survivor readiness. Use the graceful-departure gate below.

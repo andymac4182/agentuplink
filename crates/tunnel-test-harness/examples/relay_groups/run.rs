@@ -7,7 +7,7 @@ use std::{
 };
 
 use serde_json::json;
-use tokio::{sync::mpsc, time::sleep};
+use tokio::{sync::mpsc, task::JoinHandle, time::sleep};
 use tokio_util::sync::CancellationToken;
 use tunnel_test_harness::{FixturePki, OidcFixture};
 
@@ -492,6 +492,48 @@ fn course(samples: &[Sample], from: u64, to: u64) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// In a rolling trial a stop tells callers to finish their last requests.
+/// The in-process connectors must still be serving those requests, just
+/// like the exits in independent holder processes.
+struct ExitTasks {
+    stop: CancellationToken,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl ExitTasks {
+    fn new(traffic: &CancellationToken, rolling: bool) -> Self {
+        Self {
+            stop: if rolling {
+                CancellationToken::new()
+            } else {
+                traffic.clone()
+            },
+            tasks: Vec::new(),
+        }
+    }
+
+    async fn drain(mut self, mut traffic: Vec<JoinHandle<()>>) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let callers = join_until(deadline, &mut traffic).await;
+        self.stop.cancel();
+        let exits = join_until(deadline, &mut self.tasks).await;
+        callers && exits
+    }
+}
+
+async fn join_until(deadline: tokio::time::Instant, tasks: &mut [JoinHandle<()>]) -> bool {
+    match tokio::time::timeout_at(deadline, futures_util::future::join_all(tasks.iter_mut())).await
+    {
+        Ok(jobs) => jobs.iter().all(Result::is_ok),
+        Err(_) => {
+            for task in tasks {
+                task.abort();
+            }
+            false
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub async fn run() -> Outcome {
     let options = Options::read()?;
@@ -608,6 +650,7 @@ pub async fn run() -> Outcome {
     );
 
     let stop = CancellationToken::new();
+    let mut exit_tasks = ExitTasks::new(&stop, options.stop == "roll");
     let ramp = now();
     let pause = Duration::from_secs_f64(1.0 / options.connect_rate as f64);
     let mut running = Vec::new();
@@ -685,7 +728,9 @@ pub async fn run() -> Outcome {
             break;
         }
         for group in &all_exits {
-            running.push(tokio::spawn(group[n].clone().run(start, stop.clone())));
+            exit_tasks.tasks.push(tokio::spawn(
+                group[n].clone().run(start, exit_tasks.stop.clone()),
+            ));
             sleep(pause).await;
         }
     }
@@ -854,6 +899,7 @@ pub async fn run() -> Outcome {
         None => None,
     };
     let mut marks = Vec::new();
+    let mut failures = Vec::new();
     if options.stop == "script" {
         let watched = script::watch_owners(&groups[0], &all_exits[0], &witness);
         script::play(
@@ -874,7 +920,14 @@ pub async fn run() -> Outcome {
         };
         for relay in 0..options.relays {
             let group = &mut groups[0];
-            marks.push(update(group, relay, &options, &mut front, start).await?);
+            match update(group, relay, &options, &mut front, start).await {
+                Ok(mark) => marks.push(mark),
+                Err(error) => {
+                    // Keep the failure and collect the last in-flight outcomes.
+                    failures.push(error);
+                    break;
+                }
+            }
             sleep(Duration::from_secs(options.between)).await;
         }
     } else if options.stop != "none" {
@@ -956,11 +1009,7 @@ pub async fn run() -> Outcome {
     let last = spread(&groups[0]).await;
     stop.cancel();
     drop(sender);
-    let drained = tokio::time::timeout(
-        Duration::from_secs(20),
-        futures_util::future::join_all(running),
-    )
-    .await;
+    let drained = exit_tasks.drain(running).await;
     let mut samples = Vec::new();
     while let Ok(sample) = receiver.try_recv() {
         samples.push(sample);
@@ -997,9 +1046,8 @@ pub async fn run() -> Outcome {
     while let Ok(one) = other_done.try_recv() {
         done.push(one);
     }
-    let mut failures = Vec::new();
     if options.stop == "roll" {
-        if !drained.is_ok_and(|jobs| jobs.iter().all(Result::is_ok)) {
+        if !drained {
             failures.push("traffic tasks timed out or failed".to_owned());
         }
         // Include late outcomes of calls offered during the run.
@@ -1090,4 +1138,48 @@ pub async fn run() -> Outcome {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn rolling_keeps_exits_serving_through_the_final_traffic_outcome() {
+        let stop = CancellationToken::new();
+        let mut exits = ExitTasks::new(&stop, true);
+        let connector = exits.stop.clone();
+        let check = connector.clone();
+        exits.tasks.push(tokio::spawn(connector.cancelled_owned()));
+        let last = tokio::spawn(async move {
+            sleep(Duration::from_secs(2)).await;
+            assert!(!check.is_cancelled());
+        });
+        stop.cancel();
+        assert!(exits.drain(vec![last]).await);
+        assert!(ExitTasks::new(&stop, false).stop.is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rolling_shares_one_deadline_and_reports_failed_joins() {
+        let stop = CancellationToken::new();
+        let mut exits = ExitTasks::new(&stop, true);
+        let connector = exits.stop.clone();
+        exits.tasks.push(tokio::spawn(async move {
+            connector.cancelled().await;
+            sleep(Duration::from_secs(2)).await;
+        }));
+        let last = tokio::spawn(sleep(Duration::from_secs(19)));
+        stop.cancel();
+        let began = tokio::time::Instant::now();
+        assert!(!exits.drain(vec![last]).await);
+        assert!((Duration::from_secs(20)..Duration::from_secs(21)).contains(&began.elapsed()));
+
+        let failed = tokio::spawn(std::future::pending::<()>());
+        failed.abort();
+        let exits = ExitTasks::new(&stop, true);
+        let check = exits.stop.clone();
+        assert!(!exits.drain(vec![failed]).await);
+        assert!(check.is_cancelled());
+    }
 }
