@@ -102,6 +102,8 @@ pub struct Leases<S, I> {
     wants: Outbox<Want<S, I>>,
     waiters: Arc<Waiters>,
     config: LeaseConfig,
+    #[cfg(test)]
+    pause_before_slot: bool,
 }
 
 impl<S, I> Clone for Leases<S, I> {
@@ -110,6 +112,8 @@ impl<S, I> Clone for Leases<S, I> {
             wants: self.wants.clone(),
             waiters: Arc::clone(&self.waiters),
             config: self.config,
+            #[cfg(test)]
+            pause_before_slot: self.pause_before_slot,
         }
     }
 }
@@ -173,12 +177,15 @@ where
             wants,
             waiters,
             config,
+            #[cfg(test)]
+            pause_before_slot: false,
         };
         (leases, owner)
     }
 
-    /// A connection of one's own, until it is dropped.  First come, first
-    /// served. Both assignment and receipt must precede `deadline`.
+    /// A connection of one's own, until it is dropped. Callers are served
+    /// in the order they register for a publication turn. Both assignment
+    /// and receipt must precede `deadline`.
     pub async fn lease(&self, deadline: Instant) -> Result<Leased<S, I>, Error> {
         struct Waits<'a> {
             waiters: &'a Waiters,
@@ -208,23 +215,18 @@ where
         // still occupies a mailbox slot until the owner collects it. Wait
         // for that space and the connection under the same deadline.
         let wait = async {
-            let mut turn = None;
-            let slot = if self.waiters.turn.available_permits() > 0
-                && let Some(slot) = self.wants.try_reserve()
-            {
-                slot
-            } else {
-                // Only the head waits for space. If two slots reopen at
-                // once, waking both publishers could reverse their order.
-                turn = Some(
-                    self.waiters
-                        .turn
-                        .acquire()
-                        .await
-                        .map_err(|_| no(Kind::Closed))?,
-                );
-                self.wants.reserve().await.ok_or_else(|| no(Kind::Closed))?
-            };
+            // Register even on the last poll of a Tokio turn. Observing a
+            // free permit cannot grant the right to publish: a previous
+            // caller can acquire it before a mailbox slot opens.
+            let turn = tokio::task::unconstrained(self.waiters.turn.acquire())
+                .await
+                .map_err(|_| no(Kind::Closed))?;
+            #[cfg(test)]
+            if self.pause_before_slot {
+                tokio::task::yield_now().await;
+            }
+            // Only the head waits for space, with the usual task budget.
+            let slot = self.wants.reserve().await.ok_or_else(|| no(Kind::Closed))?;
             if deadline <= Instant::now() {
                 return Err(no(Kind::TimedOut));
             }

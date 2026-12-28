@@ -16,6 +16,7 @@ use super::*;
 use crate::{ConnectConfig, Fresh, Login};
 
 mod deadlines;
+mod fifo;
 mod transactions;
 
 struct Local(UnboundedSender<DuplexStream>);

@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T12:21:04+10:00
+Last updated: 2026-12-28T12:27:26+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1877,7 +1877,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | AU-REDIS-DRIVER-10 | [x] Collect a clean lease returned across owner shutdown while another lease remains live. | verified local | codex-kookaburra | [Lease checks](testing.md#redis-lease-lifetime-checks). A late return closed immediately while a second lease still completed a PING. Both return orders preserved full pool capacity and discarded an interrupted connection. | 2026-12-28T11:57:20+10:00 |
 | AU-REDIS-DRIVER-11 | [x] Track leased transaction state across every command and reply. | verified local | codex-kookaburra | [Lifecycle checks](testing.md#redis-lease-lifecycle-correspondence). Ordered reply transitions keep a failed discard and queued unwatch dirty. A confirmed terminal reply permits reuse, including after earlier command errors. | 2026-12-28T12:13:13+10:00 |
 | AU-REDIS-DRIVER-12 | [x] Reject expired lease acquisitions at assignment and receipt. | verified local | codex-kookaburra | [Lifecycle checks](testing.md#redis-lease-lifecycle-correspondence). Carry the deadline through the owner line, expire before assignment and receipt, and wake the blocked owner for expiry or cancellation. Skip expired callers when reporting a dial failure. | 2026-12-28T12:21:04+10:00 |
-| AU-REDIS-DRIVER-13 | [ ] Preserve FIFO when the first blocked acquisition exhausts its cooperative budget. | planned | codex-kookaburra | Reproduce the constrained first poll, then check turn registration, cancellation and shutdown. | — |
+| AU-REDIS-DRIVER-13 | [x] Preserve FIFO when the first blocked acquisition exhausts its cooperative budget. | verified local | codex-kookaburra | [Lifecycle checks](testing.md#redis-lease-lifecycle-correspondence). Use a single FIFO turn through publication. A constrained first poll kept its place on Tokio 1.54.2. Overlapping polls could bypass the turn after observing stale availability. Verified cancellation, expiry and shutdown while the head is paused. | 2026-12-28T12:27:26+10:00 |
 
 On macOS arm64 at `f85eba7e`, Rust 1.100.1 and Node 26.15.1, 14 focused Rust tests and 21 AI SDK tests passed.
 Workspace formatting and strict all-targets Clippy for the eight named crates passed.
@@ -5853,3 +5853,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T12:08:09+10:00 | AU-REDIS-DRIVER-13 | new scope | Rhea found that a cooperative yield could precede turn registration at a full mailbox. Verify first-come service with an exhausted caller budget. |
 | 2026-12-28T12:13:13+10:00 | AU-REDIS-DRIVER-11 | first completion | [Client tree `22a03062784d`](testing.md#redis-lease-lifecycle-correspondence) replaced connection 1 in the reproduced failure and reused clean leases after confirmed terminal replies. Seven focused and 107 selected offline tests passed with formatting, library check and strict client Clippy on macOS 27.0 arm64, Rust 1.100.1. No live or ignored tests. |
 | 2026-12-28T12:21:04+10:00 | AU-REDIS-DRIVER-12 | first completion | [Client tree `24113a176e4a`](testing.md#redis-lease-lifecycle-correspondence) fixed the reproduced equality, late assignment and late receipt failures at `988dcc82`. Thirteen focused checks and 116 selected offline tests passed with formatting, the library check and strict client Clippy on macOS 27.0 arm64, Rust 1.100.1. No live or ignored tests. |
+| 2026-12-28T12:27:26+10:00 | AU-REDIS-DRIVER-13 | first completion | [Client tree `c84599241562`](testing.md#redis-lease-lifecycle-correspondence) corrected reversed publication under overlapping polls at `86ce8c55`. The proposed serial schedule already passed with the pinned dependency. Thirteen focused checks and 121 selected offline tests passed with formatting, the library check and strict client Clippy on macOS 27.0 arm64, Rust 1.100.1. No live or ignored tests. |
