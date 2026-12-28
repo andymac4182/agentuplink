@@ -1113,8 +1113,9 @@ fixture. This reserves the port for the test without opening a listener.
 
 Run from a fresh worktree with the pinned toolchain, cached dependencies,
 a TLS-capable `redis-server` and GNU `timeout`. The first test command runs
-just the two collisions. The last runs the whole client crate including
-the opt-in cases. The temporary directory is private to this run.
+just the two collisions. The `--include-ignored` run covers the whole
+client crate. The final loop repeats both collisions and the refusal
+check. The temporary directory is private to this run.
 
 ```sh
 (
@@ -1132,9 +1133,22 @@ timeout -k 5s 120s cargo clippy --locked -j 1 -p redis-transport --all-targets -
 timeout -k 5s 120s cargo test --locked -j 1 -p redis-transport
 timeout -k 5s 120s cargo test --locked -j 1 -p redis-transport -- --include-ignored --test-threads=1
 test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
+for trial in 1 2 3; do
+  timeout -k 5s 60s cargo test --locked -j 1 -p redis-transport --test real -- --ignored --test-threads=1 occupied_ a_user_a_password_and_a_run_are_checked
+  test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
+done
 cargo clean --locked
 )
 ```
+
+On macOS 27.0 arm64 with Rust 1.100.1 and Redis 8.10.3, `ad476e40`
+passed both formatting checks and strict all-target client Clippy. The
+default run passed 68 tests with eight ignored. All 76 passed with the
+Redis cases enabled, including all six original tests. The two collisions
+and the connection refusal also passed three more times, with no fixture
+directories left after each run. This covers local startup and normal
+teardown. Workspace builds, hosted CI and forced termination remain
+outside this check.
 
 ## Frame parsing and transport conformance
 
