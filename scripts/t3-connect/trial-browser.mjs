@@ -148,7 +148,7 @@ async function configure(page, { image, clientId, privateKey }) {
   }
 }
 
-async function startAndOpen(page, relay, { connector, counters, relayStarted, options, saved }) {
+export async function startAndOpen(page, relay, { connector, counters, relayStarted, options, saved, clock }) {
   step(5, "start synthetic machine");
   const dialog = page.getByRole("dialog");
   await button(page, "New machine").click();
@@ -161,7 +161,7 @@ async function startAndOpen(page, relay, { connector, counters, relayStarted, op
   const actions = button(page, "Actions for example/app");
   const controls = actions.locator("..");
   const trace = await observeOpen(page, relay, {
-    connector, account: saved.account.subject, counters: options.waitForReady ? counters : undefined,
+    connector, account: saved.account.subject, counters: options.waitForReady ? counters : undefined, clock,
   });
   const relayAgeMs = Math.floor(performance.now() - relayStarted);
   let evidence;

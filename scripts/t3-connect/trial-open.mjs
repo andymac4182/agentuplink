@@ -262,11 +262,15 @@ function bootstrapReport(requests, started, replies, socket) {
   const tickets = stage("ticket");
   const [token] = tokens;
   const [ticket] = tickets;
+  const tokenRetries = Math.max(0, tokens.length - 1);
+  const ticketRetries = Math.max(0, tickets.length - 1);
   return {
-    token: summarize(tokens), ticket: summarize(tickets), other: summarize(stage("other")),
-    retries: Math.max(0, tokens.length - 1) + Math.max(0, tickets.length - 1),
+    token: { ...summarize(tokens), retries: tokenRetries },
+    ticket: { ...summarize(tickets), retries: ticketRetries },
+    other: summarize(stage("other")), retries: tokenRetries + ticketRetries,
     ordered: Boolean(replies.length === 1 && tokens.length === 1 && tickets.length === 1
       && completedHttp(token.result) && completedHttp(ticket.result)
+      && token.result.status === 200 && ticket.result.status === 200
       && replies[0].answered <= token.sent && token.sent <= token.answered
       && token.answered <= ticket.sent && ticket.sent <= ticket.answered && ticket.answered <= socket.at),
   };

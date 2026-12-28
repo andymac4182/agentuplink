@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { setImmediate as drain } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 
-import { verifyFirst, verifyOpen, verifyStartup } from "./trial-browser.mjs";
+import { startAndOpen, verifyFirst, verifyOpen, verifyStartup } from "./trial-browser.mjs";
 import { connectorGate } from "./trial-gate.mjs";
 import { observeOpen, watchOpen } from "./trial-open.mjs";
 
@@ -107,7 +107,9 @@ test("the real click handler ignores untrusted and other-row events and catches 
 
 // The observer receives events as Playwright would deliver them. Advance
 // an explicit clock without sleeping and resolve HTTP bodies independently.
-async function fixture({ marks = click, timeoutMs = 50, ui = {}, hold, ready = hold === "positive", routeFirst = false } = {}) {
+async function fixture({
+  marks = click, timeoutMs = 50, ui = {}, hold, ready = hold === "positive", routeFirst = false, drive = false,
+} = {}) {
   const page = new EventEmitter();
   let time = 100;
   let disposed = false;
@@ -146,7 +148,9 @@ async function fixture({ marks = click, timeoutMs = 50, ui = {}, hold, ready = h
     }) + "\n";
   }
   const connector = hold && connectorGate({ waitForReady: ready, counters, clock });
-  const trace = await observeOpen(page, relay, { clock, timeoutMs, connector, account, counters: ready ? counters : undefined });
+  const trace = drive ? undefined : await observeOpen(page, relay, {
+    clock, timeoutMs, connector, account, counters: ready ? counters : undefined,
+  });
   function block(at) {
     time = at;
     const stream = new EventEmitter();
@@ -219,19 +223,22 @@ async function fixture({ marks = click, timeoutMs = 50, ui = {}, hold, ready = h
     page.emit("websocket", ws);
     return ws;
   }
-  async function stop() {
-    time = 300;
-    await drain();
-    const result = await trace.stop();
+  function check(result) {
     connector?.close();
     assert.ok(disposed && !route);
     for (const target of [page, ...sockets]) assert.deepEqual(target.eventNames(), []);
     assert.doesNotMatch(JSON.stringify(result), /private|home\.t3-connect|github\.com|example\/app|[a-f0-9]{32}/u);
     return result;
   }
+  async function stop() {
+    time = 300;
+    await drain();
+    return check(await trace.stop());
+  }
   return {
-    first: trace.firstAnswer, list, select, post, status, http, ticket, socket, stop, at: (at) => { time = at; },
+    first: trace?.firstAnswer, list, select, post, status, http, ticket, socket, stop, at: (at) => { time = at; },
     block, release, connector, record, log, parents, onStop: (callback) => { closing = callback; },
+    page, counters, clock, check,
   };
 }
 
@@ -869,6 +876,8 @@ for (const [name, exchange] of [
   ["a ticket GET", (trial) => { trial.http(170); trial.ticket(173, 200, { method: "GET" }); }],
   ["a token alone", (trial) => trial.http(170)],
   ["a ticket alone", (trial) => trial.ticket(170)],
+  ["an empty token response", (trial) => { trial.http(170, 204); trial.ticket(173); }],
+  ["an empty ticket response", (trial) => { trial.http(170); trial.ticket(173, 204); }],
   ["a ticket before the token", (trial) => { trial.ticket(170); trial.http(173); }],
   ["an unfinished token", (trial) => { trial.http(170, 200, { end: 4 }); trial.ticket(173); }],
   ["a ticket finishing after the socket", (trial) => { trial.http(170); trial.ticket(173, 200, { end: 10 }); }],
@@ -892,6 +901,7 @@ for (const stage of ["token", "ticket"]) {
         trial.ticket(175);
       } });
       assert.deepEqual(report.bootstrap[stage].results.map((entry) => entry.status), [code, 200]);
+      assert.equal(report.bootstrap[stage].retries, 1);
       assert.deepEqual([report.retries, report.connectRetries, report.bootstrap.retries], [1, 0, 1]);
       assert.throws(() => verifyStartup(report, {}), /first selected device HTTP|token exchange/u);
     });
@@ -1201,3 +1211,91 @@ test("the final snapshot cannot attest a future Connected", bounded, async () =>
   assert.equal(report.uiOrdered, false);
   assert.throws(() => verifyStartup(report, {}), /out of order/u);
 });
+
+// Exercise the actual step 5/6 driver against the same event fixture.
+// A resolved locator alone cannot pass the trial. Its log is the evidence
+// retained by the operator even on a rejected negative control.
+for (const mode of ["positive", "negative", "early Connected", "ticket retry", "failed second socket", "reversed mints"]) {
+  test("the in-memory startAndOpen driver reports " + mode, bounded, async (t) => {
+    const negative = mode === "negative";
+    const marks = { ...click, connectingAt: 132 };
+    const ui = negative ? { firstUi: "endpoint_error", flashedAt: 158 } : {};
+    const trial = await fixture({ drive: true, hold: negative ? "negative" : "positive", marks, ui });
+    const { page, connector, counters, clock } = trial;
+    const log = t.mock.method(console, "log", () => {});
+    const options = { hold: true, waitForReady: !negative };
+    const saved = { account: { subject: account } };
+    let block;
+    let release;
+    const open = () => {
+      trial.list(135, "/v1/environments", { environments: [link] });
+      block = trial.block(136);
+      if (negative) {
+        trial.post(140, answer(502, down), running.environmentId, 140, 10);
+        trial.at(160);
+        return;
+      }
+      const pending = Promise.withResolvers();
+      trial.post(140, pending.promise);
+      release = drain().then(async () => {
+        trial.at(145);
+        if (mode === "early Connected") marks.connectedAt = 143;
+        trial.record("down");
+        const released = await connector.logChanged();
+        if (released) {
+          const stages = mode === "reversed mints" ? ["verified", "prepared"] : ["prepared", "verified"];
+          for (const event of stages) trial.record(event);
+        }
+        trial.at(155);
+        pending.resolve(released ? answer(200, success) : answer(502, down));
+        return released;
+      });
+    };
+    const connected = async () => {
+      if (negative) trial.post(165, answer(200, success), running.environmentId, 165, 5);
+      if (mode !== "early Connected") {
+        trial.http(180);
+        if (mode === "ticket retry") trial.ticket(183, 502);
+        trial.ticket(185);
+        trial.socket(200).emit("framereceived", "private-frame");
+        if (mode === "failed second socket") trial.socket(210).emit("socketerror", "private-error");
+      }
+      trial.at(300);
+      await drain();
+    };
+    const controls = {
+      getByRole(_role, { name }) { assert.equal(name, "Open"); return { click: open }; },
+      getByText(name) { assert.equal(name, "Connected"); return { waitFor: connected }; },
+    };
+    const actions = { locator: () => controls };
+    const dialog = {
+      getByLabel: () => ({ fill: async () => {} }),
+      locator: () => ({ innerText: async () => "before", filter: () => ({ waitFor: async () => {} }) }),
+      getByRole: (_role, { name }) => ({ click() {
+        if (name !== "Start machine") return;
+        trial.list(110, "/v1/machines", machine, "POST");
+        trial.list(120, "/v1/machines/changes?everyone=1", { machines: [{ ...running, user: account }] });
+      } }),
+    };
+    page.getByRole = (role, { name } = {}) => {
+      if (role === "dialog") return dialog;
+      return name === "Actions for example/app" ? actions : { click: async () => {} };
+    };
+    const run = startAndOpen(page, relay, { connector, counters, clock, saved, options, relayStarted: performance.now() });
+    if (mode === "positive") assert.equal(await run, actions);
+    else await assert.rejects(run, /first connect|token exchange|WebSocket|mint/u);
+    if (!negative) assert.equal(await release, mode !== "early Connected");
+    const reports = log.mock.calls.map(({ arguments: args }) => args);
+    assert.doesNotMatch(JSON.stringify(reports), /private|home\.t3-connect|github\.com|example\/app|[a-f0-9]{32}/u);
+    assert.equal(reports.at(-1)[0], "step 6");
+    const report = trial.check(JSON.parse(reports.at(-1)[1]));
+    assert.equal(await block.waiting, mode !== "early Connected");
+    assert.equal(trial.parents.length, negative ? 0 : 1);
+    assert.equal(report.connector.cause, negative ? "typed_502" : mode === "early Connected" ? null : "offline_probe");
+    assert.equal(report.recovered, negative);
+    assert.equal(report.symptomObserved, negative);
+    if (mode === "ticket retry") assert.deepEqual([report.connectRetries, report.bootstrap.retries], [0, 1]);
+    if (mode === "failed second socket") assert.equal(report.socketResults[1].failed, true);
+    if (mode === "reversed mints") assert.equal(report.machine.ordered, false);
+  });
+}
