@@ -13,7 +13,7 @@ use tunnel_test_harness::{FixturePki, OidcFixture};
 
 use super::{
     exits::{self, Exit, Placement, Targets},
-    group::{Group, Shared, metrics, private_directory, value},
+    group::{BootstrapReport, Group, Shared, metrics, private_directory, value},
     hold::{Holder, Plan},
     load::{self, Caller, Sample},
     machines,
@@ -398,7 +398,18 @@ struct Mark {
     signaled: u64,
     ended: u64,
     ready: u64,
-    retries: usize,
+    missing_digest_passes: Option<u32>,
+}
+
+fn restart_failure(relay: usize, cause: &'static str, report: BootstrapReport) -> String {
+    say(
+        "restart_failure",
+        json!({
+            "relay": relay, "cause": cause, "count": 1,
+            "missing_digest_passes": report.missing_digest_passes,
+        }),
+    );
+    format!("relay {relay} failed replacement ({cause})")
 }
 
 /// As a deploy does it: out of the load balancer, asked to stop, started from
@@ -419,44 +430,38 @@ async fn update(
     let limit = now() + 90_000;
     while group.is_running(relay) {
         if now() > limit {
-            return Err(format!(
-                "relay {relay} did not end:\n{}",
-                group.log_of(relay)
-            ));
+            return Err(format!("relay {relay} did not end"));
         }
         sleep(Duration::from_millis(50)).await;
     }
     let status = group.relay_exit(relay)?;
     if !status.success() {
-        return Err(format!(
-            "relay {relay} failed orderly shutdown ({status}):\n{}",
-            group.log_of(relay)
-        ));
+        return Err(format!("relay {relay} failed orderly shutdown ({status})"));
     }
-    let mut retries = 0;
     let ended = now();
     group.relays[relay].binaries.clone_from(&options.binaries);
-    group.start_relay(relay)?;
+    group
+        .start_relay(relay)
+        .map_err(|cause| restart_failure(relay, cause, BootstrapReport::default()))?;
     let limit = now() + options.ready_seconds * 1_000;
     loop {
         let answer = metrics(&group.relays[relay]).await;
-        if answer.is_some_and(|it| value(&it, "tunnel_relay_ready") >= 1.0) {
-            break;
+        // A replacement must do its own bounded reconciliation. No exited
+        // child, even one reporting a membership failure, gets another try.
+        if !group.is_running(relay) {
+            group.relay_exit(relay)?;
+            let report = group.bootstrap_report(relay);
+            return Err(restart_failure(relay, report.exit_cause(), report));
         }
         if now() > limit {
-            return Err(format!(
-                "relay {relay} is not ready:\n{}",
-                group.log_of(relay)
+            return Err(restart_failure(
+                relay,
+                "ready_timeout",
+                group.bootstrap_report(relay),
             ));
         }
-        if !group.is_running(relay) {
-            let status = group.relay_exit(relay)?;
-            retries += 1;
-            say(
-                "restart_retry",
-                json!({"relay": relay, "retry": retries, "exit": status.to_string()}),
-            );
-            group.start_relay(relay)?;
+        if answer.is_some_and(|it| value(&it, "tunnel_relay_ready") >= 1.0) {
+            break;
         }
         sleep(Duration::from_millis(100)).await;
     }
@@ -468,7 +473,7 @@ async fn update(
         signaled,
         ended,
         ready,
-        retries,
+        missing_digest_passes: group.bootstrap_report(relay).missing_digest_passes,
     })
 }
 
@@ -555,9 +560,14 @@ pub async fn run() -> Outcome {
     }
     for group in &mut groups {
         for relay in 0..options.relays {
+            // Provision once. All subsequent launches must open this fence.
+            group
+                .run_relay(relay, &["initialize"])
+                .map_err(|_| format!("relay {relay} initialization failed"))?;
             group.start_relay(relay)?;
         }
     }
+    let mut initial_failures = BTreeMap::<&'static str, usize>::new();
     let began = now();
     let limit = began + options.ready_seconds * 1_000;
     let ready = loop {
@@ -570,7 +580,20 @@ pub async fn run() -> Outcome {
         for group in &mut groups {
             for relay in 0..options.relays {
                 if !group.is_running(relay) {
-                    group.wait_relay(relay);
+                    let status = group.relay_exit(relay)?;
+                    if options.stop == "roll" {
+                        let report = group.bootstrap_report(relay);
+                        let cause = report.exit_cause();
+                        let count = initial_failures.entry(cause).or_default();
+                        *count += 1;
+                        if !report.retry_before_first_publication(status.code()) {
+                            say(
+                                "initial_failure",
+                                json!({"group": group.index, "relay": relay, "cause": cause, "count": *count}),
+                            );
+                            return Err(format!("relay {relay} failed initial start ({cause})"));
+                        }
+                    }
                     group.start_relay(relay)?;
                 }
             }
@@ -580,10 +603,14 @@ pub async fn run() -> Outcome {
     say(
         "relays",
         json!({"groups": options.groups, "relays_each": options.relays, "ready": ready,
+            "initial_bootstrap_failures": initial_failures,
             "after_seconds": (now() - began) as f64 / 1_000.0,
             "memory_mib_redis_authority_relays": groups.iter().map(Group::memory).collect::<Vec<_>>()}),
     );
     if ready.iter().any(|it| *it < options.relays) {
+        if options.stop == "roll" {
+            return Err("initial relay readiness timed out".to_owned());
+        }
         let group = &groups[0];
         say("spread", spread(group).await);
         return Err(format!(
@@ -1090,7 +1117,8 @@ pub async fn run() -> Outcome {
                 "updated",
                 json!({"relay": mark.relay, "ms_to_end": mark.ended - mark.out,
                     "ms_to_ready": mark.ready - mark.ended,
-                    "restart_retries": mark.retries,
+                    "restart_retries": 0,
+                    "missing_digest_passes": mark.missing_digest_passes,
                     "term_at_ms": mark.signaled,
                     "ms_from_term_to_ready": mark.ready - mark.signaled,
                     "first_group_calls_offered_until_ready": calls,

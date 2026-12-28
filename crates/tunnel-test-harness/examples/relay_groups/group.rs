@@ -47,6 +47,94 @@ pub struct Relay {
     /// Where its program is.
     pub binaries: PathBuf,
     process: Option<Child>,
+    log_start: u64,
+}
+
+/// Evidence from this launch only. A program without a startup summary has
+/// no measured count, even if its final readiness diagnostic is known.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BootstrapReport {
+    pub missing_digest_passes: Option<u32>,
+    pub reason: Option<&'static str>,
+    clean_initial_refusal: bool,
+}
+
+impl BootstrapReport {
+    fn read(path: &Path, offset: u64) -> std::io::Result<Self> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let mut file = fs::File::open(path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = Vec::new();
+        file.take(64 * 1024).read_to_end(&mut bytes)?;
+        let mut report = Self::default();
+        for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+            let Some(line) = line
+                .strip_suffix(b"\n")
+                .and_then(|line| std::str::from_utf8(line).ok())
+            else {
+                continue;
+            };
+            report.clean_initial_refusal = line
+                == "tunnel-relay: cluster membership bootstrap did not reach ready: readiness=unready reason=missing_local_membership category=membership";
+            // The first program may predate the opt-in summary. Its existing
+            // fixed refusal still identifies an absent initial publication.
+            let (passes, reason) = if let Some((passes, reason)) = line
+                .strip_prefix("tunnel-relay membership bootstrap: missing_digest_passes=")
+                .and_then(|rest| rest.split_once(" reason="))
+            {
+                let Ok(passes) = passes.parse::<u32>() else { continue };
+                (Some(passes), reason)
+            } else if let Some((reason, _)) = line
+                .strip_prefix("tunnel-relay: cluster membership bootstrap did not reach ready: readiness=unready reason=")
+                .and_then(|rest| rest.split_once(" category="))
+            {
+                (None, reason)
+            } else {
+                continue;
+            };
+            // A trailing generic refusal cannot overwrite a typed result.
+            if passes.is_none() && report.missing_digest_passes.is_some() {
+                continue;
+            }
+            if let Some(code) = tunnel_relay::MembershipReadiness::CODES
+                .into_iter()
+                .chain([
+                    "missing_digest_timeout",
+                    "equal_version_conflict",
+                    "version_rollback",
+                    "checkpoint_conflict",
+                    "invalid_signature",
+                    "invalid_envelope",
+                ])
+                .find(|code| *code == reason)
+            {
+                report.reason = Some(code);
+                report.missing_digest_passes = passes;
+            }
+        }
+        Ok(report)
+    }
+
+    pub fn retry_before_first_publication(self, code: Option<i32>) -> bool {
+        self.clean_initial_refusal
+            && self.reason == Some("missing_local_membership")
+            && code == Some(1)
+    }
+
+    pub fn exit_cause(self) -> &'static str {
+        self.reason
+            .filter(|reason| *reason != "ready")
+            .unwrap_or("unexpected_exit")
+    }
+}
+
+fn require_fence(state: &Path) -> Result<(), &'static str> {
+    match fs::symlink_metadata(state) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err("missing_fence"),
+        _ => Err("invalid_fence"),
+    }
 }
 
 pub struct Group {
@@ -290,6 +378,7 @@ impl Group {
                 binaries: options.first_binaries.clone(),
                 config: self.directory.join(format!("{name}.toml")),
                 process: None,
+                log_start: 0,
                 name,
             };
             let config = format!(
@@ -579,16 +668,18 @@ allowed_ports = [{ports}]
         )
     }
 
-    pub fn start_relay(&mut self, index: usize) -> Outcome {
+    pub fn start_relay(&mut self, index: usize) -> Result<(), &'static str> {
         let relay = &mut self.relays[index];
         let binary = relay.binaries.join("tunnel-relay");
         let state = self
             .directory
             .join(format!("state/{}-versions.json", relay.name));
-        if !state.exists() {
-            command(&binary, &["initialize", "--config", text(&relay.config)])?;
-        }
+        // Even a retry of the first launch must open the original fence.
+        // The relay itself validates the file again when it opens the store.
+        require_fence(&state)?;
         let output = self.directory.join(format!("{}.log", relay.name));
+        let stdout = log(&output).map_err(|_| "log_unavailable")?;
+        relay.log_start = fs::metadata(&output).map_err(|_| "log_unavailable")?.len();
         relay.process = Some(
             Command::new(&binary)
                 .args(["serve", "--config", text(&relay.config)])
@@ -596,12 +687,18 @@ allowed_ports = [{ports}]
                     "RUST_LOG",
                     std::env::var("RELAY_LOG").unwrap_or_else(|_| "warn".to_owned()),
                 )
-                .stdout(log(&output)?)
-                .stderr(log(&output)?)
+                .stdout(stdout)
+                .stderr(log(&output).map_err(|_| "log_unavailable")?)
                 .spawn()
-                .map_err(|error| error.to_string())?,
+                .map_err(|_| "spawn_failed")?,
         );
         Ok(())
+    }
+
+    pub fn bootstrap_report(&self, index: usize) -> BootstrapReport {
+        let relay = &self.relays[index];
+        let path = self.directory.join(format!("{}.log", relay.name));
+        BootstrapReport::read(&path, relay.log_start).unwrap_or_default()
     }
 
     /// `SIGTERM`, or `SIGKILL` when `hard`.  Does not wait.
@@ -814,4 +911,73 @@ fn cpu_seconds(process: u32) -> f64 {
     let fields: Vec<_> = stat.rsplit(") ").next().unwrap_or("").split(' ').collect();
     let ticks = |index: usize| fields.get(index).and_then(|it| it.parse::<f64>().ok());
     (ticks(11).unwrap_or(0.0) + ticks(12).unwrap_or(0.0)) / 100.0
+}
+
+#[cfg(test)]
+mod bootstrap_tests {
+    use super::*;
+
+    #[test]
+    fn established_fences_are_never_reprovisioned() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("versions");
+        fs::write(&state, b"established").unwrap();
+        assert_eq!(require_fence(&state), Ok(()));
+        fs::remove_file(&state).unwrap();
+        assert_eq!(require_fence(&state), Err("missing_fence"));
+        assert!(!state.exists());
+        let other = directory.path().join("other");
+        fs::write(&other, b"unrelated").unwrap();
+        std::os::unix::fs::symlink(&other, &state).unwrap();
+        assert_eq!(require_fence(&state), Err("invalid_fence"));
+        assert_eq!(fs::read(other).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn bootstrap_counts_only_complete_known_diagnostics_from_this_child() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("relay.log");
+        let first = "tunnel-relay: cluster membership bootstrap did not reach ready: readiness=unready reason=missing_local_membership category=membership\n";
+        let offset = first.len() as u64;
+        fs::write(&log, first).unwrap();
+        let initial = BootstrapReport::read(&log, 0).unwrap();
+        assert_eq!(initial.exit_cause(), "missing_local_membership");
+        assert_eq!(initial.missing_digest_passes, None);
+        assert!(initial.retry_before_first_publication(Some(1)));
+        assert!(!initial.retry_before_first_publication(None));
+        assert!(!initial.retry_before_first_publication(Some(0)));
+        let read = |next: &str| {
+            fs::write(&log, format!("{first}{next}")).unwrap();
+            BootstrapReport::read(&log, offset).unwrap()
+        };
+        let cleanup = read(&format!(
+            "{}; cleanup=membership_shutdown_failed reason=join\n",
+            first.trim_end()
+        ));
+        assert!(!cleanup.retry_before_first_publication(Some(1)));
+        let prefix = "tunnel-relay membership bootstrap: missing_digest_passes=";
+        for ignored in [
+            String::new(),
+            format!("{prefix}1 reason=private-value\n"),
+            format!("{prefix}2 reason=ready"),
+            format!("{prefix}invalid reason=ready\n"),
+            format!("payload {prefix}1 reason=ready\n"),
+        ] {
+            assert_eq!(read(&ignored), BootstrapReport::default());
+        }
+        let ready = read(&format!("{prefix}7 reason=ready\n"));
+        assert_eq!(ready.missing_digest_passes, Some(7));
+        // An exit after a successful membership pass is still a failure.
+        assert_eq!(ready.exit_cause(), "unexpected_exit");
+        let failed = read(&format!(
+            "{prefix}2 reason=catalog_unavailable\ntunnel-relay: cluster membership bootstrap did not reach ready: readiness=unready reason=catalog_unavailable category=catalog\n"
+        ));
+        assert_eq!(failed.exit_cause(), "catalog_unavailable");
+        assert_eq!(failed.missing_digest_passes, Some(2));
+        let conflict = read(&format!(
+            "{prefix}1 reason=equal_version_conflict\ntunnel-relay: cluster membership bootstrap did not reach ready: readiness=unready reason=membership_rejected category=membership\n"
+        ));
+        assert_eq!(conflict.exit_cause(), "equal_version_conflict");
+        assert!(!conflict.retry_before_first_publication(Some(1)));
+    }
 }

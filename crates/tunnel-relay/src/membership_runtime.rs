@@ -1407,6 +1407,9 @@ struct RuntimeState {
 
 /// A cancellable, joined membership reconciliation task.
 pub struct MembershipRuntimeHandle {
+    /// Completed startup passes refused solely for a version without a digest.
+    pub(crate) missing_digest_passes: u32,
+    pub(crate) bootstrap_failure: Option<&'static str>,
     cancellation: CancellationToken,
     task: JoinHandle<Result<(), MembershipRuntimeError>>,
 }
@@ -2100,7 +2103,54 @@ impl MembershipRuntime {
         self.reconcile_once().await
     }
 
+    // One default publication interval plus one reconcile interval. A mixed
+    // publication must keep the same verifier, including every verified advance
+    // from an unready pass. No supervisor or admission runs during this wait.
+    async fn bootstrap_for_start(
+        &self,
+    ) -> (Result<MembershipSnapshot, MembershipRuntimeError>, u32) {
+        let mut result = self.bootstrap().await;
+        let mut missing_digest_passes = 0;
+        if crate::relay_beacon::ROLLING_UPDATE {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+            while let Err(MembershipRuntimeError::Membership(error)) = &result
+                && self.shared.cold_conflict(&self.published().verifier, error)
+            {
+                missing_digest_passes += 1;
+                let next = tokio::time::Instant::now() + Duration::from_secs(2);
+                if next >= deadline {
+                    break;
+                }
+                tokio::time::sleep_until(next).await;
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                let pass = self.bootstrap();
+                tokio::pin!(pass);
+                match tokio::time::timeout_at(deadline, &mut pass).await {
+                    Ok(outcome) if tokio::time::Instant::now() < deadline => result = outcome,
+                    late => {
+                        // The owner may already be joining a durable write.
+                        // Withdraw readiness and join that pass before returning.
+                        self.shared.cancellation.cancel();
+                        let _ = self.request(|reply| Command::Cancel { reply }).await;
+                        if late.is_err() {
+                            let _ = pass.await;
+                        }
+                        return (
+                            Err(MembershipRuntimeError::Cancelled),
+                            missing_digest_passes,
+                        );
+                    }
+                }
+            }
+        }
+        (result, missing_digest_passes)
+    }
+
     /// Start the bounded five-second-or-faster reconciliation supervisor.
+    /// Rolling builds first allow up to 25 seconds for a publication to
+    /// supersede a restored record fence with no digest (M7-C261).
     /// Initial authority/catalog failure leaves the runtime unready but does
     /// not detach the supervisor; it will retry on the configured interval.
     pub async fn start(
@@ -2113,16 +2163,54 @@ impl MembershipRuntime {
         // then refuses to start reports only the readiness code.  Name the
         // typed cause once, as a reconcile does (M7-C83, E1-10): it carries
         // signed-membership evidence only.
-        if let Err(error) = self.bootstrap().await {
-            tracing::warn!(
-                ?error,
-                "membership bootstrap failed; the relay is unready until a later pass succeeds"
-            );
+        let (result, missing_digest_passes) = self.bootstrap_for_start().await;
+        let mut bootstrap_failure = None;
+        if let Err(error) = result {
+            if crate::relay_beacon::ROLLING_UPDATE {
+                // Never print the envelope, endpoint or local credentials.
+                let cause = match &error {
+                    MembershipRuntimeError::Membership(error)
+                        if self.shared.cold_conflict(&self.published().verifier, error) =>
+                    {
+                        "missing_digest_timeout"
+                    }
+                    MembershipRuntimeError::Membership(MembershipError::EqualVersionConflict {
+                        ..
+                    }) => "equal_version_conflict",
+                    MembershipRuntimeError::Membership(MembershipError::VersionRollback {
+                        ..
+                    }) => "version_rollback",
+                    MembershipRuntimeError::Membership(
+                        MembershipError::CheckpointEqualVersionConflict { .. }
+                        | MembershipError::CheckpointVersionRollback { .. },
+                    ) => "checkpoint_conflict",
+                    MembershipRuntimeError::Membership(
+                        MembershipError::SignatureInvalid
+                        | MembershipError::InvalidSignatureEncoding,
+                    ) => "invalid_signature",
+                    MembershipRuntimeError::Source(
+                        MembershipSourceError::InvalidRecordEnvelope,
+                    ) => "invalid_envelope",
+                    _ => self.readiness().code(),
+                };
+                bootstrap_failure = Some(cause);
+                tracing::warn!(cause, missing_digest_passes, "membership bootstrap failed");
+            } else {
+                tracing::warn!(
+                    ?error,
+                    "membership bootstrap failed; the relay is unready until a later pass succeeds"
+                );
+            }
         }
         let runtime = Arc::clone(self);
         let cancellation = self.shared.cancellation.clone();
         let task = tokio::spawn(async move { runtime.run_loop().await });
-        Ok(MembershipRuntimeHandle { cancellation, task })
+        Ok(MembershipRuntimeHandle {
+            cancellation,
+            task,
+            missing_digest_passes,
+            bootstrap_failure,
+        })
     }
 
     /// Run the supervisor until the runtime cancellation token is set.
@@ -2676,6 +2764,24 @@ impl Shared {
         PassOutput { conclusion, notes }
     }
 
+    // EqualVersionConflict also covers a different record at a *known*
+    // version. Only an exact restored fence with neither bytes nor a matching
+    // digest can wait, and only before this runtime has ever been ready.
+    fn cold_conflict(&self, verifier: &MembershipVerifier, error: &MembershipError) -> bool {
+        let MembershipError::EqualVersionConflict { node_id, version } = error else {
+            return false;
+        };
+        crate::relay_beacon::ROLLING_UPDATE
+            && self.published.borrow().generation == 0
+            && self
+                .persisted_at_start
+                .as_ref()
+                .and_then(|state| state.node_versions.get(node_id))
+                == Some(version)
+            && verifier.retained_membership(node_id).is_none()
+            && !verifier.record_digests().records.contains_key(node_id)
+    }
+
     async fn conclude(
         &self,
         fetched: FetchedCheckpoint,
@@ -2714,13 +2820,13 @@ impl Shared {
         let records_received_wall = Utc::now();
         let records_received_mono = Instant::now();
         let checkpoint_minimums = &checkpoint.checkpoint().minimum_versions;
-        let freshness_floor = records_received_wall
-            - chrono::Duration::from_std(self.config.max_clock_skew)
-                .unwrap_or(chrono::Duration::zero());
+        let skew = chrono::Duration::from_std(self.config.max_clock_skew)
+            .unwrap_or(chrono::Duration::zero());
+        let freshness_floor = records_received_wall - skew;
         // Whether any record for a node the checkpoint names, at or above its
         // minimum, is still inside its signed lifetime (M7-C186). Computed
         // over every record, before and independently of verification (which
-        // stops at the first failure), from each record's *claimed* node,
+        // can stop at the first failure), from each record's *claimed* node,
         // version and expiry: it only decides whether this pass counts
         // toward a surrender, never what is trusted.
         let fresh_named_record = records.iter().any(|catalog_record| {
@@ -2734,7 +2840,9 @@ impl Shared {
                     && signed.expires_at >= freshness_floor
             })
         });
+        let mut cold_peer = None;
         let record_result = (|| {
+            let mut cold_local = None;
             if records.len() > MAX_MEMBERSHIP_RECORDS {
                 return Err(MembershipRuntimeError::Source(
                     MembershipSourceError::TooManyRecords,
@@ -2814,9 +2922,47 @@ impl Shared {
                 {
                     continue;
                 }
-                candidate_verifier
+                if let Err(error) = candidate_verifier
                     .verify_membership(&catalog_record.bytes, records_received_wall)
-                    .map_err(MembershipRuntimeError::Membership)?;
+                {
+                    if !self.cold_conflict(&candidate_verifier, &error) {
+                        return Err(MembershipRuntimeError::Membership(error));
+                    }
+                    // Keep checking the entire publication. A later bad record
+                    // must fail immediately, and a later advance must be fenced
+                    // even while an earlier record remains cold.
+                    if signed.node_id == self.config.node_id {
+                        // A signature alone cannot approve a key. It can rule
+                        // out waiting when this identity cannot serve anyway.
+                        let serving = self.local_serving_spki();
+                        let Some(key) = signed.keys.iter().find(|key| {
+                            Some(key.spki_sha256.as_str()) == serving.as_deref()
+                                && !key.revoked
+                                && key.not_before <= records_received_wall + skew
+                        }) else {
+                            return Err(MembershipRuntimeError::PeerRejected);
+                        };
+                        let expires = signed
+                            .expires_at
+                            .min(key.expires_at)
+                            .min(checkpoint.checkpoint().expires_at);
+                        if expires <= records_received_wall
+                            || monotonic_deadline(
+                                request_started_wall,
+                                request_started_mono,
+                                expires,
+                            ) <= records_received_mono
+                        {
+                            return Err(MembershipRuntimeError::CheckpointExpired);
+                        }
+                        cold_local = Some(error);
+                    } else {
+                        cold_peer.get_or_insert(error);
+                    }
+                }
+            }
+            if let Some(error) = cold_local {
+                return Err(MembershipRuntimeError::Membership(error));
             }
             Ok::<_, MembershipRuntimeError>(())
         })();
@@ -2835,12 +2981,17 @@ impl Shared {
             // Persist partially accepted record fences before installing the
             // failed candidate as unready. This also covers a valid
             // checkpoint followed by malformed catalog input.
+            let reason = if matches!(error, MembershipRuntimeError::PeerRejected) {
+                MembershipUnreadyReason::MissingLocalKey
+            } else {
+                MembershipUnreadyReason::MembershipRejected
+            };
             let version_state = candidate_verifier.version_state();
             self.persist_if_changed(notes, version_state).await?;
             return Ok(PassConclusion::Unready(
                 Box::new(UnreadyInstall {
                     verifier: candidate_verifier,
-                    reason: MembershipUnreadyReason::MembershipRejected,
+                    reason,
                     checkpoint: verified_checkpoint,
                     invalidation_reason: PeerInvalidationReason::MembershipRevoked,
                 }),
@@ -3000,6 +3151,19 @@ impl Shared {
         // state meanwhile. Existing bindings remain usable until this durable
         // candidate is swapped.
         self.persist_if_changed(notes, version_state).await?;
+        // A cold peer cannot hide a missing local record, key or expired
+        // checkpoint. It still prevents both readiness and digest publication.
+        if let Some(error) = cold_peer {
+            return Ok(PassConclusion::Unready(
+                Box::new(UnreadyInstall {
+                    verifier: candidate_verifier,
+                    reason: MembershipUnreadyReason::MembershipRejected,
+                    checkpoint: verified_checkpoint,
+                    invalidation_reason: PeerInvalidationReason::MembershipRevoked,
+                }),
+                MembershipRuntimeError::Membership(error),
+            ));
+        }
         if crate::relay_beacon::ROLLING_UPDATE
             && let Some(store) = self.version_store.as_ref()
         {

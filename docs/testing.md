@@ -59,10 +59,43 @@ rolling_control warm --users 1
 
 Keep the exit status and both files for each invocation, including failed
 runs. These two short controls repeat the earlier traffic and timing with
-new binaries. To isolate the effect of the drain and fast reconnect, run
-the following comparisons separately.
+new binaries.
+
+### Cold-start reconciliation
+
+M7-C261 keeps the default single bootstrap pass. With `rolling-update`, a
+signed equal-version record at a restored fence without matching digest
+evidence can trigger a fresh pass every two seconds for up to 25 seconds.
+The budget starts at the first such refusal. A write in progress must still
+be joined on timeout. No admission opens during the wait. A verified advance
+on either side of a cold record must survive until the next pass. A different
+record at a known version, a rollback or another error ends the wait.
+
+Run the [persistence regressions](../crates/tunnel-relay/tests/m7_membership_persistence.rs)
+and [harness regressions](../crates/tunnel-test-harness/examples/relay_groups/group.rs)
+before the short controls.
+
+```sh
+cargo test --locked -p tunnel-relay --test m7_membership_persistence
+cargo test --locked -p tunnel-relay --features rolling-update --test m7_membership_persistence
+cargo test --locked -p tunnel-test-harness --features fleet --example relay_groups bootstrap_tests
+```
+
+In `relays`, check `initial_bootstrap_failures` separately. Only a clean
+`missing_local_membership` refusal before first publication permits a retry.
+Every `updated` must have zero `restart_retries`. Check `missing_digest_passes`
+for each replacement. A cold wait has a positive count, a warm match has
+zero, and `null` means the count was unavailable. A fresh publication
+before the first read can also produce zero on upgrade. A missing established
+fence, unrelated failure or exited replacement must produce `restart_failure`
+and fail the roll. Check that the cause and count contain no raw log text.
+The first static pass covered targeted rustfmt and whitespace only.
+Execution of these tests and both process controls is pending.
 
 ### Drain and route recovery
+
+To isolate the effect of the drain and fast reconnect, run the following
+comparisons separately.
 
 ```sh
 rolling_control warm-calls

@@ -85,6 +85,7 @@ impl Drop for TestDirectory {
 struct TestCheckpointAuthority {
     issuer: Arc<MembershipIssuer>,
     next_checkpoint_version: AtomicU64,
+    minimum_versions: BTreeMap<String, u64>,
     /// The lifetime the next checkpoint is issued with, set by the test.
     checkpoint_lifetime: Arc<watch::Sender<ChronoDuration>>,
 }
@@ -94,6 +95,7 @@ impl TestCheckpointAuthority {
         Self {
             issuer,
             next_checkpoint_version: AtomicU64::new(1),
+            minimum_versions: BTreeMap::from([(NODE_ID.to_owned(), 1)]),
             checkpoint_lifetime: Arc::new(watch::Sender::new(ChronoDuration::seconds(30))),
         }
     }
@@ -124,7 +126,7 @@ impl CheckpointAuthority for TestCheckpointAuthority {
                 deployment_incarnation: request.deployment_incarnation,
                 checkpoint_version: self.next_checkpoint_version.fetch_add(1, Ordering::AcqRel),
                 nonce: request.nonce,
-                minimum_versions: BTreeMap::from([(NODE_ID.to_owned(), 1)]),
+                minimum_versions: self.minimum_versions.clone(),
                 issued_at: now - chrono::Duration::seconds(1),
                 not_before: now - chrono::Duration::seconds(1),
                 expires_at: now + checkpoint_lifetime,
@@ -232,16 +234,25 @@ fn runtime_config(boot_id: &str) -> MembershipRuntimeConfig {
 }
 
 fn record(issuer: &MembershipIssuer, record_version: u64) -> CatalogMembershipRecord {
+    record_for(issuer, NODE_ID, record_version, "10.0.0.1")
+}
+
+fn record_for(
+    issuer: &MembershipIssuer,
+    node: &str,
+    record_version: u64,
+    host: &str,
+) -> CatalogMembershipRecord {
     let now = Utc::now();
     let record = MembershipRecord {
         schema_version: MEMBERSHIP_SCHEMA_VERSION,
         deployment_id: DEPLOYMENT_ID.to_owned(),
         deployment_incarnation: DEPLOYMENT_INCARNATION.to_owned(),
-        node_id: NODE_ID.to_owned(),
+        node_id: node.to_owned(),
         record_version,
         roles: vec![RELAY_PEER_ROLE.to_owned()],
-        peer_endpoint: "10.0.0.1:8443".to_owned(),
-        server_name: "10.0.0.1".to_owned(),
+        peer_endpoint: format!("{host}:8443"),
+        server_name: host.to_owned(),
         keys: vec![RelayKey {
             key_id: "relay-key-1".to_owned(),
             spki_sha256: SPKI_SHA256.to_owned(),
@@ -446,6 +457,200 @@ async fn failed_candidate_persistence_keeps_runtime_unready_and_withdraws_peer()
     assert_eq!(durable.node_versions.get(NODE_ID), Some(&1));
 }
 
+/// An upgrade from a version-only store, with the authority halfway through
+/// a round. A verified advance must survive whichever node appears first.
+#[tokio::test(start_paused = true)]
+async fn cold_start_keeps_mixed_publication_fences_in_either_order() {
+    const PEER: &str = "relay-b";
+    for cold_local in [false, true] {
+        let directory = TestDirectory::new();
+        let store = open_store(&directory);
+        let (issuer, _) = issuer_and_trusted_key();
+        let mut authority = TestCheckpointAuthority::new(Arc::clone(&issuer));
+        authority.minimum_versions.insert(PEER.to_owned(), 1);
+        let authority = Arc::new(authority);
+        let source = TestMembershipSource::new(directory.state_path());
+        let mut fences = store.load().unwrap();
+        fences.node_versions = BTreeMap::from([(NODE_ID.to_owned(), 2), (PEER.to_owned(), 2)]);
+        store.save(&fences).unwrap();
+        let local = record(&issuer, 3);
+        let peer = record_for(&issuer, PEER, 3, "10.0.0.2");
+        let partial = if cold_local {
+            vec![record(&issuer, 2), peer.clone()]
+        } else {
+            vec![local.clone(), record_for(&issuer, PEER, 2, "10.0.0.2")]
+        };
+        source.replace(partial).await;
+        let runtime = build_runtime(&source, &authority, &issuer, Arc::clone(&store), BOOT_ID);
+        let mut changes = runtime.changes();
+        let start = runtime.start();
+        tokio::pin!(start);
+        if cfg!(feature = "rolling-update") {
+            tokio::select! {
+                premature = &mut start => panic!("finished before publication: {premature:?}"),
+                changed = changes.changed() => assert!(changed),
+            }
+            assert_eq!(
+                runtime.readiness(),
+                MembershipReadiness::Unready(MembershipUnreadyReason::MembershipRejected)
+            );
+            assert!(runtime.verified_peer_route_targets().is_empty());
+            let partial = store.load().unwrap();
+            assert_eq!(partial.checkpoint_version, Some(1));
+            assert_eq!(
+                partial.node_versions[if cold_local { PEER } else { NODE_ID }],
+                3
+            );
+            assert_eq!(
+                partial.node_versions[if cold_local { NODE_ID } else { PEER }],
+                2
+            );
+            assert_eq!(runtime.version_state(), partial);
+            assert!(store.load_record_digests().records.is_empty());
+            // The other node catches up. No fourth version is offered.
+            source.replace(vec![local, peer]).await;
+        }
+        let handle = start.await.unwrap();
+        let durable = store.load().unwrap();
+        if cfg!(feature = "rolling-update") {
+            assert_eq!(runtime.readiness(), MembershipReadiness::Ready);
+            assert_eq!(durable.checkpoint_version, Some(2));
+            assert_eq!(durable.node_versions[NODE_ID], 3);
+            assert_eq!(durable.node_versions[PEER], 3);
+        } else {
+            assert_eq!(
+                runtime.readiness(),
+                MembershipReadiness::Unready(MembershipUnreadyReason::MembershipRejected)
+            );
+            assert_eq!(durable.checkpoint_version, Some(1));
+            assert_eq!(
+                durable.node_versions[NODE_ID],
+                if cold_local { 2 } else { 3 }
+            );
+            assert_eq!(durable.node_versions[PEER], 2);
+        }
+        handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_start_has_one_budget_and_stops_on_other_failures() {
+    for case in ["unchanged", "catalog", "malformed"] {
+        let directory = TestDirectory::new();
+        let store = open_store(&directory);
+        let (issuer, _) = issuer_and_trusted_key();
+        let authority = Arc::new(TestCheckpointAuthority::new(Arc::clone(&issuer)));
+        let source = TestMembershipSource::new(directory.state_path());
+        let mut fences = store.load().unwrap();
+        fences.node_versions.insert(NODE_ID.to_owned(), 2);
+        store.save(&fences).unwrap();
+        let mut records = vec![record(&issuer, 2)];
+        if case == "malformed" {
+            records.push(CatalogMembershipRecord {
+                version: 3,
+                bytes: b"{".to_vec(),
+            });
+        }
+        source.replace(records).await;
+        let runtime = build_runtime(&source, &authority, &issuer, Arc::clone(&store), BOOT_ID);
+        let mut changes = runtime.changes();
+        let started = tokio::time::Instant::now();
+        let start = runtime.start();
+        tokio::pin!(start);
+        if cfg!(feature = "rolling-update") && case == "catalog" {
+            tokio::select! {
+                premature = &mut start => panic!("finished before second pass: {premature:?}"),
+                changed = changes.changed() => assert!(changed),
+            }
+            source.set_fail_reads(true);
+        }
+        let handle = start.await.unwrap();
+        let (passes, reason) = match (cfg!(feature = "rolling-update"), case) {
+            (true, "unchanged") => (13, MembershipUnreadyReason::MembershipRejected),
+            (true, "catalog") => (2, MembershipUnreadyReason::CatalogUnavailable),
+            _ => (1, MembershipUnreadyReason::MembershipRejected),
+        };
+        let elapsed = Duration::from_secs((passes - 1) * 2);
+        assert!((elapsed..=elapsed + Duration::from_millis(100)).contains(&started.elapsed()));
+        assert_eq!(runtime.readiness(), MembershipReadiness::Unready(reason));
+        assert!(runtime.verified_peer_route_targets().is_empty());
+        let durable = store.load().unwrap();
+        assert_eq!(durable.checkpoint_version, Some(passes));
+        assert_eq!(durable.node_versions, fences.node_versions);
+        handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_start_does_not_hide_an_unapproved_local_key() {
+    let directory = TestDirectory::new();
+    let store = open_store(&directory);
+    let (issuer, trusted) = issuer_and_trusted_key();
+    let authority = Arc::new(TestCheckpointAuthority::new(Arc::clone(&issuer)));
+    let source = TestMembershipSource::new(directory.state_path());
+    let mut fences = store.load().unwrap();
+    fences.node_versions.insert(NODE_ID.to_owned(), 2);
+    store.save(&fences).unwrap();
+    source.replace(vec![record(&issuer, 2)]).await;
+    let config = runtime_config(BOOT_ID)
+        .with_local_spki_sha256("b".repeat(64))
+        .unwrap();
+    let runtime = MembershipRuntime::with_source_and_store(
+        Arc::new(source),
+        authority,
+        config,
+        [trusted],
+        Arc::clone(&store),
+    )
+    .unwrap();
+    let handle = runtime.start().await.unwrap();
+    let expected = if cfg!(feature = "rolling-update") {
+        MembershipUnreadyReason::MissingLocalKey
+    } else {
+        MembershipUnreadyReason::MembershipRejected
+    };
+    assert_eq!(runtime.readiness(), MembershipReadiness::Unready(expected));
+    assert_eq!(store.load().unwrap().checkpoint_version, Some(1));
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_start_never_waits_on_a_known_digest_conflict() {
+    let directory = TestDirectory::new();
+    let (issuer, _) = issuer_and_trusted_key();
+    let authority = Arc::new(TestCheckpointAuthority::new(Arc::clone(&issuer)));
+    let source = TestMembershipSource::new(directory.state_path());
+    source.replace(vec![record(&issuer, 2)]).await;
+    let first = build_runtime(
+        &source,
+        &authority,
+        &issuer,
+        open_store(&directory),
+        BOOT_ID,
+    );
+    first.bootstrap().await.unwrap();
+    drop(first);
+    let identity =
+        MembershipVersionStateIdentity::new(DEPLOYMENT_ID, DEPLOYMENT_INCARNATION, NODE_ID)
+            .unwrap();
+    let store =
+        Arc::new(MembershipVersionStateStore::open(directory.state_path(), identity).unwrap());
+    if cfg!(feature = "rolling-update") {
+        assert_eq!(store.load_record_digests().records[NODE_ID].version, 2);
+    }
+    source
+        .replace(vec![record_for(&issuer, NODE_ID, 2, "10.0.0.2")])
+        .await;
+    let runtime = build_runtime(&source, &authority, &issuer, Arc::clone(&store), BOOT_ID);
+    let handle = runtime.start().await.unwrap();
+    assert_eq!(
+        runtime.readiness(),
+        MembershipReadiness::Unready(MembershipUnreadyReason::MembershipRejected)
+    );
+    assert_eq!(store.load().unwrap().checkpoint_version, Some(2));
+    handle.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn partially_verified_records_are_fenced_before_later_record_failure() {
     let directory = TestDirectory::new();
@@ -577,20 +782,7 @@ async fn a_restart_takes_the_record_it_had_accepted_and_no_other() {
             "{why}: {started:?}"
         );
     };
-    let named = |version, name: &str| {
-        let mut signed = record(&issuer, version);
-        let mut plain: serde_json::Value =
-            serde_json::from_slice(&signed.bytes).expect("a signed record");
-        plain
-            .as_object_mut()
-            .expect("an object")
-            .retain(|key, _| key != "signature" && key != "publisher_key_id");
-        let mut plain: MembershipRecord = serde_json::from_value(plain).expect("its record");
-        plain.peer_endpoint = format!("{name}:8443");
-        plain.server_name = name.to_owned();
-        signed.bytes = issuer.sign_membership_bytes(plain).expect("signed again");
-        signed
-    };
+    let named = |version, name: &str| record_for(&issuer, NODE_ID, version, name);
     let (older, accepted, another) = (
         record(&issuer, 1),
         named(2, "10.0.0.1"),

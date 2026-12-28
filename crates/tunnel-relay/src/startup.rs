@@ -661,11 +661,22 @@ pub async fn start_cluster(
     );
 
     // `start` performs the nonce-bound bootstrap before spawning its joined
-    // reconciliation task.  Refuse to bind any listener unless that first
-    // pass reached Ready; an unready supervisor is useful for an explicit
-    // operator restart but is unsafe for a serving process.
+    // reconciliation task. Refuse to serve unless bootstrap reached Ready,
+    // including any cold restart wait. An unready supervisor is useful for
+    // an explicit operator restart but is unsafe for a serving process.
     let membership_handle = membership.start().await?;
     let membership_readiness = membership.readiness();
+    if crate::relay_beacon::ROLLING_UPDATE && matches!(&listeners, ClusterListeners::Public { .. })
+    {
+        // One fixed-vocabulary result per process, even when tracing is off.
+        eprintln!(
+            "tunnel-relay membership bootstrap: missing_digest_passes={} reason={}",
+            membership_handle.missing_digest_passes,
+            membership_handle
+                .bootstrap_failure
+                .unwrap_or_else(|| membership_readiness.code()),
+        );
+    }
     if !matches!(&membership_readiness, MembershipReadiness::Ready) {
         membership_handle.cancel();
         let shutdown_result = membership_handle.shutdown().await;
