@@ -6,14 +6,11 @@
 
 use std::{cell::RefCell, io::Write, sync::Arc};
 
-use tokio::{
-    sync::mpsc::{UnboundedSender, unbounded_channel},
-    time::Instant,
-};
+use tokio::time::Instant;
 
 use crate::{
     error::Error,
-    inbox::Inbox,
+    recycle::Home,
     reply::{Value, Values},
     words::Gone,
 };
@@ -53,28 +50,59 @@ pub(crate) struct Parcel {
     pub(crate) outcome: Result<(), Error>,
     /// Set in the step that hands the command to the connection.
     pub(crate) sent: Arc<Gone>,
-    back: UnboundedSender<Box<Parcel>>,
+    back: Option<Arc<Home>>,
 }
 
 impl Parcel {
-    /// Whether nobody waits for the answer any more.
-    pub(crate) fn abandoned(&self) -> bool {
-        self.back.is_closed()
+    pub(crate) fn fresh(sent: Arc<Gone>) -> Self {
+        Self {
+            bytes: Vec::new(),
+            commands: 0,
+            deadline: Instant::now(),
+            outcome: Ok(()),
+            sent,
+            back: None,
+        }
     }
 
-    pub(crate) fn go_back(self: Box<Self>, outcome: Result<(), Error>) {
-        let mut parcel = self;
-        parcel.outcome = outcome;
-        let back = parcel.back.clone();
-        // Refused if the caller has gone, and then nobody needs it.
-        let _ = back.send(parcel);
+    pub(crate) fn detach(&mut self) {
+        self.back = None;
+    }
+
+    /// Whether nobody waits for the answer any more.
+    pub(crate) fn abandoned(&self) -> bool {
+        self.back
+            .as_ref()
+            .is_none_or(|home| Arc::strong_count(home) == 1)
+    }
+
+    pub(crate) fn go_back(mut self: Box<Self>, outcome: Result<(), Error>) {
+        self.outcome = outcome;
+        // Never leave the parcel in a slot the caller has already dropped.
+        if let Some(back) = self.back.take()
+            && Arc::strong_count(&back) > 1
+        {
+            back.publish(Some(self));
+        }
+    }
+}
+
+impl Drop for Parcel {
+    fn drop(&mut self) {
+        // The caller keeps its home for reuse, so signal a lost parcel
+        // explicitly. Only an outstanding shared command has a home.
+        if let Some(back) = self.back.take()
+            && Arc::strong_count(&back) > 1
+        {
+            back.publish(None);
+        }
     }
 }
 
 /// A caller's side: its parcel when that is here, and where it comes back.
 pub(crate) struct Caller {
     parcel: Option<Box<Parcel>>,
-    answers: Inbox<Box<Parcel>>,
+    home: Arc<Home>,
     sent: Arc<Gone>,
 }
 
@@ -178,18 +206,11 @@ impl Caller {
     }
 
     fn new() -> Self {
-        let (back, answers) = unbounded_channel();
+        let home = Home::new();
         let sent = Arc::new(Gone::new());
         Self {
-            parcel: Some(Box::new(Parcel {
-                bytes: Vec::new(),
-                commands: 0,
-                deadline: Instant::now(),
-                outcome: Ok(()),
-                sent: Arc::clone(&sent),
-                back,
-            })),
-            answers: Inbox(answers),
+            parcel: Some(crate::recycle::take_parcel(Arc::clone(&sent))),
+            home,
             sent,
         }
     }
@@ -197,13 +218,14 @@ impl Caller {
     /// Give the parcel away and wait until it comes back.  `None` if whoever
     /// had it is gone.
     pub(crate) async fn come_back(&mut self) -> Option<&mut Parcel> {
-        let parcel = self.answers.recv().await?;
+        let parcel = self.home.recv().await?;
         Some(self.parcel.insert(parcel))
     }
 
     pub(crate) fn hand_over(&mut self, deadline: Instant) -> Option<Box<Parcel>> {
         let mut parcel = self.parcel.take()?;
         parcel.deadline = deadline;
+        parcel.back = Some(Arc::clone(&self.home));
         self.sent.reset();
         Some(parcel)
     }
@@ -217,8 +239,19 @@ impl Caller {
         self.sent.withdraw()
     }
 
-    pub(crate) fn put_back(&mut self, parcel: Box<Parcel>) {
+    pub(crate) fn put_back(&mut self, mut parcel: Box<Parcel>) {
+        parcel.back = None;
         self.parcel = Some(parcel);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn home_count(&self) -> usize {
+        Arc::strong_count(&self.home)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn home_empty(&self) -> bool {
+        self.home.is_empty()
     }
 
     pub(crate) fn parcel_mut(&mut self) -> Option<&mut Parcel> {
@@ -282,6 +315,8 @@ pub struct Request {
     /// look at their arguments too.
     place: Place,
     look: bool,
+    /// A lone short `GET` is written in one pass once its key arrives.
+    short_get: bool,
 }
 
 /// Where a command may run.
@@ -309,6 +344,7 @@ impl Request {
             arguments: 0,
             place: Place::Shared,
             look: false,
+            short_get: false,
         };
         request.begin(name);
         request
@@ -360,6 +396,19 @@ impl Request {
             None => self.look = true,
         }
         self.arguments = 0;
+        self.short_get = name == "GET"
+            && self
+                .caller
+                .as_ref()
+                .and_then(|caller| caller.parcel.as_deref())
+                .is_some_and(|parcel| parcel.bytes.is_empty());
+        if self.short_get {
+            self.arguments = 1;
+            if let Some(parcel) = self.parcel() {
+                parcel.commands = 1;
+            }
+            return;
+        }
         let mut head = 0;
         if let Some(parcel) = self.parcel() {
             head = parcel.bytes.len();
@@ -372,6 +421,27 @@ impl Request {
     }
 
     fn push(&mut self, argument: &[u8]) {
+        if self.short_get && self.arguments == 1 {
+            self.arguments = 2;
+            if argument.len() < 100 {
+                if let Some(parcel) = self.parcel() {
+                    write_short_get(&mut parcel.bytes, argument);
+                }
+                return;
+            }
+            self.rewrite_get(argument, None);
+            return;
+        }
+        if self.short_get && self.arguments >= 2 {
+            let key = self
+                .parcel()
+                .and_then(|parcel| short_get_key(&parcel.bytes))
+                .map(<[u8]>::to_vec);
+            if let Some(key) = key {
+                self.rewrite_get(&key, Some(argument));
+                return;
+            }
+        }
         self.arguments += 1;
         if let Some(parcel) = self.parcel() {
             // The head in one piece from its end to its start.
@@ -398,8 +468,35 @@ impl Request {
         }
     }
 
+    fn rewrite_get(&mut self, key: &[u8], extra: Option<&[u8]>) {
+        self.short_get = false;
+        if let Some(parcel) = self.parcel() {
+            parcel.bytes.clear();
+            widen(&mut parcel.bytes, HEAD);
+            parcel.bytes.extend_from_slice(b"*0\r\n");
+            parcel.commands = 1;
+        }
+        self.head = 0;
+        self.arguments = 0;
+        self.push(b"GET");
+        self.push(key);
+        if let Some(extra) = extra {
+            self.push(extra);
+        }
+    }
+
     /// Write the count of the last command where it belongs.
     fn finish(&mut self) {
+        if self.short_get {
+            if self.arguments < 2
+                && let Some(parcel) = self.parcel()
+            {
+                parcel.bytes.clear();
+                parcel.bytes.extend_from_slice(b"*1\r\n$3\r\nGET\r\n");
+            }
+            self.short_get = false;
+            return;
+        }
         let (head, arguments) = (self.head, self.arguments);
         let Some(parcel) = self.parcel() else {
             return;
@@ -433,6 +530,9 @@ impl Request {
     /// tests compare the names here with what a Redis says of itself.
     #[must_use]
     pub fn place(&self) -> Place {
+        if self.short_get {
+            return Place::Shared;
+        }
         if !self.look {
             return self.place;
         }
@@ -536,10 +636,20 @@ fn place_of<'a>(mut arguments: impl Iterator<Item = &'a [u8]>) -> Place {
         | b"BZPOPMAX" | b"BZPOPMIN" | b"DISCARD" | b"EXEC" | b"MULTI" | b"UNWATCH" | b"WAIT"
         | b"WAITAOF" | b"WATCH" => Place::Leased,
         b"XREAD" | b"XREADGROUP" => {
-            let blocks = arguments
-                .take_while(|argument| !argument.eq_ignore_ascii_case(b"STREAMS"))
-                .any(|argument| argument.eq_ignore_ascii_case(b"BLOCK"));
-            if blocks { Place::Leased } else { Place::Shared }
+            while let Some(option) = arguments.next() {
+                if option.eq_ignore_ascii_case(b"STREAMS") {
+                    break;
+                }
+                if option.eq_ignore_ascii_case(b"BLOCK") {
+                    return Place::Leased;
+                }
+                if short == b"XREADGROUP" && option.eq_ignore_ascii_case(b"GROUP") {
+                    // Group and consumer are opaque, even when either is
+                    // named STREAMS or BLOCK. Other option values are numeric.
+                    let _ = arguments.nth(1);
+                }
+            }
+            Place::Shared
         }
         b"AUTH" | b"SELECT" => Place::Setup,
         b"ASKING" | b"HELLO" | b"MONITOR" | b"PSUBSCRIBE" | b"PSYNC" | b"PUNSUBSCRIBE"
@@ -580,6 +690,73 @@ fn place_of<'a>(mut arguments: impl Iterator<Item = &'a [u8]>) -> Place {
 
 fn digits(number: usize) -> usize {
     number.checked_ilog10().unwrap_or(0) as usize + 1
+}
+
+/// `*2\r\n$3\r\nGET\r\n$<len>\r\n<key>\r\n` for a key shorter than 100 bytes.
+fn write_short_get(bytes: &mut Vec<u8>, key: &[u8]) {
+    bytes.clear();
+    let extra = usize::from(key.len() >= 10);
+    bytes.reserve(19 + key.len() + extra);
+    bytes.extend_from_slice(b"*2\r\n$3\r\nGET\r\n$");
+    if key.len() >= 10 {
+        bytes.push(b'0' + (key.len() / 10) as u8);
+    }
+    bytes.push(b'0' + (key.len() % 10) as u8);
+    bytes.extend_from_slice(b"\r\n");
+    bytes.extend_from_slice(key);
+    bytes.extend_from_slice(b"\r\n");
+}
+
+/// The key of a short `GET` frame, if `bytes` is exactly that command.
+pub(crate) fn short_get_key(bytes: &[u8]) -> Option<&[u8]> {
+    let rest = bytes.strip_prefix(b"*2\r\n$3\r\nGET\r\n$")?;
+    let (len, rest) = match rest {
+        [a, b'\r', b'\n', rest @ ..] if a.is_ascii_digit() => (usize::from(a - b'0'), rest),
+        [a, b, b'\r', b'\n', rest @ ..] if a.is_ascii_digit() && b.is_ascii_digit() => {
+            (usize::from(a - b'0') * 10 + usize::from(b - b'0'), rest)
+        }
+        _ => return None,
+    };
+    if len >= 100 {
+        return None;
+    }
+    let key = rest.get(..len)?;
+    (rest.get(len..) == Some(b"\r\n")).then_some(key)
+}
+
+/// Tile a run of equal-width short `GET`s into `out`. Returns false if the
+/// frames are not a uniform run, in which case `out` is left unchanged.
+#[cfg(test)]
+pub(crate) fn tile_short_gets<'a>(
+    frames: impl IntoIterator<Item = &'a [u8]>,
+    out: &mut Vec<u8>,
+) -> bool {
+    let mut frames = frames.into_iter();
+    let Some(first) = frames.next() else {
+        return false;
+    };
+    let Some(key) = short_get_key(first) else {
+        return false;
+    };
+    let width = key.len();
+    let start = out.len();
+    out.extend_from_slice(first);
+    let stride = first.len();
+    for frame in frames {
+        let Some(next) = short_get_key(frame) else {
+            out.truncate(start);
+            return false;
+        };
+        if next.len() != width {
+            out.truncate(start);
+            return false;
+        }
+        let from = out.len();
+        out.extend_from_slice(frame);
+        let key_at = from + stride - 2 - width;
+        out[key_at..key_at + width].copy_from_slice(next);
+    }
+    true
 }
 
 /// Redis's answer to a [`Request`], read where it lies.
@@ -632,6 +809,56 @@ impl std::fmt::Debug for Reply {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_returned_parcel_never_owns_its_channel() {
+        for cancel_first in [false, true] {
+            let mut caller = Caller::new();
+            let mut parcel = caller.hand_over(Instant::now()).unwrap();
+            parcel.bytes = vec![0; KEPT_BUFFER];
+            let retained = Arc::downgrade(&parcel.sent);
+            if cancel_first {
+                drop(caller);
+                assert!(parcel.abandoned());
+                parcel.go_back(Ok(()));
+            } else {
+                parcel.go_back(Ok(()));
+                // A late publication must be collectible even if the caller
+                // already dropped its home.
+                assert_eq!(caller.home_count(), 1);
+                drop(caller);
+            }
+            assert!(retained.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn a_returned_or_refused_parcel_can_reuse_the_same_channel() {
+        use std::{
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let mut caller = Caller::new();
+        let address = std::ptr::from_ref(caller.parcel.as_deref().unwrap());
+        for round in 0..3 {
+            let mut parcel = caller.hand_over(Instant::now()).unwrap();
+            parcel.commands = round;
+            if round == 1 {
+                caller.put_back(parcel);
+            } else {
+                parcel.go_back(Ok(()));
+                let result = pin!(caller.come_back()).poll(&mut Context::from_waker(Waker::noop()));
+                assert!(matches!(result, Poll::Ready(Some(p)) if p.commands == round));
+            }
+            assert_eq!(
+                std::ptr::from_ref(caller.parcel.as_deref().unwrap()),
+                address
+            );
+            assert_eq!(caller.home_count(), 1);
+            assert!(caller.home_empty());
+        }
+    }
+
     fn frame(request: Request) -> Vec<u8> {
         let mut caller = request.close().unwrap();
         let frame = caller.parcel_mut().unwrap().bytes.clone();
@@ -655,13 +882,33 @@ mod tests {
         assert_eq!(frame(Request::new("PING")), b"*1\r\n$4\r\nPING\r\n");
         let request = Request::new("SET").arg(b"\0\r\n\xff").arg("").number(-7);
         assert_eq!(frame(request), plain(&[b"SET", b"\0\r\n\xff", b"", b"-7"]));
+        assert_eq!(
+            frame(Request::new("GET").arg("key").arg(b"\0\r\n")),
+            plain(&[b"GET", b"key", b"\0\r\n"])
+        );
         for length in [0, 1, 9, 10, 11, 99, 100, 16_384, 99_999, 100_000] {
             let word = vec![b'x'; length];
             assert_eq!(
                 frame(Request::new("GET").arg(&word)),
                 plain(&[b"GET", &word])
             );
+            if length < 100 {
+                assert_eq!(
+                    short_get_key(&plain(&[b"GET", &word])),
+                    Some(word.as_slice())
+                );
+            }
         }
+        let tiled = {
+            let mut out = Vec::new();
+            let frames = [plain(&[b"GET", b"aa"]), plain(&[b"GET", b"bb"])];
+            assert!(tile_short_gets(frames.iter().map(Vec::as_slice), &mut out));
+            out
+        };
+        assert_eq!(
+            tiled,
+            [plain(&[b"GET", b"aa"]), plain(&[b"GET", b"bb"])].concat()
+        );
         for number in [i64::MIN, -1, 0, 9, 10, i64::MAX] {
             assert_eq!(
                 frame(Request::new("X").number(number)),
@@ -687,6 +934,42 @@ mod tests {
                 frame(request),
                 [plain(&words), plain(&[b"PING"]), plain(&words)].concat()
             );
+        }
+    }
+
+    fn stream_placement(command: &str, expected: Place) {
+        let mut words = command.split_ascii_whitespace();
+        let name = words.next().unwrap();
+        let args: Vec<_> = words.collect();
+        assert_eq!(
+            Request::new(name).args(&args).place(),
+            expected,
+            "{command}"
+        );
+        let prefixed = Request::new("GET").arg("k").and(name).args(&args);
+        assert_eq!(prefixed.place(), expected, "last: {command}");
+        assert_eq!(prefixed.and("PING").place(), expected, "middle: {command}");
+    }
+
+    #[test]
+    fn xreadgroup_streams_operand_does_not_hide_block() {
+        for command in [
+            "XREADGROUP GROUP STREAMS c BLOCK 0 STREAMS s >",
+            "xReadGroup gRoUp g streams COUNT 1 bLoCk 2 NOACK STREAMS s >",
+            "XREADGROUP COUNT 1 GROUP streams streams BLOCK 0 STREAMS block >",
+        ] {
+            stream_placement(command, Place::Leased);
+        }
+    }
+
+    #[test]
+    fn xreadgroup_block_operand_does_not_require_a_lease() {
+        for command in [
+            "XREADGROUP GROUP g BLOCK STREAMS s >",
+            "XREADGROUP GROUP BLOCK c COUNT 1 NOACK STREAMS s >",
+            "xreadgroup group bLoCk block streams block streams > >",
+        ] {
+            stream_placement(command, Place::Shared);
         }
     }
 

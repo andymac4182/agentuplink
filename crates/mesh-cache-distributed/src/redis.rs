@@ -1,18 +1,18 @@
-//! Redis store backed by one caller-supplied RESP2 lane.
+//! Redis store backed by one caller-supplied RESP2 connection.
 //!
 //! Each operation submits at most one command. In particular, a lost write
 //! acknowledgement is surfaced to the caller and never triggers a replay.
 
 use bytes::Bytes;
 use mesh_cache::store::{Hit, Store};
-use redis_twin::{
-    Lane,
-    wire::{Frame, MAX_REQUEST},
-};
+use redis_transport::{Error, Reply, Request, Sent, Shared, Value};
 use std::{fmt, time::Duration};
 use tokio::time::Instant;
 
 const PREFIX: &[u8] = b"mesh-cache\x01";
+/// Same request ceiling the previous lane used.
+pub const MAX_REQUEST: usize = 1 << 20;
+const TIMEOUT: Duration = Duration::from_secs(2);
 // Redis scripts represent numbers as doubles. Keep integer milliseconds exact.
 const MAX_TTL_MS: u64 = (1_u64 << 53) - 1;
 
@@ -33,8 +33,37 @@ pub enum RedisError {
     ValueTooLarge,
     TtlOutOfRange,
     UnexpectedReply,
-    Transport(redis_twin::Error),
+    Transport(TransportError),
 }
+
+/// Dispatch certainty preserved from `redis-transport`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TransportError {
+    /// No command bytes were committed to the transport.
+    NotDispatched,
+    /// Dispatch started. The operation may have taken effect.
+    OutcomeUnknown,
+    /// A complete Redis error reply. The command reached the server.
+    Server(String),
+}
+
+impl TransportError {
+    pub fn may_have_run(&self) -> bool {
+        !matches!(self, Self::NotDispatched)
+    }
+}
+
+impl fmt::Display for TransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotDispatched => f.write_str("command was not dispatched"),
+            Self::OutcomeUnknown => f.write_str("command outcome is unknown"),
+            Self::Server(code) => write!(f, "Redis returned {code}"),
+        }
+    }
+}
+
+impl std::error::Error for TransportError {}
 
 impl fmt::Display for RedisError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -58,16 +87,28 @@ impl std::error::Error for RedisError {
     }
 }
 
-impl From<redis_twin::Error> for RedisError {
-    fn from(error: redis_twin::Error) -> Self {
-        Self::Transport(error)
+impl From<Error> for RedisError {
+    fn from(error: Error) -> Self {
+        Self::Transport(TransportError::from(error))
     }
 }
 
-/// A binary cache namespace. Clones share their lane and immutable prefix.
+impl From<Error> for TransportError {
+    fn from(error: Error) -> Self {
+        if let Some(code) = error.server().and_then(|server| server.code()) {
+            return Self::Server(code.to_owned());
+        }
+        match error.sent() {
+            Sent::No => Self::NotDispatched,
+            Sent::Unknown | Sent::Answered => Self::OutcomeUnknown,
+        }
+    }
+}
+
+/// A binary cache namespace. Clones share their connection and immutable prefix.
 #[derive(Clone)]
 pub struct RedisStore {
-    lane: Lane,
+    shared: Shared,
     prefix: Bytes,
     max_key_bytes: usize,
     max_value_bytes: usize,
@@ -77,10 +118,10 @@ pub struct RedisStore {
 impl RedisStore {
     /// Key limits apply to the user key before namespacing. The namespace and
     /// both capacities must be nonempty. The physical key and value must each
-    /// fit the default request ceiling. The lane additionally enforces its own
-    /// limits on the complete command, including RESP framing.
+    /// fit the default request ceiling. The connection additionally enforces
+    /// its own limits on the complete command, including RESP framing.
     pub fn new(
-        lane: Lane,
+        shared: Shared,
         namespace: &[u8],
         max_key_bytes: usize,
         max_value_bytes: usize,
@@ -101,7 +142,7 @@ impl RedisStore {
         prefix.extend_from_slice(&(namespace.len() as u32).to_be_bytes());
         prefix.extend_from_slice(namespace);
         Ok(Self {
-            lane,
+            shared,
             prefix: Bytes::from(prefix),
             max_key_bytes,
             max_value_bytes,
@@ -116,15 +157,21 @@ impl RedisStore {
         Ok(())
     }
 
-    fn hit(&self, frame: Frame<'_>, started: Instant) -> Result<Option<Hit>, RedisError> {
-        let mut fields = match frame {
-            Frame::Bulk(None) => return Ok(None),
-            Frame::Integer(-1) => return Err(RedisError::ValueTooLarge),
-            Frame::Array(fields) if fields.len() == 2 => fields,
+    fn physical(&self, key: &[u8]) -> Vec<u8> {
+        let mut physical = Vec::with_capacity(self.prefix.len() + key.len());
+        physical.extend_from_slice(&self.prefix);
+        physical.extend_from_slice(key);
+        physical
+    }
+
+    fn hit(&self, reply: &Reply, started: Instant) -> Result<Option<Hit>, RedisError> {
+        let mut fields = match reply.value() {
+            Value::Null => return Ok(None),
+            Value::Integer(-1) => return Err(RedisError::ValueTooLarge),
+            Value::Array(fields) if fields.len() == 2 => fields,
             _ => return Err(RedisError::UnexpectedReply),
         };
-        let (Some(Frame::Integer(ttl)), Some(Frame::Bulk(Some(value)))) =
-            (fields.next(), fields.next())
+        let (Some(Value::Integer(ttl)), Some(Value::Bulk(value))) = (fields.next(), fields.next())
         else {
             return Err(RedisError::UnexpectedReply);
         };
@@ -151,20 +198,32 @@ impl RedisStore {
             expires_at,
         }))
     }
+
+    async fn run(&self, request: Request) -> Result<Reply, RedisError> {
+        let deadline = Instant::now() + TIMEOUT;
+        Ok(self.shared.run(request, deadline).await?)
+    }
 }
 
 impl Store for RedisStore {
-    // The lane projection copies only the bytes of this value.
+    // The reply projection copies only the bytes of this value.
     const COMPACT_HITS: bool = true;
     type Error = RedisError;
 
     async fn get(&self, key: &[u8]) -> Result<Option<Hit>, RedisError> {
         self.check_key(key)?;
-        let args: [&[u8]; 5] = [b"EVAL", READ, b"1", key, &self.range_end];
+        let physical = self.physical(key);
         let started = Instant::now();
-        self.lane
-            .query_prefixed_with(&args, 3, &self.prefix, |reply| self.hit(reply, started))
-            .await?
+        let reply = self
+            .run(
+                Request::new("EVAL")
+                    .arg(READ)
+                    .arg(b"1")
+                    .arg(&physical)
+                    .arg(&self.range_end),
+            )
+            .await?;
+        self.hit(&reply, started)
     }
 
     async fn put(&self, key: &[u8], value: &[u8], ttl: Duration) -> Result<(), RedisError> {
@@ -179,25 +238,31 @@ impl Store for RedisStore {
             return Err(RedisError::ValueTooLarge);
         }
         self.check_key(key)?;
+        let physical = self.physical(key);
         let mut digits = [0; 16];
-        let args: [&[u8]; 5] = [b"SET", key, value, b"PX", decimal(ms as u64, &mut digits)];
-        self.lane
-            .query_prefixed_with(&args, 1, &self.prefix, |reply| match reply {
-                Frame::Simple(b"OK") => Ok(()),
-                _ => Err(RedisError::UnexpectedReply),
-            })
-            .await?
+        let reply = self
+            .run(
+                Request::new("SET")
+                    .arg(&physical)
+                    .arg(value)
+                    .arg(b"PX")
+                    .arg(decimal(ms as u64, &mut digits)),
+            )
+            .await?;
+        match reply.value() {
+            Value::Status(b"OK") => Ok(()),
+            _ => Err(RedisError::UnexpectedReply),
+        }
     }
 
     async fn invalidate(&self, key: &[u8]) -> Result<(), RedisError> {
         self.check_key(key)?;
-        let args: [&[u8]; 2] = [b"DEL", key];
-        self.lane
-            .query_prefixed_with(&args, 1, &self.prefix, |reply| match reply {
-                Frame::Integer(0 | 1) => Ok(()),
-                _ => Err(RedisError::UnexpectedReply),
-            })
-            .await?
+        let physical = self.physical(key);
+        let reply = self.run(Request::new("DEL").arg(&physical)).await?;
+        match reply.value() {
+            Value::Integer(0 | 1) => Ok(()),
+            _ => Err(RedisError::UnexpectedReply),
+        }
     }
 }
 

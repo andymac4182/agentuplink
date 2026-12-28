@@ -1,7 +1,7 @@
-//! Run against a disposable Redis using the same explicit fixture as redis-twin.
+//! Run against a disposable Redis using an established redis-transport connection.
 use mesh_cache::store::Store;
-use mesh_cache_distributed::redis::{RedisError, RedisStore};
-use redis_twin::{Config, Error, Lane, Session, Value, wire::Limits};
+use mesh_cache_distributed::redis::{MAX_REQUEST, RedisError, RedisStore, TransportError};
+use redis_transport::{ReplyLimits, Request, Shared, SharedConfig, Value, share_verified};
 use std::{net::SocketAddr, time::Duration};
 use tokio::{
     net::TcpStream,
@@ -10,29 +10,35 @@ use tokio::{
 
 const TTL: Duration = Duration::from_secs(10);
 
-async fn lane() -> Lane {
-    configured(Config::default()).await
+async fn lane() -> Shared {
+    configured(SharedConfig::default()).await
 }
 
-async fn configured(config: Config) -> Lane {
+async fn configured(config: SharedConfig) -> Shared {
     let addr: SocketAddr = std::env::var("REDIS_TWIN_TEST_ADDRESS")
         .expect("address of a disposable Redis fixture")
         .parse()
         .unwrap();
     assert!(addr.ip().is_loopback());
     let stream = TcpStream::connect(addr).await.unwrap();
-    Session::with_config(stream, config)
-        .unwrap()
-        .into_lane()
-        .unwrap()
+    share_verified(stream, config)
+}
+
+async fn query(
+    shared: &Shared,
+    request: Request,
+) -> Result<redis_transport::Reply, redis_transport::Error> {
+    shared
+        .run(request, Instant::now() + Duration::from_secs(2))
+        .await
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable loopback Redis"]
 async fn binary_namespaces_and_keys_are_independent_and_expire() {
-    let lane = lane().await;
-    let left = RedisStore::new(lane.clone(), b"left\0", 256, 32).unwrap();
-    let right = RedisStore::new(lane, b"left", 256, 32).unwrap();
+    let shared = lane().await;
+    let left = RedisStore::new(shared.clone(), b"left\0", 256, 32).unwrap();
+    let right = RedisStore::new(shared, b"left", 256, 32).unwrap();
     // Both would encode to the same Redis key under simple concatenation.
     let a = b"\xff\r\n";
     let b = b"\0\xff\r\n";
@@ -65,14 +71,15 @@ async fn binary_namespaces_and_keys_are_independent_and_expire() {
 #[tokio::test]
 #[ignore = "requires a disposable loopback Redis"]
 async fn exact_limits_and_an_oversized_existing_value_do_not_damage_the_lane() {
-    // A full-sized response would close this lane before the projection.
-    let tiny = configured(Config {
-        limits: Limits {
-            frame: 128,
-            bulk: 64,
-            ..Limits::default()
+    // A full-sized response would close this connection before the projection.
+    let tiny = configured(SharedConfig {
+        queue_bytes: MAX_REQUEST,
+        reply: ReplyLimits {
+            bytes: 128,
+            line: 64,
+            ..ReplyLimits::default()
         },
-        ..Config::default()
+        ..SharedConfig::default()
     })
     .await;
     let small = RedisStore::new(tiny, b"limits", 2, 4).unwrap();
@@ -103,26 +110,31 @@ async fn exact_limits_and_an_oversized_existing_value_do_not_damage_the_lane() {
 #[tokio::test]
 #[ignore = "requires a disposable loopback Redis"]
 async fn persistent_keys_are_not_promoted_and_wrong_type_is_an_error() {
-    let lane = lane().await;
-    let store = RedisStore::new(lane.clone(), b"type", 2, 4).unwrap();
+    let shared = lane().await;
+    let store = RedisStore::new(shared.clone(), b"type", 2, 4).unwrap();
     // Seed records that a correctly configured store cannot create itself.
     let physical = b"mesh-cache\x01\0\0\0\x04typek".as_slice();
-    lane.query_args(&[b"SET".as_slice(), physical, b"old"])
+    query(&shared, Request::new("SET").arg(physical).arg(b"old"))
         .await
         .unwrap();
     assert!(store.get(b"k").await.unwrap().is_none());
     store.invalidate(b"k").await.unwrap();
-    lane.query_args(&[b"HSET".as_slice(), physical, b"k", b"v"])
-        .await
-        .unwrap();
-    assert_eq!(
-        lane.query_args(&[b"PEXPIRE".as_slice(), physical, b"10000"])
-            .await,
-        Ok(Value::Integer(1))
-    );
+    query(
+        &shared,
+        Request::new("HSET").arg(physical).arg(b"k").arg(b"v"),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        query(&shared, Request::new("PEXPIRE").arg(physical).arg(b"10000"))
+            .await
+            .unwrap()
+            .value(),
+        Value::Integer(1)
+    ));
     assert!(matches!(
         store.get(b"k").await,
-        Err(RedisError::Transport(Error::Server(_)))
+        Err(RedisError::Transport(TransportError::Server(_)))
     ));
     store.invalidate(b"k").await.unwrap();
     assert!(store.get(b"k").await.unwrap().is_none());

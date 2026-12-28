@@ -1,0 +1,144 @@
+# Both transports target a single selected stream. Preserve standalone command
+# assertions from cluster tests separately. No distributed acceptance claim.
+[redis/src/cluster_handling/async_connection/mod.rs]
+20 | strings::ordered_keys | = | SET/GET on a single node.
+34 | collections::lists | - | RPUSH/LTRIM/EXPIRE command pipeline. Twin has no list verbs.
+58 363 397 433 | - | = | Cluster push channels and callbacks require RESP3, with no corresponding local builder.
+82 | - | = | Single-node routing by cluster routing descriptor has no local target selector.
+2084 2137 2186 2356 | - | = | Neither client tracks sharded subscription ownership, connection installation or resubscription.
+2238 2250 2268 2280 2291 | - | = | No fan-out result policies, first successful node selection or aggregate errors across nodes.
+
+[redis/src/cluster_handling/async_connection/request.rs]
+424 451 478 536 574 599 | - wire::error_codes_are_answers | = | No redirect strategy, retry budget or slot refresh for ASK, MOVED, READONLY or aborted transactions.
+615 628 655 675 | - | = | No multi-node target, missing slot wait, address registry or automatic seed reconnect.
+
+[redis/src/cluster_handling/async_connection/routing.rs]
+165 183 194 216 231 252 270 | - | = | No routing of pipelines by slots, primary preference, random node or cross-slot preflight.
+
+[redis/src/cluster_handling/client.rs]
+748 | - | = | No custom replica selection strategy.
+847 855 | - | = | Neither client has a RESP3 cluster push sender.
+1166 1172 1178 1185 1198 1211 1224 1237 1250 1261 | - | = | No seed list from which to infer, override or reconcile passwords, usernames, protocol or TLS settings.
+1267 1273 1282 1293 1308 1323 1336 1349 | - | = | No cluster-wide database choice or precedence between seeds and builder.
+1363 1376 1387 | - | = | No overall cluster timeout distinct from per-node request timeout.
+1401 1408 1421 1428 | - | = | No cluster builder propagating concurrency and write-buffer overrides to nodes.
+1440 1455 1460 | - | = | No randomized cluster retry floor, cap or backoff.
+1472 1480 1495 1510 1521 1532 1551 1576 1589 1610 | - | = | No client library name and version inherited or merged across seeds.
+
+[redis/src/cluster_handling/mod.rs]
+46 218 234 249 | - | = | NodeAddress and redirect endpoint parsing are cluster-specific. Neither client follows redirects.
+274 294 312 321 337 | - | = | No cluster node address map, fallback or per-node library metadata propagation.
+
+[redis/src/cluster_handling/read_routing/interface.rs]
+229 288 | - | = | Neither client exposes replica candidate lists or strategy factories.
+[redis/src/cluster_handling/read_routing/random_replica.rs]
+35 46 | - | = | No random replica choice for unkeyed or replica-only reads.
+[redis/src/cluster_handling/read_routing/round_robin_replica.rs]
+109 125 145 162 | - | = | No per-shard rotation counter or multi-range replica selection.
+
+[redis/src/cluster_handling/routing.rs]
+1156 1178 1379 1417 1433 1462 | - | = | No hash slot or primary destination derived from command spelling, FT.CREATE, MSETEX or packed bytes.
+1484 1513 1533 1553 1576 1607 | - | = | No key grouping, key/value/path splitting or same-slot recombination across shards.
+1622 1654 1678 1702 1726 1746 | - | = | No interleaving or reconciliation of short or excess replies from different shards.
+1766 1780 1797 1842 1856 | - | = | No logical, map or array reductions over shard responses or mismatched shard lengths.
+[redis/src/cluster_handling/slot_map.rs]
+242 333 363 372 390 408 664 | - | = | Neither client resolves slots or selects fallback addresses by replica policy.
+446 460 480 503 527 573 | - | = | No multi-slot node enumeration, duplicate or missing slot resolution.
+609 633 646 | - | = | No slot topology with shard groups or primary lookups.
+[redis/src/cluster_handling/slot_range_map.rs]
+57 71 82 | - | = | No slot-range index, gap lookup or sorted range iterator.
+[redis/src/cluster_handling/sync_connection/mod.rs]
+19 | strings::ordered_keys | = | SET and GET data path only, with the endpoint chosen by our fixture.
+34 | collections::lists | - | Exercise list updates in one pipeline. Twin omits list operations.
+56 | - | = | No explicit cluster route argument.
+301 307 | - | = | No channels or functions receiving RESP3 cluster pushes.
+[redis/src/cluster_handling/sync_connection/pipeline.rs]
+94 | group::ordered_updates | = | Two writes followed by reads in command order on one node.
+[redis/src/cluster_handling/topology.rs]
+129 137 | - | = | No parsing of hostless or wildcard CLUSTER SLOTS replies.
+
+[redis/src/sentinel.rs]
+5 25 47 82 105 | - | = | No Sentinel builder, independent Sentinel credentials or dynamic master and replica lookup.
+[redis/tests/test_sentinel.rs]
+122 136 153 174 213 1644 1659 1677 1703 | - | = | No Sentinel replica discovery, filtering of down nodes or master-name matching.
+259 306 | - | = | No Sentinel ROLE to INFO fallback or error selection under restricted commands.
+340 364 1109 1138 | - | = | No random or rotating choice of discovered replicas.
+540 555 570 587 1189 1205 1221 1238 | - | = | No iteration over failing, stale or disagreeing Sentinel nodes.
+603 621 639 653 1255 1272 1289 1304 | - | = | No Sentinel precedence between master-down, missing-master and IO errors.
+691 743 1349 1389 | - | = | No Sentinel clients resolving named servers into primary and replica connections.
+778 804 821 1424 1451 1482 | - | = | A Sentinel address and distinguishing a wrong service from IO failure require the Sentinel client.
+851 926 994 | - | = | No separate Sentinel/server TLS modes or paired CA configuration.
+1499 1548 1596 | - | = | No Sentinel lookup with separately configurable connect and response timeouts.
+1761 1826 | - | = | No r2d2 or bb8 pools backed by Sentinel.
+
+[redis/tests/test_cluster.rs]
+53 | group::direct_slots strings::ordered_keys | = | Same-tag writes and ordered MGET on a single cluster-enabled node. No slot discovery.
+59 76 | - transaction::commit_expiry wire::error_codes_are_answers | = | No migration following MOVED or ASK. Successful EXEC and redirect codes exercised separately.
+93 | - setup::database | = | No Valkey cluster-wide numbered database, only single-endpoint SELECT.
+1549 | crate/certificate_user_and_fallback | - | Same-tag writes and MGET over a mutually authenticated socket. No Twin TLS builder.
+145 1574 | crate/only_the_right_certificates_get_a_connection | - | Valid client certificate and rejection of wrong hostname or missing client certificate. Twin consumes a connected stream.
+161 | - | = | No builder accepting invalid hostnames.
+178 190 | setup::acl_login | = | Successful named-user login, data access and failed password on a standalone child.
+200 605 628 941 994 | - | = | No replica reads, READONLY negotiation or replica strategy.
+228 280 | scripts::two_keys | = | Multi-key EVAL and prepared script with ordered return values on the same node.
+249 | - wire::refuses_resp3 | = | RESP3 hash map representation unavailable.
+265 | - strings::ordered_keys group::direct_slots | = | No multi-shard split or merge. Guard MGET order and explicit cross-slot refusal on the single node.
+297 313 | group::ordered_updates | = | One SET, then HSET/ZADD and HGET/ZCARD in order. No cross-node routing.
+378 | group::ordered_updates group::hundred_reads | = | Order 100 writes and reads. Twin rejects a 100-command group by default and succeeds with batch_commands raised to 100. Transport accepts it by default. Both retain write replies.
+350 | - | = | No cluster-pipeline routing blacklist for SCRIPT KILL and related administrative commands.
+403 451 | - wire::truncated_or_clean_end | = | No cross-node pipeline or reading replies across automatic replacement. Terminal stream closure is tested.
+526 | group::middle_failure | = | Upstream ignored. Wrong-arity HSET among ten writes must preserve every other value and the next query.
+561 581 1410 | - | = | No discovery through null, unknown or partial slot endpoints.
+663 690 724 1054 | - probe/request_cut probe/failed_flush | = | No automatic IO retries, reconnect or exhaustion. Dispatch uncertainty is checked separately.
+753 796 842 892 | - wire::error_codes_are_answers | = | No redirection to a new or hostless node.
+1087 | wire::completed_error_once | = | A completed ERR surfaces immediately. The entire stream contains one GET followed by one distinct PING. No cluster slot rebuild API.
+1151 1161 1171 1192 | - | = | No once-per-node broadcast over all primaries or all nodes.
+1223 1253 1286 | - | = | Cannot split commands across nodes, recombine arrays or apply shard response policy.
+1342 1376 | - transaction::commit_expiry | = | No primary-vs-replica route decision for a packed transaction.
+1449 | runtime::closed | = | Repeated operations fail without panic after losing the only server.
+1469 1500 | - | = | No reconnect for one or many destinations after complete cluster loss.
+1528 | - | runtime::empty | Empty commands and pipelines are refused by Twin. A transport Request always starts with a verb field.
+1607 1653 | - | = | No node mapping or cluster-host to TLS-name translation.
+1718 | setup::database | = | Only the live PING validation step transfers. No r2d2 integration.
+
+[redis/tests/test_cluster_async.rs]
+73 | group::direct_slots strings::ordered_keys | = | Exact same-tag SET and MGET on one dedicated cluster-enabled primary.
+81 | - setup::database | = | No per-node Valkey database propagation. Single endpoint SELECT checked separately.
+132 | - probe/abandon_middle group::middle_failure | = | No fire-and-forget flag. Abandoned and failed replies must still drain.
+162 616 792 1197 3483 3531 3574 | - | = | No per-node repair, failover, or routing around a lost replica.
+211 227 | scripts::write_and_read | = | EVAL and prepared SET/GET script return the supplied argument.
+243 272 308 2707 | - | = | No directing flushes, INFO or other commands to a chosen node, address or group.
+386 | - wire::refuses_resp3 | = | No RESP3 cluster map response.
+403 | group::direct_slots group::ordered_updates | = | Independent writes and subsequent GET results over one connection, including same-tag keys.
+418 | group::crossslot_error group::direct_slots | = | Preserve the rejected command's position and following success with both scripted and real CROSSSLOT replies.
+455 | - strings::ordered_keys group::direct_slots | = | No multi-shard MSET or reassembly. Check MGET order and cross-slot refusal separately.
+470 | transaction::commit_expiry | = | Atomic SET and EXPIRE return OK and 1 on one reserved connection.
+487 504 | - transaction::commit_expiry wire::error_codes_are_answers | = | No resubmission when the hash slot moves.
+4918 | crate/certificate_user_and_fallback | - | SET and GET over mutual TLS. No Twin TLS builder.
+522 4939 | crate/only_the_right_certificates_get_a_connection | - | Test mTLS, name mismatch and absent identity on transport. No Twin dialer.
+539 558 | - | = | No insecure cluster TLS switch or node remapping.
+814 838 3653 | - | = | No node host inference or partial slot map creation.
+867 896 1890 1950 | - | = | No READONLY negotiation or replica rotation.
+933 965 1035 1069 1127 1382 1433 1488 1538 1668 1747 1785 1836 | - wire::error_codes_are_answers | = | No ASKING, redirect chain, slot refresh, retry budget or rerouting after an error.
+1269 1342 | - | = | No registry of known and unknown node addresses for targeted reconnect.
+1581 2023 2096 2199 2275 2370 2444 2525 | - | = | No background slot refresh, seed preservation, connection locks or reconnect races.
+1700 2635 2645 2655 2676 | - | = | No fan-out to distinct nodes alongside unrelated slow operations.
+2771 2801 2841 2875 2902 2934 2975 3001 3171 3200 3260 | - | = | No cross-node numeric, logical, success, nil, map or array response aggregation.
+3034 3069 3113 3291 3324 | - | = | No multi-shard subrequests, partial retry, ASKING or ordered reassembly.
+3367 | setup::acl_login | = | Named user authentication and SET/GET with the default user disabled on one server.
+3392 3430 3717 3750 3778 3847 | - | = | Neither transport automatically repairs or redirects an IO failure or retains replacement nodes.
+3623 | wire::completed_error_once | = | Count a single GET after an ordinary server rejection, observe silence, then a PING and no extra bytes through EOF. No cluster retry strategy.
+3693 | runtime::closed | = | Repeated failed requests after server loss with no panic.
+3903 | - runtime::dropped_handles runtime::real_dropped_handles runtime::drop_blocked_lease runtime::drop_during_drain runtime::abandoned_watchdog runtime::final_handle_watchdog transaction::cancellation::retained_pool runtime::unsupported_modes | = | No cluster actor. Guard cancellation on a one-slot pool, last-handle shutdown, late GET drainage and silence expiry. No multi-node cancellation claim.
+3956 | runtime::cancelled_rejection probe/abandon_middle | = | After a dropped caller and TRYAGAIN, observe one dispatch, no further request for 100 ms and an intact following PING. No cluster retry engine.
+4007 | - | = | No lazy cluster connection constructor.
+4017 | - | runtime::empty | Twin refuses zero-field requests. No zero-command transport Request exists.
+4115 4135 4177 | publisher::channel_and_pattern publisher::shard | - runtime::excluded_verbs | Regular, pattern and shard publication with payloads before unsubscribe and zero counts afterward. A separate RESP2 socket subscribes. No cluster routing, config or push sender. Twin cannot publish.
+4156 | publisher::shard | - runtime::excluded_verbs | PUBSUB SHARDNUMSUB returns the shard channel and count on one node. Twin cannot request counts. Neither client subscribes.
+4257 4284 | - runtime::unsupported_modes | = | No cluster channel registration, push receiver drop or partial unsubscription.
+4400 4480 4557 | - | = | No subscription reconnect, shard/channel replay or retry policy on failed subscribe.
+4642 4648 4654 4660 4671 4678 4685 4776 | - runtime::unsupported_modes | = | No multi-ack subscription or SUNSUBSCRIBE tracking during slot migration.
+4997 | transaction::watched_pair | = | WATCH, two writes and reads, and release of watch after EXEC.
+5023 | transaction::conflict | = | Concurrent write aborts EXEC. Only an explicit new transaction may commit.
+5072 5102 | - transaction::unwatch | = | No automatic retry or error on None from a transaction closure. Exercise explicit cleanup.
+5151 5234 5334 5413 | - | = | No topology generations, recursive redirects or competing node replacement.

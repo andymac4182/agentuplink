@@ -14,8 +14,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let io = tokio::net::TcpStream::connect(address).await?;
     io.set_nodelay(true)?;
-    let lane = redis_twin::Session::with_config(io, redis_twin::Config::default())?.into_lane()?;
-    let redis = RedisStore::new(lane, b"mesh-cache-example", 128, 4096)?;
+    let shared = redis_transport::share_verified(io, redis_transport::SharedConfig::default());
+    let redis = RedisStore::new(shared, b"mesh-cache-example", 128, 4096)?;
     let cache = Layered::new(
         MemoryStore::new(64, 8, 64 * 1024)?,
         redis,

@@ -76,7 +76,14 @@ cargo run --locked --manifest-path tests/redis-transport-contract/Cargo.toml --f
 cargo test --release --locked --manifest-path crates/redis-twin/measure/Cargo.toml
 ```
 
-For the two optional live tests, set `REDIS_TWIN_TEST_ADDRESS` to a disposable loopback Redis socket address, then run `cargo test --locked -p redis-twin --test redis -- --ignored`. The [measurement guide](measure/README.md) covers the standalone counting allocator, macOS retired instruction counters, negative controls, saturation and side-by-side runs. In-memory counters measure client and fixture work. They do not predict a network percentile.
+Each optional live test starts its own `redis-server` on IPv4 loopback.
+Leave Redis address settings unset. Each lane or pooled connection has
+five seconds to connect and confirm the child PID and run ID on that
+socket. The test explicitly closes its fixture. Follow the
+[review hold and bounded run plan](../../docs/testing.md#redis-contract-fixture-review)
+before enabling ignored tests.
+
+The [measurement guide](measure/README.md) covers the standalone counting allocator, macOS retired instruction counters, negative controls, saturation and side-by-side runs. In-memory counters measure client and fixture work. They do not predict a network percentile.
 
 Compare the catalog batcher and both candidate clients with the
 [shared race](../../tests/redis-transport-contract/race/README.md). Keep

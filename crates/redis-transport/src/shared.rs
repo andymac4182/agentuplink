@@ -1,11 +1,12 @@
 //! One connection that many callers share.
 //!
 //! Commands that wait for it go out together.  Over TLS, Redis takes one TLS
-//! record from a connection in each turn of its loop, and with `appendfsync
-//! always` a turn ends with a sync of the disk, so a command in a record of
-//! its own costs its connection a whole sync.  The first commands go at once,
-//! and those that come while [`SharedConfig::batches`] batches are unanswered
-//! go in one record after them.  A quiet connection waits for nothing.
+//! record from a connection in each turn of its loop.  On a Redis that syncs
+//! its disk for every turn, a command in a record of its own costs a whole
+//! sync.  In-memory ElastiCache and Valkey have no such stall, so a gathered
+//! batch is written and flushed at once.  The first commands go at once, and
+//! those that come while [`SharedConfig::batches`] batches are unanswered go
+//! in one record after them.  A quiet connection waits for nothing.
 //!
 //! One task owns the socket, the queue and every deadline.  It alone decides
 //! that a command leaves, in the step that puts its bytes in front of the
@@ -45,7 +46,7 @@ use crate::{
     error::{Error, Kind, Sent, Stage, Violation, broken},
     line::unasked,
     reply::{ReplyLimits, Scan, Scanner, Value, Values},
-    request::{Caller, Parcel, Place, Reply, Request},
+    request::{Caller, Parcel, Place, Reply, Request, short_get_key},
     words::{Left, Taken},
 };
 
@@ -874,6 +875,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             }
             started.get_or_insert(now);
             commands += parcel.commands;
+            let get_width = short_get_key(&parcel.bytes).map(<[u8]>::len);
             if commands == parcel.commands && size > self.config.batch_bytes {
                 // Alone, so it need not be copied.
                 std::mem::swap(&mut self.out, &mut parcel.bytes);
@@ -886,6 +888,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 parcel: Some(parcel),
                 ends_batch: None,
             });
+            if let Some(width) = get_width {
+                self.gather_get_run(width, &mut commands, &mut freed);
+            }
         }
         if freed > 0 {
             self.room.leave(freed);
@@ -898,6 +903,64 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             if self.silent.is_none() {
                 self.set_silent(Some(now));
             }
+        }
+    }
+
+    /// After a short `GET`, take following equal-width `GET`s as one tiled run.
+    fn gather_get_run(&mut self, width: usize, commands: &mut usize, freed: &mut u64) {
+        while let Some(next) = self.waiting.front() {
+            let Some(key) = short_get_key(&next.bytes) else {
+                break;
+            };
+            if key.len() != width {
+                break;
+            }
+            let size = next.bytes.len();
+            let abandoned = next.abandoned();
+            if !abandoned {
+                let full = self.out.len() + size > self.config.batch_bytes
+                    || *commands + next.commands > self.config.batch_commands;
+                if full && next.deadline > Instant::now() {
+                    break;
+                }
+            }
+            let Some(mut parcel) = self.waiting.pop_front() else {
+                break;
+            };
+            *freed += Taken::share(parcel.commands, size);
+            if abandoned {
+                continue;
+            }
+            #[cfg(test)]
+            if let Some(hook) = self.before_dispatch.take() {
+                hook();
+            }
+            let deadline = self.room.until(parcel.deadline);
+            if deadline <= Instant::now() {
+                parcel.go_back(Err(Error::unsent(Kind::TimedOut, Stage::Queue)));
+                continue;
+            }
+            if !parcel.sent.set() {
+                continue;
+            }
+            *commands += parcel.commands;
+            // Framing is identical across the run; only the key bytes change.
+            let start = self.out.len();
+            if start >= size {
+                self.out.extend_from_within(start - size..start);
+                if let Some(key) = short_get_key(&parcel.bytes) {
+                    let key_at = self.out.len() - 2 - key.len();
+                    self.out[key_at..key_at + key.len()].copy_from_slice(key);
+                }
+            } else {
+                self.out.extend_from_slice(&parcel.bytes);
+            }
+            parcel.bytes.clear();
+            self.owed.push_back(Owed {
+                left: parcel.commands,
+                parcel: Some(parcel),
+                ends_batch: None,
+            });
         }
     }
 
@@ -918,6 +981,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         }
         if self.unflushed {
             self.room.check_drain()?;
+            // In-memory Redis has no fsync stall, so flush as soon as the
+            // gathered bytes are written rather than waiting for another turn.
             match Pin::new(&mut self.stream).poll_flush(context) {
                 Poll::Ready(Ok(())) => self.unflushed = false,
                 Poll::Ready(Err(error)) => return Err(broken(&error)),
@@ -1019,7 +1084,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         let mut completed = None;
         while !rest.is_empty() {
             let owed = self.owed.front_mut().ok_or(Violation::Unasked)?;
-            let (here, whole) = match self.scanner.scan(rest)? {
+            let (here, whole) = match self.scanner.scan(rest, owed.left)? {
                 Scan::Whole(end) => (end, true),
                 Scan::More => (rest.len(), false),
             };
@@ -1058,7 +1123,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             && let Some(parcel) = &owed.parcel
             && at < parcel.bytes.len()
         {
-            let Scan::Whole(end) = self.scanner.scan(&parcel.bytes[at..])? else {
+            let Scan::Whole(end) = self.scanner.scan(&parcel.bytes[at..], owed.left)? else {
                 break;
             };
             at += end;
@@ -1281,6 +1346,96 @@ mod tests {
     use std::{sync::Barrier, task::Waker, thread};
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn in_place_budget_is_for_one_request_even_with_a_neighbour() {
+        use tokio::io::{AsyncWriteExt, duplex};
+
+        const ANSWERS: &[u8] = b":1\r\n:22\r\n*1\r\n$-1\r\n";
+        for (bytes, values, response, split) in [
+            (4, 4, &ANSWERS[..4], 0),
+            (9, 4, &ANSWERS[..9], 0),
+            // Split immediately before the ninth-byte LF. Finishing that
+            // value leaves either two bytes or no slots for later replies.
+            (11, 4, &ANSWERS[..9], 8),
+            (32, 2, b"*1\r\n$-1\r\n", 8),
+            (ANSWERS.len(), 4, ANSWERS, 0),
+            (ANSWERS.len(), 4, ANSWERS, 8),
+        ] {
+            // Start each manual poll sequence with fresh cooperative budget.
+            tokio::task::yield_now().await;
+            // The request fits the batch. Its cleared parcel keeps enough
+            // room for read_once to take the answer in place.
+            let (io, mut peer) = duplex(2 * BUSY_INPUT);
+            let (shared, mut driver) = Driver::pair(
+                io,
+                SharedConfig {
+                    batch_bytes: 2 * BUSY_INPUT,
+                    reply: ReplyLimits {
+                        bytes,
+                        values,
+                        ..ReplyLimits::default()
+                    },
+                    ..SharedConfig::default()
+                },
+            );
+            let end = Instant::now() + Duration::from_millis(100);
+            let first = Request::new("ECHO")
+                .arg(vec![b'x'; BUSY_INPUT])
+                .and("PING")
+                .and("PING");
+            let mut first = pin!(shared.run(first, end));
+            let mut next = pin!(shared.run(Request::new("PING"), end));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+            assert_eq!(driver.owed.len(), 2);
+            assert!(driver.input.is_empty());
+            let mut sent = vec![0; 2 * BUSY_INPUT];
+            let count = peer.read(&mut sent).await.unwrap();
+            assert!(sent[..count].ends_with(&b"*1\r\n$4\r\nPING\r\n".repeat(3)));
+
+            if split != 0 {
+                peer.write_all(&response[..split]).await.unwrap();
+                assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+                assert!(driver.input.is_empty());
+                assert_eq!(driver.owed.len(), 2);
+                assert!(first.as_mut().poll(&mut cx).is_pending());
+                assert!(next.as_mut().poll(&mut cx).is_pending());
+            }
+            let complete = response == ANSWERS;
+            let mut input = response[split..].to_vec();
+            if complete {
+                input.extend_from_slice(b":333333\r\n");
+            }
+            peer.write_all(&input).await.unwrap();
+            assert_eq!(Pin::new(&mut driver).poll(&mut cx).is_pending(), complete);
+            let Poll::Ready(first) = first.poll(&mut cx) else {
+                panic!("pipeline still pending")
+            };
+            let Poll::Ready(next) = next.poll(&mut cx) else {
+                panic!("neighbour still pending")
+            };
+            if complete {
+                let reply = first.unwrap();
+                let mut values = reply.values();
+                assert!(matches!(values.next(), Some(Value::Integer(1))));
+                assert!(matches!(values.next(), Some(Value::Integer(22))));
+                let Some(Value::Array(mut last)) = values.next() else {
+                    panic!("last reply")
+                };
+                assert!(matches!(last.next(), Some(Value::Null)));
+                assert!(last.next().is_none() && values.next().is_none());
+                assert!(matches!(next.unwrap().value(), Value::Integer(333333)));
+            } else {
+                assert!(shared.protocol_failed());
+                for error in [first.unwrap_err(), next.unwrap_err()] {
+                    assert_eq!(error, Error::unanswered(Kind::Protocol(Violation::Limit)));
+                }
+            }
+        }
+    }
 
     /// Threads send as fast as they can while the mailbox closes.  Whatever
     /// was accepted must come out.  With `try_recv` in [`poll_last`] a message

@@ -1,8 +1,8 @@
-//! Exercise the real lane and count commands on its socket, without a server.
+//! Exercise the real shared connection and count commands on its socket, without a server.
 use bytes::BytesMut;
 use mesh_cache::store::Store;
-use mesh_cache_distributed::redis::{RedisError, RedisStore};
-use redis_twin::{Error, Lane, Session, Value, wire::Decoder};
+use mesh_cache_distributed::redis::{MAX_REQUEST, RedisError, RedisStore, TransportError};
+use redis_transport::{Shared, SharedConfig, share_verified};
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
@@ -14,11 +14,17 @@ struct Peer {
     pending: BytesMut,
 }
 
-fn fixture() -> (Lane, Peer) {
-    let (client, io) = duplex(4096);
-    let lane = Session::new(client).into_lane().unwrap();
+fn fixture() -> (Shared, Peer) {
+    let (client, io) = duplex(2 << 20);
+    let shared = share_verified(
+        client,
+        SharedConfig {
+            queue_bytes: MAX_REQUEST,
+            ..SharedConfig::default()
+        },
+    );
     (
-        lane,
+        shared,
         Peer {
             io,
             pending: BytesMut::new(),
@@ -26,28 +32,50 @@ fn fixture() -> (Lane, Peer) {
     )
 }
 
+fn parse_command(pending: &mut BytesMut) -> Option<Vec<Vec<u8>>> {
+    let bytes = pending.as_ref();
+    if bytes.first() != Some(&b'*') {
+        return None;
+    }
+    let header = bytes.windows(2).position(|pair| pair == b"\r\n")?;
+    let count: usize = std::str::from_utf8(&bytes[1..header]).ok()?.parse().ok()?;
+    let mut at = header + 2;
+    let mut args = Vec::with_capacity(count);
+    for _ in 0..count {
+        if bytes.get(at) != Some(&b'$') {
+            return None;
+        }
+        let line = bytes[at + 1..]
+            .windows(2)
+            .position(|pair| pair == b"\r\n")?;
+        let len: usize = std::str::from_utf8(&bytes[at + 1..at + 1 + line])
+            .ok()?
+            .parse()
+            .ok()?;
+        let start = at + 1 + line + 2;
+        let end = start.checked_add(len)?;
+        if bytes.len() < end + 2 {
+            return None;
+        }
+        args.push(bytes[start..end].to_vec());
+        at = end + 2;
+    }
+    let _ = pending.split_to(at);
+    Some(args)
+}
+
 impl Peer {
     async fn command(&mut self) -> Vec<Vec<u8>> {
-        let mut decoder = Decoder::default();
-        let args = loop {
-            if let Some(request) = decoder.decode(&mut self.pending).unwrap() {
-                let Value::Array(args) = request else {
-                    panic!("expected command")
-                };
-                break args;
+        loop {
+            if let Some(args) = parse_command(&mut self.pending) {
+                return args;
             }
             let read = timeout(Duration::from_secs(4), self.io.read_buf(&mut self.pending))
                 .await
                 .expect("missing command")
                 .unwrap();
-            assert_ne!(read, 0, "lane closed before the expected command");
-        };
-        args.into_iter()
-            .map(|arg| match arg {
-                Value::Bulk(Some(data)) => data,
-                _ => panic!("expected bulk command argument"),
-            })
-            .collect()
+            assert_ne!(read, 0, "connection closed before the expected command");
+        }
     }
 
     async fn reply(&mut self, data: &[u8]) {
@@ -67,8 +95,8 @@ impl Peer {
 
 #[tokio::test(start_paused = true)]
 async fn one_command_per_operation_and_round_trip_reduces_remaining_lifetime() {
-    let (lane, mut peer) = fixture();
-    let store = RedisStore::new(lane, b"test", 16, 10).unwrap();
+    let (shared, mut peer) = fixture();
+    let store = RedisStore::new(shared, b"test", 16, 10).unwrap();
     let key = b"mesh-cache\x01\0\0\0\x04test\0k".as_slice();
     tokio::join!(
         async move {
@@ -116,7 +144,7 @@ async fn one_command_per_operation_and_round_trip_reduces_remaining_lifetime() {
 
 #[tokio::test]
 async fn invalid_limits_and_inputs_send_nothing() {
-    let (lane, peer) = fixture();
+    let (shared, peer) = fixture();
     for (namespace, keys, values) in [
         (b"".as_slice(), 1, 1),
         (b"ns", 0, 1),
@@ -125,11 +153,11 @@ async fn invalid_limits_and_inputs_send_nothing() {
         (b"ns", 1, usize::MAX),
     ] {
         assert!(matches!(
-            RedisStore::new(lane.clone(), namespace, keys, values),
+            RedisStore::new(shared.clone(), namespace, keys, values),
             Err(RedisError::InvalidConfiguration)
         ));
     }
-    let store = RedisStore::new(lane, b"ns", 1, 1).unwrap();
+    let store = RedisStore::new(shared, b"ns", 1, 1).unwrap();
     assert!(matches!(
         store.get(b"xx").await,
         Err(RedisError::KeyTooLarge)
@@ -153,30 +181,33 @@ async fn invalid_limits_and_inputs_send_nothing() {
 
 #[tokio::test]
 async fn lost_write_reply_remains_ambiguous() {
-    let (lane, mut peer) = fixture();
-    let store = RedisStore::new(lane, b"ns", 8, 8).unwrap();
+    let (shared, mut peer) = fixture();
+    let store = RedisStore::new(shared, b"ns", 8, 8).unwrap();
     let (written, ()) = tokio::join!(store.put(b"k", b"v", Duration::from_secs(1)), async move {
         let command = peer.command().await;
         assert_eq!(command[0].as_slice(), b"SET");
         drop(peer);
     });
-    assert_eq!(written, Err(RedisError::Transport(Error::OutcomeUnknown)));
+    assert_eq!(
+        written,
+        Err(RedisError::Transport(TransportError::OutcomeUnknown))
+    );
     assert_eq!(
         store.invalidate(b"k").await,
-        Err(RedisError::Transport(Error::NotDispatched))
+        Err(RedisError::Transport(TransportError::NotDispatched))
     );
 }
 
 #[tokio::test]
 async fn errors_and_unexpected_responses_are_not_replayed() {
-    let (lane, mut peer) = fixture();
-    let store = RedisStore::new(lane, b"ns", 8, 2).unwrap();
+    let (shared, mut peer) = fixture();
+    let store = RedisStore::new(shared, b"ns", 8, 2).unwrap();
     tokio::join!(
         async move {
             let result = store.put(b"k", b"v", Duration::from_secs(1)).await;
             assert_eq!(
                 result,
-                Err(RedisError::Transport(Error::Server("ERR".into())))
+                Err(RedisError::Transport(TransportError::Server("ERR".into())))
             );
             assert!(matches!(
                 store.get(b"k").await,
@@ -208,13 +239,13 @@ async fn errors_and_unexpected_responses_are_not_replayed() {
 
 #[tokio::test(start_paused = true)]
 async fn overlapping_long_binary_namespaces_keep_distinct_physical_keys_and_results() {
-    let (lane, mut peer) = fixture();
+    let (shared, mut peer) = fixture();
     let mut a = vec![0xff; 160];
     a.extend_from_slice(b"\0\r\n");
     let mut b = a.clone();
     b.push(b'/');
-    let left = RedisStore::new(lane.clone(), &a, 2, 8).unwrap();
-    let right = RedisStore::new(lane, &b, 2, 8).unwrap();
+    let left = RedisStore::new(shared.clone(), &a, 2, 8).unwrap();
+    let right = RedisStore::new(shared, &b, 2, 8).unwrap();
     // Both namespace+key concatenations are identical without the length.
     // Require both commands on the wire before sending either reply.
     let (first, second, ()) = tokio::join!(
@@ -242,21 +273,21 @@ async fn overlapping_long_binary_namespaces_keep_distinct_physical_keys_and_resu
 
 #[tokio::test(start_paused = true)]
 async fn a_seven_digit_physical_key_can_just_fill_the_lane_request_limit() {
-    let (lane, mut peer) = fixture();
+    let (shared, mut peer) = fixture();
     // A 64 KiB namespace needs more than two length bytes. Six decimal
     // digits become seven after namespacing, including one more RESP byte.
     let namespace = vec![0xa5; 65_536];
     let key = vec![0xff; 983_001];
-    let store = RedisStore::new(lane, &namespace, key.len(), 1).unwrap();
+    let store = RedisStore::new(shared, &namespace, key.len(), 1).unwrap();
     let fits = &key[..983_000];
     let mut expected = b"*2\r\n$3\r\nDEL\r\n$1048551\r\nmesh-cache\x01\0\x01\0\0".to_vec();
     expected.extend_from_slice(&namespace);
     expected.extend_from_slice(fits);
     expected.extend_from_slice(b"\r\n");
-    assert_eq!(expected.len(), redis_twin::wire::MAX_REQUEST);
+    assert_eq!(expected.len(), MAX_REQUEST);
 
     // All pass the store's key check. Only the final DEL fits on the wire.
-    let over = RedisError::Transport(Error::NotDispatched);
+    let over = RedisError::Transport(TransportError::NotDispatched);
     assert_eq!(store.invalidate(&key).await, Err(over.clone()));
     assert_eq!(store.get(fits).await.unwrap_err(), over);
     assert_eq!(
@@ -284,8 +315,8 @@ async fn unpromoted_redis_hits_move_only_after_the_last_reader() {
         MemoryStore,
         layers::{Layered, Limits},
     };
-    let (lane, mut peer) = fixture();
-    let store = RedisStore::new(lane, b"test", 16, 128).unwrap();
+    let (shared, mut peer) = fixture();
+    let store = RedisStore::new(shared, b"test", 16, 128).unwrap();
     let physical = b"mesh-cache\x01\0\0\0\x04test\0k".as_slice();
     let local = MemoryStore::new(1, 1, 4).unwrap();
     let cache = Layered::new(local, store, Limits::default()).unwrap();

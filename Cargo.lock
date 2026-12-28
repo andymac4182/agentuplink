@@ -2080,7 +2080,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "mesh-cache",
- "redis-twin",
+ "redis-transport",
  "tokio",
 ]
 
@@ -2091,13 +2091,6 @@ dependencies = [
  "bytes",
  "http",
  "mesh-cache",
-]
-
-[[package]]
-name = "mesh-redis"
-version = "0.1.0"
-dependencies = [
- "tokio",
 ]
 
 [[package]]
@@ -2849,20 +2842,11 @@ dependencies = [
 name = "redis-transport"
 version = "0.1.0"
 dependencies = [
+ "atomic-waker",
+ "crossbeam-queue",
  "rcgen",
  "tokio",
  "tokio-rustls",
-]
-
-[[package]]
-name = "redis-twin"
-version = "0.1.0"
-dependencies = [
- "atomic-waker",
- "bytes",
- "crossbeam-queue",
- "mesh-redis",
- "tokio",
 ]
 
 [[package]]

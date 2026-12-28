@@ -298,6 +298,46 @@ fn dispatch_decisions_are_final_until_reuse() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_lost_parcel_wakes_the_caller_on_either_side_of_dispatch() {
+    for claimed in [false, true] {
+        let (shared, mut driver, mut peer) = fixture(SharedConfig::default());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut write = pin!(shared.run(Request::new("INCR").arg("k"), deadline));
+        let wake = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&wake));
+        assert!(
+            write
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        driver.collect(&mut Context::from_waker(Waker::noop()));
+        // Lose the parcel without calling go_back or closing the driver.
+        // The receiver still owns a reusable sender.
+        if claimed {
+            driver.gather();
+            drop(driver.owed.front_mut().unwrap().parcel.take().unwrap());
+        } else {
+            let parcel = driver.waiting.pop_front().unwrap();
+            driver
+                .room
+                .leave(Taken::share(parcel.commands, parcel.bytes.len()));
+            drop(parcel);
+        }
+        assert!(wake.0.load(Ordering::Acquire));
+        let expected = if claimed {
+            Error::unanswered(Kind::Closed)
+        } else {
+            Error::unsent(Kind::Closed, Stage::Queue)
+        };
+        assert_eq!(ready_now(write).unwrap_err(), expected);
+        assert_credit(&shared, 0, 0);
+        drop(driver);
+        assert_eq!(ready_now(peer.read(&mut [0])).unwrap(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn driver_loss_after_dispatch_before_write_is_ambiguous_only_for_the_claimed_request() {
     let (shared, mut driver, mut peer) = fixture(SharedConfig {
         batch_commands: 1,

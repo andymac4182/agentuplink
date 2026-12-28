@@ -1,0 +1,53 @@
+import CatalogBatch
+
+/- Each inner list records the winning input IDs in one Rust gather.
+   The longer scan cases also prefix the number consumed, so a round
+   of refusals cannot hide a shift in the remaining queue. -/
+namespace Redis.Comparison
+open CatalogBatch
+
+def input (n i : Nat) : Entry :=
+  let mode := n / 6^i % 6
+  let work := match mode with
+    | 1 => Work.pipeline 0 0
+    | 2 => Work.single (16384 + 16)
+    | _ => Work.single 16
+  ⟨i, work, mode != 4, 1, if mode == 3 then some 1 else none,
+   if mode == 5 then .givenUp else .waiting⟩
+
+def rounds (measure : Bool) : Nat → List Entry → List (List Nat)
+  | 0, _ | _, [] => []
+  | k+1, x :: xs =>
+    let r := gather 16384 (x :: xs) 64 __SCAN_LIMIT__ none
+    let ids := r.1.map Entry.id
+    let row := if measure then ((x :: xs).length - r.2.length) :: ids else ids
+    row :: rounds measure k r.2
+
+def observed : List (List (List Nat)) := __RUST_GROUPS__
+
+-- Reproduce the alternating refusal modes of the Rust scan test. The
+-- final live command sits at the last included or first excluded position.
+def refused (i : Nat) : Entry :=
+  let mode := i % 3
+  ⟨i+2, .single 16, mode != 0, 1, if mode == 1 then some 1 else none,
+   if mode == 2 then .givenUp else .waiting⟩
+
+def boundary (live : Bool) (skipped : Nat) : List Entry :=
+  { input 0 0 with live := live } :: ((List.range skipped).map refused ++ [input 0 1])
+
+def scanObserved : List (List (List Nat)) := __RUST_SCAN__
+
+set_option maxRecDepth 4096 in
+theorem rustAgreement :
+    (List.range 216).map (fun n => rounds false 3 ([0,1,2].map (input n))) = observed := by
+  rfl
+
+set_option maxRecDepth 4096 in
+theorem scanAgreement :
+    [boundary true 254, boundary true 255, boundary false 254, boundary false 255].map
+      (rounds true 2) = scanObserved := by
+  rfl
+
+#print axioms rustAgreement
+#print axioms scanAgreement
+end Redis.Comparison
