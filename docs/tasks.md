@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T12:27:56+10:00
+Last updated: 2026-12-28T12:32:18+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5887,3 +5887,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T12:21:48+10:00 | M7-C266 | final response regression tightened | codex-heron applied the same absolute one-second departure deadline to the stalled writer, client answer and ingress terminal record. The test also checks both terminal outcomes on the owner and identifies the original stream. No runtime changes. Awaiting coordinator tests. |
 | 2026-12-28T12:27:56+10:00 | M7-C266 | incoming authorization, awaiting tests | codex-heron moved opt-in tracking to the authenticated peer callback before the first consumer read. A two-request loopback regression holds that read through the last owner release and requires a typed owner-changed refusal with no further device OPEN. The local writer still lacks transport-level delivery confirmation. That API needs coordination with the transport owner. |
 | 2026-12-28T12:27:56+10:00 | M7-C261 through M7-C269 | coordinator results on `6d2b7079` | Coordinator reported 218 focused passes. The tightened final-answer test on `9ba5b3a8`, later corrections, persistence and real rolling controls require separate evidence. |
+| 2026-12-28T12:32:18+10:00 | M7-C269 | peer key crossing at publication, awaiting tests | codex-heron rechecks signed peer activation and expiry times crossed between route verification and directory replacement. A deterministic two-key regression distinguishes losing the proven key at zero tolerance from retaining its proof or tolerating the loss. Route evaluation stays outside the watch lock. Coordinator reruns pending. |

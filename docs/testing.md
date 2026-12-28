@@ -145,6 +145,11 @@ member and sticky placement before closing M7-C269.
 
 ### Joined relay checks
 
+Run `even_out_rechecks_the_proven_peer_key_at_publication` for renewal with
+two overlapping signed keys. The case with no tolerance must invalidate the
+queued release when its proven pin expires. Expiry of the other key and an
+interruption within tolerance must retain the ready period.
+
 Run the focused tests first, including the active forwarded read beside
 an idle exit (request FIN acknowledged before release, then an exact 200
 response on that stream, both exchange directions complete without error,

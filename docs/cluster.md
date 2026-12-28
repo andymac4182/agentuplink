@@ -873,7 +873,11 @@ load header and queued releases all check the same clock-offset and node
 boot-fence states as `/readyz`. A clock warning or one outlier preserves
 settling. A confirmed clock fault or a lost boot fence resets it. The membership
 publisher checks both signed route sets and rechecks both trust deadlines
-as it replaces the directory. A synchronous read of expired trust also
+as it replaces the directory. If a signed peer key activates or expires
+during that check, the publisher evaluates readiness at the change before
+replacing the directory. Losing the proven pin resets settling when it
+makes the relay unready. A surviving proof or a tolerated loss preserves
+the interval. A synchronous read of expired trust also
 restarts settling, even if the owner sees renewed evidence at its next sweep.
 A catalog outage restarts the interval even if the peer admissions and
 proofs survive. An ordinary renewal with usable evidence preserves it.

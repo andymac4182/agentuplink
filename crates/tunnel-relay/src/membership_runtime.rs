@@ -1577,13 +1577,35 @@ impl PublishedState {
         local: &str,
         now: DateTime<Utc>,
         monotonic_now: Instant,
+        change: &mut Option<DateTime<Utc>>,
     ) -> bool {
         if self.readiness != MembershipReadiness::Ready
             || trust_window_expired(self.evidence, &self.verifier, now, monotonic_now)
         {
             return false;
         }
-        let mut targets = route_targets_at(&self.verifier, now);
+        let mut targets = route_targets_observing(&self.verifier, now, |membership| {
+            if membership.node_id() == local {
+                return;
+            }
+            // PeerRouteTarget uses early activation with skew and strict
+            // expiry. Remember only the next possible change to the set.
+            let record = membership.record();
+            let keys = membership
+                .keys()
+                .iter()
+                .filter(|key| !key.revoked)
+                .map(|key| (key.not_before, key.expires_at));
+            for (from, until) in std::iter::once((record.not_before, record.expires_at)).chain(keys)
+            {
+                let start = from.checked_sub_signed(membership.activation_skew());
+                for at in [start, Some(until)].into_iter().flatten() {
+                    if at > now && change.is_none_or(|next| at < next) {
+                        *change = Some(at);
+                    }
+                }
+            }
+        });
         if targets.is_empty() {
             // Even a single-relay directory must supply its own key.
             return false;
@@ -2515,6 +2537,14 @@ impl MembershipChanges {
 }
 
 fn route_targets_at(verifier: &MembershipVerifier, now: DateTime<Utc>) -> Vec<PeerRouteTarget> {
+    route_targets_observing(verifier, now, |_| {})
+}
+
+fn route_targets_observing(
+    verifier: &MembershipVerifier,
+    now: DateTime<Utc>,
+    observe: impl FnMut(&VerifiedMembership),
+) -> Vec<PeerRouteTarget> {
     let Ok(checkpoint) = verifier.fresh_checkpoint(now) else {
         return Vec::new();
     };
@@ -2527,6 +2557,7 @@ fn route_targets_at(verifier: &MembershipVerifier, now: DateTime<Utc>) -> Vec<Pe
                 .get(membership.node_id())
                 .is_some_and(|minimum| membership.record().record_version >= *minimum)
         })
+        .inspect(observe)
         .filter_map(|membership| PeerRouteTarget::from_verified_membership(&membership, now))
         .take(MAX_MEMBERSHIP_RECORDS)
         .collect()
@@ -3231,7 +3262,7 @@ impl MembershipOwner {
         self.publish_at_boundary(|| (Utc::now(), Instant::now()));
     }
 
-    fn publish_at_boundary(&self, clock: impl FnOnce() -> (DateTime<Utc>, Instant)) {
+    fn publish_at_boundary(&self, mut clock: impl FnMut() -> (DateTime<Utc>, Instant)) {
         // With no runtime handle left there is no reader to publish to.
         let Some(shared) = self.shared.upgrade() else {
             return;
@@ -3247,24 +3278,38 @@ impl MembershipOwner {
         // leaves all active admissions intact. Retain the old directory
         // until after the write to avoid dropping it under that lock.
         let current = Arc::clone(&shared.published.borrow());
-        let now = Utc::now();
-        let monotonic_now = Instant::now();
+        let mut at = Utc::now();
+        let mut monotonic_at = Instant::now();
         let local = &shared.config.node_id;
-        let continuous = current.permits_settling(&readiness, local, now, monotonic_now)
-            && next.permits_settling(&readiness, local, now, monotonic_now);
-        shared.published.send_modify(|published| {
-            // The earlier checks and waiting for this write lock can span
-            // a trust deadline. Only bounded timestamp checks and the
-            // atomic interruption belong inside the publication boundary.
-            let (now, monotonic_now) = clock();
-            let expired = |state: &PublishedState| {
-                trust_window_expired(state.evidence, &state.verifier, now, monotonic_now)
-            };
-            if !continuous || expired(published) || expired(&next) {
-                readiness.interrupt_settling();
+        loop {
+            let mut change = None;
+            let continuous =
+                current.permits_settling(&readiness, local, at, monotonic_at, &mut change)
+                    && next.permits_settling(&readiness, local, at, monotonic_at, &mut change);
+            if shared.published.send_if_modified(|published| {
+                let (now, monotonic_now) = clock();
+                let expired = |state: &PublishedState| {
+                    trust_window_expired(state.evidence, &state.verifier, now, monotonic_now)
+                };
+                if !continuous || expired(published) || expired(&next) {
+                    readiness.interrupt_settling();
+                } else if let Some(boundary) = change
+                    && boundary <= now
+                {
+                    // No watch update yet. Check the exact key boundary
+                    // outside the lock, including tolerance and overlapping
+                    // pins. Each retry advances past a distinct timestamp
+                    // of the two fixed, bounded signed directories.
+                    at = boundary;
+                    monotonic_at = monotonic_now;
+                    return false;
+                }
+                *published = Arc::clone(&next);
+                true
+            }) {
+                break;
             }
-            *published = next;
-        });
+        }
     }
 
     fn on_command(&mut self, command: Command) {
@@ -4921,6 +4966,15 @@ mod tests {
     fn evidence_runtime_for(
         nodes: &[(&str, &str)],
     ) -> (Arc<MembershipRuntime>, MembershipVerifier) {
+        evidence_runtime_with_overlap(nodes, None)
+    }
+
+    const OVERLAP_SPKI: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    fn evidence_runtime_with_overlap(
+        nodes: &[(&str, &str)],
+        peer_expiry: Option<DateTime<Utc>>,
+    ) -> (Arc<MembershipRuntime>, MembershipVerifier) {
         use tunnel_cluster::membership::{
             MEMBERSHIP_SCHEMA_VERSION, MembershipCheckpoint, MembershipIssuer, MembershipRecord,
             RELAY_PEER_ROLE, RelayKey,
@@ -4979,6 +5033,25 @@ mod tests {
             .verify_checkpoint(&checkpoint, "evidence-nonce-0001", now)
             .expect("the synthetic checkpoint verifies");
         for (index, &(node, pin)) in nodes.iter().enumerate() {
+            let mut keys = vec![RelayKey {
+                key_id: "relay-key-2".to_owned(),
+                spki_sha256: pin.to_owned(),
+                not_before,
+                expires_at,
+                revoked: false,
+            }];
+            if node != EVIDENCE_NODE
+                && let Some(expiry) = peer_expiry
+            {
+                keys[0].expires_at = expiry;
+                keys.push(RelayKey {
+                    key_id: "relay-key-3".to_owned(),
+                    spki_sha256: OVERLAP_SPKI.to_owned(),
+                    not_before,
+                    expires_at,
+                    revoked: false,
+                });
+            }
             let record = issuer
                 .sign_membership_bytes(MembershipRecord {
                     schema_version: MEMBERSHIP_SCHEMA_VERSION,
@@ -4989,13 +5062,7 @@ mod tests {
                     roles: vec![RELAY_PEER_ROLE.to_owned()],
                     peer_endpoint: format!("10.0.0.{}:8443", index + 1),
                     server_name: format!("10.0.0.{}", index + 1),
-                    keys: vec![RelayKey {
-                        key_id: "relay-key-2".to_owned(),
-                        spki_sha256: pin.to_owned(),
-                        not_before,
-                        expires_at,
-                        revoked: false,
-                    }],
+                    keys,
                     issued_at: not_before,
                     not_before,
                     expires_at,
@@ -5312,6 +5379,81 @@ mod tests {
         assert!(!readiness.confirms_loads(&before), "temporary pin change");
     }
 
+    /// An overlapping key preserves the signed route while its proven pin
+    /// expires. A renewal during that gap can restore the exact old target.
+    #[tokio::test]
+    async fn even_out_rechecks_the_proven_peer_key_at_publication() {
+        use crate::even_out::RelayLoad;
+        use crate::peer_runtime::peer_readiness::PeerListenerState;
+
+        for (proven, tolerance) in [(SUCCESSOR_SPKI, 0), (OVERLAP_SPKI, 0), (SUCCESSOR_SPKI, 1)] {
+            let nodes = [(EVIDENCE_NODE, SERVED_SPKI), ("relay-b", SUCCESSOR_SPKI)];
+            let expiry = Utc::now() + ChronoDuration::seconds(10);
+            let (runtime, old) = evidence_runtime_with_overlap(&nodes, Some(expiry));
+            let (_, new) =
+                evidence_runtime_with_overlap(&nodes, Some(expiry + ChronoDuration::seconds(10)));
+            let mut owner = MembershipOwner::new(&runtime.shared);
+            let window = Instant::now() + Duration::from_secs(25);
+            owner.conclude_pass(ready_over(&old, window));
+            let targets = |directory: &MembershipVerifier, at| {
+                route_targets_at(directory, at)
+                    .into_iter()
+                    .filter(|target| target.node_id() != EVIDENCE_NODE)
+                    .collect::<Vec<_>>()
+            };
+            let signed = targets(&old, Utc::now());
+            assert_eq!(signed.len(), 1);
+            assert_eq!(signed[0].approved_spki_sha256().len(), 2);
+            assert_eq!(targets(&new, expiry), signed);
+            let readiness = Arc::new(
+                PeerReadiness::new(1)
+                    .expect("capacity")
+                    .tolerating(tolerance),
+            );
+            runtime.track_settling(&readiness);
+            readiness.set_listener_state(PeerListenerState::Bound);
+            readiness.set_available_capacity(1).await;
+            let revision = readiness
+                .replace_required_routes_with_revision(signed.clone())
+                .await
+                .expect("overlap");
+            let sample = (
+                RelayLoad {
+                    held: 17,
+                    ready_for: 60,
+                },
+                Instant::now(),
+            );
+            assert!(
+                readiness
+                    .record_probe_with_load_at(revision, &signed[0], proven, Some(sample))
+                    .await
+                    .expect("proven key")
+            );
+            let before = readiness.peer_loads(signed.clone());
+            assert!(readiness.confirms_loads(&before));
+            let remaining = targets(&old, expiry);
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(
+                remaining[0].approved_spki_sha256(),
+                &[OVERLAP_SPKI.to_owned()]
+            );
+            let stays_ready = proven == OVERLAP_SPKI || tolerance > 0;
+            assert_eq!(readiness.is_ready_for(&remaining), stays_ready);
+            let PassConclusion::Ready(install) = ready_over(&new, window).conclusion else {
+                panic!("renewed keys");
+            };
+            let (_, invalidations) = owner.state.install_ready(*install);
+            assert!(invalidations.is_empty());
+            owner.publish_at_boundary(|| (expiry, Instant::now()));
+            assert!(readiness.is_ready_for(&signed));
+            assert_eq!(readiness.confirms_loads(&before), stays_ready);
+            let after = readiness.peer_loads(signed);
+            assert_eq!(before.ready_period == after.ready_period, stays_ready);
+            assert!(readiness.confirms_loads(&after));
+        }
+    }
+
     /// Renew the same directory while the previous trust deadline passes.
     /// A synchronous reader may still have its old snapshot. The delayed
     /// owner expiry sweep sees the renewal in either case.
@@ -5347,7 +5489,13 @@ mod tests {
                 before,
                 "individual admission expiry is not a relay outage"
             );
-            assert!(old.permits_settling(&readiness, EVIDENCE_NODE, Utc::now(), Instant::now()));
+            assert!(old.permits_settling(
+                &readiness,
+                EVIDENCE_NODE,
+                Utc::now(),
+                Instant::now(),
+                &mut None
+            ));
             let renewal = ready_over(&verifier, window + Duration::from_secs(10));
             let PassConclusion::Ready(install) = renewal.conclusion else {
                 panic!("fresh trust");
