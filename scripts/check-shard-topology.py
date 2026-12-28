@@ -10,6 +10,14 @@ RELAYS = 3
 SHARED = ("trial", "shard", "deployment", "incarnation", "redis", "redis_run", "redis_namespace")
 DISTINCT = ("host", "node", "boot")
 ROW = ("relay", "at_ms", "offset_ms", *SHARED, *DISTINCT)
+# Only the workload fields needed to identify the documented comparison.
+# The capacity checker owns traffic, latency, sample slots and drain scoring.
+PROFILE = {
+    "scope": "loopback", "relays": RELAYS, "transport": "websocket", "placement": "fixed",
+    "http": "HTTP/1.1 GET", "request_body_bytes": 0, "response": "exact path",
+    "selection": "random exit", "attribution": "ingress", "identity": "registered device Host",
+    "sessions": "sampled active data carriers without rotation",
+}
 
 
 class Inconsistent(ValueError):
@@ -33,54 +41,143 @@ def unique_object(pairs):
     return obj
 
 
-def fields(obj, keys):
-    if not isinstance(obj, dict) or obj.keys() - keys:
+def invalid_number(_):
+    raise ValueError()
+
+
+def read_json(stream):
+    # Both schema 1 documents use integer counts, ranks and times.
+    return json.load(stream, object_pairs_hook=unique_object,
+                     parse_constant=invalid_number, parse_float=invalid_number)
+
+
+class Shape:
+    """Check all supplied values before classifying missing evidence."""
+
+    def __init__(self):
+        self.missing = set()
+
+    def fields(self, obj, keys, *, extra=False):
+        if not isinstance(obj, dict) or (not extra and obj.keys() - keys):
+            raise ValueError()
+        self.missing.update(set(keys) - obj.keys())
+
+    def array(self, items, size, label):
+        if not isinstance(items, list) or (size is not None and len(items) > size):
+            raise ValueError()
+        if size is not None and len(items) < size:
+            self.missing.add(label)
+        return items
+
+    def integer(self, value, key):
+        if value is None:
+            self.missing.add(key)
+            return
+        lower, upper = (-2**63, 2**63) if key == "offset_ms" else (0, 2**64)
+        if type(value) is not int or not lower <= value < upper:
+            raise ValueError()
+
+    def complete(self):
+        if self.missing:
+            raise Incomplete(f"missing {min(self.missing)}")
+
+
+def topology_shape(data, shape):
+    shape.fields(data, {"schema", "profile", "start_ms", "seconds", "boundaries", "live_min"})
+    for key in ("schema", "start_ms", "seconds"):
+        shape.integer(data.get(key), key)
+    if data.get("schema") not in (None, 1) or data.get("profile", "echo") != "echo":
         raise ValueError()
-    if missing := set(keys) - obj.keys():
-        raise Incomplete(f"missing {min(missing)}")
-
-
-def array(items, size, label):
-    if not isinstance(items, list) or len(items) > size:
+    seconds = data.get("seconds")
+    start = data.get("start_ms")
+    if seconds is not None and start is not None and start + seconds * 1000 >= 2**64:
         raise ValueError()
-    if len(items) < size:
-        raise Incomplete(f"missing {label}")
-    return items
+    for triple in shape.array(data.get("live_min", []), seconds, "session history"):
+        for value in shape.array(triple, RELAYS, "relay minimum"):
+            shape.integer(value, "relay minimum")
+    count = seconds + 1 if seconds is not None else None
+    for rows in shape.array(data.get("boundaries", []), count, "boundary"):
+        for row in shape.array(rows, RELAYS, "relay"):
+            shape.fields(row, ROW)
+            for key in ROW:
+                shape.integer(row.get(key), key)
 
 
-def integer(value, signed=False):
-    if value is None:
-        raise Incomplete("unknown integer")
-    limits = (-2**63, 2**63) if signed else (0, 2**64)
-    if type(value) is not int or not limits[0] <= value < limits[1]:
+def capacity_shape(receipt, shape):
+    """Read only the comparison fields in the checker's JSON report."""
+    shape.fields(receipt, {"production_pass", "status", "window", "seconds"}, extra=True)
+    if receipt.get("production_pass", False) is not False:
         raise ValueError()
-    return value
-
-
-def check(data, seconds, max_skew_ms):
-    fields(data, {"schema", "profile", "start_ms", "seconds", "boundaries", "live_min"})
-    if integer(data["schema"]) != 1 or data["profile"] != "echo":
+    if "status" in receipt and receipt["status"] not in ("loopback_control", "failed", "incomplete"):
         raise ValueError()
-    if integer(data["seconds"]) != seconds:
+    window = receipt.get("window", {})
+    shape.fields(window, {"schema", "profile", "start_ms", "end_ms", "seconds", *PROFILE}, extra=True)
+    if window.get("schema") not in (None, 1):
+        raise ValueError()
+    for key in ("schema", "start_ms", "end_ms", "seconds"):
+        shape.integer(window.get(key), key)
+    for key, expected in {"profile": "echo", **PROFILE}.items():
+        if isinstance(expected, int):
+            shape.integer(window.get(key), key)
+        elif key in window and not isinstance(window[key], str):
+            raise ValueError()
+    for bucket in shape.array(receipt.get("seconds", []), window.get("seconds"), "measured second"):
+        shape.fields(bucket, {"second", "start_ms", "end_ms", "relays", "aggregate"}, extra=True)
+        for key in ("second", "start_ms", "end_ms"):
+            shape.integer(bucket.get(key), key)
+        relays = shape.array(bucket.get("relays", []), RELAYS, "measured relay")
+        for row in [*relays, bucket.get("aggregate", {})]:
+            shape.fields(row, {"observed_ms", "sessions_min"}, extra=True)
+            shape.integer(row.get("sessions_min"), "sessions_min")
+            for at in shape.array(row.get("observed_ms", []), 2, "observation"):
+                shape.integer(at, "observation")
+        for row in relays:
+            shape.integer(row.get("relay"), "relay")
+
+
+def compare(data, receipt):
+    window = receipt["window"]
+    if window["profile"] != data["profile"] or any(window[k] != v for k, v in PROFILE.items()):
+        raise Inconsistent("different workload or scope")
+    start, seconds = data["start_ms"], data["seconds"]
+    if (window["start_ms"] != start or window["end_ms"] != start + 1000 * seconds
+            or window["seconds"] != seconds):
+        raise Inconsistent("different measured interval")
+    for i, bucket in enumerate(receipt["seconds"]):
+        at = start + 1000 * i
+        if (bucket["second"], bucket["start_ms"], bucket["end_ms"]) != (i, at, at + 1000):
+            raise Inconsistent(f"second {i}: different measured boundaries")
+        hosts = {row["relay"]: row for row in bucket["relays"]}
+        if hosts.keys() != set(range(RELAYS)):
+            raise Inconsistent(f"second {i}: expected each measured relay once")
+        for row in [*hosts.values(), bucket["aggregate"]]:
+            first, last = row["observed_ms"]
+            if not at <= first < last < at + 1000:
+                raise Inconsistent(f"second {i}: observations out of order or outside interval")
+        # A lower history minimum can reveal a dip between samples. Do not
+        # equate the aggregate sample minimum to a sum of independent lows.
+        for relay, live in enumerate(data["live_min"][i]):
+            sampled = hosts[relay]["sessions_min"]
+            if live != sampled:
+                direction = "below" if live < sampled else "above"
+                raise Inconsistent(f"second {i} relay {relay}: history minimum {direction} sample")
+
+
+def check(data, seconds, max_skew_ms, *, shape=None):
+    if shape is None:
+        shape = Shape()
+    topology_shape(data, shape)
+    shape.complete()
+    if data["seconds"] != seconds:
         raise Inconsistent("duration differs from plan")
-    start = integer(data["start_ms"])
-    integer(start + seconds * 1000)  # The controller's end_ms must also fit a receipt.
-    # Missing history is unknown. Even a complete supplied matrix cannot
-    # demonstrate continuous occupancy, so never use these counts for a pass.
-    for triple in array(data["live_min"], seconds, "session history"):
-        for value in array(triple, RELAYS, "relay minimum"):
-            integer(value)
-
+    start = data["start_ms"]
     shared = {}
     bindings = {}
     previous = {}
     peak = 0
-    for t, rows in enumerate(array(data["boundaries"], seconds + 1, "boundary")):
+    for t, rows in enumerate(data["boundaries"]):
         seen = set()
-        for row in array(rows, RELAYS, "relay"):
-            fields(row, ROW)
-            for key in ROW:
-                integer(row[key], signed=key == "offset_ms")
+        for row in rows:
             relay = row["relay"]
             if relay >= RELAYS or relay in seen:
                 raise Inconsistent(f"boundary {t}: expected each relay once")
@@ -114,6 +211,8 @@ def main(argv=None, stream=None):
     parser = Arguments(description=__doc__, allow_abbrev=False)
     parser.add_argument("--seconds", type=int, required=True, help="planned full seconds (2..60)")
     parser.add_argument("--max-skew-ms", type=int, help="optional pairwise clock limit")
+    parser.add_argument("--capacity-report", metavar="FILE",
+                        help="compare the saved JSON output of check-shard-capacity.py")
     report = {
         "scope": "topology_only", "production_pass": False,
         "evidence": {"shared_redis_confirmed": None, "distinct_physical_hosts": None,
@@ -123,15 +222,29 @@ def main(argv=None, stream=None):
         args = parser.parse_args(argv)
         if not 2 <= args.seconds <= 60 or (args.max_skew_ms is not None and args.max_skew_ms < 0):
             raise ValueError()
-        data = json.load(sys.stdin.buffer if stream is None else stream, object_pairs_hook=unique_object)
-        report.update(check(data, args.seconds, args.max_skew_ms))
+        shape = Shape()
+        data = read_json(sys.stdin.buffer if stream is None else stream)
+        if args.capacity_report is not None:
+            comparison = report["capacity_comparison"] = {"status": "not_compared"}
+            with open(args.capacity_report, "rb") as saved:
+                receipt = read_json(saved)
+            capacity_shape(receipt, shape)
+        report.update(check(data, args.seconds, args.max_skew_ms, shape=shape))
         report["status"], code = "consistent", 0
+        if args.capacity_report is not None:
+            comparison["checker_status"] = receipt["status"]
+            comparison["status"] = "different"
+            compare(data, receipt)
+            comparison["status"] = "aligned"
+            if receipt["status"] != "loopback_control":
+                report["status"] = receipt["status"]
+                code = 1 if receipt["status"] == "failed" else 3
     except Inconsistent as exc:
         report["status"], code, report["reason"] = "inconsistent", 1, str(exc)
     except Incomplete as exc:
         report["status"], code, report["reason"] = "incomplete", 3, str(exc)
     except (ValueError, OSError, RecursionError):
-        report["status"], code, report["reason"] = "invalid", 2, "invalid topology or arguments"
+        report["status"], code, report["reason"] = "invalid", 2, "invalid input or arguments"
     print(json.dumps(report, allow_nan=False))
     return code
 
