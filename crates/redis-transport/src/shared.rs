@@ -205,13 +205,22 @@ impl Shared {
         let parcel = caller.hand_over(deadline).ok_or_else(|| gone(Sent::No))?;
         let commands = parcel.commands;
         if !self.room.taken.fits(commands, parcel.bytes.len()) {
+            let error = Error::unsent(Kind::TooLarge, Stage::Check);
+            self.room.diagnostics.note_admission_error(&error);
+            self.room
+                .diagnostics
+                .admission_wait(admitted_at.elapsed().as_nanos() as u64);
             caller.put_back(parcel);
             caller.keep();
-            return Err(Error::unsent(Kind::TooLarge, Stage::Check));
+            return Err(error);
         }
         let hold = match self.room.retained.reserve(deadline).await {
             Ok(hold) => hold,
             Err(error) => {
+                self.room.diagnostics.note_admission_error(&error);
+                self.room
+                    .diagnostics
+                    .admission_wait(admitted_at.elapsed().as_nanos() as u64);
                 caller.put_back(parcel);
                 caller.keep();
                 return Err(error);
