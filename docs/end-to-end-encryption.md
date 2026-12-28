@@ -188,8 +188,8 @@ an explicit null `listen` inside the saved direct setting. A missing direct sett
 - It listens only at the machine's private, link-local and Tailscale addresses, and never at one that the internet knows.
 - The machine binds a new port provisionally. It starts accepting after it flushes the relay welcome
   locally. That flush starts the 30-second offer. It does not prove that the app received the welcome.
-  A failed or cancelled welcome adds no time. An existing port keeps its deadline during a renewal,
-  and a late result cannot reopen it. The machine waits up to 500 ms for addresses and 15 seconds to
+  A failed or cancelled welcome adds no time. A renewal must flush before the existing deadline.
+  A late result cannot reopen an expired port. The machine waits up to 500 ms for addresses and 15 seconds to
   write a relay welcome. At most 16 offers can await confirmation at once.
 - Each listener checks for expiry once a second. An app that wins admission holds the port before the
   first byte of its direct welcome. If idle expiry wins, the machine sends no welcome on that connection.

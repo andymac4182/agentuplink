@@ -662,6 +662,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn renewal_uses_the_flush_time_even_when_the_owner_runs_at_expiry() {
+        let desk = Desk::new(false).await;
+        tokio::time::pause();
+        for flush_first in [true, false] {
+            let (mut ports, mut pending) = (Vec::new(), Pending::new());
+            let first = offered(&mut ports, &mut pending, &desk.machine).await;
+            let expires = Instant::now() + FOR_ONE_THAT_ASKED;
+            first.send(Instant::now()).unwrap();
+            pending.next().await.unwrap().settle(&mut ports);
+            tokio::time::advance(FOR_ONE_THAT_ASKED - LOOK).await;
+            let renewal = offered(&mut ports, &mut pending, &desk.machine).await;
+            if !flush_first {
+                tokio::time::advance(LOOK).await;
+            }
+            let flushed = Instant::now();
+            renewal.send(flushed).unwrap();
+            if flush_first {
+                tokio::time::advance(LOOK).await;
+            }
+            // Both receipts are handled at the old deadline. Only the
+            // one flushed strictly before it earned a renewal.
+            assert_eq!(Instant::now(), expires);
+            pending.next().await.unwrap().settle(&mut ports);
+            ports.retain_mut(|port| port.keep(expires));
+            if flush_first {
+                assert_eq!(ports[0].until, Some(flushed + FOR_ONE_THAT_ASKED));
+            } else {
+                assert!(ports.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_pending_welcome_cannot_outlive_its_deadline_or_revive_an_expired_port() {
         let desk = Desk::new(false).await;
         let (mut ports, mut pending) = (Vec::new(), Pending::new());
