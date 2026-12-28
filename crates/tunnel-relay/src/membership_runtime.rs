@@ -1407,11 +1407,19 @@ struct RuntimeState {
     surrender_bounds: SurrenderBounds,
 }
 
+/// The rolling bootstrap decision precedes the first supervisor pass.
+/// Keep both the readiness reason and the more specific log code.
+#[derive(Clone, Copy)]
+pub(crate) struct BootstrapFailure {
+    reason: MembershipUnreadyReason,
+    pub(crate) cause: &'static str,
+}
+
 /// A cancellable, joined membership reconciliation task.
 pub struct MembershipRuntimeHandle {
     /// Completed startup passes refused solely for a version without a digest.
     pub(crate) missing_digest_passes: u32,
-    pub(crate) bootstrap_failure: Option<&'static str>,
+    pub(crate) bootstrap_failure: Option<BootstrapFailure>,
     cancellation: CancellationToken,
     task: JoinHandle<Result<(), MembershipRuntimeError>>,
 }
@@ -1427,6 +1435,18 @@ impl fmt::Debug for MembershipRuntimeHandle {
 }
 
 impl MembershipRuntimeHandle {
+    /// Decide whether the relay may start serving on this runtime.
+    /// A rolling bootstrap refusal survives supervisor recovery. A successful
+    /// bootstrap still requires current, unexpired readiness. For ongoing
+    /// health after startup, use [`MembershipRuntime::readiness`].
+    #[must_use]
+    pub fn startup_readiness(&self, runtime: &MembershipRuntime) -> MembershipReadiness {
+        match self.bootstrap_failure {
+            Some(failure) => MembershipReadiness::Unready(failure.reason),
+            None => runtime.readiness(),
+        }
+    }
+
     /// Request cancellation and await the supervisor task to completion.
     ///
     /// This is intentionally an unbounded, joined final shutdown.  A
@@ -2178,10 +2198,22 @@ impl MembershipRuntime {
         let mut bootstrap_failure = None;
         if let ReconcileAnswer::ColdTimeout = result {
             let cause = "missing_digest_timeout";
-            bootstrap_failure = Some(cause);
+            bootstrap_failure = Some(BootstrapFailure {
+                reason: MembershipUnreadyReason::MembershipRejected,
+                cause,
+            });
             tracing::warn!(cause, missing_digest_passes, "membership bootstrap failed");
         } else if let Err(error) = result.into_result() {
             if crate::relay_beacon::ROLLING_UPDATE {
+                // Capture the refusal before spawning the supervisor. Even
+                // an independent reconcile that overtook this error cannot
+                // turn a failed bootstrap into a ready decision.
+                let reason = match self.readiness() {
+                    MembershipReadiness::Unready(reason) => reason,
+                    MembershipReadiness::Starting | MembershipReadiness::Ready => {
+                        MembershipUnreadyReason::MembershipRejected
+                    }
+                };
                 // Never print the envelope, endpoint or local credentials.
                 let cause = match &error {
                     MembershipRuntimeError::Membership(MembershipError::EqualVersionConflict {
@@ -2201,9 +2233,9 @@ impl MembershipRuntime {
                     MembershipRuntimeError::Source(
                         MembershipSourceError::InvalidRecordEnvelope,
                     ) => "invalid_envelope",
-                    _ => self.readiness().code(),
+                    _ => reason.code(),
                 };
-                bootstrap_failure = Some(cause);
+                bootstrap_failure = Some(BootstrapFailure { reason, cause });
                 tracing::warn!(cause, missing_digest_passes, "membership bootstrap failed");
             } else {
                 tracing::warn!(

@@ -71,11 +71,12 @@ spent waiting for the caller to poll that reply consumes the same budget.
 The owner bounds the authority and catalog reads and joins a durable write
 already in flight. At or after the deadline it must withhold `Ready` even
 when the caller has yet to poll the reply. A timed-out retry keeps the
-verified fences and leaves the supervisor available for a new pass. Public
-startup still requires a ready bootstrap. No admission opens during the
-wait. A verified advance on either side of a cold record must survive until
-the next pass. A different record at a known version, a rollback or another
-error ends the wait.
+verified fences and leaves the supervisor available for a new pass.
+With rolling updates enabled, both public and embedded startup require
+a successful bootstrap and current readiness before publishing pins.
+No admission opens during the wait. A verified advance on either side
+of a cold record must survive until the next pass. A different record
+at a known version, a rollback or another error ends the wait.
 
 Run the [owner timing tests](../crates/tunnel-relay/src/membership_runtime.rs),
 [persistence regressions](../crates/tunnel-relay/tests/m7_membership_persistence.rs)
@@ -86,6 +87,14 @@ Also leave the first refusal unread and offer version 3 over a version 2
 fence. After a 22-second delay the retry can succeed at 24 seconds. For
 delays of 23 through 26 seconds, expect just one fetch, the original fence
 and generation zero.
+
+Delay the serving caller's first admission check until the supervisor has
+recovered with version 3 after a timeout. Live readiness should be `Ready`
+at generation 1. Startup must still refuse with `membership_rejected` and
+retain the `missing_digest_timeout` summary. Repeat after a catalog failure
+and require `catalog_unavailable`. A timely bootstrap can admit while ready
+and must refuse if a subsequent pass loses readiness before admission.
+Use the same check in the [production cluster fixture](../crates/tunnel-test-harness/src/production_cluster.rs).
 
 ```sh
 cargo test --locked -p tunnel-relay --features rolling-update --lib cold_retry_

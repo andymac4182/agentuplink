@@ -577,6 +577,18 @@ async fn cold_start_has_one_budget_and_stops_on_other_failures() {
         let durable = store.load().unwrap();
         assert_eq!(durable.checkpoint_version, Some(passes));
         assert_eq!(durable.node_versions, fences.node_versions);
+        if cfg!(feature = "rolling-update") && case == "catalog" {
+            // A non-timeout failure also keeps its precise reason if the
+            // caller is delayed until after a successful independent pass.
+            source.set_fail_reads(false);
+            source.replace(vec![record(&issuer, 3)]).await;
+            runtime.reconcile_once().await.unwrap();
+            assert_eq!(runtime.readiness(), MembershipReadiness::Ready);
+            assert_eq!(
+                handle.startup_readiness(&runtime),
+                MembershipReadiness::Unready(MembershipUnreadyReason::CatalogUnavailable)
+            );
+        }
         handle.shutdown().await.unwrap();
     }
 }
@@ -635,6 +647,24 @@ async fn resume_after_first_refusal(delay: Duration, expect_retry: bool) {
         assert_eq!(durable.node_versions, fences.node_versions);
     }
     assert_eq!(runtime.version_state(), durable);
+    if expect_retry {
+        assert_eq!(
+            handle.startup_readiness(&runtime),
+            MembershipReadiness::Ready
+        );
+        // A successful bootstrap cannot override a newer loss of readiness.
+        source.set_fail_reads(true);
+        assert!(matches!(
+            runtime.reconcile_once().await,
+            Err(MembershipRuntimeError::Source(
+                MembershipSourceError::Catalog
+            ))
+        ));
+        assert_eq!(
+            handle.startup_readiness(&runtime),
+            MembershipReadiness::Unready(MembershipUnreadyReason::CatalogUnavailable)
+        );
+    }
     handle.shutdown().await.unwrap();
 }
 
@@ -725,6 +755,18 @@ async fn cold_start_expires_during_catalog_read_and_the_supervisor_recovers() {
     assert_eq!(runtime.readiness(), MembershipReadiness::Ready);
     assert_eq!(runtime.snapshot().generation, 1);
     assert_eq!(store.load().unwrap().node_versions[NODE_ID], 3);
+    // Delay the serving caller's first admission check until the supervisor
+    // has recovered. This is the same decision used before publishing pins.
+    let admission = handle.startup_readiness(&runtime);
+    assert_eq!(
+        admission,
+        MembershipReadiness::Unready(MembershipUnreadyReason::MembershipRejected)
+    );
+    let refusal = tunnel_relay::startup::membership_bootstrap_refusal(&admission, None);
+    assert_eq!(
+        refusal.to_string(),
+        "cluster membership bootstrap did not reach ready: readiness=unready reason=membership_rejected category=membership"
+    );
     handle.shutdown().await.unwrap();
 }
 

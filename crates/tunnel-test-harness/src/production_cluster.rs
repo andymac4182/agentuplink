@@ -6549,7 +6549,10 @@ async fn start_relay(
         .start()
         .await
         .map_err(|error| HarnessError::Process(format!("starting membership runtime: {error}")))?;
-    if !matches!(membership.readiness(), MembershipReadiness::Ready) {
+    if !matches!(
+        membership_handle.startup_readiness(&membership),
+        MembershipReadiness::Ready
+    ) {
         let cleanup = shutdown_membership_until(membership_handle, startup_cleanup_deadline).await;
         return Err(match cleanup {
             Ok(()) => HarnessError::Process(format!(

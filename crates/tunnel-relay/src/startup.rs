@@ -665,7 +665,8 @@ pub async fn start_cluster(
     // including any cold restart wait. An unready supervisor is useful for
     // an explicit operator restart but is unsafe for a serving process.
     let membership_handle = membership.start().await?;
-    let membership_readiness = membership.readiness();
+    // The supervisor may already have reconciled on another worker.
+    let membership_readiness = membership_handle.startup_readiness(&membership);
     if crate::relay_beacon::ROLLING_UPDATE && matches!(&listeners, ClusterListeners::Public { .. })
     {
         // One fixed-vocabulary result per process, even when tracing is off.
@@ -674,7 +675,7 @@ pub async fn start_cluster(
             membership_handle.missing_digest_passes,
             membership_handle
                 .bootstrap_failure
-                .unwrap_or_else(|| membership_readiness.code()),
+                .map_or_else(|| membership_readiness.code(), |failure| failure.cause),
         );
     }
     if !matches!(&membership_readiness, MembershipReadiness::Ready) {
