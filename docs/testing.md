@@ -1104,10 +1104,14 @@ group's reply positions in order. Losing the driver then gives
 `Closed / Reply / Unknown` even before the first socket write. The
 driver never retries an ambiguous request.
 
-These component checks leave the relay setting off by default. They do
-not close AU-FORMAL-01. The existing [word tests](../crates/redis-transport/loom/tests/words.rs)
-assume both callers are visible to the sweep and check hand-off without
-a competing withdrawal. Wider network acceptance and hosted CI remain separate.
+These component checks leave the relay setting off by default. The original
+[word tests](../crates/redis-transport/loom/tests/words.rs) assume both
+callers are visible to the sweep and check handoff without a competing
+withdrawal. The [additional Loom tests](../crates/redis-transport/loom/tests/claims.rs)
+cover competing claims and a cancellation that crosses mailbox publication.
+See [AU-FORMAL-01](../formal/redis/README.md#local-verification) for the
+separate Kani, Lean and Loom results and their assumptions. Wider network
+acceptance and hosted CI remain separate.
 
 ## Frame parsing and transport conformance
 

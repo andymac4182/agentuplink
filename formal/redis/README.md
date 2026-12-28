@@ -321,6 +321,7 @@ exercises the real driver with late replies.
 ## Companion checks
 
 Use the same dedicated target and project Rust toolchain before cleanup.
+The shell lint step also uses ShellCheck.
 For the client tests, set `REDIS_TWIN_TEST_ADDRESS` to the host and port
 of a fresh, disposable loopback Redis. Transport's ignored tests start
 their own temporary loopback servers. The unchanged contract probes
@@ -329,6 +330,8 @@ exercise both clients against in-memory streams and a paused clock.
 ```sh
 cargo --locked fmt --all -- --check
 rustfmt --edition 2024 --config skip_children=true --check formal/redis/kani/*/*.rs formal/redis/*.rs
+sh -n formal/redis/install.sh
+shellcheck formal/redis/install.sh
 cargo clippy --locked -p redis-transport -p redis-twin --all-targets -- -D warnings
 test -n "${REDIS_TWIN_TEST_ADDRESS:?disposable loopback Redis required}"
 cargo test --locked -p redis-transport -p redis-twin --no-fail-fast -- --include-ignored --test-threads=1
@@ -364,3 +367,59 @@ The sweep must then miss a cancelled caller in one execution. The runner
 requires each specific test and assertion to fail, then runs both original
 models again. Each Cargo invocation has a 45-second limit. Run the ordinary
 Loom suite first to populate the build cache.
+
+## Local verification
+
+The table records runs at `9ab938809b48352833a9240d29d084bf9b5bd84d`.
+Both production clients and the contract probes match
+`d9e25628466ed971cf52cef4483a483111601c05`. These were local runs on
+Apple Silicon with macOS 27.0, Rust 1.100.1, one build job and one test
+thread. The formal tools used the pins above.
+
+| Check | Result | Run |
+| --- | --- | --- |
+| Lean | 62 named theorems without axiom dependencies in eight files. All five mutations broke the expected proofs. | `leanFinal-20261228T012703Z-19080` |
+| Kani | 36 harnesses passed and all 109 coverage targets were reached. Each client had 18 harnesses. Transport reached 53 targets and Twin reached 56. Kani detected seven mutations per client. | Groups below |
+| Loom | Two claim and mailbox models plus all five word models passed. Formatting and strict Clippy passed for the isolated crate. | `loomFinal-20261228T012647Z-18936` |
+| Client tests | Transport passed 74 tests and Twin passed 140, including two doctests. The run included the ignored loopback tests with Redis 8.10.3. Workspace formatting, proof formatting, ShellCheck and strict all-targets Clippy for both clients passed. | `rustFinal-20261228T012439Z-18107` |
+| Contract | 78 cases passed in each client mode. | `contractFinal-20261228T012654Z-18993` |
+
+The follow-up revision `897b4e95357e6b1ce8de7a774baabf9ef4f91147`
+added the Loom control runner and documentation. It left the clients,
+models, Lean and Kani checks unchanged. In
+`loomControlFinal-20261228T013824Z-42534` the runner detected both
+mutations at the intended assertions. Both claim models passed before
+and after mutation. Formatting, strict Clippy and all seven Loom tests
+passed again.
+
+Kani ran serially with a 45-second limit per harness. To repeat a group
+use the command under [Reproduce](#reproduce) with one `--harness` for
+each name in its row. Include `--negative` only for rows with controls.
+The counts below include each registered harness and control exactly once.
+
+| Run | Harnesses | Covers | Controls |
+| --- | --- | ---: | ---: |
+| `finalK01-20261228T012713Z-19188` | `transport_reservation`, `transport_withdrawals`, `transport_claim`, `transport_partial_refund`, `transport_lost_reply` | 12 | 1 |
+| `finalK02-20261228T012729Z-19675` | `transport_script_code` | 2 | 0 |
+| `finalK03-20261228T012758Z-20786` | `transport_reply_cursor`, `transport_reply_budget`, `transport_nested_reply` | 9 | 0 |
+| `finalK04-20261228T012817Z-23391` | `transport_collect`, `transport_shutdown` | 7 | 2 |
+| `finalK05-20261228T012859Z-24354` | `transport_dispatch` | 5 | 1 |
+| `finalK06-20261228T012942Z-24854` | `transport_queued_expiry`, `transport_owed_expiry`, `transport_ready_reply` | 9 | 0 |
+| `finalK07-20261228T013014Z-25179` | `transport_reply_debt` | 3 | 1 |
+| `finalK08-20261228T013044Z-25652` | `transport_caller_loss` | 3 | 1 |
+| `finalK09-20261228T013134Z-26205` | `transport_caller_drop` | 3 | 1 |
+| `finalK10-20261228T013215Z-27019` | `twin_claim`, `twin_batch_refund`, `twin_hint_bounds`, `twin_hint_drain` | 12 | 0 |
+| `finalK11-20261228T013241Z-29927` | `twin_commit`, `twin_lost_reply`, `twin_owned_delivery`, `twin_hint_owner` | 9 | 1 |
+| `finalK12-20261228T013307Z-31034` | `twin_recycle`, `twin_checkout` | 7 | 2 |
+| `finalK13-20261228T013340Z-32807` | `twin_indexed` | 4 | 1 |
+| `finalK14-20261228T013430Z-34311` | `twin_expiry`, `twin_script_fallback`, `twin_bulk_prefix` | 10 | 1 |
+| `finalK15-20261228T013455Z-35523` | `twin_timer_priority`, `twin_timer_withdrawal` | 7 | 1 |
+| `finalK16-20261228T013523Z-36463` | `twin_timer_retirement` | 4 | 0 |
+| `finalK17-20261228T013534Z-36823` | `twin_reply_debt` | 3 | 1 |
+
+The results cover the stated transitions and assumptions. The
+[incomplete experiments](#limits-observed-while-developing-the-proofs)
+remain open. Two Transport observations from source review still need
+dedicated regression tests. Uncharged drain markers can accumulate, and
+dispatch can precede the check for an expired drain. These runs excluded
+the full workspace test suite and hosted CI.
