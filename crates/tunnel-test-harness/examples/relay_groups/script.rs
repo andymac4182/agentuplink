@@ -300,7 +300,7 @@ pub async fn play(
                 let exit = exits.get(exit).ok_or("no such exit")?;
                 let name = copies.len() as u64 + 1;
                 let origin =
-                    log.observe(load::origin(Arc::default(), witness.clone(), name).await?);
+                    log.observe(load::origin(Arc::default(), witness.clone(), name, false).await?);
                 let plan = Plan {
                     relays: vec![group.relays[relay].device],
                     shares: vec![1],

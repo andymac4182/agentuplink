@@ -51,6 +51,8 @@ pub struct Exit {
     /// Milliseconds since the start of the run at which it last did.
     pub ready_at: AtomicU64,
     pub errors: AtomicU64,
+    /// No proof that an earlier session's upstream writers stopped.
+    pub stop_timed_out: AtomicBool,
     /// When it last lost a session, on the same clock, how often it tried
     /// since, and for how many milliseconds the lost relay's claim refused it.
     pub lost_at: AtomicU64,
@@ -505,6 +507,7 @@ impl Exit {
             sessions: AtomicU64::new(0),
             ready_at: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            stop_timed_out: AtomicBool::new(false),
             lost_at: AtomicU64::new(0),
             tries: AtomicU64::new(0),
             refused_for: AtomicU64::new(0),
@@ -548,6 +551,17 @@ impl Exit {
         self.losses.fetch_add(1, Relaxed);
     }
 
+    async fn stop_session(&self, handle: &tunnel_exit_node::ConnectionHandle) {
+        // Even a failed session replies only after joining its supervisor.
+        // A timeout, however, cannot prove the last sender has stopped.
+        if timeout(Duration::from_secs(5), handle.stop())
+            .await
+            .is_err()
+        {
+            self.stop_timed_out.store(true, Relaxed);
+        }
+    }
+
     /// Hold a session until `stop`, with the delays of `tunnel-exit-node`: up
     /// to a second at first and up to twice as long after each failure, up to
     /// five while another relay's claim stands, and never less than half.
@@ -580,7 +594,7 @@ impl Exit {
                         }
                         self.ready.store(false, Relaxed);
                         if stop.is_cancelled() {
-                            let _ = timeout(Duration::from_secs(5), handle.stop()).await;
+                            self.stop_session(&handle).await;
                             return;
                         }
                         lost = Instant::now();
@@ -591,7 +605,7 @@ impl Exit {
                         // Record the loss at Stopping. Closed has the final reason
                         // only after both writers finish, just as in the connector.
                         let lasted = opened.elapsed();
-                        let _ = timeout(Duration::from_secs(5), handle.stop()).await;
+                        self.stop_session(&handle).await;
                         let mut stopped = false;
                         if let tunnel_exit_node::Readiness::Closed { reason } = &*readiness.borrow()
                         {
@@ -603,7 +617,7 @@ impl Exit {
                         }
                     } else {
                         self.errors.fetch_add(1, Relaxed);
-                        let _ = timeout(Duration::from_secs(5), handle.stop()).await;
+                        self.stop_session(&handle).await;
                     }
                 }
                 Ok(Err(error)) => {

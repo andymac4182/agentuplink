@@ -77,6 +77,7 @@ impl Drop for Origin {
 }
 
 pub async fn listen<F>(
+    wait_for_eof: bool,
     mut serve: impl FnMut(TcpStream, CancellationToken) -> F + Send + 'static,
 ) -> Outcome<Origin>
 where
@@ -94,6 +95,14 @@ where
     let listener = tokio::spawn(async move {
         let mut handlers = JoinSet::new();
         let mut failed = 0_usize;
+        // Rolling senders are joined first. Read each accepted stream to EOF,
+        // even if its first packet has not reached the reactor yet. Other
+        // modes may leave idle connections open until the harness returns.
+        let idle = if wait_for_eof {
+            CancellationToken::new()
+        } else {
+            closing.clone()
+        };
         loop {
             tokio::select! {
                 biased;
@@ -107,11 +116,32 @@ where
                         continue;
                     };
                     let _ = stream.set_nodelay(true);
-                    handlers.spawn(serve(stream, closing.clone()));
+                    handlers.spawn(serve(stream, idle.clone()));
                 }
             }
         }
-        drop(listener);
+        if wait_for_eof {
+            // A successful connect and write can precede Tokio observing
+            // readiness. Check the kernel's nonblocking accept queue directly
+            // after the last producer has stopped.
+            let backlog = listener.into_std().map_err(|error| error.to_string())?;
+            loop {
+                let stream = match backlog.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(format!("origin backlog failed: {error}")),
+                };
+                stream
+                    .set_nonblocking(true)
+                    .map_err(|error| error.to_string())?;
+                let stream = TcpStream::from_std(stream).map_err(|error| error.to_string())?;
+                handlers.spawn(serve(stream, idle.clone()));
+                tokio::task::yield_now().await;
+            }
+        } else {
+            drop(listener);
+        }
         while let Some(done) = handlers.join_next().await {
             failed += usize::from(done.is_err());
         }
@@ -129,9 +159,16 @@ where
 
 /// Answers every request with its own path. The witness hears of each under
 /// `name`.
-pub async fn origin(served: Arc<AtomicU64>, witness: Witness, name: u64) -> Outcome<Origin> {
-    listen(move |stream, closing| answer(stream, closing, served.clone(), witness.clone(), name))
-        .await
+pub async fn origin(
+    served: Arc<AtomicU64>,
+    witness: Witness,
+    name: u64,
+    rolling: bool,
+) -> Outcome<Origin> {
+    listen(rolling, move |stream, closing| {
+        answer(stream, closing, served.clone(), witness.clone(), name)
+    })
+    .await
 }
 
 async fn answer(

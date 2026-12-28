@@ -84,12 +84,13 @@ fn hex(bytes: &[u8]) -> String {
 
 /// The service behind every exit and machine.  It tells which requests began
 /// there, by their path.
-pub async fn origin(witness: Witness) -> Outcome<load::Origin> {
-    load::listen(move |stream, closing| {
+pub async fn origin(witness: Witness, rolling: bool) -> Outcome<load::Origin> {
+    load::listen(rolling, move |stream, closing| {
         let witness = witness.clone();
         async move {
             let answer = service_fn(move |request| answer(request, witness.clone()));
             let connection = server::Builder::new()
+                .half_close(rolling)
                 .serve_connection(TokioIo::new(stream), answer)
                 .with_upgrades();
             tokio::pin!(connection);
@@ -558,7 +559,7 @@ mod tests {
         let entered = CancellationToken::new();
         let release = CancellationToken::new();
         let draining = CancellationToken::new();
-        let origin = load::listen({
+        let origin = load::listen(false, {
             let witness = log.witness.clone();
             let entered = entered.clone();
             let release = release.clone();
@@ -611,11 +612,63 @@ mod tests {
         assert!(!failures.is_empty());
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn witness_drains_a_written_duplicate_still_in_the_accept_queue() {
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for users in [false, true] {
+            let mut log = super::super::script::WitnessLog::to("", true).expect("collector");
+            let service = if users {
+                origin(log.witness.clone(), true).await
+            } else {
+                load::origin(Arc::default(), log.witness.clone(), 0, true).await
+            }
+            .expect("origin");
+            let address: SocketAddr = ([127, 0, 0, 1], log.observe(service)).into();
+            let path = "/abcd/1/0/1";
+            let request =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            let budget = Duration::from_secs(5);
+            let mut first = TcpStream::connect(address).await.expect("connect");
+            first.write_all(request.as_bytes()).await.expect("request");
+            first.shutdown().await.expect("first request complete");
+            let mut reply = Vec::new();
+            timeout(budget, first.read_to_end(&mut reply))
+                .await
+                .expect("in time")
+                .expect("reply");
+            assert!(reply.ends_with(path.as_bytes()));
+
+            // No await on this current-thread runtime between the second
+            // connect and the first poll of finish. The listener cannot
+            // accept the duplicate before shutdown becomes ready.
+            let mut duplicate =
+                std::net::TcpStream::connect_timeout(&address, budget).expect("duplicate");
+            duplicate
+                .set_write_timeout(Some(budget))
+                .expect("bound write");
+            duplicate
+                .write_all(request.as_bytes())
+                .expect("queued request");
+            duplicate
+                .shutdown(std::net::Shutdown::Write)
+                .expect("sender stopped");
+            let (counts, result) = log.finish(tokio::time::Instant::now() + budget).await;
+            result.expect("backlog drained");
+            assert_eq!(counts[path], 2, "users={users}");
+            let mut failures = Vec::new();
+            let report = service_receipts(counts, &[call(path)], &[], Some(&mut failures));
+            assert_eq!(report["seen_twice"]["forward"], 1);
+            assert!(!failures.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn witness_fails_a_stuck_origin_at_the_shared_deadline() {
         let mut log = super::super::script::WitnessLog::to("", true).expect("log");
         let entered = CancellationToken::new();
-        let origin = load::listen({
+        let origin = load::listen(false, {
             let entered = entered.clone();
             move |_stream, _closing| {
                 entered.cancel();

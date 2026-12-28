@@ -119,6 +119,20 @@ impl Holder {
         self.process.id()
     }
 
+    /// EOF is the holder protocol's stop command. Wait for process exit
+    /// before asking the origin to account for its last buffered requests.
+    pub async fn finish(mut self, deadline: tokio::time::Instant) -> Outcome {
+        drop(self.commands);
+        let status = tokio::time::timeout_at(deadline, self.process.wait())
+            .await
+            .map_err(|_| "holder timed out during drain".to_owned())?
+            .map_err(|error| format!("holder wait failed: {error}"))?;
+        if !status.success() {
+            return Err(format!("holder failed during drain: {status}"));
+        }
+        Ok(())
+    }
+
     async fn say(&mut self, line: &str) -> Outcome {
         let line = format!("{line}\n");
         self.commands

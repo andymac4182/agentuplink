@@ -670,10 +670,11 @@ pub async fn run() -> Outcome {
         options.stop == "roll" || options.users > 0,
     )?;
     let witness = log.witness.clone();
+    let rolling = options.stop == "roll";
     let origin = log.observe(if options.users > 0 {
-        streams::origin(witness.clone()).await?
+        streams::origin(witness.clone(), rolling).await?
     } else {
-        load::origin(served, witness.clone(), 0).await?
+        load::origin(served, witness.clone(), 0, rolling).await?
     });
     let mut all_targets = Vec::new();
     let mut all_exits = Vec::new();
@@ -1065,6 +1066,23 @@ pub async fn run() -> Outcome {
     drop(sender);
     let deadline = drain_deadline();
     let drained = exit_tasks.drain(running, deadline).await;
+    let machines_online = up(&all_machines);
+    if rolling {
+        if all_exits
+            .iter()
+            .flatten()
+            .any(|exit| exit.stop_timed_out.load(Relaxed))
+        {
+            failures.push("exit session stop timed out".to_owned());
+        }
+        let stops = holders
+            .into_iter()
+            .flatten()
+            .chain(machine_holders)
+            .map(|holder| holder.finish(deadline));
+        let results = futures_util::future::join_all(stops).await;
+        failures.extend(results.into_iter().filter_map(Result::err));
+    }
     let (receipts, result) = log.finish(deadline).await;
     if let Err(error) = result {
         if options.stop != "roll" {
@@ -1181,7 +1199,7 @@ pub async fn run() -> Outcome {
                 "service": service,
                 "exits_away": away(&all_exits[0]),
                 "machines_away": away(all_machines.first().map_or(&[], Vec::as_slice)),
-                "machines_up_at_the_end": up(&all_machines)}),
+                "machines_up_at_the_end": machines_online}),
         );
     }
     let result = json!({
