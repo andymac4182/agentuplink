@@ -191,3 +191,25 @@ trials are inconclusive. The listed FIFO harnesses instead keep each word
 inline and split the two deadline domains. The Rust table covers those
 cases with shared tickets. No workspace build, live Redis, hosted CI or
 deployment is part of this check.
+
+## Local evidence
+
+At `2026-12-28T12:37:49+10:00` on macOS 27.0 arm64 the complete command
+`python3 -I -B formal/redis/catalog/verify.py "$work" --negative` passed
+on `9d688cbd06700a20c3d03c622e9b60d9cbd5c6fc`. The production source
+matched the `d7223d51` blob `3fe79a82ab03b8dfac53b6a0ccdf20287a28c5a4`.
+The checks reused one private target and one build job.
+
+| Check | Local result |
+| --- | --- |
+| Rust 1.100.1 | Proof-source formatting, locked offline strict Clippy for the temporary crate and all 11 deterministic tests passed. Zero ignored. |
+| Lean 4.22.0 | 21 named theorems with no axiom dependencies. The 216 Rust traces matched the model, including the boundaries between batches. All 8 mutations failed on the intended diagnostics. |
+| Kani 0.69.0, CBMC 6.11.0, Rust beta 2026-12-22 | All 11 bounded harnesses passed and all 31 cover targets were reached. The 12 mutations produced their named assertion failures. The longest reported verification time was 19.15 seconds. |
+
+The Rust controls change the winning word, ambiguity test, strict cutoff,
+reverse delivery, deferred head priority, ticket reset, pipeline offset,
+single-command order, poll count, follower gate and both pipeline boundaries.
+The Lean controls change cutoff, classification, deferral, selection order,
+pipeline isolation, offset/count, answer consumption and the batch limit used
+for comparison. Separate source-guard checks refused altered file and helper
+bytes, missing or duplicate methods and duplicate section markers.
