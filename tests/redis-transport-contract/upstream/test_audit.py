@@ -2,7 +2,12 @@
 from contextlib import redirect_stderr, redirect_stdout
 import csv
 from io import StringIO
+import os
 from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -77,6 +82,8 @@ class Decisions(unittest.TestCase):
     def test_local_extensions_are_required_but_never_credited(self):
         both = " ".join(sorted(audit.PROBE_NAMES))
         rows = self.parse(f"12 | wire::check {both} | = | Check the client boundary.")
+        with self.assertRaisesRegex(ValueError, "local-only checks linked"):
+            audit.audit([self.case], rows, False, {"wire::check"})
         with patch.object(audit, "execute", return_value=({"wire::check"}, audit.PROBE_NAMES)):
             with self.assertRaisesRegex(ValueError, "missing transport local checks"):
                 audit.audit([self.case], rows, True, {"commands::server_time"})
@@ -93,6 +100,68 @@ class Decisions(unittest.TestCase):
         with patch.object(audit, "execute", return_value=({"wire::check", "extra"}, audit.PROBE_NAMES)):
             with self.assertRaisesRegex(ValueError, "unmapped transport checks"):
                 audit.audit([self.case], rows, True)
+
+
+class AuditProcess(unittest.TestCase):
+    def test_only_success_returns_output(self):
+        for code in (0, 17):
+            args = [sys.executable, "-I", "-c", f"print('captured'); raise SystemExit({code})"]
+            with redirect_stderr(StringIO()) as log:
+                if code == 0:
+                    self.assertEqual(audit.checked_command(args), "captured\n")
+                else:
+                    with self.assertRaises(subprocess.CalledProcessError) as error:
+                        audit.checked_command(args)
+                    self.assertEqual(error.exception.returncode, code)
+            self.assertEqual(log.getvalue(), "captured\n")
+
+    @unittest.skipUnless(os.name == "posix", "requires process groups and a FIFO")
+    def test_timeout_interruption_and_dead_leader_close_descendant(self):
+        # The grandchild inherits the writer. EOF proves it has gone away,
+        # even if the group leader was killed before the audit could reap it.
+        program = """
+import os, signal, subprocess, sys
+with open(sys.argv[1], "wb", buffering=0) as writer:
+    helper = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(5)"],
+                              stdout=writer)
+    writer.write(b"!")
+if sys.argv[2] == "killed":
+    os.kill(os.getpid(), signal.SIGKILL)
+helper.wait()
+"""
+        for mode in ("timeout", "interrupted", "killed"):
+            with self.subTest(mode=mode), TemporaryDirectory() as tmp:
+                fifo = Path(tmp) / "ready"
+                os.mkfifo(fifo)
+                reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+                with os.fdopen(reader, "rb", buffering=0) as ready:
+                    args = [sys.executable, "-I", "-c", program, str(fifo), mode]
+                    if mode == "timeout":
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            audit.checked_command(args, timeout=0.5)
+                    elif mode == "interrupted":
+                        wait = subprocess.Popen.wait
+                        first_wait = True
+
+                        def interrupt_once(child, timeout):
+                            nonlocal first_wait
+                            if first_wait:
+                                first_wait = False
+                                self.assertTrue(select.select([ready], [], [], 1)[0])
+                                audit.interrupted(signal.SIGTERM, None)
+                            return wait(child, timeout=timeout)
+
+                        with patch.object(subprocess.Popen, "wait", interrupt_once):
+                            with self.assertRaises(SystemExit) as error:
+                                audit.checked_command(args, timeout=2)
+                        self.assertEqual(error.exception.code, 128 + signal.SIGTERM)
+                    else:
+                        with self.assertRaises(subprocess.CalledProcessError) as error:
+                            audit.checked_command(args, timeout=2)
+                        self.assertEqual(error.exception.returncode, -signal.SIGKILL)
+                    self.assertEqual(ready.read(1), b"!")
+                    self.assertTrue(select.select([ready], [], [], 1)[0])
+                    self.assertEqual(ready.read(1), b"")
 
 
 class Results(unittest.TestCase):

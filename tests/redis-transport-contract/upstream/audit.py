@@ -1,14 +1,16 @@
 """Resolve the reviewed mapping against the exact upstream tree and local test results."""
 import argparse
 from collections import Counter
+from contextlib import suppress
 import csv
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 
 from inventory import HERE, PIN, SOURCE_COLUMNS, SUPPLEMENT, TREES, collect_files, report, require, sources
 
@@ -100,13 +102,41 @@ def mapping(cases, directory=HERE / "cases"):
     return rows
 
 
+def checked_command(invocation, timeout=180):
+    # A crashed test can leave a child holding stdout. A regular file lets
+    # us wait for Cargo alone and read its log without waiting for pipe EOF.
+    grouped = os.name == "posix"
+    with TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log:
+        child = subprocess.Popen(invocation, cwd=HERE.parents[2], stdout=log,
+                                 start_new_session=grouped)
+        try:
+            code = child.wait(timeout=timeout)
+        finally:
+            if child.returncode != 0:
+                # Include descendants even if the group leader already died.
+                with suppress(ProcessLookupError):
+                    if grouped:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    else:
+                        child.kill()
+                child.wait(timeout=5)
+            log.seek(0)
+            output = log.read()
+            print(output, file=sys.stderr, end="")
+        if code:
+            raise subprocess.CalledProcessError(code, invocation, output)
+        return output
+
+
+def interrupted(signum, _frame):
+    # Unwind through checked_command and the seed directory on termination.
+    raise SystemExit(128 + signum)
+
+
 def cargo(*args):
     invocation = ["cargo", args[0], "--locked", *args[1:]]
     print(" ".join(invocation), file=sys.stderr, flush=True)
-    run = subprocess.run(invocation, cwd=HERE.parents[2], stdout=subprocess.PIPE, text=True)
-    print(run.stdout, file=sys.stderr, end="")
-    run.check_returncode()
-    return run.stdout
+    return checked_command(invocation)
 
 
 def passed(output):
@@ -151,10 +181,10 @@ def audit(cases, rows, run, local_only=frozenset()):
     for i, name in enumerate(("transport", "twin")):
         linked = {test for c in cases for test in rows[c][i].tests}
         require(not (PROBE_NAMES - linked), f"unmapped {name} probes: {sorted(PROBE_NAMES - linked)}")
+        require(not (local_only & linked), f"{name} local-only checks linked to upstream")
         if run:
             tests, baseline = execute(i == 0)
             require(not (linked - tests - baseline), f"missing {name} checks: {sorted(linked - tests - baseline)}")
-            require(not (local_only & linked), f"{name} local-only checks linked to upstream")
             require(not (local_only - tests), f"missing {name} local checks: {sorted(local_only - tests)}")
             extra = tests - linked - local_only
             require(not extra, f"unmapped {name} checks: {sorted(extra)}")
@@ -199,6 +229,9 @@ if __name__ == "__main__":
     report(items)
     assignments = mapping(items)
     if args.run:
+        if os.name == "posix":
+            signal.signal(signal.SIGTERM, interrupted)
+            signal.signal(signal.SIGHUP, interrupted)
         # Reuse the pinned bytes from the inventory, even for a bare repo.
         # No input from the caller's working tree or a prior audit.
         with TemporaryDirectory(prefix="redis-contract-seeds-") as tmp:
@@ -208,5 +241,5 @@ if __name__ == "__main__":
             os.environ["REDIS_CONTRACT_SEEDS"] = tmp
             audit(items, assignments, True, LOCAL_ONLY)
     else:
-        audit(items, assignments, False)
+        audit(items, assignments, False, LOCAL_ONLY)
     write(items, assignments, args.run)

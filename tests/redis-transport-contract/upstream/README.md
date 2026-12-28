@@ -286,8 +286,20 @@ It runs both original probes, both opt-in integration targets and the
 transport crate checks above, all locked. It requires the exact probe
 parameter sets, every named check (even on excluded rows) and a mapping
 or explicit local-only registration for every opt-in test. Filtered,
-ignored, failed or ambiguous results fail the audit. Logs and totals go to stderr. An audit that fails does
-not write a results table.
+ignored, failed or ambiguous results fail the audit. Static audits also
+reject any link to a local-only check. Logs and totals go to stderr. An
+audit that fails does not write a results table.
+
+Each Cargo invocation has a 180-second deadline. On POSIX the audit
+starts it in a fresh session. If Cargo fails, its wait is interrupted
+or the deadline expires, the audit kills that process group and allows
+five seconds to reap the direct child. A temporary log file lets it
+report partial output without waiting for pipe EOF. The [offline cleanup
+test](test_audit.py) uses a simulated interruption, a timeout and a killed
+leader. A FIFO confirms that a synthetic grandchild in the group also
+exits. This does not verify live Redis cleanup, removal of interrupted
+fixture directories, detached descendants or a hard kill of the audit
+itself. On other platforms cleanup targets only the direct child.
 
 Each local pass means that the checks for **the stated scope** passed for
 that client. The scope is the behavior observable through a local public
