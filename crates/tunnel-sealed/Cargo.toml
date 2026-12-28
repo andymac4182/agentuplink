@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Ask whether an idle sealed connection is still live after a network change.
+client-keepalive = []
+
 [dependencies]
 aws-lc-rs = "1.20.0"
 base64 = "0.23.1"
