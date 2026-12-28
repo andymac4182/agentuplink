@@ -40,7 +40,10 @@ impl Direction {
         }
     }
 
-    const fn index(self) -> usize {
+    /// Return the zero-based directional array index (`0` for
+    /// [`Self::RelayToConnector`], `1` for [`Self::ConnectorToRelay`]).
+    #[must_use]
+    pub const fn index(self) -> usize {
         match self {
             Self::RelayToConnector => 0,
             Self::ConnectorToRelay => 1,
@@ -3625,5 +3628,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn direction_index_maps_both_directions_deterministically() {
+        const INDICES: [usize; 2] = [
+            Direction::RelayToConnector.index(),
+            Direction::ConnectorToRelay.index(),
+        ];
+        assert_eq!(INDICES, [0, 1]);
+        assert_eq!(Direction::RelayToConnector.index(), 0);
+        assert_eq!(Direction::ConnectorToRelay.index(), 1);
     }
 }

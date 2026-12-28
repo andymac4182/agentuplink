@@ -813,15 +813,26 @@ pub(crate) fn attachment_binding_digest(
 /// Compute the catalog locator digest for an opaque attachment ticket.  Only
 /// the digest is retained for routing/diagnostics; callers must still present
 /// the opaque value to the catalog's atomic consume operation.
+#[cfg(test)]
 pub(crate) fn attachment_ticket_digest(ticket: &str) -> String {
-    tunnel_protocol::encode_hex_32(Sha256::digest(ticket.as_bytes()).as_ref())
+    tunnel_catalog::ticket_digest(ticket)
 }
 
 pub(crate) fn attachment_locator_matches(ticket: &str, locator_digest: &str) -> bool {
-    locator_digest.len() == 64
-        && locator_digest
-            .as_bytes()
-            .iter()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        && locator_digest == attachment_ticket_digest(ticket)
+    tunnel_catalog::attachment_locator_matches(ticket, locator_digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{attachment_locator_matches, attachment_ticket_digest};
+
+    #[test]
+    fn attachment_ticket_helpers_delegate_to_catalog() {
+        let ticket = "relay-runtime-ticket";
+        let digest = attachment_ticket_digest(ticket);
+        assert_eq!(digest, tunnel_catalog::ticket_digest(ticket));
+        assert!(attachment_locator_matches(ticket, &digest));
+        assert!(!attachment_locator_matches(ticket, &digest.to_uppercase()));
+        assert!(!attachment_locator_matches("different-ticket", &digest));
+    }
 }

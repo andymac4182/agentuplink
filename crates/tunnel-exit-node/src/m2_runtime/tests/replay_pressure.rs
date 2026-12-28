@@ -162,7 +162,7 @@ impl RecoveryFixture {
                 .collect();
             if stage == ResumeStage::Ready {
                 request.stage = stage;
-                request.message_id = format!("ready-{}", direction_index(direction));
+                request.message_id = format!("ready-{}", direction.index());
                 request.reply_to = replies
                     .iter()
                     .find(|r| r.direction == direction)
@@ -177,7 +177,7 @@ impl RecoveryFixture {
 
     fn snapshot_request(&self, direction: Direction) -> Resume {
         Resume {
-            message_id: format!("snapshot-{}", direction_index(direction)),
+            message_id: format!("snapshot-{}", direction.index()),
             reply_to: "replay-pressure-prepare".to_owned(),
             attempt: self.attempt.clone(),
             snapshot_id: self.roster.snapshot_id.clone(),
@@ -218,7 +218,7 @@ pub(super) async fn recover_refused_feedback(
             ];
             if stage == ResumeStage::Ready {
                 request.stage = stage;
-                request.message_id = format!("ready-{}", direction_index(direction));
+                request.message_id = format!("ready-{}", direction.index());
                 request.reply_to = replies
                     .iter()
                     .find(|reply| reply.direction == direction)
@@ -1934,7 +1934,7 @@ async fn snapshot_replies_wait_for_critical_spill_room() {
         assert_eq!(reply.snapshot_id, fixture.roster.snapshot_id);
         assert_eq!(
             reply.reply_to,
-            format!("snapshot-{}", direction_index(reply.direction))
+            format!("snapshot-{}", reply.direction.index())
         );
         if reply.direction == Direction::ConnectorToRelay {
             assert_eq!(
@@ -1977,7 +1977,7 @@ async fn send_ready_pair(fixture: &mut RecoveryFixture, snapshots: &[Resumed]) {
         fixture
             .actor
             .handle_resume(Resume {
-                message_id: format!("ready-{}", direction_index(direction)),
+                message_id: format!("ready-{}", direction.index()),
                 reply_to,
                 attempt: fixture.attempt.clone(),
                 snapshot_id: fixture.roster.snapshot_id.clone(),
@@ -2082,10 +2082,7 @@ async fn ready_replies_wait_for_final_replay_ack_and_spill_room() {
     for reply in &ready {
         assert_eq!(reply.attempt, fixture.attempt);
         assert_eq!(reply.snapshot_id, fixture.roster.snapshot_id);
-        assert_eq!(
-            reply.reply_to,
-            format!("ready-{}", direction_index(reply.direction))
-        );
+        assert_eq!(reply.reply_to, format!("ready-{}", reply.direction.index()));
         assert!(reply.replay.is_empty());
     }
     assert!(fixture.actor.recovery.is_none());

@@ -25,7 +25,7 @@ use crate::control::{
     MAX_ROTATION_INTERVAL_MS, MAX_ROTATION_OVERLAP_TIMEOUT_MS, MAX_ROTATION_RECOVERY_TIMEOUT_MS,
     decimal_u64,
 };
-use crate::sequence::Direction;
+use crate::sequence::{Direction, DirectionSnapshot};
 
 /// Maximum number of logical streams represented by one rotation roster,
 /// fence snapshot, proof or resume state.
@@ -557,6 +557,32 @@ impl ResumeDirectionState {
             Some(self.recv_contiguous)
         } else {
             None
+        }
+    }
+
+    /// Reconstruct the sequence module's directional snapshot from this wire
+    /// representation. Terminal sequence numbers are derived from their
+    /// corresponding cursors, and local replay/reorder buffer counters are
+    /// zeroed.
+    #[must_use]
+    pub fn to_direction_snapshot(&self) -> DirectionSnapshot {
+        DirectionSnapshot {
+            last_emitted: self.last_emitted,
+            peer_acked: self.peer_acked,
+            recv_contiguous: self.recv_contiguous,
+            delivered_contiguous: self.delivered_contiguous,
+            send_credit: self.send_credit,
+            sent_bytes: self.sent_bytes,
+            receive_credit: self.receive_credit,
+            received_bytes: self.received_bytes,
+            send_terminal: self.send_terminal.map(Into::into),
+            send_terminal_sequence: self.send_terminal_sequence(),
+            receive_terminal: self.receive_terminal.map(Into::into),
+            receive_terminal_sequence: self.receive_terminal_sequence(),
+            replay_floor: self.replay_floor,
+            replay_bytes: 0,
+            reorder_frames: 0,
+            reorder_bytes: 0,
         }
     }
 
@@ -3169,5 +3195,62 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn to_direction_snapshot_derives_terminal_sequences_and_zeros_local_buffers() {
+        let open_state =
+            ResumeDirectionState::new(7, 5, 3, 4, 2, 512, 256, 4096, 2048, None, None, Some(4));
+        assert_eq!(
+            open_state.to_direction_snapshot(),
+            DirectionSnapshot {
+                last_emitted: 5,
+                peer_acked: 3,
+                recv_contiguous: 4,
+                delivered_contiguous: 2,
+                send_credit: 4096,
+                sent_bytes: 512,
+                receive_credit: 2048,
+                received_bytes: 256,
+                send_terminal: None,
+                send_terminal_sequence: None,
+                receive_terminal: None,
+                receive_terminal_sequence: None,
+                replay_floor: Some(4),
+                replay_bytes: 0,
+                reorder_frames: 0,
+                reorder_bytes: 0,
+            }
+        );
+
+        let local_with_buffers = DirectionSnapshot {
+            last_emitted: 9,
+            peer_acked: 9,
+            recv_contiguous: 6,
+            delivered_contiguous: 6,
+            send_credit: 8192,
+            sent_bytes: 1024,
+            receive_credit: 4096,
+            received_bytes: 768,
+            send_terminal: Some(crate::sequence::Terminal::Fin),
+            send_terminal_sequence: Some(9),
+            receive_terminal: Some(crate::sequence::Terminal::Reset(42)),
+            receive_terminal_sequence: Some(6),
+            replay_floor: None,
+            replay_bytes: 333,
+            reorder_frames: 4,
+            reorder_bytes: 999,
+        };
+        let wire_state =
+            ResumeDirectionState::from_sequence_snapshot(11, &local_with_buffers).unwrap();
+        assert_eq!(
+            wire_state.to_direction_snapshot(),
+            DirectionSnapshot {
+                replay_bytes: 0,
+                reorder_frames: 0,
+                reorder_bytes: 0,
+                ..local_with_buffers
+            }
+        );
     }
 }

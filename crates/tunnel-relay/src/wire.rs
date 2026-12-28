@@ -37,7 +37,7 @@ pub const M1_PROFILE_FEATURE: &str = "m1-control-data";
 /// Negotiated cluster owner fencing.  A session advertising this feature
 /// remains closed to data admission until the exact OWNER_FENCED reply has
 /// been observed by the owner.
-pub const OWNER_FENCING_FEATURE: &str = "owner-fencing-v1";
+pub use tunnel_protocol::OWNER_FENCING_FEATURE;
 /// M3-16: the connector understands `PRINCIPAL_SESSIONS_END`.
 pub const PRINCIPAL_SESSIONS_END_FEATURE: &str = "principal-sessions-end-v1";
 

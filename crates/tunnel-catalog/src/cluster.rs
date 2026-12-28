@@ -153,9 +153,25 @@ pub(crate) fn generate_ticket() -> String {
     hex_encode(&bytes)
 }
 
-pub(crate) fn ticket_digest(ticket: &str) -> String {
+/// Compute the catalog locator digest (64 lowercase hex SHA-256 digits) for an
+/// opaque attachment ticket. Only the digest is stored or routed; callers must
+/// still present the opaque value to the catalog's atomic consume operation.
+#[must_use]
+pub fn ticket_digest(ticket: &str) -> String {
     let digest = Sha256::digest(ticket.as_bytes());
     hex_encode(&digest)
+}
+
+/// Check whether `locator_digest` is a canonical 64-character lowercase hex
+/// SHA-256 digest matching `ticket`.
+#[must_use]
+pub fn attachment_locator_matches(ticket: &str, locator_digest: &str) -> bool {
+    locator_digest.len() == 64
+        && locator_digest
+            .as_bytes()
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && locator_digest == ticket_digest(ticket)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -170,7 +186,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::ticket_digest;
+    use super::{attachment_locator_matches, ticket_digest};
 
     #[test]
     fn sha256_matches_standard_empty_vector() {
@@ -186,5 +202,22 @@ mod tests {
             ticket_digest("abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn attachment_locator_matches_requires_canonical_lowercase_hex_digest() {
+        let ticket = "opaque-attachment-ticket-01";
+        let digest = ticket_digest(ticket);
+        assert!(attachment_locator_matches(ticket, &digest));
+        assert!(!attachment_locator_matches("other-ticket", &digest));
+        assert!(!attachment_locator_matches(ticket, &digest.to_uppercase()));
+        assert!(!attachment_locator_matches(ticket, &digest[..63]));
+        assert!(!attachment_locator_matches(ticket, &format!("{digest}0")));
+        let mut non_hex = digest.into_bytes();
+        non_hex[0] = b'g';
+        assert!(!attachment_locator_matches(
+            ticket,
+            std::str::from_utf8(&non_hex).unwrap()
+        ));
     }
 }

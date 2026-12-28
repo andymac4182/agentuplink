@@ -169,7 +169,7 @@ impl Fixture {
         let recovery = rotation.recovery.as_mut().expect("recovery");
         recovery.progress.attach_candidate_for_test();
         for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
-            let index = direction_index(direction);
+            let index = direction.index();
             recovery.snapshot_reply_ids[index] = Some(format!("snapshot-{index}"));
             let entry = ResumeDirectionState::from_sequence_snapshot(id, peer.direction(direction))
                 .expect("peer snapshot");
@@ -521,7 +521,7 @@ async fn cursor_beyond_the_emitted_fence_cannot_prune_retained_data_before_close
     let mut peer = StreamState::new(id, wire::M2_INITIAL_WINDOW_BYTES as u64)
         .unwrap()
         .snapshot();
-    let cursor = &mut peer.directions[direction_index(direction)];
+    let cursor = &mut peer.directions[direction.index()];
     cursor.recv_contiguous = sent.last_emitted + 1;
     cursor.delivered_contiguous = cursor.recv_contiguous;
     cursor.received_bytes = sent.sent_bytes;
@@ -648,7 +648,7 @@ async fn activate_after_replay(f: &mut Fixture, peers: &[StreamSnapshot], genera
         .unwrap();
     assert!(recovery.progress.ready_sent());
     for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
-        let index = direction_index(direction);
+        let index = direction.index();
         for peer in peers {
             let id = peer.stream_id;
             let entry = ResumeDirectionState::from_sequence_snapshot(id, peer.direction(direction))
@@ -710,7 +710,7 @@ async fn borrowed_replay_leaves_the_siblings_advertised_receive_space_available(
     let recovery = rotation.recovery.as_mut().unwrap();
     let snapshot = returning.snapshot();
     for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
-        recovery.remote_snapshots[direction_index(direction)].insert(
+        recovery.remote_snapshots[direction.index()].insert(
             other,
             ResumeDirectionState::from_sequence_snapshot(other, snapshot.direction(direction))
                 .unwrap(),

@@ -14,6 +14,7 @@ pub use tunnel_authority_core::recovery;
 mod redis;
 mod types;
 
+pub use cluster::{attachment_locator_matches, ticket_digest};
 pub use error::{
     CatalogConnectionError, CatalogConnectionFailure, CatalogConnectionLane,
     CatalogConnectionStage, CatalogError, UnknownWriteCause,

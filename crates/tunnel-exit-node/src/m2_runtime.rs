@@ -50,11 +50,12 @@ use tunnel_protocol::sequence::{
 use tunnel_protocol::{
     AuthorizationChallenge, AuthorizationConfirmed, AuthorizationInvalidated, Cancel,
     ControlMessage, DataPark, DataParked, DataReady, DataWake, Direction, Frame, FrameError,
-    FrameKind, Hello, MAX_CONTROL_MESSAGE_BYTES, MAX_FRAME_LEN, MAX_PAYLOAD_LEN, Open, Opened,
-    OwnerFence, OwnerFenceState, Ping, Pong, Rejected, RotateAbort, RotateAborted,
-    RotateCandidateFailed, RotateCommit, RotateCommitted, RotateComplete, RotateDrained,
-    RotateFrozen, RotatePrepare, RotateQuiesce, RotateRequest, RotateRetire, RotateRetired,
-    RotateWarm, decode_control, decode_control_with_roster_limit, encode_control_with_roster_limit,
+    FrameKind, Hello, MAX_CONTROL_MESSAGE_BYTES, MAX_FRAME_LEN, MAX_PAYLOAD_LEN,
+    OWNER_FENCING_FEATURE, Open, Opened, OwnerFence, OwnerFenceState, Ping, Pong, Rejected,
+    RotateAbort, RotateAborted, RotateCandidateFailed, RotateCommit, RotateCommitted,
+    RotateComplete, RotateDrained, RotateFrozen, RotatePrepare, RotateQuiesce, RotateRequest,
+    RotateRetire, RotateRetired, RotateWarm, WRITE_BATCH_BYTES, decode_control,
+    decode_control_with_roster_limit, encode_control_with_roster_limit,
 };
 use url::Url;
 
@@ -81,7 +82,6 @@ use m2_http::{DeviceHttpState, FS_STREAM_OPERATION, HTTP_FORWARD_OPERATION};
 use stream_state::{InputEvent, InputState, OutputEvent, OutputState};
 
 const M2_FEATURE: &str = "ordered-rotation-v1";
-const OWNER_FENCING_FEATURE: &str = "owner-fencing-v1";
 const M1_FEATURES: [&str; 3] = ["m1-control-data", "authorization-challenge", "echo"];
 const M2_CONTROL_QUEUE_FRAMES: usize = 16;
 const M2_CONTROL_QUEUE_BYTES: usize = 64 * 1024;
@@ -3593,7 +3593,7 @@ async fn send_queued<S: futures_util::Sink<Message> + Unpin>(
     let mut after = None;
     sink.feed(Message::Binary(std::mem::take(&mut first.bytes).into()))
         .await?;
-    while size < super::WRITE_BATCH_BYTES {
+    while size < WRITE_BATCH_BYTES {
         match queue.try_recv() {
             Ok(CarrierCommand::Frame(mut frame)) => {
                 size += frame.bytes_len;
@@ -3981,7 +3981,7 @@ impl M2Actor {
                 .as_ref()
                 .is_some_and(|candidate| candidate.key == *key)
             && self.recovery.as_ref().is_some_and(|recovery| {
-                recovery.remote_snapshots[direction_index(Direction::RelayToConnector)]
+                recovery.remote_snapshots[Direction::RelayToConnector.index()]
                     .get(&frame.stream_id)
                     .is_some_and(|peer| frame.sequence <= peer.last_emitted)
             })
@@ -4012,7 +4012,7 @@ impl M2Actor {
         };
         let input = Direction::RelayToConnector;
         let mut missing = 0usize;
-        for (id, peer) in &recovery.remote_snapshots[direction_index(input)] {
+        for (id, peer) in &recovery.remote_snapshots[input.index()] {
             let Some(stream) = self.streams.get(id) else {
                 continue;
             };
@@ -5613,7 +5613,7 @@ impl M2Actor {
             ControlMessage::RecoveryBegin(_) => recovery
                 .map(|recovery| ControlMessage::RecoveryClosed(recovery.local_closed.clone())),
             ControlMessage::Resume(resume) => recovery.and_then(|recovery| {
-                let index = direction_index(resume.direction);
+                let index = resume.direction.index();
                 match resume.stage {
                     ResumeStage::Snapshot => recovery
                         .progress
@@ -6421,7 +6421,7 @@ impl M2Actor {
                     snapshot.direction(direction),
                 )
                 .map_err(|error| ClientError::Protocol(error.to_string()))?;
-                snapshots[direction_index(direction)].insert(*stream_id, state);
+                snapshots[direction.index()].insert(*stream_id, state);
             }
         }
         Ok(snapshots)
@@ -8567,7 +8567,7 @@ impl M2Actor {
         }
 
         let local = stream.sequence.snapshot();
-        let owner_sender = direction_snapshot_from_resume(&forget.final_state);
+        let owner_sender = forget.final_state.to_direction_snapshot();
         let local_receiver = local.direction(Direction::RelayToConnector);
         // The owner can only publish this proof after the connector has
         // acknowledged the owner's R2C terminal.  Its receive cursor, byte
@@ -8785,7 +8785,7 @@ impl M2Actor {
         }
 
         let local = sequence.snapshot();
-        let owner_sender = direction_snapshot_from_resume(final_state);
+        let owner_sender = final_state.to_direction_snapshot();
         let local_receiver = local.direction(Direction::RelayToConnector);
         if owner_sender.last_emitted != local_receiver.recv_contiguous
             || owner_sender.sent_bytes != local_receiver.received_bytes
@@ -8845,8 +8845,8 @@ impl M2Actor {
             reorder_bytes: 0,
         };
         let mut peer = local.clone();
-        peer.directions[direction_index(Direction::RelayToConnector)] = owner_sender;
-        peer.directions[direction_index(Direction::ConnectorToRelay)] = peer_opposite;
+        peer.directions[Direction::RelayToConnector.index()] = owner_sender;
+        peer.directions[Direction::ConnectorToRelay.index()] = peer_opposite;
         sequence.reconcile(&peer).map_err(|error| {
             ClientError::Protocol(format!("STREAM_FORGET sequence mismatch: {error}"))
         })?;
@@ -9748,7 +9748,7 @@ impl M2Actor {
                     self.candidate
                         .as_ref()
                         .is_some_and(|candidate| candidate.key == key)
-                        && recovery.remote_snapshots[direction_index(Direction::RelayToConnector)]
+                        && recovery.remote_snapshots[Direction::RelayToConnector.index()]
                             .get(&stream_id)
                             .is_some_and(|peer| peer.last_emitted == received_cursor)
                 });
@@ -11961,7 +11961,7 @@ impl M2Actor {
     }
 
     async fn handle_resume(&mut self, resume: Resume) -> Result<(), ClientError> {
-        let index = direction_index(resume.direction);
+        let index = resume.direction.index();
         let now = self.now_ms();
         let entries = resume
             .entries
@@ -12331,14 +12331,14 @@ impl M2Actor {
         };
         let mut snapshots = BTreeMap::new();
         for stream_id in &recovery.begin.roster.stream_ids {
-            let relay_to_connector = peer_entries[direction_index(Direction::RelayToConnector)]
+            let relay_to_connector = peer_entries[Direction::RelayToConnector.index()]
                 .get(stream_id)
                 .ok_or_else(|| {
                     ClientError::Protocol(format!(
                         "recovery peer snapshot omitted stream {stream_id}"
                     ))
                 })?;
-            let connector_to_relay = peer_entries[direction_index(Direction::ConnectorToRelay)]
+            let connector_to_relay = peer_entries[Direction::ConnectorToRelay.index()]
                 .get(stream_id)
                 .ok_or_else(|| {
                     ClientError::Protocol(format!(
@@ -12350,8 +12350,8 @@ impl M2Actor {
                 StreamSnapshot {
                     stream_id: *stream_id,
                     directions: [
-                        direction_snapshot_from_resume(relay_to_connector),
-                        direction_snapshot_from_resume(connector_to_relay),
+                        relay_to_connector.to_direction_snapshot(),
+                        connector_to_relay.to_direction_snapshot(),
                     ],
                 },
             );
@@ -12373,7 +12373,7 @@ impl M2Actor {
             // RECOVERY_CLOSED has no direction or snapshot phase.
             return Ok(());
         };
-        let index = direction_index(reply.direction);
+        let index = reply.direction.index();
         let event = match reply.stage {
             ResumeStage::Snapshot => RecoveryEvent::SnapshotReplied {
                 index,
@@ -12392,7 +12392,7 @@ impl M2Actor {
 
     fn send_recovery_snapshot_replies(&mut self) -> Result<(), ClientError> {
         for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
-            let index = direction_index(direction);
+            let index = direction.index();
             let recovery = self.recovery.as_ref().expect("replay prepared");
             if recovery.progress.snapshot_replied(index) {
                 continue;
@@ -12437,7 +12437,7 @@ impl M2Actor {
                 return false;
             };
             for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
-                let index = direction_index(direction);
+                let index = direction.index();
                 let Some(peer_snapshot) = recovery.remote_snapshots[index].get(stream_id) else {
                     return false;
                 };
@@ -12578,7 +12578,7 @@ impl M2Actor {
                 ClientError::Protocol(format!("recovery activation rejected: {error}"))
             })?;
         for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
-            let index = direction_index(direction);
+            let index = direction.index();
             if already_ready[index] {
                 continue;
             }
@@ -13674,34 +13674,6 @@ async fn close_unattached_socket(
         connection_id,
         local_closed,
         peer_closed,
-    }
-}
-
-fn direction_index(direction: Direction) -> usize {
-    match direction {
-        Direction::RelayToConnector => 0,
-        Direction::ConnectorToRelay => 1,
-    }
-}
-
-fn direction_snapshot_from_resume(state: &ResumeDirectionState) -> DirectionSnapshot {
-    DirectionSnapshot {
-        last_emitted: state.last_emitted,
-        peer_acked: state.peer_acked,
-        recv_contiguous: state.recv_contiguous,
-        delivered_contiguous: state.delivered_contiguous,
-        send_credit: state.send_credit,
-        sent_bytes: state.sent_bytes,
-        receive_credit: state.receive_credit,
-        received_bytes: state.received_bytes,
-        send_terminal: state.send_terminal.map(Into::into),
-        send_terminal_sequence: state.send_terminal_sequence(),
-        receive_terminal: state.receive_terminal.map(Into::into),
-        receive_terminal_sequence: state.receive_terminal_sequence(),
-        replay_floor: state.replay_floor,
-        replay_bytes: 0,
-        reorder_frames: 0,
-        reorder_bytes: 0,
     }
 }
 
@@ -21046,7 +21018,7 @@ mod tests {
         // the connector still has a live 1,000 ms local deadline.  Accepting
         // this exact identity/roster message must not move that local cap.
         for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
-            let index = direction_index(direction);
+            let index = direction.index();
             let id = format!("resume-stale-request-{index}");
             actor
                 .handle_resume(Resume {

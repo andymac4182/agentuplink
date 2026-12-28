@@ -12,6 +12,10 @@ pub const DATA_SUBPROTOCOL: &str = "agent-tunnel.data.v1";
 /// A HELLO capability. The exit can split an HTTP response record across
 /// DATA frames even when OPEN grants less than one full record of credit.
 pub const HTTP_WINDOW_SPLIT_FEATURE: &str = "http-window-split-v1";
+/// Negotiated cluster owner fencing capability in `HELLO` and `WELCOME`.
+pub const OWNER_FENCING_FEATURE: &str = "owner-fencing-v1";
+/// Target byte budget when coalescing queued frames into one TLS record write.
+pub const WRITE_BATCH_BYTES: usize = 16 * 1024;
 
 /// Optional HTTP credit ceilings in HELLO, ordered smallest first. A
 /// constrained exit can ask for less credit. No feature can raise the

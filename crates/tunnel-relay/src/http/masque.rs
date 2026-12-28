@@ -30,7 +30,7 @@ use super::{
 };
 
 /// When a batch of queued frames is written: what one TLS record holds.
-pub(super) const WRITE_BATCH_BYTES: usize = 16 * 1024;
+pub(super) use tunnel_protocol::WRITE_BATCH_BYTES;
 
 /// A device carrier after its authentication profile has been selected.
 ///

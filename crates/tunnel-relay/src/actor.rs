@@ -16580,11 +16580,10 @@ impl RelayActor {
                 rotation.last_message_id = message.message_id().to_owned();
             }
             if status.phase == RotationPhase::Draining
-                && !status.drain_proofs[direction_index(Direction::ConnectorToRelay)]
+                && !status.drain_proofs[Direction::ConnectorToRelay.index()]
             {
                 let direction = Direction::ConnectorToRelay;
-                let Some(fences) = rotation.fences.remote(direction_index(direction)).cloned()
-                else {
+                let Some(fences) = rotation.fences.remote(direction.index()).cloned() else {
                     return Ok::<(), tunnel_protocol::rotation::RotationError>(());
                 };
                 let fence_digest = fences
@@ -17218,7 +17217,7 @@ impl RelayActor {
             }
             rotation
                 .fences
-                .record_remote(direction_index(direction), frozen.snapshot.clone())
+                .record_remote(direction.index(), frozen.snapshot.clone())
                 .map_err(
                     |_| tunnel_protocol::rotation::RotationError::ConflictingFrozenFence {
                         direction,
@@ -18682,14 +18681,14 @@ impl RelayActor {
             if remaining_ms == 0 {
                 return;
             }
-            let encode = |direction| {
+            let encode = |direction: Direction| {
                 let message = wire::resume(
                     &rotation.prepare_message_id,
                     attempt.clone(),
                     &roster.snapshot_id,
                     ResumeStage::Snapshot,
                     direction,
-                    relay_entries[direction_index(direction)].clone(),
+                    relay_entries[direction.index()].clone(),
                     remaining_ms,
                 );
                 let encoded = Self::encode_rotation_control(rotation, &message).ok()?;
@@ -18871,8 +18870,8 @@ impl RelayActor {
             if remaining_ms == 0 {
                 return Err(RelayError::Conflict("recovery deadline elapsed"));
             }
-            let ready = |direction| {
-                let index = direction_index(direction);
+            let ready = |direction: Direction| {
+                let index = direction.index();
                 wire::resume(
                     &sources[index],
                     attempt.clone(),
@@ -18958,7 +18957,7 @@ impl RelayActor {
         let Some(recovery) = rotation.recovery.as_ref() else {
             return;
         };
-        let index = direction_index(resumed.direction);
+        let index = resumed.direction.index();
         let expected_reply_to = match resumed.stage {
             ResumeStage::Snapshot => recovery.resume_message_ids[index].as_deref(),
             ResumeStage::Ready => recovery.ready_message_ids[index].as_deref(),
@@ -19067,8 +19066,8 @@ impl RelayActor {
                         let peer = StreamSnapshot {
                             stream_id: *stream_id,
                             directions: [
-                                direction_snapshot_from_resume(relay_entry),
-                                direction_snapshot_from_resume(connector_entry),
+                                relay_entry.to_direction_snapshot(),
+                                connector_entry.to_direction_snapshot(),
                             ],
                         };
                         let Ok(plan) = stream.sequence.reconcile_ranges(&peer) else {
@@ -19127,10 +19126,7 @@ impl RelayActor {
             };
             let peer = StreamSnapshot {
                 stream_id: *id,
-                directions: [
-                    direction_snapshot_from_resume(relay),
-                    direction_snapshot_from_resume(exit),
-                ],
+                directions: [relay.to_direction_snapshot(), exit.to_direction_snapshot()],
             };
             let ranges = stream
                 .sequence
@@ -19155,7 +19151,7 @@ impl RelayActor {
                 .direction(Direction::RelayToConnector)
                 .replay_bytes();
             for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
-                let entry = &recovery.remote_snapshots[direction_index(direction)][id];
+                let entry = &recovery.remote_snapshots[direction.index()][id];
                 stream
                     .sequence
                     .apply_ack(direction, entry.recv_contiguous)
@@ -19325,8 +19321,8 @@ impl RelayActor {
                 let peer = StreamSnapshot {
                     stream_id: *stream_id,
                     directions: [
-                        direction_snapshot_from_resume(relay_entry),
-                        direction_snapshot_from_resume(connector_entry),
+                        relay_entry.to_direction_snapshot(),
+                        connector_entry.to_direction_snapshot(),
                     ],
                 };
                 if stream.sequence.reconcile_ranges_and_apply(&peer).is_err() {
@@ -22052,9 +22048,7 @@ impl RelayActor {
                     .rotation
                     .as_ref()
                     .and_then(|rotation| {
-                        rotation
-                            .fences
-                            .remote(direction_index(Direction::ConnectorToRelay))
+                        rotation.fences.remote(Direction::ConnectorToRelay.index())
                     })
                     .is_some_and(|fence| {
                         let attested = fence
@@ -22071,7 +22065,7 @@ impl RelayActor {
                 fence_violation = true;
                 break 'data;
             }
-            let c2r = direction_index(Direction::ConnectorToRelay);
+            let c2r = Direction::ConnectorToRelay.index();
             if carrier_is_candidate
                 && matches!(
                     frame.kind,
@@ -22160,7 +22154,7 @@ impl RelayActor {
                     .as_ref()
                     .and_then(|rotation| rotation.recovery.as_ref())
                     .and_then(|recovery| {
-                        recovery.remote_snapshots[direction_index(Direction::ConnectorToRelay)]
+                        recovery.remote_snapshots[Direction::ConnectorToRelay.index()]
                             .get(&frame.stream_id)
                     })
                     .is_some_and(|entry| frame.sequence <= entry.last_emitted);
@@ -24813,15 +24807,11 @@ impl RelayActor {
             attempt_active: rotation.attempt.is_some(),
             relay_fence_digest: fence_digest(rotation.fences.own()),
             connector_fence_digest: fence_digest(
-                rotation
-                    .fences
-                    .remote(direction_index(Direction::ConnectorToRelay)),
+                rotation.fences.remote(Direction::ConnectorToRelay.index()),
             ),
             relay_fence_sequences: fence_sequences(rotation.fences.own()),
             connector_fence_sequences: fence_sequences(
-                rotation
-                    .fences
-                    .remote(direction_index(Direction::ConnectorToRelay)),
+                rotation.fences.remote(Direction::ConnectorToRelay.index()),
             ),
             relay_ack_sequences: ack_sequences(
                 drain_set
@@ -25521,42 +25511,12 @@ fn allocate_stream_id(next: &mut u64) -> Option<u64> {
     Some(allocated)
 }
 
-fn direction_index(direction: Direction) -> usize {
-    match direction {
-        Direction::RelayToConnector => 0,
-        Direction::ConnectorToRelay => 1,
-    }
-}
-
 /// Index of one endpoint in the pure machine's per-side closure arrays.  It
 /// mirrors the ordering of `RotationStatus::old_socket_closed`.
 fn rotation_side_index(side: RotationSide) -> usize {
     match side {
         RotationSide::Owner => 0,
         RotationSide::Connector => 1,
-    }
-}
-
-fn direction_snapshot_from_resume(
-    entry: &ResumeDirectionState,
-) -> tunnel_protocol::sequence::DirectionSnapshot {
-    tunnel_protocol::sequence::DirectionSnapshot {
-        last_emitted: entry.last_emitted,
-        peer_acked: entry.peer_acked,
-        recv_contiguous: entry.recv_contiguous,
-        delivered_contiguous: entry.delivered_contiguous,
-        send_credit: entry.send_credit,
-        sent_bytes: entry.sent_bytes,
-        receive_credit: entry.receive_credit,
-        received_bytes: entry.received_bytes,
-        send_terminal: entry.send_terminal.map(Into::into),
-        send_terminal_sequence: entry.send_terminal_sequence(),
-        receive_terminal: entry.receive_terminal.map(Into::into),
-        receive_terminal_sequence: entry.receive_terminal_sequence(),
-        replay_floor: entry.replay_floor,
-        replay_bytes: 0,
-        reorder_frames: 0,
-        reorder_bytes: 0,
     }
 }
 
@@ -34349,7 +34309,7 @@ mod stream_identity_tests {
             assert_eq!(registration.terminal_reason(), None);
             assert!(rx.try_recv().is_err());
             if premature {
-                let c2r = super::direction_index(Direction::ConnectorToRelay);
+                let c2r = Direction::ConnectorToRelay.index();
                 recovery.snapshot_reply_ids[c2r] = Some("before-ready".to_owned());
                 recovery.remote_snapshots[c2r].insert(
                     stream_id,
@@ -34490,7 +34450,7 @@ mod stream_identity_tests {
             });
             session.rotation = Some(rotation);
         }
-        let c2r = super::direction_index(Direction::ConnectorToRelay);
+        let c2r = Direction::ConnectorToRelay.index();
 
         // Sequence 1 of the connector's retained replay, ahead of its RESUMED.
         actor
@@ -37542,10 +37502,7 @@ mod stream_identity_tests {
         rotation.peer_message_id = "connector-frozen".to_owned();
         rotation
             .fences
-            .record_remote(
-                super::direction_index(Direction::ConnectorToRelay),
-                connector_fence,
-            )
+            .record_remote(Direction::ConnectorToRelay.index(), connector_fence)
             .expect("the connector fence is recorded once");
         actor
             .sessions

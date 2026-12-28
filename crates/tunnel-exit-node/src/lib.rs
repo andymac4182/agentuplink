@@ -145,12 +145,10 @@ pub const TRANSPORT_FAILURE_POLICY: &str = "when the session ends, close control
 
 const PROTOCOL_MAJOR: u16 = 1;
 const PROTOCOL_MINOR: u16 = 0;
-/// When a batch of queued frames is written: what one TLS record holds.
-const WRITE_BATCH_BYTES: usize = 16 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-use tunnel_protocol::{CONTROL_SUBPROTOCOL, DATA_SUBPROTOCOL};
+use tunnel_protocol::{CONTROL_SUBPROTOCOL, DATA_SUBPROTOCOL, WRITE_BATCH_BYTES};
 
 #[cfg(test)]
 pub(crate) mod test_hooks {
