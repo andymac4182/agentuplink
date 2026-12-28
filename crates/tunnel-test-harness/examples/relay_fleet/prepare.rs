@@ -41,6 +41,12 @@ struct Plan {
     incarnation: String,
 }
 
+impl Plan {
+    fn redis_url(&self) -> String {
+        format!("rediss://localhost:{}/0", self.redis_port)
+    }
+}
+
 enum Scope {
     Full,
     Devices,
@@ -52,10 +58,7 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
         "catalog" => catalog(arguments, Scope::Full).await,
         // A distinct step also makes older fleet binaries reject this request
         // before doing any work, even if they ignore unknown argument names.
-        "private-catalog" => {
-            check_private(arguments)?;
-            catalog(arguments, Scope::Devices).await
-        }
+        "private-catalog" => catalog(arguments, Scope::Devices).await,
         _ => Err("--step files, --step catalog or --step private-catalog".into()),
     }
 }
@@ -66,12 +69,22 @@ fn serve_file(directory: &Path) -> Result<ServeFile, Failure> {
 }
 
 // Reject an inconsistent trial before connecting to Redis or provisioning users.
-fn check_private(arguments: &Arguments) -> Result<(), Failure> {
+fn check_private(arguments: &Arguments, plan: &Plan) -> Result<(), Failure> {
     if arguments.get(Kind::T3.name(), 0usize)? != 0 {
         return Err("private-catalog cannot prepare T3 exits".into());
     }
-    if serve_file(&arguments.directory)?.config.public.is_some() {
+    for kind in [Kind::WebSocket, Kind::MasqueH2, Kind::Masque] {
+        arguments.get(kind.name(), 0usize)?;
+    }
+    let config = serve_file(&arguments.directory)?.config;
+    if config.public.is_some() {
         return Err("private-catalog requires a config without [public]".into());
+    }
+    if config.redis_url != plan.redis_url()
+        || config.redis_namespace != plan.namespace
+        || config.deployment_incarnation != plan.incarnation
+    {
+        return Err("private-catalog Redis settings disagree with plan.json".into());
     }
     Ok(())
 }
@@ -216,8 +229,11 @@ fn lines(directory: &Path, kind: Kind, exits: &[Exit]) -> Result<(), Failure> {
 async fn catalog(arguments: &Arguments, scope: Scope) -> Result<(), Failure> {
     let directory = arguments.directory.clone();
     let plan: Plan = serde_json::from_slice(&std::fs::read(directory.join("plan.json"))?)?;
+    if matches!(scope, Scope::Devices) {
+        check_private(arguments, &plan)?;
+    }
     let ca = std::fs::read(directory.join("public-ca.pem"))?;
-    let url = format!("rediss://localhost:{}/0", plan.redis_port);
+    let url = plan.redis_url();
     let tls = || RedisTlsOptions::with_root_cert_pem(ca.clone());
 
     let tenant_id = Uuid::new_v4();
@@ -514,9 +530,10 @@ mod private_tests {
             values: Default::default(),
         };
         files(&arguments)?;
+        let plan: Plan = serde_json::from_slice(&std::fs::read(temp.path().join("plan.json"))?)?;
         let path = temp.path().join("relay.toml");
         assert_eq!(
-            check_private(&arguments).unwrap_err().to_string(),
+            check_private(&arguments, &plan).unwrap_err().to_string(),
             "private-catalog requires a config without [public]"
         );
         let full = std::fs::read_to_string(&path)?;
@@ -524,10 +541,22 @@ mod private_tests {
             .split_once("\n[public]\n")
             .expect("fixture has public settings");
         std::fs::write(&path, private)?;
-        check_private(&arguments)?;
+        check_private(&arguments, &plan)?;
+        for key in ["redis_url", "redis_namespace", "deployment_incarnation"] {
+            let changed = private.replace(&format!("{key} = \""), &format!("{key} = \"changed-"));
+            assert_ne!(changed, private);
+            std::fs::write(&path, changed)?;
+            assert!(check_private(&arguments, &plan).is_err(), "{key}");
+        }
+        std::fs::write(&path, private)?;
+        for kind in [Kind::WebSocket, Kind::MasqueH2, Kind::Masque] {
+            arguments.values.insert(kind.name().into(), "many".into());
+            assert!(check_private(&arguments, &plan).is_err(), "{}", kind.name());
+            arguments.values.remove(kind.name());
+        }
         for count in ["0", "1", "-1", "many"] {
             arguments.values.insert("t3".into(), count.into());
-            assert_eq!(check_private(&arguments).is_ok(), count == "0");
+            assert_eq!(check_private(&arguments, &plan).is_ok(), count == "0");
         }
         Ok(())
     }
