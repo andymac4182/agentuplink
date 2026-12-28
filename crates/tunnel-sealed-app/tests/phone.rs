@@ -157,9 +157,12 @@ struct Mood {
     second_dial: Notify,
     /// Answers that no place is left, unless a ticket comes along.
     full: AtomicBool,
+    /// Decline one WebSocket upgrade without forwarding it to the machine.
+    refuse_upgrade: AtomicBool,
     /// The first request connection and the first WebSocket connection.
     ends: [CancellationToken; 2],
-    /// Stop a single new dial without pausing the installed gateway.
+    /// Hold one TCP connection before TLS or one upgrade after TLS.
+    hold_tls: AtomicBool,
     hold_next: AtomicBool,
     held: Notify,
     release: Notify,
@@ -240,6 +243,10 @@ impl Relay {
                 let (machine, cut) = (machine.borrow().clone(), cut.borrow().clone());
                 let hold_first = hold_first.clone();
                 tokio::spawn(async move {
+                    if mood.hold_tls.swap(false, Ordering::SeqCst) {
+                        mood.held.notify_one();
+                        mood.release.notified().await;
+                    }
                     let Ok(mut tls) = acceptor.accept(stream).await else {
                         return;
                     };
@@ -260,6 +267,12 @@ impl Relay {
                     }
                     let end = mood.ends.get(number).cloned().unwrap_or_default();
                     let text = String::from_utf8_lossy(&head).to_lowercase();
+                    if mood.refuse_upgrade.swap(false, Ordering::SeqCst) {
+                        let refused = b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n";
+                        let _ = tls.write_all(refused).await;
+                        let _ = tls.shutdown().await;
+                        return;
+                    }
                     if mood.full.load(Ordering::SeqCst) && !text.contains("x-sealed-ticket:") {
                         let busy = b"HTTP/1.1 503 x\r\nagent-uplink-error: busy\r\ncontent-length: 0\r\n\r\n";
                         let _ = tls.write_all(busy).await;
@@ -911,8 +924,111 @@ async fn failed_relay_dials_leave_an_unsent_invitation_free_for_a_saved_key() {
     }
 }
 
-/// Once a welcome could have been sent, a later WrongKey must not release
-/// the original binding. An invitation-only retry needs the first key.
+async fn retry_unused_invitation(relay: &Relay, home: &Home, app: &App, link: &str) {
+    assert!(home.store.approved().unwrap().is_empty());
+    let saved = removed_key(relay, home).await;
+    let retry = invitation(&home.at(&relay.hostname), link, Some(saved.clone()));
+    let retry = opened(app.call(retry).await);
+    assert!(retry.key == saved);
+    retry.works().await;
+    assert_eq!(home.store.approved().unwrap().len(), 1);
+}
+
+async fn expect_setup_timeout(
+    started: tokio::time::Instant,
+    pending: impl Future<Output = Answer>,
+) {
+    tokio::time::pause();
+    let answer = tokio::time::timeout_at(started + Duration::from_secs(16), pending)
+        .await
+        .expect("the original opening deadline elapsed without a result");
+    assert!(
+        started.elapsed() >= Duration::from_secs(15),
+        "setup ended early"
+    );
+    tokio::time::resume();
+    assert_eq!(failure(answer), Failure::Unreachable);
+}
+
+async fn stall_relay_handshake(on_ticket_retry: bool) {
+    let (relay, home) = Relay::new().await;
+    let app = relay.app();
+    let link = home.link();
+    let mood = &relay.mood;
+    if on_ticket_retry {
+        mood.full.store(true, Ordering::SeqCst);
+        mood.hold_next.store(true, Ordering::SeqCst);
+    } else {
+        mood.hold_tls.store(true, Ordering::SeqCst);
+    }
+    let started = tokio::time::Instant::now();
+    let first = app
+        .ask(invitation(&home.at(&relay.hostname), &link, None))
+        .await;
+    if on_ticket_retry {
+        tokio::time::timeout(Duration::from_secs(3), mood.held.notified())
+            .await
+            .expect("the first upgrade never arrived");
+        // Spend ten seconds of the opening deadline before the busy reply.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::time::resume();
+        mood.hold_tls.store(true, Ordering::SeqCst);
+        mood.release.notify_one();
+    }
+    tokio::time::timeout(Duration::from_secs(3), mood.held.notified())
+        .await
+        .expect("the relay never accepted TCP");
+    expect_setup_timeout(started, first).await;
+    assert_eq!(relay.came(), usize::from(on_ticket_retry));
+    mood.full.store(false, Ordering::SeqCst);
+    mood.release.notify_one();
+    retry_unused_invitation(&relay, &home, &app, &link).await;
+}
+
+#[tokio::test]
+async fn a_silent_relay_handshake_leaves_the_invitation_unused() {
+    stall_relay_handshake(false).await;
+}
+
+#[tokio::test]
+async fn a_silent_ticket_retry_keeps_the_original_deadline_and_leaves_the_invitation_unused() {
+    stall_relay_handshake(true).await;
+}
+
+#[tokio::test]
+async fn a_declined_upgrade_leaves_the_invitation_unused() {
+    let (relay, home) = Relay::new().await;
+    let app = relay.app();
+    let link = home.link();
+    relay.mood.refuse_upgrade.store(true, Ordering::SeqCst);
+    let machine = home.at(&relay.hostname);
+    let answer = tokio::time::timeout(Duration::from_secs(3), by_link(&app, &machine, &link))
+        .await
+        .expect("the declined upgrade never returned an error");
+    assert_eq!(failure(answer), Failure::Unreachable);
+    assert_eq!(relay.came(), 1);
+    retry_unused_invitation(&relay, &home, &app, &link).await;
+}
+
+#[tokio::test]
+async fn a_setup_timeout_after_the_relay_dial_keeps_the_original_key() {
+    let (relay, home) = Relay::new().await;
+    let app = relay.app();
+    let call = invitation(&home.at(&relay.hostname), &home.link(), None);
+    // After dialing, the gateway has no evidence of a refusal.
+    relay.mood.hold_next.store(true, Ordering::SeqCst);
+    let started = tokio::time::Instant::now();
+    let first = app.ask(call.clone()).await;
+    tokio::time::timeout(Duration::from_secs(3), relay.mood.held.notified())
+        .await
+        .expect("the upgrade request never arrived");
+    expect_setup_timeout(started, first).await;
+    relay.mood.release.notify_one();
+    assert_original_key_kept(&relay, &home, &app, call).await;
+}
+
+/// After an uncertain outcome, an invitation-only retry needs the first key.
 async fn assert_original_key_kept(relay: &Relay, home: &Home, app: &App, call: Call) -> Opened {
     relay.machine.send_replace(home.machine.clone());
     let mut conflicting = call.clone();
@@ -951,6 +1067,19 @@ async fn a_later_wrong_key_keeps_an_uncertain_or_accepted_invitation() {
             assert!(retry.key == original);
         }
     }
+}
+
+#[tokio::test]
+async fn a_declined_upgrade_on_redial_keeps_the_unanswered_attempts_key() {
+    let (relay, home, app, call, first) = before_welcome().await;
+    relay.mood.refuse_upgrade.store(true, Ordering::SeqCst);
+    assert!(matches!(app.call(Call::Redial).await, Answer::Done));
+    let result = tokio::time::timeout(Duration::from_secs(3), first)
+        .await
+        .expect("the first network is still stalled");
+    assert_eq!(failure(result), Failure::Unreachable);
+    assert_eq!(relay.came(), 2);
+    assert_original_key_kept(&relay, &home, &app, call).await;
 }
 
 #[tokio::test]

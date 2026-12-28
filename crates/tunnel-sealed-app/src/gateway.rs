@@ -26,7 +26,7 @@ use tokio::{
     sync::{Semaphore, mpsc, oneshot, watch},
     time::{Instant, MissedTickBehavior},
 };
-use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::{Error as WsError, handshake::derive_accept_key};
 use tokio_util::sync::CancellationToken;
 use tunnel_sealed::{
     Fingerprint, Invite, Refusal,
@@ -547,8 +547,11 @@ impl Owner {
 }
 
 async fn open(options: &Options, with_invite: bool) -> Result<Connection, Failed> {
+    // Keep one deadline across both attempts. If it fires, only an
+    // unfinished relay dial rules out sending the invitation.
+    let mut dialing = false;
     let opening = async {
-        match open_once(options, with_invite, None).await {
+        match open_once(options, with_invite, None, &mut dialing).await {
             Err(error) if app::no_place_left(&error) => {
                 // Only now: it tells the relay that some app comes which the
                 // machine knows.
@@ -557,7 +560,9 @@ async fn open(options: &Options, with_invite: bool) -> Result<Connection, Failed
                     _ => options.tickets.take(&options.id).await,
                 };
                 match ticket {
-                    Some(ticket) => open_once(options, with_invite, Some(&ticket)).await,
+                    Some(ticket) => {
+                        open_once(options, with_invite, Some(&ticket), &mut dialing).await
+                    }
                     None => Err(error),
                 }
             }
@@ -570,17 +575,26 @@ async fn open(options: &Options, with_invite: bool) -> Result<Connection, Failed
             let source = error.get_ref();
             let inner = source.and_then(|it| it.downcast_ref());
             let wrong = matches!(inner, Some(rustls::Error::InvalidCertificate(_)));
+            // A definite HTTP refusal prevents the sealed hello from
+            // crossing. Other errors during WebSocket setup stay uncertain.
+            let refused = matches!(
+                source.and_then(|it| it.downcast_ref()),
+                Some(WsError::Http(reply)) if reply.status() != StatusCode::SWITCHING_PROTOCOLS
+            );
             let failure = if wrong {
                 Failure::WrongKey
             } else {
                 Failure::Unreachable
             };
             Failed {
-                before_send: wrong || source.is_some_and(|cause| cause.is::<Carried>()),
+                before_send: wrong || refused || source.is_some_and(|cause| cause.is::<Carried>()),
                 ..Failed::new(failure, error)
             }
         }),
-        Err(late) => Err(Failed::unreachable(late)),
+        Err(late) => Err(Failed {
+            before_send: dialing,
+            ..Failed::unreachable(late)
+        }),
     }
 }
 
@@ -600,10 +614,13 @@ async fn open_once(
     options: &Options,
     with_invite: bool,
     ticket: Option<&str>,
+    dialing: &mut bool,
 ) -> io::Result<Connection> {
+    *dialing = true;
     let carrier = dial::dial(&options.hostname, options.tls.clone())
         .await
         .map_err(|error| io::Error::other(Carried(error)))?;
+    *dialing = false;
     let invite = options.invite.as_ref().filter(|_| with_invite);
     let invite = invite.map(|(invite, name)| (invite, name.as_str()));
     let (host, machine) = (&options.hostname, options.machine);
