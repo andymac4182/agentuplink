@@ -249,8 +249,9 @@ of `4642aa7a` and `634a94ff` for good, on main `e68a99de` (task row M6-C939).
 
 ## Redis transport checks for fleet measurements
 
-Run the [switch](../scripts/test_relay_fleet_transport.py) and
-[fleet measurement](../scripts/test_relay_fleet_mark.py) tests with Python
+Run the [switch](../scripts/test_relay_fleet_transport.py),
+[fleet measurement](../scripts/test_relay_fleet_mark.py) and
+[idle](../scripts/test_relay_fleet_idle.py) tests with Python
 3.11 or later. The [relay tests](../crates/tunnel-relay/tests/public/restart.rs)
 start a dedicated loopback `redis-server` per test on Unix.
 
@@ -263,6 +264,17 @@ cargo test --locked -p tunnel-relay --bin tunnel-relay
 cargo test --locked -p tunnel-relay --test public redis_transport_switch -- --ignored --test-threads=1
 cargo clippy --locked -p tunnel-relay -p tunnel-test-harness --all-targets --features tunnel-test-harness/fleet -- -D warnings
 ```
+
+### Strict idle RSS
+
+The [strict idle trial](relay-capacity.md#strict-idle-measurements) checks
+live generators and relay actor counts at each size. Its deterministic tests
+use temporary heartbeat files, simulated process exits, an injected clock
+and synthetic metrics responses. They exercise both RSS readings, a frozen
+first group while the next joins, lost and repeated records, delayed
+observation, conflicting actor counts and dispatch or rotation activity.
+They establish the driver's rejection behavior only. Rerun with the matching
+native workers before reporting any memory figure.
 
 ### Concurrent callers during `--calls`
 

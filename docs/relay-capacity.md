@@ -428,6 +428,54 @@ JSON. The `back_seconds` field says when each part of the exits was back.
 `--hostile holds,deaf` adds attackers, one kind after the other. `--drop` ends one
 process with all its exits at once and checks the others.
 
+### Strict idle measurements
+
+Use `--strict-idle` to compare raw relay RSS at two or more fleet sizes.
+The ordinary idle report keeps its current timing and fields. Strict runs
+use only private WebSocket, HTTP/2 or HTTP/3 exits. Omit calls, faults,
+drops, restarts and T3. Use a fresh log directory for each trial.
+
+For a short Linux trial once local process tests are authorized, use the
+matching release binaries and the driver's dedicated loopback Redis.
+
+```sh
+python3 -IB scripts/relay-fleet.py --strict-idle --ws 512 --steps 0.25,1 \
+  --rate 32 --idle 15 --relay "${CARGO_TARGET_DIR:?}/release/tunnel-relay" \
+  --program "${CARGO_TARGET_DIR:?}/release/examples/relay_fleet"
+```
+
+Require a successful process exit and exactly two `idle` rows with
+`strict_idle` true, first 128 then 512 ready exits. Each row reports
+`relay_rss_kib_before` and `relay_rss_kib_after` as integer KiB. Keep both
+readings. For an end-of-interval estimate, subtract the first row's final
+RSS from the second row's final RSS and divide by 384 additional exits.
+The difference includes allocator and other process-wide effects.
+
+The driver selects a private loopback `metrics_bind` only for this check.
+It reads fresh actor snapshots from `/metrics` around the interval.
+`actor_before` and `actor_after` must agree on N sessions, 2N sockets,
+2N slots, zero streams, zero rotating sessions and the application dispatch
+total. The driver also checks readiness and unchanged rotation fence and
+commit counters. A missing, duplicate or truncated required sample fails
+the run. These scrapes add work, so keep strict trials separate from idle
+CPU comparisons.
+
+Each generator must stay alive with exactly its own expected ready and
+connection counts. The driver polls every 250 ms, reads each complete
+500 ms heartbeat once and rejects losses, reconnects or ended exits.
+An older generator remains under observation when a new group joins.
+The driver bounds the time between reports, their age and the wait for a
+fresh heartbeat after each RSS reading to two seconds.
+
+The generator starts its elapsed clock after loading fixtures. Its earliest
+possible heartbeat time is the monotonic time immediately before spawn plus
+the reported elapsed seconds rounded down to nanoseconds, less one nanosecond
+for conversion, clamped to launch. Every generator needs a lower bound
+strictly later than the cutoff taken **after** each RSS read. A buffered
+line arriving late cannot establish that on its own. This conservative
+check includes startup in the age bound and can reject a healthy but slow
+generator. An inconclusive run supplies no memory estimate.
+
 ### Answers in the slowest second
 
 `slowest_second` is the smallest number of checked replies completed in
@@ -470,10 +518,10 @@ its offer. The driver allows a shared ten seconds for setup, a one-second
 lead and the requested duration. A further 30 seconds can drain workers
 but cannot supply evidence. The driver samples CPU before parsing the files.
 
-Use a matching native caller that timestamps both HTTP paths immediately
-before `send_request`, after `sender.ready()` (REDIS-01-FLEET). The caller
-at `c3a6fa8f` includes time waiting to dispatch in the same record format.
-Its records alone cannot prove HTTP overlap.
+Rebuild the joined native caller before measuring. Both HTTP paths now
+timestamp immediately before `send_request`, after `sender.ready()`
+(REDIS-01-FLEET). The caller at `c3a6fa8f` includes time waiting to dispatch
+in the same record format. Its records alone cannot prove HTTP overlap.
 
 Once process tests are authorized, try a short Linux run with the rebuilt
 binaries and the driver's disposable loopback Redis. Check the arithmetic

@@ -25,6 +25,7 @@ import asyncio
 import contextlib
 import datetime
 from decimal import Decimal, InvalidOperation
+import http.client
 import json
 import math
 import os
@@ -45,6 +46,8 @@ ROOT = Path(__file__).resolve().parents[1]
 KINDS = ("ws", "h2", "h3", "t3")
 SECOND_NS = 1_000_000_000
 POLL_NS = SECOND_NS // 4
+# Four 500 ms generator periods, including startup and observation lag.
+IDLE_GRACE_NS = 2 * SECOND_NS
 TICK = os.sysconf("SC_CLK_TCK")
 TRANSPORT_TIMEOUT = 10
 SWITCH_RATE = 500
@@ -89,6 +92,8 @@ def arguments():
     parser.add_argument("--rate", type=int, default=100, help="exits started per second, all kinds together")
     parser.add_argument("--per-process", type=int, default=2500, help="exits in one process")
     parser.add_argument("--idle", type=int, default=20, help="seconds to measure without calls")
+    parser.add_argument("--strict-idle", action="store_true",
+                        help="require live private exits and relay metrics around both idle RSS readings")
     parser.add_argument("--calls", default="", help="calls like 1000x256/256 as rate x up/down, comma separated")
     parser.add_argument("--call-seconds", type=int, default=20)
     parser.add_argument("--few", type=int, default=2, help="busy exits of each kind in the second round of calls")
@@ -134,15 +139,30 @@ def arguments():
     if options.within is not None:
         if not 0 < options.within <= options.restart_seconds:
             parser.error("--within must be positive and no larger than --restart-seconds")
+    if options.strict_idle:
+        if (options.t3 or options.calls or options.beside or options.faults or options.fault_calls
+                or options.hostile or options.drop or options.restart != "none"):
+            parser.error("--strict-idle measures only idle private exits, without calls, faults or restarts")
+        if options.idle < 1 or options.rate < 1:
+            parser.error("--strict-idle needs positive --idle and --rate")
+    if options.within is not None or options.strict_idle:
+        check = "--strict-idle" if options.strict_idle else "--within"
         sizes = [getattr(options, kind) for kind in KINDS]
         if min(sizes) < 0 or not sum(sizes) or options.per_process <= 0:
-            parser.error("--within needs a nonempty fleet and positive --per-process")
+            parser.error(f"{check} needs a nonempty fleet and positive --per-process")
         try:
             steps = [float(step) for step in options.steps.split(",")]
         except ValueError:
             parser.error("invalid --steps")
         if steps[-1] != 1 or any(not 0 < step <= 1 for step in steps) or steps != sorted(steps):
-            parser.error("--within needs increasing --steps ending at the full fleet")
+            parser.error(f"{check} needs increasing --steps ending at the full fleet")
+        if options.strict_idle:
+            previous = 0
+            for step in steps:
+                total = sum(round(size * step) for size in sizes)
+                if total <= previous:
+                    parser.error("--strict-idle needs a larger nonempty fleet at each step")
+                previous = total
     if problem := beside_problem(options):
         parser.error(problem)
     return options
@@ -221,9 +241,11 @@ def usage(pid):
     """What one process holds: seconds of CPU, MiB and open files."""
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     status = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines() if ":" in line)
+    rss_kib = int(status["VmRSS"].split()[0])
     return {
         "cpu": (int(fields[11]) + int(fields[12])) / TICK,
-        "mib": int(status["VmRSS"].split()[0]) / 1024,
+        "rss_kib": rss_kib,
+        "mib": rss_kib / 1024,
         "peak_mib": int(status["VmHWM"].split()[0]) / 1024,
         "files": len(os.listdir(f"/proc/{pid}/fd")),
         "threads": int(status["Threads"]),
@@ -463,6 +485,237 @@ def beside_overlap(primary, beside):
     raise SystemExit("--beside needs overlapping successful requests from both callers")
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate heartbeat field")
+    return fields
+
+
+class IdleGenerator:
+    """Consume each complete heartbeat once, retaining only a bounded file cursor."""
+
+    def __init__(self, entry, count, launched, identity):
+        self.entry = entry
+        self.count = count
+        self.launched = launched
+        self.identity = identity
+        self.offset = 0
+        self.last = self.partial = b""
+        self.received = self.earliest = None
+        self.ready = self.connects = 0
+
+    def record(self, line, received):
+        try:
+            values = json.loads(line, object_pairs_hook=unique_fields)
+        except (ValueError, RecursionError):
+            raise SystemExit("Malformed or duplicate idle heartbeat") from None
+        if not isinstance(values, dict):
+            raise SystemExit("Missing idle heartbeat fields")
+        seconds = values.get("seconds")
+        if type(seconds) not in (int, float) or not 0 <= seconds <= (received - self.launched) / SECOND_NS:
+            raise SystemExit("Invalid or future idle heartbeat time")
+        # Counts::tell starts after spawn and fixture loading. Even an immediate
+        # read cannot place the producer clock origin more precisely. Round down
+        # with a nanosecond of slack for the short trial's floating-point seconds.
+        earliest = self.launched + max(0, math.floor(seconds * SECOND_NS) - 1)
+        if self.earliest is not None and not 0 < earliest - self.earliest <= IDLE_GRACE_NS:
+            raise SystemExit("Repeated, reversed or missing idle heartbeat")
+        if received - earliest > IDLE_GRACE_NS:
+            raise SystemExit("Late idle heartbeat")
+        for key in ("ready", "connects", "losses", "ended"):
+            if type(values.get(key)) is not int:
+                raise SystemExit("Missing or invalid idle generator count")
+        ready, connects = values["ready"], values["connects"]
+        activity = [values.get(key, 0) for key in ("attempts", "failed", "waited", "answered")]
+        if (not self.ready <= ready <= self.count or not self.connects <= connects <= self.count
+                or values["losses"] or values["ended"] or any(type(n) is not int or n != 0 for n in activity)):
+            raise SystemExit("Idle generator lost, reconnected or miscounted exits")
+        self.ready, self.connects = ready, connects
+        self.received, self.earliest = received, earliest
+
+    def read(self):
+        path = self.entry[2]
+        try:
+            with path.open("rb") as stream:
+                stat = os.fstat(stream.fileno())
+                if (stat.st_dev, stat.st_ino) != self.identity:
+                    raise SystemExit("Replaced idle generator log")
+                # Anchor the offset to the last complete record and any pending
+                # bytes. A truncate followed by regrowth must not skip records.
+                stream.seek(self.offset - len(self.last))
+                if stream.read(len(self.last)) != self.last:
+                    raise SystemExit("Pruned idle generator log")
+                block = stream.read(8193)
+        except OSError:
+            raise SystemExit("Missing or unreadable idle generator log") from None
+        received = clock_ns()
+        previous = self.launched if self.received is None else self.received
+        if not 0 <= received - previous <= IDLE_GRACE_NS:
+            raise SystemExit("Stale idle generator or delayed observation")
+        if not block.startswith(self.partial) or len(block) > 8192:
+            raise SystemExit("Pruned or oversized idle generator output")
+        lines = block.split(b"\n")
+        if any(len(line) > 1024 for line in lines):
+            raise SystemExit("Oversized idle heartbeat")
+        self.partial = lines.pop()
+        for line in lines:
+            self.record(line, received)
+            self.last = line + b"\n"
+            self.offset += len(self.last)
+
+    def check_age(self, now):
+        since = self.launched if self.earliest is None else self.earliest
+        if not 0 <= now - since <= IDLE_GRACE_NS:
+            raise SystemExit("Stale idle generator heartbeat")
+
+
+def idle_actor(port):
+    """One private actor snapshot. Do not follow redirects or use an HTTP proxy."""
+    started = clock_ns()
+    limit = 1 << 20
+    try:
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=2)) as client:
+            client.request("GET", "/metrics", headers={"Connection": "close"})
+            with client.getresponse() as response:
+                if response.status != 200:
+                    raise SystemExit("Idle relay metrics unavailable")
+                body = response.read(limit + 1)
+                if (len(body) > limit or response.getheader("Content-Length") != str(len(body))
+                        or not body.endswith(b"\n")):
+                    raise SystemExit("Incomplete or oversized idle relay metrics")
+    except (OSError, http.client.HTTPException):
+        raise SystemExit("Cannot read idle relay metrics") from None
+    if clock_ns() - started > IDLE_GRACE_NS:
+        raise SystemExit("Late idle relay metrics")
+
+    names = {
+        b"tunnel_relay_ready": "ready",
+        b"tunnel_relay_device_sessions": "sessions",
+        b"tunnel_relay_device_sockets": "sockets",
+        b"tunnel_relay_device_socket_slots": "slots",
+        b"tunnel_relay_streams": "streams",
+        b"tunnel_relay_sessions_rotating": "rotating",
+        b"tunnel_relay_application_dispatches_total": "dispatches",
+        # A whole rotation could fit between two zero rotating gauges.
+        b'tunnel_relay_rotation_freeze_parts_total{part="fence"}': "fences",
+        b'tunnel_relay_rotation_freeze_parts_total{part="commit"}': "commits",
+    }
+    actor = {}
+    for line in body.splitlines():
+        fields = line.split()
+        if not fields or fields[0].startswith(b"#"):
+            continue
+        name = names.get(fields[0])
+        if name is None:
+            if fields[0].partition(b"{")[0] in names:
+                raise SystemExit("Unexpected labels on idle relay metric")
+            continue
+        if (name in actor or len(fields) != 2 or not re.fullmatch(rb"[0-9]{1,20}", fields[1])
+                or int(fields[1]) >= 1 << 64):
+            raise SystemExit("Duplicate or invalid idle relay metric")
+        actor[name] = int(fields[1])
+    if len(actor) != len(names) or actor.pop("ready") != 1:
+        raise SystemExit("Missing idle relay metrics or relay not ready")
+    return actor
+
+
+class StrictIdle:
+    """Keep every generator accountable across successive fleet growth steps."""
+
+    def __init__(self):
+        self.generators = []
+        self.target = 0
+        self.activity = None
+
+    def live(self, fleet):
+        if fleet.relay.poll() is not None:
+            raise SystemExit("Relay ended during strict idle measurement")
+        if len(fleet.exits) != len(self.generators):
+            raise SystemExit("Missing or extra idle generator")
+        seen = {fleet.relay.pid}
+        now = clock_ns()
+        for worker, entry in zip(self.generators, fleet.exits, strict=True):
+            child, _, _ = entry
+            if entry != worker.entry or child.pid in seen:
+                raise SystemExit("Duplicate or replaced idle generator")
+            seen.add(child.pid)
+            if child.poll() is not None:
+                raise SystemExit("Generator ended during strict idle measurement")
+            worker.check_age(now)
+
+    def counts(self, fleet):
+        self.live(fleet)
+        total = dict(ready=0, connects=0, losses=0, ended=0)
+        for worker in self.generators:
+            worker.read()
+            kind = worker.entry[1]
+            total[kind] = total.get(kind, 0) + worker.ready
+            total["ready"] += worker.ready
+            total["connects"] += worker.connects
+        self.live(fleet)
+        return total
+
+    def full(self, fleet):
+        counts = self.counts(fleet)
+        if (not self.target or counts["ready"] != self.target or counts["connects"] != self.target
+                or any(g.ready != g.count or g.connects != g.count for g in self.generators)):
+            raise SystemExit("Incomplete fleet for strict idle measurement")
+        return counts
+
+    def actor(self):
+        actor = idle_actor(self.port)
+        n = self.target
+        if (actor["sessions"] != n or actor["sockets"] != 2 * n or actor["slots"] != 2 * n
+                or actor["streams"] or actor["rotating"]):
+            raise SystemExit("Relay actor disagrees with the idle fleet")
+        activity = actor["dispatches"], actor.pop("fences"), actor.pop("commits")
+        if self.activity is not None and self.activity != activity:
+            raise SystemExit("Application dispatch or rotation activity changed during strict idle")
+        self.activity = activity
+        return actor
+
+    def observe(self, fleet, seconds):
+        self.full(fleet)
+        sample = fleet.snapshot()
+        # snapshot()['at'] precedes the RSS read. Only a heartbeat provably
+        # generated after this later cutoff can bracket the reading.
+        cutoff = clock_ns()
+        rss = sample["relay"].get("rss_kib")
+        if type(rss) is not int or rss <= 0:
+            raise SystemExit("Missing raw idle relay RSS")
+        until = cutoff + seconds * SECOND_NS
+        deadline = cutoff + IDLE_GRACE_NS
+        confirmed = False
+        while True:
+            self.full(fleet)
+            now = clock_ns()
+            if not confirmed:
+                if now > deadline:
+                    raise SystemExit("No fresh idle heartbeat after RSS")
+                confirmed = all(worker.earliest > cutoff for worker in self.generators)
+            if confirmed and now >= until:
+                return sample
+            wake = until if confirmed else deadline
+            if now >= wake:
+                raise SystemExit("No fresh idle heartbeat after RSS")
+            time.sleep(min(POLL_NS, wake - now) / SECOND_NS)
+
+    def measure(self, fleet):
+        self.full(fleet)
+        actor_before = self.actor()
+        before = self.observe(fleet, fleet.options.idle)
+        after = self.observe(fleet, 0)
+        actor_after = self.actor()
+        comparison = fleet.compare(before, after)
+        exits = self.full(fleet)
+        if any(worker.partial for worker in self.generators):
+            raise SystemExit("Incomplete final idle heartbeat")
+        fleet.report("idle", strict_idle=True, seconds=fleet.options.idle, exits=exits, lost=exits["losses"],
+                     relay_rss_kib_before=before["relay"]["rss_kib"], relay_rss_kib_after=after["relay"]["rss_kib"],
+                     actor_before=actor_before, actor_after=actor_after, **comparison)
+
+
 class Fleet:
     def __init__(self, options, directory):
         self.options = options
@@ -472,6 +725,7 @@ class Fleet:
         self.logs.mkdir(parents=True, exist_ok=True)
         self.children = []
         self.exits = []
+        self.strict = StrictIdle() if getattr(options, "strict_idle", False) else None
         self.relay = None
         self.transport = None
 
@@ -503,8 +757,19 @@ class Fleet:
             extra.extend(["--beside", "true"])
         if self.options.within:
             extra.extend(["--mark", "true"])
-        self.run("prepare", "--step", "files", "--settings", self.options.settings + "\n",
-                 "--device-host", self.options.device_host, *extra)
+        settings = self.options.settings + "\n"
+        with contextlib.ExitStack() as files:
+            if self.strict:
+                # Keep this port out of the fixture's port selection. The relay
+                # binds the private listener before serving, or fails startup.
+                if "metrics_bind" in tomllib.loads(settings):
+                    raise SystemExit("--strict-idle supplies its own loopback metrics_bind")
+                reserved = files.enter_context(socket.socket())
+                reserved.bind(("127.0.0.1", 0))
+                self.strict.port = reserved.getsockname()[1]
+                settings = f'metrics_bind = "127.0.0.1:{self.strict.port}"\n' + settings
+            self.run("prepare", "--step", "files", "--settings", settings,
+                     "--device-host", self.options.device_host, *extra)
         self.plan = json.loads((self.directory / "plan.json").read_text())
         environment = {**os.environ}
         if self.options.saves:
@@ -611,6 +876,8 @@ class Fleet:
 
     def counts(self):
         """The newest line of every process that holds exits."""
+        if self.strict:
+            return self.strict.counts(self)
         total = {}
         for _, kind, path in self.exits:
             with open(path, "rb") as text:
@@ -635,6 +902,13 @@ class Fleet:
         """Start exits until there are `wanted` of each kind."""
         missing = {kind: wanted[kind] - held[kind] for kind in KINDS}
         everything = sum(missing.values())
+        if self.strict:
+            expected = dict.fromkeys(KINDS, 0)
+            for worker in self.strict.generators:
+                expected[worker.entry[1]] += worker.count
+            if expected != held or min(missing.values()) < 0 or everything <= 0:
+                raise SystemExit("Unexpected idle fleet growth step")
+            self.strict.target = sum(wanted.values())
         started = time.monotonic()
         before = self.snapshot()
         for kind in KINDS:
@@ -649,19 +923,33 @@ class Fleet:
                     answers = self.directory / f"answers-{kind}-{start}.jsonl"
                     self.mark_files[answers] = (kind, start, count)
                     extra = ["--mark", answers, "--last", self.logs / f"last-{kind}-{start}.jsonl"]
-                child = self.spawn(f"exits-{kind}-{start}", self.program(
-                    "exits", "--kind", kind, "--from", start, "--count", count, "--rate", rate, *extra),
-                    stdout=open(path, "wb"), env=EXITS_ENVIRONMENT)
-                self.exits.append((child, kind, path))
+                command = self.program("exits", "--kind", kind, "--from", start, "--count", count,
+                                       "--rate", rate, *extra)
+                try:
+                    output = path.open("xb" if self.strict else "wb")
+                except FileExistsError:
+                    raise SystemExit("--strict-idle needs fresh generator logs") from None
+                with output:
+                    if self.strict:
+                        stat = os.fstat(output.fileno())
+                        launched = clock_ns()
+                    child = self.spawn(f"exits-{kind}-{start}", command, stdout=output, env=EXITS_ENVIRONMENT)
+                entry = child, kind, path
+                self.exits.append(entry)
+                if self.strict:
+                    self.strict.generators.append(IdleGenerator(entry, count, launched, (stat.st_dev, stat.st_ino)))
                 start += count
         target = sum(wanted.values())
         ready, at = 0, time.monotonic()
-        while (counts := self.counts()).get("ready", 0) < target:
+        while ((counts := self.counts()).get("ready", 0) < target
+               or (self.strict and counts["connects"] < target)):
             if counts.get("ready", 0) > ready:
                 ready, at = counts["ready"], time.monotonic()
             if time.monotonic() - at > 45 or self.relay.poll() is not None:
                 break
             time.sleep(0.25)
+        if self.strict:
+            self.strict.full(self)
         self.report("connected", wanted=target, took=round(time.monotonic() - started, 1), exits=self.counts(),
                     **self.compare(before, self.snapshot()))
         return self.counts().get("ready", 0) >= target
@@ -671,8 +959,10 @@ class Fleet:
         # needs a fresh check before this relay is stopped or restarted.
         if self.transport:
             self.transport.verified = False
-        exits = [usage(child.pid) for child, _, _ in self.exits if child.poll() is None]
-        return {
+        if self.strict:
+            self.strict.live(self)
+        exits = [usage(child.pid) for child, _, _ in self.exits if self.strict or child.poll() is None]
+        sample = {
             "at": time.monotonic(),
             "relay": {**usage(self.relay.pid), "waited": waited(self.relay.pid)},
             "computer": busy(),
@@ -680,6 +970,9 @@ class Fleet:
             "counters": self.redis_counters(),
             "exits": {name: sum(one[name] for one in exits) for name in ("cpu", "mib", "files")},
         }
+        if self.strict:
+            self.strict.live(self)
+        return sample
 
     @staticmethod
     def compare(before, after):
@@ -711,6 +1004,8 @@ class Fleet:
         }
 
     def idle(self):
+        if self.strict:
+            return self.strict.measure(self)
         before, counted = self.snapshot(), self.counts()
         time.sleep(self.options.idle)
         after = self.counts()
