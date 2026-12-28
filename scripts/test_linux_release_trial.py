@@ -38,15 +38,65 @@ class TrialTests(unittest.TestCase):
             trial.local_docker()
         output.assert_not_called()
 
+    def test_missing_host_cargo_refuses_both_plans_before_run(self):
+        # An otherwise ready Linux toolchain contains its own cargo. It
+        # cannot perform the cleanup that runs on the host after Docker.
+        (self.root / "bin").mkdir()
+        for name in ("cargo", "rustc"):
+            binary = self.root / "bin" / name
+            binary.write_bytes(bytes(64))
+            binary.chmod(0o755)
+        for target in trial.verify.GLIBC_TARGETS:
+            arch = target.split("-")[0]
+            platform = "linux/arm64" if target == ARM else "linux/amd64"
+            lib = self.root / "lib" / "rustlib" / target / "lib"
+            lib.mkdir(parents=True)
+            (lib / "libstd-test.rlib").touch()
+            for args, expected in (([], 2), (["--run"], 1)):
+                argv = ["trial", "--target", target, "--toolchain", str(self.root), *args]
+                with (self.subTest(target=target, args=args), patch("sys.argv", argv),
+                      patch.dict(os.environ, PATH=str(self.root), DOCKER_HOST="unix:///test.sock"),
+                      patch.object(trial.verify, "host_os_arch", return_value=("linux", arch)),
+                      patch.object(trial.verify, "binary_format", return_value=("elf", arch)),
+                      patch.object(trial.tomllib, "loads", return_value={"package": []}),
+                      patch.object(trial, "output", return_value=platform) as output,
+                      patch.object(trial, "reproduce") as run,
+                      redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err):
+                    self.assertEqual(trial.main(), expected)
+                    self.assertIn("missing host Cargo", err.getvalue())
+                    output.assert_not_called()
+                    run.assert_not_called()
+                    # With just host Cargo restored the same inputs must
+                    # pass, and only --run may proceed to reproduction.
+                    with patch.object(trial.shutil, "which", return_value="/host/bin/cargo"):
+                        output.side_effect = [f"cargo {trial.RUST}", platform, platform]
+                        self.assertEqual(trial.main(), 0)
+                        self.assertEqual(run.call_count, int(bool(args)))
+
+    def test_preflight_refuses_unusable_or_unpinned_host_cargo(self):
+        for result in (FileNotFoundError(), subprocess.CalledProcessError(1, "cargo"),
+                       subprocess.TimeoutExpired("cargo", 15), "", "cargo 1.99.0", f"cargo {trial.RUST}-nightly"):
+            with (self.subTest(result=result), patch.object(trial.shutil, "which", return_value="/bin/cargo"),
+                  patch.object(trial, "output", side_effect=[result]),
+                  patch.object(trial, "local_docker") as docker, self.assertRaisesRegex(ValueError, "host Cargo")):
+                trial.preflight(ARM, self.root, self.root, "cached")
+            docker.assert_not_called()
+
     def test_preflight_only_reads_local_daemon_and_refuses_missing_inputs(self):
         with (patch.dict(os.environ, DOCKER_HOST="unix:///test.sock"),
-              patch.object(trial, "output", side_effect=["linux/arm64", "linux/amd64"]) as output,
+              patch.object(trial.shutil, "which", return_value="/bin/cargo"),
+              patch.object(trial, "output", side_effect=[f"cargo {trial.RUST} (test)", "linux/arm64",
+                                                         "linux/amd64"]) as output,
               redirect_stdout(io.StringIO()), self.assertRaises(ValueError) as refused):
             trial.preflight(ARM, self.root, self.root, "cached")
         self.assertIn("missing Linux aarch64 rustc", str(refused.exception))
         self.assertIn("incomplete offline registry", str(refused.exception))
         self.assertIn("cached image must be linux/arm64", str(refused.exception))
-        self.assertEqual([call.args[3] for call in output.call_args_list], ["version", "image"])
+        cargo, *docker = output.call_args_list
+        self.assertEqual(cargo.args, ("cargo", "--locked", "--offline", "--version"))
+        self.assertEqual(cargo.kwargs["env"]["RUSTUP_AUTO_INSTALL"], "0")
+        self.assertEqual(cargo.kwargs["env"]["CARGO_NET_OFFLINE"], "true")
+        self.assertEqual([call.args[3] for call in docker], ["version", "image"])
         self.assertEqual(output.call_args.args[4], "inspect")
 
     @unittest.skipUnless(os.name == "posix", "Docker trial runs on Unix")
@@ -156,6 +206,8 @@ class TrialTests(unittest.TestCase):
                          [["simulated-build"], ["simulated-verification"],
                           ["cargo", "clean", "--locked", "--offline", "--target-dir", target]])
         self.assertEqual(run.call_args.kwargs["env"]["CARGO_TARGET_DIR"], target)
+        self.assertEqual(run.call_args.kwargs["env"]["RUSTUP_AUTO_INSTALL"], "0")
+        self.assertEqual(run.call_args.kwargs["env"]["CARGO_NET_OFFLINE"], "true")
         self.assertFalse(temp.exists())
 
     def test_unpacked_install_probes_use_the_install_and_enforce_identity_and_status(self):

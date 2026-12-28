@@ -34,8 +34,26 @@ def addon_image(target, workflow):
     return matches[0]
 
 
-def output(*args):
-    return subprocess.check_output(args, text=True, cwd=ROOT, timeout=15).strip()
+def output(*args, env=None):
+    return subprocess.check_output(args, text=True, cwd=ROOT, env=env, timeout=15).strip()
+
+
+def host_cargo_env():
+    # Use the same local toolchain for preflight and cleanup. A rustup
+    # proxy on PATH alone does not show that the pinned Cargo is installed.
+    return {**os.environ, **PROFILES, "CARGO_NET_OFFLINE": "true", "RUSTUP_AUTO_INSTALL": "0"}
+
+
+def require_host_cargo():
+    if shutil.which("cargo") is None:
+        raise ValueError("missing host Cargo on PATH for cargo clean")
+    try:
+        version = output("cargo", "--locked", "--offline", "--version", env=host_cargo_env())
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError(f"cannot run host Cargo for cargo clean ({type(error).__name__})") from error
+    if version.split()[:2] != ["cargo", RUST]:
+        raise ValueError(f"expected host Cargo {RUST} for cargo clean")
+    print(f"host Cargo {RUST} available for cleanup", flush=True)
 
 
 def local_docker():
@@ -47,6 +65,7 @@ def local_docker():
 
 
 def preflight(target, toolchain, registry, image):
+    require_host_cargo()
     arch = target.split("-")[0]
     platform = {"aarch64": "linux/arm64", "x86_64": "linux/amd64"}[arch]
     errors = []
@@ -139,8 +158,7 @@ def reproduce(docker, platform, image, toolchain, registry, target):
             target_dir = work / "target"
             if target_dir.is_dir() and not target_dir.is_symlink():
                 subprocess.run(["cargo", "clean", "--locked", "--offline", "--target-dir", str(target_dir)],
-                               cwd=ROOT, check=True, env={**os.environ, **PROFILES, "CARGO_NET_OFFLINE": "true",
-                                                         "CARGO_TARGET_DIR": str(target_dir)})
+                               cwd=ROOT, check=True, env={**host_cargo_env(), "CARGO_TARGET_DIR": str(target_dir)})
 
 
 def require_runtime(target):

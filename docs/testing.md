@@ -3239,9 +3239,11 @@ exercise the sentinel substitution. [Runner tests](../scripts/test_linux_release
 simulate the build, verification failure, cleanup and installed CLI probes.
 These tests need neither Docker nor a compiler.
 
-The separate [preflight](../scripts/linux_release_trial.py) below inspects local files,
-the local Docker engine and its image cache. Exit 2 means inputs are missing.
-Exit 0 means the inputs were found. Neither result verifies an archive.
+The separate [preflight](../scripts/linux_release_trial.py) checks host
+Cargo before inspecting the local Docker engine and its image cache. Without
+`--run` it exits 2 for an unavailable or unsuitable input and 0 when the
+inputs are present. Neither result verifies an archive. With `--run`, the
+same checks must pass before the runner can start a container.
 
 Use an arm64 host for `aarch64-unknown-linux-gnu` and an x86-64 host for
 `x86_64-unknown-linux-gnu`. Each needs the following local inputs.
@@ -3256,10 +3258,14 @@ Use an arm64 host for `aarch64-unknown-linux-gnu` and an x86-64 host for
   (default rustup home `~/.rustup`). On macOS a macOS compiler with the
   Linux target added cannot run in the container. Point `--toolchain`
   at the installed Linux distribution instead.
-- Host Git and pinned Cargo for source capture and cleanup. The build
-  mounts only the registry cache and index under `$CARGO_HOME` (default
-  `~/.cargo`) read-only. Preflight counts crate archives. Locked offline
-  Cargo metadata in the container checks actual resolution and notice inputs.
+- Host Git for source capture and Cargo 1.100.1 on the host `PATH` for
+  cleanup. Preflight runs `cargo --locked --offline --version` from the
+  checkout. Both the version probe and cleanup disable rustup automatic
+  installation. Cleanup runs after the last container exits.
+- The build mounts only the registry cache and index under `$CARGO_HOME`
+  (default `~/.cargo`) read-only. Preflight counts crate archives. Locked
+  offline Cargo metadata in the container checks actual resolution and
+  notice inputs.
 
 ### Live reproduction after resources free
 
