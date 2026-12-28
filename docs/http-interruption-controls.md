@@ -1,0 +1,127 @@
+# Item 11 · HTTP interruptions in the renewal comparison
+
+**Four of eight calls failed when the test origin had four connection
+slots.** It dropped four sockets before recording a request. The four
+other POSTs arrived exactly once and their replies verified. With the
+normal 256 slots or with the cap removed, all eight verified.
+
+This reproduces the fraction in the 8,000-call report. The direct failure
+was TCP `ECONNRESET`, recorded as `CONNECTION_RESET`. There was no HTTP
+response on those four sockets. The original `HTTP_STREAM_INTERRUPTED`
+results still need attribution. The comparison commit contains neither
+the command nor the per-run receipts.
+
+## Local evidence
+
+The [socket tests](../scripts/test-http-interruption-controls.cjs) at
+`a9bee9ba` used Node 26.15.1 on macOS arm64 and the fixture from `d9e25628`.
+They sent 32 synthetic calls over fresh HTTP/1.1 sockets on 127.0.0.1.
+They connected the [Node caller](../scripts/http-load.cjs) directly to
+the [origin](../scripts/http-load-origin.cjs), substituted local metrics
+and omitted relay headers. No relay, exit, TLS or Redis ran.
+
+Each concurrency case held the POST bodies until the server had accepted
+or dropped every connection. This keeps an early response from freeing a
+slot. Each accepted POST sent 64 KiB and requested 64 KiB plus the receipt.
+Each row used a separate origin, with zero warm-up and zero added delay.
+
+| Case | Attempts | TCP drops | Unique receipts | Origin finishes | Verified replies | Caller errors | Uncertain POSTs |
+|---|---:|---:|---:|---:|---:|---|---:|
+| 4 callers, cap 4 | 4 | 0 | 4 | 4 | 4 | None | 0 |
+| 8 callers, cap 4 | 8 | 4 | 4 | 4 | 4 | 4 `CONNECTION_RESET` | 4 |
+| 8 callers, default cap 256 | 8 | 0 | 8 | 8 | 8 | None | 0 |
+| 8 callers, uncapped | 8 | 0 | 8 | 8 | 8 | None | 0 |
+| Caller timer expired at the response head | 1 | 0 | 1 | 1 | 0 | `TIMEOUT` | 1 |
+| Response one byte shorter than declared | 1 | 0 | 1 | 1 | 0 | `INCOMPLETE` | 1 |
+| Last response byte changed | 1 | 0 | 1 | 1 | 0 | `INVALID_BODY` | 1 |
+| Paused reader, 4 MiB GET | 1 | 0 | 1 | 1 | 1 | None | 0 |
+
+There were zero duplicate receipts, rejected requests, aborted uploads or
+early origin response closes. Each receipt produced one response head.
+The caller stayed live at 29,999 ms of simulated time and timed out at
+30,000 ms before reading the body. The paused reader resumed and verified
+every byte after 63 service drain events. An origin finish means the server
+handed off its writes. Only the caller can verify delivery.
+
+The [offline checks](../scripts/test_http_load.py) at `811ebc4b` passed the
+four-drop counts through the [driver](../scripts/http-load.py). It retained
+`REQUEST_ERRORS` and four uncertain POSTs. With eight receipts and finishes
+but only four complete replies, it also recorded `RECEIPT_MISMATCH`.
+The driver rejects a short count without `INCOMPLETE_RUN`. These checks
+used numbers only. No POST was retried.
+
+An earlier direct check at `9fc1ca3f` sent eight 256-byte POSTs per case
+with a 250 ms origin delay. Two waves of four at cap four verified 8/8.
+One wave of eight at cap four verified 4/8 with four drops and four unique
+receipts. One wave at the normal cap verified 8/8.
+
+### Repeat the checks
+
+Run from the repository root. Only the first command sends requests.
+
+```sh
+node --test --test-concurrency=1 --test-reporter=spec scripts/test-http-interruption-controls.cjs
+node --test --test-concurrency=1 --test-reporter=spec --test-name-pattern='^closed plans and upload/download bounds$|^parallel generator mode is bounded to timed local HTTP/2 plans$|^preserves unknown execution' scripts/test-http-load.cjs
+python3 -B -m unittest scripts.test_http_load_receipts \
+  scripts.test_http_load.Plans.test_fixed_count_does_not_increase_the_concurrency_limit \
+  scripts.test_http_load.Plans.test_origin_drops_and_unfinished_downloads_leave_different_receipts
+```
+
+The three commands passed 8, 3 and 21 tests respectively. Python was
+3.14.5. Workspace formatting passed with `cargo --locked fmt --all -- --check`.
+
+## Identify the original fixture before interpreting 8,000
+
+* **Node.** An 8,000-request local count plan accepted 128 callers and
+  rejected 129. More require a timed HTTP/2 plan, an expanded profile and
+  multiple generators. The local origin normally allows 256 connections.
+  Its separate limit of 128 active requests returns HTTP 429. The four-slot
+  cap was injected for this test. By default 24 consecutive errors stop
+  new work, and fatal validation errors stop it immediately. Compare
+  `attempted`, `ok`, `failed` and `peakInFlight` with the plan.
+* **Rust fleet.** The [driver](../scripts/relay-fleet.py) runs separate
+  many-exit and few-exit passes. The [caller](../crates/tunnel-test-harness/examples/relay_fleet/call.rs)
+  plans rate × seconds per pass, with 256 workers by default and up to
+  32 sharing an initial HTTP/2 connection to the relay. Its 30 s timeout
+  starts after waiting for the scheduled slot. It reads a refusal to the
+  end and counts that separately from a timeout. A success requires 200,
+  the requested length and the correct upload count in the first eight
+  bytes. Its [Rust origin](../crates/tunnel-test-harness/examples/relay_fleet/origin.rs)
+  has a 5 s request-header timer and no matching Node connection cap.
+
+The fleet example, Node caller and Node origin are identical at `6f9701ef`,
+`2f8b6855`, `9fc1ca3f` and `d9e25628`. The second parent of `2f8b6855`,
+`6f9701ef`, isolates the shared-renewal change. The older run's actual
+revision is unconfirmed. At `4565a9eb`, the parent of the initial change,
+the fleet caller still used POST for an empty upload and discarded the
+connection after a fully read refusal. Pin method and reuse when comparing.
+
+## What remains for a quiet relay run
+
+The [default exit proxy](../crates/tunnel-exit-node/src/http_proxy.rs)
+can fail before a response head. The [device bridge](../crates/tunnel-http-bridge/src/device.rs)
+can then emit `HTTP_STREAM_INTERRUPTED` after handler dispatch, even if the
+origin never accepted a request. A [bare non-cancellation reset](../crates/tunnel-http-bridge/src/carrier.rs)
+also yields that code with execution `unknown`. The Node caller labels a
+502 with `dispatched` as `HTTP_INTERRUPTED_AFTER_DISPATCH` and retains
+`HTTP_STREAM_INTERRUPTED` for `unknown`. Keep the HTTP status, code and
+execution together. A caller timeout and a [gateway deadline](../crates/tunnel-http-bridge/src/status.rs)
+have distinct outcomes.
+
+1. Recover the original fixture, versions, method, sizes, delay, rate,
+   concurrency, origin limits and aggregate errors. Keep raw logs private.
+2. On an isolated loopback stack, start with `9fc1ca3f`. Compare the same
+   short controls on `6f9701ef` and `2f8b6855`, with a current-main control.
+   Keep width, limits and caller deadline fixed while holding some requests
+   through a confirmed refresh. Use dedicated Redis and no automatic replay.
+3. With `AGENT_TUNNEL_HTTP_EXCHANGE_LOG=1` on the exit and relay, correlate
+   failed exchanges by stream within each session. Compare challenges,
+   confirmations, authorization failure, reset reason, writer parks and
+   delivered bytes with origin receipts and caller completion. The usual
+   two-second HTTP grant starts refreshing after 500–900 ms. At `2f8b6855`
+   only streams with a prior grant use grouped renewals. A failure before
+   the first renewal cannot establish a failure in that grouped read.
+
+No matching relay binaries were present locally. The real relay comparison,
+strict Clippy and Rust suites remain deferred under the build hold. No
+production behavior or renewal default changed.
