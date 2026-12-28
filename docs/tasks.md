@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T13:55:03+10:00
+Last updated: 2026-12-28T14:35:49+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1874,6 +1874,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | AU-REDIS-DRIVER-06 | [x] Preserve an established Redis failure when shutdown interrupts final mailbox cleanup. | verified local | codex-kookaburra | [Driver drop checks](testing.md#shared-redis-drain-schedules). A timeout or protocol failure survives driver loss for every drain. The dispatched write remains uncertain. Interrupted cleanup without a failure returns Closed to drains. | 2026-12-28T10:33:54+10:00 |
 | AU-REDIS-DRIVER-07 | [x] Preserve FIFO rejection and refund queue credit if the driver drops during mailbox cleanup. | verified local | codex-kookaburra | [Interrupted cleanup checks](testing.md#shared-redis-drain-schedules). Before the cutoff, queued work keeps the timeout. Later publications get Closed. The driver returns without waiting for publication and the last active sender releases remaining credit. | 2026-12-28T10:53:08+10:00 |
 | AU-HTTP-PIN-01 | [x] Distinguish the historical HTTP pin from current recovery controls. | verified local | codex-teal | Checked the [HTTP pin qualification](production-readiness.md#verified-http-build) against the pinned and current source and operator docs. Documentation scope only. Artifact and target acceptance remain open. | 2026-12-28T13:28:16+10:00 |
+| AU-SHARD-TOPOLOGY-01 | [ ] Check three relay identities, one shared Redis and aligned full seconds offline. | implemented awaiting verification | codex-fulmar | [Synthetic topology preflight](shard-topology.md). Verify distinct host, node and boot aliases, stable shared catalog identity, clock alignment and per-second history coverage. Physical evidence remains separate. | — |
 
 On macOS arm64 at `f85eba7e`, Rust 1.100.1 and Node 26.15.1, 14 focused Rust tests and 21 AI SDK tests passed.
 Workspace formatting and strict all-targets Clippy for the eight named crates passed.
@@ -5842,3 +5843,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T12:34:49+10:00 | T3C-72 | first completion | On macOS arm64, `0a890a3e` with T3 Code `061f64d7` passed the strict contract comparison, the 45-operation inventory check with its existing push-address exclusions, 41 unit and nine store tests, formatting and strict workspace Clippy. The two local `verify.mjs` runs passed 13 steps each on Redis 8.10.3 and Node 26.15.1 with OpenID Connect and with passkeys behind the CloudFront stand-in. Both included pairing, WebSocket calls, relay and host restarts and unlinking. Hosted CI remains unverified for this revision. |
 | 2026-12-28T13:28:16+10:00 | AU-HTTP-PIN-01 | new scope and first completion | Checked the historical HTTP pin and current renewal and restart witness references locally. The historical evidence is preserved. Artifact and target acceptance remain open. |
 | 2026-12-28T13:55:03+10:00 | T3C-72 | evidence correction | The verified row cited a sibling branch. It now cites `9dd7940a` in the history of main. Git confirmed the contract files have the same blob on both branches. The original verification date and scope are unchanged. |
+| 2026-12-28T14:35:49+10:00 | AU-SHARD-TOPOLOGY-01 | new scope | At `1da52f95`, add a synthetic offline preflight for the three-relay topology and clock alignment. The receipt checker at `44ddfeef` and sampler at `0dea8f96` cover loopback only. No physical capacity claim. |
