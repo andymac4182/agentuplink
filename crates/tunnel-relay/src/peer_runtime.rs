@@ -69,7 +69,7 @@ use crate::owner_task::OwnerTask;
 use crate::relay_beacon::{PeerBeaconObservation, RelayLiveness};
 use crate::{
     actor::Custody,
-    even_out::{LOAD_HEADER, LOOK, LoadSample, PeerLoads, RelayLoad},
+    even_out::{LOAD_HEADER, LOOK, LoadSample, PeerLoads, RelayLoad, ReleaseCheck},
     http::{PeerAdmissionBarrier, PeerAdmissionScope},
     membership_runtime::PeerAdmissionCancellation,
     routing::{OwnerRoute, OwnerRouter, OwnerRoutingError, OwnerScope},
@@ -2424,6 +2424,34 @@ impl PeerRuntime {
         let readiness = self.readiness.as_ref()?;
         let targets = self.required_route_targets()?;
         Some(readiness.peer_loads(targets))
+    }
+
+    /// Recheck the exact signed routes and counts after waiting in the
+    /// relay actor's queue and before each removal in a batch. No network
+    /// or catalog work runs on the actor. A queued check owns no runtime.
+    pub(crate) fn release_check(
+        self: &Arc<Self>,
+        observed: PeerLoads,
+        sampled: std::time::Instant,
+        shutdown: CancellationToken,
+    ) -> ReleaseCheck {
+        let runtime = Arc::downgrade(self);
+        Box::new(move || {
+            let Some(peer) = runtime.upgrade() else {
+                return false;
+            };
+            !peer.client.pin_snapshot().is_empty()
+                && peer.bindings.is_ready()
+                && peer.required_route_targets().as_deref() == Some(observed.targets.as_slice())
+                && peer
+                    .readiness
+                    .as_ref()
+                    .is_some_and(|readiness| readiness.confirms_loads(&observed))
+                && !peer.leaving.load(Ordering::Acquire)
+                && !peer.stopping.is_cancelled()
+                && !shutdown.is_cancelled()
+                && sampled.elapsed() < LOOK
+        })
     }
 
     /// Resolves once this relay stops.  A request that only waits must not

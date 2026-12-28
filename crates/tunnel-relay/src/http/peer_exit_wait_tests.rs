@@ -709,7 +709,10 @@ async fn even_out_keeps_an_active_forwarded_call() {
     let call = ingress.send(&selector(), 0).await;
     ingress.offer("active-offer").await;
 
-    assert_eq!(owner.let_some_go(2, 0).await, Some((1, 1)));
+    assert_eq!(
+        owner.let_some_go(2, 0, Box::new(|| true)).await,
+        Some((1, 1))
+    );
     let snapshot = owner.snapshot().await.expect("owner snapshot");
     assert_eq!(snapshot.sessions.len(), 1);
     let active = &snapshot.sessions[0];
@@ -717,7 +720,10 @@ async fn even_out_keeps_an_active_forwarded_call() {
     assert_eq!(active.streams.len(), 1);
     assert!(active.streams[0].http.is_some());
     assert!(!active.streams[0].terminal);
-    assert_eq!(owner.let_some_go(1, 0).await, Some((1, 0)));
+    assert_eq!(
+        owner.let_some_go(1, 0, Box::new(|| true)).await,
+        Some((1, 0))
+    );
     assert_eq!(ingress.relays.more_opens(), 0);
     drop(call);
     ingress.finish_all(WaitOutcome::Admitted, 0).await;

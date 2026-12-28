@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T10:49:04+10:00
+Last updated: 2026-12-28T10:54:00+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5852,3 +5852,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T10:43:45+10:00 | M7-C261 through M7-C269 | combined source ready for validation | Workspace formatting and `git diff --check origin/main` passed on `9b9b7a42`. The [short rolling controls](testing.md#short-rolling-controls) reproduce the earlier settings with new binaries. The older default-to-opt-in run answered 661 of 663 calls, the warm run with users 117 of 119, with three interrupted uploads and three cut downloads. Both ended with two reachable peers per relay. These results predate the join. [Joined checks](testing.md#joined-relay-checks) and live rebalancing remain pending. |
 | 2026-12-28T10:44:21+10:00 | M7-C261, M7-C269 | reopened review findings, validation held | Tern identified an interrupted first sidecar creation (codex-osprey), a probe loss that recovers between one-second checks and a queued idle release whose evidence expires before the actor applies it (codex-heron). Verify both withdrawal schedules and first-creation recovery before the joined rerun. |
 | 2026-12-28T10:49:04+10:00 | M7-C269 | missed withdrawal addressed, awaiting regression | codex-heron ties the count snapshot to the route owner's sequence at first report or recovery. A probe failure or failed open followed by a 100 ms recovery now invalidates the allowance at the next tick. Added `even_out_observes_a_probe_lapse_between_ticks` for both paths and subsequent fresh counts. Formatting and whitespace checks only. The queued-application review finding remains open. |
+| 2026-12-28T10:54:00+10:00 | M7-C261, M7-C262 | sidecar follow-up joined, awaiting tests | codex-heron applied codex-osprey's isolated `8496b7c9` as `3a015658`. The resulting membership store matches the source exactly. Run `interrupted_first_digest_link_allows_refresh_and_retirement` with the other store and restart cases in both modes. |
+| 2026-12-28T10:54:00+10:00 | M7-C269 | queued decision guarded, awaiting tests | The actor rechecks the current signed targets, the route proofs and their generation, exact load samples, local readiness, age and cancellation before each idle release. The new `even_out_rechecks_a_queued_release_after_withdrawal` keeps the response channel open and tests withdrawal, recovery with the same count and timestamp, expiry and a fresh control. Formatting and whitespace checks only. [Joined runtime validation](testing.md#joined-relay-checks) remains open. |

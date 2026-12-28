@@ -986,9 +986,11 @@ async fn even_out(
             () = peer.stops() => break,
             () = tokio::time::sleep(LOOK) => {}
         }
+        let sampled = std::time::Instant::now();
         let peers = peer.peer_loads().unwrap_or_default();
-        let most = even.may_go_for(std::time::Instant::now(), peer.reports_ready(), peers);
-        let release = handle.let_some_go(most as usize, even.keep());
+        let most = even.may_go_for(sampled, peer.reports_ready(), &peers);
+        let check = peer.release_check(peers, sampled, shutdown.clone());
+        let release = handle.let_some_go(most as usize, even.keep(), check);
         let result = tokio::select! {
             biased;
             () = shutdown.cancelled() => break,

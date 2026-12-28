@@ -328,6 +328,28 @@ pub(crate) struct PeerRouteParts {
     pub(crate) target: PeerRouteTarget,
 }
 
+impl PeerRouteParts {
+    /// Install the exact same sample before and after a withdrawal so the
+    /// only difference the actor can see is the recovery generation.
+    pub(crate) async fn report_load(&self, sample: crate::even_out::LoadSample) {
+        self.client_provider
+            .set_route_targets(vec![self.target.clone()]);
+        let readiness = &self.client_readiness;
+        let pin = &self.target.approved_spki_sha256()[0];
+        assert!(
+            readiness
+                .record_probe_with_load_at(
+                    readiness.current_revision(),
+                    &self.target,
+                    pin,
+                    Some(sample)
+                )
+                .await
+                .expect("report current load")
+        );
+    }
+}
+
 pub(crate) async fn peer_route_parts(
     max_streams_per_connection: usize,
     stream_timeout: Duration,

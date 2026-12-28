@@ -5882,6 +5882,7 @@ enum Command {
     LetSomeGo {
         most: usize,
         keep: usize,
+        check: crate::even_out::ReleaseCheck,
         response: oneshot::Sender<(usize, usize)>,
     },
     /// Test hook: run a closure against the live actor between commands.
@@ -7772,11 +7773,17 @@ impl RelayHandle {
     }
 
     /// How many exits are left, and how many of `most` went.
-    pub(crate) async fn let_some_go(&self, most: usize, keep: usize) -> Option<(usize, usize)> {
+    pub(crate) async fn let_some_go(
+        &self,
+        most: usize,
+        keep: usize,
+        check: crate::even_out::ReleaseCheck,
+    ) -> Option<(usize, usize)> {
         let (response, went) = oneshot::channel();
         let command = Command::LetSomeGo {
             most,
             keep,
+            check,
             response,
         };
         self.tx.send(command).await.ok()?;
@@ -8893,13 +8900,15 @@ impl RelayActor {
             Command::LetSomeGo {
                 most,
                 keep,
+                check,
                 response,
             } => {
                 // Drops and new registrations can race the last count. Never
                 // shed below the calculated share or act on an expired tick.
                 if !response.is_closed() {
                     let most = most.min(self.sessions.len().saturating_sub(keep));
-                    let gone = self.let_some_go(most).await;
+                    let valid = || !response.is_closed() && check();
+                    let gone = self.let_some_go(most, valid).await;
                     let _ = response.send((self.sessions.len(), gone));
                 }
             }

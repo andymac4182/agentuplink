@@ -142,7 +142,7 @@ impl RelayActor {
 
     /// Let up to `most` exits go on which nothing is open, those first that
     /// have been here longest, and none that has only just come.
-    pub(super) async fn let_some_go(&mut self, most: usize) -> usize {
+    pub(super) async fn let_some_go(&mut self, most: usize, valid: impl Fn() -> bool) -> usize {
         if most == 0
             || self.is_leaving()
             || self.lifecycle != ActorLifecycle::Running
@@ -167,7 +167,8 @@ impl RelayActor {
         keep_first(&mut quiet, most);
         let mut gone = 0;
         for (_, key) in &quiet {
-            if self.has_met_a_fault() || !self.owner_backlog.is_empty() {
+            // Selection and earlier closes can outlive the evidence.
+            if self.has_met_a_fault() || !self.owner_backlog.is_empty() || !valid() {
                 break;
             }
             self.close_session(key, LETS_GO).await;
@@ -305,6 +306,86 @@ mod tests {
         assert_eq!(all.into_iter().map(|(_, n)| n).collect::<Vec<_>>(), [1, 2]);
     }
 
+    /// A pending decision can lose its route while the actor deals with
+    /// another command. Recovery before dispatch cannot revive it (M7-C269).
+    #[tokio::test]
+    async fn even_out_rechecks_a_queued_release_after_withdrawal() {
+        use crate::even_out::{LOOK, RelayLoad};
+        use crate::peer_runtime::peer_runtime_probe_tests::peer_route_parts;
+
+        let key = SessionKey {
+            tenant_id: Uuid::from_u128(1),
+            device_id: Uuid::from_u128(2),
+            session_id: "queued".to_owned(),
+            epoch: 1,
+        };
+        let identity = stream_identity_tests::ec061_identity(&key, Utc::now());
+        let (mut actor, mut control) =
+            stream_identity_tests::admitted_control_actor(identity, key.clone());
+        let session = actor.session_mut(&key).expect("session");
+        session.joined = Instant::now().checked_sub(STAYED).expect("a minute ago");
+        let (tx, _rx) = mpsc::channel(1);
+        session.attach_data_for_test(tx);
+
+        let parts = peer_route_parts(2, LOOK, LOOK).await;
+        let runtime = &parts.client_runtime;
+        let sample = (
+            RelayLoad {
+                held: 0,
+                ready_for: 60,
+            },
+            Instant::now(),
+        );
+        let check = |at| {
+            let loads = runtime.peer_loads().expect("signed peers");
+            runtime.release_check(loads, at, CancellationToken::new())
+        };
+        for recovered in [false, true] {
+            parts.report_load(sample).await;
+            let valid = check(Instant::now());
+            assert!(valid(), "the decision starts current");
+            let (response, gone) = oneshot::channel();
+            actor
+                .command_tx
+                .try_send(Command::LetSomeGo {
+                    most: 1,
+                    keep: 0,
+                    check: valid,
+                    response,
+                })
+                .expect("queue a release");
+
+            assert!(
+                parts
+                    .client_readiness
+                    .mark_route_unreachable(&parts.target)
+                    .await
+            );
+            if recovered {
+                parts.report_load(sample).await;
+                assert!(runtime.reports_ready());
+            }
+            let queued = actor.rx.try_recv().expect("release still queued");
+            actor.handle(queued).await;
+            assert_eq!(gone.await.expect("deferred"), (1, 0));
+            assert!(control.rx.try_recv().is_err(), "no LET_GO");
+        }
+        let expired = check(Instant::now().checked_sub(LOOK).expect("one tick ago"));
+        assert!(!expired());
+        let (response, gone) = oneshot::channel();
+        actor
+            .handle(Command::LetSomeGo {
+                most: 1,
+                keep: 0,
+                check: check(Instant::now()),
+                response,
+            })
+            .await;
+        assert_eq!(gone.await.expect("fresh decision"), (0, 1));
+        runtime.shutdown().await.expect("stop client");
+        parts.server_runtime.shutdown().await.expect("stop server");
+    }
+
     /// To even out the relays only an exit goes that has been here a while and
     /// has nothing open. It is told to come back at once (M7-C269).
     #[tokio::test]
@@ -318,7 +399,7 @@ mod tests {
         let identity = stream_identity_tests::ec061_identity(&key, Utc::now());
         let (mut actor, mut control) =
             stream_identity_tests::admitted_control_actor(identity, key.clone());
-        assert_eq!(actor.let_some_go(1).await, 0, "it has just come");
+        assert_eq!(actor.let_some_go(1, || true).await, 0, "it has just come");
         let owed = OwedAck {
             tx: mpsc::channel(1).0,
             generation: 1,
@@ -326,25 +407,34 @@ mod tests {
         };
         let session = actor.session_mut(&key).expect("session");
         session.joined = Instant::now().checked_sub(STAYED).expect("a minute ago");
-        assert_eq!(actor.let_some_go(1).await, 0, "no usable data carrier");
+        assert_eq!(
+            actor.let_some_go(1, || true).await,
+            0,
+            "no usable data carrier"
+        );
         let session = actor.session_mut(&key).expect("session");
         let (tx, _rx) = mpsc::channel(1);
         session.attach_data_for_test(tx);
         let ended = session.end.ended.clone();
         session.owed_acks.insert(1, owed);
-        assert_eq!(actor.let_some_go(1).await, 0, "something is open");
+        assert_eq!(actor.let_some_go(1, || true).await, 0, "something is open");
         let session = actor.session_mut(&key).expect("session");
         session.owed_acks.clear();
         session.http_freeze_published = true;
-        assert_eq!(actor.let_some_go(1).await, 0, "rotation holds the exit");
+        assert_eq!(
+            actor.let_some_go(1, || true).await,
+            0,
+            "rotation holds the exit"
+        );
         actor
             .session_mut(&key)
             .expect("session")
             .http_freeze_published = false;
-        assert_eq!(actor.let_some_go(0).await, 0);
+        assert_eq!(actor.let_some_go(0, || true).await, 0);
         let (response, gone) = oneshot::channel();
         actor
             .handle(Command::LetSomeGo {
+                check: Box::new(|| true),
                 most: 1,
                 keep: 1,
                 response,
@@ -355,6 +445,7 @@ mod tests {
         drop(gone);
         actor
             .handle(Command::LetSomeGo {
+                check: Box::new(|| true),
                 most: 1,
                 keep: 0,
                 response,
@@ -362,7 +453,7 @@ mod tests {
             .await;
         assert_eq!(actor.sessions.len(), 1, "cancelled tick");
         assert!(control.rx.try_recv().is_err(), "it was told nothing yet");
-        assert_eq!(actor.let_some_go(1).await, 1);
+        assert_eq!(actor.let_some_go(1, || true).await, 1);
         assert!(actor.sessions.is_empty());
         assert!(
             actor.draining.is_empty(),

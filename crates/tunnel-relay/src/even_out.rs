@@ -77,6 +77,9 @@ pub(crate) fn usable((load, at): LoadSample, now: Instant) -> bool {
     now.saturating_duration_since(at) <= FRESH && u64::from(load.ready_for) >= SETTLED.as_secs()
 }
 
+/// The actor calls this immediately before releasing each idle exit.
+pub(crate) type ReleaseCheck = Box<dyn Fn() -> bool + Send + Sync>;
+
 /// Each count belongs to one route in this exact signed target set.
 #[derive(Default)]
 pub(crate) struct PeerLoads {
@@ -127,13 +130,15 @@ impl EvenOut {
 
     /// A change in the number or identity of peers invalidates the old
     /// average. Wait for every current peer to answer after the change.
-    pub(crate) fn may_go_for(&mut self, now: Instant, ready: bool, peers: PeerLoads) -> u32 {
+    pub(crate) fn may_go_for(&mut self, now: Instant, ready: bool, peers: &PeerLoads) -> u32 {
         let changed = self.targets != peers.targets || self.generation != peers.generation;
         if changed && self.seen.is_some() {
             (self.budget, self.seen, self.round) = (0, Some(now), None);
         }
-        self.generation = peers.generation;
-        self.targets = peers.targets;
+        if changed {
+            self.generation = peers.generation;
+            self.targets.clone_from(&peers.targets);
+        }
         self.may_go(now, ready, &peers.samples)
     }
 
@@ -284,18 +289,18 @@ mod tests {
             let mut even = EvenOut::new(10);
             even.went(100, 0);
             let initial = Some(("two", 0));
-            assert_eq!(even.may_go_for(start, true, peers(initial, start)), 0);
-            assert_eq!(even.may_go_for(now, true, peers(initial, now)), 10);
+            assert_eq!(even.may_go_for(start, true, &peers(initial, start)), 0);
+            assert_eq!(even.may_go_for(now, true, &peers(initial, now)), 10);
             even.went(90, 10);
             // The empty relay left or was replaced. This relay now holds
             // fewer than the new average, even before the next probe.
-            assert_eq!(even.may_go_for(now + SECOND, true, peers(change, now)), 0);
+            assert_eq!(even.may_go_for(now + SECOND, true, &peers(change, now)), 0);
             assert_eq!(even.keep(), 90);
             let later = now + SECOND * 2;
-            assert_eq!(even.may_go_for(later, true, peers(change, later)), 0);
+            assert_eq!(even.may_go_for(later, true, &peers(change, later)), 0);
             let mut light = peers(change, later + SECOND);
             light.samples.fill(Some((load(0), later + SECOND)));
-            assert_eq!(even.may_go_for(later + SECOND, true, light), 10);
+            assert_eq!(even.may_go_for(later + SECOND, true, &light), 10);
         }
     }
 

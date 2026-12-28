@@ -857,8 +857,10 @@ may still release before all peers answer again is bounded by its surplus.
 Exits that leave independently also reduce that budget. A change to the
 signed route set or a gap in the counts cancels the remaining allowance.
 A peer that recovers between polls starts a new series of counts. Every
-current peer must answer again before another release. Only exits attached
-for at least one minute with an available data carrier, settled ownership
+current peer must answer again before another release. Immediately before
+each release the actor checks the signed targets, the probe evidence and
+the observed counts again. A decision expires after one second or as soon
+as its caller cancels. Only exits attached for at least one minute with an available data carrier, settled ownership
 and no streams, held opens, queued acknowledgements or active rotation are
 eligible. A release uses the existing `LET_GO` control message. The shorter
 reconnect delay requires `tunnel-exit-node/rolling-update`. Repeated returns

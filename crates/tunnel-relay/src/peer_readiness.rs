@@ -1068,6 +1068,13 @@ impl RouteTable {
             })
     }
 
+    fn load_for(&self, target: &PeerRouteTarget) -> Option<LoadSample> {
+        let route = self.routes.get(&target.key())?;
+        route
+            .load
+            .filter(|_| route.target == *target && self.proves(route))
+    }
+
     /// Whether a fresh probe proves this route and its capacity.
     fn proves(&self, route: &RequiredRoute) -> bool {
         route.state == PeerProbeState::Reachable
@@ -2148,18 +2155,35 @@ impl PeerReadiness {
         let table = self.current_table();
         let samples = targets
             .iter()
-            .map(|target| {
-                let route = table.routes.get(&target.key())?;
-                route
-                    .load
-                    .filter(|_| route.target == *target && table.proves(route))
-            })
+            .map(|target| table.load_for(target))
             .collect();
         PeerLoads {
             generation: table.load_generation,
             targets,
             samples,
         }
+    }
+
+    /// Check an earlier observation at the point of release. Include
+    /// withdrawals still waiting for the route-table owner to fold them in.
+    pub(super) fn confirms_loads(&self, expected: &PeerLoads) -> bool {
+        let Some((listener, table)) = self.admission_sample() else {
+            return false;
+        };
+        let now = Instant::now();
+        listener == PeerListenerState::Bound
+            && table.load_generation == expected.generation
+            && table.routes_ready()
+            && !expected.targets.is_empty()
+            && table.routes.len() == expected.targets.len()
+            && expected.samples.len() == expected.targets.len()
+            && expected
+                .targets
+                .iter()
+                .zip(&expected.samples)
+                .all(|(target, sample)| {
+                    sample.is_some_and(|it| usable(it, now)) && table.load_for(target) == *sample
+                })
     }
 
     /// Return whether all current bounded peer prerequisites hold.
@@ -2273,11 +2297,11 @@ mod tests {
             even.went(100, 0);
             let now = Instant::now();
             let start = now.checked_sub(Duration::from_secs(31)).expect("settled");
-            assert_eq!(even.may_go_for(start, true, PeerLoads::default()), 0);
+            assert_eq!(even.may_go_for(start, true, &PeerLoads::default()), 0);
             report(&first, 100, now).await;
             report(&second, 0, now).await;
             let generation = loads().generation;
-            assert_eq!(even.may_go_for(now, true, loads()), 10);
+            assert_eq!(even.may_go_for(now, true, &loads()), 10);
             even.went(90, 10);
 
             if failed_open {
@@ -2291,17 +2315,17 @@ mod tests {
             report(&second, 100, now + Duration::from_millis(100)).await;
             assert!(readiness.is_ready());
             assert_ne!(loads().generation, generation);
-            assert_eq!(even.may_go_for(now + LOOK, true, loads()), 0);
+            assert_eq!(even.may_go_for(now + LOOK, true, &loads()), 0);
             assert_eq!(even.keep(), 90, "the old allowance is gone");
 
             // An ordinary refresh keeps the new generation. Until the
             // first peer also answers again, the old 100 must not count.
             let restored = loads().generation;
             report(&second, 0, now + LOOK * 2).await;
-            assert_eq!(even.may_go_for(now + LOOK * 2, true, loads()), 0);
+            assert_eq!(even.may_go_for(now + LOOK * 2, true, &loads()), 0);
             report(&first, 100, now + LOOK * 3).await;
             assert_eq!(loads().generation, restored);
-            assert_eq!(even.may_go_for(now + LOOK * 3, true, loads()), 10);
+            assert_eq!(even.may_go_for(now + LOOK * 3, true, &loads()), 10);
         }
     }
 
