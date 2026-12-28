@@ -371,7 +371,7 @@ async fn error_codes_are_answers() {
         "EXECABORT discarded",
         "NOPERM denied",
         "WRONGPASS invalid",
-        "ERR_IAM_EXHAUSTED later",
+        "ERR (ERR_IAM_EXHAUSTED) synthetic quota reached",
         "READONLY readonly replica",
     ] {
         let wire = format!("-{message}\r\n");
@@ -383,6 +383,41 @@ async fn error_codes_are_answers() {
             Ok(Simple(b"PONG".to_vec()))
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn absent_codes() {
+    let (io, mut peer) = duplex(512);
+    let lane = open(io);
+    // Twin keeps the first token. Transport exposes only a valid uppercase
+    // code. Neither a missing nor an unrecognized code may turn into ERR.
+    let mixed = if cfg!(feature = "transport") {
+        ""
+    } else {
+        "Mixed"
+    };
+    for (line, code) in [
+        (" detail", ""),
+        ("Mixed detail", mixed),
+        ("ERR detail", "ERR"),
+    ] {
+        let wire = format!("-{line}\r\n");
+        assert_eq!(
+            frame(&lane, &mut peer, wire.as_bytes(), &[1]).await,
+            Err(Error::Server(code.into()))
+        );
+    }
+    assert_eq!(
+        frame(
+            &lane,
+            &mut peer,
+            b"*3\r\n- detail\r\n-Mixed detail\r\n-ERR detail\r\n",
+            &[2]
+        )
+        .await,
+        Ok(Array(vec![rejected(""), rejected(mixed), rejected("ERR")]))
+    );
+    assert_eq!(frame(&lane, &mut peer, b"+OK\r\n", &[1]).await, Ok(ok()));
 }
 
 #[tokio::test(start_paused = true)]

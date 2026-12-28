@@ -36,7 +36,9 @@ attribute big-number blob-error boolean double double-special map nested null pu
 
 [redis/src/errors/redis_error.rs]
 657 703 715 726 738 750 760 770 786 | - wire::error_codes_are_answers | = | Neither client wraps per-command failures into an abort object or selects an actionable redirect or retry from it.
-798 822 | wire::error_codes_are_answers | = | Keep authentication error codes. No typed source chain or exposed provider details.
-840 849 | - | = | redis-rs constructs error objects without server replies. Neither client has those constructors or optional detail accessors.
+798 | setup::auth_answers | = | AUTH returns WRONGPASS with detail. Transport checks the entire line, Twin exposes the code only. Neither supplies a redis-rs retry method or typed source chain.
+822 | setup::auth_answers | = | AUTH returns ERR. ERR_IAM_EXHAUSTED is in the detail, checked on Transport. Twin exposes only ERR.
+840 | setup::auth_answers | = | AUTH returns a bare WRONGPASS with no following space or detail. Both clients preserve the code.
+849 | - wire::absent_codes | = | No RedisError constructor from an internal IO error. The separate guard distinguishes missing, mixed-case and genuine ERR tokens in actual server replies.
 857 | - wire::nested_error_and_nulls | = | No extract_error traversal API. Nested errors stay in their original slots.
 881 | - wire::error_codes_are_answers | = | No redirect address parser. MOVED and ASK are returned to the caller without following them.

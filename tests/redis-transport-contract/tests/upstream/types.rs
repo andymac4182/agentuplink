@@ -34,8 +34,15 @@ async fn forms() {
 // Compare the owned query with a retained reply after consuming another
 // complete frame. This also catches an incorrect advance through nested values.
 pub(super) async fn compare(want: Value) -> Value {
-    let mut data = Vec::new();
-    wire::encode(&want, &mut data);
+    let later = Array(vec![
+        bulk(b"\xff\0different\r\n"),
+        Array(vec![Int(-77), Bulk(None), rejected("BUSY")]),
+    ]);
+    assert_ne!(want, later);
+    let mut original = Vec::new();
+    let mut replacement = Vec::new();
+    wire::encode(&want, &mut original);
+    wire::encode(&later, &mut replacement);
     let (io, mut peer) = duplex(1024);
     let lane = open(io);
     let exchange = async {
@@ -47,17 +54,17 @@ pub(super) async fn compare(want: Value) -> Value {
             .unwrap();
         #[cfg(not(feature = "transport"))]
         let first = lane.query_view_before(&[b"PING"], end()).await.unwrap();
-        let next = run(&lane, "PING").await;
-        assert_eq!(next, want);
+        assert_eq!(run(&lane, "PING").await, later);
+        // Materialize only after the driver has consumed the distinct frame.
         #[cfg(feature = "transport")]
         let held = adapter::owned(first.value());
         #[cfg(not(feature = "transport"))]
         let held = first.view().into_owned();
-        assert_eq!(held, next);
+        assert_eq!(held, want);
         held
     };
     let (result, ()) = tokio::join!(exchange, async {
-        for _ in 0..2 {
+        for data in [original, replacement] {
             wire::receive(&mut peer, wire::PING).await;
             peer.write_all(&data).await.unwrap();
         }
@@ -91,6 +98,7 @@ async fn retained() {
             Int(101),
         ]),
         Array(vec![bulk("sentinel"), list(&["a", "b", "c", "d"])]),
+        bulk(b"\x80\0first\r\n\xff"),
         bulk("# header\r\nname:item\r\ncount:17\r\n"),
         Array(vec![
             list(&["a", "b", "c", "d"]),

@@ -67,7 +67,7 @@
 1759 1764 1769 1774 1779 1785 1791 1797 1806 | - runtime::unsupported_modes | = | No multiplexed subscription acknowledgements or message demultiplexer.
 1849 1857 1865 1873 1881 1892 1904 1916 | - runtime::unsupported_modes | = | No managed subscription state to remove or restore.
 1957 2005 2033 2074 | - runtime::dropped_handles runtime::closed | = | No eager reconnect after delay, manager shutdown or push callback on replacement.
-2117 | runtime::dropped_handles | = | With no receivers and a stalled reply the underlying socket must close within the watchdog bound.
+2117 | - runtime::dropped_handles runtime::real_dropped_handles runtime::drop_during_drain runtime::abandoned_watchdog runtime::unsupported_modes | = | BLPOP is refused on shared lanes. Final idle drop closes promptly (also observed via CLIENT LIST). Dispatched GET drains a late reply after drop. A silent peer instead trips the separate watchdog.
 2154 | - runtime::unsupported_modes | = | Neither client supports a MONITOR event stream.
 2248 2311 | - runtime::closed wire::refuses_resp3 | = | No RESP3 manager notifications or exactly-once disconnect push.
 2334 | - runtime::empty | runtime::empty | Twin rejects zero fields or commands. Transport requires a verb, with an empty verb distinct from a missing field.

@@ -53,24 +53,123 @@ async fn closed() {
     }
 }
 
+async fn expect_eof(peer: &mut DuplexStream, within: Duration) {
+    assert_eq!(
+        timeout(within, peer.read(&mut [0]))
+            .await
+            .expect("driver kept socket open")
+            .unwrap(),
+        0
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn dropped_handles() {
     let (io, mut peer) = duplex(128);
     let lane = open(io);
-    let clone = lane.clone();
+    let last = lane.clone();
     drop(lane);
-    let query = tokio::spawn(async move { command(&clone, "GET a").await });
-    receive(&mut peer, GET).await;
+    assert!(timeout(TICK, peer.read_u8()).await.is_err());
+    let (answer, ()) = tokio::join!(command(&last, "PING"), async {
+        receive(&mut peer, PING).await;
+        peer.write_all(b"+PONG\r\n").await.unwrap();
+    });
+    assert_eq!(answer, Ok(Simple(b"PONG".to_vec())));
+    assert!(timeout(TICK, peer.read_u8()).await.is_err());
+    drop(last);
+    // The idle driver owes no reply and has no active watchdog.
+    expect_eof(&mut peer, TICK).await;
+}
+
+// Independent observation from the only other connection to this child.
+// CLIENT LIST is fixture traffic because Twin deliberately restricts CLIENT.
+async fn clients(control: &mut tokio::net::TcpStream) -> usize {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    control
+        .write_all(b"*2\r\n$6\r\nCLIENT\r\n$4\r\nLIST\r\n")
+        .await
+        .unwrap();
+    let mut input = BufReader::new(control);
+    let mut header = String::new();
+    input.read_line(&mut header).await.unwrap();
+    let length: usize = header
+        .strip_prefix('$')
+        .unwrap()
+        .strip_suffix("\r\n")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(length < 16 * 1024);
+    let mut list = vec![0; length + 2];
+    input.read_exact(&mut list).await.unwrap();
+    assert_eq!(&list[length..], b"\r\n");
+    list[..length]
+        .split(|b| *b == b'\n')
+        .filter(|row| row.starts_with(b"id="))
+        .count()
+}
+
+#[tokio::test]
+async fn real_dropped_handles() {
+    let server = Redis::start().await;
+    let mut control = server.stream().await;
+    let lane = server.lane().await;
+    let last = lane.clone();
+    drop(lane);
+    assert_eq!(run(&last, "PING").await, Simple(b"PONG".to_vec()));
+    assert_eq!(
+        timeout(Duration::from_millis(500), clients(&mut control))
+            .await
+            .unwrap(),
+        2
+    );
+    drop(last);
+    timeout(Duration::from_millis(500), async {
+        while clients(&mut control).await != 1 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("Redis still sees a dropped connection");
+}
+
+async fn abandon(lane: Lane, peer: &mut DuplexStream) {
+    let query = tokio::spawn(async move { command(&lane, "GET a").await });
+    receive(peer, GET).await;
     query.abort();
     assert!(query.await.unwrap_err().is_cancelled());
-    assert_eq!(
-        timeout(Duration::from_secs(3), peer.read_u8())
+}
+
+#[tokio::test(start_paused = true)]
+async fn drop_during_drain() {
+    let (io, mut peer) = duplex(128);
+    let start = Instant::now();
+    abandon(open(io), &mut peer).await;
+    // The cancelled task owned the last handle. Drain the outstanding GET
+    // before closing, even if only the trailing LF is missing.
+    assert!(timeout(TICK, peer.read_u8()).await.is_err());
+    peer.write_all(b"$4\r\nlate\r").await.unwrap();
+    assert!(timeout(TICK, peer.read_u8()).await.is_err());
+    peer.write_all(b"\n").await.unwrap();
+    expect_eof(&mut peer, TICK).await;
+    assert!(start.elapsed() < Duration::from_millis(100));
+}
+
+#[tokio::test(start_paused = true)]
+async fn abandoned_watchdog() {
+    let (io, mut peer) = duplex(128);
+    let lane = open(io);
+    let start = Instant::now();
+    abandon(lane.clone(), &mut peer).await;
+    // Keep the last handle. With no reply the 2s watchdog alone retires it.
+    assert!(
+        timeout(Duration::from_millis(1990), peer.read_u8())
             .await
-            .unwrap()
-            .unwrap_err()
-            .kind(),
-        std::io::ErrorKind::UnexpectedEof
+            .is_err()
     );
+    expect_eof(&mut peer, TICK).await;
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert_eq!(command(&lane, "PING").await, Err(Error::NotDispatched));
 }
 
 #[tokio::test(start_paused = true)]

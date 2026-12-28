@@ -1,4 +1,4 @@
-//! Independent RESP2 equivalents of the pinned redis-rs cases. See
+//! Independent RESP2 adaptations of the pinned redis-rs cases. See
 //! ../../upstream/README.md for counts, limitations and third-party notices.
 #![forbid(unsafe_code)]
 
@@ -39,9 +39,9 @@ mod vectors;
 mod wire;
 
 use Value::{Array, Bulk, Integer as Int, NullArray, Simple};
-#[cfg(feature = "transport")]
-use adapter::Lane;
 use adapter::{Error, Value, open};
+#[cfg(feature = "transport")]
+use adapter::{Lane, failure};
 #[cfg(not(feature = "transport"))]
 use fixture::Lane;
 use server::Redis;
@@ -103,17 +103,6 @@ async fn binary_round_trip() {
 #[cfg(not(feature = "transport"))]
 async fn pipeline(lane: &Lane, commands: &[Vec<Vec<u8>>]) -> Result<Vec<Value>, Error> {
     lane.pipeline_before(commands, end()).await
-}
-
-#[cfg(feature = "transport")]
-fn failure(err: transport::Error) -> Error {
-    match err.sent() {
-        transport::Sent::Unknown => Error::OutcomeUnknown,
-        transport::Sent::No => Error::NotDispatched,
-        transport::Sent::Answered => {
-            Error::Server(err.server().unwrap().code().unwrap().to_owned())
-        }
-    }
 }
 
 #[cfg(feature = "transport")]

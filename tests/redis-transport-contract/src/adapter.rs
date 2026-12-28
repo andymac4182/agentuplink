@@ -24,22 +24,33 @@ impl Lane {
         args: &[Vec<u8>],
         deadline: tokio::time::Instant,
     ) -> Result<Value, Error> {
-        use transport::{Request, Sent};
+        use transport::Request;
         let name = std::str::from_utf8(&args[0]).unwrap();
         let request = Request::new(name).args(&args[1..]);
-        match self.0.run(request, deadline).await {
-            Ok(reply) => Ok(owned(reply.value())),
-            Err(failure) => Err(match failure.sent() {
-                Sent::No => Error::NotDispatched,
-                Sent::Unknown => Error::OutcomeUnknown,
-                Sent::Answered => Error::Server(
-                    failure
-                        .server()
-                        .and_then(|e| e.code())
-                        .unwrap_or("ERR")
-                        .into(),
-                ),
-            }),
+        self.0
+            .run(request, deadline)
+            .await
+            .map(|reply| owned(reply.value()))
+            .map_err(failure)
+    }
+}
+
+// The common fixture has String slots. The empty string represents None
+// unambiguously since a Transport code is always nonempty. Never infer ERR
+// or put arbitrary server detail into a diagnostic.
+#[cfg(feature = "transport")]
+fn observed_code(code: Option<&str>) -> String {
+    code.unwrap_or_default().to_owned()
+}
+
+#[cfg(feature = "transport")]
+pub(crate) fn failure(error: transport::Error) -> Error {
+    match error.sent() {
+        transport::Sent::No => Error::NotDispatched,
+        transport::Sent::Unknown => Error::OutcomeUnknown,
+        transport::Sent::Answered => {
+            let server = error.server().expect("answered without a server error");
+            Error::Server(observed_code(server.code()))
         }
     }
 }
@@ -54,6 +65,6 @@ pub(crate) fn owned(value: transport::Value<'_>) -> Value {
         V::Null => Value::Bulk(None),
         V::NullArray => Value::NullArray,
         V::Array(a) => Value::Array(a.map(owned).collect()),
-        V::Error(line) => Value::Rejected(line.code().unwrap_or("ERR").into()),
+        V::Error(line) => Value::Rejected(observed_code(line.code())),
     }
 }
