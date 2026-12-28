@@ -272,6 +272,7 @@ impl Session {
             .body(body("ping"))
             .unwrap();
         let (request, reply, answer) = self.start(request).await;
+        assert_eq!(request.method(), http::Method::POST);
         assert_eq!(request.uri().path(), "/small");
         answer_ping(request, reply, answer).await;
     }
@@ -282,6 +283,13 @@ impl Session {
         while let Some(done) = self.serving.join_next().await {
             done.unwrap();
         }
+        // Every expected socket was accepted explicitly. No retry or
+        // replay may have opened another one behind the test's back.
+        let listener = self.origin.into_std().unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 }
 

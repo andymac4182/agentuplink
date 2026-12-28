@@ -2,6 +2,8 @@
 
 use super::*;
 
+const EMPTY: &[u8] = b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n";
+
 /// Read the head only. The test decides when the service reads any body.
 async fn head(socket: &mut TcpStream, path: &str) {
     let mut bytes = Vec::new();
@@ -12,17 +14,21 @@ async fn head(socket: &mut TcpStream, path: &str) {
     assert!(bytes.starts_with(format!("POST {path} HTTP/1.1\r\n").as_bytes()));
 }
 
-async fn warm(session: &Session, pooled: Option<TcpStream>) -> TcpStream {
+async fn warm(session: &Session, previous: Option<(TcpStream, Body)>) -> TcpStream {
     let answer = session.send(
         Request::post(format!("https://{HOST}/warm"))
             .body(body("ping"))
             .unwrap(),
     );
-    let mut socket = match pooled {
-        Some(socket) => socket,
-        None => session.origin.accept().await.unwrap().0,
+    let (mut socket, tail) = match previous {
+        Some((socket, body)) => (socket, Some(body)),
+        None => (session.origin.accept().await.unwrap().0, None),
     };
     head(&mut socket, "/warm").await;
+    // Consume the earlier reply with this next request still outstanding.
+    if let Some(body) = tail {
+        assert!(body.collect().await.unwrap().to_bytes() == "tail");
+    }
     let mut bytes = [0; 4];
     socket.read_exact(&mut bytes).await.unwrap();
     assert!(bytes == *b"ping");
@@ -62,12 +68,13 @@ enum ReplyBody {
     Drop,
 }
 
-async fn first_part(socket: &mut TcpStream, answer: Answer) -> Body {
+async fn first_part(socket: &mut TcpStream, answer: Answer, tail: usize) -> Body {
     // Keep the tail back until the app has consumed the first part.
-    socket
-        .write_all(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 8\r\n\r\npart")
-        .await
-        .unwrap();
+    let start = format!(
+        "HTTP/1.1 413 Content Too Large\r\nContent-Length: {}\r\n\r\npart",
+        4 + tail
+    );
+    socket.write_all(start.as_bytes()).await.unwrap();
     let answer = answer.await.unwrap().unwrap();
     assert_eq!(answer.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(answer.version(), Version::HTTP_2);
@@ -79,11 +86,6 @@ async fn first_part(socket: &mut TcpStream, answer: Answer) -> Body {
     }
     assert!(got == b"part");
     body
-}
-
-async fn finish_reply(socket: &mut TcpStream, body: Body) {
-    socket.write_all(b"tail").await.unwrap();
-    assert!(body.collect().await.unwrap().to_bytes() == "tail");
 }
 
 async fn early(reuse: bool, reply: ReplyBody) {
@@ -111,10 +113,7 @@ async fn early(reuse: bool, reply: ReplyBody) {
 
     match reply {
         ReplyBody::Empty => {
-            socket
-                .write_all(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n")
-                .await
-                .unwrap();
+            socket.write_all(EMPTY).await.unwrap();
             let answer = answer.await.unwrap().unwrap();
             assert_eq!(answer.status(), StatusCode::PAYLOAD_TOO_LARGE);
             assert_eq!(answer.version(), Version::HTTP_2);
@@ -129,14 +128,18 @@ async fn early(reuse: bool, reply: ReplyBody) {
             );
         }
         ReplyBody::Complete => {
-            let body = first_part(&mut socket, answer).await;
-            finish_reply(&mut socket, body).await;
+            // Large enough for the negotiated zstd path. Send the tail
+            // only after the decoded first part reached the app.
+            let body = first_part(&mut socket, answer, PIECE).await;
+            let tail = piece(0);
+            socket.write_all(&tail).await.unwrap();
+            assert!(body.collect().await.unwrap().to_bytes() == tail);
         }
-        ReplyBody::Drop => drop(first_part(&mut socket, answer).await),
+        ReplyBody::Drop => drop(first_part(&mut socket, answer, 4).await),
     }
 
     // No wait for producer shutdown and no read or close on the old socket.
-    // small() requires a new connection and checks the method's payload and path.
+    // small() requires a new connection and checks the POST path and body.
     session.small().await;
     cancelled(&mut made).await;
     let progress = *made.borrow();
@@ -169,9 +172,7 @@ async fn dropping_a_streaming_reply_stops_a_blocked_upload() {
     timeout(LIMIT, early(true, ReplyBody::Drop)).await.unwrap();
 }
 
-/// There is no blocked TCP write here. The driver is waiting for the app.
-async fn waiting(cancel: bool) {
-    let mut session = Finish::Cancel.session().await;
+fn waiting_upload() -> (Request<Body>, oneshot::Sender<()>) {
     let (resume, wait) = oneshot::channel();
     let data = futures_util::stream::once(async move {
         wait.await.map_err(io::Error::other)?;
@@ -181,10 +182,17 @@ async fn waiting(cancel: bool) {
         .header(header::CONTENT_LENGTH, "4")
         .body(StreamBody::new(data).boxed())
         .unwrap();
+    (request, resume)
+}
+
+/// There is no blocked TCP write here. The driver is waiting for the app.
+async fn waiting(cancel: bool) {
+    let mut session = Finish::Cancel.session().await;
+    let (request, resume) = waiting_upload();
     let answer = session.send(request);
     let mut socket = session.origin.accept().await.unwrap().0;
     head(&mut socket, "/waiting").await;
-    let body = first_part(&mut socket, answer).await;
+    let body = first_part(&mut socket, answer, 4).await;
     if cancel {
         drop(body);
         session.small().await;
@@ -197,8 +205,8 @@ async fn waiting(cancel: bool) {
         let mut sent = [0; 4];
         socket.read_exact(&mut sent).await.unwrap();
         assert!(sent == *b"ping");
-        finish_reply(&mut socket, body).await;
-        drop(warm(&session, Some(socket)).await);
+        socket.write_all(b"tail").await.unwrap();
+        drop(warm(&session, Some((socket, body))).await);
     }
     session.close().await;
 }
@@ -211,4 +219,108 @@ async fn dropping_the_reply_while_waiting_for_the_upload_releases_the_slot() {
 #[tokio::test]
 async fn a_completed_duplex_exchange_can_reuse_its_service_socket() {
     timeout(LIMIT, waiting(false)).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_machine_releases_a_waiting_upload_even_without_app_cancellation() {
+    timeout(LIMIT, async {
+        let mut session = Finish::Cancel.session().await;
+        let (request, mut resume) = waiting_upload();
+        // Bypass Connection::send. Hold the app's response while checking
+        // the machine releases the slot on its own at the end of the 413.
+        session.app.http.ready().await.unwrap();
+        let (answer, mut socket) = tokio::join!(session.app.http.send_request(request), async {
+            let mut socket = session.origin.accept().await.unwrap().0;
+            head(&mut socket, "/waiting").await;
+            socket.write_all(EMPTY).await.unwrap();
+            socket
+        });
+        let answer = answer.unwrap();
+        assert_eq!(answer.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        session.small().await;
+        assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0);
+        assert!(
+            answer
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty()
+        );
+        resume.closed().await;
+        session.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_buffered_last_frame_still_needs_cancellation() {
+    use crate::share::{Connector, Shares};
+    use hyper_util::{
+        client::legacy::{Client, connect::HttpConnector},
+        rt::TokioExecutor,
+    };
+
+    timeout(LIMIT, async {
+        // Exercise just the HTTP/1 leg so HTTP/2 cannot split the last
+        // frame. A single frame exceeds both TCP buffers.
+        let listener = TcpSocket::new_v4().unwrap();
+        listener.set_recv_buffer_size(32 * 1024).unwrap();
+        listener.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let origin = listener.listen(2).unwrap();
+        let url = format!("http://{}", origin.local_addr().unwrap());
+        let mut http = HttpConnector::new();
+        http.set_send_buffer_size(Some(32 * 1024));
+        let share = Shares::new(8).of(Fingerprint([0; 32]));
+        let client = Client::builder(TokioExecutor::new()).build(Connector { http, share });
+
+        let mut payload = Vec::with_capacity(MIB);
+        for at in (0..MIB).step_by(PIECE) {
+            payload.extend_from_slice(&piece(at));
+        }
+        let (sent, mut seen) = watch::channel(false);
+        let data = Full::new(Bytes::from(payload))
+            .map_frame(move |frame| {
+                sent.send_replace(true);
+                frame
+            })
+            .map_err(|never| match never {})
+            .boxed();
+        let request = Request::post(format!("{url}/upload"))
+            .header(header::CONTENT_LENGTH, MIB)
+            .body(data)
+            .unwrap();
+        let (answer, mut old) = tokio::join!(crate::upload::to_service(&client, request), async {
+            let mut socket = origin.accept().await.unwrap().0;
+            head(&mut socket, "/upload").await;
+            // The driver has both polled and dropped the body before the 413.
+            while seen.changed().await.is_ok() {}
+            assert!(*seen.borrow());
+            socket.write_all(EMPTY).await.unwrap();
+            socket
+        });
+        let answer = answer.unwrap();
+        assert_eq!(answer.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        drop(answer);
+
+        let next = Request::post(format!("{url}/next"))
+            .body(crate::pass_on::nothing())
+            .unwrap();
+        let mut answer = client.request(next);
+        let mut socket = tokio::select! {
+            accepted = origin.accept() => accepted.unwrap().0,
+            _ = &mut answer => panic!("no socket for the next request"),
+        };
+        head(&mut socket, "/next").await;
+        socket
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(answer.await.unwrap().status(), StatusCode::NO_CONTENT);
+        check_prefix(&mut old, MIB).await;
+    })
+    .await
+    .unwrap();
 }

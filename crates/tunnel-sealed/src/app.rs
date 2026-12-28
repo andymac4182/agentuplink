@@ -36,10 +36,8 @@ use crate::{
     link::{self, Io},
     packed::{self, Pack, Unpack},
     pass::{PASS, PassKey},
-    provider, to_sign, write_frame,
+    provider, to_sign, upload, write_frame,
 };
-
-mod upload;
 
 pub type Body = BoxBody<Bytes, io::Error>;
 
@@ -229,7 +227,7 @@ impl Connection {
             }
         }
         self.http.ready().await.map_err(io::Error::other)?;
-        let (body, guard) = upload::watch(body);
+        let (body, guard) = upload::from_app(body);
         let answer = self.http.send_request(Request::from_parts(head, body));
         let (mut head, body) = answer.await.map_err(io::Error::other)?.into_parts();
         let body = upload::Reply::new(body, guard);
@@ -379,7 +377,7 @@ pub(crate) async fn connect_with<S: Io + 'static>(
         .map_err(io::Error::other)?;
     write_frame(&mut tls, &hello(&exported)?).await?;
     let answered = Arc::new(OnceLock::new());
-    let (http, connection) = hyper::client::conn::http2::Builder::new(upload::Executor)
+    let (http, connection) = hyper::client::conn::http2::Builder::new(upload::AppExecutor)
         .timer(TokioTimer::new())
         .initial_stream_window_size(8 << 20)
         .initial_connection_window_size(16 << 20)

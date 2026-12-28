@@ -1291,7 +1291,8 @@ cargo clippy --locked -p tunnel-sealed --all-targets -- -D warnings
 WebSocket over bounded in-memory streams. They use the real app and machine,
 TLS, HTTP/2 and a TCP service on `127.0.0.1`. A small exchange completes before
 each case. The service normally closes the HTTP/1 socket after its reply so a
-pooled socket cannot hide a leaked permit. One case explicitly tests reuse.
+pooled socket cannot hide a leaked permit. The pooling cases explicitly
+require the next request on the same socket.
 
 For each direction, the generator produces 18 MiB plus 17 bytes in 32 KiB
 pieces with the offset in every word. Identity encoding keeps these bodies
@@ -1334,6 +1335,42 @@ both cases the service must receive the original length and bytes.
 The [HTTP bridge test](../crates/tunnel-http-bridge/tests/body_zstd.rs)
 checks the proxy's record kinds separately. These checks need no Redis or
 deployed relay. Track execution in [E2EE-FLOW](tasks.md#end-to-end-encryption).
+
+#### Early final responses during sealed uploads
+
+```sh
+cargo test --locked -p tunnel-sealed --lib tests::flow::early:: -- --test-threads=1
+```
+
+[These tests](../crates/tunnel-sealed/src/tests/flow/early.rs) give the app
+one service slot. A raw loopback service reads just the POST headers. Once
+the app has produced a full HTTP/2 window and that much traffic has crossed
+the carrier, the service returns an empty 413. At the tests-only revision
+`fb45b3e4` (production code from `fb7e061b`), the app received the 413 on
+both fresh and reused HTTP/1 sockets. Both immediate follow-ups got 503.
+
+Keep the old socket open and unread until a new socket has served the next
+small POST on the same sealed connection. Start that request without waiting
+for the old producer to stop. Then check that the producer stopped early and
+drain the old socket to EOF. TCP can still deliver queued bytes. They must
+form a strict, ordered prefix of the one upload. Check the new request's
+method, path and body, and reject extra connections at teardown.
+
+A split 413 checks delivery through the last byte of a response eligible for
+packing. Other cases drop the response partway through while the upload is
+blocked on socket writes or waiting for the app to supply data. A healthy
+duplex exchange must still reuse its socket even when the app consumes the
+previous response tail during the next request.
+
+One case bypasses `Connection::send` and holds the empty 413 at the app to
+check that the machine can free the slot independently. A separate HTTP/1
+test gives the writer a single 1 MiB frame and waits for the body to drop
+before sending the 413. The frame still exceeds both socket buffers.
+This catches treating the end of production as a completed flush.
+
+Rerun these cases on Hyper upgrades. [Upload cancellation](../crates/tunnel-sealed/src/upload.rs)
+uses the HTTP/2 task that drives a pending request body and the HTTP/1
+writer's flush before the socket returns to the pool.
 
 #### Optional sealed reuse and progress probe
 
