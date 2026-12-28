@@ -2,17 +2,17 @@
 // dependencies. Keep the machine, environment and device identities private.
 export const deviceName = /^[0-9a-f]{16}--home\.t3-connect\.test$/u;
 
-function connectTarget(request, relay) {
-  if (request.method() !== "POST") return;
+function environmentRequest(request, relay) {
+  if (request.method() === "OPTIONS") return;
   const url = new URL(request.url());
   if (url.origin !== relay.origin) return;
-  const match = /^\/v1\/environments\/([^/]+)\/connect$/u.exec(url.pathname);
-  if (!match) return;
-  try { return decodeURIComponent(match[1]); } catch { return; }
+  const match = /^\/v1\/environments\/([^/]+)\/(connect|status)$/u.exec(url.pathname);
+  if (!match || (match[2] === "connect" && request.method() !== "POST")) return;
+  try { return { environment: decodeURIComponent(match[1]), operation: match[2] }; } catch { return; }
 }
 
 export function isConnect(request, relay) {
-  return connectTarget(request, relay) !== undefined;
+  return environmentRequest(request, relay)?.operation === "connect";
 }
 
 // The API encodes a typed endpoint timeout in 'code'. The outer deadline
@@ -26,8 +26,13 @@ export function outcome(status, error) {
     "endpoint_provider_not_managed", "invalid_bearer", "missing_bearer", "invalid_dpop", "not_authorized"];
   return {
     status,
+    ...(status === 502 && { typedTunnelDown: error?._tag === "RelayEnvironmentEndpointUnavailableError"
+      && error.code === "environment_endpoint_unavailable" && error.reason === "endpoint_request_failed"
+      && error.endpointFailure === "tunnel_down" && !Object.hasOwn(error, "endpointStatus")
+      && !Object.hasOwn(error, "error") }),
     ...(codes.includes(error?.code) && { code: error.code }),
-    ...(error?.error === "relay_request_deadline_exceeded" && { code: error.error }),
+    ...(error?.error === "relay_request_deadline_exceeded" && error.code === undefined && { code: error.error }),
+    ...(error && Object.hasOwn(error, "error") && error.code !== undefined && { extraError: true }),
     ...(failures.includes(error?.endpointFailure) && { failure: error.endpointFailure }),
     ...(reasons.includes(error?.reason) && { reason: error.reason }),
     ...(Number.isInteger(error?.endpointStatus) && error.endpointStatus >= 100
@@ -38,22 +43,33 @@ export function outcome(status, error) {
 // Playwright serializes this function into the page. Capture before the app
 // handles the trusted click. Its POST may precede resolution of locator.click().
 export function watchOpen() {
-  const flags = { connecting: false, flashed: false };
   const clicks = { starts: 0, opens: 0 };
   const now = () => performance.timeOrigin + performance.now();
   let controls;
-  const read = (text, local) => {
-    if ((local && text.includes("Connecting…")) || text.includes("Connecting to example/app")) flags.connecting = true;
-    if (text.includes("Relay could not reach the environment endpoint")) flags.flashed = true;
+  let row;
+  const read = (value, local, added) => {
+    const text = value.trim();
+    if ((local && text === "Connecting…") || text === "Connecting to example/app") clicks.connectingAt ??= now();
+    if (text.includes("Relay could not reach the environment endpoint")) {
+      clicks.flashedAt ??= now();
+      clicks.firstUi ??= "endpoint_error";
+    }
+    // A removed label alone cannot prove the user reached Connected.
+    if (local && added && text === "Connected") {
+      clicks.connectedAt ??= now();
+      clicks.firstUi ??= "connected";
+    }
   };
   const changes = (records) => {
     for (const record of records) {
+      if (!row.contains(record.target)) continue;
       const local = controls.contains(record.target);
       if (record.type === "characterData") {
-        read(record.oldValue ?? "", local);
-        read(record.target.textContent ?? "", local);
+        read(record.oldValue ?? "", local, false);
+        read(record.target.textContent ?? "", local, true);
       } else {
-        for (const node of [...record.addedNodes, ...record.removedNodes]) read(node.textContent ?? "", local);
+        for (const node of record.removedNodes) read(node.textContent ?? "", local, false);
+        for (const node of record.addedNodes) read(node.textContent ?? "", local, true);
       }
     }
   };
@@ -78,7 +94,12 @@ export function watchOpen() {
     if (++clicks.opens !== 1) return;
     clicks.opened = at;
     controls = actions.parentElement;
-    observer.observe(document.body, { subtree: true, childList: true, characterData: true, characterDataOldValue: true });
+    // Errors may be siblings of the controls. Never widen observation to
+    // the list, which can contain a second machine with the same message.
+    const item = controls.parentElement;
+    const peers = item?.querySelectorAll('button[aria-label^="Actions for "],button[title^="Actions for "]');
+    row = peers?.length === 1 && peers[0] === actions ? item : controls;
+    observer.observe(row, { subtree: true, childList: true, characterData: true, characterDataOldValue: true });
   };
   document.addEventListener("click", click, true);
   return {
@@ -87,7 +108,7 @@ export function watchOpen() {
       document.removeEventListener("click", click, true);
       changes(observer.takeRecords());
       observer.disconnect();
-      return { ...clicks, ...flags };
+      return { ...clicks };
     },
   };
 }
@@ -113,6 +134,7 @@ const now = () => performance.timeOrigin + performance.now();
 const fixture = "github.com/example/app";
 const maxRecords = 32;
 const elapsed = (from, to) => Number.isFinite(from) && Number.isFinite(to) ? Math.round(to - from) : null;
+const chronological = (a, b) => a.at - b.at || a.order - b.order;
 
 // responseEnd is relative to startTime. If Chromium can't supply it, use
 // the time we finished reading the body. Headers alone are insufficient.
@@ -147,6 +169,22 @@ async function readAttempt(request, relay, attempt, clock) {
   }
 }
 
+// The first selected HTTP request must finish successfully. The device's
+// response can contain a token, so observe completion without reading it.
+async function readHttp(request, attempt, clock) {
+  const response = await request.response();
+  const { startTime } = request.timing();
+  if (startTime > 0) attempt.sent = startTime;
+  if (!response) {
+    attempt.result = { status: 0, code: "no_response" };
+    return;
+  }
+  const status = response.status();
+  const failed = await response.finished().catch(() => true);
+  attempt.answered = responseTime(request, clock());
+  attempt.result = failed ? { status, code: "body_failed" } : { status };
+}
+
 // Keep only the first few redacted attempts for the report. Counts include
 // every observed attempt up to the hard limit. Overflow fails the trial.
 function report(attempt, started, host) {
@@ -155,7 +193,7 @@ function report(attempt, started, host) {
     responseMs: elapsed(started, attempt.answered),
     postDurationMs: elapsed(attempt.sent, attempt.answered),
     ...(attempt.result ?? { status: 0, code: "pending" }),
-    ...(attempt.result?.status === 200 && { replyMatches: Boolean(host && attempt.host === host) }),
+    ...(host && attempt.result?.status === 200 && { replyMatches: attempt.host === host }),
   };
 }
 
@@ -164,25 +202,21 @@ function report(attempt, started, host) {
 export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000 } = {}) {
   const watcher = await page.evaluateHandle(watchOpen);
   const created = [];
-  const running = [];
+  const updates = [];
   const links = [];
   const attempts = [];
+  const statuses = [];
+  const http = [];
   const sockets = [];
   const detach = [];
   const ready = Promise.withResolvers();
   let overflow = false;
   let stopped = false;
   let clicks;
+  let order = 0;
+  let pending = 0;
 
   const add = (list, record) => {
-    // Long polling can report the same link and row many times.
-    if (record.id) {
-      const seen = list.find((item) => item.id === record.id && item.environment === record.environment && item.host === record.host);
-      if (seen) {
-        seen.at = Math.min(seen.at, record.at);
-        return true;
-      }
-    }
     if (list.length >= maxRecords) {
       overflow = true;
       return false;
@@ -195,25 +229,51 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     if (starts !== 1 || opens !== 1 || !Number.isFinite(started) || !Number.isFinite(opened) || started > opened) {
       return { selection: "missing_or_ambiguous_click" };
     }
+    if (pending) return { selection: "pending_update" };
     const ids = new Set(created.filter((item) => started <= item.at && item.at <= opened).map((item) => item.id));
     if (ids.size !== 1) return { selection: "missing_or_ambiguous_machine" };
     const [id] = ids;
-    const rows = running.filter((item) => item.id === id && started <= item.at && item.at <= opened);
-    if (new Set(rows.map((item) => item.environment)).size !== 1) return { selection: "missing_or_ambiguous_environment" };
-    const { environment } = rows[0];
-    const matches = links.filter((link) => link.id === id && link.environment === environment && link.at >= started);
-    const hosts = new Set(matches.map((link) => link.host));
-    if (hosts.size !== 1 || !matches[0].host) return { selection: "missing_or_ambiguous_link" };
-    return { selection: "matched", environment, host: matches[0].host, linked: Math.min(...matches.map((item) => item.at)) };
+    // A full list replaces the previous observation, a delta only replaces
+    // the rows it names. Neither can lend a stale ID to the clicked row.
+    const rows = updates.filter((item) => item.at >= started).sort(chronological)
+      .map((item) => ({ ...item, rows: item.rows.filter((row) => row.id === id) }))
+      .filter((item) => item.full || item.rows.length);
+    const current = rows.findLastIndex((item) => item.at <= opened);
+    const environment = rows[current]?.rows[0]?.environment;
+    if (!environment || rows.slice(current).some((item) =>
+      item.rows.length !== 1 || item.rows[0].environment !== environment)) {
+      return { selection: "missing_or_ambiguous_environment" };
+    }
+
+    // Empty lists while linking are normal. Once visible, the complete
+    // binding must remain unique through the request and socket. Retain
+    // withdrawals, including an empty list followed by a reappearance.
+    const missing = { selection: "missing_or_ambiguous_link" };
+    let host, linked;
+    for (const list of links.filter((item) => item.at >= started).sort(chronological)) {
+      const matches = list.rows.filter((row) => row.id === id || row.environment === environment);
+      if (!matches.length && !host) continue;
+      const row = matches[0];
+      if (matches.length !== 1 || row.id !== id || row.environment !== environment || !row.host
+          || (host && row.host !== host) || list.rows.some((other) => other !== row && other.host === row.host)) {
+        return missing;
+      }
+      host = row.host;
+      linked ??= list.at;
+    }
+    return host ? { selection: "matched", environment, host, linked } : missing;
   };
 
   function snapshot() {
     const { selection, environment, host, linked } = select();
-    const { started, opened } = clicks;
+    const { started, opened, connectingAt, flashedAt, connectedAt, firstUi } = clicks;
     const ms = (at) => elapsed(started, at);
     const selected = attempts.filter((attempt) => attempt.environment === environment);
     const after = selected.filter((attempt) => attempt.sent >= opened);
     const first = after[0];
+    const status = statuses.filter((item) => item.environment === environment);
+    const requests = http.filter((item) => item.host === host);
+    const firstHttp = requests[0];
     const device = sockets.filter((socket) => socket.host === host);
     const socket = device[0];
     // A later 200 can precede a recovered socket after a 502 or lost reply.
@@ -221,7 +281,12 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     const replies = socket ? after.filter((entry) => entry.host === host && entry.answered <= socket.at) : [];
     return {
       selection, overflow, openedMs: ms(opened), linkedMs: ms(linked),
-      requests: after.length, beforeOpen: selected.length - after.length, otherRequests: attempts.length - selected.length,
+      requests: after.length, otherRequests: attempts.length - selected.length,
+      beforeOpen: selected.length - after.length + [...requests, ...status].filter((item) => item.sent < opened).length
+        + device.filter((item) => item.at < opened).length,
+      statusRequests: status.length, statusMs: ms(status[0]?.sent),
+      deviceRequests: requests.length, firstHttp: firstHttp ? report(firstHttp, started) : null,
+      httpBeforeSocket: Boolean(firstHttp && socket && firstHttp.answered <= socket.at),
       linkBeforePost: Boolean(first && linked <= first.sent),
       ...(first ? report(first, started, host) : { status: 0, code: "no_matching_post" }),
       retries: Math.max(after.length - 1, 0),
@@ -231,6 +296,10 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       soleReplyAttempt: replies.length === 1 ? after.indexOf(replies[0]) + 1 : null,
       socketToFrameMs: elapsed(socket?.at, socket?.frame),
       firstFrameMs: ms(socket?.frame), socketError: Boolean(socket?.failed), socketClosed: Boolean(socket?.closed),
+      connecting: Number.isFinite(connectingAt), connectingMs: ms(connectingAt),
+      flashed: Number.isFinite(flashedAt), flashedMs: ms(flashedAt),
+      firstUi: firstUi ?? null, connectedMs: ms(connectedAt),
+      uiOrdered: Boolean(opened <= connectingAt && connectingAt <= connectedAt && socket?.frame <= connectedAt),
     };
   }
 
@@ -250,35 +319,51 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     const list = method === "GET" && ["/v1/machines", "/v1/machines/changes"].includes(url.pathname);
     const linked = method === "GET" && url.pathname === "/v1/environments";
     if (!start && !list && !linked) return;
+    if (overflow || pending >= maxRecords) {
+      overflow = true;
+      return;
+    }
+    const sequence = ++order;
+    pending++;
     const body = await response.json().catch(() => null);
-    if (!body || stopped) return;
+    pending--;
+    if (stopped) return;
     const at = responseTime(request, clock());
-    if (linked && Array.isArray(body.environments)) {
-      for (const item of body.environments) {
-        if (!item?.cloudMachineId || !item.environmentId) continue;
-        const host = linkedHost(item.endpoint, relay);
-        if (!add(links, { at, id: item.cloudMachineId, environment: item.environmentId, host })) break;
-      }
-    } else if (start || (list && Array.isArray(body.machines))) {
-      for (const item of start ? [body] : body.machines) {
-        if (item?.repository !== fixture || !item.id) continue;
-        if (start) add(created, { at, id: item.id });
-        if (item.state === "running" && item.environmentId) {
-          if (!add(running, { at, id: item.id, environment: item.environmentId })) break;
-        }
-      }
+    const rows = linked ? body?.environments : start ? [body] : body?.machines;
+    if (!Array.isArray(rows) || rows.length > maxRecords) {
+      overflow = true;
+    } else if (linked) {
+      add(links, { at, order: sequence, rows: rows.map((item) => ({
+        id: item?.cloudMachineId, environment: item?.environmentId, host: linkedHost(item?.endpoint, relay),
+      })) });
+    } else {
+      if (start && body?.repository === fixture && body.id) add(created, { at, id: body.id });
+      const full = (url.pathname === "/v1/machines" && list) || body?.reset === true;
+      add(updates, { at, order: sequence, full, rows: rows.map((item) => ({
+        id: item?.id,
+        environment: item?.repository === fixture && item.state === "running" ? item.environmentId : undefined,
+      })) });
     }
     changed();
   }
 
   const onRequest = (request) => {
-    const environment = connectTarget(request, relay);
-    if (!environment) return;
-    const attempt = { environment, sent: clock() };
-    if (add(attempts, attempt)) {
-      readAttempt(request, relay, attempt, clock).catch(() => {
-        attempt.result = { status: 0, code: "no_response" };
-      }).then(changed);
+    if (request.method() === "OPTIONS") return;
+    const url = new URL(request.url());
+    const target = environmentRequest(request, relay);
+    const device = url.protocol === "https:" && url.port === relay.port && deviceName.test(url.hostname)
+      && !url.username && !url.password;
+    if (!target && !device) return;
+    const { startTime } = request.timing();
+    const sent = startTime > 0 ? startTime : clock();
+    if (target?.operation === "status") {
+      add(statuses, { sent, environment: target.environment });
+    } else {
+      const attempt = device ? { sent, host: url.host } : { sent, environment: target.environment };
+      if (add(device ? http : attempts, attempt)) {
+        const reading = device ? readHttp(request, attempt, clock) : readAttempt(request, relay, attempt, clock);
+        reading.catch(() => { attempt.result = { status: 0, code: "no_response" }; }).then(changed);
+      }
     }
     changed();
   };
@@ -323,8 +408,7 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
         await watcher.dispose();
       }
       clicks = flags;
-      const { connecting, flashed } = flags;
-      return { ...snapshot(), connecting, flashed, observedMs: elapsed(clicks.started, end) };
+      return { ...snapshot(), observedMs: elapsed(clicks.started, end) };
     },
   };
 }

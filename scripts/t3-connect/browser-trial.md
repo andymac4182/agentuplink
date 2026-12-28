@@ -94,8 +94,11 @@ node scripts/t3-connect/browser-trial.mjs --check
 
 The focused run seeds the synthetic admin settings locally, then executes
 steps 5 and 6. The first command is a **negative control**. It deliberately
-withholds the connector and expects the first POST to return 502 with
-`endpoint_request_failed` and `tunnel_down`. Only that result prints
+withholds the connector and expects the first POST to return the typed
+`RelayEnvironmentEndpointUnavailableError` 502 with code
+`environment_endpoint_unavailable`, reason `endpoint_request_failed` and
+failure `tunnel_down`. A conflicting code, extra `error` field, upstream
+status, earlier retry or socket invalidates the control. Only that result prints
 `expected tunnel_down control` and releases the connector to observe automatic
 recovery. The failed first POST still makes this run exit 1. Exit 1 alone
 does not establish the control. The second run releases the
@@ -132,22 +135,32 @@ The [observer](trial-open.mjs) captures trusted Start and Open clicks before
 the page handles them. It matches the machine returned by `POST /v1/machines`
 to its running row in the machine list or changes feed. The selected
 `environmentId` and machine ID must occur together in the app's own link
-list before its first matching POST. An earlier POST for that environment
-invalidates the cold trial. An unrelated response cannot release the held
-connector.
+list before its first matching POST. Full lists replace earlier records.
+Changes feeds update only the machines they name unless they signal a reset.
+The link must stay unique. A withdrawal or reassignment invalidates the
+trial even if it appears again. A pre-click connect, status request, device
+HTTP request or device socket for the selection also invalidates the trial.
 
-A 200 must name the same environment and endpoint and contain a credential.
+A connect 200 must name the same environment and endpoint and contain a credential.
+The first HTTPS request to that device, excluding CORS preflight, must
+complete with a 2xx status before the WebSocket. The observer reports
+`firstHttp` without reading device response content. A second HTTP request
+cannot substitute for a failed, lost, interrupted or pending first one.
 The first WebSocket to that device's exact `/ws` address must follow the
 completed response, receive a server frame and stay open through Connected.
 The harness records frame arrival without inspecting content. It checks for
-transient UI errors even when the message disappears in the same frame.
+transient UI errors within the selected machine row even when the message
+disappears in the same frame. Other rows cannot supply the result.
 
 Times are milliseconds from Start. Compare `postDurationMs` with
 `socketToFrameMs` to separate credential acquisition from socket startup.
 The observer uses browser request timing when available. Otherwise it uses
 Playwright event times and the end of the JSON read for a response.
-`connectedMs` marks observation of Connected on the selected row. The first
-result stays in request order. Observation waits up to 25 seconds for that
+`connectingMs`, `flashedMs` and `connectedMs` mark each first observed DOM
+transition. `firstUi` records which result appeared first. A premature
+Connected remains a failure even if a later locator check at `observedMs`
+would have succeeded. The first result stays in request order. Observation
+waits up to 25 seconds for that
 result and up to 30 seconds for Connected.
 `retries` counts subsequent POSTs for the same environment through that
 window. `retryResults` shows the first four. A retry cannot turn the

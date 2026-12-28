@@ -14,12 +14,13 @@ export function allowed(url, origin, relay, socket = false) {
     && (target.hostname === relay.hostname || deviceName.test(target.hostname));
 }
 
-export function verifyOpen({ requests, status, connecting, flashed, connectedMs }) {
+export function verifyOpen({ requests, status, connecting, flashed, connectedMs, firstUi }) {
   assert.equal(status, 200, "the first connect must succeed");
   assert.equal(requests, 1, "the app must make only one connect request");
   assert.ok(connecting, "the page did not show the connecting state");
   assert.equal(flashed, false, "the endpoint error flashed before Connected");
   assert.ok(Number.isFinite(connectedMs), "the page never reached Connected");
+  assert.equal(firstUi, "connected", "the first selected UI result was not Connected");
 }
 
 // Validate the negative control before releasing the connector. A different
@@ -37,8 +38,13 @@ export function verifyFirst(first, options) {
   }
   if (options.hold && !options.waitForReady) {
     assert.equal(status, 502, "expected the held connector to cause a 502");
+    assert.equal(first.code, "environment_endpoint_unavailable");
     assert.equal(reason, "endpoint_request_failed");
     assert.equal(failure, "tunnel_down");
+    assert.ok(first.typedTunnelDown && !first.extraError, "expected the typed tunnel_down response alone");
+    assert.ok(first.requests === 1 && !first.otherRequests && !first.retries, "another connect preceded release");
+    assert.ok(!first.sockets && !first.deviceRequests && !first.statusRequests, "device traffic preceded release");
+    assert.equal(first.connectedMs, null, "the UI already reported Connected before release");
   }
 }
 
@@ -52,6 +58,11 @@ export function verifyStartup(evidence, options) {
   assert.ok(!evidence.socketError && !evidence.socketClosed, "the selected WebSocket failed or closed");
   assert.ok(Number.isFinite(firstFrameMs) && socketMs <= firstFrameMs && firstFrameMs <= connectedMs,
     "no server frame on the selected WebSocket");
+  assert.ok(evidence.uiOrdered, "Connected appeared out of order on the selected row");
+  const { firstHttp } = evidence;
+  assert.ok(firstHttp && firstHttp.status >= 200 && firstHttp.status < 300 && !firstHttp.code,
+    "the first selected device HTTP request must succeed");
+  assert.ok(evidence.httpBeforeSocket, "the first device HTTP request must finish before the WebSocket");
   if (options.waitForReady) {
     assert.equal(evidence.otherRequests, 0, "other connects make the relay-wide mint counts ambiguous");
     assert.equal(machine.prepared, 1, "expected one prepared mint");
@@ -137,7 +148,6 @@ async function startAndOpen(page, relay, { afterFirst, counters, relayStarted, o
   const controls = actions.locator("..");
   const trace = await observeOpen(page, relay);
   const relayAgeMs = Math.floor(performance.now() - relayStarted);
-  let connected = false;
   let evidence;
   try {
     await button(dialog, "Start machine").click();
@@ -155,14 +165,15 @@ async function startAndOpen(page, relay, { afterFirst, counters, relayStarted, o
     // through Connected or the bounded UI wait, without driving a retry.
     try {
       await text(controls, "Connected").waitFor({ timeout: 30_000 });
-      connected = true;
     } catch (error) {
       if (error.name !== "TimeoutError") throw error;
+      // Preserve the first rendered state even if it disappeared again.
+      throw new Error("The selected row did not remain Connected");
     }
   } finally {
     const final = await trace.stop();
     evidence = {
-      ...final, relayAgeMs, connectedMs: connected ? final.observedMs : null,
+      ...final, relayAgeMs,
       ...(options.waitForReady && { machine: counters() }),
     };
     console.log("step 6", JSON.stringify(evidence));
