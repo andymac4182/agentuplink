@@ -19,7 +19,7 @@ use axum::{
     },
 };
 use bytes::Bytes as Buffer;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, task::AtomicWaker};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{mpsc, oneshot},
@@ -55,6 +55,21 @@ fn broken(error: Error) -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionReset, error)
 }
 
+/// The pump completes a reply only after the sink has flushed it. One
+/// writer can be waiting for room or for its final reply, never both.
+#[derive(Default)]
+struct Delivery {
+    completed: AtomicU64,
+    waiter: AtomicWaker,
+}
+
+impl Delivery {
+    fn complete(&self, count: u64) {
+        self.completed.store(count, Ordering::Release);
+        self.waiter.wake();
+    }
+}
+
 /// The two ends of the task that has the socket.  It pings whether or not
 /// anybody reads or writes here.
 struct Socket {
@@ -64,7 +79,7 @@ struct Socket {
     // At most OUTBOUND + 1 binary messages can be outstanding, even
     // across counter wrap. Only the pump writes the completed count.
     queued: u64,
-    sent: Arc<AtomicU64>,
+    sent: Arc<Delivery>,
 }
 
 impl Socket {
@@ -112,9 +127,16 @@ impl Socket {
         if self.inbound.is_closed() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        self.outbound
-            .poll_reserve(cx)
-            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+        let room = self.outbound.poll_reserve(cx);
+        if room.is_pending() {
+            // A stalled sink may never free a slot after a peer Close.
+            self.sent.waiter.register(cx.waker());
+            if self.inbound.is_closed() {
+                self.sent.waiter.take();
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+        }
+        room.map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
 
     fn poll_send(&mut self, cx: &mut Context<'_>, message: Buffer) -> Poll<io::Result<()>> {
@@ -131,13 +153,26 @@ impl Socket {
         // A peer Close can finish the reader while the writer still
         // owns a reply or has more in the queue. Neither can be assumed
         // to have reached the sink just because its receiver is alive.
-        if self.inbound.is_closed() && self.sent.load(Ordering::Acquire) != self.queued {
+        if self.inbound.is_closed() && self.sent.completed.load(Ordering::Acquire) != self.queued {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         match self.outbound.get_ref() {
             Some(outbound) if outbound.is_closed() => Err(io::ErrorKind::BrokenPipe.into()),
             _ => Ok(()),
         }
+    }
+
+    /// Ordinary flushes allow pipelining. Before carry starts its final
+    /// linger, wait under its existing stall deadline for all replies.
+    fn poll_drained(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // Register before checking both completion and closure.
+        self.sent.waiter.register(cx.waker());
+        let status = self.flushed();
+        if status.is_ok() && self.sent.completed.load(Ordering::Acquire) != self.queued {
+            return Poll::Pending;
+        }
+        self.sent.waiter.take();
+        Poll::Ready(status)
     }
 
     fn close(&mut self) {
@@ -154,7 +189,7 @@ async fn pump(
     inbound: mpsc::Sender<io::Result<Buffer>>,
     mut outbound: mpsc::Receiver<Buffer>,
     left: oneshot::Receiver<()>,
-    sent: Arc<AtomicU64>,
+    sent: Arc<Delivery>,
 ) {
     let unheard = AtomicBool::new(false);
     let reading = async {
@@ -187,6 +222,11 @@ async fn pump(
             }
         }
     };
+    let reading = async {
+        reading.await;
+        // The last inbound sender has dropped, even if the sink is stuck.
+        sent.waiter.wake();
+    };
     let writing = async {
         let mut completed = 0_u64;
         let mut pings = tokio::time::interval_at(Instant::now() + PING, PING);
@@ -205,11 +245,12 @@ async fn pump(
             let reply = matches!(message, Message::Binary(_));
             if sink.send(message).await.is_err() {
                 outbound.close();
+                sent.waiter.wake();
                 return;
             }
             if reply {
                 completed = completed.wrapping_add(1);
-                sent.store(completed, Ordering::Release);
+                sent.complete(completed);
             }
         }
         let _ = sink.close().await;
@@ -288,8 +329,8 @@ impl AsyncWrite for Bytes {
         Poll::Ready(self.socket.flushed())
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.socket.flushed()?;
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.socket.poll_drained(cx))?;
         if !self.ends_inside {
             self.socket.close();
         }
@@ -386,7 +427,7 @@ impl AsyncWrite for Datagrams {
             if !this.capsules.is_whole() {
                 return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
             }
-            this.socket.flushed()?;
+            ready!(this.socket.poll_drained(cx))?;
             this.socket.close();
         }
         Poll::Ready(Ok(()))
@@ -414,6 +455,20 @@ mod tests {
         (stream, rx, incoming)
     }
 
+    fn finish_datagram(
+        stream: &mut Datagrams,
+        rx: &mut mpsc::Receiver<Buffer>,
+        count: u64,
+    ) -> Buffer {
+        let sent = stream.socket.sent.clone();
+        let mut end = std::pin::pin!(stream.shutdown());
+        assert!(end.as_mut().now_or_never().is_none());
+        let last = rx.try_recv().expect("room for the last message is enough");
+        sent.complete(count);
+        end.as_mut().now_or_never().unwrap().unwrap();
+        last
+    }
+
     #[tokio::test]
     async fn a_cancelled_datagram_write_needs_no_spare_slot_at_shutdown() {
         let (mut stream, mut rx, _incoming) = datagram_writer(1);
@@ -427,12 +482,8 @@ mod tests {
                 .is_none()
         );
         assert_eq!(rx.try_recv().unwrap(), &b"one"[..]);
-        stream
-            .shutdown()
-            .now_or_never()
-            .expect("room for the last message is enough")
-            .unwrap();
-        assert_eq!(rx.try_recv().unwrap(), &b"two"[..]);
+        stream.socket.sent.complete(1);
+        assert_eq!(finish_datagram(&mut stream, &mut rx, 2), &b"two"[..]);
         assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
     }
 
@@ -447,8 +498,7 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
             assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
             stream.write_all(&frame[end..]).await.unwrap();
-            stream.shutdown().await.unwrap();
-            assert_eq!(rx.try_recv().unwrap(), &b"last"[..]);
+            assert_eq!(finish_datagram(&mut stream, &mut rx, 1), &b"last"[..]);
             assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
         }
     }
@@ -461,8 +511,7 @@ mod tests {
         let first = stream.write(&frame).await.unwrap();
         assert_eq!(first, MAX_WRITE);
         stream.write_all(&frame[first..]).await.unwrap();
-        stream.shutdown().await.unwrap();
-        assert_eq!(rx.try_recv().unwrap(), payload.as_slice());
+        assert_eq!(finish_datagram(&mut stream, &mut rx, 1), payload.as_slice());
         assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
     }
 
@@ -481,9 +530,11 @@ mod tests {
     async fn datagram_shutdown_releases_the_unused_reservation() {
         let (mut stream, mut rx, _incoming) = datagram_writer(OUTBOUND);
         stream.write_all(&datagram(b"last")).await.unwrap();
+        assert_eq!(
+            finish_datagram(&mut stream, &mut rx, 1),
+            Buffer::from_static(b"last")
+        );
         stream.shutdown().await.unwrap();
-        stream.shutdown().await.unwrap();
-        assert_eq!(rx.try_recv().unwrap(), Buffer::from_static(b"last"));
         assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
     }
 
@@ -529,6 +580,7 @@ mod tests {
                 unread: Buffer::new(),
                 ends_inside: false,
             };
+            let sent = client.socket.sent.clone();
             let (mut device, mut service) = tokio::io::duplex(1);
             service.write_all(b"x").await.unwrap();
             let mut transfer =
@@ -537,11 +589,15 @@ mod tests {
             assert_eq!(outbound.len(), 1);
             // The writer can fail with an accepted reply still in its
             // queue. The next step sees the device's end of stream.
-            let writer = (!lost).then_some(outbound);
+            let mut writer = (!lost).then_some(outbound);
             service.shutdown().await.unwrap();
+            if let Some(writer) = writer.as_mut() {
+                assert!(transfer.as_mut().now_or_never().is_none());
+                assert_eq!(writer.try_recv().unwrap(), &b"x"[..]);
+                sent.complete(1);
+            }
             assert_eq!(transfer.await.done, !lost);
             if let Some(mut writer) = writer {
-                assert_eq!(writer.try_recv().unwrap(), &b"x"[..]);
                 assert_eq!(
                     writer.try_recv(),
                     Err(mpsc::error::TryRecvError::Disconnected)
@@ -550,7 +606,124 @@ mod tests {
         }
     }
 
-    async fn peer_close_with_a_reply(udp: bool, blocked: bool, replies: u8) {
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_writer_wakes_on_sink_success_failure_or_peer_close() {
+        struct Woke(AtomicBool);
+        impl std::task::Wake for Woke {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        for (sink_result, full) in [
+            (Some(Ok(())), false),
+            (Some(Err(())), false),
+            (None, false),
+            (None, true),
+        ] {
+            let (tx, inbound) = mpsc::channel(INBOUND);
+            let (outbound, rx) = mpsc::channel(1);
+            let (lifetime, left) = oneshot::channel();
+            let (close, closed) = oneshot::channel();
+            let stream = Box::pin(futures_util::stream::once(async move {
+                let _ = closed.await;
+                Ok(Message::Close(None))
+            }));
+            let (release, gate) = oneshot::channel::<Result<(), ()>>();
+            let sink = Box::pin(futures_util::sink::unfold(
+                Some(gate),
+                |gate, message| async move {
+                    assert!(matches!(message, Message::Binary(_)));
+                    gate.unwrap().await.unwrap()?;
+                    Ok::<_, ()>(None)
+                },
+            ));
+            let mut client = Bytes {
+                socket: Socket::from_channels(inbound, outbound, lifetime),
+                unread: Buffer::new(),
+                ends_inside: false,
+            };
+            let mut task =
+                std::pin::pin!(pump(sink, stream, tx, rx, left, client.socket.sent.clone()));
+            client.write_all(b"x").await.unwrap();
+            assert!(task.as_mut().now_or_never().is_none());
+            if full {
+                client.write_all(b"y").await.unwrap();
+            } else {
+                // Dropping the first wait must not lose the reply or the next waker.
+                assert!(client.shutdown().now_or_never().is_none());
+            }
+            let flag = Arc::new(Woke(AtomicBool::new(false)));
+            let waker = std::task::Waker::from(flag.clone());
+            let mut end = std::pin::pin!(async {
+                if full {
+                    client.write_all(b"z").await
+                } else {
+                    client.shutdown().await
+                }
+            });
+            assert!(
+                end.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            if let Some(result) = sink_result {
+                release.send(result).unwrap();
+            } else {
+                close.send(()).unwrap();
+            }
+            assert!(task.as_mut().now_or_never().is_none());
+            assert!(flag.0.load(Ordering::Relaxed));
+            let status = end.as_mut().now_or_never().unwrap();
+            if sink_result == Some(Ok(())) {
+                status.unwrap();
+            } else {
+                assert_eq!(status.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_final_reply_obeys_cancellation_and_the_transfer_deadline() {
+        for cancelled in [false, true] {
+            let (_incoming, inbound) = mpsc::channel(INBOUND);
+            let (outbound, mut rx) = mpsc::channel(1);
+            let client = Bytes {
+                socket: Socket::from_channels(inbound, outbound, oneshot::channel().0),
+                unread: Buffer::new(),
+                ends_inside: false,
+            };
+            let (mut device, mut service) = tokio::io::duplex(1);
+            service.write_all(b"x").await.unwrap();
+            service.shutdown().await.unwrap();
+            let (stop, stopped) = oneshot::channel();
+            let ends = async { stopped.await.unwrap() };
+            let mut transfer = std::pin::pin!(crate::carry(client, &mut device, ends));
+            let began = Instant::now();
+            assert!(transfer.as_mut().now_or_never().is_none());
+            assert_eq!(rx.try_recv().unwrap(), &b"x"[..]);
+            if cancelled {
+                stop.send("revoked").unwrap();
+            }
+            let end = tokio::time::timeout(STALL + PING, transfer).await.unwrap();
+            assert!(!end.done);
+            if cancelled {
+                assert_eq!(end.why, "revoked");
+                assert!(began.elapsed() < PING);
+            } else {
+                assert_eq!(end.why, "one end took nothing for too long");
+                assert!(began.elapsed() >= STALL);
+            }
+            assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
+        }
+    }
+
+    async fn peer_close_with_a_reply(
+        udp: bool,
+        blocked: bool,
+        replies: u8,
+        device_first: bool,
+    ) -> bool {
         use futures_util::future::Either;
 
         let (tx, inbound) = mpsc::channel(INBOUND);
@@ -619,33 +792,49 @@ mod tests {
         assert_eq!(started.get(), if blocked { 1 } else { replies });
         assert_eq!(monitor.capacity(), usize::from(!blocked || replies < 2));
         drop(monitor);
+        if device_first {
+            service.shutdown().await.unwrap();
+            assert!(transfer.as_mut().now_or_never().is_none());
+        }
         close.send(()).unwrap();
         let _ = task.as_mut().now_or_never();
-        service.shutdown().await.unwrap();
-        let result = tokio::time::timeout(PING, transfer).await.unwrap();
+        if !device_first {
+            service.shutdown().await.unwrap();
+        }
+        tokio::time::timeout(PING, transfer).await.unwrap().done
+    }
+
+    async fn check_unsent(udp: bool) {
+        let mut outcomes = Vec::new();
+        for device_first in [false, true] {
+            for replies in [1, 2] {
+                outcomes.push(peer_close_with_a_reply(udp, true, replies, device_first).await);
+            }
+        }
         assert_eq!(
-            result.done, !blocked,
-            "udp={udp} replies={replies} blocked={blocked}"
+            outcomes, [false; 4],
+            "peer first then device first, one and two replies"
         );
     }
 
     #[tokio::test(start_paused = true)]
     async fn peer_close_with_an_unsent_raw_reply_is_not_a_clean_end() {
-        peer_close_with_a_reply(false, true, 2).await;
-        peer_close_with_a_reply(false, true, 1).await;
+        check_unsent(false).await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn peer_close_with_an_unsent_datagram_is_not_a_clean_end() {
-        peer_close_with_a_reply(true, true, 2).await;
-        peer_close_with_a_reply(true, true, 1).await;
+        check_unsent(true).await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn peer_close_without_an_outstanding_reply_is_a_clean_end() {
         for udp in [false, true] {
-            peer_close_with_a_reply(udp, false, 0).await;
-            peer_close_with_a_reply(udp, false, 2).await;
+            for device_first in [false, true] {
+                for replies in [0, 1, 2] {
+                    assert!(peer_close_with_a_reply(udp, false, replies, device_first).await);
+                }
+            }
         }
     }
 
@@ -684,6 +873,9 @@ mod tests {
             service.write_all(b"x").await.unwrap();
             service.shutdown().await.unwrap();
             // The DATA and FINAL_DATA capsules share one queue slot.
+            assert!(transfer.as_mut().now_or_never().is_none());
+            assert!(task.as_mut().now_or_never().is_none());
+            // FINAL_DATA is queued now. Wait until the sink takes it.
             assert!(transfer.as_mut().now_or_never().is_none());
             assert!(task.as_mut().now_or_never().is_none());
             assert!(transfer.as_mut().now_or_never().unwrap().done);
