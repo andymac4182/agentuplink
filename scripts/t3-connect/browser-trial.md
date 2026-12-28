@@ -106,10 +106,13 @@ The first command is a **negative control**. It expects the first POST to return
 failure `tunnel_down`. A conflicting code, extra `error` field, upstream
 status, earlier retry, selected traffic or premature Connected invalidates the
 control. Immediately before release the observer checks the selection and
-traffic again. A stream must have been blocked by the time the response ended
-and still be waiting. Require `connector.cause` of `typed_502` and
-`connector.ordered` in the final report. The first failed POST still makes
-this run exit 1. Exit 1 alone does not establish the control.
+traffic again. A stream must have been blocked by the earliest headers of
+that first 502 and still be waiting when the typed body has been read.
+A stream that arrives during the body cannot explain the failure. Require
+`connector.cause` of `typed_502` and `connector.ordered` in the final report.
+Later timing evidence can invalidate the order even after release. The first
+failed POST still makes this run exit 1. Exit 1 alone does not establish the
+control.
 
 The second command releases the connector on a fresh `TunnelDown` health
 event for the selected POST. The gate samples that request's count once a
@@ -185,16 +188,20 @@ to `/api/auth/websocket-ticket`, each returning 200. The sole socket to
 that device must use `/ws`, follow the completed ticket response, receive
 a server frame and stay open through the final UI read. The observer
 records frame arrival without inspecting content. Connecting must be
-visible on the selected row. Hidden text and removed labels cannot supply
-that transition. The observer retains transient endpoint errors even when
-the message disappears in the same frame. Connected must follow the first
-frame and remain visible on the original controls.
+visible on the selected row. The observer checks the error message's
+visibility on text and attribute changes and again at final capture.
+Hidden or removed text alone cannot establish a visible error. A recorded
+transition in the DOM does not prove a frame reached the screen. Connected
+must follow the first socket frame and remain visible on the original controls.
 
 Times are milliseconds from Start. Compare `postDurationMs` with
 `socketToFrameMs` to separate credential acquisition from socket startup.
-`headersMs` marks the earliest observed headers, tightened by browser
-response timing when available. `responseMs` uses browser response end or,
-for a connect without that timing, the end of the JSON read.
+`headersMs` bounds the first POST's headers using the earliest callback
+or earlier browser timing. At completion the observer refreshes each
+connect, status and device request's timing. This can reveal an intervening
+request or move the header bound earlier without changing the frozen mint
+evidence. `responseMs` uses browser response end or, for a connect without
+that timing, the end of the JSON read.
 `connectingMs`, `flashedMs` and `connectedMs` mark each first observed DOM
 transition. `firstUi` preserves the order of changes to a single label
 even when the page delivers them together. A premature

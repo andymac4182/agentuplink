@@ -37,6 +37,10 @@ function openingRow(initial = "Open", hiddenMessage = "") {
   const message = { textContent: hiddenMessage, checkVisibility: () => false };
   const row = { isConnected: true, contains: (element) => element === row || element.row === row, querySelectorAll: () => [label] };
   const item = {
+    // A visible wrapper can still include its transparent child's text.
+    children: [label, message], checkVisibility: () => true,
+    get textContent() { return label.textContent + message.textContent; },
+    get innerText() { return label.textContent + (message.checkVisibility() ? message.textContent : ""); },
     contains: (element) => element === item || row.contains(element) || element.row === item,
     querySelectorAll: (selector) => selector === "*" ? [label, message] : [actions],
   };
@@ -849,7 +853,7 @@ for (const start of [156, 161]) {
   });
 }
 
-for (const [delivery, blockedAt] of [["page", 142], ["page", 148], ["completion", 148]]) {
+for (const [delivery, blockedAt] of [["page", 142], ["page", 148], ["completion", 148], ["late event", 148]]) {
   test("earliest 502 headers via " + delivery + " with a stream blocked at " + (blockedAt - 100) + " ms", bounded, async () => {
     const trial = await fixture({ hold: "negative" });
     trial.select();
@@ -865,15 +869,21 @@ for (const [delivery, blockedAt] of [["page", 142], ["page", 148], ["completion"
     const first = await trial.first();
     trial.at(160);
     const released = await trial.release();
+    if (delivery === "late event") {
+      post.timing.responseStart = 2;
+      post.headers(165, 502);
+    }
     trial.post(170, answer(200, success), running.environmentId, 170, 5).headers(172);
     trial.http(180);
     trial.ticket(183);
     trial.socket(190).emit("framereceived");
     const report = await trial.stop();
-    const expected = blockedAt <= 142;
-    assert.deepEqual([first.headersMs, report.headersMs, report.responseMs], [42, 42, 50]);
-    assert.deepEqual([released, await block.waiting, report.connector.ordered, report.recovered],
-      [expected, expected, expected, expected]);
+    const ordered = blockedAt <= 142;
+    const allowed = ordered || delivery === "late event";
+    assert.equal(first.headersMs, delivery === "late event" ? 49 : 42);
+    assert.deepEqual([report.headersMs, report.responseMs], [42, 50]);
+    assert.deepEqual([released, await block.waiting], [allowed, allowed]);
+    assert.deepEqual([report.connector.ordered, report.recovered], [ordered, ordered]);
   });
 }
 
@@ -1642,9 +1652,10 @@ test("a delayed page event cannot upgrade a response-promise snapshot", bounded,
   trial.record("prepared");
   const report = await finish(() => {
     trial.record("verified");
+    post.timing.responseStart = 9;
     post.headers(160);
   });
-  assert.equal(report.headersMs, 55);
+  assert.equal(report.headersMs, 49);
   assert.equal(report.machine.atReply, false);
   assert.throws(() => verifyStartup(report, positive), /ordered Open/u);
 });
