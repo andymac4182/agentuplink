@@ -291,10 +291,15 @@ async fn a_user_a_password_and_a_run_are_checked() {
     let error = other.connect(soon()).await.unwrap_err();
     assert_eq!(error.kind(), &Kind::Refused("another run"));
 
-    // Own the refusal address without listening on it.
+    // Reserve a client port on our own Redis connection. A bound but
+    // unconnected socket can time out instead of refusing on macOS.
     let bound = TcpSocket::new_v4().unwrap();
     bound.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let nobody = Endpoint::new("127.0.0.1", bound.local_addr().unwrap().port(), None).unwrap();
+    let client = tokio::time::timeout_at(soon(), bound.connect(server.addr))
+        .await
+        .unwrap()
+        .unwrap();
+    let nobody = Endpoint::new("127.0.0.1", client.local_addr().unwrap().port(), None).unwrap();
     let factory = Factory::new(nobody, Login::default(), RunId(None), config);
     let error = factory.connect(soon()).await.unwrap_err();
     assert_eq!(

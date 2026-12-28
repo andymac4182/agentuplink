@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T11:02:40+10:00
+Last updated: 2026-12-28T11:06:21+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5826,3 +5826,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T20:35:05+10:00 | AU-REDIS-DRIVER-03 | first completion | With the tests at `dc0ea661` the expired group and withdrawn write reached the peer. The fixed driver passed the three deadline boundaries, withdrawal in either order, reuse and driver loss before the first write. On macOS arm64 with Rust 1.100.1, client fmt, the default library check, strict all-target Clippy and 68 default tests passed. Six loopback cases ignored. [Commands and scope](testing.md#shared-redis-driver-schedules). |
 | 2026-12-27T20:36:55+10:00 | AU-REDIS-DRIVER-01, AU-REDIS-DRIVER-02, AU-REDIS-DRIVER-03 | re-verified | On `52758b1c`, macOS 27.0 arm64, Rust 1.100.1 and disposable loopback Redis 8.10.3, all 74 client tests passed including six real Redis cases. Workspace formatting, the default client library check, strict library and all-target client Clippy and the [three regression filters](testing.md#shared-redis-driver-schedules) passed. AU-FORMAL-01, workspace builds, relay acceptance and hosted CI remain separate. |
 | 2026-12-28T10:58:40+10:00 | AU-REDIS-FIXTURE-01 | new scope | At `d9e25628` the fixture accepted an open plain port before its Redis child reported readiness. The first run ID could come from another listener before tests wrote keys or flushed scripts. Require a private child readiness signal for both plain and TLS and test occupied ports without probing them. |
+| 2026-12-28T11:06:21+10:00 | AU-REDIS-FIXTURE-01 | verification in progress | At `4a9a93be` both collision tests, formatting, strict client Clippy and 68 default tests passed. Seven of eight real cases passed. The refusal assertion in `a_user_a_password_and_a_run_are_checked` timed out on macOS 27.0 with a bound but unconnected socket. A synthetic loopback pair reproduced this difference and its connected client port returned `ConnectionRefused`. Keep the original assertion and rerun the [client checks](testing.md#disposable-redis-startup). |

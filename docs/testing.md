@@ -1108,7 +1108,8 @@ The two `occupied_` cases keep a synthetic listener open while Redis tries
 to bind its address. Each attempt must report a conflict and nonblocking
 `accept` must return `WouldBlock`. The certificate tests vary the server
 certificate and dial the bound IPv4 address even for the name mismatch.
-The refused connection uses a bound socket that never listens.
+The refusal check targets the local port of a client connected to the
+fixture. This reserves the port for the test without opening a listener.
 
 Run from a fresh worktree with the pinned toolchain, cached dependencies,
 a TLS-capable `redis-server` and GNU `timeout`. The first test command runs
