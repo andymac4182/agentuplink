@@ -177,10 +177,40 @@ Simulated startup and cleanup exceptions still reached all registered
 children. A failed kill and a wait timeout left the other children eligible
 for cleanup within the same deadline. No live stack ran for this revision.
 
+### Pump joins and delayed diagnostics
+
+On `ceac8b48` a synthetic stream 17 passed with either pump result set to
+`None` or its outbound field missing. The same fixture failed if only the
+final exchange record had yet to arrive. Injecting termination at the
+first fallback kill reached one of three children and skipped all waits.
+
+The [driver](../scripts/http-interruption-smoke.py) at `7a53f6dd` passed
+25 wrapper tests, the same three offline Node checks and 21 receipt and
+planning tests with the commands above. All 49 passed again on `df8b6240`
+after merging `1da52f95`. These checks used the same Python and Node
+versions as the previous offline run.
+
+* The [relay](../crates/tunnel-relay/src/http/forward.rs) converts a failed
+  task join to `None`. Both directions must report a recognized
+  [pump outcome](../crates/tunnel-http-bridge/src/carrier.rs) inside
+  `Some(...)`. A completed pump can report a closed carrier. Missing,
+  failed, malformed or directionally invalid results rejected the entire
+  wave, leaving no streams marked verified.
+* A virtual clock delayed only stream 17's final exchange by five seconds.
+  The fixture accepted it after three simulated caller launches, 8 + 8 + 1
+  attempts. A changed session, duplicate trace, permanent gap or late
+  arrival failed. Partial progress on three of four cap exchanges did
+  not extend the deadline. Splitting the final line across reads retained
+  the byte limit.
+* Simulated termination during the first kill or wait propagated after
+  all three child handles received a wait. A simulated pending SIGTERM
+  was delivered when the prior signal mask was restored. These failure paths
+  used simulated children, with no live services or network sockets.
+
 ## Next bounded control
 
 **Await an explicit smoke slot.** Use one isolated loopback stack and the
-driver at `4ebb6fbf`. Set `BIN_DIR` to the staged `renewal-smoke-541b`
+driver at `7a53f6dd`. Set `BIN_DIR` to the staged `renewal-smoke-541b`
 directory and `NODE_BINARY` to the absolute Node 26.15.1 executable. A
 read-only check matched both files and `manifest.sha256` with these pins.
 
@@ -217,7 +247,12 @@ and no warm-up. Exit B has an idle origin to catch any stray connection.
   session and wave. With no earlier stream calls, the [pinned actor](../crates/tunnel-relay/src/actor.rs)
   allocates streams 1–8, 9–16 and 17. The witness requires a request END
   and at least two confirmations at the exit, including a renewal. Reject
-  missing, duplicate, stale or wrong-exit records and late failures.
+  failed pump joins, duplicate, stale or wrong-exit records and late failures.
+* The relay can spend five seconds closing a stream before it logs the
+  exchange. Poll only missing evidence, sharing one six-second deadline
+  per wave and a 1 MiB limit per daemon across reads. Recheck both sessions
+  after waiting. Any missing record at expiry fails the wave. Never relaunch
+  the caller to complete a trace.
 * The public error has no stream ID. Compare the four cap executions by
   wave and keep the exit's dispatch evidence separate. Stream order cannot
   identify which caller lacked dispatch detail. Only the one-call witness
@@ -227,7 +262,9 @@ Each one-wave caller has 50 s for its 30 s request deadline, metrics,
 startup and drain. The work alarm covers 300 s and the synthetic token
 lasts 360 s. Each child PID is registered at spawn. Stack shutdown has
 12 s, then all surviving children share a 5 s fallback budget even if
-shutdown throws. Only this run's temporary directory is removed.
+shutdown throws. Defer termination through those kills and waits, then
+restore the previous signal mask. Only this run's temporary directory
+is removed.
 
 **Keep the 8,000-call comparison on hold.** At width 128 and 1.9 s per
 reply, 63 waves need at least 119.7 s before connection and transfer time.
