@@ -196,10 +196,23 @@ on a temporary 503 listener, duplicate activations, fresh listener records,
 through shutdown, missing or malformed counters, and reuse of a log on restart.
 They simulate the caller's one-second lead time, a one-second offer of 500
 calls, missing overlap at each switch, old or late replies, stalls, worker
-exit and cleanup. The [native caller](../crates/tunnel-test-harness/examples/relay_fleet/call.rs)
-test uses paused time to exclude failed requests, timeouts and replies at
-the end of the offer. The progress stream exists only for a switch run and
-contains request indices and monotonic times. The driver removes it on exit.
+exit and cleanup. They distinguish a successful exit with a buffered fresh
+reply after confirmation 21 from an early exit or a stale reply. The
+[native caller](../crates/tunnel-test-harness/examples/relay_fleet/call.rs)
+tests use paused time to check dispatch, failure, timeout and the load cutoff.
+
+With `call --switch-progress true`, each checked success completed inside the
+offer writes one flushed line, `call INDEX DISPATCH_NS ANSWER_NS`, before the
+ordinary final JSON summary. Indices start at zero per caller process and can
+finish out of order. Both timestamps use the host's `CLOCK_MONOTONIC` in
+nanoseconds. HTTP/1 and HTTP/2 sample dispatch after `sender.ready()` just
+before `send_request`, then sample completion after checking the full reply.
+Setup and waiting for capacity still count toward latency and timeouts.
+For local comparisons across processes, use the raw timestamps from separate
+streams on the same host. The report's offsets are relative to each launch.
+Rebuild the caller before collecting evidence. The same record format at
+`c3a6fa8f` included time waiting to dispatch. Without the flag, output remains
+one JSON summary.
 
 The relay tests check the startup watcher, the real TLS relay process across
 a Redis restart and return to the default, and a partial activation failure.

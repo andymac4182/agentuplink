@@ -287,6 +287,23 @@ class TransportChanges(unittest.TestCase):
         self.reject_traffic("overlapped Redis switch 11")
         self.assertEqual(len(self.signals), 21)
 
+    def test_only_http_dispatch_before_confirmation_can_overlap_the_last_switch(self):
+        # The caller entered setup at 1.840 s. Readiness at 1.847 s is too
+        # late even though the checked answer arrived at 1.848 s.
+        windows = [(1_841_000_000, 1_846_000_000)]
+        for sent in (1_845_999_999, 1_846_000_000, 1_847_000_000):
+            self.now = 0
+            records = f'call 499 {sent} 1848000000\n' + '{"asked":500,"answered":500}\n'
+            traffic = script["SwitchTraffic"](io.BytesIO(records.encode()), 500)
+            self.now = 2
+            with self.subTest(sent=sent):
+                if sent < windows[0][1]:
+                    _, overlap = traffic.finish(windows)
+                    self.assertEqual(overlap[0]["start_ns"], sent)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "No successful call overlapped"):
+                        traffic.finish(windows)
+
     def test_the_last_acknowledgement_also_needs_a_subsequent_new_call(self):
         def no_more(index, start, end):
             if len(self.measured) == 21 and start >= self.measured[-1] + 4_000_000:
