@@ -33,6 +33,12 @@ const MAX_KNOWN: usize = 1024;
 /// The name of a relay's process, which is never used again.
 #[must_use]
 pub fn process_name(node_id: &str, boot_id: &str) -> String {
+    // Keep the existing discovery key for ordinary identifiers. Cluster
+    // identifiers may themselves include '/', so ambiguous pairs need a
+    // separate, slash-free namespace. Older peers fall back to byte streams.
+    if node_id.contains('/') || boot_id.contains('/') {
+        return format!("pair:{}", crate::store::digest(&[node_id, boot_id]));
+    }
     format!("{node_id}/{boot_id}")
 }
 
@@ -184,5 +190,23 @@ impl Relays for Connections {
     fn take_it(&self, node_id: &str, boot_id: &str) -> BoxFuture<'_, bool> {
         let relay = process_name(node_id, boot_id);
         Box::pin(self.0.knows(relay, CONNECTIONS))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::process_name;
+
+    #[test]
+    fn process_reports_distinguish_boot_and_node_boundaries() {
+        assert_eq!(process_name("relay", "first"), "relay/first");
+        assert_ne!(
+            process_name("relay", "first"),
+            process_name("relay", "second")
+        );
+        let a = process_name("relay/east", "first");
+        let b = process_name("relay", "east/first");
+        assert_ne!(a, b);
+        assert!(!a.contains('/') && !b.contains('/'));
     }
 }

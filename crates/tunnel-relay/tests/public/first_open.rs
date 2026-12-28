@@ -22,6 +22,8 @@ use tracing_subscriber::{
     layer::{Context, SubscriberExt},
 };
 
+use uuid::Uuid;
+
 use super::{ADMINS, MACHINE, Manager, SECRET, ask, environments, finish, machine_pass, secret};
 use crate::{
     links::{App, WEB_SCOPES, connector, hostname, link},
@@ -74,12 +76,13 @@ impl Trial {
         let home = self.deployment.tenant("home");
         let pass = machine_pass(SECRET, &home.relay_url, account, MACHINE, 60);
         let asked = ask(&home, host, &pass).await.ok();
-        assert_eq!(
-            self.manager.next().await.body["environmentId"],
-            ENVIRONMENT_ID
-        );
+        let report = self.manager.next().await;
+        assert_eq!(report.headers["x-agentuplink-account"], account);
+        assert_eq!(report.headers["x-agentuplink-origin"], *home.relay_url);
+        assert_eq!(report.body["environmentId"], ENVIRONMENT_ID);
         assert_eq!(environments(&home, session).await, 0);
         let linked = finish(&home, host, &asked).await;
+        assert_eq!(linked["cloudUserId"], account);
         assert_eq!(environments(&home, session).await, 1);
         linked
     }
@@ -136,27 +139,45 @@ async fn register_port(home: &Tenant<'_>, account: &str, linked: &Value, host: &
 
 // Observe only the fixed events the browser trial counts. Keep neither
 // request contents nor log lines. Each test uses a current-thread runtime.
-struct OpenEvents(watch::Sender<Observed>);
+struct OpenEvents {
+    trace_id: Option<Uuid>,
+    sender: watch::Sender<Observed>,
+}
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 struct Observed {
     offline: bool,
     prepared: u32,
     verified: u32,
+    open_id: Option<Uuid>,
+    mixed: bool,
 }
 
-impl Visit for Observed {
+#[derive(Default)]
+struct OpenEvent {
+    trace_id: Option<Uuid>,
+    open_id: Option<Uuid>,
+    waiting: bool,
+    down: bool,
+    prepared: bool,
+    verified: bool,
+}
+
+impl Visit for OpenEvent {
     fn record_str(&mut self, field: &Field, value: &str) {
         match (field.name(), value) {
-            ("failure", "TunnelDown") => self.offline = true,
-            ("message", "t3-connect: machine mint prepared") => self.prepared += 1,
-            ("message", "t3-connect: machine mint verified") => self.verified += 1,
+            ("trace_id", id) => self.trace_id = Uuid::parse_str(id).ok(),
+            ("open_id", id) => self.open_id = Uuid::parse_str(id).ok(),
+            ("failure", "TunnelDown") => self.down = true,
+            ("message", "t3-connect: waiting for machine health") => self.waiting = true,
+            ("message", "t3-connect: machine mint prepared") => self.prepared = true,
+            ("message", "t3-connect: machine mint verified") => self.verified = true,
             _ => {}
         }
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        if matches!(field.name(), "failure" | "message") {
+        if matches!(field.name(), "failure" | "message" | "trace_id" | "open_id") {
             self.record_str(field, &format!("{value:?}"));
         }
     }
@@ -165,21 +186,64 @@ impl Visit for Observed {
 impl<S: Subscriber> Layer<S> for OpenEvents {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
         let meta = event.metadata();
-        if meta.target() == "t3_connect::environment" && *meta.level() == tracing::Level::DEBUG {
-            self.0.send_if_modified(|seen| {
-                let before = *seen;
-                event.record(seen);
-                *seen != before
-            });
+        if meta.target() != "t3_connect::environment" || *meta.level() != tracing::Level::DEBUG {
+            return;
         }
+        let mut logged = OpenEvent::default();
+        event.record(&mut logged);
+        let offline = logged.waiting && logged.down;
+        if !(offline || logged.prepared || logged.verified)
+            || (self.trace_id.is_some() && self.trace_id != logged.trace_id)
+        {
+            return;
+        }
+        let Some(open_id) = logged.open_id else {
+            return;
+        };
+        self.sender.send_if_modified(|seen| {
+            let before = *seen;
+            seen.mixed |= seen.open_id.is_some_and(|id| id != open_id);
+            seen.open_id = Some(open_id);
+            seen.offline |= offline;
+            seen.prepared += u32::from(logged.prepared);
+            seen.verified += u32::from(logged.verified);
+            *seen != before
+        });
     }
 }
 
-fn observe() -> (tracing::subscriber::DefaultGuard, watch::Receiver<Observed>) {
+fn observe(
+    trace_id: Option<Uuid>,
+) -> (tracing::subscriber::DefaultGuard, watch::Receiver<Observed>) {
     let (sender, observed) = watch::channel(Observed::default());
-    let guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(OpenEvents(sender)));
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(OpenEvents { trace_id, sender }),
+    );
     (guard, observed)
+}
+
+#[test]
+fn a_different_open_cannot_supply_the_selected_trial_evidence() {
+    let selected = Uuid::from_u128(1);
+    let (_guard, observed) = observe(Some(selected));
+    let down = |trace: Uuid, open: Uuid| {
+        tracing::debug!(
+            target: "t3_connect::environment",
+            trace_id = %trace.simple(),
+            open_id = %open.simple(),
+            failure = "TunnelDown",
+            "t3-connect: waiting for machine health"
+        );
+    };
+    let first = Uuid::from_u128(2);
+    let retry = Uuid::from_u128(3);
+    down(Uuid::from_u128(4), first);
+    assert!(!observed.borrow().offline);
+    down(selected, first);
+    assert!(observed.borrow().offline);
+    assert!(!observed.borrow().mixed);
+    down(selected, retry);
+    assert!(observed.borrow().mixed);
 }
 
 // The synthetic host requires the credential returned by this Open. The
@@ -213,7 +277,8 @@ async fn authenticated_socket(home: &Tenant<'_>, linked: &Value, credential: &st
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn a_cloud_machine_link_is_visible_before_its_first_open_can_succeed() {
     for wait in [false, true] {
-        let (_guard, mut observed) = observe();
+        let selected = Uuid::new_v4();
+        let (_guard, mut observed) = observe(Some(selected));
         let trial = Trial::new(wait).await;
         trial.deployment.add("home", ADMINS).await;
         let home = trial.deployment.tenant("home");
@@ -236,7 +301,13 @@ async fn a_cloud_machine_link_is_visible_before_its_first_open_can_succeed() {
             .link(if wait { &original } else { &host }, &session, &account)
             .await;
         let path = format!("/v1/environments/{ENVIRONMENT_ID}/connect");
-        let open = || app.call(&home, "POST", &path, json!({}));
+        let open = || {
+            let request = app.request("POST", &path).header(
+                "traceparent",
+                format!("00-{}-00f067aa0ba902b7-01", selected.simple()),
+            );
+            home.send(request, "{}")
+        };
         if !wait {
             let error = open().await.refused(502);
             assert_eq!(error["_tag"], "RelayEnvironmentEndpointUnavailableError");
@@ -271,6 +342,8 @@ async fn a_cloud_machine_link_is_visible_before_its_first_open_can_succeed() {
         assert_eq!(*host.calls.borrow(), (u32::from(wait), 1));
         assert_eq!(*original.calls.borrow(), (0, 0));
         let events = *observed.borrow();
+        assert_eq!(events.open_id.is_some(), wait);
+        assert!(!events.mixed, "health and mint belong to one POST");
         assert_eq!(
             (events.prepared, events.verified),
             (u32::from(wait), u32::from(wait))
@@ -483,7 +556,7 @@ async fn cancel_open(home: &Tenant<'_>, app: &App, path: &str, when: impl Future
 #[tokio::test]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn a_departed_cloud_machine_wakes_only_the_open_that_is_still_waiting() {
-    let (_guard, observed) = observe();
+    let (_guard, observed) = observe(None);
     let trial = Trial::with_return(true, 5).await;
     let (app, host, linked) = trial.machine(None).await;
     let home = trial.deployment.tenant("home");
@@ -549,7 +622,7 @@ enum End {
 }
 
 async fn held_reply(at: HoldAt, end: End) {
-    let (_guard, observed) = observe();
+    let (_guard, observed) = observe(None);
     let trial = Trial::new(true).await;
     let gate = ReplyGate::new(at);
     let (app, host, linked) = trial.machine(Some(gate.clone())).await;

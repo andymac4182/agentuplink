@@ -109,15 +109,37 @@ async fn before<T>(
         .unwrap_or(Err(ApiError::EndpointTimedOut))
 }
 
-/// Ordinary connects and /status retain the original per-call timeout.
+/// The API has already validated the trace ID or generated a new one.
+/// A caller can reuse a trace across retries, so identify this POST separately.
+/// Neither ID is a credential, a proof nonce or an authorization decision.
 #[derive(Clone, Copy)]
-enum Dispatch {
-    Immediate,
-    Probe(Instant),
-    Mint { by: Instant, expires_at: i64 },
+struct OpenTrace<'a> {
+    trace_id: &'a str,
+    open_id: Uuid,
 }
 
-impl Dispatch {
+impl<'a> OpenTrace<'a> {
+    fn new(trace_id: &'a str) -> Self {
+        Self {
+            trace_id,
+            open_id: Uuid::new_v4(),
+        }
+    }
+}
+
+/// Ordinary connects and /status retain the original per-call timeout.
+#[derive(Clone, Copy)]
+enum Dispatch<'a> {
+    Immediate,
+    Probe(Instant),
+    Mint {
+        by: Instant,
+        expires_at: i64,
+        trace: OpenTrace<'a>,
+    },
+}
+
+impl Dispatch<'_> {
     fn check(self, app: &App) -> Result<(), ApiError> {
         if matches!(self, Self::Immediate) {
             return Ok(());
@@ -213,7 +235,7 @@ async fn call<T: DeserializeOwned>(
     address: &PublicAddress,
     path: &str,
     proof: String,
-    dispatch: Dispatch,
+    dispatch: Dispatch<'_>,
 ) -> Result<T, ApiError> {
     let send = async {
         let mut request = Request::post(path)
@@ -286,6 +308,7 @@ fn answer<T: DeserializeOwned>(
 /// time for the latter inside the existing eight-second answer budget.
 async fn wait_for_machine<F: Future<Output = Result<(), ApiError>>>(
     ready_by: Instant,
+    trace: OpenTrace<'_>,
     mut health: impl FnMut() -> F,
 ) -> Result<(), ApiError> {
     const PERIOD: Duration = Duration::from_millis(250);
@@ -302,7 +325,13 @@ async fn wait_for_machine<F: Future<Output = Result<(), ApiError>>>(
             else {
                 break;
             };
-            tracing::debug!(attempt, ?failure, "t3-connect: waiting for machine health");
+            tracing::debug!(
+                trace_id = trace.trace_id,
+                open_id = %trace.open_id.simple(),
+                attempt,
+                ?failure,
+                "t3-connect: waiting for machine health"
+            );
             checks.tick().await;
             check_time(ready_by)?;
             result = health().await;
@@ -317,6 +346,7 @@ pub(crate) async fn connect(
     app: &App,
     client: &Client,
     budget: ConnectBudget,
+    trace_id: &str,
     environment_id: &str,
     device_id: Option<String>,
 ) -> Result<ConnectResponse, ApiError> {
@@ -356,9 +386,10 @@ pub(crate) async fn connect(
         if address.account != client.user_id {
             return Err(mismatch);
         }
+        let trace = OpenTrace::new(trace_id);
         if check {
             let probe = Dispatch::Probe(budget.ready_by);
-            wait_for_machine(budget.ready_by, || async {
+            wait_for_machine(budget.ready_by, trace, || async {
                 if Utc::now().timestamp() >= client.expires_at {
                     return Err(ApiError::Auth(AuthReason::InvalidBearer));
                 }
@@ -392,6 +423,7 @@ pub(crate) async fn connect(
         let dispatch = Dispatch::Mint {
             by: budget.answer_by,
             expires_at: client.expires_at,
+            trace,
         };
         mint(
             app,
@@ -418,7 +450,7 @@ async fn mint(
     client: &Client,
     environment_id: &str,
     device_id: Option<String>,
-    dispatch: Dispatch,
+    dispatch: Dispatch<'_>,
 ) -> Result<ConnectResponse, ApiError> {
     dispatch.check(app)?;
     let user_id = client.user_id.as_str();
@@ -447,8 +479,12 @@ async fn mint(
             },
         )
         .map_err(|_| ApiError::Internal)?;
-    if matches!(dispatch, Dispatch::Mint { .. }) {
-        tracing::debug!("t3-connect: machine mint prepared");
+    if let Dispatch::Mint { trace, .. } = dispatch {
+        tracing::debug!(
+            trace_id = trace.trace_id,
+            open_id = %trace.open_id.simple(),
+            "t3-connect: machine mint prepared"
+        );
     }
     let response: MintResponse = call(app, address, MINT_PATH, proof, dispatch).await?;
     let signed: MintResponseProof = answer(
@@ -469,8 +505,12 @@ async fn mint(
     {
         return Err(ApiError::EndpointResponseInvalid);
     }
-    if matches!(dispatch, Dispatch::Mint { .. }) {
-        tracing::debug!("t3-connect: machine mint verified");
+    if let Dispatch::Mint { trace, .. } = dispatch {
+        tracing::debug!(
+            trace_id = trace.trace_id,
+            open_id = %trace.open_id.simple(),
+            "t3-connect: machine mint verified"
+        );
     }
     Ok(ConnectResponse {
         environment_id: environment_id.to_owned(),
@@ -561,7 +601,7 @@ async fn health(
     address: &PublicAddress,
     user_id: &str,
     environment_id: &str,
-    dispatch: Dispatch,
+    dispatch: Dispatch<'_>,
 ) -> Result<HealthResponse, ApiError> {
     dispatch.check(app)?;
     let now = Utc::now();
@@ -614,6 +654,18 @@ async fn health(
 mod tests {
     use super::*;
 
+    fn trace() -> OpenTrace<'static> {
+        OpenTrace::new("0af7651916cd43dd8448eb211c80319c")
+    }
+
+    #[test]
+    fn retries_on_one_trace_have_distinct_opens() {
+        let first = trace();
+        let retry = trace();
+        assert_eq!(first.trace_id, retry.trace_id);
+        assert_ne!(first.open_id, retry.open_id);
+    }
+
     fn budget() -> ConnectBudget {
         ConnectBudget::until(Instant::now() + ANSWER_TIMEOUT)
     }
@@ -633,7 +685,7 @@ mod tests {
             Ok(()),
         ]
         .into_iter();
-        wait_for_machine(budget().ready_by, || {
+        wait_for_machine(budget().ready_by, trace(), || {
             std::future::ready(replies.next().expect("no check after online"))
         })
         .await
@@ -656,7 +708,7 @@ mod tests {
             let start = tokio::time::Instant::now();
             let mut once = Some(reply);
             assert_eq!(
-                wait_for_machine(budget().ready_by, || std::future::ready(
+                wait_for_machine(budget().ready_by, trace(), || std::future::ready(
                     once.take().expect("one check")
                 ))
                 .await,
@@ -670,7 +722,7 @@ mod tests {
     async fn waiting_for_a_cloud_machine_is_bounded_even_when_the_host_never_answers() {
         let mut calls = 0;
         let down = offline(EndpointFailure::TunnelDown);
-        let result = wait_for_machine(budget().ready_by, || {
+        let result = wait_for_machine(budget().ready_by, trace(), || {
             calls += 1;
             std::future::ready(Err(down))
         })
@@ -678,7 +730,7 @@ mod tests {
         assert_eq!(result, Err(down));
         assert_eq!(calls, 20);
         let start = tokio::time::Instant::now();
-        let result = wait_for_machine(budget().ready_by, std::future::pending).await;
+        let result = wait_for_machine(budget().ready_by, trace(), std::future::pending).await;
         assert_eq!(result, Err(ApiError::EndpointTimedOut));
         assert_eq!(start.elapsed(), Duration::from_secs(5));
     }
@@ -689,7 +741,7 @@ mod tests {
         let budget = budget();
         tokio::time::advance(Duration::from_millis(4900)).await;
         let mut calls = 0;
-        let result = wait_for_machine(budget.ready_by, || {
+        let result = wait_for_machine(budget.ready_by, trace(), || {
             calls += 1;
             std::future::ready(Err(offline(EndpointFailure::TunnelDown)))
         })
@@ -697,7 +749,7 @@ mod tests {
         assert_eq!(result, Err(ApiError::EndpointTimedOut));
         assert_eq!(calls, 1);
         assert_eq!(started.elapsed(), Duration::from_secs(5));
-        let late = wait_for_machine(budget.ready_by, || {
+        let late = wait_for_machine(budget.ready_by, trace(), || {
             calls += 1;
             std::future::ready(Ok(()))
         })
@@ -710,7 +762,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_ready_answer_loses_a_tie_with_its_deadline() {
         let budget = budget();
-        let result = wait_for_machine(budget.ready_by, || async {
+        let result = wait_for_machine(budget.ready_by, trace(), || async {
             tokio::time::sleep_until(budget.ready_by).await;
             Ok(())
         })
@@ -750,9 +802,10 @@ mod tests {
         let dispatch = Dispatch::Mint {
             by: budget.answer_by,
             expires_at: 101,
+            trace: trace(),
         };
         dispatch.check_at(false, 100).expect("admitted");
-        wait_for_machine(budget.ready_by, || async {
+        wait_for_machine(budget.ready_by, trace(), || async {
             tokio::time::sleep(Duration::from_secs(1)).await;
             Ok(())
         })
@@ -796,7 +849,7 @@ mod tests {
             );
             if health {
                 assert_eq!(budget.ready_by - Instant::now(), Duration::from_secs(1));
-                let probe = wait_for_machine(budget.ready_by, std::future::pending).await;
+                let probe = wait_for_machine(budget.ready_by, trace(), std::future::pending).await;
                 assert_eq!(probe, Err(ApiError::EndpointTimedOut));
             }
             assert_eq!(budget.answer_by - Instant::now(), Duration::from_secs(3));

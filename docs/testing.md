@@ -59,6 +59,18 @@ trace subscriber must see the first offline probe before the test registers a
 new port on the same device and starts its connector. After a successful
 connect, a synthetic WebSocket host requires the credential from that response.
 It checks the subject of each probe and mint and counts both operations.
+The manager report and completed link must identify the signed-in account.
+
+To identify one held Open, give its POST a fresh W3C `traceparent`. Filter
+the `t3_connect::environment` debug events by `fields.trace_id` from that
+header. The relay adds a fresh `fields.open_id` for each opted-in POST.
+Both are 32 lowercase hexadecimal digits. Require the same pair on the
+`TunnelDown` health wait, prepared mint and verified mint. A retry can
+reuse a trace, so a second Open ID makes the observation ambiguous. Only
+release a live, already blocked connector after the selected POST is in
+flight and a new matching wait event arrives. Exclude other requests and
+old log entries. Do not record request bodies, credentials or account names.
+The browser harness at `b259c3f1` still needs this filter.
 
 Separate tests hold the health reply until the test has transferred the link,
 signed out the account or removed the calling device. Each requires zero
@@ -99,6 +111,7 @@ unset T3_CONNECT_TEST_DEVICE_RETURN T3_CONNECT_TEST_BYTE_STREAMS
 cargo test --locked -p tunnel-public -p t3-connect --lib -- --test-threads=1
 cargo test --locked -p tunnel-public -p t3-connect --lib -- --ignored store::batch:: records::activity:: --test-threads=1
 cargo test --locked -p tunnel-relay --lib
+cargo test --locked -p tunnel-relay --test public -- machines::first_open::a_different_open
 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open:: returning:: a_remote_control_owner a_phone_removed_during --test-threads=1
 T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open:: returning:: a_remote_control_owner a_phone_removed_during --test-threads=1
 T3_CONNECT_TEST_DEVICE_RETURN=1 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open:: --test-threads=1
@@ -106,8 +119,12 @@ T3_CONNECT_TEST_DEVICE_RETURN=1 T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --lock
 cargo clippy --locked -p tunnel-public -p t3-connect -p tunnel-relay --all-targets -- -D warnings
 ```
 
-The two-relay case holds data attachment after control ownership. Also
-measure a healthy remote machine whose readiness report is missing. With
+The two-relay case holds data attachment after control ownership. The
+public service receives an empty configured boot ID, as it does in production.
+Check that the running peer announces its own capabilities, then publishes
+the attached session and that ingress reads it. A stale record or success
+only at the return deadline fails this check. Also measure a healthy remote
+machine whose readiness report is missing. With
 a ten-second return setting and signed health enabled, time the credential
 request and subsequent WebSocket separately. The former can spend four
 seconds waiting before probing and the latter can wait until the original

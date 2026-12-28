@@ -270,6 +270,9 @@ impl Relays {
                 )
                 .await
                 .expect("relay");
+            // Production generates the peer's boot ID at startup. The
+            // configuration passed to the public service has no boot ID.
+            config.boot_id.clear();
             let service = public::start_with_store(&config, &relay, catalog, store)
                 .await
                 .expect("T3 Connect");
@@ -368,6 +371,22 @@ async fn a_remote_control_owner_does_not_wake_a_returning_device() {
     let (_, store) = deployment.shared().await;
     let node = &nodes(2)[1];
     let process = tunnel_public::process_name(node, &boot(node));
+    let proxy_report = |name: &str| store.key("http-proxy-relay", &[name]);
+    for (name, advertised) in [
+        (&process, true),
+        (&tunnel_public::process_name(node, ""), false),
+    ] {
+        assert_eq!(
+            store
+                .load::<u32>(&proxy_report(name), "capability")
+                .await
+                .unwrap()
+                .value
+                .is_some(),
+            advertised,
+            "proxy capabilities must identify the live boot"
+        );
+    }
     let key = store.key(
         "http-ready",
         &[&process, &session.tenant_id, &session.device_id],
@@ -409,6 +428,18 @@ async fn a_remote_control_owner_does_not_wake_a_returning_device() {
             .await
             .expect("ready before the return deadline");
         assert_eq!(response.ok()["credential"], "minted");
+        // A successful call at the fallback deadline is insufficient. The
+        // running owner must publish this session and ingress must read it.
+        let published = format!(
+            r#""SET" "{key}" "{}:{}" "PX""#,
+            session.epoch, session.session_id
+        );
+        timeout(Duration::from_secs(2), async {
+            while !reads.recv().await.unwrap().contains(&published) {}
+            while !reads.recv().await.unwrap().contains("\"GET\"") {}
+        })
+        .await
+        .expect("current data session reported and looked up under the running boot");
     }
     assert_eq!(*host.calls.borrow(), (0, 1));
     running.stop().await;

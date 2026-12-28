@@ -302,7 +302,10 @@ pub async fn start_with_store(
         proxy,
         devices,
         cluster: running.peer_runtime().map(|peer| {
-            let name = process_name(&config.node_id, &config.boot_id);
+            // Cluster configuration leaves boot_id empty. Advertise the same
+            // process that actually claims ownership and signs peer requests.
+            let source = peer.source();
+            let name = process_name(&source.node_id, &source.boot_id);
             (name, Arc::new(Owners(peer)) as Arc<dyn Whereabouts>)
         }),
         // A relay's other devices keep a quarter of the places.
