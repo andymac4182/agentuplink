@@ -3366,6 +3366,25 @@ consumer_tls_private_key = "consumer-key.pem"
         assert!(error.to_string().contains("device_quiet_tls"), "{error}");
     }
 
+    #[cfg(feature = "public")]
+    #[test]
+    fn device_quiet_tls_requires_more_than_a_public_only_listener() {
+        let public = include_str!("../../../examples/public-relay.toml");
+        for setting in ["", "device_quiet_tls = false"] {
+            let input = format!("{setting}\n{public}");
+            let file = ServeFile::parse(&input).expect("public addresses only");
+            assert!(!file.config.has_own_listeners());
+            assert!(!file.device_quiet_tls());
+            ServeConfig::parse(&input).expect("buffered configuration");
+        }
+        let input = format!("device_quiet_tls = true\n{public}");
+        let error = ServeFile::parse(&input).unwrap_err();
+        assert!(
+            error.to_string().contains("device_quiet_tls requires"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn device_quiet_tls_keeps_cluster_settings_and_strict_validation() {
         let input = format!("device_quiet_tls = true\n{}", valid_cluster_toml());

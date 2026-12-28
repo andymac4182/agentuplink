@@ -158,6 +158,7 @@ file for both standalone and cluster startup.
 
 ```sh
 cargo test --locked -j 1 -p tunnel-relay --lib -- --test-threads=1 device_quiet_tls_ serve_toml_errors
+cargo test --locked -j 1 -p tunnel-relay --test example_configs check_serve_config -- --test-threads=1
 cargo check --locked -j 1 -p tunnel-test-harness --all-targets --features fleet
 cargo clippy --locked -j 1 -p tunnel-relay -p tunnel-test-harness --all-targets --features tunnel-test-harness/fleet -- -D warnings
 ```

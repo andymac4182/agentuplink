@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T10:36:38+10:00
+Last updated: 2026-12-28T10:39:11+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5846,3 +5846,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T21:13:26+10:00 | AU-IDLE-03 / AU-IDLE-04 | reopened | The interrupted-I/O change touches send wakeups, the handshake and the read loop. The earlier 25 unit and five loopback checks stay tied to `3833894b`. Repeat the relevant [checks](testing.md#opt-in-idle-tls-on-device-tcp-sockets-au-idle-01) before closing either row. |
 | 2026-12-27T21:13:26+10:00 | AU-IDLE-05 | implementation and static review | `8e9f1425` plus this patch, macOS arm64, Rust 1.100.1. Source comparison found a single cursor advance after successful writes, checked the interruption branch against terminal cleanup and confirmed unchanged TLS record processing. `cargo --locked fmt --all -- --check` and `git diff --cached --check` passed. No tests, builds, Clippy or measurements in this pass. |
 | 2026-12-28T10:36:38+10:00 | AU-IDLE-06 | implementation and static review | On `5b50e14c` plus this change, macOS arm64, Rust 1.100.1, `cargo --locked fmt --all -- --check` and `git diff --cached --check` passed. Compared public struct fields, existing listener and startup signatures, the concrete `AuthenticatedH2` callback and the production cluster source with `d9e25628`. Traced the file setting through both CLI startup paths. No compilation or test execution. |
+| 2026-12-28T10:39:11+10:00 | AU-IDLE-06 | regression coverage | Added a source fixture after `9dd3a97c` for the distinct case of a relay serving only `[public]`. With the existing example it checks omission and false through both parsers and a specific refusal for true. The [deferred checks](testing.md#opt-in-idle-tls-on-device-tcp-sockets-au-idle-01) include the CLI example validator. Execution remains open. |
