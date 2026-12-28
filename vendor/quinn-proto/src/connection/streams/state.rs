@@ -1187,6 +1187,33 @@ mod tests {
     };
     use bytes::Bytes;
 
+    #[test]
+    #[ignore = "manual QUIC layout report"]
+    fn idle_quic_layout() {
+        use crate::connection::tests::{layout, slots};
+
+        layout::<StreamsState>();
+        layout::<PendingStreamsQueue>();
+        layout::<super::Send>();
+        layout::<super::Recv>();
+        layout::<StreamRecv>();
+
+        // Standard MASQUE limits before any remote stream opens.
+        let streams = StreamsState::new(
+            Side::Server,
+            4u32.into(),
+            2u32.into(),
+            512 * 1024,
+            (512 * 1024u32).into(),
+            (256 * 1024u32).into(),
+        );
+        assert_eq!((streams.send.len(), streams.recv.len()), (2, 6));
+        assert!(streams.send.values().all(Option::is_none));
+        assert!(streams.recv.values().all(Option::is_none));
+        slots("send_map", streams.send.len(), streams.send.capacity());
+        slots("recv_map", streams.recv.len(), streams.recv.capacity());
+    }
+
     fn make(side: Side) -> StreamsState {
         StreamsState::new(
             side,

@@ -284,6 +284,18 @@ fn is_capsule(headers: &http::HeaderMap) -> bool {
 mod tests {
     use super::*;
 
+    pub(super) fn layout<T>() {
+        let name = std::any::type_name::<T>();
+        let size = std::mem::size_of::<T>();
+        let align = std::mem::align_of::<T>();
+        println!("layout {name} size_bytes={size} align_bytes={align}");
+    }
+
+    // Infer the concrete return type without constructing a socket or polling a future.
+    pub(super) fn output_layout<A, T>(_: impl FnOnce(A) -> T) {
+        layout::<T>();
+    }
+
     #[test]
     fn standard_profile_keeps_historical_windows() {
         let control = WindowSettings::for_profile(WindowProfile::Standard, Role::Control);
