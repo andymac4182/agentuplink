@@ -269,7 +269,9 @@ impl Datagrams {
 
     /// Send every datagram that has arrived whole.
     fn poll_datagrams(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        loop {
+        // Sending the last datagram can fill the queue. There is no
+        // next message to reserve space for when the input is whole.
+        while !self.capsules.is_whole() {
             // Room first: a piece that was taken has to be sent.
             ready!(self.socket.poll_ready(cx))?;
             match self.capsules.piece() {
@@ -277,12 +279,13 @@ impl Datagrams {
                     ready!(self.socket.poll_send(cx, payload))?;
                 }
                 Ok(Some(_)) => {}
-                Ok(None) => return Poll::Ready(Ok(())),
+                Ok(None) => break,
                 Err(error) => {
                     return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, error)));
                 }
             }
         }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -315,8 +318,10 @@ impl AsyncWrite for Datagrams {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         ready!(this.poll_datagrams(cx))?;
-        this.capsules.push(bytes);
-        Poll::Ready(Ok(bytes.len()))
+        ready!(this.socket.poll_ready(cx))?;
+        let length = bytes.len().min(MAX_WRITE);
+        this.capsules.push(&bytes[..length]);
+        Poll::Ready(Ok(length))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -329,6 +334,12 @@ impl AsyncWrite for Datagrams {
         let this = self.get_mut();
         if this.socket.outbound.get_ref().is_some() {
             ready!(this.poll_datagrams(cx))?;
+            // A flush can fall between pieces. Shutdown must account for
+            // every accepted byte before closing the queue.
+            if !this.capsules.is_whole() {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            this.socket.flushed()?;
             this.socket.close();
         }
         Poll::Ready(Ok(()))
@@ -339,21 +350,90 @@ impl AsyncWrite for Datagrams {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn datagram_shutdown_releases_the_unused_reservation() {
-        use tokio::io::AsyncWriteExt;
+    use futures_util::FutureExt as _;
+    use tokio::io::AsyncWriteExt;
 
-        let (tx, mut rx) = mpsc::channel(OUTBOUND);
+    fn datagram_writer(capacity: usize) -> (Datagrams, mpsc::Receiver<Buffer>) {
+        let (tx, rx) = mpsc::channel(capacity);
         let socket = Socket {
             inbound: mpsc::channel(INBOUND).1,
             outbound: PollSender::new(tx),
             _lifetime: oneshot::channel().0,
         };
-        let mut stream = Datagrams {
+        let stream = Datagrams {
             socket,
             unread: Buffer::new(),
             capsules: Capsules::default(),
         };
+        (stream, rx)
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_datagram_write_needs_no_spare_slot_at_shutdown() {
+        let (mut stream, mut rx) = datagram_writer(1);
+        let pair = [datagram(b"one"), datagram(b"two")].concat();
+        stream.write_all(&pair).await.unwrap();
+        // The first message fills the queue, the second is still buffered.
+        assert!(
+            stream
+                .write(&datagram(b"cancelled"))
+                .now_or_never()
+                .is_none()
+        );
+        assert_eq!(rx.try_recv().unwrap(), &b"one"[..]);
+        stream
+            .shutdown()
+            .now_or_never()
+            .expect("room for the last message is enough")
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap(), &b"two"[..]);
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
+    }
+
+    #[tokio::test]
+    async fn a_partial_datagram_cannot_finish_until_its_tail_arrives() {
+        let frame = datagram(b"last");
+        for end in 1..frame.len() {
+            let (mut stream, mut rx) = datagram_writer(2);
+            stream.write_all(&frame[..end]).await.unwrap();
+            stream.flush().await.unwrap();
+            let error = stream.shutdown().await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+            stream.write_all(&frame[end..]).await.unwrap();
+            stream.shutdown().await.unwrap();
+            assert_eq!(rx.try_recv().unwrap(), &b"last"[..]);
+            assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_large_datagram_is_admitted_in_bounded_writes() {
+        let (mut stream, mut rx) = datagram_writer(2);
+        let payload = vec![7; MAX_DATAGRAM];
+        let frame = datagram(&payload);
+        let first = stream.write(&frame).await.unwrap();
+        assert_eq!(first, MAX_WRITE);
+        stream.write_all(&frame[first..]).await.unwrap();
+        stream.shutdown().await.unwrap();
+        assert_eq!(rx.try_recv().unwrap(), payload.as_slice());
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
+    }
+
+    #[tokio::test]
+    async fn datagram_shutdown_notices_a_receiver_lost_after_reservation() {
+        let (mut stream, rx) = datagram_writer(1);
+        stream.write_all(&datagram(b"last")).await.unwrap();
+        drop(rx);
+        assert_eq!(
+            stream.shutdown().await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[tokio::test]
+    async fn datagram_shutdown_releases_the_unused_reservation() {
+        let (mut stream, mut rx) = datagram_writer(OUTBOUND);
         stream.write_all(&datagram(b"last")).await.unwrap();
         stream.shutdown().await.unwrap();
         stream.shutdown().await.unwrap();

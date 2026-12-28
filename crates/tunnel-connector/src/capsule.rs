@@ -248,18 +248,25 @@ impl<S> CapsuleIo<S> {
 }
 
 impl<S: AsyncWrite + Unpin> CapsuleIo<S> {
+    /// A short write commits this capsule. Stop before a later error
+    /// could make the caller retry input that we already accepted.
+    fn poll_write_once(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let wrote = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.unwritten))?;
+        if wrote == 0 {
+            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+        }
+        if wrote == self.unwritten.len() {
+            // Release the capsule even if the connection now stays idle.
+            self.unwritten.clear();
+        } else {
+            self.unwritten.advance(wrote);
+        }
+        Poll::Ready(Ok(()))
+    }
+
     fn poll_unwritten(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while !self.unwritten.is_empty() {
-            let wrote = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.unwritten))?;
-            if wrote == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            if wrote == self.unwritten.len() {
-                // Release the capsule even if the connection now stays idle.
-                self.unwritten.clear();
-            } else {
-                self.unwritten.advance(wrote);
-            }
+            ready!(self.poll_write_once(cx))?;
         }
         Poll::Ready(Ok(()))
     }
@@ -317,8 +324,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CapsuleIo<S> {
         let length = bytes.len().min(MAX_WRITE);
         if length > 0 {
             this.unwritten = data(DATA, &bytes[..length]);
-            // It is this one's to send from here on.
-            if let Poll::Ready(Err(error)) = this.poll_unwritten(cx) {
+            // Keep a pending or partial capsule for the next write, flush
+            // or shutdown. A failure here accepted none of the new input.
+            if let Poll::Ready(Err(error)) = this.poll_write_once(cx) {
+                this.unwritten.clear();
                 return Poll::Ready(Err(error));
             }
         }
@@ -426,6 +435,91 @@ mod tests {
         assert!(read(&[0, 0], 100).is_err());
         assert_eq!(datagram(&[0; MAX_DATAGRAM]).len(), MAX_DATAGRAM + 6);
         assert!(read(&datagram(&[0; MAX_DATAGRAM]), 1000).is_ok());
+    }
+
+    /// Write a prefix, fail once, then take everything.
+    #[derive(Default)]
+    struct Interrupted {
+        wire: Vec<u8>,
+        fail_at: usize,
+        failed: bool,
+    }
+
+    impl AsyncWrite for Interrupted {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if !self.failed && self.wire.len() == self.fail_at {
+                self.failed = true;
+                return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+            }
+            let len = if self.failed {
+                bytes.len()
+            } else {
+                bytes.len().min(self.fail_at - self.wire.len())
+            };
+            self.wire.extend_from_slice(&bytes[..len]);
+            Poll::Ready(Ok(len))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn retrying_after_a_short_write_sends_one_capsule() {
+        let payload = b"once";
+        let expected = data(DATA, payload);
+        for fail_at in 1..expected.len() {
+            let mut stream = CapsuleIo::new(Interrupted {
+                fail_at,
+                ..Default::default()
+            });
+            // write_all retries Interrupted with the same slice. Once
+            // accepted, only the flush may have to be retried.
+            stream.write_all(payload).await.unwrap();
+            if let Err(error) = stream.flush().await {
+                assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+                stream.flush().await.unwrap();
+            }
+            assert!(stream.inner.failed);
+            assert_eq!(stream.inner.wire, expected.as_ref(), "failed at {fail_at}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_write_leaves_no_capsule_to_flush() {
+        let mut stream = CapsuleIo::new(Interrupted::default());
+        let error = stream.write(b"discard").await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        stream.write_all(b"next").await.unwrap();
+        stream.flush().await.unwrap();
+        assert_eq!(stream.inner.wire, data(DATA, b"next").as_ref());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_write_while_the_previous_capsule_drains_discards_only_the_new_bytes() {
+        use futures_util::FutureExt as _;
+
+        let (writer, mut reader) = tokio::io::duplex(1);
+        let mut stream = CapsuleIo::new(writer);
+        stream.write_all(b"a").await.unwrap();
+        assert!(stream.write(b"cancelled").now_or_never().is_none());
+        let mut wire = Vec::new();
+        let finish = async {
+            stream.write_all(b"b").await.unwrap();
+            stream.shutdown().await.unwrap();
+        };
+        let ((), read) = tokio::join!(finish, reader.read_to_end(&mut wire));
+        read.unwrap();
+        assert_eq!(wire, [8, 1, b'a', 8, 1, b'b', 9, 0]);
     }
 
     #[tokio::test]

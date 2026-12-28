@@ -180,7 +180,7 @@ enum Share {
     ProofsWaitingOf(Network),
     /// A connector's socket for as long as it lasts.
     Connectors,
-    /// The same of one network, which is only counted.
+    /// Sockets of one network admitted to proof. Only counted.
     ConnectorsOf(Network),
     /// As `Streams`, for those that wait.
     Waiting,
@@ -795,7 +795,11 @@ impl Shares {
             if place.is_some() {
                 return;
             }
-            leaves = state.in_the_way(&wanted);
+            // Only a stream can take another exchange's place. Connections
+            // and proofs have their own lines and no use for that scan.
+            if turn.is_none() {
+                leaves = state.in_the_way(&wanted);
+            }
             // There are never more of these than there are places.
             let shares = if leaves.is_some() {
                 Some(Vec::new())
@@ -898,13 +902,19 @@ impl Shares {
             all: vec![Share::ProofsWaitingOf(network)],
         };
         let proof = Wanted::one(Share::Sockets(known.then_some(network)));
-        Some(DeviceSocket {
-            place: self.take(&Wanted {
-                either: vec![Share::Connectors],
-                all: vec![Share::ConnectorsOf(network)],
-            })?,
-            unproven: self.soon(proof, room, TURN).await?,
-        })
+        // Reserve the global slot while waiting. A refusal, timeout or
+        // cancellation before we collect the proof slot adds no capacity.
+        let mut place = self.take(&Wanted::one(Share::Connectors))?;
+        let unproven = self.soon(proof, room, TURN).await?;
+
+        // Count the socket for its network and grant its extra connection
+        // in one step so a newcomer cannot get ahead of the line.
+        let socket = Share::ConnectorsOf(network);
+        place.shares.push(socket.clone());
+        self.counts.free(&[Share::Connections(network)], |state| {
+            state.add(&[socket]);
+        });
+        Some(DeviceSocket { place, unproven })
     }
 }
 
@@ -1661,6 +1671,111 @@ mod tests {
         assert_eq!(open.len(), SOCKETS_PER_CONNECTOR + LEAST_TO_SPARE);
         open.pop();
         assert!(device_socket(&shares, "203.0.113.3").is_some());
+    }
+
+    fn full_connections(shares: &Shares, client: IpAddr) -> Vec<Held> {
+        use futures_util::FutureExt as _;
+
+        (0..CONNECTIONS_PER_CLIENT)
+            .map(|_| shares.connection(client).now_or_never().unwrap().unwrap())
+            .collect()
+    }
+
+    fn full_proofs(shares: &Shares) -> Vec<DeviceSocket> {
+        (0..LEAST_PROOFS / 4)
+            .map(|_| device_socket(shares, "192.0.2.1").unwrap())
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_connector_cannot_grant_an_extra_connection() {
+        use futures_util::FutureExt as _;
+
+        let shares = Shares::new(1_024, DEFAULT_STREAMS);
+        let _proofs = full_proofs(&shares);
+        let mut waiting = Vec::new();
+        for network in ["192.0.2.1", "198.51.100.1"] {
+            for _ in 0..PROOFS_WAITING_PER_NETWORK {
+                let mut proof = Box::pin(shares.device_socket(ip(network)));
+                assert!(proof.as_mut().now_or_never().is_none());
+                waiting.push(proof);
+            }
+        }
+        assert_eq!(waiting.len(), PROOFS_WAITING);
+
+        let client = ip("203.0.113.3");
+        let mut full = full_connections(&shares, client);
+        let mut next = std::pin::pin!(shares.connection(client));
+        assert!(next.as_mut().now_or_never().is_none());
+        assert!(
+            shares
+                .device_socket(client)
+                .now_or_never()
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            next.as_mut().now_or_never().is_none(),
+            "a refusal added capacity"
+        );
+
+        drop(full.pop());
+        assert!(next.as_mut().now_or_never().unwrap().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_connector_before_it_collects_its_proof_adds_no_capacity() {
+        use futures_util::FutureExt as _;
+
+        let shares = Shares::new(1_024, DEFAULT_STREAMS);
+        let mut proofs = full_proofs(&shares);
+        let client = ip("203.0.113.3");
+        let _full = full_connections(&shares, client);
+        let mut next = std::pin::pin!(shares.connection(client));
+        assert!(next.as_mut().now_or_never().is_none());
+
+        // Leave first while in line, then after a proof was handed over
+        // but before the connector got to run again.
+        for granted in [false, true] {
+            let mut proof = Box::pin(shares.device_socket(client));
+            assert!(proof.as_mut().now_or_never().is_none());
+            if granted {
+                drop(proofs.pop());
+            }
+            drop(proof);
+            assert!(next.as_mut().now_or_never().is_none());
+        }
+        let socket = shares
+            .device_socket(client)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        let granted = next.as_mut().now_or_never().unwrap().unwrap();
+        drop((socket, granted));
+        assert!(shares.connection(client).now_or_never().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connector_wakes_the_first_waiting_connection_without_a_drop() {
+        use futures_util::FutureExt as _;
+
+        let shares = Shares::new(100, DEFAULT_STREAMS);
+        let client = ip("203.0.113.3");
+        let _full = full_connections(&shares, client);
+        let mut first = Box::pin(shares.connection(client));
+        let mut second = std::pin::pin!(shares.connection(client));
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(second.as_mut().now_or_never().is_none());
+
+        let _socket = shares.device_socket(client).await.unwrap();
+        assert!(
+            shares.connection(client).now_or_never().is_none(),
+            "no queue jumping"
+        );
+        assert!(second.as_mut().now_or_never().is_none());
+        // Cancel the first waiter after the grant, before it polled again.
+        drop(first);
+        assert!(second.as_mut().now_or_never().unwrap().is_some());
     }
 
     /// A stranger's address has a fixed number of connections.  That of a
