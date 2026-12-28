@@ -1527,6 +1527,70 @@ impl PendingOutput {
     }
 }
 
+/// A fragmented response still occupies just one FIFO slot. Only the
+/// head can be sequenced. The rest is stored in reverse chunk order so
+/// that advancing the head transfers ownership without moving a suffix.
+#[derive(Debug)]
+struct DeferredOutput {
+    head: PendingOutput,
+    remaining: Vec<Vec<u8>>,
+}
+
+impl std::ops::Deref for DeferredOutput {
+    type Target = PendingOutput;
+
+    fn deref(&self) -> &Self::Target {
+        &self.head
+    }
+}
+
+impl DeferredOutput {
+    /// Called only once the prefix has been sequenced. A single-byte
+    /// credit grant must not turn a large record into one Vec per byte.
+    fn advance(&mut self, prefix: usize) -> bool {
+        if prefix < self.head.payload.len() {
+            // With tiny successive windows, divide the remaining
+            // head geometrically. Keep a floor for allocation metadata
+            // and a ceiling for the first split of a large record.
+            let chunk = prefix.max(
+                (self.head.payload.len() / 2)
+                    .clamp(tunnel_protocol::HEADER_LEN, M2_SMALL_PAYLOAD_BYTES),
+            );
+            self.remaining.extend(
+                self.head.payload[prefix..]
+                    .chunks(chunk)
+                    .rev()
+                    .map(<[u8]>::to_vec),
+            );
+        }
+        let Some(next) = self.remaining.pop() else {
+            return false;
+        };
+        self.head.payload = next;
+        true
+    }
+}
+
+#[derive(Debug, Default)]
+struct PendingOutputs(VecDeque<DeferredOutput>);
+
+impl std::ops::Deref for PendingOutputs {
+    type Target = VecDeque<DeferredOutput>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl PendingOutputs {
+    fn push_back(&mut self, head: PendingOutput) {
+        self.0.push_back(DeferredOutput {
+            head,
+            remaining: Vec::new(),
+        });
+    }
+}
+
 /// The first response pair prepared for a deferred OPEN.  The IDs and grant
 /// deadline are retained so a retry cannot refresh an authorization window or
 /// nonce while waiting for bounded writer capacity.
@@ -2297,10 +2361,7 @@ impl PendingCarrierControl {
     }
 }
 
-fn has_pending_output_for_stream(
-    pending_outputs: &VecDeque<PendingOutput>,
-    stream_id: u64,
-) -> bool {
+fn has_pending_output_for_stream(pending_outputs: &PendingOutputs, stream_id: u64) -> bool {
     pending_outputs
         .iter()
         .any(|output| output.stream_id == stream_id)
@@ -2443,16 +2504,19 @@ impl M2Stream {
     /// Count only the extra bytes that completing this input would
     /// introduce. Inspect length prefixes across the reassembly boundary
     /// without consuming bytes or allocating responses while blocked.
-    /// Malformed records must reach the parser's stream-local RESET.
-    fn echo_growth(&self, payload: &[u8]) -> usize {
+    /// Return the full growth and the longest input prefix whose
+    /// expansion fits one progress turn. Still validate the entire batch:
+    /// malformed records must reach the parser's stream-local RESET.
+    fn echo_growth(&self, payload: &[u8], progress_limit: usize) -> (usize, usize) {
         let width = self.canary_len();
         if width == 0 || !self.is_streaming() {
-            return width;
+            return (width, payload.len());
         }
         let prefix = &self.record_buffer;
         let length = prefix.len() + payload.len();
         let mut cursor = 0;
         let mut growth = 0;
+        let mut progress_end = 0;
         while cursor + M2_RECORD_HEADER_BYTES <= length {
             let header = std::array::from_fn(|i| {
                 let index = cursor + i;
@@ -2464,7 +2528,7 @@ impl M2Stream {
             });
             let body = u32::from_be_bytes(header) as usize;
             if body > M2_MAX_RECORD_BYTES {
-                return 0;
+                return (0, payload.len());
             }
             cursor += M2_RECORD_HEADER_BYTES + body;
             if cursor > length {
@@ -2472,10 +2536,20 @@ impl M2Stream {
             }
             growth += width;
             if cursor + growth > M2_MAX_RESPONSE_BATCH_BYTES {
-                return 0;
+                return (0, payload.len());
+            }
+            if growth <= progress_limit {
+                progress_end = cursor - prefix.len();
             }
         }
-        growth
+        (
+            growth,
+            if growth <= progress_limit {
+                payload.len()
+            } else {
+                progress_end
+            },
+        )
     }
 
     /// One input frame can complete several records, or finish a record
@@ -2692,7 +2766,7 @@ struct M2Actor {
     /// The history a test has collected from `published_statuses` so far.
     #[cfg(test)]
     published_history: Vec<ConnectionStatus>,
-    pending_outputs: VecDeque<PendingOutput>,
+    pending_outputs: PendingOutputs,
     pending_output_bytes: usize,
     // A frame can complete multiple records. Keep all unframed responses
     // charged while the first one tries to take a second, encoded copy.
@@ -3035,7 +3109,7 @@ async fn run_m2_session(
         published_statuses: mpsc::unbounded_channel(),
         #[cfg(test)]
         published_history: Vec::new(),
-        pending_outputs: VecDeque::new(),
+        pending_outputs: PendingOutputs::default(),
         pending_output_bytes: 0,
         unframed_echo_bytes: 0,
         pending_echo_growth: None,
@@ -3887,17 +3961,46 @@ impl M2Actor {
         .is_ok()
     }
 
-    /// While peer DATA is outstanding, a second replay copy must not
-    /// occupy the space the first one left for incoming payloads. Once
-    /// that debt clears the ordinary writer limit applies again.
-    fn writer_would_block_peer_replay(&self, key: &CarrierKey, bytes: usize, bulk: bool) -> bool {
+    /// Only count payloads we still have to store. The receive byte
+    /// cursor includes gaps, and an abandoned exchange still validates
+    /// replay but retains no DATA. Recomputing from the immutable roster
+    /// also follows ACKs, discards and replacement attempts without a
+    /// second mutable debt counter. Ordinary traffic has no roster walk.
+    fn missing_peer_replay_bytes(&self) -> usize {
         let Some(recovery) = &self.recovery else {
-            return false;
+            return 0;
         };
-        if self
-            .candidate
-            .as_ref()
-            .is_none_or(|candidate| candidate.key != *key)
+        let input = Direction::RelayToConnector;
+        let mut missing = 0usize;
+        for (id, peer) in &recovery.remote_snapshots[direction_index(input)] {
+            let Some(stream) = self.streams.get(id) else {
+                continue;
+            };
+            let receive = stream.sequence.direction(input);
+            if !receive.discarding_data() {
+                let bytes = peer.sent_bytes.saturating_sub(receive.received_bytes());
+                missing = missing.saturating_add(usize::try_from(bytes).unwrap_or(usize::MAX));
+            }
+        }
+        missing
+    }
+
+    /// New permanent growth (including adapter parking or canary
+    /// expansion) must leave room for both sides of a pending replay.
+    /// Incoming replay itself consumes the reservation in inbound_frame_fits.
+    fn fresh_bulk_reserve(&self) -> usize {
+        self.bulk_headroom()
+            .saturating_add(self.missing_peer_replay_bytes())
+    }
+
+    /// An encoded replay copy can use the writer reserve. Beyond it,
+    /// leave the missing peer payloads and feedback space untouched.
+    fn writer_would_block_peer_replay(&self, key: &CarrierKey, bytes: usize, bulk: bool) -> bool {
+        if self.recovery.is_none()
+            || self
+                .candidate
+                .as_ref()
+                .is_none_or(|candidate| candidate.key != *key)
         {
             return false;
         }
@@ -3907,34 +4010,14 @@ impl M2Actor {
             .current()
             .saturating_add(bytes)
             .saturating_add(feedback);
-        if writer <= self.bulk_headroom() {
-            return false;
-        }
-        // Charge only the missing payload from the immutable snapshots.
-        // Received bytes already include gaps. Abandoned exchanges need
-        // sequence evidence but will never store another DATA payload.
-        let mut room = self
-            .config
-            .limits
-            .max_queue_bytes
-            .saturating_sub(self.retained_without_writer())
-            .saturating_sub(writer);
-        let input = Direction::RelayToConnector;
-        for (id, peer) in &recovery.remote_snapshots[direction_index(input)] {
-            let Some(stream) = self.streams.get(id) else {
-                continue;
-            };
-            let receive = stream.sequence.direction(input);
-            if !receive.discarding_data() {
-                let missing = peer.sent_bytes.saturating_sub(receive.received_bytes());
-                let missing = usize::try_from(missing).unwrap_or(usize::MAX);
-                let Some(left) = room.checked_sub(missing) else {
-                    return true;
-                };
-                room = left;
-            }
-        }
-        false
+        writer > self.bulk_headroom()
+            && self.missing_peer_replay_bytes()
+                > self
+                    .config
+                    .limits
+                    .max_queue_bytes
+                    .saturating_sub(self.retained_without_writer())
+                    .saturating_sub(writer)
     }
 
     fn ensure_retained_capacity_with_reserve(
@@ -3945,7 +4028,7 @@ impl M2Actor {
         self.ensure_retained_capacity_leaving(
             additional,
             if preserve_critical_bytes {
-                self.bulk_headroom()
+                self.fresh_bulk_reserve()
             } else {
                 0
             },
@@ -3971,6 +4054,10 @@ impl M2Actor {
                 M2_FEEDBACK_BYTES
             };
             self.ensure_retained_capacity_leaving(charge, feedback)
+        } else if replay {
+            // A copy is transient. The candidate writer checks its actual
+            // occupancy against missing peer DATA at reservation time.
+            self.ensure_retained_capacity_leaving(charge, self.bulk_headroom())
         } else {
             self.ensure_bulk_retained_capacity(charge)
         }
@@ -7352,6 +7439,27 @@ impl M2Actor {
         Ok(())
     }
 
+    /// At the bulk ceiling, waiting for an ACK cannot create room if
+    /// we have not sequenced anything. On an active writer with no
+    /// runnable output, use space reserved for the first encoded copy.
+    /// A sibling waiting for peer credit cannot generate a freeing ACK.
+    /// Bound the expansion to half of that space. The first prefix is
+    /// shortened by the actual growth, leaving the feedback reserve intact.
+    /// Never convert missing peer replay or a frozen writer into new debt.
+    fn can_start_echo_progress(&self) -> bool {
+        !self.admission.writes_frozen()
+            && self.recovery.is_none()
+            && !self.active.tx.is_closed()
+            && self.streams.totals().replay_bytes == 0
+            && self.next_pending_output().is_none()
+            && self.retained_without_writer()
+                <= self
+                    .config
+                    .limits
+                    .max_queue_bytes
+                    .saturating_sub(critical_reserved_bytes(self.config.limits.max_queue_bytes))
+    }
+
     /// Transfer just the current input. A full FIFO or a canary that
     /// cannot yet fit leaves both input and reassembly charged in place.
     /// A FIN can still use its reserved slot after all preceding DATA.
@@ -7360,24 +7468,44 @@ impl M2Actor {
             && stream.auth.confirmed()
             && let Some(item) = stream.pending.front()
         {
+            let mut take = None;
             if stream.is_echo()
                 && let BufferedInput::Data(payload) = item
             {
                 if self.pending_outputs.len() >= self.config.limits.max_queue_frames.max(1) {
                     break;
                 }
-                let growth = stream.echo_growth(payload);
+                let progress_limit =
+                    critical_reserved_bytes(self.config.limits.max_queue_bytes) / 2;
+                let (growth, prefix) = stream.echo_growth(payload, progress_limit);
                 if growth > 0 && self.ensure_bulk_retained_capacity(growth).is_err() {
-                    self.pending_echo_growth = Some(
-                        self.pending_echo_growth
-                            .map_or(growth, |old| old.min(growth)),
-                    );
-                    break;
+                    if self.can_start_echo_progress()
+                        && self.data_budget.current() == 0
+                        && stream.echo_data_room() > 0
+                    {
+                        // The minimum progress limit covers even a maximum
+                        // canary. Split only between complete records.
+                        debug_assert!(growth <= progress_limit || prefix > 0);
+                        take = Some(prefix);
+                    } else {
+                        self.pending_echo_growth = Some(
+                            self.pending_echo_growth
+                                .map_or(growth, |old| old.min(growth)),
+                        );
+                        break;
+                    }
                 }
             }
             let stream = self.streams.get_mut(&stream_id).expect("buffered stream");
             match stream.pending.pop_front().expect("checked buffered input") {
-                BufferedInput::Data(payload) => {
+                BufferedInput::Data(mut payload) => {
+                    if let Some(prefix) = take
+                        && prefix < payload.len()
+                    {
+                        stream
+                            .pending
+                            .push_front(BufferedInput::Data(payload.split_off(prefix)));
+                    }
                     stream.pending_bytes -= payload.len();
                     self.dispatch_payload(stream_id, payload).await?;
                 }
@@ -7400,10 +7528,28 @@ impl M2Actor {
         self.config
             .limits
             .max_queue_bytes
-            .checked_sub(self.bulk_headroom())
+            .checked_sub(self.fresh_bulk_reserve())
             .and_then(|bulk| bulk.checked_sub(self.retained_without_writer()))
             .and_then(|room| room.checked_sub(growth))
-            .map_or(WriterWait::Idle, |room| WriterWait::Bytes(room + 1))
+            .map_or_else(
+                || {
+                    // Even a release between the preflight and this wait must
+                    // wake the actor. With no DATA credit, wait for peer input.
+                    if self.can_start_echo_progress()
+                        && self.streams.values().any(|stream| {
+                            stream.auth.confirmed()
+                                && stream.is_echo()
+                                && !stream.pending.is_empty()
+                                && stream.echo_data_room() > 0
+                        })
+                    {
+                        WriterWait::Bytes(1)
+                    } else {
+                        WriterWait::Idle
+                    }
+                },
+                |room| WriterWait::Bytes(room + 1),
+            )
     }
 
     /// Retry on a FIFO slot release or when a writer release, an ACK or
@@ -7411,9 +7557,10 @@ impl M2Actor {
     async fn retry_buffered_echo_inputs(&mut self, released_slot: bool) -> Result<(), ClientError> {
         let limit = self.config.limits.max_queue_frames.max(1);
         let slot_opened = released_slot && self.pending_outputs.len() + 1 == limit;
-        let growth_ready = self
-            .pending_echo_growth
-            .is_some_and(|growth| self.ensure_bulk_retained_capacity(growth).is_ok());
+        let growth_ready = self.pending_echo_growth.is_some_and(|growth| {
+            self.ensure_bulk_retained_capacity(growth).is_ok()
+                || (self.data_budget.current() == 0 && self.can_start_echo_progress())
+        });
         if self.pending_outputs.len() >= limit || (!slot_opened && !growth_ready) {
             return Ok(());
         }
@@ -9885,8 +10032,7 @@ impl M2Actor {
             let mut output = Vec::with_capacity(canary.len().saturating_add(payload.len()));
             output.extend_from_slice(canary.as_bytes());
             output.extend_from_slice(&payload);
-            self.emit_echo_responses(stream_id, [output], !canary.is_empty())
-                .await
+            self.emit_echo_responses(stream_id, [output]).await
         }
     }
 
@@ -9912,9 +10058,8 @@ impl M2Actor {
                 &canary,
                 &payload,
             )
-            .map(|responses| (responses, canary.len()))
         };
-        let Ok((responses, canary_len)) = responses else {
+        let Ok(responses) = responses else {
             if let Some(stream) = self.streams.get_mut(&stream_id) {
                 stream.record_buffer.clear();
                 stream.record_expected = None;
@@ -9929,8 +10074,7 @@ impl M2Actor {
                 })
                 .await;
         };
-        self.emit_echo_responses(stream_id, responses, canary_len != 0)
-            .await
+        self.emit_echo_responses(stream_id, responses).await
     }
 
     /// End a stream's authorization because this connector is about to
@@ -10023,18 +10167,18 @@ impl M2Actor {
 
     /// Transfer an echo batch from admitted input to the writer or FIFO.
     /// The input includes any prefix previously held in record reassembly.
-    /// A canary expands the batch and therefore needs fresh bulk capacity.
+    /// Canary growth was preflighted before moving any input. The
+    /// transfer itself must still fit the hard aggregate ceiling.
     async fn emit_echo_responses(
         &mut self,
         stream_id: u64,
         responses: impl AsRef<[Vec<u8>]> + IntoIterator<Item = Vec<u8>>,
-        expanded: bool,
     ) -> Result<(), ClientError> {
         let bytes = responses.as_ref().iter().map(Vec::len).sum::<usize>();
         if bytes == 0 {
             return Ok(());
         }
-        self.ensure_retained_capacity_with_reserve(bytes, expanded)?;
+        self.ensure_retained_capacity_with_reserve(bytes, false)?;
         if responses
             .as_ref()
             .iter()
@@ -10284,14 +10428,19 @@ impl M2Actor {
     }
 
     fn emit_output_now(&mut self, output: &mut PendingOutput) -> Result<(), ClientError> {
-        self.emit_output(output, false)
+        self.emit_output(output, None)
     }
 
     fn emit_output(
         &mut self,
         output: &mut PendingOutput,
-        deferred: bool,
+        deferred_prefix: Option<usize>,
     ) -> Result<(), ClientError> {
+        let payload_len = match output.kind {
+            FrameKind::Data => deferred_prefix.unwrap_or(output.payload.len()),
+            FrameKind::Reset => size_of::<u16>(),
+            FrameKind::Ack | FrameKind::WindowUpdate | FrameKind::Fin => 0,
+        };
         let critical = matches!(
             output.kind,
             FrameKind::Ack | FrameKind::WindowUpdate | FrameKind::Fin | FrameKind::Reset
@@ -10323,7 +10472,7 @@ impl M2Actor {
             }
             if output.kind == FrameKind::Data
                 && !stream.is_http()
-                && output.payload.len() > stream.echo_data_room()
+                && payload_len > stream.echo_data_room()
             {
                 // Refuse before transferring the payload into replay.
                 return Err(ClientError::QueueLimit);
@@ -10346,18 +10495,41 @@ impl M2Actor {
                 .recv_contiguous();
             (sequence, ack)
         };
-        // All sequence checks have passed. Transfer DATA into the
-        // frame so replay owns the original allocation; encode and admission
-        // errors below put it back before returning to the caller, which may
-        // retain the output for a later retry.
-        let mut frame = match output.kind {
+        // Reserve the exact prefix before constructing or copying it.
+        // A refusal leaves the pending allocation and sequence untouched.
+        if payload_len > M2_SMALL_PAYLOAD_BYTES && self.data_budget.current() >= M2_BULK_QUEUE_BYTES
+        {
+            return Err(ClientError::QueueLimit);
+        }
+        let bytes_len = payload_len.saturating_add(tunnel_protocol::HEADER_LEN);
+        let charge = payload_len.saturating_add(bytes_len);
+        if output.kind == FrameKind::Reset {
+            self.ensure_reset_replay_capacity(payload_len)?;
+        }
+        if deferred_prefix.is_some() && !critical {
+            self.ensure_retained_data_copy(charge, false)?;
+        } else {
+            self.ensure_retained_capacity_with_reserve(charge, !critical)?;
+        }
+        let (permit, budget) = self.reserve_carrier_frame(&key, bytes_len, !critical)?;
+        // Even an unexpected encoding or sequence error releases the charge.
+        let mut item = QueuedCarrierFrame {
+            bytes: Vec::new(),
+            bytes_len,
+            budget,
+        };
+        let frame = match output.kind {
             FrameKind::Data => Frame::data(
                 self.session.epoch,
                 generation,
                 output.stream_id,
                 sequence,
                 ack,
-                std::mem::take(&mut output.payload),
+                if payload_len == output.payload.len() {
+                    std::mem::take(&mut output.payload)
+                } else {
+                    output.payload[..payload_len].to_vec()
+                },
             ),
             FrameKind::Fin => Frame::fin(
                 self.session.epoch,
@@ -10379,61 +10551,19 @@ impl M2Actor {
                 Frame::window_update(self.session.epoch, generation, output.stream_id, 0)
             }
         };
-        let admitted = (|| {
-            if frame.payload.len() > M2_SMALL_PAYLOAD_BYTES
-                && self.data_budget.current() >= M2_BULK_QUEUE_BYTES
-            {
-                return Err(ClientError::QueueLimit);
-            }
-            // Replay keeps the original payload while the carrier owns an
-            // encoded copy. Testing the two lengths independently can spend
-            // the same remaining space twice and starve the next request.
-            let charge = frame
-                .payload
-                .len()
-                .saturating_mul(2)
-                .saturating_add(tunnel_protocol::HEADER_LEN);
-            if frame.kind == FrameKind::Reset {
-                self.ensure_reset_replay_capacity(frame.payload.len())?;
-            }
-            if deferred && !critical {
-                self.ensure_retained_data_copy(charge, false)?;
-            } else {
-                self.ensure_retained_capacity_with_reserve(charge, !critical)?;
-            }
-            let encoded = frame
-                .encode()
-                .map_err(|error| ClientError::Protocol(error.to_string()))?;
-            debug_assert_eq!(charge, frame.payload.len() + encoded.len());
-            let (permit, budget) = self.reserve_carrier_frame(&key, encoded.len(), !critical)?;
-            Ok((encoded, permit, budget))
-        })();
-        let (encoded, permit, budget) = match admitted {
-            Ok(parts) => parts,
-            Err(error) => {
-                if output.kind == FrameKind::Data {
-                    output.payload = std::mem::take(&mut frame.payload);
-                }
-                return Err(error);
-            }
-        };
+        item.bytes = frame
+            .encode()
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        debug_assert_eq!(bytes_len, item.bytes.len());
         {
-            let Some(stream) = self.streams.get_mut(&output.stream_id) else {
-                if output.kind == FrameKind::Data {
-                    output.payload = std::mem::take(&mut frame.payload);
-                }
-                budget.release(encoded.len());
-                drop(permit);
-                return Ok(());
-            };
-            if let Err(error) = stream
+            let stream = self
+                .streams
+                .get_mut(&output.stream_id)
+                .expect("validated output stream");
+            stream
                 .sequence
                 .send_owned_frame(Direction::ConnectorToRelay, frame)
-            {
-                budget.release(encoded.len());
-                drop(permit);
-                return Err(ClientError::Protocol(error.to_string()));
-            }
+                .map_err(|error| ClientError::Protocol(error.to_string()))?;
             // `output_blocked` and the queued-RESET check above admitted
             // this terminal from the same state, so the transition is legal.
             let sequenced = match output.kind {
@@ -10443,12 +10573,7 @@ impl M2Actor {
             };
             debug_assert!(sequenced.is_ok(), "{sequenced:?}");
         }
-        let encoded_len = encoded.len();
-        permit.send(CarrierCommand::Frame(QueuedCarrierFrame {
-            bytes: encoded,
-            bytes_len: encoded_len,
-            budget,
-        }));
+        permit.send(CarrierCommand::Frame(item));
         self.settle_carried_ack(output.stream_id, ack);
         self.publish_frame_status(output.stream_id, output.kind);
         Ok(())
@@ -12437,6 +12562,7 @@ impl M2Actor {
     ) -> Result<Option<u64>, ClientError> {
         let mut output = self
             .pending_outputs
+            .0
             .remove(index)
             .expect("selected pending output");
         // At the minimum queue size a fully charged input FIFO can
@@ -12447,7 +12573,6 @@ impl M2Actor {
         let limit = self.config.limits.max_queue_bytes;
         let overhead = tunnel_protocol::HEADER_LEN + M2_FEEDBACK_BYTES;
         if output.kind == FrameKind::Data
-            && prefix + overhead > critical_reserved_bytes(limit)
             && self.data_budget.current() == 0
             && self.streams.totals().replay_bytes == 0
         {
@@ -12458,24 +12583,25 @@ impl M2Actor {
                 prefix = prefix.min(room);
             }
         }
-        let suffix = (prefix < len).then(|| output.payload.split_off(prefix));
-        let bytes = output.payload.len();
-        self.pending_output_bytes = self.pending_output_bytes.saturating_sub(bytes);
-        match self.emit_output(&mut output, true) {
+        self.pending_output_bytes -= prefix;
+        match self.emit_output(&mut output.head, Some(prefix)) {
             Ok(()) => {
                 let id = output.stream_id;
-                if let Some(suffix) = suffix {
-                    output.payload = suffix;
-                    self.pending_outputs.insert(index, output);
+                // A RESET can overtake a credit-blocked response. Its
+                // unsequenced tail, like the head, is now obsolete.
+                if output.kind == FrameKind::Data
+                    && self.streams.get(&id).is_none_or(|stream| stream.terminal())
+                {
+                    self.pending_output_bytes -=
+                        len - prefix + output.remaining.iter().map(Vec::len).sum::<usize>();
+                } else if output.advance(prefix) {
+                    self.pending_outputs.0.insert(index, output);
                 }
                 Ok(Some(id))
             }
             Err(ClientError::QueueLimit) => {
-                if let Some(suffix) = suffix {
-                    output.payload.extend(suffix);
-                }
-                self.pending_output_bytes = self.pending_output_bytes.saturating_add(bytes);
-                self.pending_outputs.insert(index, output);
+                self.pending_output_bytes += prefix;
+                self.pending_outputs.0.insert(index, output);
                 Ok(None)
             }
             Err(error) => Err(error),
@@ -13473,7 +13599,7 @@ mod tests {
             #[cfg(test)]
             published_statuses: mpsc::unbounded_channel(),
             published_history: Vec::new(),
-            pending_outputs: VecDeque::new(),
+            pending_outputs: PendingOutputs::default(),
             pending_output_bytes: 0,
             unframed_echo_bytes: 0,
             pending_echo_growth: None,
@@ -15969,12 +16095,13 @@ mod tests {
 
     #[test]
     fn retained_same_stream_outputs_cannot_be_overtaken_by_terminal_frame() {
-        let mut pending = VecDeque::from([PendingOutput {
+        let mut pending = PendingOutputs::default();
+        pending.push_back(PendingOutput {
             stream_id: 7,
             kind: FrameKind::Data,
             payload: vec![1],
             reset_reason: None,
-        }]);
+        });
         assert!(has_pending_output_for_stream(&pending, 7));
         assert!(!has_pending_output_for_stream(&pending, 8));
 

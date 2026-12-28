@@ -582,7 +582,7 @@ async fn replay_abandoned_fs_request(f: &mut RecoveryFixture, peer: &StreamState
     assert!(f.control.is_empty(), "no second unknown outcome");
 }
 
-async fn refuse_frozen_fs_write(f: &mut RecoveryFixture) {
+async fn refuse_frozen_adapter_write(f: &mut RecoveryFixture) {
     assert!(f.actor.admission.writes_frozen());
     let before = f.actor.aggregate_retained_bytes();
     let (reply, mut result) = oneshot::channel();
@@ -594,7 +594,7 @@ async fn refuse_frozen_fs_write(f: &mut RecoveryFixture) {
             reply,
         })
         .await
-        .expect("only the filesystem exchange ends");
+        .expect("only the refused exchange ends");
     assert_eq!(result.try_recv(), Ok(false));
     let stream = &f.actor.streams[&3];
     assert!(stream.auth.invalidated());
@@ -603,7 +603,7 @@ async fn refuse_frozen_fs_write(f: &mut RecoveryFixture) {
     assert_eq!(f.actor.aggregate_retained_bytes(), before);
     let messages = drain_control_messages(&mut f.control);
     let [ControlMessage::ResultStatus(status)] = messages.as_slice() else {
-        panic!("one status for the refused 9P write")
+        panic!("one status for the refused adapter write")
     };
     assert_eq!(status.stream_id, 3);
     assert_eq!(status.outcome, "outcome_unknown");
@@ -902,6 +902,177 @@ async fn simultaneous_candidate_replay_fits_both_orders_and_drains_after_ready()
     }
 }
 
+/// The writer cannot run yet. A canary and a late adapter response
+/// each appear to fit if the ledger ignores the second peer replay.
+#[tokio::test]
+async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
+    for operation in [
+        None,
+        Some(HTTP_FORWARD_OPERATION),
+        Some(FS_STREAM_OPERATION),
+    ] {
+        let (mut actor, old, mut active, control) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        actor.config.limits.max_queue_bytes = MIN_QUEUE;
+        actor.config.limits.grant_timeout_ms = 5_000;
+        actor.config.validate().unwrap();
+        actor.data_budget = Arc::new(QueueBudget::new(MIN_QUEUE));
+        let ids: &[u64] = if operation.is_some() {
+            &[1, 2, 3, 4]
+        } else {
+            &[1, 2, 3]
+        };
+        let last = *ids.last().unwrap();
+        let input = Direction::RelayToConnector;
+        let output = Direction::ConnectorToRelay;
+        let mut peers = Vec::new();
+        for &id in ids {
+            let mut stream = super::output_progress::confirmed_stream(id);
+            stream.sequence = StreamState::new(id, MIN_QUEUE as u64).unwrap();
+            if id == 2 {
+                stream.export.device_canary = Some("!".into());
+            }
+            if id == 3
+                && let Some(adapter) = operation
+            {
+                stream.operation = adapter.to_owned();
+                stream.http = Some(DeviceHttpState::new(
+                    tunnel_http_bridge::reset_signal_pair().0,
+                    MIN_QUEUE as u64,
+                    tunnel_http_bridge::PauseController::new(false),
+                    None,
+                ));
+            }
+            actor.streams.insert(id, stream);
+            peers.push(StreamState::new(id, MIN_QUEUE as u64).unwrap());
+        }
+        let outbound = record(&vec![1; MAX_PAYLOAD_LEN - M2_RECORD_HEADER_BYTES]);
+        actor
+            .emit_or_defer(PendingOutput {
+                stream_id: 1,
+                kind: FrameKind::Data,
+                payload: outbound.clone(),
+                reset_reason: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(super::output_progress::drain_frames(&mut active).len(), 1);
+        let body = vec![2; MAX_PAYLOAD_LEN - M2_RECORD_HEADER_BYTES];
+        let mut first = Frame::data(1, old.generation, 2, 1, 0, record(&body));
+        let mut second = Frame::data(
+            1,
+            old.generation,
+            last,
+            1,
+            0,
+            record(&vec![3; 65_208 - M2_RECORD_HEADER_BYTES]),
+        );
+        peers[1].send_frame(input, &first).unwrap();
+        peers[last as usize - 1].send_frame(input, &second).unwrap();
+        drop(active);
+        actor.mark_carrier_closed(&old, true, true).await.unwrap();
+        let mut f = after_loss(actor, old, control, ids).await;
+        let (candidate, mut writer) = c274_carrier(&f.successor);
+        let tx = candidate.tx.clone();
+        let held = tx.try_reserve_many(tx.max_capacity()).unwrap();
+        f.actor.candidate = Some(candidate);
+        let replies = f.exchange(ResumeStage::Snapshot, &peers, &[]).await;
+        let generation = f.successor.generation;
+        first.generation = generation;
+        second.generation = generation;
+        assert_eq!(pending(&f.actor), Some((1, 1)));
+        assert_eq!(f.actor.missing_peer_replay_bytes(), 130_744);
+        // An identical repeat must not spend the reservation twice.
+        for _ in 0..2 {
+            f.actor
+                .handle_frame(f.successor.clone(), first.clone())
+                .await
+                .unwrap();
+            assert_eq!(f.actor.retained_without_writer(), 131_072);
+            assert_eq!(f.actor.missing_peer_replay_bytes(), 65_208);
+            assert_eq!(f.actor.streams[&2].pending_bytes, MAX_PAYLOAD_LEN);
+            assert_eq!(f.actor.pending_echo_growth, Some(1));
+            assert_eq!(
+                f.actor.progress_pending_outputs().await.unwrap(),
+                WriterWait::Idle
+            );
+        }
+        assert!(f.actor.ensure_bulk_retained_capacity(0).is_ok());
+        assert!(f.actor.ensure_bulk_retained_capacity(1).is_err());
+        if operation.is_some() {
+            refuse_frozen_adapter_write(&mut f).await;
+        }
+        f.actor
+            .handle_frame(f.successor.clone(), second.clone())
+            .await
+            .expect("reserved peer replay fits");
+        assert_eq!(f.actor.missing_peer_replay_bytes(), 0);
+        assert_eq!(f.actor.retained_without_writer(), 196_280);
+        assert_eq!(f.actor.streams[&2].pending_bytes, MAX_PAYLOAD_LEN);
+        assert!(writer.is_empty());
+        drop(held);
+        f.actor.drive_recovery_replay().unwrap();
+        assert_eq!(pending(&f.actor), None);
+        f.actor
+            .flush_pending_carrier_controls_for_key(&f.successor)
+            .unwrap();
+        assert!(f.actor.aggregate_retained_bytes() <= MIN_QUEUE);
+        let replay = super::output_progress::drain_frames(&mut writer);
+        assert_eq!(replay[0], Frame::data(1, generation, 1, 1, 0, outbound));
+        assert_eq!(replay.len(), 5);
+        for frame in &replay {
+            let peer = &mut peers[frame.stream_id as usize - 1];
+            peer.receive_frame(output, frame).unwrap();
+            if frame.kind == FrameKind::Data {
+                peer.mark_delivered(output, frame.sequence).unwrap();
+            }
+        }
+        f.actor
+            .handle_frame(f.successor.clone(), Frame::ack(1, generation, 1, 1))
+            .await
+            .unwrap();
+        let _ = f.exchange(ResumeStage::Ready, &peers, &replies).await;
+        assert!(f.actor.recovery.is_none());
+        assert_eq!(f.actor.active.key, f.successor);
+        let mut expanded = Vec::new();
+        let mut ordinary = Vec::new();
+        let mut resets = 0;
+        for _ in 0..6 {
+            assert!(f.actor.aggregate_retained_bytes() <= MIN_QUEUE);
+            for frame in super::output_progress::drain_frames(&mut writer) {
+                if matches!(frame.kind, FrameKind::WindowUpdate | FrameKind::Ack) {
+                    continue;
+                }
+                let peer = &mut peers[frame.stream_id as usize - 1];
+                peer.receive_frame(output, &frame).unwrap();
+                peer.mark_delivered(output, frame.sequence).unwrap();
+                match (frame.stream_id, frame.kind) {
+                    (2, FrameKind::Data) => expanded.extend_from_slice(&frame.payload),
+                    (id, FrameKind::Data) if id == last => {
+                        ordinary.extend_from_slice(&frame.payload)
+                    }
+                    (3, FrameKind::Reset) if operation.is_some() => resets += 1,
+                    other => panic!("unexpected successor output {other:?}"),
+                }
+                f.actor
+                    .handle_frame(
+                        f.successor.clone(),
+                        Frame::ack(1, generation, frame.stream_id, frame.sequence),
+                    )
+                    .await
+                    .unwrap();
+            }
+            f.actor.progress_pending_outputs().await.unwrap();
+        }
+        assert_eq!(expanded, record(&[b"!".as_slice(), &body].concat()));
+        assert_eq!(ordinary, second.payload);
+        assert_eq!(resets, usize::from(operation.is_some()));
+        assert!(f.control.is_empty());
+        assert!(f.actor.pending_outputs.is_empty());
+        assert_eq!(f.actor.aggregate_retained_bytes(), 0);
+    }
+}
+
 /// Replay with free writer slots but no bulk bytes. READY must activate
 /// the same candidate and its sibling's retained records must then leave
 /// in order even if the replay ACK freed only a small one.
@@ -1001,7 +1172,7 @@ async fn replay_with_full_sibling(len: usize, terminal: FrameKind, fs: Option<Fs
         None => fill_sibling(&mut f.actor, len).await,
     };
     if fs == Some(FsWrite::BeforeReplay) {
-        refuse_frozen_fs_write(&mut f).await;
+        refuse_frozen_adapter_write(&mut f).await;
     }
     let (candidate, mut writer) = c274_carrier(&f.successor);
     f.actor.candidate = Some(candidate);
@@ -1020,7 +1191,7 @@ async fn replay_with_full_sibling(len: usize, terminal: FrameKind, fs: Option<Fs
             }
             if fs == Some(FsWrite::DuringReplay) {
                 assert!(f.actor.aggregate_retained_bytes() + 1024 > MIN_QUEUE);
-                refuse_frozen_fs_write(&mut f).await;
+                refuse_frozen_adapter_write(&mut f).await;
             }
             if len == MAX_PAYLOAD_LEN {
                 // The terminal consumed one feedback slot. The remaining
