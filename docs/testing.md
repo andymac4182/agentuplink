@@ -96,6 +96,11 @@ survivor readiness. Use the graceful-departure gate below.
 
 ### Rebalancing idle exits
 
+Run the [membership regressions](../crates/tunnel-relay/src/membership_runtime.rs)
+with `cargo test --locked -p tunnel-relay --lib even_out_observes`. They cover
+a recovered catalog outage and trust expiry during a directory renewal,
+with and without an intervening admission read.
+
 Compare both rates with the same skew and enough time for the exits to age.
 These are weighted-placement controls. The weights still apply on every
 reconnect, so an exit can return to the same relay. In a separate uniform

@@ -859,7 +859,9 @@ success. Rebalancing pauses unless every other signed relay is reachable,
 every count is at most 12 seconds old, and all relays report at least 30
 continuous seconds ready. A real loss of local readiness restarts the
 30-second interval even after recovery between polls. The membership
-publisher checks the previous trust deadline and both signed route sets.
+publisher checks both signed route sets and rechecks both trust deadlines
+as it replaces the directory. A synchronous read of expired trust also
+restarts settling, even if the owner sees renewed evidence at its next sweep.
 A catalog outage restarts the interval even if the peer admissions and
 proofs survive. An ordinary renewal with usable evidence preserves it.
 During recovery the relay withholds pre-interruption counts, including

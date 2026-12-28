@@ -2141,6 +2141,25 @@ impl MembershipRuntime {
         }
     }
 
+    /// A synchronous reader can see the trust deadline while an owner is
+    /// preparing a fresh publication. The eventual notification can then
+    /// find only renewed evidence. Expiry of an individual peer admission
+    /// alone keeps the relay ready.
+    fn observed_view(
+        &self,
+        published: &PublishedState,
+        now: DateTime<Utc>,
+        monotonic_now: Instant,
+    ) -> ExpiryView {
+        let view = published.view_at(now, monotonic_now);
+        if published.readiness == MembershipReadiness::Ready
+            && view.readiness != MembershipReadiness::Ready
+        {
+            self.interrupt_settling();
+        }
+        view
+    }
+
     /// Read the published state at this instant with trust expiry applied,
     /// and tell the owning task if it still has that expiry to apply.
     ///
@@ -2154,7 +2173,7 @@ impl MembershipRuntime {
         now: DateTime<Utc>,
         monotonic_now: Instant,
     ) -> ExpiryView {
-        let view = published.view_at(now, monotonic_now);
+        let view = self.observed_view(published, now, monotonic_now);
         if view.owner_must_expire {
             self.shared.expiry_observed.notify_one();
         }
@@ -2245,7 +2264,7 @@ impl MembershipRuntime {
         let published = self.published();
         // A trust window that has passed leaves nothing routable, whether or
         // not the owning task has applied the expiry yet.
-        let view = published.view_at(now, Instant::now());
+        let view = self.observed_view(&published, now, Instant::now());
         if !matches!(view.readiness, MembershipReadiness::Ready) {
             return Vec::new();
         }
@@ -3209,26 +3228,43 @@ impl MembershipOwner {
 
     /// Publish the state as it is now.  Every command is answered after this.
     fn publish(&self) {
+        self.publish_at_boundary(|| (Utc::now(), Instant::now()));
+    }
+
+    fn publish_at_boundary(&self, clock: impl FnOnce() -> (DateTime<Utc>, Instant)) {
         // With no runtime handle left there is no reader to publish to.
-        if let Some(shared) = self.shared.upgrade() {
-            let next = Arc::new(self.state.published(self.liveness));
-            if let Some(readiness) = shared.settling.get().and_then(Weak::upgrade) {
-                // Check the old trust window before replacing it. A fresh
-                // checkpoint can otherwise hide expiry between two polls.
-                // Also catch an unready publication such as a catalog outage
-                // that does not invalidate any existing admission.
-                let now = Utc::now();
-                let monotonic_now = Instant::now();
-                let local = &shared.config.node_id;
-                let current = shared.published.borrow();
-                if !current.permits_settling(&readiness, local, now, monotonic_now)
-                    || !next.permits_settling(&readiness, local, now, monotonic_now)
-                {
-                    readiness.interrupt_settling();
-                }
-            }
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let next = Arc::new(self.state.published(self.liveness));
+        let Some(readiness) = shared.settling.get().and_then(Weak::upgrade) else {
             shared.published.send_replace(next);
-        }
+            return;
+        };
+
+        // This owner is the only publisher. Check the signed route sets
+        // outside the watch lock, including an unready publication that
+        // leaves all active admissions intact. Retain the old directory
+        // until after the write to avoid dropping it under that lock.
+        let current = Arc::clone(&shared.published.borrow());
+        let now = Utc::now();
+        let monotonic_now = Instant::now();
+        let local = &shared.config.node_id;
+        let continuous = current.permits_settling(&readiness, local, now, monotonic_now)
+            && next.permits_settling(&readiness, local, now, monotonic_now);
+        shared.published.send_modify(|published| {
+            // The earlier checks and waiting for this write lock can span
+            // a trust deadline. Only bounded timestamp checks and the
+            // atomic interruption belong inside the publication boundary.
+            let (now, monotonic_now) = clock();
+            let expired = |state: &PublishedState| {
+                trust_window_expired(state.evidence, &state.verifier, now, monotonic_now)
+            };
+            if !continuous || expired(published) || expired(&next) {
+                readiness.interrupt_settling();
+            }
+            *published = next;
+        });
     }
 
     fn on_command(&mut self, command: Command) {
@@ -5263,13 +5299,6 @@ mod tests {
             assert_eq!(even.load(at).expect("local load").ready_for, seconds);
         }
 
-        // A deadline can expire between two successful publications.
-        assert!(!runtime.published().permits_settling(
-            &readiness,
-            EVIDENCE_NODE,
-            Utc::now(),
-            window
-        ));
         // A ready directory can also withdraw the proved pin and return
         // to the previous one before a single route refresh occurs.
         let (_, changed) =
@@ -5281,6 +5310,78 @@ mod tests {
         owner.conclude_pass(ready_over(&verifier, window));
         assert_eq!(targets(), signed);
         assert!(!readiness.confirms_loads(&before), "temporary pin change");
+    }
+
+    /// Renew the same directory while the previous trust deadline passes.
+    /// A synchronous reader may still have its old snapshot. The delayed
+    /// owner expiry sweep sees the renewal in either case.
+    #[tokio::test]
+    async fn even_out_observes_trust_expiry_at_publication_and_at_admission() {
+        use crate::peer_runtime::peer_readiness::PeerListenerState;
+
+        let (runtime, verifier) = evidence_runtime_for(&[(EVIDENCE_NODE, SERVED_SPKI)]);
+        let mut owner = MembershipOwner::new(&runtime.shared);
+        let readiness = Arc::new(PeerReadiness::new(1).expect("capacity"));
+        runtime.track_settling(&readiness);
+        readiness.set_listener_state(PeerListenerState::Bound);
+        readiness.set_available_capacity(1).await;
+        readiness
+            .replace_required_routes([])
+            .await
+            .expect("only self");
+        assert!(readiness.is_ready_for(&[]));
+        let period = || readiness.peer_loads(Vec::new()).ready_period;
+
+        for observed in [false, true] {
+            let window = Instant::now() + Duration::from_secs(10);
+            owner.conclude_pass(ready_over(&verifier, window));
+            let old = runtime.published();
+            let before = period();
+            let mut partial = owner.state.published(owner.liveness);
+            partial.active_peer_deadlines.push(Instant::now());
+            let one = runtime.expiry_view(&partial, Utc::now(), Instant::now());
+            assert!(one.owner_must_expire);
+            assert_eq!(one.readiness, MembershipReadiness::Ready);
+            assert_eq!(
+                period(),
+                before,
+                "individual admission expiry is not a relay outage"
+            );
+            assert!(old.permits_settling(&readiness, EVIDENCE_NODE, Utc::now(), Instant::now()));
+            let renewal = ready_over(&verifier, window + Duration::from_secs(10));
+            let PassConclusion::Ready(install) = renewal.conclusion else {
+                panic!("fresh trust");
+            };
+            let (_, invalidations) = owner.state.install_ready(*install);
+            assert!(invalidations.is_empty());
+
+            owner.publish_at_boundary(|| {
+                assert_eq!(period(), before, "both directory checks passed");
+                if observed {
+                    let view = runtime.expiry_view(&old, Utc::now(), window);
+                    assert_eq!(
+                        view.readiness,
+                        MembershipReadiness::Unready(MembershipUnreadyReason::CheckpointExpired)
+                    );
+                    assert_ne!(
+                        period(),
+                        before,
+                        "admission invalidates settled evidence immediately"
+                    );
+                }
+                (Utc::now(), window)
+            });
+            assert_ne!(
+                period(),
+                before,
+                "the write itself must catch an unobserved expiry"
+            );
+            owner.expire();
+            assert_eq!(runtime.readiness(), MembershipReadiness::Ready);
+            let fresh = period();
+            owner.publish();
+            assert_eq!(period(), fresh, "continuous trust preserves settled time");
+        }
     }
 
     /// Task row MPATH-04: the first stream of a peer is a change that readers
