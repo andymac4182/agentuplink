@@ -13597,7 +13597,7 @@ impl RelayActor {
             // docs/protocol.md "Freeze each writer".
             let writer_deferred =
                 Self::rotation_frozen(session) || session.active_disconnect_pending();
-            {
+            let reset_sequenced = {
                 let Some(stream) = session.streams.get_mut(&stream_id) else {
                     return true;
                 };
@@ -13626,37 +13626,51 @@ impl RelayActor {
                 {
                     stream.authorization_failure_code = Some("AUTHORIZATION_EXPIRED");
                 }
-                // An HTTP stream closes with FIN only when both directions
-                // already finished; anything else is a cancellation, so
-                // truncation can never look like a completed exchange.
-                if stream
+                // A handler can drop after requesting a RESET, even after
+                // the writer froze. Keep the first reason and never turn
+                // an adapter failure into an out-of-band CANCEL.
+                let sent_reset = stream
                     .sequence
-                    .direction(Direction::ConnectorToRelay)
-                    .discarding_data()
-                {
-                    let reason = tunnel_protocol::reset_reason::ADAPTER_FAILURE;
-                    close_terminal = Terminal::Reset(reason);
-                    if let Some(http) = stream.http.as_mut() {
-                        http.mark_local_reset(reason);
+                    .direction(Direction::RelayToConnector)
+                    .send_terminal()
+                    .filter(|terminal| matches!(terminal, Terminal::Reset(_)));
+                if let Some(reset @ Terminal::Reset(_)) = sent_reset.or(stream.pending_terminal) {
+                    close_terminal = reset;
+                } else {
+                    // An HTTP stream closes with FIN only when both directions
+                    // already finished; anything else is a cancellation, so
+                    // truncation can never look like a completed exchange.
+                    if stream
+                        .sequence
+                        .direction(Direction::ConnectorToRelay)
+                        .discarding_data()
+                    {
+                        let reason = tunnel_protocol::reset_reason::ADAPTER_FAILURE;
+                        close_terminal = Terminal::Reset(reason);
+                        if let Some(http) = stream.http.as_mut() {
+                            http.mark_local_reset(reason);
+                        }
+                    } else if let Some(http) = stream.http.as_mut()
+                        && !http.completed()
+                    {
+                        close_terminal = Terminal::Reset(tunnel_protocol::reset_reason::CANCELLED);
+                        http.mark_local_reset(tunnel_protocol::reset_reason::CANCELLED);
                     }
-                } else if let Some(http) = stream.http.as_mut()
-                    && !http.completed()
-                {
-                    close_terminal = Terminal::Reset(tunnel_protocol::reset_reason::CANCELLED);
-                    http.mark_local_reset(tunnel_protocol::reset_reason::CANCELLED);
+                    if cause == Some(StreamTerminalCause::PermissionRanOut) {
+                        let reason = tunnel_protocol::reset_reason::AUTHORIZATION_STALE;
+                        close_terminal = Terminal::Reset(reason);
+                    }
                 }
-                if cause == Some(StreamTerminalCause::PermissionRanOut) {
-                    let reason = tunnel_protocol::reset_reason::AUTHORIZATION_STALE;
-                    close_terminal = Terminal::Reset(reason);
-                }
-            }
-            if !writer_deferred
-                && Self::queue_stream_terminal_frame_mode(
-                    session,
-                    stream_id,
-                    close_terminal,
-                    matches!(close_terminal, Terminal::Reset(_)),
-                )
+                sent_reset.is_some()
+            };
+            if reset_sequenced
+                || !writer_deferred
+                    && Self::queue_stream_terminal_frame_mode(
+                        session,
+                        stream_id,
+                        close_terminal,
+                        matches!(close_terminal, Terminal::Reset(_)),
+                    )
             {
                 TerminalDisposition::Emitted
             } else if writer_deferred || session.active_disconnect_pending() {

@@ -835,6 +835,13 @@ async fn byte_saturated_recovery_replays_data_and_terminals_before_unfreezing() 
         f.data.close_for_disconnect();
         f.recover().await;
         while f.control.rx.try_recv().is_ok() {}
+        if terminal {
+            // The original RESET is already sequenced. Cleanup during the
+            // freeze must neither park a second RESET nor send a CANCEL.
+            assert!(f.actor.close_echo_stream(&key, id, &f.stream.operation_id));
+            assert!(f.stream_mut().pending_terminal.is_none());
+            assert!(f.control.rx.is_empty());
+        }
         let mut suffix = (!terminal).then(|| f.write_http(b"after"));
         let budget = f.actor.sessions[&key.scope()].queue_budget.clone();
         // Stand in for the remaining frozen siblings. None may release its
@@ -960,6 +967,67 @@ async fn announced_loss_holds_http_upload_until_activation_without_double_chargi
     assert_eq!(f.stream_mut().budget_bytes, initial + 6);
     assert!(f.stream_mut().pending_terminal.is_none());
     assert!(f.actor.http_maintenance.writer_held.is_empty());
+}
+
+#[tokio::test]
+async fn cleanup_during_recovery_keeps_the_adapter_reset_without_a_cancel() {
+    let mut f = Fixture::open().await;
+    let _watchers = f.attach_http();
+    let key = f.data.carrier.session.clone();
+    let id = f.stream.stream_id;
+    let operation = f.stream.operation_id.clone();
+    let reason = tunnel_protocol::reset_reason::ADAPTER_FAILURE;
+    f.data.close_for_disconnect();
+    f.recover().await;
+    let control = &f.actor.sessions[&key.scope()].control_tx;
+    while control.try_send(ControlOutbound::Close).is_ok() {}
+    assert!(
+        f.actor
+            .reset_http_stream(&key, id, &operation, reason)
+            .accepted
+    );
+    assert!(f.actor.close_echo_stream(&key, id, &operation));
+    f.actor
+        .refresh_http_session_state(HttpMaintenanceScope::None)
+        .await;
+    assert_eq!(f.actor.snapshot().http_cancel_refusals, [0; 4]);
+    assert_eq!(
+        f.stream_mut().pending_terminal,
+        Some(Terminal::Reset(reason))
+    );
+    while f.control.rx.try_recv().is_ok() {}
+
+    let mut successor = f.activate_empty().await;
+    let DataOutbound::Binary(mut bytes) = successor.try_recv().expect("deferred RESET") else {
+        panic!("expected a frame");
+    };
+    let frame = Frame::decode(bytes.as_slice()).unwrap();
+    bytes.release();
+    assert_eq!(
+        (frame.stream_id, frame.sequence, frame.kind),
+        (id, 1, FrameKind::Reset)
+    );
+    assert_eq!(frame.reset_reason().unwrap(), Some(reason));
+    assert!(f.stream_mut().pending_terminal.is_none());
+    assert!(
+        m6c160_drain_kinds(&mut successor)
+            .iter()
+            .all(|kind| *kind == FrameKind::WindowUpdate)
+    );
+
+    // The recovered session can still admit and serve a request.
+    while f.control.rx.try_recv().is_ok() {}
+    let (sibling, _watchers) = f.add_http_sibling().await;
+    let (tx, mut reply) = oneshot::channel();
+    f.actor.write_echo_stream(
+        key,
+        sibling.stream_id,
+        sibling.operation_id.clone(),
+        b"after".to_vec(),
+        StreamWriteReply::Http(tx),
+    );
+    assert!(matches!(reply.try_recv(), Ok(Ok(HttpWrite::Accepted))));
+    assert_eq!(m6c160_drain_kinds(&mut successor), [FrameKind::Data]);
 }
 
 #[tokio::test]

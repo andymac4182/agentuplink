@@ -2027,6 +2027,68 @@ async fn a_dropped_handler_fences_a_refused_cancel_before_the_next_command() {
 }
 
 #[tokio::test]
+async fn handler_cleanup_preserves_a_refused_adapter_reset_and_its_sibling() {
+    let mut fixture = HttpFixture::new(2).await;
+    let handle = fixture.command_handle().await;
+    let operation = fixture.registration(1).base.operation_id.clone();
+    let guard = handle.echo_cleanup_guard(
+        fixture.key.clone(),
+        1,
+        operation.clone(),
+        handle.terminal_cleanup.place(),
+        None,
+    );
+    fixture.fill_data_writer();
+    let control = &fixture.actor.sessions[&fixture.key.scope()].control_tx;
+    while control.try_send(ControlOutbound::Close).is_ok() {}
+    let reason = reset_reason::ADAPTER_FAILURE;
+    assert!(
+        fixture
+            .actor
+            .reset_http_stream(&fixture.key, 1, &operation, reason)
+            .accepted
+    );
+    assert!(fixture.stream(1).terminal_fin_failure);
+    // A generic close reaches the actor before the peer RESET. An extra
+    // CANCEL here would be refused and fence both streams.
+    drop(guard);
+    assert!(!fixture.actor.drain_terminal_cleanup().await);
+    assert_eq!(fixture.actor.snapshot().http_cancel_refusals, [0; 4]);
+    assert_eq!(
+        fixture.stream(1).pending_terminal,
+        Some(super::Terminal::Reset(reason))
+    );
+    assert!(fixture.drain_control().is_empty());
+    fixture
+        .inbound(Frame::reset(
+            EPOCH,
+            GENERATION,
+            1,
+            1,
+            2,
+            reset_reason::CANCELLED,
+        ))
+        .await;
+    assert!(fixture.drain_data().is_empty());
+    fixture.maintain_http().await;
+    fixture.maintain_http().await;
+    let frames = fixture.drain_data();
+    let [ack, reset] = frames.as_slice() else {
+        panic!("expected only the ACK and pending RESET");
+    };
+    assert_eq!((ack.kind, ack.ack), (FrameKind::Ack, 1));
+    assert_eq!(
+        (reset.kind, reset.sequence, reset.ack),
+        (FrameKind::Reset, 3, 1)
+    );
+    assert_eq!(reset.reset_reason().unwrap(), Some(reason));
+    assert!(!fixture.stream(1).terminal_fin_failure);
+    let chunk = &response_bytes()[..128];
+    assert_eq!(fixture.response_data(2, 1, chunk).await.len(), 1);
+    assert_eq!(fixture.read_chunk(2).await, chunk);
+}
+
+#[tokio::test]
 async fn ordinary_reset_ack_releases_only_its_reason_and_preserves_a_receive_gap() {
     let mut fixture = HttpFixture::new(1).await;
     let operation = fixture.registration(1).base.operation_id.clone();
