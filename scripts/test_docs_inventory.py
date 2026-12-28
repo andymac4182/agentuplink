@@ -40,6 +40,31 @@ class DocsInventory(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("ok      docs-inventory", done.stdout)
 
+    def test_a_group_rebind_cannot_become_a_second_single_relay_example(self):
+        both = "--redis-restarted-in-place --old-redis-unreachable"
+        done = self.planted(both, "--redis-restarted-in-place")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("both group restart declarations", done.stdout)
+
+    def test_authority_shape_requires_reaching_the_missing_private_input(self):
+        spec = importlib.util.spec_from_file_location("m6_release_artifact", SCRIPT)
+        checks = importlib.util.module_from_spec(spec)
+        with unittest.mock.patch.dict(sys.modules, {spec.name: checks}):
+            spec.loader.exec_module(checks)
+        _, shape, _ = checks.classify_doc(GUIDE.read_text(encoding="utf-8"))
+        approval, = [cmd for cmd in shape if cmd.text.startswith("tunnel-authority ")]
+        missing = "tunnel-authority: input is missing, inaccessible or a symlink\n"
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(checks, "run") as run:
+            work = Path(tmp)
+            run.return_value = subprocess.CompletedProcess([], 1, "", missing)
+            self.assertIsNone(checks.shape_check(approval, work, work, {}))
+            words = run.call_args.args[0]
+            self.assertEqual(words[1], "approve-redis-restart")
+            self.assertIn(work.resolve(), Path(words[words.index("--config") + 1]).parents)
+            for code, message in [(0, ""), (2, missing), (1, "tunnel-authority: unknown option")]:
+                run.return_value = subprocess.CompletedProcess([], code, "", message)
+                self.assertIsNotNone(checks.shape_check(approval, work, work, {}))
+
     def test_an_untagged_fence_is_red(self):
         done = self.planted("```text\nHTTP/1.1 503", "```\nHTTP/1.1 503")
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)

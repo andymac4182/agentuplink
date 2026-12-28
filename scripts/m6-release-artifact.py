@@ -2007,11 +2007,22 @@ def shape_check(command: DocCommand, bundle: Path, work: Path,
         words = shlex.split(command.text.replace("\\\n", " "))
     except ValueError as error:
         return f"cannot be split as a shell command: {error}"
-    if not words or words[0] not in ("tunnel-exit-node", "tunnel-relay"):
-        return ("a shape-only command must invoke tunnel-exit-node or tunnel-relay; "
-                "nothing else can be shape-checked")
+    if tuple(words[:2]) not in DOCS_SHAPE_ONLY_PERMITTED:
+        return "command is outside the shape-only allowlist"
     if "--config" not in words or words.index("--config") + 1 >= len(words):
         return "has no --config PATH to replace, so it cannot be run safely"
+    if words[0] == "tunnel-authority":
+        # The authority checks each directory component and its private
+        # parent before opening a file. Reach that open without accepting a
+        # parser refusal, a real configuration or an arbitrary I/O failure.
+        with tempfile.TemporaryDirectory(dir=work) as private:
+            words[words.index("--config") + 1] = str(Path(private).resolve() / "absent.toml")
+            completed = run([str(bundle / "bin" / words[0])] + words[1:], cwd=work, env=env,
+                            timeout=30)
+        missing = "tunnel-authority: input is missing, inaccessible or a symlink"
+        if completed.returncode == 1 and completed.stderr.strip() == missing and not completed.stdout:
+            return None
+        return f"authority exited {completed.returncode} without the missing-input refusal"
     absent = work / "absent" / "config.toml"
     words[words.index("--config") + 1] = str(absent)
     completed = run([str(bundle / "bin" / words[0])] + words[1:], cwd=work, env=env,
@@ -2096,16 +2107,27 @@ def check_docs_inventory(doc: Path, runtime_doc: Path, client_main: Path,
     try:
         session, shape, prose = classify_doc(read_exact(doc))
         measured: dict[str, list[int]] = {}
+        restart_forms = []
         for command in session:
             counts = measured.setdefault(command.section, [0, 0, 0])
             counts[0] += 1
             counts[1] += len(assertions(command))
         for command in shape:
             measured.setdefault(command.section, [0, 0, 0])[2] += 1
+            words = shlex.split(command.text.replace("\\\n", " "))
+            if words[1] in ("rebind-redis-run", "approve-redis-restart"):
+                restart_forms.append((words[0], words.count("--redis-restarted-in-place"),
+                                      words.count("--old-redis-unreachable")))
     except DocFormatError as error:
         return Result("docs", False, summary=str(error), witness=error.witness), [], [], 0
     pins = DOCS_PINNED_SECTIONS if pins is None else pins
     drift = []
+    # A missing group declaration on the relay is valid single-relay
+    # syntax. An absent configuration alone cannot detect this mistake.
+    if sorted(restart_forms) != [("tunnel-authority", 1, 1), ("tunnel-relay", 1, 0),
+                                 ("tunnel-relay", 1, 1)]:
+        drift.append("expected one single-relay command and both group restart declarations "
+                     "exactly once on each group command")
     for section in sorted(set(pins) | set(measured)):
         want = pins.get(section, (0, 0, 0))
         got = tuple(measured.get(section, [0, 0, 0]))
@@ -2232,7 +2254,7 @@ def check_docs(bundle: Path, doc: Path | None = None, runtime_doc: Path | None =
 #   sent), the same request under an unprovisioned subject must be refused,
 #   and both must stop on SIGTERM as section 3.1 says.
 #
-# `recovery-observe`, `recover` and `rebind-redis-run` stay unexecuted (they
+# `recovery-observe`, `recover`, `rebind-redis-run` and `approve-redis-restart` stay unexecuted (they
 # need a recovery approval or a Redis restart) and are counted as such.
 # Without `--redis-url` the check reports DID NOT RUN, never a pass.  Every
 # key it wrote is deleted, also on failure.
