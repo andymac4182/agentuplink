@@ -100,6 +100,10 @@ possibly fewer when the link reserve is smaller. A replacement uses the
 reserve only for the link whose predecessor is draining. When a handshake
 holds the final inbound place, both listeners leave new arrivals in their
 existing backlogs until the admission decision frees or fills that place.
+After one second continuously full, the listener cancels unfinished
+handshakes so another peer has time to prove readiness. This deadline
+does not apply to established connections. A dial that returns after its
+local generation was retired is closed before it can serve a request.
 
 With both automatic selection and `peer_links` enabled, the relay advances
 both pools when it installs a key and at every overlap tick. This also

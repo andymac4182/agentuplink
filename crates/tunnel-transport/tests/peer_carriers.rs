@@ -2074,6 +2074,37 @@ async fn a_ninth_relay_keeps_its_inbound_first_link_across_carriers() -> TestRes
     );
     assert_eq!(ninth?, b"first");
     assert_eq!(server.stats.snapshot().connections.len(), 16);
+    clients[8].close_peer(&dest).await?;
+    timeout(PATIENCE, async {
+        while server.stats.snapshot().connections.len() != 15 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+
+    // Stop the competing TCP handshake after the server has replied to
+    // ClientHello. Its reply proves that the final permit is already held.
+    let mut tls = pki
+        .identity(&relays[7])
+        .tcp_client_config(pki.ca.pem().as_bytes())?;
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let mut tls = rustls::ClientConnection::new(Arc::new(tls), SERVER_NAME.try_into()?)?;
+    let mut hello = Vec::new();
+    while tls.wants_write() {
+        tls.write_tls(&mut hello)?;
+    }
+    let mut slow = TcpStream::connect(server.tcp).await?;
+    slow.write_all(&hello).await?;
+    timeout(PATIENCE, slow.read_exact(&mut [0; 1])).await??;
+    let ready = timeout(
+        Duration::from_secs(5),
+        exchange(&clients[8], server.udp, "/echo", b"ready"),
+    )
+    .await??;
+    assert_eq!(ready, b"ready");
+    assert_eq!(server.stats.snapshot().connections.len(), 16);
+    timeout(PATIENCE, checked_call(&clients[7], &dest, Http2, 8)).await??;
+    drop(slow);
     for client in clients {
         timeout(PATIENCE, client.shutdown()).await??;
     }

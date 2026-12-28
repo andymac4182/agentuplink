@@ -2480,13 +2480,18 @@ impl ClientConnection {
         }
     }
 
-    /// Close this connection because its local identity was retired.
-    async fn retire_local_identity(&self, deadline: Instant) {
+    /// Fence opens synchronously, before the actor can settle a waiting dial.
+    fn close_for_retirement(&self) {
         // Cancel before closing, as every local close does (M7-C105), so the
         // driver classifies the close as the one this side asked for.
         self.on_event(ClientConnectionEvent::IdentityRetired);
         self.connection
             .close(LOCAL_IDENTITY_RETIRED_CODE, LOCAL_IDENTITY_RETIRED_REASON);
+    }
+
+    /// Close this connection because its local identity was retired.
+    async fn retire_local_identity(&self, deadline: Instant) {
+        self.close_for_retirement();
         let _ = self.shutdown_until(deadline).await;
     }
 
@@ -3456,6 +3461,9 @@ struct PeerPool {
     rotation_budget: RotationBudget,
     /// Only predecessors of this generation use the shorter wave budget.
     rotation_window: Option<(u64, Duration)>,
+    /// The retirement pass can finish before an outstanding dial does.
+    /// Membership can only move this lower bound forward.
+    retired_before: u64,
     /// Which carrier works for each destination. Empty for a client that has
     /// only one.
     choices: choice::Choices,
@@ -3475,6 +3483,7 @@ impl PeerPool {
             permits,
             rotation_budget,
             rotation_window: None,
+            retired_before: 0,
             choices,
             limits,
             cancel,
@@ -3898,7 +3907,9 @@ impl PeerPool {
         };
         let mut connected = false;
         if let Some(DialOutcome { connection, pooled }) = outcome {
-            if self.cancel.is_cancelled() || connection.has_ended() {
+            if connection.local_generation < self.retired_before {
+                connection.close_for_retirement();
+            } else if self.cancel.is_cancelled() || connection.has_ended() {
                 connection.close_for_shutdown();
             } else {
                 self.choices.connected(&connection);
@@ -3976,6 +3987,10 @@ impl PeerPool {
         let local_generation = local_identity
             .as_ref()
             .map_or(0, |identity| identity.generation());
+        if local_generation < self.retired_before {
+            let _ = reply.send(Err(PeerTransportError::LocalIdentityRetired));
+            return Served::Gone;
+        }
         // The lease is taken here, in the pool task, as part of deciding the
         // connection is usable: a connection idle eviction has claimed is
         // unusable and is replaced below, and one that is handed out is
@@ -4068,7 +4083,8 @@ impl PeerPool {
     fn replace_silent(&mut self, connection: Arc<ClientConnection>) -> bool {
         let destination = connection.destination.clone();
         let idle = matches!(self.dials.get(&destination), Some(DialSlot::Idle));
-        if self.cancel.is_cancelled() || !idle {
+        if self.cancel.is_cancelled() || connection.local_generation < self.retired_before || !idle
+        {
             return false;
         }
         match self.connections.get(&destination).cloned() {
@@ -4093,7 +4109,12 @@ impl PeerPool {
             pooled.carrier > connection.carrier
                 && pooled.local_generation <= connection.local_generation
         });
-        if self.cancel.is_cancelled() || connection.has_ended() || !idle || !better {
+        if self.cancel.is_cancelled()
+            || connection.local_generation < self.retired_before
+            || connection.has_ended()
+            || !idle
+            || !better
+        {
             return false;
         }
         self.choices.connected(&connection);
@@ -4187,6 +4208,7 @@ impl PeerPool {
     }
 
     fn take_generations_before(&mut self, generation: u64) -> Vec<Arc<ClientConnection>> {
+        self.retired_before = self.retired_before.max(generation);
         let mut retired: Vec<Arc<ClientConnection>> = Vec::new();
         self.draining.retain(|entry| {
             if entry.local_generation < generation {
@@ -4655,7 +4677,9 @@ impl PeerClient {
                 let _ = dialed
                     .shutdown_until(Instant::now() + self.limits.drain_timeout)
                     .await;
-                Err(if self.cancel.is_cancelled() {
+                Err(if dialed.phase().identity_retired() {
+                    PeerTransportError::LocalIdentityRetired
+                } else if self.cancel.is_cancelled() {
                     PeerTransportError::Cancelled
                 } else {
                     PeerTransportError::Quic("peer connection is closed".to_owned())
@@ -6293,6 +6317,9 @@ where
     let mut supervisor_error = None;
 
     loop {
+        let can_accept = inbound
+            .as_mut()
+            .is_none_or(|owner| owner.can_accept(&permits, limits.max_connections));
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
@@ -6334,7 +6361,7 @@ where
                     incoming = endpoint.accept() => incoming.map(|incoming| Incoming::Quic(Box::new(incoming))),
                     incoming = accept_tcp(tcp.as_ref()) => Some(Incoming::Tcp(incoming)),
                 }
-            }, if inbound.as_ref().is_none_or(|owner| owner.can_accept(&permits, limits.max_connections)) => {
+            }, if can_accept => {
                 let Some(incoming) = incoming else { break };
                 let permit = match permits.clone().try_acquire_owned() {
                     Ok(permit) => permit,
@@ -6404,6 +6431,9 @@ where
                         }
                         _ = handshake_planned.draining(), if mode == PeerShutdownMode::PlannedDrain => {
                             return Ok(())
+                        }
+                        () = nearby::handshake_expired(&admission), if admission.is_some() => {
+                            return Err(PeerTransportError::Timeout);
                         }
                         result = timeout_at(handshake_deadline, incoming.establish(&limits)) => {
                             result.map_err(|_| PeerTransportError::Timeout)??

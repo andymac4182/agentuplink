@@ -41,13 +41,14 @@ fn endpoints_with_client_limits(
     server_limits: &PeerTransportLimits,
     client_limits: Option<&PeerTransportLimits>,
 ) -> TestResult<Endpoints> {
-    Ok(endpoints_with_tcp(server_limits, client_limits, false)?.0)
+    Ok(endpoints_with_tcp(server_limits, client_limits, false, None)?.0)
 }
 
 fn endpoints_with_tcp(
     server_limits: &PeerTransportLimits,
     client_limits: Option<&PeerTransportLimits>,
     tcp: bool,
+    successor: Option<&mut Option<crate::StagedPeerIdentity>>,
 ) -> TestResult<(Endpoints, Option<PeerTcpListener>)> {
     let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?;
     let mut ca_params = CertificateParams::default();
@@ -94,11 +95,29 @@ fn endpoints_with_tcp(
     };
     let destination = PeerDestination::new(server.local_addr()?, "localhost");
     let mut client_endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
-    let mut client_config = load_peer_client_config_from_pem(
-        client_chain.as_bytes(),
-        client_key.as_bytes(),
-        ca.pem().as_bytes(),
-    )?;
+    let local = if let Some(successor) = successor {
+        let (chain, key, _) = issue("c246-client")?;
+        *successor = Some(crate::StagedPeerIdentity::from_pem(
+            chain.as_bytes(),
+            key.as_bytes(),
+            ca.pem().as_bytes(),
+        )?);
+        Some(crate::RotatingPeerIdentity::from_pem(
+            client_chain.as_bytes(),
+            client_key.as_bytes(),
+            ca.pem().as_bytes(),
+        )?)
+    } else {
+        None
+    };
+    let mut client_config = match &local {
+        Some(local) => local.quinn_client_config(ca.pem().as_bytes())?,
+        None => load_peer_client_config_from_pem(
+            client_chain.as_bytes(),
+            client_key.as_bytes(),
+            ca.pem().as_bytes(),
+        )?,
+    };
     if let Some(policy) = client_limits {
         policy.apply_to_client_config(&mut client_config)?;
     }
@@ -108,6 +127,10 @@ fn endpoints_with_tcp(
         ApprovedPeerPins::new([server_pin])?,
         client_limits.cloned().unwrap_or_else(limits),
     )?;
+    let client = match local {
+        Some(local) => client.with_local_identity(local),
+        None => client,
+    };
     let (client, listener) = if let Some(socket) = socket {
         let ca = ca.pem();
         let identity = |chain: &str, key: &str| {
@@ -762,6 +785,13 @@ async fn m6c246_released_capacity_control_serves_target_and_sibling() -> TestRes
 /// Accept the fixture's one connection and hold it until the client closes
 /// it; report the application close reason the client sent.
 async fn closed_by_client(server: quinn::Endpoint) -> TestResult<Vec<u8>> {
+    closed_after_ready(server, None).await
+}
+
+async fn closed_after_ready(
+    server: quinn::Endpoint,
+    ready: Option<oneshot::Sender<()>>,
+) -> TestResult<Vec<u8>> {
     let incoming = timeout(BOUND, server.accept())
         .await?
         .ok_or("no connection")?;
@@ -769,6 +799,9 @@ async fn closed_by_client(server: quinn::Endpoint) -> TestResult<Vec<u8>> {
     let _h3_connection = h3::server::builder()
         .build::<_, Bytes>(h3_quinn::Connection::new(connection.clone()))
         .await?;
+    if let Some(ready) = ready {
+        let _ = ready.send(());
+    }
     match timeout(BOUND, connection.closed()).await? {
         quinn::ConnectionError::ApplicationClosed(close) => Ok(close.reason.to_vec()),
         other => Err(format!("the client did not close the connection: {other}").into()),
@@ -786,7 +819,7 @@ async fn unpooled_primary(
             destination: destination.clone(),
             spread: false,
             pins: client.pin_provider.snapshot(),
-            local_identity: None,
+            local_identity: client.local_identity.clone(),
             reply,
         })
         .await
@@ -828,7 +861,7 @@ async fn close_peer_joins_both_carriers_under_one_deadline() -> TestResult {
             pins,
         },
         listener,
-    ) = endpoints_with_tcp(&limits, None, true)?;
+    ) = endpoints_with_tcp(&limits, None, true, None)?;
     let server = PeerServer::new_with_pin_provider(
         server,
         pins,
@@ -896,6 +929,60 @@ async fn close_peer_joins_both_carriers_under_one_deadline() -> TestResult {
     timeout(BOUND, supervisor).await??;
     cancel.cancel();
     timeout(BOUND, task).await???;
+    Ok(())
+}
+
+// Complete the authenticated handshake before install, then hold the
+// dial turn across retirement. No request has been sent on this connection.
+#[tokio::test]
+async fn a_late_dial_cannot_reopen_a_retired_identity() -> TestResult {
+    let mut successor = None;
+    let (
+        Endpoints {
+            server,
+            client,
+            destination,
+            ..
+        },
+        _,
+    ) = endpoints_with_tcp(&limits(), None, false, Some(&mut successor))?;
+    let (ready, established) = oneshot::channel();
+    let old_server = tokio::spawn(closed_after_ready(server.clone(), Some(ready)));
+    let (turn, dialed) = unpooled_primary(&client, &destination).await?;
+    timeout(BOUND, established).await??;
+    assert_eq!(dialed.local_generation, 1);
+    let generation = client
+        .local_identity
+        .as_ref()
+        .unwrap()
+        .install(successor.unwrap())?;
+    assert_eq!(generation, 2);
+    assert_eq!(client.retire_local_generations_before(generation).await, 0);
+    // Even a repeated, older notification cannot lower the fence.
+    assert_eq!(client.retire_local_generations_before(1).await, 0);
+    let result = timeout(BOUND, client.finish_dial(turn, dialed)).await?;
+    assert!(matches!(
+        result,
+        Err(PeerTransportError::LocalIdentityRetired)
+    ));
+    assert_eq!(
+        join_server_value(old_server).await?,
+        LOCAL_IDENTITY_RETIRED_REASON
+    );
+    assert!(client.pool_stats_for(&destination).await.is_none());
+    assert_eq!(
+        client.connections.available_permits(),
+        limits().max_connections
+    );
+
+    let (ready, established) = oneshot::channel();
+    let new_server = tokio::spawn(closed_after_ready(server, Some(ready)));
+    let fresh = timeout(BOUND, client.connect(destination)).await??;
+    timeout(BOUND, established).await??;
+    assert_eq!(fresh.inner.local_generation, generation);
+    drop(fresh);
+    timeout(BOUND, client.shutdown()).await??;
+    assert_eq!(join_server_value(new_server).await?, b"shutdown");
     Ok(())
 }
 

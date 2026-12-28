@@ -11,6 +11,7 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::{Arc, Weak, atomic::Ordering},
+    time::Duration,
 };
 
 use tokio::{
@@ -18,11 +19,17 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
+use tokio_util::sync::CancellationToken;
+
 use super::{
     ClientConnection, ConnectionHandleLease, PeerCarrier, PeerClient, PeerConnectionHandle,
     PeerDestination, PeerPoolShared, PeerTransportError, VerifyPinSnapshot, choice::Dialer,
     tcp::TcpDialer,
 };
+
+/// Leave four seconds of the relay's five-second readiness budget for
+/// the next peer. This applies only to unfinished handshakes while full.
+const SATURATED_HANDSHAKE_GRACE: Duration = Duration::from_secs(1);
 
 /// In automatic mode one authenticated relay can arrive from different
 /// endpoints over UDP and TCP. The accept loop owns this table. Pending TLS
@@ -33,6 +40,8 @@ pub(super) struct Inbound {
     sender: mpsc::Sender<Claim>,
     nodes: HashMap<String, Arc<()>>,
     reserved: usize,
+    saturated_until: Option<Instant>,
+    unverified: CancellationToken,
 }
 
 struct Claim {
@@ -43,6 +52,7 @@ struct Claim {
 pub(super) struct Admission {
     sender: mpsc::Sender<Claim>,
     deadline: Instant,
+    unverified: CancellationToken,
 }
 
 impl Inbound {
@@ -53,6 +63,8 @@ impl Inbound {
             sender,
             nodes: HashMap::new(),
             reserved: limits.kept_back() - limits.for_successors(),
+            saturated_until: None,
+            unverified: CancellationToken::new(),
         }
     }
 
@@ -60,20 +72,30 @@ impl Inbound {
     /// leave newcomers in the existing listener backlogs until the owner
     /// decides the claim and the task releases any refused permit. A full
     /// set of established links still rejects excess work immediately.
-    pub(super) fn can_accept(&self, permits: &Semaphore, limit: usize) -> bool {
-        permits.available_permits() != 0
+    pub(super) fn can_accept(&mut self, permits: &Semaphore, limit: usize) -> bool {
+        let ready = permits.available_permits() != 0
             || self
                 .nodes
                 .values()
                 .map(|links| Arc::strong_count(links) - 1)
                 .sum::<usize>()
-                == limit
+                == limit;
+        if ready {
+            self.saturated_until = None;
+        } else {
+            // Reaping tasks or processing another claim never restarts a
+            // running deadline while every permit remains in use.
+            self.saturated_until
+                .get_or_insert_with(|| Instant::now() + SATURATED_HANDSHAKE_GRACE);
+        }
+        ready
     }
 
     pub(super) fn admission(&self, deadline: Instant) -> Admission {
         Admission {
             sender: self.sender.clone(),
             deadline,
+            unverified: self.unverified.clone(),
         }
     }
 
@@ -81,7 +103,20 @@ impl Inbound {
         let Some(owner) = owner else {
             return std::future::pending().await;
         };
-        let Some(Claim { node, reply }) = owner.claims.recv().await else {
+        let claim = match owner.saturated_until {
+            None => owner.claims.recv().await,
+            Some(deadline) => match timeout_at(deadline, owner.claims.recv()).await {
+                Ok(claim) => claim,
+                Err(_) => {
+                    // Only establish() observes this token. Never cancel
+                    // a verified session or an admitted stream here.
+                    owner.saturated_until = None;
+                    std::mem::take(&mut owner.unverified).cancel();
+                    return;
+                }
+            },
+        };
+        let Some(Claim { node, reply }) = claim else {
             return;
         };
         // The table holds one reference. Each accepted connection holds
@@ -91,6 +126,13 @@ impl Inbound {
         let admitted = (!extra || permits.available_permits() >= owner.reserved)
             .then(|| owner.nodes.entry(node).or_default().clone());
         let _ = reply.send(admitted);
+    }
+}
+
+pub(super) async fn handshake_expired(admission: &Option<Admission>) {
+    match admission {
+        Some(admission) => admission.unverified.cancelled().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -312,7 +354,6 @@ impl PeerClient {
 mod tests {
     use super::*;
     use crate::PeerTransportLimits;
-    use std::time::Duration;
 
     async fn claim(
         owner: &mut Option<Inbound>,
@@ -329,6 +370,37 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn competing_handshake_cannot_consume_the_readiness_deadline() {
+        let limits = PeerTransportLimits::default().spreading_over(16);
+        let mut owner = Some(Inbound::new(&limits));
+        let permits = Semaphore::new(16);
+        let held = permits.try_acquire_many(16).unwrap();
+        let start = Instant::now();
+        let slow = Some(
+            owner
+                .as_ref()
+                .unwrap()
+                .admission(start + limits.handshake_timeout),
+        );
+        assert!(!owner.as_mut().unwrap().can_accept(&permits, 16));
+        tokio::time::advance(Duration::from_millis(750)).await;
+        assert!(!owner.as_mut().unwrap().can_accept(&permits, 16));
+        tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(
+                Inbound::next(&mut owner, &permits),
+                handshake_expired(&slow)
+            );
+        })
+        .await
+        .unwrap();
+        assert!(start.elapsed() >= SATURATED_HANDSHAKE_GRACE);
+        assert!(start.elapsed() < SATURATED_HANDSHAKE_GRACE + Duration::from_millis(10));
+        drop(held);
+        assert!(owner.as_mut().unwrap().can_accept(&permits, 16));
+        assert!(!owner.as_ref().unwrap().unverified.is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn last_inbound_permit_waits_for_the_extra_handshake_to_finish() {
         let limits = PeerTransportLimits::default().spreading_over(16);
         let mut owner = Some(Inbound::new(&limits));
@@ -342,19 +414,20 @@ mod tests {
                 claim(&mut owner, &permits, &id).await.unwrap().unwrap(),
             ));
         }
-        let can_accept = |owner: &Option<Inbound>| owner.as_ref().unwrap().can_accept(&permits, 16);
-        assert!(can_accept(&owner));
+        let can_accept =
+            |owner: &mut Option<Inbound>| owner.as_mut().unwrap().can_accept(&permits, 16);
+        assert!(can_accept(&mut owner));
         let extra = permits.try_acquire().unwrap();
         // The ninth relay is already waiting on the other listener. Do
         // not take it while the extra is authenticating or being refused.
-        assert!(!can_accept(&owner));
+        assert!(!can_accept(&mut owner));
         assert!(matches!(
             claim(&mut owner, &permits, "relay-7").await,
             Err(PeerTransportError::Capacity)
         ));
-        assert!(!can_accept(&owner));
+        assert!(!can_accept(&mut owner));
         drop(extra);
-        assert!(can_accept(&owner));
+        assert!(can_accept(&mut owner));
         let ninth = permits.try_acquire().unwrap();
         held.push((
             ninth,
@@ -366,6 +439,6 @@ mod tests {
         assert_eq!(held.len(), 16);
         assert!(permits.try_acquire().is_err());
         // With no decision outstanding, further overload fails promptly.
-        assert!(can_accept(&owner));
+        assert!(can_accept(&mut owner));
     }
 }
