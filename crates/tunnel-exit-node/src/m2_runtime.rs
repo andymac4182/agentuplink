@@ -49,12 +49,12 @@ use tunnel_protocol::sequence::{
 };
 use tunnel_protocol::{
     AuthorizationChallenge, AuthorizationConfirmed, AuthorizationInvalidated, Cancel,
-    ControlMessage, DataReady, Direction, Frame, FrameError, FrameKind, Hello,
-    MAX_CONTROL_MESSAGE_BYTES, MAX_FRAME_LEN, MAX_PAYLOAD_LEN, Open, Opened, OwnerFence,
-    OwnerFenceState, Ping, Pong, Rejected, RotateAbort, RotateAborted, RotateCandidateFailed,
-    RotateCommit, RotateCommitted, RotateComplete, RotateDrained, RotateFrozen, RotatePrepare,
-    RotateQuiesce, RotateRequest, RotateRetire, RotateRetired, RotateWarm, decode_control,
-    decode_control_with_roster_limit, encode_control_with_roster_limit,
+    ControlMessage, DataPark, DataParked, DataReady, DataWake, Direction, Frame, FrameError,
+    FrameKind, Hello, MAX_CONTROL_MESSAGE_BYTES, MAX_FRAME_LEN, MAX_PAYLOAD_LEN, Open, Opened,
+    OwnerFence, OwnerFenceState, Ping, Pong, Rejected, RotateAbort, RotateAborted,
+    RotateCandidateFailed, RotateCommit, RotateCommitted, RotateComplete, RotateDrained,
+    RotateFrozen, RotatePrepare, RotateQuiesce, RotateRequest, RotateRetire, RotateRetired,
+    RotateWarm, decode_control, decode_control_with_roster_limit, encode_control_with_roster_limit,
 };
 use url::Url;
 
@@ -660,6 +660,9 @@ fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
     if config.limits.http_body_zstd {
         features.push(tunnel_protocol::HTTP_BODY_ZSTD_FEATURE.to_owned());
     }
+    // The relay lists this back only when `idle_data_park_seconds` is set.
+    // An older relay ignores the offer and keeps two sockets.
+    features.push(tunnel_protocol::IDLE_DATA_PARK_FEATURE.to_owned());
     let hello = Hello {
         message_id: message_id(),
         connector_id: config.device_id.clone(),
@@ -2703,6 +2706,12 @@ struct M2Actor {
     candidate_failure_reported: Option<RotationAttemptIdentity>,
     /// The owner's WELCOME listed `rotate-warm-candidate-v1`.
     warms_candidates: bool,
+    /// The owner's WELCOME listed `idle-data-park-v1`.
+    idle_park_selected: bool,
+    /// The data socket was retired for idle park; control stays up.
+    data_parked: bool,
+    /// A DATA_WAKE dial is in flight or waiting for DATA_READY.
+    pending_wake: Option<DataWake>,
     /// Filler for the newest rotation attempt, from its PREPARE until the
     /// next one. Only on a session that negotiated it.
     candidate_warm: Option<CandidateWarm>,
@@ -3080,6 +3089,12 @@ async fn run_m2_session(
             .supported_features
             .iter()
             .any(|feature| feature == tunnel_protocol::ROTATE_WARM_CANDIDATE_FEATURE),
+        idle_park_selected: welcome
+            .supported_features
+            .iter()
+            .any(|feature| feature == tunnel_protocol::IDLE_DATA_PARK_FEATURE),
+        data_parked: false,
+        pending_wake: None,
         candidate_warm: None,
         warm_totals: Arc::default(),
         recovery: None,
@@ -4899,6 +4914,7 @@ impl M2Actor {
                 !self.is_recovery_rotation_message(message)
                     && !self.is_released_recovery_candidate_ready(ready)
                     && !self.is_closed_rotation_candidate_ready(ready)
+                    && !self.is_park_wake_ready(ready)
             }
             _ => true,
         }
@@ -5848,12 +5864,148 @@ impl M2Actor {
                 "connector received a ROTATE_CANDIDATE_FAILED".to_owned(),
             )),
             ControlMessage::RotateWarm(warm) => self.handle_rotate_warm(warm),
+            ControlMessage::DataPark(park) => self.handle_data_park(park).await,
+            ControlMessage::DataWake(wake) => self.handle_data_wake(wake).await,
+            ControlMessage::DataParked(_) => Err(ClientError::Protocol(
+                "connector received an unsolicited DATA_PARKED".to_owned(),
+            )),
             // Only the device reports adapter outcomes; the owner never sends
             // RESULT_STATUS to a connector.
             ControlMessage::ResultStatus(_) => Err(ClientError::Protocol(
                 "connector received an unsolicited RESULT_STATUS".to_owned(),
             )),
         }
+    }
+
+    fn is_park_wake_ready(&self, ready: &DataReady) -> bool {
+        self.pending_wake.as_ref().is_some_and(|wake| {
+            ready.session_id == wake.session_id
+                && ready.epoch == wake.epoch
+                && ready.generation == wake.generation
+                && ready.connection_id == wake.connection_id
+                && ready.reply_to == wake.message_id
+        })
+    }
+
+    async fn handle_data_park(&mut self, park: DataPark) -> Result<(), ClientError> {
+        if !self.idle_park_selected {
+            return Err(ClientError::Protocol(
+                "DATA_PARK was not negotiated for this session".to_owned(),
+            ));
+        }
+        if park.session_id != self.session.session_id || park.epoch != self.session.epoch {
+            return Err(ClientError::Protocol(
+                "DATA_PARK session identity mismatch".to_owned(),
+            ));
+        }
+        if self.data_parked {
+            return Ok(());
+        }
+        if park.generation != self.active.key.generation
+            || park.connection_id != self.active.key.connection_id
+        {
+            return Err(ClientError::Protocol(
+                "DATA_PARK does not name the active data socket".to_owned(),
+            ));
+        }
+        if self.candidate.is_some() || self.pending_candidate.is_some() || self.recovery.is_some() {
+            return Err(ClientError::Protocol(
+                "DATA_PARK during rotation or recovery".to_owned(),
+            ));
+        }
+        let carried_controls = std::mem::take(&mut self.active.pending_controls);
+        let active = std::mem::replace(&mut self.active, recovery_placeholder(carried_controls));
+        let _ = close_carrier(active).await;
+        self.data_parked = true;
+        self.send_control(
+            ControlMessage::DataParked(DataParked {
+                message_id: message_id(),
+                reply_to: park.message_id,
+                session_id: self.session.session_id.clone(),
+                epoch: self.session.epoch,
+                generation: park.generation,
+                connection_id: park.connection_id,
+            }),
+            None,
+        )?;
+        self.publish_status();
+        Ok(())
+    }
+
+    async fn handle_data_wake(&mut self, wake: DataWake) -> Result<(), ClientError> {
+        if !self.idle_park_selected {
+            return Err(ClientError::Protocol(
+                "DATA_WAKE was not negotiated for this session".to_owned(),
+            ));
+        }
+        if wake.session_id != self.session.session_id || wake.epoch != self.session.epoch {
+            return Err(ClientError::Protocol(
+                "DATA_WAKE session identity mismatch".to_owned(),
+            ));
+        }
+        if let Some(pending) = self.pending_wake.as_ref() {
+            if pending.generation == wake.generation && pending.connection_id == wake.connection_id
+            {
+                return Ok(());
+            }
+            return Err(ClientError::Protocol(
+                "DATA_WAKE changed while a wake is pending".to_owned(),
+            ));
+        }
+        if !self.data_parked {
+            return Err(ClientError::Protocol(
+                "DATA_WAKE without a parked data socket".to_owned(),
+            ));
+        }
+        let transport = crate::device_transport::DeviceTransport::from_config(&self.config)?;
+        let control_url = Url::parse(&self.config.relay_url)
+            .map_err(|_| ClientError::Invalid("relay_url is not a valid URL"))?;
+        let data_url = data_url_for(&control_url);
+        let socket = open_socket(
+            &data_url,
+            transport,
+            Some(&wake.attachment_ticket),
+            super::DATA_SUBPROTOCOL,
+            MAX_FRAME_LEN,
+            &self.cancellation,
+        )
+        .await?;
+        let local_addr = super::socket_local_addr(&socket);
+        let (data_sink, data_stream) = super::split_device_socket(socket);
+        let key = CarrierKey::new(wake.generation, wake.connection_id.clone());
+        self.active = spawn_carrier(
+            key,
+            data_sink,
+            data_stream,
+            self.events.clone(),
+            self.cancellation.clone(),
+            local_addr,
+            None,
+        );
+        self.pending_wake = Some(wake);
+        self.publish_status();
+        Ok(())
+    }
+
+    async fn finish_park_wake(&mut self, ready: DataReady) -> Result<(), ClientError> {
+        let Some(wake) = self.pending_wake.take() else {
+            return Err(ClientError::Protocol("unexpected DATA_READY".to_owned()));
+        };
+        ready
+            .validate_context(
+                &self.session.session_id,
+                self.session.epoch,
+                wake.generation,
+                &wake.connection_id,
+            )
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        self.rotation
+            .adopt_parked_wake(wake.generation, wake.connection_id.clone())
+            .map_err(|error| ClientError::Protocol(format!("park wake rejected: {error}")))?;
+        self.session.generation = wake.generation;
+        self.data_parked = false;
+        self.publish_status();
+        Ok(())
     }
 
     /// The owner allows filler on this attempt's candidate. The order waits
@@ -10977,6 +11129,9 @@ impl M2Actor {
         if self.candidate_deadline_elapsed(now) {
             return self.expire_pending_candidate().await;
         }
+        if self.is_park_wake_ready(&ready) {
+            return self.finish_park_wake(ready).await;
+        }
         let Some(pending) = self.pending_candidate.as_mut() else {
             // A recovery candidate can attach at the relay and then be lost
             // before its handshake response reaches this connector.  The
@@ -13347,6 +13502,15 @@ impl M2Actor {
             return self.defer_candidate_abort(attempt, evidence, CandidateLoss::Closed);
         }
         if self.active.key == *key {
+            if self.data_parked || self.pending_wake.is_some() {
+                let carried_controls = std::mem::take(&mut self.active.pending_controls);
+                let active =
+                    std::mem::replace(&mut self.active, recovery_placeholder(carried_controls));
+                let _ = close_carrier(active).await;
+                self.data_parked = true;
+                self.publish_status();
+                return Ok(());
+            }
             let carried_controls = std::mem::take(&mut self.active.pending_controls);
             let active =
                 std::mem::replace(&mut self.active, recovery_placeholder(carried_controls));
@@ -13892,6 +14056,9 @@ mod tests {
             reports_candidate_failure: false,
             candidate_failure_reported: None,
             warms_candidates: false,
+            idle_park_selected: false,
+            data_parked: false,
+            pending_wake: None,
             candidate_warm: None,
             warm_totals: Arc::default(),
             recovery: None,
@@ -16631,6 +16798,19 @@ mod tests {
                 assert_eq!(limits, [ceiling_kib * 1024]);
             }
         }
+    }
+
+    #[test]
+    fn m2_hello_advertises_idle_data_park() {
+        let ControlMessage::Hello(hello) = m2_hello(&RuntimeConfig::default()) else {
+            panic!("expected HELLO");
+        };
+        assert!(
+            hello
+                .features
+                .iter()
+                .any(|feature| feature == tunnel_protocol::IDLE_DATA_PARK_FEATURE)
+        );
     }
 
     #[test]

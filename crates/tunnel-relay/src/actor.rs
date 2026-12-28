@@ -104,6 +104,12 @@ mod freeze_hold;
 mod grant_digests;
 #[path = "actor_idle_identity.rs"]
 mod idle_identity;
+#[path = "actor_idle_park.rs"]
+mod idle_park;
+#[cfg(test)]
+#[path = "actor_idle_park_tests.rs"]
+mod idle_park_tests;
+
 #[path = "actor_late_resets.rs"]
 mod late_resets;
 #[path = "actor_leaving.rs"]
@@ -4276,6 +4282,9 @@ impl TicketPhase {
 enum TicketKind {
     /// A session's first data socket.
     Initial,
+    /// A data socket attached after an idle park. Same attachment path as
+    /// [`Self::Initial`], but a refused ticket does not close the session.
+    Wake,
     /// A replacement data socket for a rotation or recovery attempt, with
     /// the purpose sent in its `ROTATE_PREPARE` or `RECOVERY_BEGIN`.
     Candidate(DataAttachmentPurpose),
@@ -4285,7 +4294,7 @@ impl TicketKind {
     /// The purpose of a candidate ticket; an initial ticket has none.
     fn candidate_purpose(&self) -> Option<&DataAttachmentPurpose> {
         match self {
-            Self::Initial => None,
+            Self::Initial | Self::Wake => None,
             Self::Candidate(purpose) => Some(purpose),
         }
     }
@@ -5626,6 +5635,9 @@ struct DeviceSession {
     /// 128 entries for legacy and incompatible peers even when the process is
     /// configured for the opt-in small-256 profile.
     max_roster_entries: usize,
+    /// Opt-in idle-parked data socket. Disabled unless both peers selected
+    /// `idle-data-park-v1`.
+    idle_park: idle_park::SessionPark,
 }
 
 /// Whether this relay's device data route would admit a rotation candidate
@@ -9761,6 +9773,11 @@ impl RelayActor {
             .features
             .iter()
             .any(|feature| feature == tunnel_protocol::ROTATE_WARM_CANDIDATE_FEATURE);
+        let idle_data_park = self.options.idle_data_park_seconds > 0
+            && hello
+                .features
+                .iter()
+                .any(|feature| feature == tunnel_protocol::IDLE_DATA_PARK_FEATURE);
         let profile = if hello
             .features
             .iter()
@@ -9963,6 +9980,7 @@ impl RelayActor {
                 http_window_large_pool,
                 http_response_growth,
                 http_body_zstd: http_body_zstd.selected(),
+                idle_data_park: idle_data_park && matches!(profile, RuntimeProfile::M2),
                 http_window_framing: http_stream::HttpWindows::framing_selected(
                     http_open_256,
                     &hello.features,
@@ -10187,6 +10205,9 @@ impl RelayActor {
                 freeze_timing: FreezeTiming::default(),
                 warm: warm::SessionWarm::new(
                     advertises_warm_candidate && matches!(profile, RuntimeProfile::M2),
+                ),
+                idle_park: idle_park::SessionPark::selected(
+                    idle_data_park && matches!(profile, RuntimeProfile::M2),
                 ),
             }),
         );
@@ -10520,7 +10541,8 @@ impl RelayActor {
     /// deadline, for a ticket of an earlier generation, or when another socket
     /// was attached in the meantime.
     async fn end_session_left_without_data(&mut self, refused: Option<Ticket>) {
-        let Some(ticket) = refused.filter(|ticket| !ticket.is_candidate()) else {
+        let Some(ticket) = refused.filter(|ticket| matches!(ticket.kind, TicketKind::Initial))
+        else {
             return;
         };
         let key = self
@@ -10674,10 +10696,12 @@ impl RelayActor {
         if current_identity.spki_fingerprint != spki {
             return Err(RelayError::Unauthorized);
         }
+        let wake_attach = matches!(ticket.kind, TicketKind::Wake);
         let session = self
             .sessions
             .get_mut(&ticket.scope())
             .ok_or(RelayError::Conflict("control connection is not active"))?;
+        let attached_key = session.key.clone();
         if session.key.session_id != ticket.session_id
             || session.key.epoch != ticket.epoch
             || session
@@ -10819,6 +10843,20 @@ impl RelayActor {
         } else {
             session.active_carrier = Some(registered);
             session.told_ready = true;
+            if matches!(ticket.kind, TicketKind::Wake) {
+                session.generation = ticket.generation;
+                session.connection_id = ticket.connection_id.clone();
+                if let Some(rotation) = session.rotation.as_mut() {
+                    let _ = rotation
+                        .state
+                        .adopt_parked_wake(ticket.generation, ticket.connection_id.clone());
+                }
+                let _ = session.idle_park.transition(idle_park::ParkEvent::Woke);
+                session.idle_park.wake_deadline = None;
+                session.idle_park.note_busy();
+            } else if session.idle_park.is_selected() {
+                session.idle_park.note_idle(Instant::now());
+            }
         }
         tracing::info!(
             tenant_id = %session.identity.tenant_id,
@@ -10827,6 +10865,9 @@ impl RelayActor {
             epoch = session.key.epoch,
             phase = "data_attached",
         );
+        if wake_attach {
+            self.finish_park_wake(&attached_key);
+        }
         Ok(DataRegistration {
             carrier,
             rx,
@@ -10886,11 +10927,29 @@ impl RelayActor {
             });
             return freeze_hold::Admission::Refused;
         };
-        if session.identity.tenant_id != consumer.tenant_id
-            || !session
-                .active_carrier
-                .as_ref()
-                .is_some_and(DataCarrier::accepts_open)
+        if session.identity.tenant_id != consumer.tenant_id {
+            let _ = response.send(EchoOutcome::Failure {
+                code: "DEVICE_OFFLINE",
+                execution: "not_dispatched",
+            });
+            return freeze_hold::Admission::Refused;
+        }
+        let park_hold = Self::park_hold_needed(session);
+        if park_hold {
+            return self.hold_park_echo(DispatchRequest {
+                consumer,
+                device_id,
+                service_id,
+                grant,
+                body,
+                consumer_expires_at,
+                response,
+            });
+        }
+        if !session
+            .active_carrier
+            .as_ref()
+            .is_some_and(DataCarrier::accepts_open)
         {
             let _ = response.send(EchoOutcome::Failure {
                 code: "DEVICE_OFFLINE",
@@ -11217,6 +11276,18 @@ impl RelayActor {
         if session.identity.tenant_id != consumer.tenant_id {
             let _ = response.send(Err(RelayError::Forbidden));
             return freeze_hold::Admission::Refused;
+        }
+        let park_hold = Self::park_hold_needed(session);
+        if park_hold {
+            return self.hold_park_stream(
+                consumer,
+                device_id,
+                service_id,
+                StreamOpenContext { grant, admission },
+                consumer_expires_at,
+                request_id,
+                response,
+            );
         }
         if Self::owner_not_ready(session) {
             let _ = response.send(Err(RelayError::OwnerNotReady));
@@ -12749,6 +12820,9 @@ impl RelayActor {
             return HttpGroupAvailability::Offline;
         }
         let Some(carrier) = session.active_carrier.as_ref() else {
+            if session.idle_park.parked_or_waking() {
+                return HttpGroupAvailability::Ready;
+            }
             return HttpGroupAvailability::Offline;
         };
         if !carrier.accepts_open_for(session) {
@@ -19933,6 +20007,12 @@ impl RelayActor {
                 // Owner to connector only.
                 self.protocol_failure(&key, "UNEXPECTED_ROTATE_WARM").await;
             }
+            ControlMessage::DataParked(parked) => {
+                self.handle_data_parked(&key, parked);
+            }
+            ControlMessage::DataWake(_) | ControlMessage::DataPark(_) => {
+                self.protocol_failure(&key, "UNEXPECTED_DATA_PARK").await;
+            }
             ControlMessage::RecoveryClosed(closed) => {
                 self.handle_recovery_closed(&key, closed).await;
             }
@@ -22759,6 +22839,15 @@ impl RelayActor {
         let wall = Utc::now();
         self.ask_for_device_changes();
         let mut keys = Vec::new();
+        let park_keys: Vec<SessionKey> = self
+            .sessions
+            .values()
+            .filter(|session| session.idle_park.is_selected())
+            .map(|session| session.key.clone())
+            .collect();
+        for key in park_keys {
+            self.maintain_idle_park(&key);
+        }
         let mut maintenance_epoch = Vec::with_capacity(self.sessions.len());
         let mut oldest_confirmed_lease_age = Duration::ZERO;
         if let Some(pause) = self.pause_watch.tick(now, wall) {
@@ -24101,6 +24190,19 @@ impl RelayActor {
             self.finish_rotation_if_ready(&key);
         }
         if active_lost
+            && self.session_for(&key).is_some_and(|session| {
+                session.idle_park.phase == idle_park::ParkPhase::Parking
+                    || session.idle_park.phase == idle_park::ParkPhase::Parked
+            })
+        {
+            self.complete_idle_park(&key);
+        } else if active_lost
+            && self
+                .session_for(&key)
+                .is_some_and(|session| session.idle_park.phase == idle_park::ParkPhase::Waking)
+        {
+            self.fail_park_wake(&key, "DEVICE_OFFLINE");
+        } else if active_lost
             && self
                 .session_for(&key)
                 .is_some_and(|session| session.profile.supports_rotation())
@@ -24188,6 +24290,7 @@ impl RelayActor {
         let Some(mut session) = self.remove_session(&key.scope()) else {
             return;
         };
+        self.refuse_park_holds_on_close(&mut session);
         // Before anything else, the release of the owner above all: no data
         // socket of this session writes another queued frame.
         if self.lets_the_queue_out(reason) {
@@ -24842,9 +24945,13 @@ impl RelayActor {
                 status.drain_proofs.iter().filter(|proof| **proof).count()
             });
             let attached_sockets = session.attached_sockets();
-            let sockets = status
-                .as_ref()
-                .map_or(attached_sockets, |status| status.socket_count);
+            let sockets = if session.idle_park.parking_or_parked() {
+                attached_sockets
+            } else {
+                status
+                    .as_ref()
+                    .map_or(attached_sockets, |status| status.socket_count)
+            };
             let rotation_started_at_ms = status.as_ref().and_then(|status| status.started_at_ms);
             let rotation_deadline_ms = status.as_ref().and_then(|status| status.deadline_ms);
             let rotation_recovery_reason = status
@@ -28420,6 +28527,7 @@ mod stream_identity_tests {
             http_reclaim: Default::default(),
             http_retirement: None,
             max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
+            idle_park: super::idle_park::SessionPark::default(),
         };
         let (command_tx, command_rx) = mpsc::channel(4);
         let (terminal_tx, terminal_cleanup_rx) = mpsc::channel(super::TERMINAL_CLEANUP_BATCH);
@@ -30650,6 +30758,7 @@ mod stream_identity_tests {
                     http_reclaim: Default::default(),
                     http_retirement: None,
                     max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
+                    idle_park: super::idle_park::SessionPark::default(),
                 },
                 control_rx,
             )
@@ -35021,6 +35130,7 @@ mod stream_identity_tests {
             http_reclaim: Default::default(),
             http_retirement: None,
             max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
+            idle_park: super::idle_park::SessionPark::default(),
         }
     }
 

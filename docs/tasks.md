@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T18:35:11+10:00
+Last updated: 2026-12-28T21:21:44+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -2038,6 +2038,7 @@ cargo test --workspace --locked
 | AU-IDLE-07 | [x] Identify the joint refusal diagnostic test changes needed for item 8. | verified local | codex-shearwater | [Fixture review](quiet-tls-refusals.md#source-check-at-9ae63cb9) for `9ae63cb9` with `e25b7849`. Static scope only. Both helper calls remain unchanged. AU-IDLE-08 tracks the integrated fixture and the remaining checks. | 2026-12-28T10:40:48+10:00 |
 | AU-IDLE-08 | [ ] Verify exactly one classified refusal per failed handshake on both listener paths with buffered and quiet TLS. | implemented awaiting verification | codex-shearwater | The [listener fixtures and serial commands](quiet-tls-refusals.md) cover device and consumer failures with both implementations and admission states. The private scrape runs both file modes, distinguishes HTTP 503 from a failed handshake and checks feature-off absence. Rerun M6-C154 and M6-C156. Compiler, Clippy, loopback and full acceptance results remain open. | — |
 | AU-IDLE-09 | [x] Include the file-only device TLS setting in the relay rollback inventory. | verified local | codex-shearwater | [Source inventory and guide checks](quiet-tls-refusals.md#serial-checks-after-build-authorization) passed. Only `device_quiet_tls` differs from `8e85354c` and `d9e25628` in the inventory, and the earlier public-field revision already knew it. The operator table also lacked the existing `redis_transport` row. Both keys are now listed. | 2026-12-28T11:06:46+10:00 |
+| AU-IDLE-10 | [ ] Park an idle WebSocket data socket on opt-in, then wake it for the next OPEN. | implemented awaiting verification | grok-4.7 | Default `idle_data_park_seconds = 0` keeps two steady-state sockets. A positive value selects `idle-data-park-v1` only for an exit that advertised it. On this worktree, `cargo fmt --all -- --check`, scoped Clippy (`-D warnings`), `cargo test --locked -j 2 -p tunnel-protocol --lib` (210), `-p tunnel-relay --lib` (1856) and `-p tunnel-exit-node --lib` (809 passed, 1 ignored) passed. The [macOS parked sample](idle-exit-measurements.md#macos-idle-parked-data-socket-sample) held 16 and 48 device sockets for 16 and 48 parked exits, against 32 and 96 on the default path. RSS slope was 60,928 bytes (59.5 KiB) default and 56,320 bytes (55.0 KiB) parked. Workspace tests, hosted CI and a 20,000-exit measurement remain open. | — |
 
 ## Updating rules
 
@@ -6295,3 +6296,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T18:35:11+10:00 | AU-IDLE-02 | macOS small-sample baseline | Merged `8211aca4` onto current `origin/main` `d042a3df` as `bde2f2ee`. Device-only fixture, H2 lifetime and QUIC layout tests passed. Fresh-process loopback RSS at 16 and 48 exits: WebSocket 45.5 KiB, HTTP/2 202.75 KiB, HTTP/3 184.0 KiB per additional exit. T3 was not measured. This is not a 20,000-exit result. |
 | 2026-12-28T18:35:11+10:00 | AU-IDLE-H2-01 | local lifetime checks | `m6_listener_room` passed 4 of 4 and strict Clippy in both feature modes at `bde2f2ee`. Device acceptance and RSS comparison remain open. |
 | 2026-12-28T18:35:11+10:00 | AU-QUIC-EVENTS-01 | native layout reports | Four Quinn protocol and two MASQUE layout tests passed in both feature modes at `bde2f2ee`. RSS comparison remains open. |
+| 2026-12-28T21:21:44+10:00 | AU-IDLE-10 | implementation and macOS sample | On `11aa3aef` plus this change, scoped fmt, Clippy and lib tests passed for protocol (210), relay (1856) and exit-node (809 passed, 1 ignored). Device-only loopback RSS at 16 and 48 WebSocket exits: default 60,928 bytes (59.5 KiB) with two sockets per exit; parked 56,320 bytes (55.0 KiB) with one socket per exit. Workspace and 20,000-exit checks remain open. |

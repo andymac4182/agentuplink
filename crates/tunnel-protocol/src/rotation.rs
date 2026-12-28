@@ -1842,6 +1842,48 @@ impl RotationState {
         Ok(RecoveryReport { replay, failures })
     }
 
+    /// Adopt a data socket attached after an idle park.
+    ///
+    /// The session stayed `Active` with no data carrier. The wake generation
+    /// must be strictly greater than every generation this session has used,
+    /// and the connection ID must be unused. The machine stays `Active`.
+    pub fn adopt_parked_wake(
+        &mut self,
+        generation: u64,
+        connection_id: impl Into<String>,
+    ) -> Result<(), RotationError> {
+        if self.phase != RotationPhase::Active || self.attempt.is_some() {
+            return Err(RotationError::InvalidPhase {
+                expected: RotationPhase::Active,
+                actual: self.phase,
+            });
+        }
+        let connection_id = connection_id.into();
+        validate_identifier("connection_id", &connection_id)?;
+        if generation <= self.generation_high_watermark {
+            return Err(RotationError::GenerationNotMonotonic {
+                previous: self.generation_high_watermark,
+                proposed: generation,
+            });
+        }
+        if !self.used_connection_ids.insert(connection_id.clone()) {
+            return Err(RotationError::ConnectionReuse);
+        }
+        if self.used_connection_ids.len() > MAX_CONNECTION_ID_HISTORY {
+            self.close();
+            self.terminal_reason = Some(RotationTerminalReason::ConnectionHistoryExhausted);
+            return Err(RotationError::ConnectionHistoryExhausted {
+                maximum: MAX_CONNECTION_ID_HISTORY,
+            });
+        }
+        self.allocated_connections.clear();
+        self.allocated_connections.insert(connection_id.clone());
+        self.active_generation = generation;
+        self.active_connection_id = connection_id;
+        self.generation_high_watermark = generation;
+        Ok(())
+    }
+
     /// Force the state machine closed.  No transport remains allocated.
     pub fn close(&mut self) {
         self.attempt = None;
@@ -4357,5 +4399,25 @@ mod tests {
             DeadlineForcedConnectorMissing.deadline_forced(),
             DeadlineForcedConnectorMissing
         );
+    }
+
+    #[test]
+    fn parked_wake_adopts_a_greater_generation_and_stays_active() {
+        let mut machine = state();
+        machine
+            .adopt_parked_wake(4, "data-wake")
+            .expect("wake generation");
+        assert_eq!(machine.phase(), RotationPhase::Active);
+        assert_eq!(machine.active_generation(), 4);
+        assert_eq!(machine.active_connection_id(), "data-wake");
+        assert_eq!(machine.generation_high_watermark(), 4);
+        assert!(matches!(
+            machine.adopt_parked_wake(4, "data-again"),
+            Err(RotationError::GenerationNotMonotonic { .. })
+        ));
+        assert!(matches!(
+            machine.adopt_parked_wake(5, "data-old"),
+            Err(RotationError::ConnectionReuse)
+        ));
     }
 }
