@@ -1,8 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T20:38:32+10:00
-Last updated: 2026-12-27T07:48:37+10:00
-Last updated: 2026-12-27T07:35:23+10:00
+Last updated: 2026-12-28T11:02:40+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1870,6 +1868,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | AU-REDIS-DRIVER-01 | [x] Release queue space for a cancellation that shares a notification with an earlier collection. | verified local | codex-kookaburra | [Client checks at `52758b1c`](testing.md#shared-redis-driver-schedules). The next caller reclaimed both slots and all 28 bytes before Redis answered the first request. Dropping a drain preserved its marker. | 2026-12-27T20:36:55+10:00 |
 | AU-REDIS-DRIVER-02 | [x] Wake capacity waiters on driver drop and refund failed publication. | verified local | codex-kookaburra | [Client checks at `52758b1c`](testing.md#shared-redis-driver-schedules). Driver drop closes admission. Both blocked callers woke with no clock advance. Failed publication returned the complete command and byte reservation. | 2026-12-27T20:36:55+10:00 |
 | AU-REDIS-DRIVER-03 | [x] Decide deadlines and withdrawal for each request in a batch. | verified local | codex-kookaburra | [Client checks at `52758b1c`](testing.md#shared-redis-driver-schedules). Each dispatch has a fresh deadline sample and an atomic choice between withdrawal and hand-off. Grouped replies stay aligned even when the caller leaves. | 2026-12-27T20:36:55+10:00 |
+| AU-REDIS-FIXTURE-01 | [ ] Require child-owned startup for plain and TLS Redis tests. | implemented awaiting verification | codex-cotinga | The [two occupied-port tests](testing.md#disposable-redis-startup) passed on loopback Redis 8.10.3. Rerun them with the six existing real cases, default client suite, formatting and strict client Clippy on the committed revision. | — |
 
 On macOS arm64 at `f85eba7e`, Rust 1.100.1 and Node 26.15.1, 14 focused Rust tests and 21 AI SDK tests passed.
 Workspace formatting and strict all-targets Clippy for the eight named crates passed.
@@ -5826,3 +5825,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T20:24:27+10:00 | AU-REDIS-DRIVER-02 | first completion | At `7215ecfb` the first waiter missed both owner shutdowns and a second publication remained pending. All three regressions passed on the patch, including the unsent and unanswered outcome checks. Client fmt, strict all-target Clippy and 64 default tests passed on macOS arm64 with Rust 1.100.1. Six loopback cases ignored. [Commands and scope](testing.md#shared-redis-driver-schedules). |
 | 2026-12-27T20:35:05+10:00 | AU-REDIS-DRIVER-03 | first completion | With the tests at `dc0ea661` the expired group and withdrawn write reached the peer. The fixed driver passed the three deadline boundaries, withdrawal in either order, reuse and driver loss before the first write. On macOS arm64 with Rust 1.100.1, client fmt, the default library check, strict all-target Clippy and 68 default tests passed. Six loopback cases ignored. [Commands and scope](testing.md#shared-redis-driver-schedules). |
 | 2026-12-27T20:36:55+10:00 | AU-REDIS-DRIVER-01, AU-REDIS-DRIVER-02, AU-REDIS-DRIVER-03 | re-verified | On `52758b1c`, macOS 27.0 arm64, Rust 1.100.1 and disposable loopback Redis 8.10.3, all 74 client tests passed including six real Redis cases. Workspace formatting, the default client library check, strict library and all-target client Clippy and the [three regression filters](testing.md#shared-redis-driver-schedules) passed. AU-FORMAL-01, workspace builds, relay acceptance and hosted CI remain separate. |
+| 2026-12-28T10:58:40+10:00 | AU-REDIS-FIXTURE-01 | new scope | At `d9e25628` the fixture accepted an open plain port before its Redis child reported readiness. The first run ID could come from another listener before tests wrote keys or flushed scripts. Require a private child readiness signal for both plain and TLS and test occupied ports without probing them. |

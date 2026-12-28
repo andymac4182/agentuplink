@@ -1094,6 +1094,47 @@ not close AU-FORMAL-01. The existing [word tests](../crates/redis-transport/loom
 assume both callers are visible to the sweep and check hand-off without
 a competing withdrawal. Wider network acceptance and hosted CI remain separate.
 
+### Disposable Redis startup
+
+The [opt-in Redis cases](../crates/redis-transport/tests/real.rs) start a
+separate child for each plain or TLS endpoint on `127.0.0.1`. The
+[launcher](../crates/redis-transport/tests/support/disposable.rs) checks
+that the child is running and reads its private startup log. It waits for
+Redis to report readiness after binding. Only a logged bind conflict
+allows another attempt, with a limit of five attempts. No readiness check
+connects to the port.
+
+The two `occupied_` cases keep a synthetic listener open while Redis tries
+to bind its address. Each attempt must report a conflict and nonblocking
+`accept` must return `WouldBlock`. The certificate tests vary the server
+certificate and dial the bound IPv4 address even for the name mismatch.
+The refused connection uses a bound socket that never listens.
+
+Run from a fresh worktree with the pinned toolchain, cached dependencies,
+a TLS-capable `redis-server` and GNU `timeout`. The first test command runs
+just the two collisions. The last runs the whole client crate including
+the opt-in cases. The temporary directory is private to this run.
+
+```sh
+(
+set -eu
+export RUSTUP_TOOLCHAIN=1.100.1 CARGO_NET_OFFLINE=true
+export CARGO_TARGET_DIR="$PWD/target" TMPDIR="$PWD/target"
+export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=1
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+unset TEST_REDIS_URL REDIS_URL TUNNEL_CATALOG_REDIS_URL REDIS_TWIN_TEST_ADDRESS
+mkdir -m 700 "$CARGO_TARGET_DIR"
+cargo --locked fmt -p redis-transport -- --check
+cargo --locked fmt --all -- --check
+timeout -k 5s 240s cargo test --locked -j 1 -p redis-transport --test real occupied_ -- --ignored --test-threads=1
+timeout -k 5s 120s cargo clippy --locked -j 1 -p redis-transport --all-targets -- -D warnings
+timeout -k 5s 120s cargo test --locked -j 1 -p redis-transport
+timeout -k 5s 120s cargo test --locked -j 1 -p redis-transport -- --include-ignored --test-threads=1
+test -z "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'redis-contract-*' -print -quit)"
+cargo clean --locked
+)
+```
+
 ## Frame parsing and transport conformance
 
 Give the frame codec independent tests before introducing real sockets. Test round trips, negotiated versions, unknown frame kinds, malformed lengths, truncated payloads, invalid encoding, duplicate identifiers, sequence violations, binary payloads, and configured maximum sizes. Parsing must reject oversized input before allocating according to an attacker-supplied length.
