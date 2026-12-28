@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import runpy
 import signal
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -385,28 +386,6 @@ class RestartChecks(unittest.TestCase):
         fleet.options.within = None
         fleet.grow(self.held, empty)
 
-    def test_beside_calls_private_exits_with_another_sign_in(self):
-        fleet = self.fleet
-        fleet.options = options("--ws", "1", "--t3", "1", "--calls", "4x0/16", "--beside", "2")
-        fleet.run = Mock(return_value='{"answered":4}')
-
-        def spawn(name, command, **kwargs):
-            self.assertEqual(name, "beside")
-            self.assertNotIn("--t3", command)
-            self.assertEqual(command[command.index("--other") + 1], "true")
-            child = Mock(returncode=0)
-            child.communicate.return_value = (b'{"answered":2}', None)
-            fleet.children.append(child)
-            return child
-
-        fleet.spawn = spawn
-        fleet.call(self.held)
-        self.assertEqual(fleet.report.call_count, 2)
-        for result in fleet.report.call_args_list:
-            self.assertEqual(result.kwargs["beside"]["answered"], 2)
-            self.assertEqual(result.kwargs["answered"], 4)
-        self.assertEqual(fleet.children, [fleet.relay])
-
     def test_t3_alone_cannot_supply_a_private_beside_caller(self):
         errors = io.StringIO()
         with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
@@ -428,6 +407,260 @@ class RestartChecks(unittest.TestCase):
                     self.assertEqual(command[command.index("--device-host") + 1], "device.test")
                 self.assertEqual("--mark" in files, bool(extra))
                 self.assertEqual("--beside" in files, bool(extra))
+
+
+class BesideChecks(unittest.TestCase):
+    """Real progress files and controlled process exits, without launching workers."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.now = 100 * SECOND
+        self.enterContext(patch.dict(Fleet.call.__globals__, switch_time_ns=lambda: self.now))
+        self.held = dict(ws=4, h2=1, h3=0, t3=1)
+        self.args = ("--ws", "4", "--h2", "1", "--t3", "1", "--calls", "4x0/16",
+                     "--callers", "3", "--call-seconds", "1", "--beside", "2")
+        fleet = self.fleet = Fleet(options(*self.args), Path(temporary.name))
+        fleet.spawn = self.spawn
+        fleet.run = Mock(side_effect=AssertionError("ordinary caller used for --beside"))
+        fleet.relay = Mock()
+        fleet.children.append(fleet.relay)
+        fleet.report = Mock()
+        fleet.snapshot = lambda: {}
+        fleet.compare = lambda *_: {}
+        fleet.counts = lambda: {"losses": 0}
+        self.jobs = []
+        self.delay = 0
+        self.stuck = None
+        self.status = {}
+        self.summaries = {}
+        # Out of order, with just one intersection. Ordinary totals can also
+        # include late successes that did not supply any progress record.
+        self.spans = {
+            "beside": [(1, 1_500_000_000, 1_600_000_000), (0, SECOND, 1_020_000_000)],
+            "calls": [(2, 1_510_000_000, 1_580_000_000), (0, 1_040_000_000, 1_050_000_000),
+                      (1, 1_250_000_000, 1_340_000_000)],
+        }
+        self.ended = {"beside": 1_650_000_000, "calls": 1_990_000_000}
+        self.addCleanup(self.check_cleanup)
+
+    def spawn(self, name, command, *, stdout):
+        self.assertEqual(command[1], "call")
+        flags = dict(zip(command[2::2], command[3::2], strict=True))
+        self.assertEqual(flags["--switch-progress"], "true")
+        self.assertGreater(flags["--callers"], 0)
+        total = int(flags["--rate"]) * flags["--seconds"]
+        start = self.now
+        child = Mock(returncode=None)
+        child.poll.side_effect = lambda: child.returncode
+
+        def wait(*, timeout):
+            self.assertGreaterEqual(timeout, 0)
+            if child.kill.called:
+                child.returncode = -signal.SIGKILL
+                return child.returncode
+            if name == self.stuck:
+                raise subprocess.TimeoutExpired(name, timeout)
+            self.now = max(self.now, start + self.ended[name])
+            for index, sent, answered in self.spans[name]:
+                stdout.write(f"call {index} {start + sent} {start + answered}\n".encode())
+            summary = (json.dumps({"asked": total, "answered": total}) + "\n").encode()
+            stdout.write(self.summaries.get(name, summary))
+            child.returncode = self.status.get(name, 0)
+            return child.returncode
+
+        child.wait.side_effect = wait
+        self.fleet.children.append(child)
+        self.jobs.append((name, flags, stdout, child))
+        if name == "beside":
+            self.now += self.delay
+        return child
+
+    def check_cleanup(self):
+        self.assertEqual(self.fleet.children, [self.fleet.relay])
+        self.fleet.relay.kill.assert_not_called()
+        for _, _, stream, child in self.jobs:
+            self.assertTrue(stream.closed)
+            self.assertIsNotNone(child.returncode)
+
+    def reject(self, reason="overlapping successful"):
+        with self.assertRaisesRegex(SystemExit, reason):
+            self.fleet.call(self.held)
+        self.fleet.report.assert_not_called()
+
+    def test_beside_calls_private_exits_with_another_sign_in(self):
+        self.fleet.call(self.held)
+        self.assertEqual([name for name, *_ in self.jobs], ["beside", "calls"] * 2)
+        for index, (name, flags, _, _) in enumerate(self.jobs):
+            if name == "beside":
+                self.assertEqual(flags["--other"], "true")
+                self.assertNotIn("--t3", flags)
+                self.assertEqual((flags["--ws"], flags["--callers"]), (4, 32))
+            else:
+                self.assertNotIn("--other", flags)
+                self.assertEqual((flags["--ws"], flags["--t3"], flags["--callers"]),
+                                 (4 if index == 1 else 2, 1, 3))
+        reports = self.fleet.report.call_args_list
+        self.assertEqual([r.kwargs["spread"] for r in reports], ["many", "few"])
+        for result in reports:
+            self.assertEqual(result.kwargs["beside"]["answered"], 2)
+            self.assertEqual(result.kwargs["answered"], 4)
+            self.assertEqual(result.kwargs["beside_overlap"], {
+                "primary": dict(call=2, start_ns=1_510_000_000, answer_ns=1_580_000_000),
+                "beside": dict(call=1, start_ns=1_500_000_000, answer_ns=1_600_000_000),
+                "overlap_ns": 70_000_000,
+            })
+
+    def test_no_beside_keeps_the_single_summary_path(self):
+        self.fleet.options.beside = 0
+        self.fleet.run = Mock(return_value='{"asked":4,"answered":4}')
+        self.fleet.call(self.held)
+        self.assertFalse(self.jobs)
+        self.assertEqual(self.fleet.run.call_count, 2)
+        for command in self.fleet.run.call_args_list:
+            self.assertNotIn("--switch-progress", command.args)
+        for result in self.fleet.report.call_args_list:
+            self.assertNotIn("beside", result.kwargs)
+            self.assertNotIn("beside_overlap", result.kwargs)
+
+    def test_nonpositive_callers_durations_and_rates_cannot_start_either_side(self):
+        for flag, value in (("--callers", "0"), ("--callers", "-1"), ("--call-seconds", "0"),
+                            ("--few", "0"), ("--beside", "-1"), ("--calls", ","),
+                            ("--calls", "0x0/16"), ("--calls", "4x0/16,0x0/16")):
+            with self.subTest(flag=flag, value=value), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    options(*self.args, flag, value)
+        self.fleet.options.callers = 0
+        self.reject("--callers")
+        self.assertFalse(self.jobs)
+
+    def test_a_step_without_private_exits_cannot_silently_skip_the_second_caller(self):
+        self.held.update(ws=0, h2=0)
+        self.reject("private exits")
+        self.assertFalse(self.jobs)
+
+    def test_delayed_primary_startup_cannot_use_an_already_finished_secondary(self):
+        self.delay = 2 * SECOND
+        self.reject()
+
+    def test_early_secondary_completion_cannot_pass_on_two_successful_totals(self):
+        self.spans["beside"] = [(0, SECOND, SECOND + 1), (1, SECOND + 2, SECOND + 3)]
+        self.ended["beside"] = SECOND + 4
+        self.reject()
+
+    def test_intersecting_first_to_last_ranges_can_hide_a_gap_between_requests(self):
+        self.spans["calls"] = self.spans["calls"][1:]
+        self.reject()
+
+    def test_touching_endpoints_do_not_count(self):
+        self.spans["calls"] = [(0, 1_020_000_000, 1_500_000_000)]
+        self.reject()
+
+    def test_one_nanosecond_and_equal_call_indices_across_processes_are_valid(self):
+        self.delay = 20_000_000
+        self.spans["beside"] = [(0, SECOND, 1_020_000_001)]
+        self.spans["calls"] = [(0, SECOND, 1_040_000_000)]
+        self.fleet.call(self.held)
+        for result in self.fleet.report.call_args_list:
+            proof = result.kwargs["beside_overlap"]
+            self.assertEqual(proof["overlap_ns"], 1)
+            self.assertEqual(proof["primary"]["start_ns"], 1_020_000_000)
+
+    def test_no_progress_on_either_side_cannot_pass_on_a_complete_summary(self):
+        for role in ("beside", "calls"):
+            with self.subTest(role=role), patch.dict(self.spans, {role: []}):
+                self.reject()
+
+    def test_each_spread_needs_its_own_evidence(self):
+        def remove_evidence(*args, **kwargs):
+            self.spans["calls"].clear()
+
+        self.fleet.report.side_effect = remove_evidence
+        with self.assertRaisesRegex(SystemExit, "overlapping successful"):
+            self.fleet.call(self.held)
+        self.fleet.report.assert_called_once()
+        self.assertEqual(self.fleet.report.call_args.kwargs["spread"], "many")
+
+    def test_reading_both_summaries_does_not_stretch_the_cpu_sample(self):
+        traffic = script["SwitchTraffic"]
+        finish = traffic.finish
+
+        def slow_read(reader, windows):
+            self.now += 3 * SECOND
+            return finish(reader, windows)
+
+        self.fleet.options.calls = "4x0/16,5x128/256"
+        self.fleet.snapshot = lambda: self.now
+        self.fleet.compare = lambda before, after: dict(sample_ns=after - before)
+        with patch.object(traffic, "finish", slow_read):
+            self.fleet.call(self.held)
+        reports = [r.kwargs for r in self.fleet.report.call_args_list]
+        self.assertEqual([r["asked"] for r in reports], [4, 4, 5, 5])
+        self.assertEqual([r["sample_ns"] for r in reports], [self.ended["calls"]] * 4)
+
+    def test_both_summaries_must_match_the_progress_and_configured_offers(self):
+        for role in ("beside", "calls"):
+            for invalid in (b"", b"{}\n", b'{"asked":2,"answered":1}\n', b'{"asked":4,"answered":4}',
+                            b'{"asked":2,"answered":2}\n{}\n', b'{"asked":4,"answered":0}\n'):
+                with self.subTest(role=role, invalid=invalid), patch.dict(self.summaries, {role: invalid}):
+                    self.reject("evidence failed")
+
+    def test_invalid_or_duplicate_progress_fails_even_with_a_real_intersection(self):
+        for role in ("beside", "calls"):
+            for bad in [(0, SECOND, SECOND + 1), (8, SECOND, SECOND + 1), (3, -1, SECOND),
+                        (3, SECOND, SECOND), (3, SECOND + 1, SECOND)]:
+                with self.subTest(role=role, bad=bad), patch.dict(self.spans, {role: self.spans[role] + [bad]}):
+                    self.reject("invalid switch call evidence")
+
+    def test_a_buffered_record_cannot_postdate_its_own_worker(self):
+        self.ended["beside"] = 1_550_000_000
+        self.reject("observation window")
+
+    def test_the_drain_budget_cannot_supply_an_overlap(self):
+        for end in (12 * SECOND, 13 * SECOND):
+            with self.subTest(end=end):
+                for name in self.spans:
+                    self.spans[name] = [(0, end - 1, end)]
+                    self.ended[name] = 14 * SECOND
+                self.reject("observation window")
+
+    def test_both_workers_can_finish_draining_at_the_shared_deadline(self):
+        self.ended = dict.fromkeys(self.ended, 42 * SECOND)
+        self.fleet.call(self.held)
+        self.assertEqual(self.fleet.report.call_count, 2)
+        self.assertEqual([job.wait.call_args.kwargs["timeout"] for *_, job in self.jobs], [42, 0, 42, 0])
+
+    def test_the_two_processes_share_a_single_deadline_even_on_a_clean_exit(self):
+        self.ended["beside"] = 41 * SECOND
+        self.ended["calls"] = 42 * SECOND + 1
+        self.reject("Timeout")
+        self.assertEqual(self.jobs[1][3].wait.call_args.kwargs["timeout"], 1)
+
+    def test_timeout_on_either_caller_reaps_all_remaining_workers(self):
+        for role in ("beside", "calls"):
+            with self.subTest(role=role):
+                self.stuck = role
+                self.reject("Timeout")
+                for name, _, _, child in self.jobs[-2:]:
+                    self.assertEqual(child.kill.called, name == role or role == "beside")
+                    self.assertLessEqual(child.wait.call_args.kwargs["timeout"], 42)
+
+    def test_a_failed_worker_cannot_supply_evidence(self):
+        for name, role in (("beside", "secondary"), ("calls", "primary")):
+            with self.subTest(role=role), patch.dict(self.status, {name: 1}):
+                self.reject(f"{role} caller failed with status 1")
+
+    def test_failure_starting_the_primary_reaps_the_secondary(self):
+        def fail_second(name, command, *, stdout):
+            if name == "calls":
+                raise OSError("synthetic launch failure")
+            return self.spawn(name, command, stdout=stdout)
+
+        self.fleet.spawn = fail_second
+        with self.assertRaisesRegex(OSError, "synthetic launch failure"):
+            self.fleet.call(self.held)
+        self.fleet.report.assert_not_called()
+        self.jobs[0][3].kill.assert_called_once()
 
 
 if __name__ == "__main__":

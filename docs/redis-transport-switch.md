@@ -89,8 +89,8 @@ a fresh confirmation. A repaired lane still counts as a fallback. Only the
 21 requested changes appear in `signals` and `changed`.
 
 For the switching run, build the [caller](../crates/tunnel-test-harness/examples/relay_fleet/call.rs)
-and driver together. Only `--faults redis-transport:maintenance` and
-`--faults redis-transport:authorization` request per-call timing. The driver
+and driver together. The `redis-transport:maintenance` and
+`redis-transport:authorization` faults request per-call timing. The driver
 waits for the first whole, checked response before pacing the changes. It
 requires a distinct successful call overlapping each interval from sending
 `SIGHUP` to observing its confirmation. A new request must also start and

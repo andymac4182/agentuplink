@@ -65,6 +65,22 @@ def answer_limit(value):
     return seconds
 
 
+def beside_problem(options, held=None):
+    if not options.beside:
+        return None
+    if options.beside < 0 or not options.calls.strip(","):
+        return "--beside needs a positive rate and --calls"
+    if options.callers < 1 or options.call_seconds < 1 or options.few < 1:
+        return "--beside needs positive --callers, --call-seconds and --few"
+    if any(not re.fullmatch(r"0*[1-9][0-9]*x[0-9]+/[0-9]+", offer)
+           for offer in filter(None, options.calls.split(","))):
+        return "--beside needs a positive primary rate in each --calls offer"
+    if not any((held[kind] if held is not None else getattr(options, kind)) > 0
+               for kind in KINDS if kind != "t3"):
+        return "--beside needs private exits at every step (--ws, --h2 or --h3), a T3-only fleet has none"
+    return None
+
+
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for kind in KINDS:
@@ -78,7 +94,8 @@ def arguments():
     parser.add_argument("--few", type=int, default=2, help="busy exits of each kind in the second round of calls")
     parser.add_argument("--callers", type=int, default=256)
     parser.add_argument("--beside", type=int, default=0,
-                        help="calls per second to private exits from another sign-in of the same user during --calls")
+                        help="calls per second to private exits from another sign-in of the same user, "
+                        "requiring overlapping successful requests with --calls")
     parser.add_argument("--restart", choices=["none", "kill", "stop"], default="none")
     parser.add_argument("--drop", action="store_true",
                         help="end one process with all its exits at once, as when a network goes")
@@ -126,10 +143,8 @@ def arguments():
             parser.error("invalid --steps")
         if steps[-1] != 1 or any(not 0 < step <= 1 for step in steps) or steps != sorted(steps):
             parser.error("--within needs increasing --steps ending at the full fleet")
-    if options.beside < 0 or (options.beside and not options.calls):
-        parser.error("--beside needs a positive rate and --calls")
-    if options.beside and options.ws + options.h2 + options.h3 < 1:
-        parser.error("--beside needs private exits (--ws, --h2 or --h3), a T3-only fleet has none")
+    if problem := beside_problem(options):
+        parser.error(problem)
     return options
 
 
@@ -418,6 +433,32 @@ class SwitchTraffic:
         return result, overlap
 
 
+def beside_overlap(primary, beside):
+    """Find one pair of successful requests with positive time in common."""
+    origin = min(primary.launched, beside.launched)
+
+    def ordered(traffic):
+        # Workers can report out of order. Walk the two sorted lists once,
+        # skipping intervals that end before the other side's next start.
+        return iter(sorted((start, end, index) for index, (start, end) in traffic.answers.items()))
+
+    def relative(span):
+        start, end, index = span
+        return dict(call=index, start_ns=start - origin, answer_ns=end - origin)
+
+    left, right = ordered(primary), ordered(beside)
+    main, other = next(left, None), next(right, None)
+    while main and other:
+        if main[1] <= other[0]:
+            main = next(left, None)
+        elif other[1] <= main[0]:
+            other = next(right, None)
+        else:
+            return dict(primary=relative(main), beside=relative(other),
+                        overlap_ns=min(main[1], other[1]) - max(main[0], other[0]))
+    raise SystemExit("--beside needs overlapping successful requests from both callers")
+
+
 class Fleet:
     def __init__(self, options, directory):
         self.options = options
@@ -673,6 +714,8 @@ class Fleet:
                     **self.compare(before, self.snapshot()))
 
     def call(self, held):
+        if problem := beside_problem(self.options, held):
+            raise SystemExit(problem)
         for asked in filter(None, self.options.calls.split(",")):
             rate, sizes = asked.split("x")
             up, down = sizes.split("/")
@@ -681,24 +724,81 @@ class Fleet:
                           for kind in KINDS}
                 before, counted = self.snapshot(), self.counts()
                 words = [word for kind, count in counts.items() for word in (f"--{kind}", count)]
-                beside = None
-                if self.options.beside and any(held[kind] for kind in KINDS if kind != "t3"):
-                    private = [word for kind in KINDS if kind != "t3" for word in (f"--{kind}", held[kind])]
-                    command = self.program("call", *private, "--other", "true", "--rate", self.options.beside,
-                                           "--seconds", self.options.call_seconds, "--callers", 32)
-                    beside = self.spawn("beside", command, stdout=subprocess.PIPE)
-                result = json.loads(self.run("call", *words, "--rate", rate, "--up", up, "--down", down,
-                                             "--seconds", self.options.call_seconds,
-                                             "--callers", self.options.callers))
-                if beside:
-                    output = beside.communicate()[0]
-                    self.children.remove(beside)
-                    if beside.returncode:
-                        raise SystemExit("second fleet caller failed")
-                    result["beside"] = json.loads(output)
-                after = self.counts()
+                primary = [*words, "--rate", rate, "--up", up, "--down", down,
+                           "--seconds", self.options.call_seconds, "--callers", self.options.callers]
+                if self.options.beside:
+                    result, after, snapshot = self.call_beside(held, primary, int(rate))
+                else:
+                    result = json.loads(self.run("call", *primary))
+                    after, snapshot = self.counts(), self.snapshot()
                 self.report("calls", spread=spread, **result, lost=after["losses"] - counted["losses"],
-                            **self.compare(before, self.snapshot()))
+                            **self.compare(before, snapshot))
+
+    def call_beside(self, held, primary, rate):
+        """Require concurrent checked calls in this spread, even if both summaries look good."""
+        seconds = self.options.call_seconds
+        private = [word for kind in KINDS if kind != "t3" for word in (f"--{kind}", held[kind])]
+        other = [*private, "--other", "true", "--rate", self.options.beside,
+                 "--seconds", seconds, "--callers", 32]
+
+        def reap(child):
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=TRANSPORT_TIMEOUT)
+            self.children.remove(child)
+
+        with contextlib.ExitStack() as resources:
+            def launch(name, words, offered):
+                # Separate files let both workers flush progress without waiting
+                # for the driver to read the other worker's output.
+                stream = resources.enter_context(tempfile.TemporaryFile(dir=self.directory))
+                traffic = SwitchTraffic(stream, offered * seconds)
+                child = self.spawn(name, self.program("call", *words, "--switch-progress", "true"), stdout=stream)
+                resources.callback(reap, child)
+                return child, traffic
+
+            secondary, side = launch("beside", other, self.options.beside)
+            main, first = launch("calls", primary, rate)
+            # One shared budget for setup, the one-second lead and the offer.
+            # The final 30 s can drain outstanding calls, never extend evidence.
+            until = side.launched + (TRANSPORT_TIMEOUT + 1 + seconds) * SECOND_NS
+            deadline = until + 30 * SECOND_NS
+
+            def finish(role, child):
+                timeout = f"Timeout waiting for --beside {role} caller"
+                remaining = deadline - switch_time_ns()
+                if remaining < 0:
+                    raise SystemExit(timeout)
+                try:
+                    status = child.wait(timeout=remaining / SECOND_NS)
+                except subprocess.TimeoutExpired:
+                    raise SystemExit(timeout) from None
+                ended = switch_time_ns()
+                if ended > deadline:
+                    raise SystemExit(timeout)
+                if status:
+                    raise SystemExit(f"--beside {role} caller failed with status {status}")
+                return ended
+
+            def summary(role, traffic, ended):
+                # A clean exit may leave the entire stream buffered. Reuse the
+                # switch driver's index, timestamp, record size and total checks.
+                traffic.stream.seek(0)
+                try:
+                    result, _ = traffic.finish([])
+                except SystemExit as error:
+                    raise SystemExit(f"--beside {role} evidence failed. {error}") from None
+                if any(end > ended or end >= until for _, end in traffic.answers.values()):
+                    raise SystemExit(f"--beside {role} call outside the observation window")
+                return result
+
+            side_end, main_end = finish("secondary", secondary), finish("primary", main)
+            # Exclude parsing and sorting progress records from CPU and rate samples.
+            after, snapshot = self.counts(), self.snapshot()
+            result = summary("primary", first, main_end)
+            result["beside"] = summary("secondary", side, side_end)
+            result["beside_overlap"] = beside_overlap(first, side)
+            return result, after, snapshot
 
     def attack(self, held):
         """Let hostile exits do each of their worst for a while, beside calls to the others."""

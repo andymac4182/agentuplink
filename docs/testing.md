@@ -249,12 +249,13 @@ of `4642aa7a` and `634a94ff` for good, on main `e68a99de` (task row M6-C939).
 
 ## Redis transport checks for fleet measurements
 
-Run the [fleet regressions](../scripts/test_relay_fleet_transport.py) with
-Python 3.11 or later. The [relay tests](../crates/tunnel-relay/tests/public/restart.rs)
+Run the [switch](../scripts/test_relay_fleet_transport.py) and
+[fleet measurement](../scripts/test_relay_fleet_mark.py) tests with Python
+3.11 or later. The [relay tests](../crates/tunnel-relay/tests/public/restart.rs)
 start a dedicated loopback `redis-server` per test on Unix.
 
 ```sh
-python3 -I -B scripts/test_relay_fleet_transport.py
+python3 -IB -m unittest discover -s scripts -p 'test_relay_fleet*.py'
 cargo --locked fmt --all -- --check
 cargo test --locked -p tunnel-test-harness --features fleet --example relay_fleet
 cargo test --locked -p tunnel-relay --lib redis_transport
@@ -263,7 +264,17 @@ cargo test --locked -p tunnel-relay --test public redis_transport_switch -- --ig
 cargo clippy --locked -p tunnel-relay -p tunnel-test-harness --all-targets --features tunnel-test-harness/fleet -- -D warnings
 ```
 
-The fleet tests use a controlled clock and appended logs. They cover startup
+### Concurrent callers during `--calls`
+
+With `--beside`, the [concurrent caller checks](relay-capacity.md#concurrent-callers) use two
+temporary progress files and a controlled clock. They reject a delayed
+primary, an early secondary, touching request endpoints and disjoint calls
+inside overlapping workloads. Each report needs its own positive intersection.
+The tests also check timeouts, cleanup and the ordinary one-summary path.
+
+### Redis transport changes during `--faults`
+
+The switch tests use a controlled clock and appended logs. They cover startup
 on a temporary 503 listener, duplicate activations, fresh listener records,
 21 ordered changes, a separate verification after calls finish, delayed warnings
 through shutdown, missing or malformed counters, and reuse of a log on restart.

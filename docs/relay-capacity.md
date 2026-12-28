@@ -442,6 +442,50 @@ For a five-second run, count replies in the intervals [1, 2), [2, 3) and
 first interval and 2,000 in the third, with none in the second, the
 minimum is zero.
 
+### Concurrent callers
+
+`--beside RATE` adds a second sign-in of the same user with the same
+grants. It calls only private exits, so each measured step needs at least
+one WebSocket, HTTP/2 or HTTP/3 exit. Supply a positive rate in every
+`--calls` offer and positive `--callers`, `--few` and `--call-seconds`.
+Omit `--beside` to keep the ordinary single caller and summary.
+
+For each offer at each step, both `many` and `few` need their own pair of
+overlapping successful requests. The driver compares individual intervals
+on the same host clock, even if responses arrive out of order. Two good
+summaries, overlapping process lifetimes or requests that only touch at one
+endpoint cannot pass. One pair establishes some concurrency. It cannot
+establish sustained contention or fairness across customers.
+
+The main report keeps the totals, first request per exit (`first`) and
+subsequent requests (`again`). The second summary stays under `beside`.
+`beside_overlap` gives one witness per report. Its `primary` and `beside`
+entries contain the worker's zero-based `call` index and `start_ns` and
+`answer_ns` relative to the **first worker launch**. Subtract the later
+start from the earlier answer to reproduce the positive `overlap_ns`.
+
+Both workers use `--switch-progress true` with separate temporary files.
+Each can report at most rate × seconds distinct successes completed inside
+its offer. The driver allows a shared ten seconds for setup, a one-second
+lead and the requested duration. A further 30 seconds can drain workers
+but cannot supply evidence. The driver samples CPU before parsing the files.
+
+Use a matching native caller that timestamps both HTTP paths immediately
+before `send_request`, after `sender.ready()` (REDIS-01-FLEET). The caller
+at `c3a6fa8f` includes time waiting to dispatch in the same record format.
+Its records alone cannot prove HTTP overlap.
+
+Once process tests are authorized, try a short Linux run with the rebuilt
+binaries and the driver's disposable loopback Redis. Check the arithmetic
+above on both `calls` rows.
+
+```sh
+python3 -IB scripts/relay-fleet.py --ws 4 --idle 1 --calls 500x0/256 \
+  --beside 500 --callers 8 --call-seconds 2 \
+  --relay "${CARGO_TARGET_DIR:?}/release/tunnel-relay" \
+  --program "${CARGO_TARGET_DIR:?}/release/examples/relay_fleet"
+```
+
 ### Restart answer deadline
 
 Without `--within`, a restart keeps the connection check and sends no probe
@@ -524,12 +568,6 @@ flushed at 45.2 s. Completion at 45.02 s supplies no answer. The sampled
   when changed. The private exits report cumulative milliseconds spent in
   backoff (`waited`), failed attempts (`failed`) and successful attempts
   (`joined`), plus the number of retries (`attempts`).
-* With `--calls`, `--beside RATE` runs a second sign-in of the same user
-  against the private exits with the same grants. Its results are under
-  `beside`. A T3-only fleet has no such exits and is rejected. This cannot
-  establish fairness across customers. The main call report retains the
-  totals and separates the first request per exit (`first`) from subsequent
-  requests (`again`).
 * For idle CPU comparisons omit `--within`. A marked run tracks session
   transitions even before callers start. Run the Redis transport log tests
   again when the relay counter and its verifier are joined. The verifier
