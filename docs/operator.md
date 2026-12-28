@@ -899,7 +899,7 @@ with `stage=connection_establishment class=timeout`.
 
 `redis_transport`, a top-level key, decides which of the relay's connections to
 Redis go over the workspace's own client,
-[`redis-transport`](../crates/redis-transport/README.md), in place of redis-rs:
+`redis-transport`, in place of redis-rs:
 
 - `"off"`, the same as no key: none.
 - `"maintenance"`: the two that renew owners and check devices.
@@ -1980,6 +1980,7 @@ New since 69a34bf1:
 | relay | `http_body_zstd_max_busy_percent` | Leave the bodies of new calls plain while this relay's threads are at least this busy, in percent, `1..=100`. |
 | relay | `http_open_renew` | Keep an offer fresh for the exits in use. |
 | relay | `max_waiting_calls` | Calls that may wait up to 2 seconds for one of the relay's own `max_pending_operations` places, `0..=8192`. |
+| relay | `redis_transport` | Which connections to Redis `redis-transport` carries in place of redis-rs: `"off"`, `"maintenance"` or `"authorization"`. |
 | relay | `share_exit_between_callers` | Keep places on an exit free for callers with few calls open there. |
 <!-- settings-since: end -->
 
