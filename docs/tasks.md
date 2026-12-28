@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T12:39:16+10:00
+Last updated: 2026-12-28T13:42:50+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1885,6 +1885,12 @@ cargo clippy --locked --all-targets -p tunnel-exit-node -p tunnel-connect -p tun
 cargo fmt --all -- --check
 node --test --test-reporter=spec packages/client/test/adapters/ai-sdk.test.ts
 ```
+
+## Shard capacity
+
+| ID | Task | Status | Owner | Acceptance or evidence | Completed at |
+|---|---|---|---|---|---|
+| AU-SHARD-CHECK-01 | [ ] Check one healthy shard's per-relay and aggregate receipts offline. | implemented awaiting verification | codex-pelican | [Checker and evidence limits](shard-capacity.md). All 17 synthetic Python tests passed, including a 20-second echo fixture and a 999-call relay hidden in 3,041 verified calls. Compare with the opt-in Rust output when available. Three distinct hosts sharing one Redis remain unverified. | — |
 
 ## Updating rules
 
@@ -5839,3 +5845,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T10:53:08+10:00 | AU-REDIS-DRIVER-07 | first completion | Both regressions reproduced on `abaa4ddc`. [Client tree `245f698cf59d`](testing.md#shared-redis-drain-schedules) passed eight cleanup checks and 17 drain tests including simulated publication gaps, exact command and byte credit and shutdown without a runtime. On macOS 27.0 arm64 with Rust 1.100.1, client and workspace formatting, the default library check, strict client Clippy and all 86 default tests passed. All 92 passed with disposable loopback Redis 8.10.3. AU-FORMAL-01 remains separate. |
 | 2026-12-28T12:12:32+10:00 | T3C-72 | new scope and implementation | Copied the generated contract and updated the non-scheduled T3 Code pin. Byte comparison and five synthetic property checks passed. Local acceptance is pending. |
 | 2026-12-28T12:34:49+10:00 | T3C-72 | first completion | On macOS arm64, `0a890a3e` with T3 Code `061f64d7` passed the strict contract comparison, the 45-operation inventory check with its existing push-address exclusions, 41 unit and nine store tests, formatting and strict workspace Clippy. The two local `verify.mjs` runs passed 13 steps each on Redis 8.10.3 and Node 26.15.1 with OpenID Connect and with passkeys behind the CloudFront stand-in. Both included pairing, WebSocket calls, relay and host restarts and unlinking. Hosted CI remains unverified for this revision. |
+| 2026-12-28T13:33:48+10:00 | AU-SHARD-CHECK-01 | new scope | At `4eaec5c4` the group summaries and ending session counts cannot establish 20,000 live exits and 1,000 verified HTTP calls per second on each of three hosts. Add a schema 1 JSONL checker and synthetic regressions. Physical capacity stays unverified. |
+| 2026-12-28T13:42:50+10:00 | AU-SHARD-CHECK-01 | implementation checkpoint | On macOS arm64, Python 3.14.5, `python3 -I -B scripts/test_shard_capacity.py -v` passed 17 isolated tests on checker blob `a9390c82c33f` and test blob `4eb208891ba9`. [Synthetic JSONL](shard-capacity.md) covered aligned seconds, sample freshness, call conservation, latency, failures and loopback limits. No Rust run, live sessions or physical-host evidence. |
