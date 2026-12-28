@@ -186,11 +186,19 @@ with `DirectRequests::On` and sealing enabled with `direct: None`. The command r
 an explicit null `listen` inside the saved direct setting. A missing direct setting remains off.
 
 - It listens only at the machine's private, link-local and Tailscale addresses, and never at one that the internet knows.
-- The machine binds a new port provisionally. It starts accepting after it flushes the relay welcome
-  locally. That flush starts the 30-second offer. It does not prove that the app received the welcome.
-  A failed or cancelled welcome adds no time. A renewal must flush before the existing deadline.
-  A late result cannot reopen an expired port. The machine waits up to 500 ms for addresses and 15 seconds to
-  write a relay welcome. At most 16 offers can await confirmation at once.
+- The machine binds a new port provisionally. After flushing the relay welcome locally, the writer
+  samples the clock and sends that time to the listener owner. The owner starts accepting only after
+  it receives a valid receipt. The 30-second offer runs from the sample. This gives no proof that
+  the app received the welcome. A failed or cancelled write adds no time. The machine waits up to
+  500 ms for addresses and 15 seconds to write a relay welcome.
+- At most 16 offers can await confirmation. The owner fixes one expiry cutoff before scanning the
+  receipts. It rescans without waiting while each pass removes at least one receipt, then processes
+  the collected batch in timestamp order. Each sample must precede its request deadline. A renewal
+  must also precede the listener deadline, including any extension earned earlier in the batch.
+- A writer can pause between sampling the clock and sending the receipt. Sampling alone cannot
+  extend an existing offer or reserve a place in the batch. A later batch can use the sample
+  only while the owner still has the request and the same listener. It cannot reopen an expired
+  listener or make the owner reconsider an earlier rejection.
 - Each listener checks for expiry once a second. An app that wins admission holds the port before the
   first byte of its direct welcome. If idle expiry wins, the machine sends no welcome on that connection.
   A successful direct welcome keeps the port open through the visit and for five minutes after the

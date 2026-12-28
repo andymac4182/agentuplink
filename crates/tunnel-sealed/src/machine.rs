@@ -92,7 +92,8 @@ pub struct Asked {
 #[derive(Debug)]
 pub struct PortRequest {
     pub asked: Asked,
-    /// The local flush time. Closure without a timestamp cancels the offer.
+    /// Time sampled after the local welcome flush. Closure without a
+    /// timestamp cancels the offer.
     pub flushed: oneshot::Receiver<Instant>,
     /// Bound the provisional socket even if the writer stops being polled.
     pub deadline: Instant,
@@ -152,8 +153,9 @@ async fn send_answer(
         _ => None,
     };
     timeout(step, write_frame(io, answer)).await??;
-    // No suspension between local flush and confirmation. On every error,
-    // timeout or cancellation the sender drops without a timestamp.
+    // No await here, but the writer can be preempted between sampling
+    // the clock and publishing. Only the send makes the sample visible
+    // to the listener owner. A failed write drops the sender instead.
     if let Some(receipt) = receipt {
         let _ = receipt.send(Instant::now());
     }

@@ -164,6 +164,16 @@ owner after that deadline with another writer stalled. A timely renewal
 must keep the same listener. A late one must not revive it. A third test
 queues renewals that flush in the opposite order to their requests.
 
+Another test pauses the scan just after it finds receiver A empty at
+29.90 seconds. It publishes A and B with simulated samples of 29.95 and
+32 seconds before the owner reads B. The rescan must collect A in the
+same batch so the 30-second deadline moves to 59.95 and then 62 seconds.
+A separate test delays publication of A past that batch. B earns no
+extension. A alone can extend the same live listener to 59.95 seconds,
+and a receipt arriving after the listener is removed cannot restore it.
+A stalled third writer crosses its request deadline during the pause.
+The original cutoff keeps that request pending until the next check.
+
 The socket tests use real loopback sockets and advance Tokio's clock between connections
 to cross the production 30-second offer and 300-second idle deadlines.
 On a dual-stack host, one request opens both loopback listeners. The unused
