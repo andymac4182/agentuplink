@@ -2079,7 +2079,7 @@ async fn confirm_forwarded_admission(fixture: &mut HttpFixture, sent: tunnel_pro
         .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn failed_forwarded_admission_delivery_attributes_expiry_before_opened() {
     use crate::membership_runtime::PeerInvalidationReason::{MembershipRevoked, TrustExpired};
     use std::task::{Context, Wake, Waker};
@@ -2087,10 +2087,13 @@ async fn failed_forwarded_admission_delivery_attributes_expiry_before_opened() {
     // Register the actual control receiver's waker. Publishing OPEN drops
     // the request synchronously, after the actor's is_closed check but
     // before its registration send. Neither a sleep nor a test hook races it.
-    struct OnOpen<F>(std::sync::Mutex<Option<F>>);
-    impl<F: FnOnce() + Send> Wake for OnOpen<F> {
+    thread_local! {
+        static CANCEL: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+    struct OnOpen;
+    impl Wake for OnOpen {
         fn wake(self: Arc<Self>) {
-            if let Some(cancel) = self.0.lock().unwrap().take() {
+            if let Some(cancel) = CANCEL.take() {
                 cancel();
             }
         }
@@ -2116,12 +2119,12 @@ async fn failed_forwarded_admission_delivery_attributes_expiry_before_opened() {
             assert!(futures_util::poll!(open.as_mut()).is_pending());
             let command = fixture.actor.rx.try_recv().expect("queued admission");
             while handle.tx.try_send(super::Command::Tick).is_ok() {}
-            let on_open = Arc::new(OnOpen(std::sync::Mutex::new(Some(move || {
+            CANCEL.set(Some(Box::new(move || {
                 let admission = admission.with_reason_for_test(reason);
                 admission.token().cancel();
                 drop(open);
-            }))));
-            let waker = Waker::from(Arc::clone(&on_open));
+            })));
+            let waker = Waker::from(Arc::new(OnOpen));
             assert!(
                 fixture
                     .control_rx
@@ -2129,7 +2132,10 @@ async fn failed_forwarded_admission_delivery_attributes_expiry_before_opened() {
                     .is_pending()
             );
             fixture.actor.handle(command).await;
-            assert!(on_open.0.lock().unwrap().is_none());
+            assert!(
+                CANCEL.take().is_none(),
+                "OPEN did not wake the control receiver"
+            );
             let ControlMessage::Open(sent) = fixture.recv_control().await else {
                 panic!("expected one forwarded OPEN");
             };

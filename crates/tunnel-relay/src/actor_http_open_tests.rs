@@ -298,7 +298,7 @@ async fn a_cancelled_reserved_read_never_confirms_a_late_result() {
     let (mut fixture, open, read) = HttpFixture::reserved_read().await;
     fixture
         .actor
-        .remove_echo_stream(&fixture.key, 2, &open.operation_id);
+        .remove_echo_stream(&fixture.registrations[1].base, None);
     assert!(fixture.stream(2).admission.registration_dropped());
     fixture.actor.handle(read).await;
     let ControlMessage::AuthorizationInvalidated(message) = fixture.recv_control().await else {
