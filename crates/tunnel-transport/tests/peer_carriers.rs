@@ -2060,25 +2060,110 @@ async fn a_ninth_relay_keeps_its_inbound_first_link_across_carriers() -> TestRes
         assert_eq!(reply, b"paired");
     }
     assert_eq!(server.stats.snapshot().connections.len(), 15);
-    let eighth = timeout(
-        PATIENCE,
-        exchange(&clients[7], server.udp, "/echo", b"extra"),
-    )
+    let (eighth, ninth) = timeout(PATIENCE, async {
+        tokio::join!(
+            biased;
+            exchange(&clients[7], server.udp, "/echo", b"extra"),
+            exchange(&clients[8], server.udp, "/echo", b"first"),
+        )
+    })
     .await?;
     assert!(
         eighth.is_err(),
         "an extra connection took the first-link reserve"
     );
-    let ninth = timeout(
-        PATIENCE,
-        exchange(&clients[8], server.udp, "/echo", b"first"),
-    )
-    .await??;
-    assert_eq!(ninth, b"first");
+    assert_eq!(ninth?, b"first");
     assert_eq!(server.stats.snapshot().connections.len(), 16);
     for client in clients {
         timeout(PATIENCE, client.shutdown()).await??;
     }
+    server.stop().await
+}
+
+/// With 14 full links the only free places are a first link and a
+/// successor. Rotate the probe link first, then an ordinary full link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_secondary_can_rotate_without_spending_the_first_link_reserve() -> TestResult {
+    use PeerCarrier::{Http2, Http3};
+    let pki = Pki::new();
+    let (a, next, b) = (
+        pki.relay("relay-a"),
+        pki.relay("relay-a"),
+        pki.relay("relay-b"),
+    );
+    let limits = PeerTransportLimits {
+        max_streams_per_connection: 2,
+        ..PeerTransportLimits::default()
+    }
+    .spreading_over(16);
+    let server = Server::start_with(
+        at_one_port().await?,
+        &pki,
+        &b,
+        pins(&[&a, &next]),
+        limits.clone(),
+        &[Http2],
+    )?;
+    let (client, identity) = client(&pki, &a, pins(&[&b]), limits, Http3)?;
+    let client = client.with_nearby(Http2, identity.tcp_client_config(pki.ca.pem().as_bytes())?)?;
+    let dest = PeerDestination::new(server.udp, SERVER_NAME);
+    let mut links = Vec::new();
+    let mut streams = Vec::new();
+    for _ in 0..14 {
+        let link = client.connect_for_request(dest.clone()).await?;
+        assert!(!links.contains(link.destination()));
+        links.push(link.destination().clone());
+        let mut stream = link.open(post("/echo")).await?;
+        timeout(PATIENCE, stream.recv_response()).await??;
+        streams.push(stream);
+    }
+    assert_eq!(client.pool_stats().await.available_connection_permits, 2);
+    assert!(matches!(
+        client.connect_for_request(dest.clone()).await,
+        Err(PeerTransportError::Capacity)
+    ));
+    identity.install(StagedPeerIdentity::from_pem(
+        next.chain.as_bytes(),
+        next.key.as_bytes(),
+        pki.ca.pem().as_bytes(),
+    )?)?;
+    client.advance_nearby_rotation(Duration::from_secs(600), Duration::from_secs(1));
+    let primary = client.connect(dest.clone()).await?;
+    assert_eq!(primary.destination(), &dest);
+    assert_eq!(client.draining_connection_count(), 1);
+    let mut first = streams.remove(0);
+    first.finish().await?;
+    assert!(timeout(PATIENCE, first.recv_chunk()).await??.is_none());
+    drop(first);
+    timeout(PATIENCE, async {
+        while client.draining_connection_count() != 0
+            || client.pool_stats().await.available_connection_permits != 2
+            || server.stats.snapshot().connections.len() != 14
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    // Holding the primary handle uses its one non-probe place. All
+    // original secondaries still have a live request.
+    let successor = client.connect_for_request(dest.clone()).await?;
+    assert_ne!(successor.destination(), &dest);
+    let index = links
+        .iter()
+        .position(|link| link == successor.destination())
+        .unwrap();
+    assert_eq!(client.draining_connection_count(), 1);
+    assert_eq!(client.pool_stats().await.available_connection_permits, 1);
+    assert!(matches!(
+        client.connect_for_request(dest.clone()).await,
+        Err(PeerTransportError::Capacity)
+    ));
+    echoes(&mut streams[index - 1], b"old").await?;
+    let mut current = successor.open(post("/echo")).await?;
+    timeout(PATIENCE, current.recv_response()).await??;
+    echoes(&mut current, b"new").await?;
+    drop((primary, successor, current, streams));
+    timeout(PATIENCE, client.shutdown()).await??;
     server.stop().await
 }
 

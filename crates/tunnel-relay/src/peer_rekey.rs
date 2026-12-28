@@ -794,6 +794,11 @@ async fn switch_pass(shared: Arc<RekeyShared>, staged: Box<StagedState>) -> Pass
             identity.install(staged)
         })
         .await;
+    if result.is_ok()
+        && let Some(client) = &shared.peer_client
+    {
+        client.advance_nearby_rotation(shared.config.overlap, shared.config.tick);
+    }
     PassDone::Switch(Box::new(SwitchDone {
         previous_spki,
         spki,
@@ -1059,7 +1064,13 @@ impl RekeyOwner {
     /// complete: at once, or when the pass it starts has finished.
     fn tick(&mut self, shared: &Arc<RekeyShared>, reply: oneshot::Sender<()>) {
         match self.evaluate(shared, Instant::now()) {
-            Action::None => {}
+            Action::None => {
+                if matches!(self.state, RekeyState::Overlap(_))
+                    && let Some(client) = &shared.peer_client
+                {
+                    client.advance_nearby_rotation(shared.config.overlap, shared.config.tick);
+                }
+            }
             Action::AbandonRevoked => {
                 if let Some(Left::Staged(staged)) = self.apply(RekeyEvent::AbandonStaged) {
                     tracing::warn!(

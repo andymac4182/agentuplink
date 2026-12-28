@@ -808,6 +808,7 @@ async fn unpooled_primary(
             local_generation,
             Instant::now() + BOUND,
             &[0],
+            turn.replaces_draining,
         )
         .await?;
     Ok((turn, dialed))

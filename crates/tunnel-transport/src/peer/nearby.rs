@@ -56,6 +56,20 @@ impl Inbound {
         }
     }
 
+    /// An unverified extra may be using the last permit. In that case
+    /// leave newcomers in the existing listener backlogs until the owner
+    /// decides the claim and the task releases any refused permit. A full
+    /// set of established links still rejects excess work immediately.
+    pub(super) fn can_accept(&self, permits: &Semaphore, limit: usize) -> bool {
+        permits.available_permits() != 0
+            || self
+                .nodes
+                .values()
+                .map(|links| Arc::strong_count(links) - 1)
+                .sum::<usize>()
+                == limit
+    }
+
     pub(super) fn admission(&self, deadline: Instant) -> Admission {
         Admission {
             sender: self.sender.clone(),
@@ -291,5 +305,67 @@ impl PeerClient {
                 false
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PeerTransportLimits;
+    use std::time::Duration;
+
+    async fn claim(
+        owner: &mut Option<Inbound>,
+        permits: &Semaphore,
+        node: &str,
+    ) -> Result<Option<Arc<()>>, PeerTransportError> {
+        let admission = owner
+            .as_ref()
+            .unwrap()
+            .admission(Instant::now() + Duration::from_secs(1));
+        let (result, ()) =
+            tokio::join!(admit(Some(admission), node), Inbound::next(owner, permits));
+        result
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn last_inbound_permit_waits_for_the_extra_handshake_to_finish() {
+        let limits = PeerTransportLimits::default().spreading_over(16);
+        let mut owner = Some(Inbound::new(&limits));
+        let permits = Semaphore::new(16);
+        let mut held = Vec::new();
+        for index in 0..15 {
+            let permit = permits.try_acquire().unwrap();
+            let id = format!("relay-{}", index % 8);
+            held.push((
+                permit,
+                claim(&mut owner, &permits, &id).await.unwrap().unwrap(),
+            ));
+        }
+        let can_accept = |owner: &Option<Inbound>| owner.as_ref().unwrap().can_accept(&permits, 16);
+        assert!(can_accept(&owner));
+        let extra = permits.try_acquire().unwrap();
+        // The ninth relay is already waiting on the other listener. Do
+        // not take it while the extra is authenticating or being refused.
+        assert!(!can_accept(&owner));
+        assert!(matches!(
+            claim(&mut owner, &permits, "relay-7").await,
+            Err(PeerTransportError::Capacity)
+        ));
+        assert!(!can_accept(&owner));
+        drop(extra);
+        assert!(can_accept(&owner));
+        let ninth = permits.try_acquire().unwrap();
+        held.push((
+            ninth,
+            claim(&mut owner, &permits, "relay-8")
+                .await
+                .unwrap()
+                .unwrap(),
+        ));
+        assert_eq!(held.len(), 16);
+        assert!(permits.try_acquire().is_err());
+        // With no decision outstanding, further overload fails promptly.
+        assert!(can_accept(&owner));
     }
 }

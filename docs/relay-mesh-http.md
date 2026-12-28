@@ -96,7 +96,22 @@ connections leave a reserve for first links and replacements. With
 `peer_links` configured, participating listeners count inbound links by the
 authenticated relay node across both protocols. The two outbound pools also
 share one key-rotation budget, at most four simultaneous replacements and
-possibly fewer when the link reserve is smaller.
+possibly fewer when the link reserve is smaller. A replacement uses the
+reserve only for the link whose predecessor is draining. When a handshake
+holds the final inbound place, both listeners leave new arrivals in their
+existing backlogs until the admission decision frees or fills that place.
+
+With both automatic selection and `peer_links` enabled, the relay advances
+both pools when it installs a key and at every overlap tick. This also
+covers full links that receive no more checkouts. Each group of up to four
+drains shares the configured overlap with all the other groups. The relay
+allows for one extra group, a rekey tick and a one-second driver join per
+group. The drain timeout remains an upper bound. At a ten-minute overlap
+and one-second tick, a busy predecessor can drain for 30 seconds at 16
+links, 22 seconds at 96 links and about 2.65 seconds at 512 links. Shorter
+drains can interrupt long streams earlier. Withdrawal or expiry still
+retires any remaining predecessors immediately. A very short configured
+overlap or a delayed coordinator can still force retirement.
 
 Rust users can still set `ClusterConfig::peer_transport` to a nonempty
 `Vec<PeerCarrier>`. Use `ClusterConfig::AUTO_PEER_TRANSPORT` for automatic

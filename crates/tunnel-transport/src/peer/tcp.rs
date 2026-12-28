@@ -1797,35 +1797,19 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn dial_pool_checks_silence_on_the_requested_link_after_primary_lookup() {
-        use super::super::{
-            Checkout, ClientConnection, DialSlot, PeerLink, PeerPool, PoolCommand, RequestSender,
-            choice,
-        };
-        use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+    fn fill_test_pool(
+        pool: &mut super::super::PeerPool,
+        primary: &PeerDestination,
+        count: usize,
+        sender: &h2::client::SendRequest<Bytes>,
+        joins: &tokio::sync::mpsc::Sender<super::super::JoinRequest>,
+    ) -> SharedPeerPins {
+        use super::super::{ClientConnection, DialSlot, PeerLink, RequestSender};
+        use tokio::sync::Semaphore;
 
-        let limits = PeerTransportLimits {
-            max_connections: 2,
-            max_destinations: 2,
-            max_streams_per_connection: 8,
-            spread: true,
-            ..PeerTransportLimits::default()
-        };
-        let mut pool = PeerPool::new(
-            limits.clone(),
-            CancellationToken::new(),
-            watch::Sender::new(Vec::new()),
-            Arc::new(Semaphore::new(2)),
-            Arc::default(),
-            choice::Choices::new(&[choice::Dialer::Quic], &limits),
-        );
-        let primary = PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test");
+        let limits = &pool.limits;
         let (identity, pins) = peer();
-        let (stream, _other) = tokio::io::duplex(4096);
-        let (sender, _driver) = h2::client::handshake(stream).await.unwrap();
-        let (joins, _requests) = mpsc::channel(1);
-        for link in 0..2 {
+        for link in 0..count {
             let key = primary.clone().on_link(link);
             let connection = Arc::new(ClientConnection {
                 incarnation: 1 + link as u64,
@@ -1854,6 +1838,114 @@ mod tests {
             pool.dials.insert(key.clone(), DialSlot::Idle);
             pool.connections.insert(key, connection);
         }
+        pins
+    }
+
+    /// Keep every predecessor busy until its timer expires. Charge a
+    /// replacement as soon as each drain starts, and answer driver joins
+    /// only at the next tick. Both pools must finish before hard retirement.
+    #[tokio::test(start_paused = true)]
+    async fn two_busy_pools_rotate_96_and_512_links_within_one_overlap() {
+        use super::super::{PeerPool, PoolCommand, RotationBudget, choice};
+        use tokio::sync::{Semaphore, mpsc, watch};
+
+        let tick = Duration::from_secs(1);
+        let overlap = Duration::from_secs(600);
+        for (links, occupied) in [(96, 84), (512, 448)] {
+            let limits = PeerTransportLimits::default().spreading_over(links);
+            let drain_timeout = limits.rotation_wave_timeout(overlap, tick);
+            assert!(drain_timeout <= limits.drain_timeout);
+            let permits = Arc::new(Semaphore::new(links));
+            let rotation: RotationBudget = Arc::default();
+            let slots =
+                rotation.get_or_init(|| Arc::new(Semaphore::new(limits.rotation_budget_size())));
+            assert_eq!(slots.available_permits(), 4);
+            let primary = PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test");
+            let (stream, _other) = tokio::io::duplex(4096);
+            let (sender, _driver) = h2::client::handshake(stream).await.unwrap();
+            let (joins, mut requests) = mpsc::channel(4);
+            let mut held = Vec::new();
+            let mut pools = [0, 1].map(|_| {
+                let mut pool = PeerPool::new(
+                    limits.clone(),
+                    CancellationToken::new(),
+                    watch::Sender::new(Vec::new()),
+                    permits.clone(),
+                    rotation.clone(),
+                    choice::Choices::new(&[choice::Dialer::Quic], &limits),
+                );
+                let _pins = fill_test_pool(&mut pool, &primary, occupied / 2, &sender, &joins);
+                for connection in pool.connections.values() {
+                    let streams = connection
+                        .stream_permits
+                        .clone()
+                        .try_acquire_many_owned(pool.link_capacity() as u32)
+                        .unwrap();
+                    held.push((connection.clone(), streams));
+                }
+                pool
+            });
+            assert_eq!(held.len(), occupied);
+            let mut successors = Vec::new();
+            let start = Instant::now();
+            while start.elapsed() < overlap {
+                for pool in &mut pools {
+                    pool.handle(PoolCommand::AdvanceRotation {
+                        generation: 1,
+                        drain_timeout,
+                    });
+                }
+                let remaining: usize = pools.iter().map(|pool| pool.connections.len()).sum();
+                while successors.len() < occupied - remaining {
+                    successors.push(permits.clone().try_acquire_owned().unwrap());
+                }
+                assert!(permits.available_permits() >= links - occupied - 4);
+                assert!(held.len() + successors.len() <= occupied + 4);
+                tokio::time::sleep(tick).await;
+                while let Ok(request) = requests.try_recv() {
+                    let _ = request.reply.send(Ok(()));
+                }
+                tokio::task::yield_now().await;
+                held.retain(|(connection, _)| !connection.has_ended());
+                if held.is_empty() && slots.available_permits() == 4 {
+                    break;
+                }
+            }
+            assert!(
+                start.elapsed() < overlap,
+                "{links} links, {} still busy",
+                held.len()
+            );
+            assert_eq!(successors.len(), occupied);
+            assert_eq!(permits.available_permits(), links - occupied);
+        }
+    }
+
+    #[tokio::test]
+    async fn dial_pool_checks_silence_on_the_requested_link_after_primary_lookup() {
+        use super::super::{Checkout, PeerPool, PoolCommand, choice};
+        use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+
+        let limits = PeerTransportLimits {
+            max_connections: 2,
+            max_destinations: 2,
+            max_streams_per_connection: 8,
+            spread: true,
+            ..PeerTransportLimits::default()
+        };
+        let mut pool = PeerPool::new(
+            limits.clone(),
+            CancellationToken::new(),
+            watch::Sender::new(Vec::new()),
+            Arc::new(Semaphore::new(2)),
+            Arc::default(),
+            choice::Choices::new(&[choice::Dialer::Quic], &limits),
+        );
+        let primary = PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test");
+        let (stream, _other) = tokio::io::duplex(4096);
+        let (sender, _driver) = h2::client::handshake(stream).await.unwrap();
+        let (joins, _requests) = mpsc::channel(1);
+        let pins = fill_test_pool(&mut pool, &primary, 2, &sender, &joins);
         let pick = |pool: &mut PeerPool, link| {
             let (reply, mut answer) = oneshot::channel();
             pool.handle(PoolCommand::Checkout {
