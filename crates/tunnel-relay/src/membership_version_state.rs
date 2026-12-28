@@ -317,7 +317,7 @@ impl MembershipVersionStateStore {
         {
             store.file.retire_digests()?;
         }
-        store.file.create_initial(&bytes)?;
+        store.file.create_initial(&bytes, InitialFile::Fence)?;
         Ok(store)
     }
 
@@ -567,7 +567,7 @@ impl MembershipFenceFile {
             Err(MembershipVersionStateStoreError::Missing)
                 if matches!(access, FileAccess::Write) =>
             {
-                beside.create_initial(bytes)
+                beside.create_initial(bytes, InitialFile::Digests)
             }
             Err(error) => Err(error),
         }
@@ -652,7 +652,7 @@ impl MembershipFenceFile {
             #[cfg(any(unix, windows))]
             match links {
                 1 => {}
-                2 if self.has_creation_link(&opened)? => {}
+                2 if self.has_creation_link(file, &opened)? => {}
                 _ => return Err(Error::PathChanged),
             }
             let current = Observed::path_no_follow(&self.path).map_err(|_| Error::PathChanged)?;
@@ -670,12 +670,13 @@ impl MembershipFenceFile {
     }
 
     // A crash after publishing the first hard link can leave both names
-    // for the same file. Only accept the writer's exact temporary name in
-    // this private directory, and only as the one other link. Do not unlink
-    // a pathname found by scanning: it might be replaced after inspection.
+    // for the same file. Require the writer's independent publication
+    // witness as well as its exact temporary name and file identity. Never
+    // unlink names discovered during recovery: they may have been exchanged.
     #[cfg(any(unix, windows))]
     fn has_creation_link(
         &self,
+        file: &File,
         opened: &Observed,
     ) -> Result<bool, MembershipVersionStateStoreError> {
         use MembershipVersionStateStoreError as Error;
@@ -700,7 +701,8 @@ impl MembershipFenceFile {
             }
             let alias = Observed::path_no_follow(&entry.path()).map_err(|_| Error::PathChanged)?;
             if alias.is_file() && same_file_metadata(opened, &alias) {
-                return Ok(true);
+                let (path, expected) = publication_witness(&entry.path(), file)?;
+                return Ok(publication_witness_matches(&path, &expected));
             }
         }
         Ok(false)
@@ -727,7 +729,11 @@ impl MembershipFenceFile {
         validate_state(&envelope.state)
     }
 
-    fn create_initial(&self, bytes: &[u8]) -> Result<(), MembershipVersionStateStoreError> {
+    fn create_initial(
+        &self,
+        bytes: &[u8],
+        kind: InitialFile,
+    ) -> Result<(), MembershipVersionStateStoreError> {
         let parent = parent_directory(&self.path);
         let parent_metadata = ensure_parent_directory(parent)?;
         match fs::symlink_metadata(&self.path) {
@@ -742,17 +748,42 @@ impl MembershipFenceFile {
         }
 
         let mut timing = SaveTiming::default();
-        let temp = self.write_temporary(bytes, &mut timing)?;
+        let (temp, file) = self.write_temporary(bytes, &mut timing)?;
+        let witness = match kind {
+            InitialFile::Fence => None,
+            InitialFile::Digests => match record_publication(&temp, &file, &parent_metadata) {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    drop(file);
+                    let _ = fs::remove_file(&temp);
+                    return Err(error);
+                }
+            },
+        };
+        drop(file);
+        // A hard link publishes the complete file without replacing a
+        // destination that appeared since the check. Keep the witness until
+        // the temporary name is durably gone, including across a crash.
         let result = fs::hard_link(&temp, &self.path);
-        // Sync the final directory state including the temporary unlink.
-        let _ = fs::remove_file(&temp);
-        match result {
-            Ok(()) => sync_parent_directory(parent, &parent_metadata),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                Err(MembershipVersionStateStoreError::AlreadyExists)
+        let removed = fs::remove_file(&temp).is_ok();
+        if let Err(error) = result {
+            if let Some(path) = witness {
+                let _ = fs::remove_file(path);
             }
-            Err(_) => Err(MembershipVersionStateStoreError::Io),
+            return Err(if error.kind() == io::ErrorKind::AlreadyExists {
+                MembershipVersionStateStoreError::AlreadyExists
+            } else {
+                MembershipVersionStateStoreError::Io
+            });
         }
+        sync_parent_directory(parent, &parent_metadata)?;
+        if let Some(path) = witness
+            && removed
+            && fs::remove_file(path).is_ok()
+        {
+            sync_parent_directory(parent, &parent_metadata)?;
+        }
+        Ok(())
     }
 
     fn replace_atomically(
@@ -762,7 +793,7 @@ impl MembershipFenceFile {
     ) -> Result<(), MembershipVersionStateStoreError> {
         let parent = parent_directory(&self.path);
         let parent_metadata = ensure_parent_directory(parent)?;
-        let temp = self.write_temporary(bytes, timing)?;
+        let (temp, _) = self.write_temporary(bytes, timing)?;
         let result = match measure(&mut timing.rename_ms, || fs::rename(&temp, &self.path)) {
             Ok(()) => measure(&mut timing.parent_sync_ms, || {
                 sync_parent_directory(parent, &parent_metadata)
@@ -788,7 +819,7 @@ impl MembershipFenceFile {
         &self,
         bytes: &[u8],
         timing: &mut SaveTiming,
-    ) -> Result<PathBuf, MembershipVersionStateStoreError> {
+    ) -> Result<(PathBuf, File), MembershipVersionStateStoreError> {
         let parent = parent_directory(&self.path);
         let _parent_metadata = ensure_parent_directory(parent)?;
         for _ in 0..MAX_TEMP_FILE_ATTEMPTS {
@@ -818,15 +849,123 @@ impl MembershipFenceFile {
                     measure(&mut timing.file_sync_ms, || file.sync_all())
                         .map_err(|_| MembershipVersionStateStoreError::DurableSync)
                 });
-            drop(file);
             if let Err(error) = result {
+                drop(file);
                 let _ = fs::remove_file(&temp);
                 return Err(error);
             }
-            return Ok(temp);
+            return Ok((temp, file));
         }
         Err(MembershipVersionStateStoreError::Io)
     }
+}
+
+enum InitialFile {
+    Fence,
+    Digests,
+}
+
+// The link's name and file identity alone cannot distinguish an interrupted
+// publication from a later hard link. Record both while we own the newly
+// created file, before we can publish it. The witness is an independent
+// private file. The sidecar and primary formats stay unchanged.
+#[cfg(any(unix, windows))]
+fn publication_witness(
+    temp: &Path,
+    file: &File,
+) -> Result<(PathBuf, Vec<u8>), MembershipVersionStateStoreError> {
+    use MembershipVersionStateStoreError as Error;
+
+    let name = temp
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(Error::InvalidPath)?;
+    let (stem, id) = name.rsplit_once(".tmp-").ok_or(Error::InvalidPath)?;
+    let path = temp.with_file_name(format!("{stem}.pub-{id}"));
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        let info = file.metadata().map_err(|_| Error::Io)?;
+        (info.dev(), info.ino())
+    };
+    #[cfg(windows)]
+    let identity = {
+        let info = winapi_util::file::information(file).map_err(|_| Error::Io)?;
+        (info.volume_serial_number(), info.file_index())
+    };
+    let bytes = format!(
+        "membership-records-v1 {} {} {name}\n",
+        identity.0, identity.1
+    );
+    Ok((path, bytes.into_bytes()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn publication_witness(
+    _temp: &Path,
+    _file: &File,
+) -> Result<(PathBuf, Vec<u8>), MembershipVersionStateStoreError> {
+    Err(MembershipVersionStateStoreError::Io)
+}
+
+fn private_publication_file(file: &File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().is_ok_and(|metadata| {
+            metadata.nlink() == 1 && metadata.mode() & 0o7777 == MEMBERSHIP_VERSION_STATE_FILE_MODE
+        })
+    }
+    #[cfg(windows)]
+    {
+        winapi_util::file::information(file).is_ok_and(|info| info.number_of_links() == 1)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        false
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn publication_witness_matches(path: &Path, expected: &[u8]) -> bool {
+    let Ok(file) = open_checked_file(path, FileAccess::Read) else {
+        return false;
+    };
+    private_publication_file(&file) && read_bounded(&file).is_ok_and(|bytes| bytes == expected)
+}
+
+fn record_publication(
+    temp: &Path,
+    file: &File,
+    parent: &Observed,
+) -> Result<PathBuf, MembershipVersionStateStoreError> {
+    use MembershipVersionStateStoreError as Error;
+
+    let (path, bytes) = publication_witness(temp, file)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(MEMBERSHIP_VERSION_STATE_FILE_MODE);
+    }
+    let mut witness = options.open(&path).map_err(|_| Error::Io)?;
+    let result = if private_publication_file(file) && private_publication_file(&witness) {
+        witness
+            .write_all(&bytes)
+            .map_err(|_| Error::Io)
+            .and_then(|()| witness.sync_all().map_err(|_| Error::DurableSync))
+            .and_then(|()| sync_parent_directory(parent_directory(temp), parent))
+    } else {
+        Err(Error::PathChanged)
+    };
+    drop(witness);
+    if let Err(error) = result {
+        let _ = fs::remove_file(&path);
+        return Err(error);
+    }
+    Ok(path)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1600,6 +1739,37 @@ mod tests {
 
     #[cfg(any(unix, windows))]
     #[test]
+    fn a_clean_digest_publication_leaves_no_witness_or_temporary_name() {
+        let directory = TestDirectory::new();
+        let primary = MembershipFenceFile {
+            path: directory.state_path(),
+            identity: identity(),
+        };
+        primary.save_digests(&digests(2)).expect("publish");
+        let sibling = primary.beside().expect("sibling");
+        let lock = lock_path(&sibling.path).expect("lock");
+        assert_eq!(
+            fs::read(&sibling.path).expect("read"),
+            primary
+                .encode_digests(&digests(2))
+                .expect("unchanged format")
+        );
+        for entry in fs::read_dir(&directory.0).expect("directory") {
+            let path = entry.expect("entry").path();
+            assert!(path == sibling.path || path == lock);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(&path).expect("metadata").permissions().mode() & 0o7777,
+                    0o600
+                );
+            }
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
     fn interrupted_first_digest_link_allows_refresh_and_retirement() {
         let directory = TestDirectory::new();
         let primary = MembershipFenceFile {
@@ -1609,13 +1779,39 @@ mod tests {
         let beside = primary.beside().expect("sibling");
         let parent = ensure_parent_directory(&directory.0).expect("private parent");
         let bytes = primary.encode_digests(&digests(2)).expect("original");
-        let temp = beside
+        let (temp, file) = beside
             .write_temporary(&bytes, &mut SaveTiming::default())
             .expect("temporary");
+        let witness = record_publication(&temp, &file, &parent).expect("record publication");
+        drop(file);
+        #[cfg(unix)]
+        for path in [&temp, &witness] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(path).expect("metadata").permissions().mode() & 0o7777,
+                0o600
+            );
+        }
+        assert!(witness.exists());
         fs::hard_link(&temp, &beside.path).expect("publish");
         sync_parent_directory(&directory.0, &parent).expect("sync both names");
         // Simulate a stop before the writer removes its temporary name.
         assert_eq!(primary.load_digests().expect("initial"), digests(2));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for mode in [0o644, 0o700] {
+                fs::set_permissions(&witness, fs::Permissions::from_mode(mode))
+                    .expect("alter witness");
+                assert_eq!(
+                    primary.retire_digests(),
+                    Err(MembershipVersionStateStoreError::PathChanged)
+                );
+                assert_eq!(fs::read(&temp).expect("preserved"), bytes);
+            }
+            fs::set_permissions(&witness, fs::Permissions::from_mode(0o600))
+                .expect("restore witness");
+        }
         let foreign = directory.0.join("also-used");
         fs::hard_link(&beside.path, &foreign).expect("third name");
         assert_eq!(
@@ -1645,6 +1841,42 @@ mod tests {
 
     #[cfg(any(unix, windows))]
     #[test]
+    fn publication_witness_must_belong_to_the_file_and_temporary_name() {
+        let directory = TestDirectory::new();
+        let primary = MembershipFenceFile {
+            path: directory.state_path(),
+            identity: identity(),
+        };
+        primary.save_digests(&digests(2)).expect("seed");
+        let sibling = primary.beside().expect("sibling");
+        let bytes = fs::read(&sibling.path).expect("original");
+        let parent = ensure_parent_directory(&directory.0).expect("private parent");
+        let (temp, file) = sibling
+            .write_temporary(&bytes, &mut SaveTiming::default())
+            .expect("decoy");
+        let (occupied, _) = publication_witness(&temp, &file).expect("witness path");
+        fs::write(&occupied, b"unrelated").expect("collision");
+        assert!(record_publication(&temp, &file, &parent).is_err());
+        assert_eq!(fs::read(&occupied).expect("preserved"), b"unrelated");
+        fs::remove_file(occupied).expect("remove fixture");
+        let witness = record_publication(&temp, &file, &parent).expect("separate file's witness");
+        drop(file);
+        fs::remove_file(&temp).expect("remove decoy");
+        fs::hard_link(&sibling.path, &temp).expect("same name, different file");
+        assert_eq!(
+            primary.save_digests(&digests(3)),
+            Err(MembershipVersionStateStoreError::PathChanged)
+        );
+        assert_eq!(
+            primary.retire_digests(),
+            Err(MembershipVersionStateStoreError::PathChanged)
+        );
+        assert_eq!(fs::read(&temp).expect("preserved"), bytes);
+        assert!(witness.exists());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
     fn shared_digest_inode_is_neither_retired_nor_rewritten() {
         let directory = TestDirectory::new();
         let primary = MembershipFenceFile {
@@ -1654,9 +1886,9 @@ mod tests {
         primary.save_digests(&digests(2)).expect("seed");
         let sibling = primary.beside().expect("sibling");
         let bytes = fs::read(&sibling.path).expect("original");
-        // A real temporary with identical bytes but a different file identity
-        // cannot explain this alias, nor can a similar-looking name.
-        let decoy = sibling
+        // A real temporary with identical bytes cannot explain a separate,
+        // exactly named UUIDv4 alias that was never published by the writer.
+        let (decoy, _) = sibling
             .write_temporary(&bytes, &mut SaveTiming::default())
             .expect("decoy");
         #[cfg(unix)]
@@ -1668,7 +1900,7 @@ mod tests {
         }
         let alias = directory.0.join(
             sibling
-                .temporary_name(uuid::Uuid::nil())
+                .temporary_name(uuid::Uuid::new_v4())
                 .expect("lookalike"),
         );
         fs::hard_link(&sibling.path, &alias).expect("link");
