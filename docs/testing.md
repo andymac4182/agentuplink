@@ -126,7 +126,11 @@ the withdrawal. Run `rolling_witness_marks_withdrawal` to check file order.
 The harness must finish the witness file inside the same 20-second
 drain as the traffic and connectors. One collector counts deliveries even
 without a witness file. Failed writes or flushes, a full record queue and
-a blocked collector fail verification. Run the `witness_` example tests.
+a blocked collector fail verification. After callers and connectors drain,
+the harness stops accepting origin connections and joins their handlers
+before sealing the collector. A stuck or failed handler fails the trial.
+Run the `witness_` example tests, including the delayed duplicate and
+stuck origin cases.
 
 With `--samples`, sort the rows by completion time (second field) and check
 the last `all` rows. Their fifth fields must reproduce the counts of 200

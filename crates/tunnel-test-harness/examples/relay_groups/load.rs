@@ -17,7 +17,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::mpsc,
-    task::{JoinError, JoinSet},
+    task::{JoinError, JoinHandle, JoinSet},
     time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -46,9 +46,42 @@ pub struct Sample {
     pub path: String,
 }
 
-/// Answers every request with its own path.  The witness hears of each under
-/// `name`.
-pub async fn origin(served: Arc<AtomicU64>, witness: Witness, name: u64) -> Outcome<u16> {
+/// One listener owns all receipt producers. Stop accepting before the
+/// witness is sealed and let already admitted requests reach the service.
+pub struct Origin {
+    pub port: u16,
+    stop: CancellationToken,
+    listener: JoinHandle<Outcome>,
+}
+
+impl Origin {
+    pub async fn finish(mut self, deadline: tokio::time::Instant) -> Outcome {
+        self.stop.cancel();
+        match tokio::time::timeout_at(deadline, &mut self.listener).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => Err(format!("origin listener failed: {error}")),
+            Err(_) => {
+                self.listener.abort();
+                let _ = (&mut self.listener).await;
+                Err("origin handlers timed out during drain".to_owned())
+            }
+        }
+    }
+}
+
+impl Drop for Origin {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.listener.abort();
+    }
+}
+
+pub async fn listen<F>(
+    mut serve: impl FnMut(TcpStream, CancellationToken) -> F + Send + 'static,
+) -> Outcome<Origin>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|error| error.to_string())?;
@@ -56,42 +89,88 @@ pub async fn origin(served: Arc<AtomicU64>, witness: Witness, name: u64) -> Outc
         .local_addr()
         .map_err(|error| error.to_string())?
         .port();
-    tokio::spawn(async move {
+    let stop = CancellationToken::new();
+    let closing = stop.clone();
+    let listener = tokio::spawn(async move {
+        let mut handlers = JoinSet::new();
+        let mut failed = 0_usize;
         loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                sleep(Duration::from_millis(20)).await;
-                continue;
-            };
-            let _ = stream.set_nodelay(true);
-            let (served, witness) = (served.clone(), witness.clone());
-            tokio::spawn(async move {
-                let mut head = Vec::new();
-                let mut buffer = [0; 4_096];
-                loop {
-                    let Some(end) = head.windows(4).position(|it| it == b"\r\n\r\n") else {
-                        match stream.read(&mut buffer).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(length) => head.extend_from_slice(&buffer[..length]),
-                        }
+            tokio::select! {
+                biased;
+                () = closing.cancelled() => break,
+                Some(done) = handlers.join_next(), if !handlers.is_empty() => {
+                    failed += usize::from(done.is_err());
+                }
+                next = listener.accept() => {
+                    let Ok((stream, _)) = next else {
+                        sleep(Duration::from_millis(20)).await;
                         continue;
                     };
-                    let line = String::from_utf8_lossy(&head[..end]).into_owned();
-                    let path = line.split(' ').nth(1).unwrap_or("/").to_owned();
-                    head.drain(..end + 4);
-                    served.fetch_add(1, Relaxed);
-                    witness.served(&path, name);
-                    let length = path.len();
-                    let answer = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {length}\r\n\r\n{path}"
-                    );
-                    if stream.write_all(answer.as_bytes()).await.is_err() {
-                        return;
-                    }
+                    let _ = stream.set_nodelay(true);
+                    handlers.spawn(serve(stream, closing.clone()));
                 }
-            });
+            }
         }
+        drop(listener);
+        while let Some(done) = handlers.join_next().await {
+            failed += usize::from(done.is_err());
+        }
+        if failed > 0 {
+            return Err(format!("{failed} origin handlers failed to join"));
+        }
+        Ok(())
     });
-    Ok(port)
+    Ok(Origin {
+        port,
+        stop,
+        listener,
+    })
+}
+
+/// Answers every request with its own path. The witness hears of each under
+/// `name`.
+pub async fn origin(served: Arc<AtomicU64>, witness: Witness, name: u64) -> Outcome<Origin> {
+    listen(move |stream, closing| answer(stream, closing, served.clone(), witness.clone(), name))
+        .await
+}
+
+async fn answer(
+    mut stream: TcpStream,
+    closing: CancellationToken,
+    served: Arc<AtomicU64>,
+    witness: Witness,
+    name: u64,
+) {
+    let mut head = Vec::new();
+    let mut buffer = [0; 4_096];
+    loop {
+        let Some(end) = head.windows(4).position(|it| it == b"\r\n\r\n") else {
+            // Let an idle keep-alive close, but do not discard a
+            // buffered head or interrupt one that has already started.
+            let read = tokio::select! {
+                biased;
+                next = stream.read(&mut buffer) => next,
+                () = closing.cancelled(), if head.is_empty() => return,
+            };
+            match read {
+                Ok(0) | Err(_) => return,
+                Ok(length) => head.extend_from_slice(&buffer[..length]),
+            }
+            continue;
+        };
+        let line = String::from_utf8_lossy(&head[..end]).into_owned();
+        let path = line.split(' ').nth(1).unwrap_or("/").to_owned();
+        head.drain(..end + 4);
+        served.fetch_add(1, Relaxed);
+        witness.served(&path, name);
+        let length = path.len();
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {length}\r\n\r\n{path}"
+        );
+        if stream.write_all(answer.as_bytes()).await.is_err() {
+            return;
+        }
+    }
 }
 
 /// The most requests that wait for an answer at once, of all callers.  More

@@ -48,6 +48,7 @@ type Report = (HashMap<String, usize>, Outcome);
 /// Keep its join handle out of the senders held by listeners and callers.
 pub struct WitnessLog {
     pub witness: Witness,
+    origins: Vec<load::Origin>,
     stop: CancellationToken,
     task: Option<JoinHandle<Report>>,
 }
@@ -69,6 +70,7 @@ impl WitnessLog {
         if !count && !write {
             return Self {
                 witness: Witness::default(),
+                origins: Vec::new(),
                 stop,
                 task: None,
             };
@@ -120,12 +122,36 @@ impl WitnessLog {
             },
             stop,
             task: Some(task),
+            origins: Vec::new(),
         }
     }
 
-    /// Seal after receipt producers have joined. Live, idle clones do not
-    /// prevent draining every queued record before the existing deadline.
+    /// Keep the origin alive until all callers and connectors have stopped.
+    pub fn observe(&mut self, origin: load::Origin) -> u16 {
+        let port = origin.port;
+        self.origins.push(origin);
+        port
+    }
+
     pub async fn finish(mut self, deadline: tokio::time::Instant) -> Report {
+        let origins = self.origins.drain(..).map(|origin| origin.finish(deadline));
+        let joined = futures_util::future::join_all(origins).await;
+        let (counts, written) = self.seal(deadline).await;
+        let errors: Vec<_> = joined
+            .into_iter()
+            .chain([written])
+            .filter_map(Result::err)
+            .collect();
+        if errors.is_empty() {
+            (counts, Ok(()))
+        } else {
+            (counts, Err(errors.join(", ")))
+        }
+    }
+
+    /// Seal only after the producers have joined. Idle clones must not
+    /// prevent draining queued records before the same deadline.
+    async fn seal(&mut self, deadline: tokio::time::Instant) -> Report {
         let Some(task) = self.task.as_mut() else {
             return (HashMap::new(), Ok(()));
         };
@@ -249,8 +275,9 @@ pub async fn play(
     options: &Options,
     targets: &Targets,
     exits: &[Arc<Exit>],
-    witness: &Witness,
+    log: &mut WitnessLog,
 ) -> Outcome {
+    let witness = log.witness.clone();
     let mut copies = Vec::new();
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -266,7 +293,8 @@ pub async fn play(
                 let (exit, relay) = (number(1)?, number(2)?);
                 let exit = exits.get(exit).ok_or("no such exit")?;
                 let name = copies.len() as u64 + 1;
-                let origin = load::origin(Arc::default(), witness.clone(), name).await?;
+                let origin =
+                    log.observe(load::origin(Arc::default(), witness.clone(), name).await?);
                 let plan = Plan {
                     relays: vec![group.relays[relay].device],
                     shares: vec![1],

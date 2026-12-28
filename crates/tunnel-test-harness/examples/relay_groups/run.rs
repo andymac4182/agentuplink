@@ -661,16 +661,16 @@ pub async fn run() -> Outcome {
     }
 
     let served = Arc::default();
-    let log = WitnessLog::to(
+    let mut log = WitnessLog::to(
         &options.witness,
         options.stop == "roll" || options.users > 0,
     )?;
     let witness = log.witness.clone();
-    let origin = if options.users > 0 {
+    let origin = log.observe(if options.users > 0 {
         streams::origin(witness.clone()).await?
     } else {
         load::origin(served, witness.clone(), 0).await?
-    };
+    });
     let mut all_targets = Vec::new();
     let mut all_exits = Vec::new();
     for group in &groups {
@@ -956,10 +956,11 @@ pub async fn run() -> Outcome {
             &options,
             &all_targets[0],
             &all_exits[0],
-            &witness,
+            &mut log,
         )
         .await?;
         watched.abort();
+        let _ = watched.await;
     } else if options.stop == "roll" {
         let mut front = Balancers {
             exits: all_targets[0].clone(),

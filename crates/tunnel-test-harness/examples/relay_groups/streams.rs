@@ -23,7 +23,7 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use sha2::{Digest, Sha256};
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     sync::mpsc,
     time::{sleep, timeout},
 };
@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     exits::{Exit, Targets},
-    load::{Sample, reasons},
+    load::{self, Sample, reasons},
     run::Outcome,
     script::Witness,
 };
@@ -84,28 +84,26 @@ fn hex(bytes: &[u8]) -> String {
 
 /// The service behind every exit and machine.  It tells which requests began
 /// there, by their path.
-pub async fn origin(witness: Witness) -> Outcome<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|error| error.to_string())?;
-    let port = listener
-        .local_addr()
-        .map_err(|error| error.to_string())?
-        .port();
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                sleep(Duration::from_millis(20)).await;
-                continue;
-            };
-            let _ = stream.set_nodelay(true);
-            let witness = witness.clone();
+pub async fn origin(witness: Witness) -> Outcome<load::Origin> {
+    load::listen(move |stream, closing| {
+        let witness = witness.clone();
+        async move {
             let answer = service_fn(move |request| answer(request, witness.clone()));
-            let connection = server::Builder::new().serve_connection(TokioIo::new(stream), answer);
-            tokio::spawn(connection.with_upgrades());
+            let connection = server::Builder::new()
+                .serve_connection(TokioIo::new(stream), answer)
+                .with_upgrades();
+            tokio::pin!(connection);
+            tokio::select! {
+                biased;
+                _ = &mut connection => {}
+                () = closing.cancelled() => {
+                    connection.as_mut().graceful_shutdown();
+                    let _ = connection.await;
+                }
+            }
         }
-    });
-    Ok(port)
+    })
+    .await
 }
 
 async fn answer(
@@ -547,6 +545,99 @@ mod tests {
             .await;
         result.expect("collect receipts");
         counts
+    }
+
+    #[tokio::test]
+    async fn witness_joins_a_delayed_duplicate_before_sealing_the_file_and_counts() {
+        let dir = tempfile::tempdir().expect("temporary folder");
+        let path = dir.path().join("duplicate.witness");
+        let mut log =
+            super::super::script::WitnessLog::to(path.to_str().expect("path"), true).expect("log");
+        let request = "/abcd/1/0/1";
+        log.witness.served(request, 0);
+        let entered = CancellationToken::new();
+        let release = CancellationToken::new();
+        let draining = CancellationToken::new();
+        let origin = load::listen({
+            let witness = log.witness.clone();
+            let entered = entered.clone();
+            let release = release.clone();
+            let draining = draining.clone();
+            move |_stream, closing| {
+                let draining = draining.clone();
+                let entered = entered.clone();
+                let release = release.clone();
+                let witness = witness.clone();
+                async move {
+                    entered.cancel();
+                    closing.cancelled().await;
+                    draining.cancel();
+                    release.cancelled().await;
+                    witness.served(request, 0);
+                }
+            }
+        })
+        .await
+        .expect("origin");
+        let port = log.observe(origin);
+        let _client = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("connect");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        tokio::time::timeout_at(deadline, entered.cancelled())
+            .await
+            .expect("accepted");
+        let finish = log.finish(deadline);
+        tokio::pin!(finish);
+        tokio::select! {
+            _ = &mut finish => panic!("sealed while a handler was still running"),
+            () = draining.cancelled() => {}
+        }
+        assert!(futures_util::poll!(&mut finish).is_pending());
+        release.cancel();
+        let (counts, result) = finish.await;
+        result.expect("joined");
+        assert_eq!(counts[request], 2);
+        let lines = std::fs::read_to_string(path).expect("file");
+        assert_eq!(lines.lines().count(), 2);
+        for line in lines.lines() {
+            let row: serde_json::Value = serde_json::from_str(line).expect("receipt");
+            assert_eq!(row[1], "served");
+            assert_eq!(row[2], request);
+        }
+        let mut failures = Vec::new();
+        let report = service_receipts(counts, &[call(request)], &[], Some(&mut failures));
+        assert_eq!(report["seen_twice"]["forward"], 1);
+        assert!(!failures.is_empty());
+    }
+
+    #[tokio::test]
+    async fn witness_fails_a_stuck_origin_at_the_shared_deadline() {
+        let mut log = super::super::script::WitnessLog::to("", true).expect("log");
+        let entered = CancellationToken::new();
+        let origin = load::listen({
+            let entered = entered.clone();
+            move |_stream, _closing| {
+                entered.cancel();
+                std::future::pending()
+            }
+        })
+        .await
+        .expect("origin");
+        let port = log.observe(origin);
+        let _client = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("connect");
+        timeout(Duration::from_secs(5), entered.cancelled())
+            .await
+            .expect("accepted");
+        tokio::time::pause();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let error = log.finish(deadline).await.1.expect_err("stuck producer");
+        assert!(error.contains("origin handlers timed out"), "{error}");
+        assert!(
+            (deadline..deadline + Duration::from_millis(2)).contains(&tokio::time::Instant::now())
+        );
     }
 
     #[tokio::test]
