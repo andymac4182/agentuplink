@@ -134,6 +134,17 @@ struct Caller {
 
 impl Caller {
     async fn ask(&mut self, load: &Load, target: &Target) -> Result<(), Failure> {
+        self.ask_with_dispatch(load, target, || {}).await
+    }
+
+    async fn ask_with_dispatch(
+        &mut self,
+        load: &Load,
+        target: &Target,
+        dispatched: impl FnOnce(),
+    ) -> Result<(), Failure> {
+        // Dialling, handshakes and waiting for sender capacity can span a
+        // whole switch. Mark dispatch beside send_request in each branch.
         // A call with nothing to send is a read, as most are. Those alone can
         // use an exit's offers in the standard profile.
         let request = if load.up.is_empty() {
@@ -163,6 +174,7 @@ impl Caller {
                     }
                 };
                 sender.ready().await?;
+                dispatched();
                 sender.send_request(request).await?
             }
             Target::Public(host) => {
@@ -182,6 +194,7 @@ impl Caller {
                     }
                 };
                 sender.ready().await?;
+                dispatched();
                 sender.send_request(request).await?
             }
         };
@@ -254,15 +267,15 @@ fn switch_time_ns() -> u64 {
 
 type Answer = Result<Result<(), Failure>, tokio::time::error::Elapsed>;
 
-/// Time the actual request through validation, excluding scheduling, statistics
-/// and writing progress. Late answers still contribute to the ordinary totals.
+/// The timeout covers setup and readiness. Only dispatch through validation
+/// can witness overlap. Late answers still contribute to the ordinary totals.
 async fn timed_call(
-    request: impl Future<Output = Result<(), Failure>>,
+    request: impl AsyncFnOnce(&mut Option<u64>) -> Result<(), Failure>,
     progress_until: Option<Instant>,
 ) -> (Answer, Option<(u64, u64)>) {
-    let started = progress_until.map(|until| (switch_time_ns(), until));
-    let answer = tokio::time::timeout(TIMEOUT, request).await;
-    let span = started.and_then(|(start, until)| {
+    let mut sent = None;
+    let answer = tokio::time::timeout(TIMEOUT, request(&mut sent)).await;
+    let span = sent.zip(progress_until).and_then(|(start, until)| {
         let end = switch_time_ns();
         (matches!(answer, Ok(Ok(()))) && Instant::now() < until).then_some((start, end))
     });
@@ -273,17 +286,44 @@ async fn timed_call(
 #[tokio::test(start_paused = true)]
 async fn switch_progress_requires_an_on_time_success() {
     let deadline = Some(Instant::now() + Duration::from_millis(1));
-    let good = || async { Ok(()) };
-    assert!(timed_call(good(), None).await.1.is_none());
-    assert!(timed_call(good(), deadline).await.1.is_some());
-    let refused = async { Err("incomplete answer".into()) };
+    let good = async |sent: &mut Option<u64>| {
+        *sent = Some(switch_time_ns());
+        Ok(())
+    };
+    assert!(timed_call(good, None).await.1.is_none());
+    assert!(timed_call(good, deadline).await.1.is_some());
+    assert!(timed_call(async |_| Ok(()), deadline).await.1.is_none());
+    let refused = async |sent: &mut Option<u64>| {
+        *sent = Some(switch_time_ns());
+        Err("incomplete answer".into())
+    };
     assert!(timed_call(refused, deadline).await.1.is_none());
     tokio::time::advance(Duration::from_millis(1)).await;
-    let (late, span) = timed_call(good(), deadline).await;
+    let (late, span) = timed_call(good, deadline).await;
     assert!(matches!(late, Ok(Ok(()))) && span.is_none());
     let later = Some(Instant::now() + TIMEOUT * 2);
-    let (timeout, span) = timed_call(std::future::pending(), later).await;
+    let (timeout, span) = timed_call(async |_| std::future::pending().await, later).await;
     assert!(timeout.is_err() && span.is_none());
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test(start_paused = true)]
+async fn switch_progress_excludes_the_wait_for_sender_capacity() {
+    let deadline = Some(Instant::now() + Duration::from_millis(10));
+    let mut dispatch = None;
+    let (answer, span) = timed_call(
+        async |sent| {
+            tokio::time::advance(Duration::from_millis(7)).await;
+            dispatch = Some(switch_time_ns());
+            *sent = dispatch;
+            tokio::time::advance(Duration::from_millis(1)).await;
+            Ok(())
+        },
+        deadline,
+    )
+    .await;
+    assert!(matches!(answer, Ok(Ok(()))));
+    assert_eq!(span.unwrap().0, dispatch.unwrap());
 }
 
 async fn caller(load: Arc<Load>, mut caller: Caller, progress_until: Option<Instant>) -> Results {
@@ -297,7 +337,16 @@ async fn caller(load: Arc<Load>, mut caller: Caller, progress_until: Option<Inst
         let due = load.started + Duration::from_secs_f64(index as f64 / load.rate);
         tokio::time::sleep_until(due).await;
         let target = &load.targets[usize::try_from(index).unwrap_or(0) % load.targets.len()];
-        let (asked, span) = timed_call(caller.ask(&load, target), progress_until).await;
+        let request = async |sent: &mut Option<u64>| {
+            if progress_until.is_some() {
+                caller
+                    .ask_with_dispatch(&load, target, || *sent = Some(switch_time_ns()))
+                    .await
+            } else {
+                caller.ask(&load, target).await
+            }
+        };
+        let (asked, span) = timed_call(request, progress_until).await;
         // An answer was read to its end, so its connection is good. Dialling
         // again after each refusal would load a full relay with handshakes.
         let keep = asked.as_ref().is_ok_and(reusable);

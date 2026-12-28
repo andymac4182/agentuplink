@@ -80,9 +80,8 @@ class TransportChanges(unittest.TestCase):
         self.output = stdout
         self.first = self.clock_ns() + round(self.warmup * 1_000_000_000)
         self.index = 0
-        self.caller = Mock()
-        self.caller.poll.return_value = None
-        self.caller.wait.side_effect = self.finish_calls
+        self.caller = SimpleNamespace(returncode=None, poll=lambda: self.caller.returncode,
+                                      wait=Mock(side_effect=self.finish_calls), kill=Mock())
         return self.caller
 
     def sleep(self, duration):
@@ -138,8 +137,10 @@ class TransportChanges(unittest.TestCase):
     def finish_calls(self, *, timeout):
         self.assertGreater(timeout, 0)
         self.assertLessEqual(timeout, 31)
+        if self.finished:
+            return self.status
         if self.caller.kill.called:
-            self.caller.poll.return_value = -signal.SIGKILL
+            self.caller.returncode = -signal.SIGKILL
             return -signal.SIGKILL
         self.assertEqual(len(self.signals), 21)
         self.advance(max(0, (self.first + 1_000_000_000 - self.clock_ns()) / 1_000_000_000))
@@ -147,7 +148,7 @@ class TransportChanges(unittest.TestCase):
         self.finished = True
         self.output.write((json.dumps(self.result) + "\n").encode())
         self.output.flush()
-        self.caller.poll.return_value = self.status
+        self.caller.returncode = self.status
         return self.status
 
     def test_requires_every_confirmation_in_order(self):
@@ -286,6 +287,24 @@ class TransportChanges(unittest.TestCase):
         self.reject_traffic("overlapped Redis switch 11")
         self.assertEqual(len(self.signals), 21)
 
+    def test_only_http_dispatch_before_confirmation_can_overlap_the_last_switch(self):
+        # The caller entered setup at 1.840 s. Readiness at 1.847 s is too
+        # late even though the checked answer arrived at 1.848 s.
+        windows = [(1_841_000_000, 1_846_000_000)]
+        for sent in (1_845_999_999, 1_846_000_000, 1_847_000_000):
+            self.now = 0
+            records = (f'call 498 {sent} 1848000000\ncall 499 1849000000 1850000000\n'
+                       '{"asked":500,"answered":500}\n')
+            traffic = script["SwitchTraffic"](io.BytesIO(records.encode()), 500)
+            self.now = 2
+            with self.subTest(sent=sent):
+                if sent < windows[0][1]:
+                    _, overlap = traffic.finish(windows)
+                    self.assertEqual(overlap[0]["start_ns"], sent)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "No successful call overlapped"):
+                        traffic.finish(windows)
+
     def test_the_last_acknowledgement_also_needs_a_subsequent_new_call(self):
         def no_more(index, start, end):
             if len(self.measured) == 21 and start >= self.measured[-1] + 4_000_000:
@@ -295,17 +314,106 @@ class TransportChanges(unittest.TestCase):
         self.progress = no_more
         self.reject_traffic("fresh successful")
         self.assertEqual(len(self.signals), 21)
-        self.caller.kill.assert_called_once()
+        self.caller.kill.assert_not_called()
+        self.caller.wait.assert_called_once()
 
     def test_caller_exit_before_last_confirmation_rejects_even_successful_exit(self):
         def reply(mode):
             if len(self.measured) == 21:
-                self.caller.poll.return_value = 0
+                self.caller.returncode = 0
             return ack(mode)
 
         self.reply = reply
         self.reject_traffic("Calls ended")
         self.assertEqual(len(self.signals), 21)
+
+    def buffer_last_call(self, last, *, draining=False):
+        """Pause the driver after confirmation 21 while the caller flushes its last reply."""
+        progress = self.progress
+        self.progress = lambda i, start, end: last if i == 499 else progress(i, start, end)
+
+        def observed_ns():
+            now = self.clock_ns()
+            if now == 1_997_000_000:
+                self.assertEqual(self.fleet.transport.offset, self.log.stat().st_size)
+                self.advance(2.006 - self.now)  # First reply observed at 1.005 s, polling ends at 2.005 s.
+                self.assertEqual(self.index, 500)
+                if not draining:
+                    self.finish_calls(timeout=1)
+            return now
+
+        def reply(mode):
+            if len(self.signals) == 21:
+                self.advance(1.997 - self.now)
+            return ack(mode)
+
+        self.enterContext(patch.dict(Fleet.switch_under_calls.__globals__, switch_time_ns=observed_ns))
+        self.reply = reply
+
+    def test_clean_exit_after_last_confirmation_can_leave_the_fresh_call_buffered(self):
+        self.buffer_last_call("call 499 1998000000 1998500000\n")
+        self.fleet.start_relay()
+        self.fleet.change_transport("maintenance")
+        self.assertEqual(self.signals[-1], (signal.SIGHUP, "maintenance", True))
+        self.assertEqual(self.fleet.report.call_args.kwargs["overlap"][-1]["confirmed_ns"], 1_997_000_000)
+        self.caller.kill.assert_not_called()
+
+    def test_draining_caller_can_buffer_a_fresh_reply_before_the_driver_deadline(self):
+        self.buffer_last_call("call 499 1998000000 1998500000\n", draining=True)
+        self.before_finish = lambda: self.advance(0.002)
+        self.fleet.start_relay()
+        self.fleet.change_transport("authorization")
+        self.assertEqual(self.clock_ns(), 2_008_000_000)
+        self.assertEqual(self.signals[-1], (signal.SIGHUP, "authorization", True))
+        overlap = self.fleet.report.call_args.kwargs["overlap"]
+        self.assertEqual(len({item["call"] for item in overlap}), 21)
+        self.assertEqual(overlap[-1]["confirmed_ns"], 1_997_000_000)
+        self.caller.kill.assert_not_called()
+        self.caller.wait.assert_called_once()
+        self.assertAlmostEqual(self.caller.wait.call_args.kwargs["timeout"], 29.999)
+        self.assertTrue(self.output.closed)
+        self.assertFalse(Path(self.output.name).exists())
+
+    def test_drain_budget_cannot_supply_a_late_success(self):
+        self.buffer_last_call("call 499 1998000000 2005000000\n", draining=True)
+        self.reject_traffic("observation window")
+
+    def test_buffered_dispatch_at_confirmation_does_not_count_while_draining(self):
+        self.buffer_last_call("call 499 1997000000 1998500000\n", draining=True)
+        self.reject_traffic("fresh successful")
+
+    def test_buffered_fresh_reply_cannot_hide_a_failed_drain(self):
+        self.status = 1
+        self.buffer_last_call("call 499 1998000000 1998500000\n", draining=True)
+        self.reject_traffic("caller failed")
+
+    def test_buffered_fresh_reply_cannot_hide_a_duplicate_record(self):
+        self.buffer_last_call("call 499 1998000000 1998500000\ncall 499 1998100000 1998400000\n", draining=True)
+        self.reject_traffic("Duplicate")
+
+    def test_buffered_fresh_reply_cannot_extend_the_hard_deadline(self):
+        self.buffer_last_call("call 499 1998000000 1998500000\n", draining=True)
+        self.before_finish = lambda: setattr(self, "now", self.now + 30)
+        self.reject_traffic("Timed out")
+        self.caller.kill.assert_not_called()
+
+    def test_clean_exit_cannot_replace_a_new_dispatch_with_a_late_answer(self):
+        self.buffer_last_call("call 499 1997000000 1998500000\n")
+        self.reject_traffic("fresh")
+
+    def test_failed_exit_after_last_confirmation_rejects_even_buffered_success(self):
+        self.status = 1
+        self.buffer_last_call("call 499 1998000000 1998500000\n")
+        self.reject_traffic("Calls ended|caller failed")
+
+    def test_clean_exit_with_buffered_progress_before_another_signal_is_fatal(self):
+        def reply(mode):
+            self.on_sleep = lambda: setattr(self.caller, "returncode", 0)
+            return ack(mode)
+
+        self.reply = reply
+        self.reject_traffic("Calls ended")
+        self.assertEqual(len(self.signals), 1)
 
     def test_slow_changes_do_not_extend_the_measured_window(self):
         self.switch_time = 0.09
@@ -325,10 +433,13 @@ class TransportChanges(unittest.TestCase):
         def stuck():
             raise subprocess.TimeoutExpired("call", 30)
 
+        self.buffer_last_call("call 499 1998000000 1998500000\n", draining=True)
         self.before_finish = stuck
         self.reject_traffic("Timed out")
         self.caller.kill.assert_called_once()
         self.assertEqual(self.caller.wait.call_count, 2)
+        self.assertAlmostEqual(self.caller.wait.call_args_list[0].kwargs["timeout"], 29.999)
+        self.assertEqual(self.caller.wait.call_args.kwargs["timeout"], 0.2)
 
     def test_incomplete_progress_is_bounded(self):
         self.progress = lambda index, *_: "call 0 1 2" if index == 0 else ""
@@ -356,6 +467,7 @@ class TransportChanges(unittest.TestCase):
                      if i != gap]
             if gap != 0:
                 lines.append("call 21 99 2200\n")
+            lines.append("call 22 2111 2112\n")  # Fresh dispatch after the last confirmation.
             stream = io.BytesIO(("".join(reversed(lines)) + '{"asked":500,"answered":500}\n').encode())
             traffic = script["SwitchTraffic"](stream, 500)
             self.now = 1
