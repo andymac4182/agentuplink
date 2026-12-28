@@ -1291,9 +1291,11 @@ cargo test --offline --locked -j 1 -p redis-transport --lib --test connect --tes
 cargo test --offline --locked -j 1 -p redis-transport --doc
 ```
 
-**AU-REDIS-DRIVER-09** parks the owner with one waiting slot. At
+**AU-REDIS-DRIVER-09** originally parked the owner before its first receive. At
 `6c128114`, polling and cancelling 1,024 acquisitions left zero live
-waiters and 1,024 queued messages. The bounded mailbox retains one.
+waiters and 1,024 queued messages. With `waiting = 1` the bounded mailbox
+retains one. This case keeps the owner's separate line empty. The
+[combined counts](#lease-acquisition-counts) below include that line.
 Cancellation releases the caller's place immediately. A replacement
 can wait for mailbox space and a connection under one absolute deadline.
 Excess live callers still get an immediate refusal.
@@ -1338,6 +1340,190 @@ On macOS 27.0 arm64 with Rust 1.100.1, client tree
 including 17 focused checks and 103 selected tests (56 unit, 4 connect,
 13 lease, 30 shared). There were no doctests. The same offline limits
 apply.
+
+### Redis lease lifecycle correspondence
+
+Use the [offline lease commands](#redis-lease-lifetime-checks) above.
+The filters here select the regression cases within the same client.
+The correspondence below describes production decisions and observable
+results. Formal verification and live Redis behavior remain separate.
+
+**AU-REDIS-DRIVER-11** checks [transaction reuse](../crates/redis-transport/src/lease/schedules/transactions.rs).
+
+```sh
+cargo test --offline --locked -j 1 -p redis-transport --lib --test lease --no-fail-fast -- transactions:: only_a_connection_with_nothing an_exec_that_failed a_request_given_up
+```
+
+At `a83fe18a`, a one-connection pool gave the next caller connection 1
+after `MULTI`, `DISCARD extra`, `UNWATCH` received `+OK`, `-ERR`,
+`+QUEUED`. The regression now sees all three replies unchanged, EOF on
+the first stream and connection 2 on the next checkout.
+
+In [line.rs](../crates/redis-transport/src/line.rs), `Line::run` keeps
+one `Control` tag per leased command position before the request buffer
+becomes the reply buffer. It skips this scan for ordinary shared commands.
+Up to 16 tags stay inline. Longer groups use temporary one-byte tags
+bounded by the reply byte budget. No arguments are copied. After all
+replies arrive, `Open::after` pairs each tag with its top-level value.
+
+| Event | State after the reply |
+| --- | --- |
+| Attempted `MULTI` | `Multi`, including a previously watched connection |
+| Attempted `WATCH` | `Watch` unless already in `Multi` |
+| `UNWATCH` with `+OK` | `None` unless in `Multi` |
+| `DISCARD` with `+OK` | `None` |
+| `EXEC` with an array, null array or exact `EXECABORT` error code | `None`, including arrays with nested errors |
+| Other replies, including a queued terminator or failed discard | Unchanged |
+
+`Leased::drop` returns a connection only when `Line::is_clean` sees
+both an idle line and `Open::None`. Interruption keeps the line busy.
+The existing lease test server gives `EXEC` a generic status that cannot
+confirm termination. The tests now require replacement in those cases
+and check reuse with array replies for the corresponding sequences.
+
+On macOS 27.0 arm64 with Rust 1.100.1, client tree
+`22a03062784da85b19c055dd160858d2445c654a` passed seven focused checks
+and 107 selected tests (60 unit, 4 connect, 13 lease, 30 shared).
+Formatting, the default library check and strict library and all-target
+client Clippy passed. There were no doctests.
+
+**AU-REDIS-DRIVER-12** checks [acquisition deadlines](../crates/redis-transport/src/lease/schedules/deadlines.rs).
+
+```sh
+cargo test --offline --locked -j 1 -p redis-transport --lib --test lease --no-fail-fast -- lease::schedules::deadlines:: waiting_is_bounded losing_the_lease_owner a_caller_that_leaves a_server_that_is_down
+```
+
+At `988dcc82`, the unpolled head received connection 1 at its deadline
+and one nanosecond later, leaving the next caller blocked. A connection
+assigned in time could also succeed when first observed at the deadline.
+The paused-clock tests keep assignment and receipt separate. One
+nanosecond before expiry the head still wins. From equality onward the
+owner skips it and the next live caller gets the same connection in that
+service pass. A lease already delivered into the reply channel goes back
+through the usual return slot on late receipt or cancellation.
+
+The [lease owner](../crates/redis-transport/src/lease.rs) and caller use
+the same absolute deadline throughout acquisition.
+
+| Decision | Observable effect |
+| --- | --- |
+| `Leases::lease` publishes a `Want` | The entry carries the original deadline. Waiting for mailbox space spends the same budget. |
+| `Owner::serve` after the idle stream check | `Want::waiting` skips closed receivers and answers expired entries with `TimedOut / Lease / No` before charging `in_use`. The idle timestamp survives a skipped entry. |
+| No idle connection | The owner removes closed and expired entries before starting dials. A single timer covers the earliest remaining deadline, even behind the head, or idle eviction when the line is empty. |
+| Caller drops a published acquisition | `Waits::drop` releases logical admission and signals a coalesced sweep. The owner can wake without a return, a new arrival or a factory completion. |
+| `Owner::fail` | Only live waiters consume the connection failure. A previously delivered failure keeps its stage and cause even on a late poll. |
+| Caller receives success | `Leases::lease` samples time again before returning success. A late connection returns once via `Leased::drop` and the caller gets `TimedOut / Lease / No`. |
+
+On macOS 27.0 arm64 with Rust 1.100.1, client tree
+`24113a176e4ac3546479af8957f33df943b49f89` passed 13 focused checks
+and 116 selected offline tests (69 unit, 4 connect, 13 lease, 30 shared).
+Formatting, the default library check and strict library and all-target
+client Clippy passed. There were no doctests. The same offline limits apply.
+
+**AU-REDIS-DRIVER-13** checks [lease publication order](../crates/redis-transport/src/lease/schedules/fifo.rs).
+
+```sh
+cargo test --offline --locked -j 1 -p redis-transport --lib --test lease --no-fail-fast -- lease::schedules::fifo:: replacement_waiters_keep a_cancelled_head_releases owner_loss_wakes a_slot_reopening parked_owner_bounds one_connection_serves losing_the_lease_owner a_caller_that_leaves
+```
+
+The originally proposed serial schedule passed at `86ce8c55` with locked
+Tokio 1.54.2. With two cancelled messages filling the mailbox, A's first
+poll had no cooperative budget. It returned pending with zero turn
+permits available. Freeing one slot and polling B first still left A
+ahead. The same held with a previous head cancelling. The tests constrain
+A's poll explicitly and observe which caller receives each reply.
+
+**Overlapping polls did reverse the order.** A test-only pause models
+preemption between checking the turn and trying to reserve a mailbox slot.
+Both callers observed a free turn, A first. A resumed without budget,
+found the mailbox full and took the turn. After one slot reopened, B
+used its stale observation to publish first. The first reply reached B
+while A remained pending. The same test now observes A then B.
+
+For correspondence with [the production lease path](../crates/redis-transport/src/lease.rs),
+distinguish admission, turn registration, publication and assignment.
+
+1. `Waiters::count` bounds admitted callers. The bounded inbox retains
+   each published message until collected, even if the caller cancels.
+2. FIFO order starts at registration on `Waiters::turn`. Only acquisition
+   of that one permit runs without the cooperative budget. A queued
+   acquisition still yields while another caller holds the permit.
+3. The head alone calls `Outbox::reserve` under the normal budget. It
+   checks its deadline and holds the turn through `Publication::send`.
+   There is no separate publication path for an apparently free mailbox.
+   Cancellation or expiry before publication releases the turn and any
+   reserved space. `Owner::drop` closes the gate independently of the
+   mailbox, so followers can finish while the head remains paused.
+4. `Owner::run` appends collected messages in order. `Owner::serve`
+   assigns the next quiet connection to the first live entry. The caller
+   releases its turn after sending and before awaiting the answer. Reply
+   observation by separately scheduled callers need not be FIFO.
+
+On macOS 27.0 arm64 with Rust 1.100.1, client tree
+`c84599241562fb0e8a7e93ca7a9da4b31fddcd50` passed 13 focused checks
+and 121 selected offline tests (74 unit, 4 connect, 13 lease, 30 shared).
+Client and workspace formatting, the default library check and strict
+library and all-target client Clippy passed. There were no doctests.
+No live or ignored tests, workspace builds, performance measurements,
+formal runs or hosted CI were part of these checks.
+
+### Lease acquisition counts
+
+**AU-REDIS-DRIVER-09** distinguishes admission from stored requests.
+The [backlog tests](../crates/redis-transport/src/lease/schedules/backlog.rs)
+step the existing Rust path at `95915fec`. They correspond to
+`separateLine`, `threePhysical` and `Backlog.combined` in the lease
+model at `5a2105d0`. The model and its verification history are separate.
+
+Let `W` be [`LeaseConfig::waiting`](../crates/redis-transport/src/lease.rs)
+and `M` be Tokio's `Semaphore::MAX_PERMITS`.
+
+| What is counted | Limit and release point |
+| --- | --- |
+| Admitted acquisitions | At most `W`. `Waits::drop` frees the charge when the future completes or is dropped. A ready but unpolled answer still holds it. The raw counter can also include a refusal between its increment and refund. |
+| Incoming mailbox | [`inbox::channel`](../crates/redis-transport/src/inbox.rs) clamps capacity to `1..=M`. At most `min(W, M)` slots are usable, including reservations. A cancelled unpublished reservation releases its slot. A posted message occupies its slot until receipt or teardown. |
+| Owner's line | `Owner::run` appends at most one message before calling `Owner::serve`. The sweep removes closed and expired entries. At most `W` remain after service and at most `W + 1` can be present just before service. |
+| Connections and returns | The independent limit `C = clamp(connections, 1, M)` covers idle, in-use and connecting leases. The return channel has `C` slots. A clean return or a vacancy stays charged to `in_use` until collected. |
+
+For positive `W`, the line and mailbox together can hold up to
+**`W + 1 + min(W, M)` acquisition entries** before a sweep. With
+`W = 0`, admission refuses everyone and both queues stay empty. These
+are entry counts. They exclude spare allocation capacity, the separate
+return channel and caller futures waiting to publish. The line bound
+assumes a sweep between receives removes entries already abandoned at its
+start. Cancellation racing that sweep can leave a stale entry until the
+next pass. Progress requires the owner and callers to be polled.
+
+Hold the only connection with `W = 1`. The test steps the incoming arm
+of `Owner::run` with a biased test select, so the ready message wins
+over the coalesced cancellation wake. It pauses just after the append,
+then calls the production `Owner::serve`. The test-only inbox observer
+reads the real receiver length without consuming a message. The owner
+loop handles the connection return and checkout.
+
+| Step | Admitted | Owner line | Mailbox |
+| --- | ---: | ---: | ---: |
+| Owner collects A and runs service | 1 | 1 | 0 |
+| A cancels, B publishes | 1 | 1 | 1 |
+| B cancels, owner appends B ahead of the wake | 0 | 2 | 0 |
+| C publishes before service, another caller is refused | 1 | 2 | 1 |
+| Service removes A and B | 1 | 0 | 1 |
+| Owner collects C and handles the deferred wake | 1 | 1 | 0 |
+| C receives the original connection | 0 | 0 | 0 |
+
+The second test fills the line and mailbox with cancelled acquisitions.
+With `W = 1` and `W = 3` the expected peaks are three and seven entries.
+Repeated cancellations cannot raise those peaks. Clearing the line
+alone leaves a replacement waiting for space. Receiving a mailbox
+message wakes it. Cancelling the replacement and servicing the line
+restores all three counts to zero with the original lease still held.
+
+```sh
+cargo test --offline --locked -j 1 -p redis-transport --lib -- lease::schedules::backlog:: parked_owner_bounds_cancelled_acquisitions extreme_waiting_limits_keep_their_admission_rules
+```
+
+Static review and direct formatting checks are complete. The table and
+peak counts are test expectations pending the offline Rust run.
 
 ## Frame parsing and transport conformance
 
