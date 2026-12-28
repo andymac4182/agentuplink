@@ -957,16 +957,17 @@ sequence. This is the process-level counterpart to `redis_lane_reconnect`, which
 severs the socket without changing the primary.
 
 That gate's catalog never enables either re-binding policy. A catalog with
-neither policy stays pinned to its first run. A serving `[cluster]` relay uses
-the operator-only policy below.
+neither policy stays pinned to its first run. A standalone `[cluster]` relay
+can opt into the operator-only policy below. Its default remains pinned.
 
 ### Group Redis restart (M6-C950)
 
 Run the two `restart.rs` suites on Linux or macOS with a local Redis 8
 `redis-server` on the path. Set `TUNNEL_OLDER_RELAY_BIN` to an executable
 built **before** the change, such as the relay from `9fc1ca3f`. Keep that
-executable separate from the debug binary the build will replace. The mixed
-case requires it and fails if it follows the new command. Both suites start
+executable separate from the debug binary the build will replace. Both mixed
+cases require it. They check refusal before approval and calls through the
+restarted older binary after approval. Both suites start
 their own loopback Redis processes with temporary data directories. The
 group split tests need a second loopback address (`::1` on macOS and
 `127.0.0.2` on Linux).
@@ -977,25 +978,45 @@ cargo build --locked -p tunnel-relay -p tunnel-authority -p tunnel-exit-node -p 
 export TUNNEL_RELAY_BIN="${CARGO_TARGET_DIR:-target}/debug/tunnel-relay"
 export TUNNEL_AUTHORITY_BIN="${CARGO_TARGET_DIR:-target}/debug/tunnel-authority"
 export TUNNEL_REDIS_SERVER_BIN="$(command -v redis-server)"
-cargo test --locked -p tunnel-test-harness --test m6_online_authority restart:: -- --include-ignored --test-threads=2
-cargo test --locked -p tunnel-relay --test public restart:: -- --include-ignored --test-threads=2
+TUNNEL_DOCS_BIN_DIR="${CARGO_TARGET_DIR:-target}/debug" PYTHONPATH=scripts python3 -m unittest test_docs_inventory.DocsInventory test_docs_inventory.RestartGuide test_release_artifact_cli
+cargo test --locked -p tunnel-test-harness --test m6_online_authority restart:: -- --include-ignored --test-threads=1
+cargo test --locked -p tunnel-relay --test public restart:: -- --include-ignored --test-threads=1
 ```
 
-The group cases start three relay processes and the membership authority.
-They exercise missing and repeated declarations, an early relay-only command,
-a single-relay binding with fresh authority approval, consecutive restarts,
-revocation, older copies, an authority restart, an older relay, interrupted
-commands and a split between two Redis processes. The split checks sample
-new calls under the injected conditions. They cannot establish external
-fencing or continuity of already open streams. Check the reported test
-counts because a default workspace run skips these cases.
+The Python checks invoke the built programs with absent configuration
+paths to verify the guide's argument vocabulary, including malformed group
+commands. They also compare the relay help and check the explicit serve flag.
+They exercise no deployment or release archive.
 
-For the catalog checks, point `TUNNEL_CATALOG_REDIS_URL` at a **disposable**
-local Redis primary. Run `cargo test --locked -p tunnel-catalog --test
-redis_provisioning m6c950_ -- --include-ignored` to check the binding,
-malformed metadata, startup before publication, and exact version comparisons.
-The [operator procedure](operator.md#a-group-after-a-redis-restart) requires
-both declarations on both commands.
+Expect 15 group cases and seven single-relay cases, with none ignored
+within either filter. The group tests use three real relays and the
+membership authority. They check the default processes stay pinned after
+both commands. Participating relays use `--allow-group-redis-restart`. One
+case also selects `redis_transport = "authorization"` and requires each
+process to confirm the selection. The other cases cover partial and
+repeated commands, early legacy startup, mixed versions before and after
+restart, a second interruption before and after offline approval, consecutive
+completed restarts, revocation, older copies, an authority restart and a
+split between two Redis processes. The split checks sample new calls. They
+cannot establish external fencing or continuity of already open streams.
+
+For the catalog cases, export `TUNNEL_CATALOG_REDIS_URL` for a **disposable**
+local Redis primary. These checks include interrupted transitions, exact
+u64 comparisons, cold starts and both ordinary and fleet recovery from
+truncated records. The [operator procedure](operator.md#a-group-after-a-redis-restart)
+requires both declarations on both commands.
+
+```sh
+cargo test --locked -p tunnel-catalog --test redis_provisioning --test redis_recovery m6c950_ -- --include-ignored --test-threads=1
+cargo test --locked -p tunnel-authority -p tunnel-catalog -p tunnel-relay -p tunnel-test-harness --no-fail-fast
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked --no-fail-fast
+```
+
+The ordinary workspace run skips the process cases. Keep each run's
+attributed log outside the checkout and check the individual case names,
+especially after an interruption.
 
 ### Single-relay Redis restart (M6-C65)
 

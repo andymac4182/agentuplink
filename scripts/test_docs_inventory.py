@@ -6,6 +6,7 @@ copy and must exit 1 with its own witness, so a green step can go red.
 """
 
 import importlib.util
+import os
 import subprocess
 import sys
 import tempfile
@@ -43,6 +44,21 @@ class DocsInventory(unittest.TestCase):
     def test_a_group_rebind_cannot_become_a_second_single_relay_example(self):
         both = "--redis-restarted-in-place --old-redis-unreachable"
         done = self.planted(both, "--redis-restarted-in-place")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("both group restart declarations", done.stdout)
+
+    def test_swapping_the_relay_declarations_changes_which_procedure_is_safe(self):
+        text = GUIDE.read_text(encoding="utf-8")
+        single = "--redis-restarted-in-place"
+        group = single + " --old-redis-unreachable"
+        start = text.index("tunnel-relay rebind-redis-run --config /etc/")
+        end = text.index("tunnel-authority approve-redis-restart --config /var/", start)
+        swapped = text[start:end].replace(group, "SWAP_DECLARATIONS", 1)
+        swapped = swapped.replace(single, group, 1).replace("SWAP_DECLARATIONS", single)
+        with tempfile.TemporaryDirectory() as folder:
+            copy = Path(folder) / "operator.md"
+            copy.write_text(text[:start] + swapped + text[end:], encoding="utf-8")
+            done = inventory(copy)
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("both group restart declarations", done.stdout)
 
@@ -96,6 +112,61 @@ class DocsInventory(unittest.TestCase):
         done = inventory(GUIDE, "--runtime-doc", str(runtime))
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("witness=exit-code-table-mismatch", done.stdout)
+
+
+@unittest.skipUnless(os.environ.get("TUNNEL_DOCS_BIN_DIR"), "needs locally built programs")
+class RestartGuide(unittest.TestCase):
+    """Run only the argument checks in an empty directory, without a live deployment."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("m6_release_artifact", SCRIPT)
+        self.checks = importlib.util.module_from_spec(spec)
+        with unittest.mock.patch.dict(sys.modules, {spec.name: self.checks}):
+            spec.loader.exec_module(self.checks)
+        self.bundle = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.bundle / "bin").symlink_to(Path(os.environ["TUNNEL_DOCS_BIN_DIR"]).resolve(strict=True))
+        self.work = self.bundle / "empty"
+        self.work.mkdir()
+        self.env = self.checks.documentation_env(self.bundle)
+        self.assertTrue(self.checks.cargo_is_unreachable(self.env))
+        self.guide = GUIDE.read_text(encoding="utf-8")
+        self.session, self.shape, _ = self.checks.classify_doc(self.guide)
+
+    def problem(self, command):
+        return self.checks.shape_check(command, self.bundle, self.work, self.env)
+
+    def test_real_arguments_and_malformed_group_commands(self):
+        group = [cmd for cmd in self.shape if "--old-redis-unreachable" in cmd.text]
+        self.assertEqual([cmd.text.split()[1] for cmd in group],
+                         ["rebind-redis-run", "approve-redis-restart"])
+        for cmd in self.shape:
+            with self.subTest(line=cmd.line):
+                self.assertIsNone(self.problem(cmd))
+        for cmd in group:
+            for flag in ("--redis-restarted-in-place", "--old-redis-unreachable"):
+                for edit in ("", flag + " " + flag, "--unexpected-flag"):
+                    # Omitting this declaration produces a valid single-relay
+                    # form. The inventory checks its location in the guide.
+                    if cmd is group[0] and flag == "--old-redis-unreachable" and not edit:
+                        continue
+                    with self.subTest(line=cmd.line, flag=flag, edit=edit):
+                        malformed = self.checks.DocCommand(cmd.text.replace(flag, edit), cmd.line)
+                        self.assertIsNotNone(self.problem(malformed))
+
+    def test_opt_in_serve_and_executable_help(self):
+        flag = "--allow-group-redis-restart"
+        command = f"tunnel-relay serve --config /etc/agent-tunnel/relay.toml {flag}"
+        self.assertIn(command, self.guide)
+        self.assertIsNone(self.problem(self.checks.DocCommand(command, 0)))
+        self.assertIsNotNone(self.problem(self.checks.DocCommand(f"{command} {flag}", 0)))
+        help_cmd, = [cmd for cmd in self.session if cmd.text.strip() == "tunnel-relay --help"]
+        result = self.checks.run([str(self.bundle / "bin/tunnel-relay"), "--help"],
+                                 cwd=self.work, env=self.env, timeout=30)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(flag, result.stdout)
+        lines = iter(result.stdout.splitlines())
+        for pieces in self.checks.assertions(help_cmd):
+            self.assertTrue(any(self.checks._line_matches(pieces, line) for line in lines), pieces)
 
 
 class SettingsTable(unittest.TestCase):

@@ -19,6 +19,10 @@ use super::recovery_schema::{
 };
 use crate::CatalogError;
 
+/// Activation prepends incarnation, tenants, run, generation and both
+/// restart keys before the per-observation comparisons.
+pub(super) const ACTIVATION_KEYS: usize = 6;
+
 /// Applies only to the last offline transaction. Ordinary reads and all
 /// online lanes retain their normal, shorter operation deadline.
 pub(super) const FINAL_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -252,11 +256,11 @@ mod tests {
         let mut command = redis::cmd("EVAL");
         command
             .arg(format!(
-                "{}\nreturn fleet_unchanged(4, 6) and 1 or 0",
+                "{}\nreturn fleet_unchanged({ACTIVATION_KEYS}, 6) and 1 or 0",
                 check_script()
             ))
-            .arg(4 + check.len());
-        for _ in 0..4 {
+            .arg(ACTIVATION_KEYS + check.len());
+        for _ in 0..ACTIVATION_KEYS {
             command.arg(prefix);
         }
         check.keys(&mut command);

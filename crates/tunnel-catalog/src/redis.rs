@@ -317,6 +317,20 @@ pub enum RedisRunRebind {
     },
 }
 
+/// Group restart staging never claims that the Redis binding has moved.
+/// A relay may commit the transition only after a later publication.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RedisGroupRestart {
+    Pending {
+        previous_run_id: String,
+        run_id: String,
+        newly_staged: bool,
+    },
+    AlreadyCurrent {
+        run_id: String,
+    },
+}
+
 /// Which lanes `redis-transport` carries in place of redis-rs.
 ///
 /// The lane for everything else stays with redis-rs: it runs transactions,
@@ -958,8 +972,8 @@ impl RedisCatalog {
     }
 
     /// A relay of a group (M6-C950): let this catalog's lanes adopt a new
-    /// Redis run once an operator bound the namespace to it with
-    /// `rebind-redis-run`, and never on their own.
+    /// Redis run only after the operator staged the transition and the
+    /// authority published for this node on that run.
     ///
     /// The operator's word is what says that Redis came back in place and that
     /// nothing reaches the old one.  Two mistakes are caught here all the
@@ -973,6 +987,7 @@ impl RedisCatalog {
     pub async fn enable_operator_rebinding(&self, node_id: &str) -> Result<(), CatalogError> {
         cluster::validate_identifier(node_id, MAX_IDENTIFIER_BYTES)?;
         let scope = self.rebind_scope(Some(lane::GroupRestart {
+            transition_key: self.group_restart_key(),
             generation_key: self.catalog_generation_key(),
             directory_key: self.signed_membership_directory_key(),
             node_id: node_id.to_owned(),
@@ -985,9 +1000,12 @@ impl RedisCatalog {
             run.clone(),
             String::new(),
             node_id.to_owned(),
+            "0".to_owned(),
         ];
         binding.check_scope(&scope)?;
-        let reply: Vec<String> = self.eval(lane::SCRIPT_GROUP_RESTART, &keys, &args).await?;
+        let reply: Vec<String> = self
+            .eval_durable_write(lane::SCRIPT_GROUP_RESTART, &keys, &args)
+            .await?;
         let (generation, approved) = lane::group_decision(&reply)?;
         if !approved {
             return Err(CatalogError::Conflict(RUN_BINDING_CHANGED));
@@ -1111,37 +1129,16 @@ impl RedisCatalog {
     /// instead with its continuity witness
     /// ([`Self::enable_restart_continuity`]).
     pub async fn rebind_restarted_redis_run(&self) -> Result<RedisRunRebind, CatalogError> {
-        self.operator_rebind(false).await
-    }
-
-    /// After both explicit group declarations, bind the exact transition and
-    /// remember the previous publication floor in the same Redis command.
-    ///
-    /// # Errors
-    /// Refuses missing or inconsistent metadata and other incarnations.
-    pub async fn rebind_restarted_redis_run_for_group(
-        &self,
-    ) -> Result<RedisRunRebind, CatalogError> {
-        self.operator_rebind(true).await
-    }
-
-    async fn operator_rebind(&self, group: bool) -> Result<RedisRunRebind, CatalogError> {
-        let incarnation = self.configured_incarnation()?;
-        let mut keys = vec![self.active_incarnation_key(), self.redis_run_id_key()];
-        let mut args = vec![incarnation.to_owned(), bound_run_id().to_owned()];
-        if group {
-            keys.extend([
-                self.continuity_key(),
-                self.signed_membership_directory_key(),
-            ]);
-            args.push(MAX_SIGNED_MEMBERSHIP_RECORDS.to_string());
-        }
-        let reply: Vec<String> = if group {
-            self.eval_durable_write(SCRIPT_OPERATOR_REBIND_RUN, &keys, &args)
-                .await?
-        } else {
-            self.eval(SCRIPT_OPERATOR_REBIND_RUN, &keys, &args).await?
-        };
+        let keys = [
+            self.active_incarnation_key(),
+            self.redis_run_id_key(),
+            self.group_restart_key(),
+        ];
+        let args = [
+            self.configured_incarnation()?.to_owned(),
+            bound_run_id().to_owned(),
+        ];
+        let reply: Vec<String> = self.eval(SCRIPT_OPERATOR_REBIND_RUN, &keys, &args).await?;
         match reply.as_slice() {
             [status, current] if status == "current" => Ok(RedisRunRebind::AlreadyCurrent {
                 run_id: current.clone(),
@@ -1151,12 +1148,69 @@ impl RedisCatalog {
                 run_id: current.clone(),
             }),
             [status] if status == "unbound" => Err(CatalogError::Conflict(NAMESPACE_UNBOUND)),
-            [status] if status == "invalid" => Err(CatalogError::Conflict(CONTINUITY_MISMATCH)),
+            [status] if status == "group" => Err(CatalogError::Conflict(
+                "group restart in progress or in use. Use the group procedure or fenced recovery",
+            )),
             [status] if status == "incarnation" => {
                 Err(CatalogError::Conflict("active deployment incarnation"))
             }
             _ => Err(CatalogError::Serialization(
                 "invalid Redis run binding reply".into(),
+            )),
+        }
+    }
+
+    /// Stage the exact transition and its publication floor. An older
+    /// binary still sees the old run until an opted-in member confirms a
+    /// fresh publication. A retry cannot replace an unfinished transition.
+    ///
+    /// # Errors
+    /// Refuses missing or inconsistent metadata and other incarnations.
+    pub async fn rebind_restarted_redis_run_for_group(
+        &self,
+    ) -> Result<RedisGroupRestart, CatalogError> {
+        let keys = [
+            self.active_incarnation_key(),
+            self.redis_run_id_key(),
+            self.group_restart_key(),
+            self.signed_membership_directory_key(),
+            self.continuity_key(),
+            self.fixture_seed_guard_key(),
+        ];
+        let args = [
+            self.configured_incarnation()?.to_owned(),
+            bound_run_id().to_owned(),
+            MAX_SIGNED_MEMBERSHIP_RECORDS.to_string(),
+        ];
+        let reply: Vec<String> = self
+            .eval_durable_write(SCRIPT_OPERATOR_REBIND_RUN, &keys, &args)
+            .await?;
+        match reply.as_slice() {
+            [status, previous, current] if status == "staged" || status == "pending" => {
+                Ok(RedisGroupRestart::Pending {
+                    previous_run_id: previous.clone(),
+                    run_id: current.clone(),
+                    newly_staged: status == "staged",
+                })
+            }
+            [status, current] if status == "current" => Ok(RedisGroupRestart::AlreadyCurrent {
+                run_id: current.clone(),
+            }),
+            [status] if status == "unbound" => Err(CatalogError::Conflict(NAMESPACE_UNBOUND)),
+            [status] if status == "incarnation" => {
+                Err(CatalogError::Conflict("active deployment incarnation"))
+            }
+            [status] if status == "unprovisioned" => {
+                Err(CatalogError::Conflict(NAMESPACE_UNPROVISIONED))
+            }
+            [status] if status == "interrupted" => Err(CatalogError::Conflict(
+                "another Redis restart interrupted group approval. Stop and use fenced recovery",
+            )),
+            [status] if status == "invalid" => Err(CatalogError::Conflict(
+                "inconsistent group restart metadata. Stop and use fenced recovery",
+            )),
+            _ => Err(CatalogError::WriteOutcomeUnknown(
+                crate::UnknownWriteCause::InvalidReply,
             )),
         }
     }
@@ -2535,9 +2589,13 @@ impl RedisCatalog {
         format!("{}meta:redis_run_id", self.prefix)
     }
 
-    /// A single relay's random continuity token (M6-C65) or a group's
-    /// explicit restart record (M6-C950). The disjoint formats prevent
-    /// either one from satisfying the other policy.
+    /// Never reuse the single-relay witness key. Old cluster binaries
+    /// unconditionally remove it at startup.
+    fn group_restart_key(&self) -> String {
+        format!("{}meta:group_restart", self.prefix)
+    }
+
+    /// A single relay's random continuity token (M6-C65).
     fn continuity_key(&self) -> String {
         format!("{}meta:continuity", self.prefix)
     }
@@ -4201,8 +4259,10 @@ impl Catalog for RedisCatalog {
         }
     }
 
-    /// Redis `TIME` on the catalog lane (M7-C175): the server clock every
-    /// authority script compares a caller's timestamp with.
+    fn tracks_group_restart(&self) -> bool {
+        self.lane_group.binding().operator_only()
+    }
+
     async fn device_changes(
         &self,
         after: Option<&crate::DeviceChangeMark>,
@@ -4210,6 +4270,8 @@ impl Catalog for RedisCatalog {
         self.read_device_changes(after).await
     }
 
+    /// Redis `TIME` on the catalog lane (M7-C175): the server clock every
+    /// authority script compares a caller's timestamp with.
     async fn authority_time(&self) -> Result<Option<DateTime<Utc>>, CatalogError> {
         let reply: Vec<String> = self.connection.query(&redis::cmd("TIME")).await?;
         let invalid = || CatalogError::Serialization("invalid Redis TIME reply".into());
@@ -4913,40 +4975,54 @@ redis.call('SET', KEYS[3], ARGV[3])
 return {'ok'}
 "#;
 
-/// Operator re-attestation after a Redis restart (M6-C65).  KEYS[1] active
-/// incarnation, [2] run binding; ARGV[1] configured incarnation, [2] the run
-/// the connection verified. For groups KEYS[3] is continuity, KEYS[4] the
-/// signed directory and ARGV[3] the node limit. The old publication floor
-/// and the run binding must change together, even across a lost reply.
+/// KEYS: incarnation, run, group transition, then (groups only) directory
+/// legacy continuity and provisioning guard. ARGV: incarnation, verified run, node limit.
+/// The group command only stages the transition. Keeping the old binding
+/// also keeps a restarted, unmodified relay out until the authority publishes.
 const SCRIPT_OPERATOR_REBIND_RUN: &str = r#"
 local incarnation = redis.call('GET', KEYS[1])
 local run = redis.call('GET', KEYS[2])
 if not incarnation or not run then return {'unbound'} end
 if incarnation ~= ARGV[1] then return {'incarnation'} end
-if ARGV[3] then
-  if #run ~= 40 or not run:match('^[a-f0-9]+$') or
-     #ARGV[2] ~= 40 or not ARGV[2]:match('^[a-f0-9]+$') then return {'invalid'} end
+local proof = redis.call('GET', KEYS[3])
+if not ARGV[3] then
   if run == ARGV[2] then return {'current', run} end
-  if redis.call('HLEN', KEYS[4]) > tonumber(ARGV[3]) then return {'invalid'} end
-  local floor = '0'
-  local entries = redis.call('HGETALL', KEYS[4])
-  for i = 2, #entries, 2 do
-    local ok, value = pcall(cjson.decode, entries[i])
-    if not ok or type(value) ~= 'table' or type(value.version) ~= 'string' then
-      return {'invalid'}
-    end
-    local version = value.version
-    if not version:match('^[1-9]%d*$') or #version > 20 or
-       (#version == 20 and version >= '18446744073709551615') then return {'invalid'} end
-    if #version > #floor or (#version == #floor and version > floor) then floor = version end
-  end
-  local proof = 'group:' .. run .. ':' .. ARGV[2] .. ':' .. floor
-  redis.call('MSET', KEYS[2], ARGV[2], KEYS[3], proof)
+  if proof then return {'group'} end
+  redis.call('SET', KEYS[2], ARGV[2])
   return {'rebound', run, ARGV[2]}
 end
+if #run ~= 40 or not run:match('^[a-f0-9]+$') or
+   #ARGV[2] ~= 40 or not ARGV[2]:match('^[a-f0-9]+$') or
+   (redis.call('GET', KEYS[5]) or ''):match('^group:') then return {'invalid'} end
+if proof then
+  local previous, target, floor = proof:match('^group:([a-f0-9]+):([a-f0-9]+):(%d+)$')
+  if not previous or #previous ~= 40 or #target ~= 40 or previous == target or
+     (#floor > 1 and floor:sub(1, 1) == '0') or #floor > 20 or
+     (#floor == 20 and floor >= '18446744073709551615') then return {'invalid'} end
+  if target ~= run then
+    if previous == run and target == ARGV[2] then return {'pending', previous, target} end
+    -- A second interruption before a member committed the first transition.
+    -- Never suggest a source run the authority may not have approved.
+    return {'interrupted'}
+  end
+end
 if run == ARGV[2] then return {'current', run} end
-redis.call('SET', KEYS[2], ARGV[2])
-return {'rebound', run, ARGV[2]}
+if redis.call('GET', KEYS[6]) ~= '1' then return {'unprovisioned'} end
+if redis.call('HLEN', KEYS[4]) > tonumber(ARGV[3]) then return {'invalid'} end
+local floor = '0'
+local entries = redis.call('HGETALL', KEYS[4])
+for i = 2, #entries, 2 do
+  local ok, value = pcall(cjson.decode, entries[i])
+  if not ok or type(value) ~= 'table' or type(value.version) ~= 'string' then
+    return {'invalid'}
+  end
+  local version = value.version
+  if not version:match('^[1-9]%d*$') or #version > 20 or
+     (#version == 20 and version >= '18446744073709551615') then return {'invalid'} end
+  if #version > #floor or (#version == #floor and version > floor) then floor = version end
+end
+redis.call('SET', KEYS[3], 'group:' .. run .. ':' .. ARGV[2] .. ':' .. floor)
+return {'staged', run, ARGV[2]}
 "#;
 
 /// A single relay's continuity token (M6-C65).  KEYS[1] active incarnation,

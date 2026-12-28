@@ -220,15 +220,18 @@ until the new inventory has a confirmed round. There is no live reload.
 
 After an in-place Redis restart, use the
 [group procedure](operator.md#a-group-after-a-redis-restart) only if the old
-Redis is unreachable. Run `rebind-redis-run` on one relay first. With the
-authority stopped, `approve-redis-restart` takes both run IDs and both
+Redis is unreachable. Stage the transition with `rebind-redis-run` on one
+relay first. With the authority stopped, `approve-redis-restart` takes both run IDs and both
 declarations. It refuses a different previous run, an unchanged run, or an
 inventory that the configured signer and endpoint policy cannot publish.
 It changes the expected run in the locked local state and clears the previous
 confirmation. The incarnation, inventory, node history, membership counter and
 checkpoint counter survive. A repeated approval with the old previous ID
 fails without writing. Restart the authority to publish a fresh round before
-it can serve checkpoints again.
+it can serve checkpoints again. A standalone group relay started with
+`--allow-group-redis-restart` must see a fresh publication before it
+moves the binding. Use fenced recovery if Redis restarts again before
+that happens. The authority command itself changes only local state.
 
 For publisher-key rotation, add the new public key alongside the current key
 and roll each relay process so it loads that trust before signing with the new

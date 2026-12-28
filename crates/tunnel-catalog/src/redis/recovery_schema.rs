@@ -383,6 +383,8 @@ enum MetadataClass {
     RedisRunId,
     /// A single relay's restart continuity token (M6-C65).
     Continuity,
+    /// Retired on an approved change of incarnation, never an approval.
+    GroupRestart,
     CatalogGeneration,
     /// The generation at which the optional exit-node group index was built.
     ExitNodeGroupIndex,
@@ -742,6 +744,7 @@ fn classify_key(prefix: &str, key: &str) -> Result<ParsedClass, SnapshotSchemaEr
         }
         "meta:redis_run_id" => return Ok(ParsedClass::Metadata(MetadataClass::RedisRunId)),
         "meta:continuity" => return Ok(ParsedClass::Metadata(MetadataClass::Continuity)),
+        "meta:group_restart" => return Ok(ParsedClass::Metadata(MetadataClass::GroupRestart)),
         "meta:catalog_generation" => {
             return Ok(ParsedClass::Metadata(MetadataClass::CatalogGeneration));
         }
@@ -2014,7 +2017,10 @@ fn validate_metadata(class: &MetadataClass, value: &str) -> Result<(), SnapshotS
     match class {
         MetadataClass::ActiveIncarnation
         | MetadataClass::RedisRunId
-        | MetadataClass::Continuity => {
+        | MetadataClass::Continuity
+        | MetadataClass::GroupRestart => {
+            // Accept a bounded damaged token for fenced recovery only.
+            // Activation retires it before a new incarnation can serve.
             identifier(value, MAX_IDENTIFIER_BYTES)?;
         }
         MetadataClass::CatalogGeneration => {

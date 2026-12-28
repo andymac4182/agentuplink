@@ -1068,8 +1068,9 @@ pub const OLD_REDIS_UNREACHABLE_FLAG: &str = "--old-redis-unreachable";
 /// restore of an older consistent backup, so the operator must declare, with
 /// the flag, that Redis restarted from its own persistence and was not
 /// restored or replaced.  In a `[cluster]` deployment the operator also
-/// declares that nothing reaches the old Redis any more (M6-C950); what this
-/// cannot cover stays with the approved `recover` workflow (M6-C22).
+/// declares that nothing reaches the old Redis any more (M6-C950). In
+/// that case the command stages a transition. An opted-in relay needs a
+/// fresh publication after independent approval to move the binding.
 pub async fn rebind_redis_run(args: &[OsString]) -> Result<String, Box<dyn Error>> {
     const USAGE: &str = "rebind-redis-run requires --config PATH --redis-restarted-in-place, and in a group --old-redis-unreachable";
     let mut config_path = None;
@@ -1124,42 +1125,62 @@ pub async fn rebind_redis_run(args: &[OsString]) -> Result<String, Box<dyn Error
     )
     .await
     .map_err(ProvisioningError::from)?;
-    let outcome = if group {
-        catalog.rebind_restarted_redis_run_for_group().await
-    } else {
-        catalog.rebind_restarted_redis_run().await
+    if group {
+        let outcome = catalog
+            .rebind_restarted_redis_run_for_group()
+            .await
+            .map_err(rebind_error)?;
+        return Ok(match outcome {
+            tunnel_catalog::RedisGroupRestart::AlreadyCurrent { run_id } => format!(
+                "Namespace {} is already bound to Redis run {run_id}; nothing changed. Check /readyz on every relay.",
+                config.redis_namespace
+            ),
+            tunnel_catalog::RedisGroupRestart::Pending {
+                previous_run_id,
+                run_id,
+                newly_staged,
+            } => {
+                let status = if newly_staged {
+                    "Restart staged"
+                } else {
+                    "Restart already staged, nothing changed"
+                };
+                format!(
+                    "{status}. Namespace {} (deployment incarnation {}) is waiting to move from Redis run {previous_run_id} to {run_id}. The binding has not moved.\nStop the membership authority. If expected_redis_run_id is still {previous_run_id}, run\n  tunnel-authority approve-redis-restart --config AUTHORITY.toml --previous-redis-run-id {previous_run_id} --expected-redis-run-id {run_id} {REDIS_RESTARTED_IN_PLACE_FLAG} {OLD_REDIS_UNREACHABLE_FLAG}\nIf it already names {run_id}, skip approval. For any other run use fenced recovery. Start the authority. A relay started with --allow-group-redis-restart must see a fresh publication to move the binding. Restart pinned relays after that.",
+                    config.redis_namespace, config.deployment_incarnation
+                )
+            }
+        });
     }
-    .map_err(|error| {
-        let class = tunnel_catalog::CatalogConnectionFailure::classify(&error).as_str();
-        format!("Redis run re-binding refused: {error}; stage=authority_identity class={class}")
-    })?;
-    Ok(match outcome {
-        tunnel_catalog::RedisRunRebind::AlreadyCurrent { run_id } => {
-            format!(
+    Ok(
+        match catalog
+            .rebind_restarted_redis_run()
+            .await
+            .map_err(rebind_error)?
+        {
+            tunnel_catalog::RedisRunRebind::AlreadyCurrent { run_id } => format!(
                 "Namespace {} is already bound to Redis run {run_id}; nothing changed.",
                 config.redis_namespace
-            ) + if group {
-                "\nIf an earlier try was cut off before it printed the membership authority's command, the previous run id is expected_redis_run_id in the authority's state file."
-            } else {
-                ""
-            }
-        }
-        tunnel_catalog::RedisRunRebind::Rebound {
-            previous_run_id,
-            run_id,
-        } => {
-            format!(
+            ),
+            tunnel_catalog::RedisRunRebind::Rebound {
+                previous_run_id,
+                run_id,
+            } => format!(
                 "Re-bound namespace {} (deployment incarnation {}) from Redis run {previous_run_id} to {run_id}, on the operator's declaration that Redis restarted in place; not verified.",
                 config.redis_namespace, config.deployment_incarnation
-            ) + &if group {
-                format!(
-                    "\nThe serving relays wait for a new publication. Stop the membership authority and run\n  tunnel-authority approve-redis-restart --config AUTHORITY.toml --previous-redis-run-id {previous_run_id} --expected-redis-run-id {run_id} {REDIS_RESTARTED_IN_PLACE_FLAG} {OLD_REDIS_UNREACHABLE_FLAG}\nthen start it again. A relay of a version without this command must be restarted."
-                )
-            } else {
-                String::new()
-            }
-        }
-    })
+            ),
+        },
+    )
+}
+
+fn rebind_error(error: CatalogError) -> String {
+    let class = tunnel_catalog::CatalogConnectionFailure::classify(&error).as_str();
+    if matches!(error, CatalogError::WriteOutcomeUnknown(_)) {
+        return format!(
+            "Redis run re-binding outcome unknown. The change may have committed. Check the binding and any staged transition before continuing. stage=authority_identity class={class}"
+        );
+    }
+    format!("Redis run re-binding refused: {error}; stage=authority_identity class={class}")
 }
 
 struct ProvisionArguments {
@@ -1263,6 +1284,17 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn an_unanswered_restart_command_is_not_reported_as_refused() {
+        let message = rebind_error(CatalogError::WriteOutcomeUnknown(
+            UnknownWriteCause::ConnectionLost,
+        ));
+        assert!(message.contains("outcome unknown"));
+        assert!(message.contains("staged transition"));
+        assert!(!message.contains("refused"));
+        assert!(rebind_error(CatalogError::Conflict("fenced recovery")).contains("refused"));
     }
 
     #[test]

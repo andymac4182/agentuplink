@@ -30,8 +30,8 @@ pub use recovery::{
 pub use redis::{
     AddressAccess, AddressAddition, DurableCatalogObservation, LANE_CONNECTIONS, MAX_ADDRESS_NAME,
     MAX_REDIS_NAMESPACE_BYTES, PublicAddress, REDIS_OPERATION_TIMEOUT, RedisCatalog,
-    RedisMembershipPublisher, RedisRunRebind, RedisTlsOptions, RedisTransport, RestartWitness,
-    validate_device_addition, validate_redis_namespace, validate_service_addition,
+    RedisGroupRestart, RedisMembershipPublisher, RedisRunRebind, RedisTlsOptions, RedisTransport,
+    RestartWitness, validate_device_addition, validate_redis_namespace, validate_service_addition,
     validate_user_addition,
 };
 pub use types::{
@@ -418,6 +418,12 @@ pub trait Catalog: Send + Sync {
             }
         }
         Ok(standings)
+    }
+
+    /// A serving group member explicitly tracking an operator-approved
+    /// Redis restart needs a generation floor even without local sessions.
+    fn tracks_group_restart(&self) -> bool {
+        false
     }
 
     /// The devices whose record or credential changed after an earlier answer,

@@ -8,6 +8,7 @@
 use super::*;
 use std::process::{Child, Command, Stdio};
 
+const ALLOW_RESTART: &str = "--allow-group-redis-restart";
 const DECLARED: [&str; 2] = ["--redis-restarted-in-place", "--old-redis-unreachable"];
 /// The second address of each Redis here, for a relay that takes another way to it.
 // macOS does not bind the rest of 127/8 without an interface alias. Its
@@ -147,6 +148,13 @@ impl Drop for OwnRedis {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartMode {
+    Pinned,
+    Operator,
+    AuthorizationTransport,
+}
+
 struct Group {
     fixture: Fixture,
     redis: OwnRedis,
@@ -167,7 +175,7 @@ fn operate(binary: &Path, arguments: &[&str]) -> GateResult<(bool, String)> {
 }
 
 impl Group {
-    async fn start() -> GateResult<Self> {
+    async fn start(mode: StartMode) -> GateResult<Self> {
         let suffix = Uuid::new_v4().simple().to_string();
         let namespace = format!("test-group-restart-{suffix}");
         let username = format!("publisher-{suffix}");
@@ -194,7 +202,30 @@ impl Group {
         fixture.start_authority().await?;
         let client = fixture.client(&fixture.relays[0].identity)?;
         fixture.wait_checkpoint(&client).await?;
-        fixture.start_relays().await?;
+        if mode == StartMode::AuthorizationTransport {
+            for relay in &fixture.relays {
+                let original = fs::read_to_string(&relay.config).map_err(|_| "relay config")?;
+                fs::write(
+                    &relay.config,
+                    format!("redis_transport = \"authorization\"\n{original}"),
+                )
+                .map_err(|_| "select authorization transport")?;
+            }
+        }
+        if mode == StartMode::Pinned {
+            fixture.start_relays().await?;
+        } else {
+            fixture.start_relays_with(&[ALLOW_RESTART]).await?;
+        }
+        if mode == StartMode::AuthorizationTransport {
+            for relay in &fixture.relay_processes {
+                require(
+                    String::from_utf8_lossy(&relay.stderr())
+                        .contains("Redis transport in use: authorization"),
+                    "a relay did not start on the requested transport",
+                )?;
+            }
+        }
         fixture.connect_device().await?;
         fixture.canary("before-the-restart").await?;
         Ok(Self {
@@ -250,8 +281,23 @@ impl Group {
             .await
             .map_err(|_| "reap the authority after refusal")?;
         require(
-            !status.success() && refused,
-            "authority did not refuse the changed run",
+            !status.success(),
+            "authority exited successfully on a changed run",
+        )?;
+        if !refused {
+            eprintln!("unexpected authority exit before refusal: status={status}");
+            if diagnostic.contains("authority_state_failure") {
+                return Err("authority state operation failed before a changed-run refusal");
+            }
+        }
+        require(
+            refused,
+            "authority exited without the changed-run diagnostic",
+        )?;
+        require(
+            self.fixture.state()?["expected_redis_run_id"].as_str()
+                == Some(self.fixture.redis_run.as_str()),
+            "authority approval moved without an operator command",
         )
     }
 
@@ -267,6 +313,36 @@ impl Group {
         require(done, "approve-redis-restart was refused")?;
         self.fixture.redis_run = next;
         self.fixture.start_authority().await
+    }
+
+    /// While the relays own the checkpoint permits, observe only the
+    /// independent state file. Approval cleared its previous confirmation.
+    async fn wait_for_fresh_publication(&self) -> GateResult {
+        timeout(PUBLISH_BOUND, async {
+            loop {
+                if self.fixture.publication(None)?.confirmed.is_some() {
+                    return Ok(());
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .map_err(|_| "no fresh authority confirmation on the new run")?
+    }
+
+    async fn transition(
+        &self,
+        admin: &mut redis::aio::MultiplexedConnection,
+    ) -> GateResult<(String, Option<String>)> {
+        let namespace = self.fixture.inventory["redis_namespace"]
+            .as_str()
+            .ok_or("namespace")?;
+        redis::cmd("MGET")
+            .arg(format!("tunnel-catalog:{namespace}:meta:redis_run_id"))
+            .arg(format!("tunnel-catalog:{namespace}:meta:group_restart"))
+            .query_async(admin)
+            .await
+            .map_err(|_| "read the Redis run and staged transition")
     }
 
     /// One call, by a device that joins again if it has to: the connector
@@ -339,11 +415,11 @@ impl Group {
     }
 }
 
-async fn in_a_group<F>(scenario: impl FnOnce(Group) -> F + Send + 'static)
+async fn in_a_group<F>(mode: StartMode, scenario: impl FnOnce(Group) -> F + Send + 'static)
 where
     F: Future<Output = (Group, GateResult)> + Send + 'static,
 {
-    let group = Group::start().await.expect("start the group");
+    let group = Group::start(mode).await.expect("start the group");
     let (group, outcome) = timeout(SCENARIO_BOUND, scenario(group))
         .await
         .expect("the scenario ran past its bound");
@@ -380,10 +456,13 @@ async fn end_relays(fixture: &mut Fixture) -> GateResult {
 
 macro_rules! scenario {
     ($name:ident, |$group:ident| $body:expr) => {
+        scenario!($name, StartMode::Operator, |$group| $body);
+    };
+    ($name:ident, $mode:expr, |$group:ident| $body:expr) => {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         #[ignore = "needs redis-server and the built authority and relay programs"]
         async fn $name() {
-            in_a_group(|mut $group| async move {
+            in_a_group($mode, |mut $group| async move {
                 let outcome: GateResult = async { $body }.await;
                 ($group, outcome)
             })
@@ -391,6 +470,109 @@ macro_rules! scenario {
         }
     };
 }
+
+scenario!(
+    default_cluster_processes_stay_pinned_even_after_both_commands,
+    StartMode::Pinned,
+    |group| {
+        group.fixture.stop_authority().await?;
+        let old = group.fixture.redis_run.clone();
+        group.redis.kill();
+        let mut admin = group.redis.start().await?;
+        group.bring_back(&mut admin).await?;
+        group.wait_for_fresh_publication().await?;
+        group.stays_out("default-stays-pinned", WATCHED).await?;
+        group.all_unready().await?;
+        let (run, staged) = group.transition(&mut admin).await?;
+        require(
+            run == old && staged.is_some(),
+            "a default relay promoted the staged run",
+        )
+    }
+);
+
+scenario!(
+    authorization_transport_also_waits_for_explicit_approval,
+    StartMode::AuthorizationTransport,
+    |group| {
+        group.fixture.stop_authority().await?;
+        group.redis.kill();
+        let mut admin = group.redis.start().await?;
+        require(
+            group.rebind(&DECLARED)?.0,
+            "stage with the alternate transport",
+        )?;
+        group
+            .stays_out("authorization-no-approval", Duration::from_secs(5))
+            .await?;
+        group.all_unready().await?;
+        group.bring_back(&mut admin).await?;
+        group
+            .serves_within("authorization-after-approval", Duration::from_secs(90))
+            .await?;
+        group.all_ready().await
+    }
+);
+
+impl Group {
+    async fn interrupt_again(&mut self, approve_first: bool) -> GateResult {
+        self.fixture.stop_authority().await?;
+        let old = self.fixture.redis_run.clone();
+        self.redis.kill();
+        let mut admin = self.redis.start().await?;
+        let pending = redis_run(&mut admin).await?;
+        require(self.rebind(&DECLARED)?.0, "stage the first restart")?;
+        if approve_first {
+            require(
+                self.approve(&pending, &DECLARED)?.0,
+                "approve before the second interruption",
+            )?;
+        }
+        let before = self.transition(&mut admin).await?;
+        require(
+            before.0 == old
+                && before
+                    .1
+                    .as_deref()
+                    .is_some_and(|marker| marker.starts_with(&format!("group:{old}:{pending}:"))),
+            "first transition is not pending",
+        )?;
+        let authority = self.fixture.state()?;
+        self.redis.kill();
+        let mut again = self.redis.start().await?;
+        let third = redis_run(&mut again).await?;
+        require(
+            third != old && third != pending,
+            "expected three different Redis runs",
+        )?;
+        for _ in 0..2 {
+            let (done, text) = self.rebind(&DECLARED)?;
+            require(
+                !done
+                    && text.contains("fenced recovery")
+                    && !text.contains("approve-redis-restart"),
+                "a second restart gave a misleading next command",
+            )?;
+            require(
+                self.transition(&mut again).await? == before && self.fixture.state()? == authority,
+                "a second restart overwrote a pending transition",
+            )?;
+        }
+        self.stays_out("interrupted-again", Duration::from_secs(5))
+            .await?;
+        self.all_unready().await
+    }
+}
+
+scenario!(
+    another_restart_before_approval_requires_fenced_recovery,
+    |group| { group.interrupt_again(false).await }
+);
+
+scenario!(
+    another_restart_after_approval_before_publication_requires_fenced_recovery,
+    |group| { group.interrupt_again(true).await }
+);
 
 scenario!(a_group_is_out_until_both_commands_are_given, |group| {
     let before = group
@@ -409,12 +591,11 @@ scenario!(a_group_is_out_until_both_commands_are_given, |group| {
 
     // Each declaration alone is refused, and nothing moves.
     let state = group.fixture.state()?;
-    let binding = format!(
-        "tunnel-catalog:{}:meta:redis_run_id",
-        group.fixture.inventory["redis_namespace"]
-            .as_str()
-            .ok_or("namespace")?
-    );
+    let before_commands = group.transition(&mut admin).await?;
+    require(
+        before_commands.0 == group.fixture.redis_run && before_commands.1.is_none(),
+        "the transition changed before either command",
+    )?;
     for some in [
         &[][..],
         &DECLARED[..1],
@@ -427,14 +608,10 @@ scenario!(a_group_is_out_until_both_commands_are_given, |group| {
             !group.approve(&next, some)?.0,
             "approved without both declarations",
         )?;
-        let run: String = redis::cmd("GET")
-            .arg(&binding)
-            .query_async(&mut admin)
-            .await
-            .map_err(|_| "read the unchanged run")?;
         require(
-            run == group.fixture.redis_run && group.fixture.state()? == state,
-            "a refused command changed the binding or approval",
+            group.transition(&mut admin).await? == before_commands
+                && group.fixture.state()? == state,
+            "a refused command changed the binding, transition or approval",
         )?;
     }
     group
@@ -542,8 +719,7 @@ scenario!(a_single_relay_rebind_cannot_move_a_serving_group, |group| {
     )?;
     group.fixture.redis_run = next;
     group.fixture.start_authority().await?;
-    let client = group.fixture.client(&group.fixture.relays[0].identity)?;
-    group.fixture.wait_checkpoint(&client).await?;
+    group.wait_for_fresh_publication().await?;
     group.stays_out("single-relay-rebind", WATCHED).await?;
     group.all_unready().await
 });
@@ -595,13 +771,92 @@ scenario!(
         group.redis.kill();
         group.fixture.stop_authority().await?;
         let mut admin = group.redis.start().await?;
-        group.fixture.start_authority().await?;
+        // Immediate refusal can win the race with the listener probe.
+        // Capture the completed process and require its exact refusal.
+        group.fixture.spawn_authority().await?;
         group.authority_ends().await?;
         group.bring_back(&mut admin).await?;
         group
             .serves_within("authority-restarted-too", Duration::from_secs(90))
             .await
             .map(drop)
+    }
+);
+
+scenario!(
+    an_early_legacy_start_cannot_accept_or_erase_a_pending_transition,
+    |group| {
+        let older =
+            PathBuf::from(env::var_os("TUNNEL_OLDER_RELAY_BIN").ok_or("TUNNEL_OLDER_RELAY_BIN")?);
+        group.stop_third().await?;
+        group.redis.kill();
+        let mut admin = group.redis.start().await?;
+        let next = redis_run(&mut admin).await?;
+        require(
+            group.rebind(&DECLARED)?.0,
+            "stage the restart for a mixed group",
+        )?;
+        let before = group.transition(&mut admin).await?;
+        require(
+            before.0 == group.fixture.redis_run && before.1.is_some(),
+            "staging moved the binding",
+        )?;
+        let mut legacy = ManagedProcess::spawn(
+            "group-restart-early-legacy",
+            common::relay_serve_process_spec(&older)
+                .arg("--config")
+                .arg(group.fixture.relays[2].config.display().to_string()),
+        )
+        .await
+        .map_err(|_| "start the earlier relay while approval is pending")?;
+        let exit = wait_for_exit(&mut legacy, PROCESS_BOUND).await;
+        let refused = String::from_utf8_lossy(&legacy.stderr())
+            .lines()
+            .any(|line| {
+                line.contains("stage=authority_identity") && line.contains("class=run_changed")
+            });
+        legacy
+            .shutdown(PROCESS_BOUND)
+            .await
+            .map_err(|_| "reap the earlier relay")?;
+        require(
+            exit.is_ok_and(|status| !status.success()) && refused,
+            "legacy startup did not refuse the pending run",
+        )?;
+        require(
+            group.transition(&mut admin).await? == before,
+            "legacy startup changed the pending transition",
+        )?;
+        group.authority_ends().await?;
+        require(
+            group.approve(&next, &DECLARED)?.0,
+            "approve after legacy refusal",
+        )?;
+        group.fixture.redis_run = next;
+        group.fixture.start_authority().await?;
+        group.wait_for_fresh_publication().await?;
+        // Observe the commit before trying the old binary again. A
+        // supervisor retry must not be what finishes this transition.
+        timeout(PUBLISH_BOUND, async {
+            loop {
+                let (run, marker) = group.transition(&mut admin).await?;
+                require(marker == before.1, "approval replaced a staged transition")?;
+                if run == group.fixture.redis_run {
+                    return Ok::<(), &'static str>(());
+                }
+                require(run == before.0, "unexpected intermediate run binding")?;
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .map_err(|_| "upgraded members did not commit the transition")??;
+        group.start_third(&older, false).await?;
+        group.check_rejoined_third().await?;
+        let after = group.transition(&mut admin).await?;
+        require(
+            after.0 == group.fixture.redis_run && after.1 == before.1,
+            "legacy startup erased a committed record",
+        )
     }
 );
 
@@ -618,53 +873,91 @@ scenario!(
         group.bring_back(&mut admin).await?;
         let took = group
             .serves_within("beside-an-older-relay", Duration::from_secs(90))
-            .await;
+            .await?;
         eprintln!("group restart: beside an older relay {took:?}");
+        group.require_third_pinned().await?;
+        let before = group.transition(&mut admin).await?;
         require(
-            !group.third_is_ready().await,
-            "an older relay followed the command",
+            before.0 == group.fixture.redis_run && before.1.is_some(),
+            "missing committed transition",
         )?;
         group.replace_third_relay(&older).await?;
-        group
-            .serves_within("older-relay-restarted", Duration::from_secs(90))
-            .await
-            .map(drop)
+        require(
+            group.transition(&mut admin).await? == before,
+            "older relay erased the transition",
+        )?;
+        group.check_rejoined_third().await
     }
 );
 
 impl Group {
-    async fn third_is_ready(&mut self) -> bool {
-        let address = self.fixture.relays[2].consumer;
-        let authority = self.fixture.pki.server_ca.certificate_der.clone();
-        let Some(process) = self.fixture.relay_processes.get_mut(2) else {
-            return false;
-        };
-        timeout(
-            Duration::from_secs(3),
-            wait_for_ready(process, address, &authority),
+    async fn require_third_pinned(&self) -> GateResult {
+        let relay = &self.fixture.relays[2];
+        let ca = &self.fixture.pki.server_ca.certificate_der;
+        for (path, expected) in [("/livez", 200), ("/readyz", 503)] {
+            let (status, _) = common::health_request(relay.consumer, ca, path)
+                .await
+                .map_err(|_| "pinned relay health unavailable")?;
+            require(
+                status == expected,
+                "the pinned member did not stay live and unready",
+            )?;
+        }
+        require(
+            self.call(2, "pinned-third").await.is_err(),
+            "a pinned relay answered a new call",
         )
-        .await
-        .is_ok_and(|ready| ready.is_ok())
     }
 
-    /// End the third relay and start this program in its place.
+    async fn check_rejoined_third(&mut self) -> GateResult {
+        self.serves_within("older-relay-restarted", Duration::from_secs(90))
+            .await?;
+        self.all_ready().await?;
+        self.call(2, "through-restarted-relay").await
+    }
+
+    async fn stop_third(&mut self) -> GateResult {
+        require(
+            self.fixture.relay_processes.len() == 3,
+            "missing third relay",
+        )?;
+        let mut process = self.fixture.relay_processes.pop().ok_or("third relay")?;
+        process
+            .request_stop()
+            .await
+            .map_err(|_| "signal the third relay")?;
+        let status = process
+            .shutdown(PROCESS_BOUND)
+            .await
+            .map_err(|_| "stop the third relay")?;
+        require(status.success(), "third relay did not stop cleanly")
+    }
+
+    /// Start the replacement pinned, just like an unmodified release.
     async fn replace_third_relay(&mut self, binary: &Path) -> GateResult {
-        let mut process = self.fixture.relay_processes.remove(2);
-        let _ = process.request_stop().await;
-        let _ = process.shutdown(PROCESS_BOUND).await;
+        self.stop_third().await?;
+        self.start_third(binary, false).await
+    }
+
+    async fn start_third(&mut self, binary: &Path, opt_in: bool) -> GateResult {
+        require(
+            self.fixture.relay_processes.len() == 2,
+            "third relay is still running",
+        )?;
         // As its supervisor does: a relay that starts again needs a newer
         // record of its group than the one it noted, and ends without it.
         let started = Instant::now();
         loop {
             let relay = &self.fixture.relays[2];
-            let mut process = ManagedProcess::spawn(
-                "group-restart-older-relay",
-                common::relay_serve_process_spec(binary)
-                    .arg("--config")
-                    .arg(relay.config.display().to_string()),
-            )
-            .await
-            .map_err(|_| "start the older relay")?;
+            let mut spec = common::relay_serve_process_spec(binary)
+                .arg("--config")
+                .arg(relay.config.display().to_string());
+            if opt_in {
+                spec = spec.arg(ALLOW_RESTART);
+            }
+            let mut process = ManagedProcess::spawn("group-restart-replacement-relay", spec)
+                .await
+                .map_err(|_| "start the older relay")?;
             let ready = wait_for_ready(
                 &mut process,
                 relay.consumer,
@@ -726,7 +1019,8 @@ impl Group {
             .map_err(|_| "write the third relay's config")?;
         self.fixture.stop_device().await?;
         let binary = self.fixture.relay_binary.clone();
-        self.replace_third_relay(&binary).await?;
+        self.stop_third().await?;
+        self.start_third(&binary, true).await?;
         self.fixture.client_config.relay_url = control_url(&self.fixture.relays[2]);
         let started = Instant::now();
         while self.fixture.connect_device().await.is_err() {
@@ -838,8 +1132,8 @@ scenario!(two_live_redis_and_a_wrong_word_end_the_old_owner, |group| {
     require(old_served <= new_served, "two relays served one device")
 });
 
-// The relay command changes the binding and its transition together. The
-// authority replaces the durable state as one file. Neither may tear.
+// The first command only stages one whole transition. The authority
+// replaces the durable state as one file. Neither may tear.
 scenario!(the_commands_can_be_cut_off_and_given_again, |group| {
     let old_run = group.fixture.redis_run.clone();
     group.redis.kill();
@@ -850,35 +1144,29 @@ scenario!(the_commands_can_be_cut_off_and_given_again, |group| {
     let relay = group.config();
     let mut rebind = vec!["rebind-redis-run", "--config", &relay];
     rebind.extend(DECLARED);
-    let bound = format!(
-        "tunnel-catalog:{}:meta:redis_run_id",
-        group.fixture.inventory["redis_namespace"]
-            .as_str()
-            .ok_or("namespace")?
-    );
-    let continuity = bound.replace("meta:redis_run_id", "meta:continuity");
     let transition = format!("group:{old_run}:{next}:");
-    let mut moved_at = None;
+    let mut staged_at = None;
+    let mut staged = None;
     for delay in (0..400).step_by(20) {
         cut_off(&group.fixture.relay_binary, &rebind, delay).await?;
-        let (run, proof): (String, Option<String>) = redis::cmd("MGET")
-            .arg(&bound)
-            .arg(&continuity)
-            .query_async(&mut admin)
-            .await
-            .map_err(|_| "read the run that is bound")?;
-        require(
-            (run == old_run && proof.is_none())
-                || (run == next
-                    && proof
-                        .as_deref()
-                        .and_then(|s| s.strip_prefix(&transition))
-                        .is_some_and(|floor| floor.parse::<u64>().is_ok())),
-            "the run and restart record were not written together",
-        )?;
-        require(moved_at.is_none() || run == next, "the binding went back")?;
-        if run == next && moved_at.is_none() {
-            moved_at = Some(delay);
+        let (run, proof) = group.transition(&mut admin).await?;
+        require(run == old_run, "the relay command alone moved the binding")?;
+        if let Some(expected) = &staged {
+            require(
+                proof.as_ref() == Some(expected),
+                "a repeated command changed the staged transition",
+            )?;
+        } else if let Some(marker) = proof {
+            require(
+                marker.strip_prefix(&transition).is_some_and(|floor| {
+                    floor
+                        .parse::<u64>()
+                        .is_ok_and(|version| floor == version.to_string())
+                }),
+                "a partial restart record",
+            )?;
+            staged_at = Some(delay);
+            staged = Some(marker);
         }
     }
     let (done, said) = operate(&group.fixture.relay_binary, &rebind)?;
@@ -923,7 +1211,7 @@ scenario!(the_commands_can_be_cut_off_and_given_again, |group| {
             approved_at = Some(delay);
         }
     }
-    eprintln!("cut off: bound after {moved_at:?} ms, approved after {approved_at:?} ms");
+    eprintln!("cut off: staged after {staged_at:?} ms, approved after {approved_at:?} ms");
     // Whole by now, or done by this one; then refused, with nothing changed.
     let _ = operate(&group.fixture.authority_binary, &approve)?;
     let approved = group.fixture.state()?;
@@ -934,11 +1222,21 @@ scenario!(the_commands_can_be_cut_off_and_given_again, |group| {
         "a second approval was not harmless",
     )?;
 
+    let (bound, pending) = group.transition(&mut admin).await?;
+    require(
+        bound == old_run && pending.is_some(),
+        "approval alone moved the run",
+    )?;
     group.fixture.redis_run = next;
     group.fixture.start_authority().await?;
     group
         .serves_within("after-cut-off-commands", Duration::from_secs(90))
         .await?;
+    let (bound, committed) = group.transition(&mut admin).await?;
+    require(
+        bound == group.fixture.redis_run && committed == pending,
+        "the committed record changed",
+    )?;
     // Also beside a group that serves.
     let (done, said) = operate(&group.fixture.relay_binary, &rebind)?;
     require(done && said.contains("nothing changed"), "a late repeat")?;

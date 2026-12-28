@@ -79,6 +79,14 @@ pub(super) struct Settled {
 }
 
 impl DeviceWatch {
+    fn begin_poll(&mut self, has_sessions: bool, tracks_group_restart: bool) -> bool {
+        if self.asking || !(has_sessions || tracks_group_restart) {
+            return false;
+        }
+        self.asking = true;
+        true
+    }
+
     fn is_fresh(&self, now: Instant) -> bool {
         self.answered
             .is_some_and(|asked| now.saturating_duration_since(asked) < FRESH)
@@ -151,13 +159,15 @@ impl Settled {
 impl RelayActor {
     /// Ask for the number, unless an answer is still due.  Once in a round.
     pub(super) fn ask_for_device_changes(&mut self) {
-        // Even an idle group member may be the next owner. Keep its
-        // generation floor current before an operator-approved restart.
-        if self.device_watch.asking || (self.sessions.is_empty() && self.options.cluster.is_none())
-        {
+        // Only a relay that opted into group restart maintains the
+        // generation floor while idle. Ordinary and embedded relays do
+        // no extra polling.
+        if !self.device_watch.begin_poll(
+            !self.sessions.is_empty(),
+            self.catalog.tracks_group_restart(),
+        ) {
             return;
         }
-        self.device_watch.asking = true;
         let after = self.device_watch.last.clone();
         let catalog = self.catalog.clone();
         let command_tx = self.command_tx.clone();
@@ -241,6 +251,21 @@ impl RelayActor {
 mod tests {
     use super::super::fleet_maintenance_tests::{identity, key};
     use super::*;
+
+    #[test]
+    fn only_opted_in_group_members_poll_while_idle_and_never_overlap() {
+        for (sessions, opted_in, expected) in [
+            (false, false, false),
+            (false, true, true),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            let mut watch = DeviceWatch::default();
+            assert_eq!(watch.begin_poll(sessions, opted_in), expected);
+            assert_eq!(watch.asking, expected);
+            assert!(!watch.begin_poll(sessions, opted_in));
+        }
+    }
 
     /// An answer that names some devices, or says that it may be any.
     fn answer(number: u64, devices: Option<&[u128]>) -> DeviceChanges {

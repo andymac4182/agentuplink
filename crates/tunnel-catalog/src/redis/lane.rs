@@ -198,41 +198,34 @@ end
 return {'continuity'}
 "#;
 
-/// Group restart (M6-C950). Keys are incarnation, run, continuity, generation
-/// and signed directory. Arguments are incarnation, verified run, the run
-/// being left (empty at startup) and this relay's node. An old directory
-/// survives AOF replay. Its records cannot show that the authority has
-/// approved the restart. Wait for a later publication on this run as well
-/// as the operator's exact transition. The normal signed checkpoint and
-/// membership verification are still required for admission.
+/// KEYS: incarnation, binding, group transition, generation, directory,
+/// single-relay continuity. ARGV: incarnation, verified run, source (empty
+/// at startup), node, observed generation floor. The first opted-in member
+/// seeing a later publication commits the binding for older binaries too.
+/// All members still need their normal signed membership and checkpoint.
 pub(super) const SCRIPT_GROUP_RESTART: &str = r#"
 local incarnation = redis.call('GET', KEYS[1])
 local run = redis.call('GET', KEYS[2])
 if not incarnation or not run then return {'unbound'} end
 if incarnation ~= ARGV[1] then return {'incarnation'} end
 local generation = redis.call('GET', KEYS[4]) or '0'
-if run ~= ARGV[2] then return {'run', generation} end
+if not generation:match('^%d+$') or (#generation > 1 and generation:sub(1, 1) == '0') or
+   #generation > 20 or (#generation == 20 and generation > '18446744073709551615') or
+   (redis.call('GET', KEYS[6]) or ''):match('^group:') then return {'invalid'} end
+if #generation < #ARGV[5] or (#generation == #ARGV[5] and generation < ARGV[5]) then
+  return {'run', generation}
+end
 local proof = redis.call('GET', KEYS[3])
-if not proof or (#proof == 32 and proof:match('^[a-f0-9]+$')) then
-  if ARGV[3] ~= '' then return {'run', generation} end
-  -- Ordinary startup. Discard an obsolete single-relay witness as before.
-  if proof then redis.call('DEL', KEYS[3]) end
+if not proof then
+  if ARGV[3] ~= '' or run ~= ARGV[2] then return {'run', generation} end
   return {'ok', generation}
 end
 local previous, target, floor = proof:match('^group:([a-f0-9]+):([a-f0-9]+):(%d+)$')
 if not previous or #previous ~= 40 or #target ~= 40 or previous == target or
    (#floor > 1 and floor:sub(1, 1) == '0') or #floor > 20 or
-   (#floor == 20 and floor >= '18446744073709551615') then
-  return {'invalid'}
-end
-if ARGV[3] == '' and target ~= run then
-  -- A full recovery can install another binding in a new incarnation.
-  redis.call('DEL', KEYS[3])
-  return {'ok', generation}
-end
-if target ~= run or (ARGV[3] ~= '' and previous ~= ARGV[3]) then
-  return {'run', generation}
-end
+   (#floor == 20 and floor >= '18446744073709551615') then return {'invalid'} end
+if (run ~= previous and run ~= target) or target ~= ARGV[2] or
+   (ARGV[3] ~= '' and previous ~= ARGV[3]) then return {'run', generation} end
 local current = redis.call('HGET', KEYS[5], ARGV[4])
 if not current then return {'run', generation} end
 local ok, value = pcall(cjson.decode, current)
@@ -245,6 +238,7 @@ if not version:match('^[1-9]%d*$') or #version > 20 or
    #version < #floor or (#version == #floor and version <= floor) then
   return {'run', generation}
 end
+if run == previous then redis.call('SET', KEYS[2], target) end
 return {'ok', generation}
 "#;
 
@@ -283,6 +277,7 @@ pub(super) struct RebindScope {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct GroupRestart {
+    pub(super) transition_key: String,
     pub(super) generation_key: String,
     pub(super) directory_key: String,
     pub(super) node_id: String,
@@ -290,14 +285,15 @@ pub(super) struct GroupRestart {
 
 impl RebindScope {
     pub(super) fn keys(&self) -> Vec<String> {
-        let mut keys = vec![
-            self.incarnation_key.clone(),
-            self.run_key.clone(),
-            self.continuity_key.clone(),
-        ];
+        let mut keys = vec![self.incarnation_key.clone(), self.run_key.clone()];
         if let Some(group) = &self.group {
-            keys.extend([group.generation_key.clone(), group.directory_key.clone()]);
+            keys.extend([
+                group.transition_key.clone(),
+                group.generation_key.clone(),
+                group.directory_key.clone(),
+            ]);
         }
+        keys.push(self.continuity_key.clone());
         keys
     }
 }
@@ -484,6 +480,7 @@ enum RebindPlan {
         incarnation: String,
         previous: String,
         node_id: String,
+        newest_generation: u64,
     },
 }
 
@@ -555,6 +552,7 @@ impl BindingState {
                     .ok_or(CatalogError::Conflict(RUN_ID_CONFLICT))?
                     .to_owned(),
                 node_id: group.node_id.clone(),
+                newest_generation: self.newest_generation,
             });
         }
         let candidates = self.mode.witness().and_then(|witness| {
@@ -1028,9 +1026,16 @@ impl RunBinding {
                 incarnation,
                 previous,
                 node_id,
+                newest_generation,
             } => {
                 let next = run_id.to_owned();
-                let args = [incarnation, next.clone(), previous.clone(), node_id];
+                let args = [
+                    incarnation,
+                    next.clone(),
+                    previous.clone(),
+                    node_id,
+                    newest_generation.to_string(),
+                ];
                 let reply: Vec<String> = eval_command(SCRIPT_GROUP_RESTART, &keys, &args)
                     .query_async(connection)
                     .await
@@ -2169,6 +2174,7 @@ mod tests {
         the_admission_and_the_command_share_one_deadline,
         a_write_without_a_readable_answer_is_never_a_definite_failure,
         a_lane_changes_its_carrier_and_no_caller_notices,
+        a_reply_from_the_previous_group_run_is_not_an_authorization,
     }
 
     const TEST_DEADLINE: Duration = Duration::from_secs(5);
@@ -3720,6 +3726,7 @@ mod tests {
     fn group_scope() -> RebindScope {
         RebindScope {
             group: Some(GroupRestart {
+                transition_key: "group-restart-key".into(),
                 generation_key: "generation-key".into(),
                 directory_key: "directory-key".into(),
                 node_id: "node".into(),
@@ -3743,11 +3750,10 @@ mod tests {
         assert!(binding.still_binds("run-a") && !binding.still_binds("run-b"));
     }
 
-    #[tokio::test]
-    async fn a_reply_from_the_previous_group_run_is_not_an_authorization() {
+    async fn a_reply_from_the_previous_group_run_is_not_an_authorization(over: Over) {
         for dispatched in [DispatchedFailure::Definite, DispatchedFailure::Unknown] {
             let server = FakeAuthority::start("lane-run-a").await;
-            let connector = Over::RedisRs.connector(&server.url());
+            let connector = over.connector(&server.url());
             let group = Arc::new(LaneGroup::default());
             let lane = verified_lane(&connector, "lane-run-a", &group).await;
             group.binding.set_scope(group_scope()).unwrap();

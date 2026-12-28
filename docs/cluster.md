@@ -176,27 +176,35 @@ On restart, restore, rollback or any ambiguous primary identity, stop admission,
 
 A single relay without `[cluster]` has a narrower path for one case, an in-place restart of its own Redis (task row M6-C65, [operator.md](operator.md) section 4): the namespace keeps its incarnation and moves its `meta:redis_run_id` binding to the new run, either by the serving relay itself when Redis still holds the last continuity token that relay wrote and Redis acknowledged (`redis_restart_continuity_seconds`; the relay requires `appendonly yes`, `appendfsync always` and `no-appendfsync-on-rewrite no` through `CONFIG GET`), or by `tunnel-relay rebind-redis-run` on the operator's declaration that Redis was not restored or replaced. An empty namespace or an older continuity token stays refused. The token proves only that Redis is not older than that token, so it is no evidence across replica promotion or a restore taken shortly before the loss.
 
-For a group, a changed Redis run stays refused by default. The
-[two operator commands](operator.md#a-group-after-a-redis-restart) (M6-C950)
-apply only to an in-place restart with the old writer fenced and the same
-incarnation. A group cannot use a single relay's witness.
+For a group, a running relay stays pinned to its Redis run by default.
+Only standalone `serve --config PATH --allow-group-redis-restart` processes
+enable group adoption and the extra idle generation poll. Embedded hosts
+stay pinned. The [two operator commands](operator.md#a-group-after-a-redis-restart)
+(M6-C950) apply only to an in-place restart with the old writer fenced,
+every acknowledged write intact and the same incarnation.
 
-1. The relay command reads the highest version in the bounded membership
-   directory, including a partially published round. One `MSET` writes the
-   verified run binding and `group:OLD:NEW:VERSION` in `meta:continuity`.
-   Repeating the command on the same run leaves the floor unchanged.
-2. The stopped authority's command compares the previous run against its
-   locked state, keeps the inventory and both high-water counters, and drops
-   the old confirmation. Only a new confirmed round can restore checkpoints.
-3. Each live relay requires the exact transition from its bound run and a
-   publication for its node with a version above the recorded floor. A new
-   process also waits for that publication when it finds a pending record.
-   This prevents a fast rebind from reusing the old authority's still-fresh
-   checkpoint. The relay still verifies signed membership and checkpoints.
-4. The binding owner checks the latest observed catalog generation again
-   when it applies the decision. Idle group members also poll for changes.
-   A reply from a superseded connection cannot authorize new work. A
-   dispatched write with an unusable reply retains an unknown outcome.
+1. The relay stages `group:OLD:NEW:VERSION` in `meta:group_restart` using the
+   highest version in the bounded directory, including a partial round.
+   The binding stays on OLD, so an older process starting early refuses NEW.
+   Repeating the command cannot raise the floor or replace an unfinished
+   transition. A further interruption requires fenced recovery.
+2. With the authority stopped, approval compares OLD against its locked
+   state, preserves the inventory and both counters and clears the previous
+   confirmation. Only a new confirmed round can restore checkpoints.
+3. A participating relay checks the verified Redis identity, incarnation,
+   staged transition, observed generation and its own newer directory
+   publication in one script. The first qualifying relay commits the run
+   binding. A cold process checks provisioning and reopens through normal
+   startup before serving. All members still need signed membership and
+   checkpoints. Legacy startup can clear `meta:continuity` without deleting
+   the group record. Restart pinned members after the binding commits.
+4. The binding owner checks its source run and highest observed generation
+   again before local adoption. A superseded reply cannot authorize work.
+   A dispatched write with an unusable reply retains an unknown outcome.
+5. Approved recovery into another incarnation retires the group record
+   and obsolete witness, including a bounded truncated group value. A
+   refused approval leaves the records intact. Use an upgraded recovery
+   tool for namespaces with group metadata.
 
 These checks can detect a copy older than a relay's observed generation.
 They cannot detect every lost write, establish that the old writer is

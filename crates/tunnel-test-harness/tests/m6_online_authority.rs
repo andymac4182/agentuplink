@@ -649,7 +649,7 @@ impl Fixture {
             .map_err(|_| "decode independent state")
     }
 
-    async fn start_authority(&mut self) -> GateResult {
+    async fn spawn_authority(&mut self) -> GateResult {
         require(self.authority.is_none(), "authority process already owned")?;
         self.authority = Some(
             ManagedProcess::spawn(
@@ -662,6 +662,11 @@ impl Fixture {
             .await
             .map_err(|_| "start authority process")?,
         );
+        Ok(())
+    }
+
+    async fn start_authority(&mut self) -> GateResult {
+        self.spawn_authority().await?;
         let process = self.authority.as_mut().ok_or("owned authority missing")?;
         timeout(PROCESS_BOUND, async {
             loop {
@@ -699,6 +704,10 @@ impl Fixture {
     }
 
     async fn start_relays(&mut self) -> GateResult {
+        self.start_relays_with(&[]).await
+    }
+
+    async fn start_relays_with(&mut self, extra: &[&str]) -> GateResult {
         for relay in &self.relays {
             command(
                 &self.relay_binary,
@@ -709,22 +718,49 @@ impl Fixture {
                 ],
             )
             .await?;
-            let process = ManagedProcess::spawn(
-                "m6-authority-relay",
-                common::relay_serve_process_spec(&self.relay_binary)
-                    .arg("--config")
-                    .arg(relay.config.display().to_string()),
-            )
-            .await
-            .map_err(|_| "start real relay")?;
+            let mut spec = common::relay_serve_process_spec(&self.relay_binary)
+                .arg("--config")
+                .arg(relay.config.display().to_string());
+            for arg in extra {
+                spec = spec.arg(*arg);
+            }
+            let process = ManagedProcess::spawn("m6-authority-relay", spec)
+                .await
+                .map_err(|_| "start real relay")?;
             self.relay_processes.push(process);
         }
         // Required peer-route readiness depends on every approved node. All
         // three listeners must be running before any readiness wait starts.
         for (relay, process) in self.relays.iter().zip(&mut self.relay_processes) {
-            wait_for_ready(process, relay.consumer, &self.pki.server_ca.certificate_der)
-                .await
-                .map_err(|_| "real relay failed mTLS authority readiness")?;
+            if let Err(error) =
+                wait_for_ready(process, relay.consumer, &self.pki.server_ca.certificate_der).await
+            {
+                // Keep diagnostics bounded. Never print the configuration,
+                // raw child output, checkpoint or request contents.
+                // A dead child's final diagnostic may still be in the pipe.
+                let status = process
+                    .try_wait_with_output()
+                    .await
+                    .map_err(|_| "read initial relay status")?;
+                let output = process.stderr();
+                let diagnostic = String::from_utf8_lossy(&output);
+                let cause = if diagnostic.contains("class=run_changed") {
+                    "relay refused the initial Redis run"
+                } else if diagnostic.contains("address already in use")
+                    || diagnostic.contains("Address already in use")
+                {
+                    "relay listener address was in use"
+                } else if matches!(error, HarnessError::Timeout(_)) {
+                    "relay did not reach initial readiness by the deadline"
+                } else {
+                    "relay process failed before initial readiness"
+                };
+                eprintln!(
+                    "initial authority readiness: node={} status={status:?} reason={cause}",
+                    relay.node_id
+                );
+                return Err(cause);
+            }
         }
         require(
             self.relay_processes.len() == 3,

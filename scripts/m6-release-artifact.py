@@ -2124,10 +2124,10 @@ def check_docs_inventory(doc: Path, runtime_doc: Path, client_main: Path,
     drift = []
     # A missing group declaration on the relay is valid single-relay
     # syntax. An absent configuration alone cannot detect this mistake.
-    if sorted(restart_forms) != [("tunnel-authority", 1, 1), ("tunnel-relay", 1, 0),
-                                 ("tunnel-relay", 1, 1)]:
+    if restart_forms != [("tunnel-relay", 1, 0), ("tunnel-relay", 1, 1),
+                         ("tunnel-authority", 1, 1)]:
         drift.append("expected one single-relay command and both group restart declarations "
-                     "exactly once on each group command")
+                     "exactly once on each group command, in relay then authority order")
     for section in sorted(set(pins) | set(measured)):
         want = pins.get(section, (0, 0, 0))
         got = tuple(measured.get(section, [0, 0, 0]))
@@ -2209,9 +2209,9 @@ def check_docs(bundle: Path, doc: Path | None = None, runtime_doc: Path | None =
                             f"section matches its pinned inventory; the client exit-code "
                             f"table agrees with Cause")
     result.note(f"the guide's first step verified {staged}")
-    result.note("shape-only commands need a provisioned Redis authority or a live relay; "
-                "their argument vocabulary is checked here, their behaviour by "
-                "`--check docs-redis --redis-url` (not run by this check)")
+    result.note("shape-only commands need a live deployment or private authority state; "
+                "this check verifies their arguments. `--check docs-redis --redis-url` "
+                "exercises a subset and skips recovery and Redis restart commands.")
     result.note("session started in an empty directory holding only the archive, PATH "
                 "narrowed to the system directories, cargo proven unfindable")
     return result
