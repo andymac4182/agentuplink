@@ -308,13 +308,37 @@ the pipeline. Any socket read, delivery, payload copy or batch completion
 fails this check. It covers one driver step with a fixed clock and watchdog,
 excluding frame parsing, real I/O and the bulk fast path.
 
-The runner checks Kani's JSON report against the complete selected inventory.
-Every declared coverage target must be reached. A missing harness, timeout,
-unwind failure, reachable unsupported operation, unresolved check or unreachable
-harness assertion fails the run. With `--negative`, the runner also mutates a
-private copy of one production module at a time. Each control must reach
-its named failing assertion. Failures from compilation, timeout or an
-unrelated assertion cannot substitute for this counterexample.
+### Report validation
+
+Run the [private synthetic fixtures](test_verify_kani.py) without Cargo,
+a verifier installation or any service.
+
+```sh
+python3 -I -B formal/redis/test_verify_kani.py
+```
+
+The [pinned Kani export](https://github.com/model-checking/kani/blob/64ba3483a3c3383f5d6d1b2fc3360fc9b2799567/kani-driver/src/frontend/schema_utils.rs)
+gives a success count and lists the other property IDs. The runner checks
+the selected inventory, status buckets, failure IDs, counts and summary.
+It requires **zero unreachable checks** for a positive run, including in
+helpers, nested modules and standalone timer functions. It cannot infer
+from a function name that an unreachable check is immaterial. Each declared
+cover needs a distinct satisfied ID.
+
+Both modes reject incomplete runs, caveats, warnings including truncation,
+unresolved statuses, failed or unresolved unsupported-operation guards and
+collateral unwinding failures. A guard marked `SUCCESS` means the operation
+was excluded. The runner lists these guards and requires other successful
+checks for a proof. A changed diagnostic or new unreachable property needs
+review before counting the run.
+
+With `--negative` the runner mutates a private copy of one production
+module at a time. It requires the named Rust panic or assertion to fail.
+Multiple ordinary assertions can fail together, for example when a lost
+budget reset also prevents the next answer. A mutant can stop downstream
+assertions and covers. The runner lists any such unreachable checks and
+credits only the named counterexample. A compile error, timeout, unsupported
+operation or different assertion cannot substitute for that failure.
 
 - Transport controls exceed admission by one byte, lose a claim, skip
   abandoned mail, bypass cancellation coalescing, drop a reservation
@@ -439,6 +463,10 @@ Loom suite first to populate the build cache.
 
 ## Local verification
 
+The results below predate the stricter helper and collateral diagnostic
+checks. The synthetic fixtures validate the report reader only. A new
+solver run is pending.
+
 ### Driver at `6c128114`
 
 The checked revision was `9947c02e4a897282b049003a264896a639cc9f9e`.
@@ -461,6 +489,10 @@ mutation sites matched once and were restored after extraction.
 | Loom | Seven models passed. Both claim models passed before and after the two expected counterexamples. Formatting and strict all-targets Clippy passed for the standalone crate. | `loomFinal-20261228T021647Z-41445` |
 | Clients | 92 Transport and 138 Twin tests passed, including two Twin doctests. The two live Twin tests stayed ignored. Workspace and proof formatting, shell syntax, ShellCheck and strict all-targets Clippy for both clients passed. | `clientFinal-20261228T021627Z-40738` |
 | In-memory contract | 78 passing probes per client on paused time. | `contractFinal-20261228T021722Z-42996` |
+
+The reply harness adaptation for `39ba9f39` expects 75 Transport covers
+and 131 covers overall. Its added cover exercises a nonfinal pipeline reply
+that spends the last byte. The counts below record the earlier run.
 
 Kani verified all 44 distinct harnesses and reached all 130 coverage
 targets. Transport accounts for 26 harnesses, 74 covers and 20 mutations.

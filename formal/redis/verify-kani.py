@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -39,7 +40,7 @@ PROOFS = {
             "transport_interrupted": 2,
         },
         "reply": {
-            "transport_reply_budget": 4,
+            "transport_reply_budget": 5,
             "transport_reply_cursor": 2,
             "transport_nested_reply": 3,
         },
@@ -371,7 +372,104 @@ def check(condition, message):
         raise SystemExit(message)
 
 
+# Kani 0.69 exports successful checks as a count and all other results as
+# property IDs. An ID alone cannot tell us that a helper was irrelevant.
+# Do not grant a positive result with an unreachable check in any function.
+UNRESOLVED = {"undetermined", "error", "unknown", "other"}
+ORACLE_ID = re.compile(r"(?:^|\.)(assertion|panic)\.[0-9]+$")
+DIAGNOSTIC = re.compile(
+    r"unwind|unsupported|not (?:currently )?supported|undefined function|missing definition",
+    re.IGNORECASE,
+)
+
+
+def unique_ids(ids, name):
+    check(isinstance(ids, list) and all(isinstance(i, str) and i for i in ids)
+          and len(ids) == len(set(ids)), f"Invalid or duplicate property ID in {name}")
+
+
+def validate_harness(h, expected, negative):
+    name = h["name"]
+    kind = h["outcome"]["kind"]
+    check(kind == "COMPLETED", f"{name} did not complete ({kind})")
+    check(h["has_refcount_caveat"] is False and h["attributes"]["kind"] == "Proof"
+          and h["attributes"]["should_panic"] is False,
+          f"Unexpected proof mode or reference-count caveat in {name}")
+    check(h["warnings_truncated"] == 0 and h["warnings"] == [],
+          f"Verifier warnings in {name}: {h['warnings']}")
+    checks, covers = h["checks"], h["covers"]
+    for bucket, fields in ((checks, {"success", "failure"}), (covers, {"satisfied", "unsatisfiable"})):
+        check(set(bucket) == fields | {"total", "unreachable"} | UNRESOLVED
+              and all(bucket[k] == [] for k in UNRESOLVED), f"Unresolved or unknown results in {name}")
+    for count in (h["n_properties"], h["n_failed"], checks["total"], checks["success"], covers["total"]):
+        check(type(count) is int and count >= 0, f"Invalid property count in {name}")
+    dead = checks["unreachable"]
+    failed = checks["failure"]
+    cover_ids = covers["satisfied"] + covers["unsatisfiable"] + covers["unreachable"]
+    check(h["n_properties"] == checks["total"] + covers["total"]
+          and checks["total"] == checks["success"] + len(dead) + len(failed)
+          and covers["total"] == len(cover_ids) == expected > 0,
+          f"Inconsistent property counts in {name}")
+
+    # A SUCCESS here means the guard against an unsupported operation
+    # held. A failed, inconclusive or missing guard invalidates both modes.
+    guards = h["unsupported_constructs"]
+    for guard in guards:
+        check(guard["class"] == "unsupported_construct" and guard["status"] == "SUCCESS",
+              f"Unsupported operation in {name}: {guard['id']} ({guard['status']})")
+    guard_ids = [p["id"] for p in guards]
+    unique_ids(guard_ids + dead + failed + cover_ids, name)
+    check(checks["success"] >= len(guards), f"Missing unsupported-operation guard in {name}")
+
+    failures = h["failed_properties"]
+    check(h["n_failed"] == len(failures) == len(failed)
+          and {p["id"] for p in failures} == set(failed), f"Inconsistent failures in {name}")
+    for p in failures:
+        # A control can trip multiple Rust assertions. Never let the one
+        # we wanted mask a broken unwind bound or unsupported operation.
+        marker = ORACLE_ID.search(p["id"])
+        check(marker and marker[1] == p["class"] and p["status"] == "FAILURE"
+              and not DIAGNOSTIC.search(p["description"]),
+              f"Collateral failure in {name}: {p['id']} {p['description']}")
+
+    if negative is None:
+        check(h["outcome"]["verdict"] == "SUCCESS" and h["failure_kind"] == "NONE"
+              and not failed and checks["success"] > len(guards), f"No clean proof in {name}")
+        check(not dead, f"Unreachable checks in {name}: {dead}")
+        check(len(covers["satisfied"]) == expected, f"Missing or unreachable coverage in {name}")
+    else:
+        failure_kind = "PANICS_ONLY" if all(p["class"] == "panic" for p in failures) else "OTHER"
+        messages = {negative, f'"{negative}"', f"assertion failed: {negative}"}
+        check(h["outcome"]["verdict"] == "FAILURE" and h["failure_kind"] == failure_kind
+              and any(p["description"] in messages for p in failures),
+              f"Expected specific counterexample: {negative}")
+        # A deliberate failure can stop later assertions and covers. They
+        # earn no credit. Even here reject unclassified dead diagnostics.
+        check(all(ORACLE_ID.search(i) for i in dead), f"Unreachable diagnostics in {name}: {dead}")
+
+
 def validate(report, expected, negative):
+    try:
+        validate_report(report, expected, negative)
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise SystemExit(f"Malformed Kani report: {exc}") from exc
+
+    # Only print results after validating every harness and the summary.
+    for h in report["harnesses"]:
+        name = h["name"]
+        if h["unsupported_constructs"]:
+            ids = [p["id"] for p in h["unsupported_constructs"]]
+            print(f"{name} discharged unsupported-operation guards: {ids}", flush=True)
+        if negative is not None:
+            if h["checks"]["unreachable"]:
+                print(f"{name} mutation only, unreachable checks not credited: "
+                      f"{h['checks']['unreachable']}", flush=True)
+            print(f"Expected counterexample confirmed in {name}", flush=True)
+        else:
+            print(f"{name} passed, {expected[name]} covers reached", flush=True)
+
+
+def validate_report(report, expected, negative):
     check(report["schema_version"] == "0.1.0", "Unexpected Kani report format")
     check(report["run_state"] == "COMPLETE" and report["outcome"]["kind"] == "COMPLETED",
           "Incomplete Kani run")
@@ -381,35 +479,25 @@ def validate(report, expected, negative):
           "Unexpected Kani Rust compiler")
     config = report["configuration"]["checks"]
     for name in ("memory_safety", "overflow", "unwinding", "undefined_function", "assertion_reach_checks"):
-        check(config[name], f"Missing check: {name}")
-    check(not config["prove_safety_only"], "Assertions must be enabled")
-    check(not report["configuration"]["cbmc_args"], "Unexpected CBMC overrides")
+        check(config[name] is True, f"Missing check: {name}")
+    check(config["prove_safety_only"] is False, "Assertions must be enabled")
+    check(report["configuration"]["cbmc_args"] == [], "Unexpected CBMC overrides")
     harnesses = report["harnesses"]
     check(len(harnesses) == len(expected) and {h["name"] for h in harnesses} == set(expected),
           "Missing, duplicate or unexpected Kani harness")
+    check(expected and (negative is None or (len(expected) == 1 and negative)),
+          "Expected a positive inventory or a single mutation")
     for h in harnesses:
-        name = h["name"]
-        kind = h["outcome"]["kind"]
-        check(kind == "COMPLETED", f"{name} did not complete ({kind})")
-        if negative:
-            check(h["outcome"]["verdict"] == "FAILURE" and any(
-                negative in f["description"] and f["status"] == "FAILURE"
-                for f in h["failed_properties"]
-            ), f"Expected specific counterexample: {negative}")
-            print(f"Expected counterexample confirmed in {name}", flush=True)
-            continue
-        check(h["outcome"]["verdict"] == "SUCCESS" and h["n_failed"] == 0
-              and not h["has_refcount_caveat"], f"{name} failed or has incomplete checks")
-        check(all(c["status"] in ("SUCCESS", "UNREACHABLE") for c in h["unsupported_constructs"]),
-              f"Reachable or undetermined unsupported construct in {name}")
-        checks, covers = h["checks"], h["covers"]
-        check(checks["total"] == checks["success"] + len(checks["unreachable"])
-              and checks["success"] > 0, f"Undetermined checks in {name}")
-        check(not any(p.startswith(name + ".") for p in checks["unreachable"]),
-              f"Unreachable harness property in {name}")
-        check(covers["total"] == len(set(covers["satisfied"])) == expected[name] > 0,
-              f"Missing or unreachable coverage in {name}")
-        print(f"{name} passed, {covers['total']} covers reached", flush=True)
+        validate_harness(h, expected[h["name"]], negative)
+    check(report["summary"] == {
+        "total": len(harnesses),
+        "successful": len(harnesses) if negative is None else 0,
+        "failed": int(negative is not None),
+        "checks_total": sum(h["checks"]["total"] for h in harnesses),
+        "checks_success": sum(h["checks"]["success"] for h in harnesses),
+        "covers_total": sum(h["covers"]["total"] for h in harnesses),
+        "covers_satisfied": sum(len(h["covers"]["satisfied"]) for h in harnesses),
+    }, "Inconsistent Kani summary")
 
 
 def run_kani(target, report, args, expected, negative=None, *, timeout_seconds, env=None):
@@ -423,9 +511,9 @@ def run_kani(target, report, args, expected, negative=None, *, timeout_seconds, 
         print(f"Checking a deliberate mutation. Expecting: {negative}", flush=True)
     result = subprocess.run(args, cwd=ROOT, check=False, env=env)
     check(report.is_file(), f"Missing Kani report for {report.stem}")
-    validate(json.loads(report.read_text()), expected, negative)
     check(result.returncode == int(negative is not None),
           f"Unexpected verifier status for {report.stem}: {result.returncode}")
+    validate(json.loads(report.read_text()), expected, negative)
 
 
 def inventory(crate, selected):
