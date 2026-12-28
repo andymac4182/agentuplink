@@ -283,7 +283,13 @@ async fn silence_ends_the_connection_with_and_without_a_caller() {
             assert_eq!((error.sent(), error.timed_out()), (Sent::Unknown, true));
         }
         assert_eq!(error_of(second).await.sent(), Sent::Unknown);
-        assert_eq!(error_of(waits).await.sent(), Sent::No);
+        for request in [waits, ask(&shared, "PING")] {
+            let error = error_of(request).await;
+            assert_eq!(
+                (error.kind(), error.stage(), error.sent()),
+                (&Kind::TimedOut, Stage::Queue, Sent::No)
+            );
+        }
     }
 }
 
@@ -426,16 +432,18 @@ async fn an_answer_too_many_is_not_the_next_ones() {
     }
 }
 
+struct WakeFlag(AtomicBool);
+
+impl Wake for WakeFlag {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// A caller that leaves takes the way to wake it along at once, wherever it
 /// waited, and not only when Redis answers.
 #[tokio::test(start_paused = true)]
 async fn a_caller_that_leaves_is_not_remembered() {
-    struct Count(AtomicBool);
-    impl Wake for Count {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
     let config = SharedConfig {
         batches: 1,
         far_batches: 1,
@@ -444,7 +452,7 @@ async fn a_caller_that_leaves_is_not_remembered() {
         ..SharedConfig::default()
     };
     let (shared, mut redis) = connect_with(config);
-    let count = Arc::new(Count(AtomicBool::new(false)));
+    let count = Arc::new(WakeFlag(AtomicBool::new(false)));
     let waker = Waker::from(Arc::clone(&count));
     let deadline = Instant::now() + SECOND;
     // One on its way, one that waits here, one that waits to get in.
@@ -531,6 +539,7 @@ async fn an_unreadable_answer_ends_the_connection_for_all_that_wait() {
             }
         }
         shared.ended().await;
+        assert!(shared.protocol_failed());
     }
 }
 
@@ -952,6 +961,96 @@ async fn a_distant_redis_gets_more_batches_and_a_busy_one_does_not() {
         let busy = compare(travel, turn).await;
         assert!((0.9..1.05).contains(&busy), "{travel} {turn}: {busy}");
     }
+}
+
+fn paused_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn runtime_drop_before_first_poll_wakes_capacity_waiters() {
+    drop_owner_with_a_full_queue(false);
+}
+
+#[test]
+fn runtime_drop_with_an_unanswered_request_wakes_capacity_waiters() {
+    drop_owner_with_a_full_queue(true);
+}
+
+fn drop_owner_with_a_full_queue(dispatched: bool) {
+    let owner = paused_runtime();
+    let (shared, mut peer) = {
+        // Entering a current-thread runtime does not poll spawned tasks.
+        let _entered = owner.enter();
+        connect_with(SharedConfig {
+            batches: 1,
+            far_batches: 1,
+            queue_commands: 1,
+            ..SharedConfig::default()
+        })
+    };
+    let callers = paused_runtime();
+    let _entered = callers.enter();
+    let start = Instant::now();
+    let ask = || Box::pin(shared.run(Request::new("PING"), start + 60 * SECOND));
+    let mut context = Context::from_waker(Waker::noop());
+    let mut head = dispatched.then(ask);
+    if let Some(head) = &mut head {
+        assert!(head.as_mut().poll(&mut context).is_pending());
+        owner.block_on(peer.expect(&["PING"]));
+    }
+    let mut queued = ask();
+    assert!(queued.as_mut().poll(&mut context).is_pending());
+    if dispatched {
+        // Move the queued parcel from the mailbox to the driver's waiting list.
+        owner.block_on(settle());
+    }
+    // The first waits for a release. The second waits for the first's turn.
+    let mut waiters = [ask(), ask()];
+    let wakes = [(); 2].map(|()| Arc::new(WakeFlag(AtomicBool::new(false))));
+    for (waiter, wake) in waiters.iter_mut().zip(&wakes) {
+        let waker = Waker::from(wake.clone());
+        assert!(
+            waiter
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert!(!wake.0.load(Ordering::SeqCst));
+    }
+    drop(owner);
+    assert!(shared.is_lost());
+    for (index, wake) in wakes.iter().enumerate() {
+        assert!(
+            wake.0.load(Ordering::SeqCst),
+            "capacity waiter {index} was not woken"
+        );
+    }
+    // A caller that arrives after shutdown must also fail immediately.
+    for mut request in [queued, ask()].into_iter().chain(waiters) {
+        let Poll::Ready(Err(error)) = request.as_mut().poll(&mut context) else {
+            panic!("expected immediate closure before dispatch");
+        };
+        assert_eq!(
+            (error.kind(), error.stage(), error.sent()),
+            (&Kind::Closed, Stage::Queue, Sent::No)
+        );
+    }
+    if let Some(mut head) = head {
+        let Poll::Ready(Err(error)) = head.as_mut().poll(&mut context) else {
+            panic!("expected immediate closure after dispatch");
+        };
+        assert_eq!(
+            (error.kind(), error.stage(), error.sent()),
+            (&Kind::Closed, Stage::Reply, Sent::Unknown)
+        );
+        assert_eq!(callers.block_on(peer.0.read(&mut [0; 1])).unwrap(), 0);
+    }
+    assert_eq!(Instant::now(), start);
 }
 
 /// The runtime with the connection's task stops while callers of another one
