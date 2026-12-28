@@ -1152,6 +1152,142 @@ not close AU-FORMAL-01. The existing [word tests](../crates/redis-transport/loom
 assume both callers are visible to the sweep and check hand-off without
 a competing withdrawal. Wider network acceptance and hosted CI remain separate.
 
+### Shared Redis drain schedules
+
+Use the [client checks above](#shared-redis-driver-schedules) and this
+filter for the paused-clock [driver schedules](../crates/redis-transport/src/shared/schedules.rs)
+and [public client cases](../crates/redis-transport/tests/shared.rs).
+
+```sh
+cargo test --locked -j 1 -p redis-transport --lib --test shared --no-fail-fast -- drain
+```
+
+On `129be2e4` with Rust 1.100.1 on macOS 27.0 arm64, the filter passed
+11 driver tests and two public client tests. The full client run passed
+85 tests (33 unit, 4 connect, 12 lease, 30 shared and 6 disposable
+loopback Redis 8.10.3 cases). The default run on the same code passed
+79 with the six Redis cases ignored. Workspace and client formatting,
+the default client library check and strict library and all-target client
+Clippy passed. This covers local client behavior. AU-FORMAL-01, wider
+relay acceptance and hosted CI remain separate.
+
+**AU-REDIS-DRIVER-04** orders commands by publication in the driver's
+FIFO mailbox. The first polled drain closes admission. A command that
+already reserved space can still race the first drain notice. A command
+ahead of that notice remains eligible under its own deadline and the
+drain deadline. A command behind it fails at the queue with `Sent::No`.
+No drain writes a Redis command.
+
+At `d9e25628` with the regressions added, one surviving caller and 1,024
+cancelled callers left 1,025 messages behind an unanswered `INCR`. A
+second drain after collection and a drain interrupted by driver loss
+both returned success. A late publication sent 35 bytes instead of the
+14-byte `PING` alone.
+
+The driver now retains one deadline, at most one pending drain notice
+and one final result. Waits live in the callers' futures. Cancellation
+keeps the earliest deadline in force, even if the driver already collected
+the notice. The tests check one queued notice, 49 ms still pending and
+expiry at 50 ms, a wake for a shorter 20 ms deadline after collection,
+and a shared error after driver loss. After an in-flight write and the
+first drain both lose their callers, eight other drains and `ended()`
+must wait for the reply. A later drain observes the recorded result.
+
+**AU-REDIS-DRIVER-05** checks expiry before any further dispatch. With
+the tests added to `d9e25628`, a queued `INCR` reached the peer at 11 ms
+on a 10 ms drain. A ready reply at 10 ms produced drain success. Both
+failures persisted at `afe6c5a2`. That version also wrote a second byte
+when a one-byte socket became writable at expiry, dispatched after a
+shorter deadline arrived during gathering, and accepted an overdue reply
+after the write caller left.
+
+The driver checks the shared deadline even when ready I/O keeps it from
+polling the timer. It samples the earlier of the request and drain deadlines
+before each claim and each reply delivery. It also checks before writing
+or flushing and when recording success. A shorter deadline applies as soon
+as it is published, even before the driver receives its wake.
+
+- An expired queued write produces zero bytes and `TimedOut / Queue / No`.
+  The partial write stops at one byte with `TimedOut / Reply / Unknown`.
+  The next command stays unsent. The driver retries neither.
+- A ready reply succeeds one nanosecond before the cutoff. At equality
+  and one nanosecond after it, the command stays uncertain and the drain
+  times out. A cancelled or timed-out caller leaves a reply outstanding.
+  A late reply cannot turn that debt into a successful drain.
+- When the first delivery from one read shortens the drain, only that
+  timely result succeeds. The test uses both the shared input buffer
+  and a request's own buffer. In both cases the drain times out.
+
+**AU-REDIS-DRIVER-06** drops the driver while its last mailbox receive
+is pending. Run the three cases with the same environment as above.
+
+```sh
+cargo test --locked -j 1 -p redis-transport --lib shared::schedules::drain_drop_during_cleanup
+```
+
+The peer receives one `INCR`. Waking the command caller consumes the
+remaining Tokio budget for that turn. This makes the real `poll_last`
+yield after the driver has closed the mailbox and recorded its decision.
+The test drops the driver before it can poll again. It checks the same
+pending receive as a stalled publication without relying on thread timing.
+
+At `4343c13c` with the regressions added, a timeout and a malformed reply
+both reached the command with `Reply / Unknown`, but the drain lost the
+cause and reported `Closed`. The fixed driver preserves `TimedOut` and
+`Protocol(Syntax)` for the original drain, a second caller joining during
+cleanup and a later caller. Both waiting drains and `ended()` wake on drop.
+The protocol flag agrees with the result. A valid reply remains valid for
+the command, but interrupted cleanup without an established error returns
+`Closed` to the drains. The peer sees EOF without a retry.
+
+On macOS 27.0 arm64 with Rust 1.100.1, the `crates/redis-transport` tree
+`01561630232988327806088c4200daa004c328c7` passed the three cases above,
+all 16 drain tests and all 82 default client tests. The run including
+six disposable loopback Redis 8.10.3 cases passed all 88 tests. Client
+and workspace formatting, the default library check and strict library
+and all-target client Clippy also passed. No workspace build, formal
+verification or hosted checks were run.
+
+**AU-REDIS-DRIVER-07** compares normal and interrupted mailbox cleanup.
+Use the same client environment and checks as above, plus this filter.
+
+```sh
+cargo test --locked -j 1 -p redis-transport --lib -- drain_cleanup_rejects driver_drop_ drain_drop_during_cleanup
+```
+
+While the driver gathers A, the test publishes B (two commands),
+reserves room for C, polls a drain due now and publishes C. A's timeout
+uses up the Tokio budget and the final mailbox receive yields. At
+`abaa4ddc`, resuming cleanup returned `TimedOut / Queue / No` to B.
+Dropping the driver changed that to `Closed / Queue / No`, discarded
+C's return path and left queue credit charged. Ordinary shutdown also
+leaked credit with one request waiting and one still in the mailbox.
+
+The driver now rejects ready mail in FIFO order on either path. B gets
+`TimedOut / Queue / No` and C gets `Closed / Queue / No`. Neither reaches
+the socket. If a send is still publishing, the driver leaves the receiver
+and its position relative to the cutoff for the last active sender.
+Drain observers can receive the established failure immediately. Mail
+behind a publication gap waits for the senders to finish.
+
+The first yield uses the real Tokio receive. A test hook separately
+simulates a pending publication before B, at the marker and after it.
+Two publication guards outlive driver destruction on the same thread.
+The tests check exact command and byte credit before and after the last
+guard leaves. A synchronous wake inside each real command, sweep and
+drain send checks the guard lifetime. Other cases cover cancellation
+before the first driver poll, cleanup after the runtime stops, and
+`Sent::Unknown` for a dispatched write alongside a queued command.
+
+On macOS 27.0 arm64 with Rust 1.100.1, the `crates/redis-transport` tree
+`245f698cf59db9f0019b2a33c5f331a25abad173` passed all eight filtered
+checks and all 17 drain tests. The default client run passed 86 tests.
+Including six disposable loopback Redis 8.10.3 cases brought the total
+to 92. Client and workspace formatting, the default library check and
+strict library and all-target client Clippy passed. The specific pause
+inside Tokio's send is simulated. These checks exclude workspace builds,
+formal proofs, throughput measurements and hosted CI.
+
 ## Frame parsing and transport conformance
 
 Give the frame codec independent tests before introducing real sockets. Test round trips, negotiated versions, unknown frame kinds, malformed lengths, truncated payloads, invalid encoding, duplicate identifiers, sequence violations, binary payloads, and configured maximum sizes. Parsing must reject oversized input before allocating according to an attacker-supplied length.
