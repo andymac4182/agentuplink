@@ -294,6 +294,25 @@ deployment is part of this check.
 
 ### Review follow-up
 
+The [offline commands](#static-audit-and-isolated-rust) passed with the
+proof sources committed as `6e8fdf88e32d2a5646a1cfa80d3ad2bc246bdb30`.
+Both runs used Rust 1.100.1, one private target, proof-file formatting,
+locked offline Clippy with warnings denied and the isolated library tests.
+
+| Input | Last test output (Brisbane) | Deterministic tests | Expected Rust failures |
+| --- | --- | ---: | ---: |
+| `d7223d51`, also `b4375418` and `4eaec5c4`, blob `3fe79a82ab03b8dfac53b6a0ccdf20287a28c5a4` | `2026-12-28T13:09:46+10:00` | 15 passed, 0 ignored | 10/10 |
+| `356dab14`, blob `c6d14c738591544df3ef0d47a5603a6c21d3ecd5` | `2026-12-28T13:10:58+10:00` | 15 passed, 0 ignored | 12/12 |
+
+All 52 synthetic report cases matched their expected outcomes. A separate
+comparison with the reader from `53dcdcb5` agreed on 51. Only the catalog
+check rejected a named failure accompanied by a second ordinary assertion.
+Both readers rejected the unreachable helper and the collateral unwind.
+Source checks rejected changed bytes and missing or duplicate items. All
+four adapter mutations propagated into the projection. A separate Rust
+metadata check used stand-ins for Kani inputs and cover macros to type-check
+both projections and all 20 mutations each. It did not execute a harness.
+
 The expanded Kani inventory and combined Lean comparison await a reserved
 solver slot and a final source check. A counted cover site does not imply
 the solver reached it. The negative Rust controls exercise both adapter
