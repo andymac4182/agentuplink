@@ -29,6 +29,7 @@ export function verifyFirst(first, options, { beforeRelease = true } = {}) {
   const { relayAgeMs, status, reason, failure } = first;
   assert.equal(first.overflow, false, "the bounded observation overflowed");
   assert.equal(first.selection, "matched", "missing or ambiguous selection");
+  assert.ok(!first.staleUi, "the selected row or its result was stale");
   assert.equal(first.beforeOpen, 0, "the selected environment was contacted before Open");
   assert.ok(first.linkBeforePost, "no selected link before the first POST");
   assert.ok(first.openedMs <= first.requestMs, "the connect POST preceded the Open click");
@@ -45,7 +46,7 @@ export function verifyFirst(first, options, { beforeRelease = true } = {}) {
     if (!beforeRelease) return;
     assert.ok(first.requests === 1 && !first.otherRequests && !first.retries, "another connect preceded release");
     assert.ok(!first.sockets && !first.deviceRequests && !first.statusRequests, "device traffic preceded release");
-    assert.equal(first.connectedMs, null, "the UI already reported Connected before release");
+    assert.ok(first.connectedMs === null && !first.currentConnected, "the UI already reported Connected before release");
   }
 }
 
@@ -62,7 +63,7 @@ export function verifyStartup(evidence, options) {
   assert.ok(Number.isFinite(firstFrameMs) && socketMs <= firstFrameMs && firstFrameMs <= connectedMs,
     "no server frame on the selected WebSocket");
   assert.ok(evidence.oneSocket && evidence.sockets === 1, "expected exactly one eligible selected WebSocket");
-  assert.ok(evidence.uiOrdered, "Connected appeared out of order on the selected row");
+  assert.ok(evidence.currentConnected && evidence.uiOrdered, "Connected appeared out of order on the selected row");
   assert.ok(!evidence.statusRequests || completedHttp(evidence.firstStatus), "the first selected status request must succeed");
   assert.ok(completedHttp(evidence.firstHttp), "the first selected device HTTP request must succeed");
   assert.ok(evidence.credentialBeforeHttp, "the credential must arrive before the first device HTTP request");

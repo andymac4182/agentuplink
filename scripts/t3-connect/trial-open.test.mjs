@@ -24,12 +24,13 @@ const down = {
 const click = { starts: 1, started: 100, opens: 1, opened: 130 };
 const bounded = { timeout: 1000 };
 
-function openingRow() {
+function openingRow(initial = "Open") {
   let at = 100;
   let emit;
   let listener;
   let observing = false;
-  const row = { contains: (element) => element.row === row };
+  const label = { textContent: initial, checkVisibility: () => true };
+  const row = { isConnected: true, contains: (element) => element === row || element.row === row, querySelectorAll: () => [label] };
   const item = { contains: (element) => row.contains(element) || element.row === item, querySelectorAll: () => [actions] };
   row.parentElement = item;
   const button = (label, parentElement) => ({
@@ -65,16 +66,22 @@ function openingRow() {
   assert.ok(!observing);
   at = 130;
   press("Open", row);
-  assert.deepEqual({ ...state.clicks() }, click);
+  if (initial === "Open") assert.deepEqual({ ...state.clicks() }, { ...click, currentConnected: false });
   assert.ok(observing);
   return {
+    detach() { row.isConnected = false; },
+    replaceControls() { actions.parentElement = {}; },
+    hide() { label.checkVisibility = () => false; },
+    current() { return state.clicks(); },
     replaceText(time, ...values) {
       at = time;
       const target = { row, textContent: values.pop() };
+      label.textContent = target.textContent;
       emit(values.map((oldValue) => ({ type: "characterData", oldValue, target })));
     },
     show(time, textContent, area = "controls", oldValue) {
       at = time;
+      if (area === "controls") label.textContent = textContent;
       const target = { row: area === "controls" ? row : area === "item" ? item : {}, textContent };
       emit([oldValue === undefined
         ? { type: "childList", target, addedNodes: [{ textContent }], removedNodes: [] }
@@ -104,11 +111,15 @@ async function fixture({ marks = click, timeoutMs = 50, ui = {}, hold, ready = h
   const page = new EventEmitter();
   let time = 100;
   let disposed = false;
+  let closing;
   const sockets = [];
   page.evaluateHandle = async () => ({
     evaluate: async (read) => read({
       clicks: () => ({ ...marks }),
-      stop: () => ({ ...marks, connectingAt: 132, connectedAt: 250, firstUi: "connected", ...ui }),
+      stop: () => {
+        closing?.();
+        return { ...marks, connectingAt: 132, connectedAt: 250, firstUi: "connected", currentConnected: true, ...ui };
+      },
     }),
     dispose: async () => { disposed = true; },
   });
@@ -220,7 +231,7 @@ async function fixture({ marks = click, timeoutMs = 50, ui = {}, hold, ready = h
   }
   return {
     first: trace.firstAnswer, list, select, post, status, http, ticket, socket, stop, at: (at) => { time = at; },
-    block, release, connector, record, log, parents,
+    block, release, connector, record, log, parents, onStop: (callback) => { closing = callback; },
   };
 }
 
@@ -1120,4 +1131,73 @@ test("every opt-in POST has a fresh parent and a retry cannot supply the first m
   assert.equal(report.machine.matched, false);
   assert.equal(report.connectRetries, 1);
   assert.throws(() => verifyStartup(report, { waitForReady: true }), /only one/u);
+});
+
+for (const [name, mutate] of [
+  ["a detached row", (row) => row.detach()],
+  ["a different Actions parent", (row) => row.replaceControls()],
+  ["a hidden label", (row) => row.hide()],
+  ["a return to Open", (row) => row.show(214, "Open")],
+  ["a second Connecting transition", (row) => { row.show(214, "Connecting…"); row.show(229, "Connected"); }],
+  ["a removed and restored Connected", (row) => row.replaceText(230, "Connected", "Open", "Connected")],
+]) {
+  test("a locator cannot reuse a stale Connected after " + name, bounded, async () => {
+    const row = openingRow();
+    row.show(132, "Connecting…");
+    row.show(210, "Connected");
+    assert.equal(row.current().currentConnected, true);
+    mutate(row);
+    const report = await sequence({ ui: row.stop() });
+    assert.equal(report.staleUi, true);
+    assert.throws(() => verifyStartup(report, {}), /stale/u);
+  });
+}
+
+test("an initially Connected label invalidates a later apparently correct transition", bounded, async () => {
+  const row = openingRow("Connected");
+  row.show(132, "Connecting…");
+  row.show(210, "Connected");
+  const report = await sequence({ ui: row.stop() });
+  assert.equal(report.currentConnected, true);
+  assert.equal(report.uiOrdered, false);
+  assert.throws(() => verifyStartup(report, {}), /stale/u);
+});
+
+test("a live row that has lost its identity cannot release the positive control", bounded, async () => {
+  const { trial, marks, cancel } = await opening();
+  const row = openingRow();
+  row.show(132, "Connecting…");
+  row.replaceControls();
+  Object.assign(marks, row.stop());
+  trial.record("down");
+  assert.equal(await trial.connector.logChanged(), false);
+  assert.equal((await cancel()).connector.cause, null);
+});
+
+for (const [name, race] of [
+  ["socket closure", (_trial, ws) => ws.emit("close")],
+  ["a later failed socket", (trial) => trial.socket(300).emit("socketerror", "private-reason")],
+  ["a ticket retry", (trial) => trial.ticket(300)],
+  ["a new connect", (trial) => trial.post(300, answer(200, success))],
+]) {
+  test("keep observing " + name + " during the last selected UI read", bounded, async () => {
+    const trial = await fixture();
+    trial.select();
+    trial.post(140, answer(200, success));
+    await trial.first();
+    trial.http(160);
+    trial.ticket(170);
+    const ws = trial.socket(180);
+    ws.emit("framereceived");
+    trial.onStop(() => race(trial, ws));
+    const report = await trial.stop();
+    assert.ok(report.socketClosed || report.retries === 1);
+    assert.throws(() => verifyStartup(report, {}), /WebSocket|only one/u);
+  });
+}
+
+test("the final snapshot cannot attest a future Connected", bounded, async () => {
+  const report = await sequence({ ui: { connectedAt: 301 } });
+  assert.equal(report.uiOrdered, false);
+  assert.throws(() => verifyStartup(report, {}), /out of order/u);
 });

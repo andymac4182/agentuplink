@@ -49,15 +49,25 @@ export function watchOpen() {
   const now = () => performance.timeOrigin + performance.now();
   let controls;
   let row;
+  const endpointError = "Relay could not reach the environment endpoint";
+  const visible = (root, text) => Array.from(root.querySelectorAll("*")).some((node) =>
+    node.textContent?.trim() === text && node.checkVisibility({ visibilityProperty: true, opacityProperty: true }));
   const read = (value, local, added) => {
     const text = value.trim();
-    if ((local && text === "Connecting…") || text === "Connecting to example/app") clicks.connectingAt ??= now();
-    if (text.includes("Relay could not reach the environment endpoint")) {
+    if ((local && text === "Connecting…") || text === "Connecting to example/app") {
+      if (added && clicks.connectedAt !== undefined) clicks.staleUi = true;
+      clicks.connectingAt ??= now();
+    }
+    if (text.includes(endpointError)) {
       clicks.flashedAt ??= now();
       clicks.firstUi ??= "endpoint_error";
     }
     // A removed label alone cannot prove the user reached Connected.
-    if (local && added && text === "Connected") {
+    if (local && text === "Connected") {
+      if (!added) {
+        clicks.staleUi = true;
+        return;
+      }
       clicks.connectedAt ??= now();
       clicks.firstUi ??= "connected";
     }
@@ -111,16 +121,32 @@ export function watchOpen() {
     const item = controls.parentElement;
     const peers = item?.querySelectorAll('button[aria-label^="Actions for "],button[title^="Actions for "]');
     row = peers?.length === 1 && peers[0] === actions ? item : controls;
+    if (visible(controls, "Connected") || visible(controls, "Connecting…") || row.innerText?.includes(endpointError)) {
+      clicks.staleUi = true;
+    }
     observer.observe(row, { subtree: true, childList: true, characterData: true, characterDataOldValue: true });
+  };
+  const snapshot = () => {
+    changes(observer.takeRecords());
+    if (!controls) return { ...clicks };
+    // A locator resolves again after a rerender. Its new row must never
+    // inherit a transition observed on the detached one.
+    const actions = Array.from(document.querySelectorAll("button")).filter((item) => named(item, "Actions for example/app"));
+    if (!controls.isConnected || !row.contains(controls) || actions.length !== 1 || actions[0].parentElement !== controls) {
+      clicks.staleUi = true;
+    }
+    const currentConnected = visible(controls, "Connected");
+    if (currentConnected !== (clicks.connectedAt !== undefined)) clicks.staleUi = true;
+    return { ...clicks, currentConnected };
   };
   document.addEventListener("click", click, true);
   return {
-    clicks: () => ({ ...clicks }),
+    clicks: snapshot,
     stop() {
       document.removeEventListener("click", click, true);
-      changes(observer.takeRecords());
+      const final = snapshot();
       observer.disconnect();
-      return { ...clicks };
+      return final;
     },
   };
 }
@@ -260,6 +286,7 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
   const detach = [];
   const ready = Promise.withResolvers();
   let overflow = false;
+  let stopping = false;
   let stopped = false;
   let clicks;
   let order = 0;
@@ -349,14 +376,14 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     return host ? { selection: "matched", environment, host, linked } : missing;
   };
 
-  function snapshot() {
+  function snapshot(end = Infinity) {
     const { selection, environment, host, linked } = select();
     const { started, opened, connectingAt, flashedAt, connectedAt, firstUi } = clicks;
     const ms = (at) => elapsed(started, at);
     const selected = attempts.filter((attempt) => attempt.environment === environment);
     const after = selected.filter((attempt) => attempt.sent >= opened).sort(byRequestTime);
     const first = after[0];
-    const machine = stopped && first?.trace?.routed ? counters(first.trace) : undefined;
+    const machine = Number.isFinite(end) && first?.trace?.routed ? counters(first.trace) : undefined;
     const status = statuses.filter((item) => item.environment === environment).sort(byRequestTime);
     const requests = http.filter((item) => item.host === host).sort(byRequestTime);
     const firstHttp = requests[0];
@@ -375,12 +402,16 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     const oneSocket = device.length === 1 && socket.eligible && !socketError && !socketClosed;
     // Even an identical message after a retry cannot identify the
     // original failure. Preserve the UI and eventual recovery separately.
-    const interveningAttempts = Number.isFinite(flashedAt) ? after.slice(1).filter((entry) => entry.sent <= flashedAt).length : null;
+    const interveningAttempts = Number.isFinite(flashedAt)
+      ? [...after.slice(1), ...status, ...requests].filter((entry) => entry.sent <= flashedAt).length
+        + device.filter((entry) => entry.at <= flashedAt).length
+      : null;
     const gate = connector?.evidence();
-    const uiOrdered = Boolean(opened <= connectingAt && connectingAt <= connectedAt && socket?.frame <= connectedAt);
+    const uiOrdered = Boolean(!clicks.staleUi && clicks.currentConnected && opened <= connectingAt
+      && connectingAt <= connectedAt && socket?.frame <= connectedAt && connectedAt <= end);
     const trafficAfterRelease = gate && [...requests, ...status, ...after.slice(1)].every((item) => item.sent >= gate.released)
       && device.every((item) => item.at >= gate.released) && (connectedAt === undefined || connectedAt >= gate.released);
-    const ordered = Boolean(gate && !overflow && selected.length === attempts.length && selected.length === after.length
+    const ordered = Boolean(gate && !overflow && !clicks.staleUi && selected.length === attempts.length && selected.length === after.length
       && started <= gate.blocked && first && linked <= first.sent && trafficAfterRelease && (
       gate.cause === "offline_probe" && first.sent <= gate.armed && gate.blocked <= gate.armed
         && gate.armed <= gate.released && gate.released <= first.answered
@@ -416,17 +447,19 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       connecting: Number.isFinite(connectingAt), connectingMs: ms(connectingAt),
       flashed: Number.isFinite(flashedAt), flashedMs: ms(flashedAt),
       firstUi: firstUi ?? null, connectedMs: ms(connectedAt),
-      uiOrdered,
+      staleUi: Boolean(clicks.staleUi), currentConnected: Boolean(clicks.currentConnected), uiOrdered,
       ...(gate && { connector: {
         cause: gate.cause, blockedMs: ms(gate.blocked), armedMs: ms(gate.armed), releasedMs: ms(gate.released), ordered,
       } }),
       // Keep the selected error separate from both release and recovery.
       // A typed relay failure does not prove that the UI displayed it.
       interveningAttempts,
-      symptomObserved: Boolean(!overflow && interveningAttempts === 0 && first?.result?.typedTunnelDown && firstUi === "endpoint_error"
-        && first.answered <= flashedAt && (connectedAt === undefined || flashedAt <= connectedAt)),
+      symptomObserved: Boolean(!overflow && !clicks.staleUi && interveningAttempts === 0
+        && first?.result?.typedTunnelDown && firstUi === "endpoint_error"
+        && linked <= first.sent && first.answered <= flashedAt && flashedAt <= end
+        && (connectedAt === undefined || flashedAt <= connectedAt)),
       recovered: Boolean(ordered && gate.cause === "typed_502" && credentialBeforeHttp && bootstrap.ordered && oneSocket
-        && replies[0] !== first && (!status.length || completedHttp(status[0].result)) && completedHttp(firstHttp.result)
+        && replies[0] === after.at(-1) && (!status.length || completedHttp(status[0].result)) && completedHttp(firstHttp.result)
         && firstHttp.answered <= socket.at && uiOrdered),
     };
   }
@@ -439,12 +472,12 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
   }
 
   function changed() {
-    if (!clicks || stopped) return false;
+    if (!clicks || stopping) return false;
     const result = snapshot();
     const inFlight = !overflow && !result.beforeOpen && result.linkBeforePost && result.requests === 1
       && !result.otherRequests && !attempts[0].headers && !attempts[0].result
       && !result.statusRequests && !result.deviceRequests && !result.sockets && result.connectedMs === null
-      && !result.flashed && !result.firstUi && attempts[0].trace?.routed;
+      && !result.staleUi && !result.currentConnected && !result.flashed && !result.firstUi && attempts[0].trace?.routed;
     connector?.observe(inFlight ? { started: clicks.started, trace: attempts[0].trace, refresh } : undefined);
     if (overflow || result.selection === "missing_or_ambiguous_click" || result.beforeOpen
         || (result.requests && result.code !== "pending")) ready.resolve(result);
@@ -553,25 +586,27 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       return connector.afterFailure(clicks.started, attempts[0].sent, attempts[0].answered);
     },
     async stop() {
-      const end = clock();
-      stopped = true;
+      // Disarm release immediately, but keep observing traffic until the
+      // selected UI snapshot returns. A socket can fail during that read.
+      stopping = true;
       connector?.observe(undefined);
-      page.off("request", onRequest);
-      page.off("response", onResponse);
-      page.off("websocket", onSocket);
-      for (const off of detach) off();
-      let flags;
+      let final;
       try {
-        flags = await watcher.evaluate((state) => state.stop());
+        clicks = await watcher.evaluate((state) => state.stop());
+        const end = clock();
+        final = { ...snapshot(end), observedMs: elapsed(clicks.started, end) };
       } finally {
+        stopped = true;
+        page.off("request", onRequest);
+        page.off("response", onResponse);
+        page.off("websocket", onSocket);
+        for (const off of detach) off();
         try {
           if (counters) await page.unroute(connectPath, tagConnect);
         } finally {
           await watcher.dispose();
         }
       }
-      clicks = flags;
-      const final = { ...snapshot(), observedMs: elapsed(clicks.started, end) };
       ready.resolve(final);
       return final;
     },

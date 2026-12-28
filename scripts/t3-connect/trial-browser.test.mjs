@@ -16,7 +16,7 @@ test("Open requires a subsequent socket and one verified opted-in mint in both r
     ...selected, replyMatches: true, soleReplyAttempt: 1, firstFrameMs: 460, otherRequests: 0,
     firstHttp: { status: 200 }, credentialBeforeHttp: true, httpBeforeSocket: true, firstUi: "connected", uiOrdered: true,
     oneSocket: true, sockets: 1, retries: 0, bootstrap: { ordered: true },
-    requests: 1, status: 200, connecting: true, flashed: false,
+    requests: 1, status: 200, connecting: true, flashed: false, currentConnected: true,
     relayAgeMs: 1250, responseMs: 400, socketMs: 450, connectedMs: 500,
   };
   for (const deviceReturn of [false, true]) {
