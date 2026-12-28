@@ -254,6 +254,10 @@ mod tests {
             assert!(sealing(Some(mode), origin).is_err(), "{mode} {origin:?}");
         }
         assert!(matches!(direct(None, None, None), Ok(None)));
+        let ask = direct(Some("ask"), None, None).unwrap().unwrap();
+        assert!(ask.listen.is_none() && ask.at.is_empty());
+        assert!(direct(Some("ask"), Some("near"), None).is_err());
+        assert!(direct(Some("ask"), None, Some("home.test:7443")).is_err());
         assert!(matches!(
             direct(Some("0.0.0.0:7443"), None, None),
             Ok(Some(_))

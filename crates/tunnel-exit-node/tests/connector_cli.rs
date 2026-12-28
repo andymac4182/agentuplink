@@ -15,11 +15,42 @@ fn connector() -> Command {
         "RELAY_CONNECTOR_TOKEN",
         "RELAY_CONNECTOR_STATE_DIR",
         "RELAY_CONNECTOR_PROXY",
+        "RELAY_CONNECTOR_SEALED",
+        "RELAY_CONNECTOR_SEALED_ORIGIN",
+        "RELAY_CONNECTOR_DIRECT",
+        "RELAY_CONNECTOR_DIRECT_FROM",
+        "RELAY_CONNECTOR_DIRECT_AT",
         "NODE_EXTRA_CA_CERTS",
     ] {
         command.env_remove(name);
     }
     command
+}
+
+#[test]
+fn a_new_join_rejects_direct_without_sealing_before_enrolling() {
+    let home = tempfile::tempdir().unwrap();
+    for sealed in [&[][..], &["--sealed", "off"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tunnel-exit-node"))
+            .env("AGENT_UPLINK_HOME", home.path())
+            .env_remove("RELAY_CONNECTOR_PROXY")
+            .env_remove("NODE_EXTRA_CA_CERTS")
+            .args([
+                "join",
+                "https://127.0.0.1:0",
+                "--name",
+                "app",
+                "--to",
+                "3000",
+            ])
+            .args(sealed)
+            .args(["--direct", "ask"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--direct needs --sealed"));
+        assert!(!home.path().join("addresses/127.0.0.1_0/app").exists());
+    }
 }
 
 #[test]

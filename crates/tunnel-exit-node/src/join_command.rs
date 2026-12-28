@@ -371,6 +371,13 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
         }
     };
 
+    // Resolve the saved mode before asking the relay to create an address.
+    let sealed = asked_sealed
+        .or_else(|| before.as_ref().map(|saved| saved.sealed))
+        .unwrap_or_default();
+    if sealed == Sealed::Off && matches!(asked_direct, Some(Some(_))) {
+        return Err(CliError::usage("--direct needs --sealed on or only"));
+    }
     let stop = CancellationToken::new();
     tokio::spawn(stop_on_signal(stop.clone()));
     let origin = wanted.origin;
@@ -418,11 +425,7 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
             }
         }
     };
-    let sealed = asked_sealed.unwrap_or(kept.sealed);
-    let direct = asked_direct.clone().unwrap_or_else(|| kept.direct.clone());
-    if sealed == Sealed::Off && matches!(asked_direct, Some(Some(_))) {
-        return Err(CliError::usage("--direct needs --sealed on or only"));
-    }
+    let direct = asked_direct.unwrap_or_else(|| kept.direct.clone());
     if (sealed, &direct) != (kept.sealed, &kept.direct) {
         (kept.sealed, kept.direct) = (sealed, direct);
         save(&directory, &kept).map_err(|error| config_error(error.to_string()))?;
@@ -473,6 +476,29 @@ mod tests {
     }
 
     #[test]
+    fn ask_is_explicit_and_can_be_turned_off() {
+        let join = |flags: &str| {
+            let options = format!("https://home.example.com --to 3000 --name app {flags}");
+            let Action::Join { direct, .. } = parse("join", &words(&options)).unwrap() else {
+                panic!("join");
+            };
+            direct
+        };
+        let direct = join("--sealed on --direct ask").unwrap().unwrap();
+        assert_eq!(direct.listen, None);
+        let kept = serde_json::to_vec(&direct).unwrap();
+        assert_eq!(serde_json::from_slice::<Direct>(&kept).unwrap(), direct);
+        let fixed = serde_json::from_str::<Direct>(r#"{"listen":"127.0.0.1:7443"}"#).unwrap();
+        assert_eq!(
+            join("--sealed on --direct 127.0.0.1:7443"),
+            Some(Some(fixed))
+        );
+        assert_eq!(join("--sealed on"), None);
+        assert_eq!(join("--direct off"), Some(None));
+        assert!(serde_json::from_str::<Direct>("{}").is_err());
+    }
+
+    #[test]
     fn what_an_older_version_kept_has_no_sealed_connections() {
         let kept = r#"{"wanted":{"server":"https://home.example.com","name":"app",
             "origin":{"localHttpHost":"127.0.0.1","localHttpPort":3000},"access":"owner",
@@ -517,6 +543,8 @@ mod tests {
             "https://home.example.com --to 3000 --name app --direct 7443",
             "https://home.example.com --to 3000 --name app --direct-from near",
             "https://home.example.com --to 3000 --name app --direct off --direct-at a:1",
+            "https://home.example.com --to 3000 --name app --direct ask --direct-from anywhere",
+            "https://home.example.com --to 3000 --name app --direct ask --direct-at a:1",
         ] {
             assert!(parse("join", &words(wrong)).is_err(), "{wrong}");
         }

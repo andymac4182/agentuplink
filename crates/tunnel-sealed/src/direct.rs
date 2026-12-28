@@ -4,7 +4,10 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -49,6 +52,46 @@ const PAST_TOGETHER: u32 = 4;
 #[derive(Debug)]
 pub struct Place {
     _held: OwnedSemaphorePermit,
+    port: Option<Arc<DirectActivity>>,
+}
+
+/// Activity on one temporary listener. An entire visit can fall between
+/// two of the listener owner's checks.
+#[derive(Debug, Default)]
+pub struct DirectActivity {
+    connected: AtomicUsize,
+    departed: AtomicBool,
+}
+
+impl DirectActivity {
+    /// Called by the listener owner. Pending handshakes never count.
+    #[must_use]
+    pub fn used_since_last_check(&self) -> bool {
+        self.connected.load(Ordering::Acquire) != 0 || self.departed.swap(false, Ordering::Relaxed)
+    }
+}
+
+impl Place {
+    /// Attribute an admitted connection to the listener that accepted it.
+    pub fn track(&mut self, port: &Arc<DirectActivity>) {
+        self.port = Some(port.clone());
+    }
+
+    pub(crate) fn entered(self) -> Option<Visit> {
+        let port = self.port?;
+        port.connected.fetch_add(1, Ordering::Relaxed);
+        Some(Visit(port))
+    }
+}
+
+pub(crate) struct Visit(Arc<DirectActivity>);
+
+impl Drop for Visit {
+    fn drop(&mut self) {
+        // Publish the departure before the last app can be seen as gone.
+        self.0.departed.store(true, Ordering::Relaxed);
+        self.0.connected.fetch_sub(1, Ordering::Release);
+    }
 }
 
 #[derive(Debug)]
@@ -169,7 +212,10 @@ impl Bounds {
     /// Waits for as long as all are taken.
     pub(crate) async fn place(&self) -> Place {
         match self.arriving.clone().acquire_owned().await {
-            Ok(permit) => Place { _held: permit },
+            Ok(permit) => Place {
+                _held: permit,
+                port: None,
+            },
             // Nobody closes it.
             Err(_) => std::future::pending().await,
         }
@@ -234,6 +280,29 @@ impl Bounds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_admitted_visits_count_even_if_they_end_between_checks() {
+        let bounds = Bounds::new();
+        let port = Arc::new(DirectActivity::default());
+        let arriving = async || {
+            let mut place = bounds.place().await;
+            place.track(&port);
+            place
+        };
+        drop(arriving().await);
+        assert!(!port.used_since_last_check());
+        drop(arriving().await.entered());
+        assert!(port.used_since_last_check());
+        assert!(!port.used_since_last_check());
+        let (first, second) = (arriving().await.entered(), arriving().await.entered());
+        drop(first);
+        assert!(port.used_since_last_check());
+        assert!(port.used_since_last_check());
+        drop(second);
+        assert!(port.used_since_last_check());
+        assert!(!port.used_since_last_check());
+    }
 
     #[test]
     fn some_come_at_once_and_the_rest_one_after_another() {

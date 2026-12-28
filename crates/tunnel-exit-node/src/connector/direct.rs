@@ -14,7 +14,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use tokio::{net::TcpListener, task::JoinSet};
-use tunnel_sealed::{Machine, is_direct};
+use tunnel_sealed::{DirectActivity, Machine, is_direct};
 
 use super::{Event, Observer, on_request};
 
@@ -43,7 +43,9 @@ pub enum From {
 pub struct Direct {
     /// `None` opens a port only when an app asks for it that is in by the
     /// relay ([`on_request`]).
-    #[serde(default)]
+    // A saved ask mode explicitly writes null. A missing field in a
+    // damaged entry must not enable a listener.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub listen: Option<SocketAddr>,
     #[serde(default)]
     pub from: From,
@@ -212,15 +214,20 @@ pub(super) async fn serve(direct: &Direct, machine: &Arc<Machine>, observer: &dy
             tokio::time::sleep(LOOK_AGAIN).await;
         }
     };
-    tokio::join!(accept(&listener, direct.from, machine), telling);
+    tokio::join!(accept(&listener, direct.from, machine, None), telling);
 }
 
-pub(super) async fn accept(listener: &TcpListener, from: From, machine: &Arc<Machine>) {
+pub(super) async fn accept(
+    listener: &TcpListener,
+    from: From,
+    machine: &Arc<Machine>,
+    activity: Option<&Arc<DirectActivity>>,
+) {
     let mut open = JoinSet::new();
     loop {
         // Whoever comes while there is none waits with the system, and costs
         // this program nothing.
-        let place = machine.place().await;
+        let mut place = machine.place().await;
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
             Some(_) = open.join_next() => continue,
@@ -237,6 +244,9 @@ pub(super) async fn accept(listener: &TcpListener, from: From, machine: &Arc<Mac
             continue;
         }
         let _ = socket.set_nodelay(true);
+        if let Some(activity) = activity {
+            place.track(activity);
+        }
         let serving = machine.serve_directly(place, socket, here.to_string());
         // How it ended is the app's to tell.  A line here for each would let a
         // stranger fill a disk.

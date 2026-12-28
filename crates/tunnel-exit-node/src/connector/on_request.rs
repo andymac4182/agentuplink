@@ -16,7 +16,7 @@ use tokio::{
     time::{Instant, MissedTickBehavior, interval},
 };
 use tokio_util::task::AbortOnDropHandle;
-use tunnel_sealed::{Asked, Machine};
+use tunnel_sealed::{Asked, DirectActivity, Machine};
 
 use super::direct::{From, accept, is_shared, own_addresses};
 
@@ -31,6 +31,7 @@ const SLEPT: Duration = Duration::from_secs(10);
 struct Port {
     at: SocketAddr,
     until: Instant,
+    activity: Arc<DirectActivity>,
     _open: AbortOnDropHandle<()>,
 }
 
@@ -68,12 +69,12 @@ pub(super) async fn serve_at(machine: &Arc<Machine>, own_addresses: impl Fn() ->
                     continue;
                 }
                 let (now, own) = (Instant::now(), own_addresses());
-                if machine.inside_directly() > 0 {
-                    for port in &mut ports {
+                ports.retain_mut(|port| {
+                    if port.activity.used_since_last_check() {
                         port.until = now + AFTER_THE_LAST;
                     }
-                }
-                ports.retain(|port| port.until > now && own.contains(&port.at.ip()));
+                    port.until > now && own.contains(&port.at.ip())
+                });
             }
         }
     }
@@ -90,10 +91,13 @@ async fn open(ports: &mut Vec<Port>, own: IpAddr, machine: &Arc<Machine>) -> Opt
     let listener = TcpListener::bind((own, 0)).await.ok()?;
     let at = listener.local_addr().ok()?;
     let machine = machine.clone();
-    let accepting = async move { accept(&listener, From::Near, &machine).await };
+    let activity = Arc::new(DirectActivity::default());
+    let visits = activity.clone();
+    let accepting = async move { accept(&listener, From::Near, &machine, Some(&visits)).await };
     ports.push(Port {
         at,
         until,
+        activity,
         _open: AbortOnDropHandle::new(tokio::spawn(accepting)),
     });
     Some(at)
@@ -288,6 +292,25 @@ mod tests {
         assert_eq!(
             (app.direct(), app.direct_is_passing()),
             (Some(&[][..]), false)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_busy_port_does_not_keep_an_unused_offer_open() {
+        let desk = Desk::new(true).await;
+        // Two independent listeners on the same loopback address stand in
+        // for two networks. Only the first has an app using it.
+        let mut other = Vec::new();
+        let busy = open(&mut other, HERE, &desk.machine).await.unwrap();
+        let mut app = desk.comes(&busy.to_string()).await.unwrap();
+        let by_relay = desk.asks(&[HERE]).await;
+        let unused = &by_relay.direct().unwrap()[0];
+        assert_ne!(busy.to_string(), *unused);
+        tokio::time::sleep(FOR_ONE_THAT_ASKED + LOOK * 2).await;
+        ask(&mut app).await.unwrap();
+        assert!(
+            TcpStream::connect(unused).await.is_err(),
+            "unused port stayed open"
         );
     }
 

@@ -443,7 +443,8 @@ impl Machine {
         };
         guest.is(app);
         // It gives back what it had to arrive with, and is counted here.
-        let inside = direct.map(|_| self.bounds.inside(app));
+        let inside =
+            direct.map(|(place, _)| self.bounds.inside(app).map(|held| (held, place.entered())));
         if matches!(inside, Some(None)) {
             return Ended::Crowded;
         }
