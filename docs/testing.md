@@ -45,7 +45,8 @@ Configuration tests must preserve these defaults and reject invalid values:
 
 ### Cloud machine first Open
 
-[T3C-61-BROWSER](tasks.md) tracks the [opt-in readiness check](cloud-machines.md#opening-a-machine-during-startup).
+[T3C-72 and T3C-61-BROWSER](tasks.md) cover [device return](public-services.md#apps-that-are-faster-than-their-device)
+and the [opt-in readiness check](cloud-machines.md#opening-a-machine-during-startup).
 The [paused clock tests](../crates/t3-connect/src/environment.rs) script
 a missing tunnel, an unreachable origin, then a signed health success at
 the boundary of the polling code. They also cover time consumed before
@@ -66,30 +67,53 @@ body after issuance must fail that request without another mint. The
 WebSocket check uses a synthetic host contract. Only the pinned browser
 trial can check the fork's own retries and authorization sequence.
 
-Use a dedicated disposable loopback Redis only, with
-`TUNNEL_CATALOG_REDIS_URL` set to that instance. Leave
-`T3_CONNECT_TEST_DEVICE_RETURN` unset on this branch alone.
+A separate case enables both settings, ages the relay past startup, connects
+a cloud machine and waits for the relay to observe its departure. The first
+caller closes its TLS connection while the machine is away. A second Open
+must wait for the device, complete one signed health check and one mint, then
+open the authenticated socket. Status must still answer offline during the
+wait. The test checks the return counter and rejects an offline health retry
+that could conceal a skipped return wait.
+
+The host can hold signed health headers, the remainder of a health body or
+the remainder of a credential reply after issuance. The first two must reach
+the five-second cutoff with zero mints. The third must reach the eight-second
+cutoff with exactly one. Each must return HTTP 504 with
+`environment_endpoint_timed_out`. A nine-second
+`relay_request_deadline_exceeded` fails this check. Repeat with the caller
+closing its TLS connection at each hold. Release the host after the error or
+observed closure and require a fresh signed status exchange without another
+mint. Releasing the incomplete bodies in time must succeed. Compare the two
+fixed debug messages with actual host counts. Only a verified reply counts as
+a success. Probe the transport after the exercise to avoid warming the device.
+
+Use a dedicated disposable loopback Redis primary with
+`TUNNEL_CATALOG_REDIS_URL` set to its `redis://127.0.0.1:PORT` address.
+The two switches below are enabled by presence, even if set to zero. The
+cold-link case tries cloud readiness off and on in every run. The last two
+runs set `device_return_seconds = 1` and age the relay past startup before
+linking. The departure case always uses a five-second return window.
 
 ```sh
-cargo test --locked -p tunnel-public --lib waiting_for_a_cloud_machine_is_opt_in
-cargo test --locked -p t3-connect --lib environment::tests
-cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open::
-T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open::
+unset T3_CONNECT_TEST_DEVICE_RETURN T3_CONNECT_TEST_BYTE_STREAMS
+cargo test --locked -p tunnel-public -p t3-connect --lib -- --test-threads=1
+cargo test --locked -p tunnel-public -p t3-connect --lib -- --ignored store::batch:: records::activity:: --test-threads=1
+cargo test --locked -p tunnel-relay --lib
+cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open:: returning:: a_remote_control_owner a_phone_removed_during --test-threads=1
+T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open:: returning:: a_remote_control_owner a_phone_removed_during --test-threads=1
+T3_CONNECT_TEST_DEVICE_RETURN=1 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open:: --test-threads=1
+T3_CONNECT_TEST_DEVICE_RETURN=1 T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open:: --test-threads=1
+cargo clippy --locked -p tunnel-public -p t3-connect -p tunnel-relay --all-targets -- -D warnings
 ```
 
-On a combined build with item 7, run the two commands above and the two below.
-The first-Open test switches machine readiness off and on in each mode. The
-additional runs set `[public.http_forward] device_return_seconds = 1` and
-advance the test relay's clock past startup before adding the tenant. Thus an
-unknown machine cannot rely on the relay's grace period. A return hint must
-not replace signed health or reset the five-second cutoff. The separate
-two-relay test with delayed data attachment is still required for remote
-ownership. This branch does not implement device return.
-
-```sh
-T3_CONNECT_TEST_DEVICE_RETURN=1 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open::
-T3_CONNECT_TEST_DEVICE_RETURN=1 T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open::
-```
+The two-relay case holds data attachment after control ownership. Also
+measure a healthy remote machine whose readiness report is missing. With
+a ten-second return setting and signed health enabled, time the credential
+request and subsequent WebSocket separately. The former can spend four
+seconds waiting before probing and the latter can wait until the original
+return window ends. Record those timings separately from cold first Open.
+A new client request after uncertain issuance can mint again. The single
+mint guarantee applies to one relay request.
 
 These Rust checks await execution. They do not replace the
 [headless trial](../scripts/t3-connect/browser-trial.md), the full public and

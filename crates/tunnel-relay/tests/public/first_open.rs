@@ -7,7 +7,11 @@ use futures_util::{SinkExt, StreamExt};
 use http::{StatusCode, header};
 use serde_json::{Value, json};
 use t3_connect::contract::jwt::TUNNEL_RECOVERY_TYP;
-use tokio::sync::watch;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::watch,
+    time::{Instant, timeout, timeout_at},
+};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 use tracing::{
     Event, Subscriber,
@@ -22,7 +26,8 @@ use super::{ADMINS, MACHINE, Manager, SECRET, ask, environments, finish, machine
 use crate::{
     links::{App, WEB_SCOPES, connector, hostname, link},
     managed, passkeys,
-    support::{Deployment, Dpop, ENVIRONMENT_ID, FirstOpen, Host, Tenant},
+    returning::{address_lookup, disconnected},
+    support::{Deployment, Dpop, ENVIRONMENT_ID, FirstOpen, HoldAt, Host, ReplyGate, Tenant},
 };
 
 struct Trial {
@@ -33,6 +38,11 @@ struct Trial {
 
 impl Trial {
     async fn new(wait: bool) -> Self {
+        let returning = std::env::var_os("T3_CONNECT_TEST_DEVICE_RETURN").is_some();
+        Self::with_return(wait, u64::from(returning)).await
+    }
+
+    async fn with_return(wait: bool, return_seconds: u64) -> Self {
         let (manager, address) = Manager::start().await;
         manager.answers(StatusCode::NO_CONTENT, Value::Null);
         let file = secret();
@@ -40,17 +50,17 @@ impl Trial {
         if wait {
             extra.push_str("wait_for_ready = true\n");
         }
-        // Exercise both settings together on a combined build.
-        let returning = std::env::var_os("T3_CONNECT_TEST_DEVICE_RETURN").is_some();
-        if returning {
-            extra.push_str("[public.http_forward]\ndevice_return_seconds = 1\n");
+        if return_seconds != 0 {
+            extra.push_str(&format!(
+                "[public.http_forward]\ndevice_return_seconds = {return_seconds}\n"
+            ));
         }
         let deployment = Deployment::with_machine_settings(&file, Some(address), &extra).await;
-        if returning {
+        if return_seconds != 0 {
             // Age the relay past its startup grace *before* creating a tenant
             // or device. There is no delay between link visibility and Open.
             tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(2)).await;
+            tokio::time::advance(Duration::from_secs(return_seconds + 1)).await;
             tokio::time::resume();
         }
         Self {
@@ -72,6 +82,33 @@ impl Trial {
         let linked = finish(&home, host, &asked).await;
         assert_eq!(environments(&home, session).await, 1);
         linked
+    }
+
+    async fn machine(&self, hold: Option<ReplyGate>) -> (App, Host, Value) {
+        self.deployment.add("home", ADMINS).await;
+        let home = self.deployment.tenant("home");
+        let session = home.session("ann").await;
+        let account = home.account(&session).await;
+        let app = App::sign_in(&home, &session, "t3-web", WEB_SCOPES).await;
+        let host = Host::machine(
+            &home.relay_url,
+            FirstOpen {
+                account: account.clone(),
+                hold,
+                lose_mint_reply: false,
+            },
+        )
+        .await;
+        let linked = self.link(&host, &session, &account).await;
+        (app, host, linked)
+    }
+
+    // Check the active path only after Open, preserving the cold start.
+    async fn check_transport(&self, linked: &Value) {
+        let deployment = &self.deployment;
+        let proxied =
+            crate::cluster::is_proxied(deployment, deployment.address, &hostname(linked)).await;
+        assert_eq!(proxied, !crate::support::by_byte_streams());
     }
 
     async fn stop(self) {
@@ -97,32 +134,52 @@ async fn register_port(home: &Tenant<'_>, account: &str, linked: &Value, host: &
     );
 }
 
-// A thread-local subscriber on this test's current-thread runtime observes
-// only the relay's pre-mint retry event. Keep no logs or request contents.
-struct Offline(watch::Sender<bool>);
+// Observe only the fixed events the browser trial counts. Keep neither
+// request contents nor log lines. Each test uses a current-thread runtime.
+struct OpenEvents(watch::Sender<Observed>);
 
-#[derive(Default)]
-struct Failure(bool);
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+struct Observed {
+    offline: bool,
+    prepared: u32,
+    verified: u32,
+}
 
-impl Visit for Failure {
+impl Visit for Observed {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        match (field.name(), value) {
+            ("failure", "TunnelDown") => self.offline = true,
+            ("message", "t3-connect: machine mint prepared") => self.prepared += 1,
+            ("message", "t3-connect: machine mint verified") => self.verified += 1,
+            _ => {}
+        }
+    }
+
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        if field.name() == "failure" {
-            self.0 = format!("{value:?}") == "TunnelDown";
+        if matches!(field.name(), "failure" | "message") {
+            self.record_str(field, &format!("{value:?}"));
         }
     }
 }
 
-impl<S: Subscriber> Layer<S> for Offline {
+impl<S: Subscriber> Layer<S> for OpenEvents {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
         let meta = event.metadata();
-        if meta.target() == "t3_connect::environment" && meta.fields().field("attempt").is_some() {
-            let mut failure = Failure::default();
-            event.record(&mut failure);
-            if failure.0 {
-                self.0.send_replace(true);
-            }
+        if meta.target() == "t3_connect::environment" && *meta.level() == tracing::Level::DEBUG {
+            self.0.send_if_modified(|seen| {
+                let before = *seen;
+                event.record(seen);
+                *seen != before
+            });
         }
     }
+}
+
+fn observe() -> (tracing::subscriber::DefaultGuard, watch::Receiver<Observed>) {
+    let (sender, observed) = watch::channel(Observed::default());
+    let guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(OpenEvents(sender)));
+    (guard, observed)
 }
 
 // The synthetic host requires the credential returned by this Open. The
@@ -156,21 +213,18 @@ async fn authenticated_socket(home: &Tenant<'_>, linked: &Value, credential: &st
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn a_cloud_machine_link_is_visible_before_its_first_open_can_succeed() {
     for wait in [false, true] {
-        let (offline, mut observed) = watch::channel(false);
-        let _guard =
-            tracing::subscriber::set_default(tracing_subscriber::registry().with(Offline(offline)));
+        let (_guard, mut observed) = observe();
         let trial = Trial::new(wait).await;
         trial.deployment.add("home", ADMINS).await;
         let home = trial.deployment.tenant("home");
         let session = home.session("ann").await;
         let account = home.account(&session).await;
         let app = App::sign_in(&home, &session, "t3-web", WEB_SCOPES).await;
-        let (_ready, health_ready) = watch::channel(true);
         let host = Host::machine(
             &home.relay_url,
             FirstOpen {
                 account: account.clone(),
-                health_ready,
+                hold: None,
                 lose_mint_reply: false,
             },
         )
@@ -188,7 +242,7 @@ async fn a_cloud_machine_link_is_visible_before_its_first_open_can_succeed() {
             assert_eq!(error["_tag"], "RelayEnvironmentEndpointUnavailableError");
             assert_eq!(error["reason"], "endpoint_request_failed");
             assert_eq!(error["endpointFailure"], "tunnel_down");
-            assert!(!*observed.borrow());
+            assert!(!observed.borrow().offline);
         }
         let start = async {
             if wait {
@@ -196,7 +250,7 @@ async fn a_cloud_machine_link_is_visible_before_its_first_open_can_succeed() {
                     .await
                     .expect("relay tried the offline machine")
                     .expect("observer");
-                assert!(*observed.borrow());
+                assert!(observed.borrow().offline);
                 register_port(&home, &account, &linked, &host).await;
             }
             assert_eq!(*host.calls.borrow(), (0, 0));
@@ -216,6 +270,12 @@ async fn a_cloud_machine_link_is_visible_before_its_first_open_can_succeed() {
         authenticated_socket(&home, &linked, credential).await;
         assert_eq!(*host.calls.borrow(), (u32::from(wait), 1));
         assert_eq!(*original.calls.borrow(), (0, 0));
+        let events = *observed.borrow();
+        assert_eq!(
+            (events.prepared, events.verified),
+            (u32::from(wait), u32::from(wait))
+        );
+        trial.check_transport(&linked).await;
         running.stop().await;
         host.stop();
         original.stop();
@@ -260,12 +320,12 @@ async fn while_health_is_held(change: DuringOpen) {
         managed::enroll(&home, &session, &key, &token).await.ok();
     }
     let app = App::sign_in_with(&home, &session, "t3-web", WEB_SCOPES, key).await;
-    let (release, health_ready) = watch::channel(false);
+    let gate = ReplyGate::new(HoldAt::HealthHeaders);
     let host = Host::machine(
         &home.relay_url,
         FirstOpen {
             account: account.clone(),
-            health_ready,
+            hold: Some(gate.clone()),
             lose_mint_reply: change == DuringOpen::LoseMintReply,
         },
     )
@@ -313,7 +373,7 @@ async fn while_health_is_held(change: DuringOpen) {
             DuringOpen::DelayHealth | DuringOpen::LoseMintReply => {}
         }
         assert_eq!(*calls.borrow(), (1, 0));
-        release.send_replace(true);
+        gate.release.cancel();
         opening.await
     };
     let mints = match change {
@@ -381,4 +441,206 @@ async fn removing_the_callers_device_during_health_prevents_mint() {
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn losing_the_response_after_issuance_never_repeats_mint() {
     while_health_is_held(DuringOpen::LoseMintReply).await;
+}
+
+/// Drive the authenticated HTTP/1 request on this task. A detached client
+/// driver could otherwise keep the POST alive after the caller gives up.
+async fn cancel_open(home: &Tenant<'_>, app: &App, path: &str, when: impl Future<Output = ()>) {
+    use axum::body::Bytes;
+    use http_body_util::Full;
+    use hyper_util::rt::TokioIo;
+    use std::io::ErrorKind;
+
+    let tls = home.deployment.dial(&home.host).await;
+    let (mut sender, mut connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .expect("HTTP");
+    let request = app
+        .request("POST", path)
+        .header(header::HOST, home.host.as_str())
+        .body(Full::new(Bytes::from_static(b"{}")))
+        .expect("connect request");
+    tokio::select! {
+        biased;
+        _ = &mut connection => panic!("connection closed before cancellation"),
+        _ = sender.send_request(request) => panic!("answered before cancellation"),
+        ready = timeout(Duration::from_secs(3), when) => ready.expect("reached the hold"),
+    }
+    // Send close_notify, then wait for the relay to close its end *before*
+    // the machine comes back or sends the delayed bytes. No polling sleep.
+    let mut tls = connection.into_parts().io.into_inner();
+    tls.shutdown().await.expect("cancel Open");
+    let end = timeout(Duration::from_secs(1), tls.read_u8())
+        .await
+        .expect("relay dropped the cancelled request")
+        .expect_err("no HTTP response after the client disconnected");
+    assert!(matches!(
+        end.kind(),
+        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_departed_cloud_machine_wakes_only_the_open_that_is_still_waiting() {
+    let (_guard, observed) = observe();
+    let trial = Trial::with_return(true, 5).await;
+    let (app, host, linked) = trial.machine(None).await;
+    let home = trial.deployment.tenant("home");
+    let first = connector(&home, &linked);
+    first.ready().await;
+    disconnected(&trial.deployment, first).await;
+    let path = format!("/v1/environments/{ENVIRONMENT_ID}/connect");
+
+    // The relay was already past startup before the tenant existed. Its only
+    // reason to wait is this machine's observed departure. Status never waits.
+    let read = address_lookup(&trial.deployment).await;
+    cancel_open(&home, &app, &path, async {
+        read.await;
+        assert_eq!(app.status(&home).await["status"], "offline");
+    })
+    .await;
+    assert_eq!(*host.calls.borrow(), (0, 0));
+
+    let returns = || {
+        tunnel_public::edge::outcomes()
+            .into_iter()
+            .find(|(outcome, _)| *outcome == "device_waited_for")
+            .expect("successful wait counter")
+            .1
+    };
+    let before = returns();
+    let read = address_lookup(&trial.deployment).await;
+    let back = async {
+        read.await;
+        assert_eq!(app.status(&home).await["status"], "offline");
+        assert_eq!(*host.calls.borrow(), (0, 0));
+        assert!(
+            !observed.borrow().offline,
+            "health probed before device return"
+        );
+        let running = connector(&home, &linked);
+        running.ready().await;
+        running
+    };
+    let (answer, running) = tokio::join!(app.call(&home, "POST", &path, json!({})), back);
+    let answer = answer.ok();
+    assert!(returns() > before, "the device woke its waiting caller");
+    assert!(
+        !observed.borrow().offline,
+        "a health retry masked a missing return wait"
+    );
+    let credential = answer["credential"].as_str().expect("credential");
+    authenticated_socket(&home, &linked, credential).await;
+    assert_eq!(*host.calls.borrow(), (1, 1));
+    let events = *observed.borrow();
+    assert_eq!((events.prepared, events.verified), (1, 1));
+    trial.check_transport(&linked).await;
+    running.stop().await;
+    host.stop();
+    trial.stop().await;
+}
+
+#[derive(Clone, Copy)]
+enum End {
+    Deadline,
+    Cancel,
+    Release,
+}
+
+async fn held_reply(at: HoldAt, end: End) {
+    let (_guard, observed) = observe();
+    let trial = Trial::new(true).await;
+    let gate = ReplyGate::new(at);
+    let (app, host, linked) = trial.machine(Some(gate.clone())).await;
+    let home = trial.deployment.tenant("home");
+    let running = connector(&home, &linked);
+    running.ready().await;
+    let path = format!("/v1/environments/{ENVIRONMENT_ID}/connect");
+    let issued = u32::from(at == HoldAt::MintBody);
+    let check_hold = async {
+        gate.blocked.cancelled().await;
+        assert_eq!(*host.calls.borrow(), (1, issued), "{at:?}");
+    };
+    let expected = match end {
+        End::Cancel => {
+            cancel_open(&home, &app, &path, check_hold).await;
+            issued
+        }
+        End::Deadline | End::Release => {
+            let start = Instant::now();
+            let mut open = std::pin::pin!(app.call(&home, "POST", &path, json!({})));
+            tokio::select! {
+                biased;
+                _ = &mut open => panic!("answered before the hold at {at:?}"),
+                ready = timeout(Duration::from_secs(3), check_hold) => ready.expect("reached the hold"),
+            }
+            if matches!(end, End::Release) {
+                gate.release.cancel();
+                assert_eq!(open.await.ok()["credential"], "minted");
+                1
+            } else {
+                let cutoff = Duration::from_secs(if at == HoldAt::MintBody { 8 } else { 5 });
+                let response = timeout_at(start + cutoff + Duration::from_secs(1), open)
+                    .await
+                    .expect("endpoint cutoff before the outer API timeout");
+                assert!(start.elapsed() >= cutoff, "early timeout at {at:?}");
+                let error = response.refused(504);
+                assert_eq!(error["_tag"], "RelayEnvironmentEndpointTimedOutError");
+                assert_eq!(error["code"], "environment_endpoint_timed_out");
+                assert!(error.get("error").is_none(), "outer API deadline fired");
+                issued
+            }
+        }
+    };
+    // A late signed answer must neither start a mint nor cause another one.
+    // Follow it with a fresh signed status exchange through the same device.
+    assert_eq!(*host.calls.borrow(), (1, expected), "{at:?}");
+    gate.release.cancel();
+    timeout(Duration::from_secs(2), gate.finished.cancelled())
+        .await
+        .expect("host dropped or completed the held response");
+    assert_eq!(app.status(&home).await["status"], "online");
+    assert_eq!(*host.calls.borrow(), (2, expected), "{at:?}");
+    let events = *observed.borrow();
+    assert_eq!(events.prepared, expected, "{at:?}");
+    assert_eq!(
+        events.verified,
+        u32::from(matches!(end, End::Release)),
+        "{at:?}"
+    );
+    trial.check_transport(&linked).await;
+    running.stop().await;
+    host.stop();
+    trial.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_stalled_health_reply_cannot_outlive_five_seconds_or_mint() {
+    for at in [HoldAt::HealthHeaders, HoldAt::HealthBody] {
+        held_reply(at, End::Deadline).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_mint_reply_stalled_past_eight_seconds_is_not_reissued() {
+    held_reply(HoldAt::MintBody, End::Deadline).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn cancelling_a_real_open_before_releasing_the_host_prevents_late_mints() {
+    for at in [HoldAt::HealthHeaders, HoldAt::HealthBody, HoldAt::MintBody] {
+        held_reply(at, End::Cancel).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn releasing_a_partial_signed_reply_in_time_allows_one_mint() {
+    for at in [HoldAt::HealthBody, HoldAt::MintBody] {
+        held_reply(at, End::Release).await;
+    }
 }

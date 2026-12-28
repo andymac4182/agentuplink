@@ -1168,7 +1168,7 @@ async fn an_upload_is_never_repeated_or_cut_short_by_a_move() {
 }
 
 /// Whether requests go through the HTTP proxy when they arrive at `address`.
-async fn is_proxied(deployment: &Deployment, address: SocketAddr, name: &str) -> bool {
+pub(super) async fn is_proxied(deployment: &Deployment, address: SocketAddr, name: &str) -> bool {
     let request = Request::get("/seen")
         .header(header::HOST, name)
         .header("connection", "upgrade")

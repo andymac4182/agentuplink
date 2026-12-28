@@ -840,8 +840,63 @@ pub struct Host {
 #[derive(Clone)]
 pub struct FirstOpen {
     pub account: String,
-    pub health_ready: watch::Receiver<bool>,
+    pub hold: Option<ReplyGate>,
     pub lose_mint_reply: bool,
+}
+
+/// A response can stall before its headers, or after its first body byte.
+/// A held mint has already been signed and counted at the host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HoldAt {
+    HealthHeaders,
+    HealthBody,
+    MintBody,
+}
+
+#[derive(Clone)]
+pub struct ReplyGate {
+    at: HoldAt,
+    pub blocked: CancellationToken,
+    pub release: CancellationToken,
+    pub finished: CancellationToken,
+}
+
+impl ReplyGate {
+    pub fn new(at: HoldAt) -> Self {
+        Self {
+            at,
+            blocked: CancellationToken::new(),
+            release: CancellationToken::new(),
+            finished: CancellationToken::new(),
+        }
+    }
+
+    async fn wait(&self) {
+        // The transport may discard a pending response when its caller leaves.
+        // Let the test join that path as well as a normal late release.
+        let _done = self.finished.clone().drop_guard();
+        self.blocked.cancel();
+        self.release.cancelled().await;
+    }
+
+    /// Return the same signed JSON as a normal response. Only the final
+    /// bytes wait, so a deadline around just the headers cannot pass.
+    fn hold_body(self, answer: Value) -> Response {
+        let mut tail = Bytes::from(answer.to_string());
+        let len = tail.len();
+        let prefix = tail.split_to(1);
+        let body = futures_util::stream::iter([Ok::<_, std::io::Error>(prefix)]).chain(
+            futures_util::stream::once(async move {
+                self.wait().await;
+                Ok(tail)
+            }),
+        );
+        http::Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, len)
+            .body(axum::body::Body::from_stream(body))
+            .expect("held response")
+    }
 }
 
 #[derive(Clone)]
@@ -1001,18 +1056,9 @@ fn answer(state: &HostState, typ: &str, mut claims: Value, exp: i64) -> String {
     state.key.sign(typ, &claims).expect("sign")
 }
 
-async fn health(State(mut state): State<HostState>, body: Bytes) -> Json<Value> {
+async fn health(State(state): State<HostState>, body: Bytes) -> Response {
     let request = relay_claims(&state, &body, HEALTH_REQUEST_TYP);
     state.calls.send_modify(|(health, _)| *health += 1);
-    if let Some(first) = &mut state.first {
-        drop(
-            first
-                .health_ready
-                .wait_for(|ready| *ready)
-                .await
-                .expect("health released"),
-        );
-    }
     let checked_at = iso(Utc::now());
     let proof = answer(
         &state,
@@ -1021,8 +1067,16 @@ async fn health(State(mut state): State<HostState>, body: Bytes) -> Json<Value> 
             "descriptor": Host::descriptor(), "checkedAt": checked_at}),
         Utc::now().timestamp() + 120,
     );
-    Json(json!({"environmentId": ENVIRONMENT_ID, "status": "online",
-        "descriptor": Host::descriptor(), "checkedAt": checked_at, "proof": proof}))
+    let answer = json!({"environmentId": ENVIRONMENT_ID, "status": "online",
+        "descriptor": Host::descriptor(), "checkedAt": checked_at, "proof": proof});
+    if let Some(gate) = state.first.and_then(|first| first.hold) {
+        match gate.at {
+            HoldAt::HealthHeaders => gate.wait().await,
+            HoldAt::HealthBody => return gate.hold_body(answer),
+            HoldAt::MintBody => {}
+        }
+    }
+    Json(answer).into_response()
 }
 
 async fn mint(State(mut state): State<HostState>, body: Bytes) -> Response {
@@ -1054,8 +1108,13 @@ async fn mint(State(mut state): State<HostState>, body: Bytes) -> Response {
         ]);
         return Response::new(axum::body::Body::from_stream(interrupted));
     }
-    Json(json!({"credential": "minted", "expiresAt": iso(expires_at), "proof": proof}))
-        .into_response()
+    let answer = json!({"credential": "minted", "expiresAt": iso(expires_at), "proof": proof});
+    if let Some(gate) = state.first.and_then(|first| first.hold)
+        && gate.at == HoldAt::MintBody
+    {
+        return gate.hold_body(answer);
+    }
+    Json(answer).into_response()
 }
 
 /// Only a client that received this host's fixture credential and holds its
