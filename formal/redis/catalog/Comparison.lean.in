@@ -1,0 +1,32 @@
+import CatalogBatch
+
+/- The verifier inserts only the numeric lists produced by the staged Rust
+   test. Each inner list contains the input indices in one actual gather,
+   including an empty batch when every candidate was refused. -/
+namespace Redis.Comparison
+open CatalogBatch
+
+def input (n i : Nat) : Entry :=
+  let mode := n / 6^i % 6
+  let work := match mode with
+    | 1 => Work.pipeline 0 0
+    | 2 => Work.single (16384 + 16)
+    | _ => Work.single 16
+  ⟨i, work, mode != 4, 1, if mode == 3 then some 1 else none,
+   if mode == 5 then .givenUp else .waiting⟩
+
+def rounds : Nat → List Entry → List (List Nat)
+  | 0, _ | _, [] => []
+  | k+1, x :: xs =>
+    let r := gather 16384 (x :: xs) 64 none
+    r.1.map Entry.id :: rounds k r.2
+
+def observed : List (List (List Nat)) := __RUST_GROUPS__
+
+set_option maxRecDepth 4096 in
+theorem rustAgreement :
+    (List.range 216).map (fun n => rounds 3 ([0,1,2].map (input n))) = observed := by
+  rfl
+
+#print axioms rustAgreement
+end Redis.Comparison
