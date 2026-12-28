@@ -11,10 +11,10 @@
 //! Each caller has the reply to its own command, an error included, and
 //! nothing is sent twice.  What bounds a caller's wait is its own deadline:
 //! up to [`QUEUE`] commands can be ahead of it, and large ones take a batch
-//! each.  A command whose deadline has passed is not sent.  The last look at
-//! that is in the same step that hands the command to redis-rs, with nothing
-//! awaited in between.  What redis-rs then needs to write it is not known
-//! here, so from that step on its outcome counts as unknown.
+//! each.  The driver samples each deadline just before claiming that command.
+//! It finishes gathering and polls the send once in the same turn. Time can
+//! pass between the sample and that poll. From the claim on, a lost answer
+//! leaves the outcome unknown.
 //!
 //! One task owns the connection.  It gives the connection up when Redis has
 //! owed an answer and sent none for [`REDIS_OPERATION_TIMEOUT`], whether or
@@ -170,7 +170,7 @@ impl BatchedConnection {
         }
     }
 
-    /// Send none of this handle's commands from `deadline` on.
+    /// Set this handle's deadline for selecting commands to send.
     pub(super) fn send_before(&mut self, deadline: Instant) {
         self.deadline = Some(deadline);
         match &mut self.carrier {
@@ -187,8 +187,8 @@ impl BatchedConnection {
         }
     }
 
-    /// Whether the last command of this handle has left.  If not, it never
-    /// will.
+    /// Whether the driver may have sent this handle's last command.
+    /// A false answer prevents it from ever being sent.
     pub(super) fn has_sent(&self) -> bool {
         match &self.carrier {
             Carrier::Batches(batches) => {
@@ -344,8 +344,11 @@ async fn run(
                 if batch.is_empty() {
                     continue;
                 }
-                // Hands the commands to redis-rs here and now, and not when
-                // a task of its own first runs.
+                // Enqueue in gather order before spawning the wait. With
+                // redis-rs 1.8.5 the lane has no concurrency limiter and each
+                // of our two batches needs one of 50 channel slots. The
+                // unconstrained poll reaches that send even at zero budget.
+                // Socket backpressure is downstream, in the Redis driver.
                 let mut sending = Box::pin(send(connection.clone(), batch, hung.subscribe()));
                 match poll_once(sending.as_mut()).await {
                     Poll::Ready(true) => {}
@@ -423,7 +426,7 @@ fn gather(
     batch
 }
 
-/// Whether Redis answered.
+/// Whether the lane can keep this connection.
 async fn send(
     connection: MultiplexedConnection,
     batch: Vec<Waiting>,
@@ -436,7 +439,16 @@ async fn send(
         results = request(connection, work) => results,
         _ = hung.wait_for(|hung| *hung) => Err(redis_timeout()),
     };
-    match results {
+    distribute(replies, results)
+}
+
+/// Check every slot, including those whose callers have gone, before the
+/// first delivery. A short or extra group would shift the remaining answers.
+fn distribute<G>(
+    replies: Vec<oneshot::Sender<RedisResult<G>>>,
+    results: RedisResult<Vec<G>>,
+) -> bool {
+    match results.and_then(|answers| exact_count(answers, replies.len())) {
         Ok(mut answers) => {
             // An error of one command is its value, and its caller's alone.
             for reply in replies.into_iter().rev() {
@@ -453,6 +465,15 @@ async fn send(
             answered
         }
     }
+}
+
+/// A count mismatch leaves reply ownership uncertain. A parse error retires
+/// the connection and keeps the lost-reply semantics for dispatched writes.
+fn exact_count<T>(values: Vec<T>, expected: usize) -> RedisResult<Vec<T>> {
+    if values.len() != expected {
+        return Err((redis::ErrorKind::Parse, "Redis batch reply count mismatch").into());
+    }
+    Ok(values)
 }
 
 /// The values of each piece of work.
@@ -475,7 +496,9 @@ async fn request(
             let values = connection
                 .send_packed_commands(pipeline, *offset, *count)
                 .await?;
-            Ok(vec![values])
+            // redis-rs already skipped the offset. EXEC, even nil or an
+            // empty array, occupies one position in this caller's group.
+            Ok(vec![exact_count(values, *count)?])
         }
         _ => {
             let mut pipeline = Pipeline::with_capacity(work.len());
@@ -500,6 +523,125 @@ mod tests {
     use super::*;
 
     const DEADLINE: Duration = Duration::from_secs(5);
+
+    /// Inject malformed successes at the client boundary. A partial read on
+    /// the socket would still be waiting for the remaining replies.
+    #[test]
+    fn short_or_extra_groups_fail_every_caller() {
+        for count in [0, 1, 3] {
+            let (a, first) = oneshot::channel();
+            let (b, second) = oneshot::channel();
+            let groups: Vec<_> = (0..count).map(|n| vec![Value::Int(n)]).collect();
+            assert!(!distribute(vec![a, b], Ok(groups)));
+            for mut answer in [first, second] {
+                let error = answer.try_recv().unwrap().unwrap_err();
+                assert_eq!(error.kind(), redis::ErrorKind::Parse);
+            }
+        }
+    }
+
+    #[test]
+    fn exact_groups_keep_their_places_after_a_caller_leaves() {
+        let (a, mut first) = oneshot::channel();
+        let (b, gone) = oneshot::channel();
+        let (c, mut last) = oneshot::channel();
+        drop(gone);
+        let groups = vec![
+            vec![Value::Nil],
+            vec![Value::Int(2)],
+            vec![Value::Array(vec![])],
+        ];
+        assert!(distribute(vec![a, b, c], Ok(groups)));
+        assert_eq!(first.try_recv().unwrap().unwrap(), [Value::Nil]);
+        assert_eq!(last.try_recv().unwrap().unwrap(), [Value::Array(vec![])]);
+    }
+
+    #[test]
+    fn a_pipeline_counts_only_top_level_values() {
+        for (count, values) in [
+            (0, vec![]),
+            (1, vec![Value::Nil]),
+            (1, vec![Value::Array(vec![])]),
+        ] {
+            assert_eq!(exact_count(values.clone(), count).unwrap(), values);
+        }
+        for values in [vec![], vec![Value::Nil, Value::Nil]] {
+            let error = exact_count(values, 1).unwrap_err();
+            assert_eq!(error.kind(), redis::ErrorKind::Parse);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_polls_queue_both_batches_in_order_without_cooperative_budget() {
+        use tokio::task::coop;
+
+        let (ours, mut peer) = tokio::io::duplex(128);
+        let info = redis::RedisConnectionInfo::default().set_skip_set_lib_name();
+        let (connection, driver) = MultiplexedConnection::new(&info, ours).await.unwrap();
+        let hung = watch::Sender::new(false);
+        let batch = |work| {
+            let (reply, answer) = oneshot::channel();
+            let item = Waiting {
+                work,
+                deadline: None,
+                ticket: Arc::default(),
+                reply,
+            };
+            (
+                send(connection.clone(), vec![item], hung.subscribe()),
+                answer,
+            )
+        };
+
+        // Make the driver flush the first batch before it can take the next.
+        let mut pipeline = redis::pipe();
+        pipeline
+            .atomic()
+            .cmd("GET")
+            .arg("x".repeat(BYTES))
+            .cmd("SMEMBERS")
+            .arg("empty");
+        let ping = redis::cmd("PING");
+        let mut expected = pipeline.get_packed_pipeline();
+        expected.extend(ping.get_packed_command());
+        let (a, mut first) = batch(Work::Pipeline {
+            pipeline,
+            offset: 3,
+            count: 1,
+        });
+        let (b, mut second) = batch(Work::One(ping));
+        tokio::pin!(a, b);
+        while coop::has_budget_remaining() {
+            coop::consume_budget().await;
+        }
+        assert!(poll_once(a.as_mut()).await.is_pending());
+        assert!(!coop::has_budget_remaining());
+        assert!(poll_once(b.as_mut()).await.is_pending());
+
+        // Only now start the driver. Neither send gets another poll until
+        // the peer has read both requests and answered them in wire order.
+        let exchange = async {
+            let mut wire = vec![0; expected.len()];
+            peer.read_exact(&mut wire).await.unwrap();
+            assert!(wire == expected, "expected the transaction before PING");
+            peer.write_all(b"+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n$-1\r\n*0\r\n+PONG\r\n")
+                .await
+                .unwrap();
+            assert!(b.await);
+            assert!(a.await);
+        };
+        tokio::select! {
+            biased;
+            () = driver => panic!("driver stopped before both answers"),
+            result = tokio::time::timeout(DEADLINE, exchange) => result.unwrap(),
+        }
+        let exec = Value::Array(vec![Value::Nil, Value::Array(vec![])]);
+        assert_eq!(first.try_recv().unwrap().unwrap(), [exec]);
+        assert_eq!(
+            second.try_recv().unwrap().unwrap(),
+            [Value::SimpleString("PONG".into())]
+        );
+    }
 
     with_each_carrier! {
         #[tokio::test(start_paused = true)]
