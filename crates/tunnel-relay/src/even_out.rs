@@ -166,15 +166,20 @@ impl EvenOut {
         };
         // Only answers that came after the last look count what went then.
         let oldest = heard.iter().map(|(_, at)| *at).min();
+        let surplus = self.surplus(&heard);
         if self.seen.is_none_or(|seen| oldest > Some(seen)) {
             self.seen = Some(now);
-            self.budget = self.surplus(now, &heard);
+            self.budget = self.next_budget(now, surplus);
+        } else {
+            // A partial refresh can already put this relay below the
+            // average. Only a complete set of answers can grant more.
+            self.budget = self.budget.min(surplus);
         }
         self.budget.min(self.per_second)
     }
 
     /// How many this relay holds above the average, if that is worth it.
-    fn surplus(&mut self, now: Instant, heard: &[(RelayLoad, Instant)]) -> u32 {
+    fn surplus(&self, heard: &[LoadSample]) -> u32 {
         let held = u64::from(self.held);
         let relays = heard.len() as u64 + 1;
         let all = held + heard.iter().map(|(it, _)| u64::from(it.held)).sum::<u64>();
@@ -185,7 +190,14 @@ impl EvenOut {
         } else {
             (5, 4)
         };
-        if surplus == 0 || held * relays * whole <= all * over {
+        if held * relays * whole <= all * over {
+            return 0;
+        }
+        surplus
+    }
+
+    fn next_budget(&mut self, now: Instant, surplus: u32) -> u32 {
+        if surplus == 0 {
             if let Some(round) = self.round.take() {
                 tracing::info!(
                     held = self.held,
@@ -319,6 +331,28 @@ mod tests {
         assert_eq!(even.may_go(later, true, &[empty(now), empty(later)]), 0);
         assert_eq!(even.keep(), 90);
         assert_eq!(even.may_go(later + SECOND, true, &[empty(later); 2]), 10);
+    }
+
+    #[test]
+    fn a_partial_refresh_can_only_reduce_the_remaining_budget() {
+        let start = Instant::now();
+        let now = start + SETTLED;
+        let mut even = EvenOut::new(10);
+        even.went(100, 0);
+        assert_eq!(even.may_go(start, true, &[]), 0);
+        let first = Some((load(100), now));
+        let peers = |at, second| [first, Some((load(second), at))];
+        assert_eq!(even.may_go(now, true, &peers(now, 0)), 10);
+        even.went(90, 10);
+        // No failure or restart. One peer now holds 100 and this relay
+        // is below the new average. Its old allowance cannot be spent.
+        let later = now + SECOND;
+        assert_eq!(even.may_go(later, true, &peers(later, 100)), 0);
+        assert_eq!(even.keep(), 90);
+        let later = later + SECOND;
+        assert_eq!(even.may_go(later, true, &peers(later, 0)), 0);
+        let fresh = [Some((load(100), later)), Some((load(0), later))];
+        assert_eq!(even.may_go(later + SECOND, true, &fresh), 10);
     }
 
     #[test]
