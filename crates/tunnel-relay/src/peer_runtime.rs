@@ -69,7 +69,7 @@ use crate::owner_task::OwnerTask;
 use crate::relay_beacon::{PeerBeaconObservation, RelayLiveness};
 use crate::{
     actor::Custody,
-    even_out::{LOAD_HEADER, LOOK, LoadSample, RelayLoad},
+    even_out::{LOAD_HEADER, LOOK, LoadSample, PeerLoads, RelayLoad},
     http::{PeerAdmissionBarrier, PeerAdmissionScope},
     membership_runtime::PeerAdmissionCancellation,
     routing::{OwnerRoute, OwnerRouter, OwnerRoutingError, OwnerScope},
@@ -2420,10 +2420,11 @@ impl PeerRuntime {
 
     /// What each other relay that signed membership requires said last, with
     /// nothing for one that did not answer its last health request.
-    pub(crate) fn peer_loads(&self) -> Option<Vec<Option<LoadSample>>> {
+    pub(crate) fn peer_loads(&self) -> Option<PeerLoads> {
         let readiness = self.readiness.as_ref()?;
         let targets = self.required_route_targets()?;
-        Some(readiness.peer_loads(&targets))
+        let samples = readiness.peer_loads(&targets);
+        Some(PeerLoads { targets, samples })
     }
 
     /// Resolves once this relay stops.  A request that only waits must not

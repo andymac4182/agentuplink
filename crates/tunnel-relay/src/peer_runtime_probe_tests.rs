@@ -787,8 +787,12 @@ async fn a_relay_tells_its_peers_how_many_exits_it_holds() {
     fixture.client_provider.set_route_targets(targets.clone());
     let said = || {
         let loads = fixture.client_runtime.peer_loads().expect("membership");
-        assert_eq!(loads.len(), 1);
-        loads[0].map(|(load, _)| load)
+        assert_eq!(
+            loads.targets.as_slice(),
+            std::slice::from_ref(&fixture.target)
+        );
+        assert_eq!(loads.samples.len(), 1);
+        loads.samples[0].map(|(load, _)| load)
     };
     assert_eq!(said(), None, "not asked yet");
     fixture.restore_server_cluster_readiness().await;

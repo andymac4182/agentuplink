@@ -692,6 +692,37 @@ async fn a_forwarded_call_asks_for_zstd_bodies_again_and_counts_one_hop() {
     assert_eq!(labels, ["on"]);
 }
 
+/// M7-C269. An actual forwarded read has reached OPENED on the first
+/// exit. Even when both exits are old enough, only the quiet one may go.
+#[tokio::test]
+async fn even_out_keeps_an_active_forwarded_call() {
+    let limits = crate::RelayLimits {
+        http_open_reservations: true,
+        ..crate::RelayLimits::default()
+    };
+    let mut ingress = ProxyIngress::build("peer-even-out", Duration::from_secs(5), 2, limits).await;
+    ingress.slots.clear();
+    let owner = ingress.relays.fixture.handle.clone();
+    let idle = ingress.second_exit(Uuid::new_v4(), Uuid::new_v4()).await;
+    owner.age_exit_for_test(ingress.relays.key.clone()).await;
+    owner.age_exit_for_test(idle.key.clone()).await;
+    let call = ingress.send(&selector(), 0).await;
+    ingress.offer("active-offer").await;
+
+    assert_eq!(owner.let_some_go(2, 0).await, Some((1, 1)));
+    let snapshot = owner.snapshot().await.expect("owner snapshot");
+    assert_eq!(snapshot.sessions.len(), 1);
+    let active = &snapshot.sessions[0];
+    assert_eq!(active.session_id, ingress.relays.key.session_id);
+    assert_eq!(active.streams.len(), 1);
+    assert!(active.streams[0].http.is_some());
+    assert!(!active.streams[0].terminal);
+    assert_eq!(owner.let_some_go(1, 0).await, Some((1, 0)));
+    assert_eq!(ingress.relays.more_opens(), 0);
+    drop(call);
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}
+
 /// A forwarded read opens on the exit's offer, as a call to the owner itself
 /// does, because the ingress says what the request will be. The exit then
 /// needs no second trip for the permission check.

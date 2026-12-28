@@ -854,7 +854,9 @@ Upgrade the binaries before setting it.
 Above 125% of the group average a relay begins releasing its oldest eligible
 exits, stopping when it measures at most 110% of the average. The count it
 may still release before all peers answer again is bounded by its surplus.
-Exits that leave independently also reduce that budget. Only exits attached
+Exits that leave independently also reduce that budget. A change to the
+signed route set or a gap in the counts cancels the remaining allowance.
+Every current peer must answer again before another release. Only exits attached
 for at least one minute with an available data carrier, settled ownership
 and no streams, held opens, queued acknowledgements or active rotation are
 eligible. A release uses the existing `LET_GO` control message. The shorter

@@ -6352,6 +6352,17 @@ impl RelayHandle {
         done_rx.await.expect("the bytes were counted");
     }
 
+    /// Advance only the age used to select idle exits for rebalancing.
+    pub(crate) async fn age_exit_for_test(&self, key: SessionKey) {
+        self.mutate_for_test(move |actor| {
+            let session = actor.session_mut(&key).expect("session");
+            session.joined = Instant::now()
+                .checked_sub(crate::even_out::STAYED)
+                .expect("a minute ago");
+        })
+        .await;
+    }
+
     /// Route-test hook (task row M6-C210): put `key`'s session into a frozen
     /// scheduled rotation attempt on the live actor, and wait until it is.
     pub(crate) async fn enter_rotation_freeze_for_test(&self, key: SessionKey) {

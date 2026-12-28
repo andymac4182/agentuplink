@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 use axum::http::HeaderValue;
 
+use crate::PeerRouteTarget;
+
 /// The header of the health answer between relays that carries a [`RelayLoad`].
 pub(crate) const LOAD_HEADER: &str = "x-agent-tunnel-relay-load";
 
@@ -70,12 +72,20 @@ impl RelayLoad {
 /// sample, so it cannot outlive the corresponding signed route.
 pub(crate) type LoadSample = (RelayLoad, Instant);
 
+/// Each count belongs to one route in this exact signed target set.
+#[derive(Default)]
+pub(crate) struct PeerLoads {
+    pub(crate) targets: Vec<PeerRouteTarget>,
+    pub(crate) samples: Vec<Option<LoadSample>>,
+}
+
 /// One relay's share in it.
 pub(crate) struct EvenOut {
     per_second: u32,
     /// Since when this relay has been ready without a break.
     ready_since: Option<Instant>,
     held: u32,
+    targets: Vec<PeerRouteTarget>,
     /// How many may still go before the others are heard again.
     budget: u32,
     /// The youngest answer that the budget was worked out from.
@@ -98,6 +108,7 @@ impl EvenOut {
             per_second,
             ready_since: None,
             held: 0,
+            targets: Vec::new(),
             budget: 0,
             seen: None,
             round: None,
@@ -105,14 +116,19 @@ impl EvenOut {
         }
     }
 
+    /// A change in the number or identity of peers invalidates the old
+    /// average. Wait for every current peer to answer after the change.
+    pub(crate) fn may_go_for(&mut self, now: Instant, ready: bool, peers: PeerLoads) -> u32 {
+        if self.targets != peers.targets && self.seen.is_some() {
+            (self.budget, self.seen, self.round) = (0, Some(now), None);
+        }
+        self.targets = peers.targets;
+        self.may_go(now, ready, &peers.samples)
+    }
+
     /// How many exits may go now. `peers` has an entry for every other relay
     /// of the membership, empty where that one has not answered just now.
-    pub(crate) fn may_go(
-        &mut self,
-        now: Instant,
-        ready: bool,
-        peers: &[Option<(RelayLoad, Instant)>],
-    ) -> u32 {
+    fn may_go(&mut self, now: Instant, ready: bool, peers: &[Option<(RelayLoad, Instant)>]) -> u32 {
         if ready {
             self.ready_since.get_or_insert(now);
         } else {
@@ -131,7 +147,9 @@ impl EvenOut {
             .collect::<Option<Vec<_>>>()
             .filter(|heard| !heard.is_empty() && settled && !paused);
         let Some(heard) = heard else {
-            (self.budget, self.seen, self.round) = (0, None, None);
+            // If a round already had counts, require fresh answers from
+            // everyone after a gap, even when only one peer went missing.
+            (self.budget, self.seen, self.round) = (0, self.seen.map(|_| now), None);
             return 0;
         };
         // Only answers that came after the last look count what went then.
@@ -235,6 +253,56 @@ mod tests {
             held,
             ready_for: 60,
         }
+    }
+
+    #[test]
+    fn changed_peers_discard_the_previous_release_budget() {
+        let start = Instant::now();
+        let now = start + SETTLED;
+        let target = |id: &str| PeerRouteTarget::for_test(id, "endpoint", "name", vec![]);
+        let peers = |other: Option<(&str, u32)>, at| {
+            let mut targets = vec![target("one")];
+            let mut samples = vec![Some((load(100), at))];
+            if let Some((id, held)) = other {
+                targets.push(target(id));
+                samples.push(Some((load(held), at)));
+            }
+            PeerLoads { targets, samples }
+        };
+        for change in [None, Some(("three", 100))] {
+            let mut even = EvenOut::new(10);
+            even.went(100, 0);
+            let initial = Some(("two", 0));
+            assert_eq!(even.may_go_for(start, true, peers(initial, start)), 0);
+            assert_eq!(even.may_go_for(now, true, peers(initial, now)), 10);
+            even.went(90, 10);
+            // The empty relay left or was replaced. This relay now holds
+            // fewer than the new average, even before the next probe.
+            assert_eq!(even.may_go_for(now + SECOND, true, peers(change, now)), 0);
+            assert_eq!(even.keep(), 90);
+            let later = now + SECOND * 2;
+            assert_eq!(even.may_go_for(later, true, peers(change, later)), 0);
+            let mut light = peers(change, later + SECOND);
+            light.samples.fill(Some((load(0), later + SECOND)));
+            assert_eq!(even.may_go_for(later + SECOND, true, light), 10);
+        }
+    }
+
+    #[test]
+    fn a_missing_probe_requires_fresh_counts_from_every_peer() {
+        let mut even = EvenOut::new(10);
+        let start = Instant::now();
+        let now = start + SETTLED;
+        let empty = |at| Some((load(0), at));
+        even.went(100, 0);
+        assert_eq!(even.may_go(start, true, &[empty(start); 2]), 0);
+        assert_eq!(even.may_go(now, true, &[empty(now); 2]), 10);
+        even.went(90, 10);
+        assert_eq!(even.may_go(now + SECOND, true, &[empty(now), None]), 0);
+        let later = now + SECOND * 2;
+        assert_eq!(even.may_go(later, true, &[empty(now), empty(later)]), 0);
+        assert_eq!(even.keep(), 90);
+        assert_eq!(even.may_go(later + SECOND, true, &[empty(later); 2]), 10);
     }
 
     #[test]
