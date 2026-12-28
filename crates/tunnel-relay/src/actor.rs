@@ -3707,12 +3707,16 @@ impl QueueBudget {
     pub(crate) fn release(&self, bytes: usize) {
         let previous = self.usage.bytes.fetch_sub(bytes, Ordering::AcqRel);
         #[cfg(feature = "relay-confirmation-batching")]
-        if previous > self.limit.saturating_sub(tunnel_protocol::HEADER_LEN)
-            && previous.saturating_sub(bytes)
-                <= self.limit.saturating_sub(tunnel_protocol::HEADER_LEN)
-            && let Some(retry) = self.usage.ack_retry.get()
-        {
-            retry.notify();
+        if let Some(retry) = self.usage.ack_retry.get() {
+            // A refused request FIN uses data space. Its sibling's ACK
+            // can use the control reserve, so either boundary can unblock us.
+            let freed_header = |limit: usize| {
+                let threshold = limit.saturating_sub(tunnel_protocol::HEADER_LEN);
+                previous > threshold && previous.saturating_sub(bytes) <= threshold
+            };
+            if freed_header(self.limit) || freed_header(self.data_limit()) {
+                retry.notify();
+            }
         }
         // A raw write needs at most one retained payload and one encoded
         // frame. Outside this range there cannot be a blocked HTTP writer.

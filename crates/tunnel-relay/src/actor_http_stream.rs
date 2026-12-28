@@ -1608,6 +1608,27 @@ impl RelayActor {
         }
     }
 
+    fn http_writer_has_control_room(&self, session: &DeviceSession) -> bool {
+        let Some(tx) = session.data_tx().filter(|tx| !tx.is_closed()) else {
+            return false;
+        };
+        let budget = &session.queue_budget;
+        let room = || {
+            tx.capacity() != 0
+                && budget.limit().saturating_sub(budget.used()) >= tunnel_protocol::HEADER_LEN
+        };
+        #[cfg(feature = "relay-confirmation-batching")]
+        if !session.ack_wakes.is_empty() {
+            if room() {
+                return true;
+            }
+            // An ACK can drain between the priority passes. Register before
+            // the final capacity check so that release cannot be lost.
+            confirm::AckRetry::arm(budget, &self.command_tx, &session.key);
+        }
+        room()
+    }
+
     /// A full writer can leave the exit waiting for a WINDOW_UPDATE while
     /// the reader waits for that very stream to send more DATA. Use traffic
     /// on the same session to notice space before the 500 ms fallback tick.
@@ -1618,20 +1639,25 @@ impl RelayActor {
             return;
         };
         let terminals = session.terminal_fin_failure_deadline.is_armed();
-        if Self::rotation_frozen(session)
-            || session
-                .data_tx()
-                .is_none_or(|tx| tx.is_closed() || tx.capacity() == 0)
-            || session
-                .queue_budget
-                .limit()
-                .saturating_sub(session.queue_budget.used())
-                < tunnel_protocol::HEADER_LEN
-        {
+        if Self::rotation_frozen(session) || !self.http_writer_has_control_room(session) {
             return;
         }
         if !session.owed_acks.is_empty() {
-            self.retry_owed_acks(&session.key.clone());
+            let key = session.key.clone();
+            self.retry_owed_acks(&key);
+            // A paid ACK may be relying on this one writer notification.
+            // After real receipts clear, finish eligible terminals before
+            // returning to that wake. Keep the ordinary credit turn unchanged.
+            #[cfg(feature = "relay-confirmation-batching")]
+            if terminals
+                && self.session_for(&key).is_some_and(|s| {
+                    !s.ack_wakes.is_empty()
+                        && s.owed_acks.is_empty()
+                        && self.http_writer_has_control_room(s)
+                })
+            {
+                self.retry_failed_terminals(&key);
+            }
             return;
         }
         if terminals {
@@ -2127,6 +2153,8 @@ impl RelayActor {
         let Some(tx) = session.data_tx().cloned() else {
             return;
         };
+        #[cfg(feature = "relay-confirmation-batching")]
+        let wake_budget = (!session.ack_wakes.is_empty()).then(|| session.queue_budget.clone());
         let ids = session
             .terminal_fin_failed_at
             .keys()
@@ -2140,6 +2168,21 @@ impl RelayActor {
             })
             .collect::<Vec<_>>();
         for stream_id in ids {
+            // A previous control may have used the last slot or the last
+            // data bytes. Watch before trying the FIN, including when its
+            // sibling's ACK can fit entirely in the control reserve.
+            #[cfg(feature = "relay-confirmation-batching")]
+            if let Some(budget) = &wake_budget {
+                let fin_needs_space = budget.data_limit().saturating_sub(budget.used())
+                    < tunnel_protocol::HEADER_LEN
+                    && self
+                        .session_for(key)
+                        .and_then(|s| s.streams.get(&stream_id))
+                        .is_some_and(|s| s.pending_terminal == Some(Terminal::Fin));
+                if tx.capacity() == 0 || fin_needs_space {
+                    confirm::AckRetry::arm(budget, &self.command_tx, key);
+                }
+            }
             if tx.capacity() == 0 || tx.is_closed() {
                 break;
             }

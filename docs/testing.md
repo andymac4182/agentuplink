@@ -1085,21 +1085,51 @@ affected stream and has no failure deadline. The writer never waits on
 the actor mailbox. If it is full, a later release, scoped command or
 maintenance tick can retry. These checks do not establish a latency bound.
 
+**AU-KERNEL-05.** Static review of `2b42875e` confirmed the two previous
+schedules in source and found a stall when another stream also owed an ACK
+and a request FIN. The writer notification paid the ACK and returned with
+the FIN still blocking the standalone wake. The new cases use real writer
+charges and make progress without a forced flush or tick.
+
+- Park write 129 as above. While the queue is full, refuse the ACK and FIN
+  for stream 2. Free one slot for stream 1's upload carrying ACK 128 and
+  run session maintenance before draining. The resulting notification
+  should queue stream 2's ACK, its FIN, then stream 1's standalone ACK 128
+  in one turn. With one or two slots, each drain should post at most one
+  further notification until the same order is complete. Only the final
+  ACK retries write 129. Tokio time stays paused.
+- Fill the data byte budget while control bytes remain. The sibling ACK
+  should fit. Its FIN keeps the original deadline. Release 63 bytes and
+  check that the actor stays quiet. Releasing byte 64 should let the FIN
+  and standalone ACK through in order.
+- Make two siblings owe ACKs. Let ACK 2 take the only free slot and drain
+  after ACK 3 is refused but before registration. The actor should notice
+  space on that same writer, post one retry and queue ACK 3 before the
+  standalone ACK for stream 1. An outstanding FIN alone cannot trigger
+  repeated retries when only control bytes are available.
+
 From this worktree root, use one dedicated target directory throughout.
-The short serial checks for the review findings and the feature gate are
-pending a build slot.
+The first command after the exports selects just the three new tests. The
+next two cover the review findings and the default and opt-in boundaries.
+All three are pending a build slot.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/work/target-bellbird-6a"
 export CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 export CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true RUST_TEST_THREADS=1
+cargo test --locked -j 1 -p tunnel-relay --lib --features relay-confirmation-batching -- --test-threads=1 --exact \
+  actor::data_budget_boundary_tests::confirm_tests::batching::writer_release_pays_sibling_ack_and_fin_before_waking_write_129 \
+  actor::data_budget_boundary_tests::confirm_tests::batching::a_release_before_registration_retries_the_next_owed_ack_once \
+  actor::data_budget_boundary_tests::confirm_tests::batching::a_sibling_fin_waits_for_data_budget_before_a_paid_wake
 cargo test --locked -j 1 -p tunnel-relay --lib --features relay-confirmation-batching -- --test-threads=1 \
   actor::confirm::tests:: actor::data_budget_boundary_tests::confirm_tests:: \
   waiting_acks_leave_before_the_barrier_of_a_rotation response_growth_never_delays_filesystem_acks_or_credit \
-  the_cleanup_queue_holds_every_socket_there_can_be m6c160_ m2_ack_
+  deferred_http_credit_ a_fresh_read_leaves_the_only_writer_slot_for_an_owed_ack \
+  the_cleanup_queue_holds_every_socket_there_can_be m6c151_ m6c160_ m2_ack_
 cargo test --locked -j 1 -p tunnel-relay --lib -- --test-threads=1 \
   batching_requires_both_the_build_feature_and_negotiated_growth \
-  the_cleanup_queue_holds_every_socket_there_can_be m6c160_ m2_ack_
+  deferred_http_credit_ a_fresh_read_leaves_the_only_writer_slot_for_an_owed_ack \
+  the_cleanup_queue_holds_every_socket_there_can_be m6c151_ m6c160_ m2_ack_
 ```
 
 Keep the same environment for broader acceptance and strict Clippy when
@@ -1136,9 +1166,10 @@ comparison at the control task size assertion. It reports no hosted CI.
 
 On the joined relay tree `750ba2e88b98` (macOS arm64, Rust 1.100.1),
 `cargo fmt --all -- --check` and `git diff --cached --check` passed.
-For the first review fixes on relay tree `8d04caf9512e` and the second
-on `d462d5baa79e`, only static checks have run. Targeted formatting
-and the staged diff passed with
+Only static checks have run for the first two rounds of fixes on relay
+trees `8d04caf9512e` and `d462d5baa79e` and the mixed case on `e5e1c8babb5a`
+after joining main `4eaec5c4`. Targeted formatting and the staged diff
+passed with
 
 ```sh
 rustfmt +1.100.1 --edition 2024 --config skip_children=true --check \

@@ -4,8 +4,8 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::{
-    Command, DeviceSession, Direction, Frame, M2Stream, RelayActor, RotationPhase, SessionKey,
-    Terminal, queue_flow_control,
+    Command, DeviceSession, Direction, Frame, M2Stream, QueueBudget, RelayActor, RotationPhase,
+    SessionKey, Terminal, queue_flow_control,
 };
 use tokio::sync::mpsc;
 use tunnel_protocol::{HEADER_LEN, MAX_PAYLOAD_LEN, rotation_control::StreamAck};
@@ -32,6 +32,22 @@ pub(super) struct AckRetry {
 }
 
 impl AckRetry {
+    pub(super) fn arm<'a>(
+        budget: &'a QueueBudget,
+        owner: &mpsc::Sender<Command>,
+        key: &SessionKey,
+    ) -> &'a Self {
+        let retry = budget.usage.ack_retry.get_or_init(|| {
+            Box::new(Self {
+                state: AtomicU8::new(RetryState::Idle as u8),
+                owner: owner.downgrade(),
+                key: key.clone(),
+            })
+        });
+        retry.transition(RetryState::Idle, RetryState::Waiting);
+        retry
+    }
+
     fn transition(&self, from: RetryState, to: RetryState) -> bool {
         // Queue releases normally find this idle. Avoid an atomic write on
         // that path and while a single notification is already in flight.
@@ -116,6 +132,10 @@ impl DeviceSession {
         let budget = &self.queue_budget;
         let room =
             || tx.capacity() != 0 && budget.limit().saturating_sub(budget.used()) >= HEADER_LEN;
+        // A sibling FIN can still be refused by the data budget while a
+        // header fits the control reserve. Keep listening for its release.
+        let controls_pending =
+            !self.owed_acks.is_empty() || self.terminal_fin_failure_deadline.is_armed();
         while let Some(wake) = self.ack_wakes.first_entry() {
             let (id, through) = (*wake.key(), *wake.get());
             let Some(stream) = self.streams.get_mut(&id).filter(|stream| {
@@ -131,26 +151,28 @@ impl DeviceSession {
                 wake.remove();
                 continue;
             };
-            if !room() {
-                let retry = budget.usage.ack_retry.get_or_init(|| {
-                    Box::new(AckRetry {
-                        state: AtomicU8::new(RetryState::Idle as u8),
-                        owner: owner.downgrade(),
-                        key: self.key.clone(),
-                    })
-                });
-                retry.transition(RetryState::Idle, RetryState::Waiting);
+            if controls_pending || !room() {
+                let retry = AckRetry::arm(budget, owner, &self.key);
                 // The socket may have drained between the check and arming.
                 if !room() {
+                    return;
+                }
+                if controls_pending {
+                    // The priority pass just refused this header. If the
+                    // same writer can now take it, recover the missed release
+                    // once. Spare control space alone cannot unblock a FIN.
+                    if self
+                        .owed_acks
+                        .first_key_value()
+                        .is_some_and(|(_, owed)| tx.same_channel(&owed.tx))
+                    {
+                        retry.notify();
+                    }
                     return;
                 }
             }
             if let Some(retry) = budget.usage.ack_retry.get() {
                 retry.transition(RetryState::Waiting, RetryState::Idle);
-            }
-            // A paid receipt must not take the last slot from an unpaid one.
-            if !self.owed_acks.is_empty() || self.terminal_fin_failure_deadline.is_armed() {
-                return;
             }
             let ack = Frame::ack(self.key.epoch, self.generation, id, through);
             let Ok(bytes) = ack.encode() else {
