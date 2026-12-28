@@ -2111,6 +2111,159 @@ async fn a_ninth_relay_keeps_its_inbound_first_link_across_carriers() -> TestRes
     server.stop().await
 }
 
+/// Exercise a genuinely full shared semaphore, then release exactly one
+/// place. A stale idle directory entry must not prevent the next rotation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_dual_and_primary_pools_rotate_only_after_one_place_is_free() -> TestResult {
+    use PeerCarrier::{Http2, Http3};
+    let pki = Pki::new();
+    let (a, next, b) = (
+        pki.relay("relay-a"),
+        pki.relay("relay-a"),
+        pki.relay("relay-b"),
+    );
+    let limits = PeerTransportLimits::default().spreading_over(16);
+    let mut peers = Vec::new();
+    for _ in 0..16 {
+        let server = Server::start_with(
+            at_one_port().await?,
+            &pki,
+            &b,
+            pins(&[&a, &next]),
+            limits.clone(),
+            &[Http2],
+        )?;
+        let dest = PeerDestination::new(server.udp, SERVER_NAME);
+        peers.push((server, dest));
+    }
+    for (primaries, secondaries) in [(9, 7), (16, 0)] {
+        let (client, identity) = client(&pki, &a, pins(&[&b]), limits.clone(), Http3)?;
+        let client =
+            client.with_nearby(Http2, identity.tcp_client_config(pki.ca.pem().as_bytes())?)?;
+        let mut held = Vec::new();
+        let mut original = Vec::new();
+        for (index, (_, dest)) in peers[..primaries].iter().enumerate() {
+            let link = client.connect(dest.clone()).await?;
+            original.push(link.incarnation());
+            if index < secondaries {
+                client.go_nearby(dest, approve_relay_b).await?;
+            }
+            if index + 1 < primaries {
+                let mut stream = link.open(post("/echo")).await?;
+                timeout(PATIENCE, stream.recv_response()).await??;
+                held.push(stream);
+            }
+        }
+        assert_eq!(client.pool_stats().await.available_connection_permits, 0);
+        let generation = identity.install(StagedPeerIdentity::from_pem(
+            next.chain.as_bytes(),
+            next.key.as_bytes(),
+            pki.ca.pem().as_bytes(),
+        )?)?;
+        let tick =
+            || client.advance_nearby_rotation(Duration::from_secs(600), Duration::from_secs(1));
+        tick();
+        for ((_, dest), old) in peers.iter().zip(&original) {
+            assert_eq!(client.connect(dest.clone()).await?.incarnation(), *old);
+        }
+        assert_eq!(client.draining_connection_count(), 0);
+        let closing = &peers[primaries - 1].1;
+        timeout(PATIENCE, client.close_peer(closing)).await??;
+        assert_eq!(client.pool_stats().await.available_connection_permits, 1);
+        tick();
+        // The new slot belongs to exactly one successor. An unrelated
+        // first link cannot win a race for it before the dial starts.
+        assert_eq!(client.pool_stats().await.available_connection_permits, 0);
+        assert_eq!(client.draining_connection_count(), 1);
+        assert!(matches!(
+            client.connect(closing.clone()).await,
+            Err(PeerTransportError::Capacity)
+        ));
+        let mut changed = 0;
+        for (index, (_, dest)) in peers[..primaries - 1].iter().enumerate() {
+            let link = client.connect(dest.clone()).await?;
+            if link.incarnation() != original[index] {
+                changed += 1;
+                let mut fresh = link.open(post("/echo")).await?;
+                timeout(PATIENCE, fresh.recv_response()).await??;
+                echoes(&mut fresh, b"successor").await?;
+                echoes(&mut held[index], b"predecessor").await?;
+            }
+        }
+        assert_eq!(changed, 1);
+        assert_eq!(client.pool_stats().await.available_connection_permits, 0);
+        timeout(PATIENCE, client.retire_local_generations_before(generation)).await?;
+        drop(held);
+        timeout(PATIENCE, client.shutdown()).await??;
+    }
+    for (server, _) in peers {
+        server.stop().await?;
+    }
+    Ok(())
+}
+
+/// A short overlap would give this wave only 100 ms. A call that was
+/// active before installation must keep its full one-second grace.
+#[tokio::test]
+async fn an_active_call_keeps_its_grace_and_an_unused_successor_is_released() -> TestResult {
+    use PeerCarrier::{Http2, Http3};
+    let pki = Pki::new();
+    let (a, next, b) = (
+        pki.relay("relay-a"),
+        pki.relay("relay-a"),
+        pki.relay("relay-b"),
+    );
+    let limits = PeerTransportLimits {
+        drain_timeout: Duration::from_secs(1),
+        ..PeerTransportLimits::default()
+    }
+    .spreading_over(96);
+    let server = Server::start_with(
+        at_one_port().await?,
+        &pki,
+        &b,
+        pins(&[&a, &next]),
+        limits.clone(),
+        &[Http2],
+    )?;
+    let (client, identity) = client(&pki, &a, pins(&[&b]), limits, Http3)?;
+    let client = client.with_nearby(Http2, identity.tcp_client_config(pki.ca.pem().as_bytes())?)?;
+    let dest = PeerDestination::new(server.udp, SERVER_NAME);
+    client.go_nearby(&dest, approve_relay_b).await?;
+    let link = client.connect_for_call(dest).await?;
+    assert_eq!(link.carrier(), Http2);
+    let mut call = link.open(post("/echo")).await?;
+    drop(link);
+    timeout(PATIENCE, call.recv_response()).await??;
+    identity.install(StagedPeerIdentity::from_pem(
+        next.chain.as_bytes(),
+        next.key.as_bytes(),
+        pki.ca.pem().as_bytes(),
+    )?)?;
+    tokio::time::pause();
+    client.advance_nearby_rotation(Duration::from_secs(6), Duration::from_millis(100));
+    assert_eq!(client.pool_stats().await.available_connection_permits, 94);
+    assert_eq!(client.draining_connection_count(), 1);
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(250)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+    echoes(&mut call, b"already running").await?;
+    call.finish().await?;
+    assert!(timeout(PATIENCE, call.recv_chunk()).await??.is_none());
+    drop(call);
+    timeout(PATIENCE, async {
+        while client.draining_connection_count() != 0
+            || client.pool_stats().await.available_connection_permits != 96
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    timeout(PATIENCE, client.shutdown()).await??;
+    server.stop().await
+}
+
 /// With 14 full links the only free places are a first link and a
 /// successor. Rotate the probe link first, then an ordinary full link.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

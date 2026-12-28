@@ -829,7 +829,7 @@ async fn unpooled_primary(
         local_generation,
         begin_with: 0,
         peer_closes: false,
-        turn,
+        mut turn,
         ..
     } = timeout(BOUND, checkout).await???
     else {
@@ -841,7 +841,7 @@ async fn unpooled_primary(
             local_generation,
             Instant::now() + BOUND,
             &[0],
-            turn.replaces_draining,
+            std::mem::take(&mut turn.capacity),
         )
         .await?;
     Ok((turn, dialed))

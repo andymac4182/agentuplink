@@ -390,7 +390,7 @@ impl PeerClient {
             local_generation,
             deadline,
             &order,
-            false, // A speculative dial has no rotation slot.
+            super::DialCapacity::default(), // A speculative dial has no rotation slot.
         )
         .await
     }

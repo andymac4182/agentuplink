@@ -96,8 +96,12 @@ connections leave a reserve for first links and replacements. With
 `peer_links` configured, participating listeners count inbound links by the
 authenticated relay node across both protocols. The two outbound pools also
 share one key-rotation budget, at most four simultaneous replacements and
-possibly fewer when the link reserve is smaller. A replacement uses the
-reserve only for the link whose predecessor is draining. When a handshake
+possibly fewer when the link reserve is smaller. Before removing a usable
+predecessor the pool reserves a connection permit for that exact link.
+If both carriers together fill the pool, an approved predecessor keeps
+serving until a permit becomes available or its key retires. Closing a
+link frees its idle directory entry. A reservation passes to one dial or
+returns when the predecessor finishes draining. When a handshake
 holds the final inbound place, both listeners leave new arrivals in their
 existing backlogs until the admission decision frees or fills that place.
 After one second continuously full, the listener cancels unfinished
@@ -107,15 +111,19 @@ local generation was retired is closed before it can serve a request.
 
 With both automatic selection and `peer_links` enabled, the relay advances
 both pools when it installs a key and at every overlap tick. This also
-covers full links that receive no more checkouts. Each group of up to four
-drains shares the configured overlap with all the other groups. The relay
-allows for one extra group, a rekey tick and a one-second driver join per
-group. The drain timeout remains an upper bound. At a ten-minute overlap
-and one-second tick, a busy predecessor can drain for 30 seconds at 16
-links, 22 seconds at 96 links and about 2.65 seconds at 512 links. Shorter
-drains can interrupt long streams earlier. Withdrawal or expiry still
-retires any remaining predecessors immediately. A very short configured
-overlap or a delayed coordinator can still force retirement.
+covers full links that receive no more checkouts. Calls already in flight
+get the configured drain interval from the switch, subject to earlier
+withdrawal or expiry. Subsequent ticks never extend this initial grace.
+The relay divides the remaining overlap among all groups of up to four
+links plus one spare group. Each group allows for a rekey tick and a
+one-second driver join. The configured drain remains an upper bound.
+
+With a 600-second overlap, one-second tick and 30-second initial grace,
+the later drain limits are 30 seconds at 16 links, 20.8 seconds at 96
+links and about 2.42 seconds at 512 links. Requests admitted on a busy
+predecessor after the switch and longer streams can still be interrupted.
+The relay does not replay them. A full pool, a short overlap or a delayed
+coordinator can leave predecessors for forced retirement at expiry.
 
 Rust users can still set `ClusterConfig::peer_transport` to a nonempty
 `Vec<PeerCarrier>`. Use `ClusterConfig::AUTO_PEER_TRANSPORT` for automatic

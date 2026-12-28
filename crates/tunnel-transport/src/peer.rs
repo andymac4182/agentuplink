@@ -402,15 +402,36 @@ impl PeerTransportLimits {
     }
 
     /// Budget all configured links, including first links that might have
-    /// used the reserve. Keep one spare wave, a rekey tick and a driver
-    /// join per wave without lengthening any configured drain. Very short
-    /// overlaps remain subject to the coordinator's hard retirement.
+    /// used the reserve. First allow a full drain for calls already in
+    /// flight at the switch. Divide what remains over the waves plus one
+    /// spare, reserving a tick and a driver join for each. The coordinator
+    /// still enforces withdrawal and the absolute end of the overlap.
     fn rotation_wave_timeout(&self, overlap: Duration, tick: Duration) -> Duration {
         let width = self.rotation_budget_size().max(1);
         let waves = self.max_connections.div_ceil(width).saturating_add(1);
-        let share = overlap / u32::try_from(waves).unwrap_or(u32::MAX);
+        let share =
+            overlap.saturating_sub(self.drain_timeout) / u32::try_from(waves).unwrap_or(u32::MAX);
         let overhead = tick.saturating_add(Duration::from_secs(1));
         self.drain_timeout.min(share - overhead.min(share / 2))
+    }
+
+    /// A replacement may spend its half of the reserve. Leave room
+    /// for other peers' first links even with simultaneous promotions.
+    fn secondary_permit(
+        &self,
+        permits: &Arc<Semaphore>,
+        replaces_draining: bool,
+    ) -> Result<OwnedSemaphorePermit, PeerTransportError> {
+        let mut keep = self.kept_back();
+        if replaces_draining && self.spread {
+            keep -= self.for_successors();
+        }
+        let required = u32::try_from(keep.max(1) + 1).map_err(|_| PeerTransportError::Capacity)?;
+        let mut available = permits
+            .clone()
+            .try_acquire_many_owned(required)
+            .map_err(|_| PeerTransportError::Capacity)?;
+        available.split(1).ok_or(PeerTransportError::Capacity)
     }
 
     /// Return these limits with a peer given up once it is silent.
@@ -3044,7 +3065,19 @@ impl PeerPoolShared {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RotationWindow {
+    generation: u64,
+    wave_timeout: Duration,
+    /// Anchored once per installed generation. Repeated ticks must never
+    /// extend the grace for work admitted before the switch.
+    protect_until: Instant,
+}
+
 struct DrainingConnection {
+    /// Until handoff or drain completion, nobody in the other pool can
+    /// take the place reserved for this particular successor.
+    successor: Option<(PeerDestination, OwnedSemaphorePermit)>,
     connection: std::sync::Weak<ClientConnection>,
     local_generation: u64,
     /// Replaced because its peer was silent, and not because of its key.
@@ -3189,10 +3222,15 @@ enum Checkout {
 /// it as well: the pool task observes either without the holder awaiting
 /// anything, so a turn is released from synchronous code and from `Drop`.
 struct DialTurn {
-    /// Only a live predecessor of this exact link can lend its successor
-    /// a place in the rotation reserve.
-    replaces_draining: bool,
+    capacity: DialCapacity,
     outcome: oneshot::Sender<DialOutcome>,
+}
+
+#[derive(Default)]
+struct DialCapacity {
+    /// The predecessor may still be draining after a failed first dial.
+    replaces_draining: bool,
+    reserved: Option<OwnedSemaphorePermit>,
 }
 
 impl DialTurn {
@@ -3459,8 +3497,11 @@ struct PeerPool {
     /// The client's connection permits.
     permits: Arc<Semaphore>,
     rotation_budget: RotationBudget,
+    secondary: bool,
+    /// Reap unused reservations even if this pool gets no more checkouts.
+    drain_finished: Arc<tokio::sync::Notify>,
     /// Only predecessors of this generation use the shorter wave budget.
-    rotation_window: Option<(u64, Duration)>,
+    rotation_window: Option<RotationWindow>,
     /// The retirement pass can finish before an outstanding dial does.
     /// Membership can only move this lower bound forward.
     retired_before: u64,
@@ -3482,6 +3523,8 @@ impl PeerPool {
             left: Vec::new(),
             permits,
             rotation_budget,
+            secondary: false,
+            drain_finished: Arc::default(),
             rotation_window: None,
             retired_before: 0,
             choices,
@@ -3502,6 +3545,16 @@ impl PeerPool {
                 .map(|entry| entry.connection.clone())
                 .collect(),
         );
+    }
+
+    /// Removing a pooled connection also frees its directory slot. A
+    /// concurrent dial keeps its own slot and its queue of waiting callers.
+    fn take_pooled(&mut self, destination: &PeerDestination) -> Option<Arc<ClientConnection>> {
+        let connection = self.connections.remove(destination)?;
+        if matches!(self.dials.get(destination), Some(DialSlot::Idle)) {
+            self.dials.remove(destination);
+        }
+        Some(connection)
     }
 
     fn handle(&mut self, command: PoolCommand) {
@@ -3528,7 +3581,7 @@ impl PeerPool {
                 let _ = reply.send(self.connections.values().cloned().collect());
             }
             PoolCommand::Take { destination, reply } => {
-                let _ = reply.send(self.connections.remove(&destination));
+                let _ = reply.send(self.take_pooled(&destination));
             }
             PoolCommand::TakeUnpinned { pins, reply } => {
                 let stale: Vec<PeerDestination> = self
@@ -3540,7 +3593,7 @@ impl PeerPool {
                 let _ = reply.send(
                     stale
                         .into_iter()
-                        .filter_map(|destination| self.connections.remove(&destination))
+                        .filter_map(|destination| self.take_pooled(&destination))
                         .collect(),
                 );
             }
@@ -3548,8 +3601,17 @@ impl PeerPool {
                 generation,
                 drain_timeout,
             } => {
-                if !self.cancel.is_cancelled() {
-                    self.rotation_window = Some((generation, drain_timeout));
+                if !self.cancel.is_cancelled() && generation >= self.retired_before {
+                    if self
+                        .rotation_window
+                        .is_none_or(|window| generation > window.generation)
+                    {
+                        self.rotation_window = Some(RotationWindow {
+                            generation,
+                            wave_timeout: drain_timeout,
+                            protect_until: Instant::now() + self.limits.drain_timeout,
+                        });
+                    }
                     self.drain_superseded_links(generation);
                 }
             }
@@ -4052,13 +4114,18 @@ impl PeerPool {
         // This request may not be the first that looks for the successor of a
         // relay that is closing.
         let mut peer_closes = false;
-        let mut replaces_draining = false;
-        for entry in &self.draining {
+        let mut capacity = DialCapacity::default();
+        for entry in &mut self.draining {
+            if capacity.reserved.is_none()
+                && let Some((_, permit)) = entry.successor.take_if(|(link, _)| link == destination)
+            {
+                capacity.reserved = Some(permit);
+            }
             if let Some(old) = entry.connection.upgrade()
                 && old.destination == *destination
             {
                 peer_closes |= old.peer_closes_over_tcp();
-                replaces_draining |= !entry.silent && !old.has_ended();
+                capacity.replaces_draining |= !entry.silent && !old.has_ended();
             }
         }
         let (outcome, turn_ended) = oneshot::channel();
@@ -4068,10 +4135,7 @@ impl PeerPool {
             local_generation,
             begin_with: self.choices.begin_with(destination),
             peer_closes,
-            turn: DialTurn {
-                outcome,
-                replaces_draining,
-            },
+            turn: DialTurn { outcome, capacity },
         })) {
             Ok(()) => Served::TurnGranted(turn_ended),
             Err(_) => Served::TurnAbandoned,
@@ -4125,6 +4189,15 @@ impl PeerPool {
         true
     }
 
+    fn reap_drains(&mut self) {
+        self.draining.retain(|entry| {
+            entry
+                .connection
+                .upgrade()
+                .is_some_and(|connection| !connection.has_ended())
+        });
+    }
+
     /// Move `connection` into the bounded drain set, or refuse when the set
     /// is full.  A drained connection closes when its last stream lease is
     /// returned, at the drain budget, or when its generation is retired.  One
@@ -4132,10 +4205,7 @@ impl PeerPool {
     /// nothing is wrong with it, and its requests may be long.
     fn begin_drain(&mut self, connection: &Arc<ClientConnection>, silent: bool) -> bool {
         // A handle can outlive its connection.
-        self.draining.retain(|entry| {
-            let connection = entry.connection.upgrade();
-            connection.is_some_and(|connection| !connection.has_ended())
-        });
+        self.reap_drains();
         if self
             .draining
             .iter()
@@ -4158,16 +4228,31 @@ impl PeerPool {
         // A rotation has a single budget across UDP and TCP. The drain
         // task owns the permit until it has closed the predecessor. A
         // quiet pool cannot strand a permit after its last request ends.
-        let rotation = if !silent && let Some(budget) = self.rotation_budget.get() {
-            let Ok(permit) = budget.clone().try_acquire_owned() else {
+        let (rotation, successor) = if !silent && let Some(budget) = self.rotation_budget.get() {
+            // The directory is local to this pool. Only the semaphore can
+            // guarantee space against simultaneous UDP and TCP dials. Check
+            // capacity before taking a scarce rotation slot, so an ineligible
+            // secondary cannot delay the only eligible primary.
+            let reserved = if self.secondary || connection.destination.link != 0 {
+                self.limits.secondary_permit(&self.permits, true).ok()
+            } else {
+                self.permits.clone().try_acquire_owned().ok()
+            };
+            let Some(permit) = reserved else {
                 self.publish_draining();
                 return false;
             };
-            Some(permit)
+            let Ok(slot) = budget.clone().try_acquire_owned() else {
+                self.publish_draining();
+                return false;
+            };
+            (Some(slot), Some((connection.destination.clone(), permit)))
         } else {
-            None
+            (None, None)
         };
+        let finished = successor.as_ref().map(|_| self.drain_finished.clone());
         self.draining.push(DrainingConnection {
+            successor,
             connection: Arc::downgrade(connection),
             local_generation: connection.local_generation,
             silent,
@@ -4179,8 +4264,16 @@ impl PeerPool {
             u32::try_from(self.limits.max_streams_per_connection).unwrap_or(u32::MAX);
         let budget = (!silent).then(|| {
             self.rotation_window
-                .filter(|(generation, _)| connection.local_generation < *generation)
-                .map_or(self.limits.drain_timeout, |(_, timeout)| timeout)
+                .filter(|window| connection.local_generation < window.generation)
+                .map_or(self.limits.drain_timeout, |window| {
+                    let grace = window
+                        .protect_until
+                        .saturating_duration_since(Instant::now());
+                    window
+                        .wave_timeout
+                        .max(grace)
+                        .min(self.limits.drain_timeout)
+                })
         });
         let cancel = self.cancel.clone();
         let ended = connection.cancel.clone();
@@ -4202,6 +4295,9 @@ impl PeerPool {
                 let _ = connection
                     .shutdown_until(Instant::now() + Duration::from_secs(1))
                     .await;
+            }
+            if let Some(finished) = finished {
+                finished.notify_one();
             }
         });
         true
@@ -4235,7 +4331,7 @@ impl PeerPool {
             .map(|(destination, _)| destination.clone())
             .collect();
         for destination in stale {
-            if let Some(connection) = self.connections.remove(&destination) {
+            if let Some(connection) = self.take_pooled(&destination) {
                 retired.push(connection);
             }
         }
@@ -4282,9 +4378,14 @@ impl PeerPool {
 /// caller, or anyone it wakes, sends afterwards.  The task ends when the
 /// last clone of its client is dropped.
 async fn run_peer_pool(mut commands: mpsc::Receiver<PoolCommand>, mut pool: PeerPool) {
+    let finished = pool.drain_finished.clone();
     loop {
         tokio::select! {
             biased;
+            () = finished.notified(), if !pool.draining.is_empty() => {
+                pool.reap_drains();
+                pool.publish_draining();
+            }
             (destination, outcome) = pool.turn_ended() => {
                 pool.finish_turn(destination, outcome);
             }
@@ -4385,17 +4486,16 @@ impl PeerClient {
     fn pool(&self) -> &mpsc::Sender<PoolCommand> {
         self.state.commands.get_or_init(|| {
             let (commands, receiver) = mpsc::channel(POOL_COMMAND_QUEUE);
-            tokio::spawn(run_peer_pool(
-                receiver,
-                PeerPool::new(
-                    self.limits.clone(),
-                    self.cancel.clone(),
-                    self.state.draining.clone(),
-                    self.connections.clone(),
-                    self.rotation_budget.clone(),
-                    choice::Choices::new(&self.dialers, &self.limits),
-                ),
-            ));
+            let mut pool = PeerPool::new(
+                self.limits.clone(),
+                self.cancel.clone(),
+                self.state.draining.clone(),
+                self.connections.clone(),
+                self.rotation_budget.clone(),
+                choice::Choices::new(&self.dialers, &self.limits),
+            );
+            pool.secondary = self.secondary;
+            tokio::spawn(run_peer_pool(receiver, pool));
             commands
         })
     }
@@ -4438,14 +4538,16 @@ impl PeerClient {
     /// local identity generation older than `generation`, and return how many
     /// were closed.  In-flight streams on them end with a transport error.
     pub async fn retire_local_generations_before(&self, generation: u64) -> usize {
-        let mut count = self.retire_own_generations_before(generation).await;
-        if let Some(nearby) = &self.nearby {
-            count += nearby
-                .client
-                .retire_own_generations_before(generation)
-                .await;
-        }
-        count
+        let Some(nearby) = &self.nearby else {
+            return self.retire_own_generations_before(generation).await;
+        };
+        // Establish both fences without waiting for a slow primary driver
+        // to finish its join before notifying the companion pool.
+        let (primary, secondary) = tokio::join!(
+            self.retire_own_generations_before(generation),
+            nearby.client.retire_own_generations_before(generation),
+        );
+        primary + secondary
     }
 
     async fn retire_own_generations_before(&self, generation: u64) -> usize {
@@ -4591,7 +4693,7 @@ impl PeerClient {
         let checkout = with_checkout_deadline(&self.cancel, deadline, checkout)
             .await?
             .map_err(|_| PeerTransportError::Cancelled)??;
-        let (destination, previous, local_generation, begin_with, peer_closes, turn) =
+        let (destination, previous, local_generation, begin_with, peer_closes, mut turn) =
             match checkout {
                 Checkout::Reuse {
                     handle,
@@ -4633,7 +4735,7 @@ impl PeerClient {
                 local_generation,
                 deadline,
                 &order,
-                turn.replaces_draining,
+                std::mem::take(&mut turn.capacity),
             )
             .await
             .map_err(|error| match error {
@@ -4697,7 +4799,7 @@ impl PeerClient {
         local_generation: u64,
         deadline: Instant,
         order: &[usize],
-        replaces_draining: bool,
+        capacity: DialCapacity,
     ) -> Result<Arc<ClientConnection>, PeerTransportError> {
         // Connection-pool exhaustion is a typed capacity condition and must
         // be reported as one, promptly.  Waiting on the semaphore under the
@@ -4719,12 +4821,14 @@ impl PeerClient {
         // free permit immediately, otherwise wait a short bounded grace
         // that stays well inside a probe's budget, and report exhaustion as
         // typed capacity either way.
-        let connection_permit =
-            if self.secondary || (self.nearby.is_some() && destination.link != 0) {
-                self.secondary_permit(replaces_draining)?
-            } else {
-                self.connection_permit(deadline).await?
-            };
+        let connection_permit = if let Some(permit) = capacity.reserved {
+            permit
+        } else if self.secondary || (self.nearby.is_some() && destination.link != 0) {
+            self.limits
+                .secondary_permit(&self.connections, capacity.replaces_draining)?
+        } else {
+            self.connection_permit(deadline).await?
+        };
         self.dial_with(
             connection_permit,
             destination,
@@ -4733,25 +4837,6 @@ impl PeerClient {
             order,
         )
         .await
-    }
-
-    /// A replacement may spend its half of the reserve. Leave room
-    /// for other peers' first links even with simultaneous promotions.
-    fn secondary_permit(
-        &self,
-        replaces_draining: bool,
-    ) -> Result<OwnedSemaphorePermit, PeerTransportError> {
-        let mut keep = self.limits.kept_back();
-        if replaces_draining && self.limits.spread {
-            keep -= self.limits.for_successors();
-        }
-        let required = u32::try_from(keep.max(1) + 1).map_err(|_| PeerTransportError::Capacity)?;
-        let mut available = self
-            .connections
-            .clone()
-            .try_acquire_many_owned(required)
-            .map_err(|_| PeerTransportError::Capacity)?;
-        available.split(1).ok_or(PeerTransportError::Capacity)
     }
 
     async fn connection_permit(
