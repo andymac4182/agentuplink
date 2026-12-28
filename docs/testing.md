@@ -157,8 +157,14 @@ nice -n 12 cargo clippy --locked -p tunnel-relay --features sealed-client-test -
 The machine tests order idle expiry before and after the first welcome
 byte. A buffered writer checks cancellation, disconnect, timeout and
 successful flush after address delivery. The owner tests exercise both
-new and renewed ports, overlapping offers and shutdown. The socket tests
-use real loopback sockets and advance Tokio's clock between connections
+new and renewed ports, overlapping offers and shutdown. Two barrier
+tests pause the owner after selecting a timer tick or a new request.
+They publish a renewal before or after the old deadline and resume the
+owner after that deadline with another writer stalled. A timely renewal
+must keep the same listener. A late one must not revive it. A third test
+queues renewals that flush in the opposite order to their requests.
+
+The socket tests use real loopback sockets and advance Tokio's clock between connections
 to cross the production 30-second offer and 300-second idle deadlines.
 On a dual-stack host, one request opens both loopback listeners. The unused
 IPv4 listener expires while the IPv6 connection still carries requests.
