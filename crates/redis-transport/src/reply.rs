@@ -13,7 +13,7 @@ mod budget;
 const DEPTH: usize = 32;
 
 /// The least a value takes: a marker and a line end.
-const LEAST: usize = 3;
+pub(crate) const LEAST: usize = 3;
 
 /// What one answer may have, a pipeline's answers taken together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +119,28 @@ impl Scanner {
     /// The most bytes an answer may have.
     pub(crate) fn limit(&self) -> usize {
         self.limits.bytes
+    }
+
+    /// Exact lower bound on wire bytes still required to finish the current
+    /// top-level value. Never overestimates.
+    pub(crate) fn min_remaining(&self) -> usize {
+        let open_siblings = self.open[..self.depth].iter().fold(0usize, |acc, &left| {
+            acc.saturating_add((left as usize).saturating_sub(1).saturating_mul(LEAST))
+        });
+        let current = match self.state {
+            State::Marker => {
+                if self.depth > 0 {
+                    LEAST
+                } else {
+                    0
+                }
+            }
+            State::Number { digits, .. } => usize::from(digits == 0) + 2,
+            State::NumberEnd { .. } | State::TextEnd | State::BodyEnd => 1,
+            State::Text { .. } | State::BodyReturn => 2,
+            State::Body { left } => left.saturating_add(2),
+        };
+        current.saturating_add(open_siblings)
     }
 
     /// What the answer that has begun still lacks: the rest of its text, and

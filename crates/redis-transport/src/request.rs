@@ -47,6 +47,8 @@ pub(crate) struct Parcel {
     pub(crate) bytes: Vec<u8>,
     pub(crate) commands: usize,
     pub(crate) deadline: Instant,
+    /// Optional per-request wire reply byte cap (in addition to `ReplyLimits`).
+    pub(crate) reply_limit: Option<usize>,
     pub(crate) outcome: Result<(), Error>,
     /// Set in the step that hands the command to the connection.
     pub(crate) sent: Arc<Gone>,
@@ -59,6 +61,7 @@ impl Parcel {
             bytes: Vec::new(),
             commands: 0,
             deadline: Instant::now(),
+            reply_limit: None,
             outcome: Ok(()),
             sent,
             back: None,
@@ -225,8 +228,23 @@ impl Caller {
     pub(crate) fn hand_over(&mut self, deadline: Instant) -> Option<Box<Parcel>> {
         let mut parcel = self.parcel.take()?;
         parcel.deadline = deadline;
+        parcel.reply_limit = None;
         parcel.back = Some(Arc::clone(&self.home));
         self.sent.reset();
+        Some(parcel)
+    }
+
+    pub(crate) fn hand_over_with_sent(
+        &mut self,
+        deadline: Instant,
+        sent: Arc<Gone>,
+    ) -> Option<Box<Parcel>> {
+        let mut parcel = self.parcel.take()?;
+        parcel.deadline = deadline;
+        parcel.reply_limit = None;
+        parcel.back = Some(Arc::clone(&self.home));
+        self.sent = Arc::clone(&sent);
+        parcel.sent = sent;
         Some(parcel)
     }
 
@@ -237,6 +255,10 @@ impl Caller {
 
     pub(crate) fn withdraw(&self) -> bool {
         self.sent.withdraw()
+    }
+
+    pub(crate) fn was_withdrawn(&self) -> bool {
+        self.sent.is_withdrawn()
     }
 
     pub(crate) fn put_back(&mut self, mut parcel: Box<Parcel>) {
@@ -421,6 +443,37 @@ impl Request {
             .as_ref()
             .and_then(|caller| caller.parcel.as_deref())
             .map_or(0, |parcel| parcel.bytes.len())
+    }
+
+    /// Lower bound on the RESP2 reply size for this request. Never overestimates
+    /// a valid Redis reply: `GET` replies are at least 5 bytes (`$-1\r\n`),
+    /// `MGET` replies are at least 4 bytes (`*0\r\n`), and every RESP2 frame is
+    /// at least [`crate::reply::LEAST`] (3) bytes.
+    pub(crate) fn min_reply_bytes(&mut self) -> usize {
+        if self.short_get {
+            return 5;
+        }
+        self.finish();
+        let Some(parcel) = self
+            .caller
+            .as_ref()
+            .and_then(|caller| caller.parcel.as_deref())
+        else {
+            return 0;
+        };
+        let mut total = 0usize;
+        for command in Values::new(&parcel.bytes, parcel.commands) {
+            let min = match command {
+                Value::Array(mut words) => match words.next() {
+                    Some(Value::Bulk(name)) if name.eq_ignore_ascii_case(b"GET") => 5,
+                    Some(Value::Bulk(name)) if name.eq_ignore_ascii_case(b"MGET") => 4,
+                    _ => crate::reply::LEAST,
+                },
+                _ => crate::reply::LEAST,
+            };
+            total = total.saturating_add(min);
+        }
+        total
     }
 
     /// Append all finished commands from `other` into `self` for pipelining.
@@ -688,8 +741,8 @@ fn place_of<'a>(mut arguments: impl Iterator<Item = &'a [u8]>) -> Place {
     };
     match &*short {
         b"BLMOVE" | b"BLMOVEM" | b"BLMPOP" | b"BLPOP" | b"BRPOP" | b"BRPOPLPUSH" | b"BZMPOP"
-        | b"BZPOPMAX" | b"BZPOPMIN" | b"DISCARD" | b"EXEC" | b"MULTI" | b"UNWATCH" | b"WAIT"
-        | b"WAITAOF" | b"WATCH" => Place::Leased,
+        | b"BZMOVE" | b"BZPOPMAX" | b"BZPOPMIN" | b"DISCARD" | b"EXEC" | b"MULTI" | b"UNWATCH"
+        | b"WAIT" | b"WAITAOF" | b"WATCH" => Place::Leased,
         b"XREAD" | b"XREADGROUP" => {
             while let Some(option) = arguments.next() {
                 if option.eq_ignore_ascii_case(b"STREAMS") {
@@ -819,6 +872,7 @@ pub struct Reply {
     caller: Option<Caller>,
     hold: Option<crate::pipeline::Held>,
     retained: Option<crate::diagnostics::Retained>,
+    owner_retained: Option<crate::diagnostics::Retained>,
 }
 
 impl Reply {
@@ -828,6 +882,7 @@ impl Reply {
             caller: Some(caller),
             hold: None,
             retained: None,
+            owner_retained: None,
         }
     }
 
@@ -843,6 +898,7 @@ impl Reply {
             caller: Some(caller),
             hold: Some(hold),
             retained: None,
+            owner_retained: None,
         }
     }
 
@@ -854,6 +910,12 @@ impl Reply {
         let mut reply = Self::with_hold(caller, hold);
         reply.retained = Some(crate::diagnostics::Retained::new(diagnostics));
         reply
+    }
+
+    pub(crate) fn track_owner(&mut self, diagnostics: std::sync::Arc<crate::diagnostics::Inner>) {
+        if self.owner_retained.is_none() {
+            self.owner_retained = Some(crate::diagnostics::Retained::new(diagnostics));
+        }
     }
 
     /// Wire bytes of the retained answer, including RESP framing.
@@ -872,14 +934,19 @@ impl Reply {
             .map_or(&[], |parcel| parcel.bytes.as_slice())
     }
 
-    pub(crate) fn from_wire(bytes: Vec<u8>, commands: usize) -> Self {
+    pub(crate) fn from_wire_held(
+        bytes: Vec<u8>,
+        commands: usize,
+        hold: crate::pipeline::Held,
+        diagnostics: std::sync::Arc<crate::diagnostics::Inner>,
+    ) -> Self {
         let mut caller = Caller::take();
         if let Some(parcel) = caller.parcel_mut() {
             parcel.bytes = bytes;
             parcel.commands = commands;
             parcel.outcome = Ok(());
         }
-        Self::new(caller)
+        Self::with_hold_and_diagnostics(caller, hold, diagnostics)
     }
 
     #[allow(dead_code)]
@@ -916,6 +983,8 @@ impl Drop for Reply {
         if let Some(caller) = self.caller.take() {
             caller.keep();
         }
+        drop(self.owner_retained.take());
+        drop(self.retained.take());
         drop(self.hold.take());
     }
 }
@@ -1101,6 +1170,7 @@ mod tests {
             (&["get", "k"][..], Place::Shared),
             (&["EXEC"], Place::Leased),
             (&["blMoveM"], Place::Leased),
+            (&["bzMove", "src", "dst", "MIN", "0"], Place::Leased),
             (&["mulTI"], Place::Leased),
             (&["monitor"], Place::Refused),
             (&["discard"], Place::Leased),

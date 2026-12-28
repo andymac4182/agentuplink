@@ -157,6 +157,10 @@ impl Gone {
         self.decide(Dispatch::Withdrawn)
     }
 
+    pub(crate) fn is_withdrawn(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Dispatch::Withdrawn as usize
+    }
+
     /// Only a successful claim permits handing bytes to the connection.
     pub(crate) fn set(&self) -> bool {
         self.decide(Dispatch::Sent)

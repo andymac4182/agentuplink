@@ -211,7 +211,7 @@ pub fn project(
     members: &[Member],
     cancelled: &[usize],
 ) -> Result<Vec<Projected>, SnapshotError> {
-    let values = decode_mget(reply)?;
+    let values = decode_mget_slices(reply)?;
     let mut out = Vec::new();
     for member in members {
         if cancelled.contains(&member.index) {
@@ -219,8 +219,8 @@ pub fn project(
         }
         let mut row = Vec::with_capacity(member.slots.len());
         for &slot in &member.slots {
-            let value = values.get(slot).ok_or(SnapshotError::Malformed)?;
-            row.push(value.clone());
+            let value = *values.get(slot).ok_or(SnapshotError::Malformed)?;
+            row.push(value.map(<[u8]>::to_vec));
         }
         out.push(Projected {
             index: member.index,
@@ -230,7 +230,7 @@ pub fn project(
     Ok(out)
 }
 
-fn decode_mget(reply: &[u8]) -> Result<Vec<Option<Vec<u8>>>, SnapshotError> {
+fn decode_mget_slices(reply: &[u8]) -> Result<Vec<Option<&[u8]>>, SnapshotError> {
     let mut values = Values::new(reply, 1);
     let Some(Value::Array(items)) = values.next() else {
         return Err(SnapshotError::Malformed);
@@ -238,13 +238,56 @@ fn decode_mget(reply: &[u8]) -> Result<Vec<Option<Vec<u8>>>, SnapshotError> {
     if values.next().is_some() {
         return Err(SnapshotError::Malformed);
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(items.len());
     for item in items {
         match item {
-            Value::Bulk(bytes) => out.push(Some(bytes.to_vec())),
+            Value::Bulk(bytes) => out.push(Some(bytes)),
             Value::Null => out.push(None),
             _ => return Err(SnapshotError::Malformed),
         }
+    }
+    Ok(out)
+}
+
+/// Project each member after charging all of its materialized values (common
+/// fields, row keys, and duplicate slots) against that caller's `reply_budget`
+/// before allocating any per-caller buffers.
+fn project_bounded(
+    reply: &[u8],
+    members: &[Member],
+    reads: &[SnapshotRead],
+) -> Result<Vec<Result<Projected, Error>>, SnapshotError> {
+    let values = decode_mget_slices(reply)?;
+    // Validate every slot index up front so a malformed reply is consistently
+    // reported as framing failure for all members.
+    for member in members {
+        for &slot in &member.slots {
+            if slot >= values.len() {
+                return Err(SnapshotError::Malformed);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(members.len());
+    for member in members {
+        let budget = reads.get(member.index).map_or(0, |read| read.reply_budget);
+        let mut required = 0usize;
+        for &slot in &member.slots {
+            if let Some(bytes) = values[slot] {
+                required = required.saturating_add(bytes.len());
+            }
+        }
+        if required > budget {
+            out.push(Err(Error::unanswered(Kind::TooLarge)));
+            continue;
+        }
+        let mut row = Vec::with_capacity(member.slots.len());
+        for &slot in &member.slots {
+            row.push(values[slot].map(<[u8]>::to_vec));
+        }
+        out.push(Ok(Projected {
+            index: member.index,
+            values: row,
+        }));
     }
     Ok(out)
 }
@@ -287,7 +330,7 @@ pub async fn execute_snapshot(
 ) -> Vec<Result<Projected, Error>> {
     let planned = plan(reads, limits);
     let mut out = Vec::new();
-    execute_plan(shared, reads, &planned, deadline, &mut out).await;
+    execute_plan(shared, reads, &planned, limits, deadline, &mut out).await;
     out
 }
 
@@ -295,6 +338,7 @@ async fn execute_plan(
     shared: &Shared,
     reads: &[SnapshotRead],
     planned: &Plan,
+    limits: SnapshotLimits,
     deadline: Instant,
     out: &mut Vec<Result<Projected, Error>>,
 ) {
@@ -308,21 +352,30 @@ async fn execute_plan(
             }
             Plan::Shared { keys, members, .. } => {
                 let request = Request::new("MGET").args(keys.iter().map(Vec::as_slice));
-                match shared.run(request, deadline).await {
-                    Ok(reply) => match project(reply.wire_bytes(), members, &[]) {
-                        Ok(rows) => {
-                            for row in rows {
-                                out.push(Ok(row));
-                            }
-                        }
-                        Err(SnapshotError::Malformed) => {
-                            let error = Error::unanswered(Kind::Protocol(Violation::Framing));
+                match shared
+                    .run_bounded(request, deadline, limits.max_reply)
+                    .await
+                {
+                    Ok(reply) => {
+                        if reply.wire_bytes().len() > limits.max_reply {
+                            let error = Error::unanswered(Kind::TooLarge);
                             for _ in members {
                                 out.push(Err(error.clone()));
                             }
+                        } else {
+                            match project_bounded(reply.wire_bytes(), members, reads) {
+                                Ok(rows) => out.extend(rows),
+                                Err(SnapshotError::Malformed) => {
+                                    let error =
+                                        Error::unanswered(Kind::Protocol(Violation::Framing));
+                                    for _ in members {
+                                        out.push(Err(error.clone()));
+                                    }
+                                }
+                                Err(SnapshotError::Cancelled) => {}
+                            }
                         }
-                        Err(SnapshotError::Cancelled) => {}
-                    },
+                    }
                     Err(error) => {
                         for _ in members {
                             out.push(Err(error.clone()));
@@ -351,10 +404,10 @@ async fn execute_plan(
                                 index,
                                 slots: (0..total).collect(),
                             };
-                            match project(reply.wire_bytes(), &[member], &[]) {
+                            match project_bounded(reply.wire_bytes(), &[member], reads) {
                                 Ok(mut rows) => {
                                     if let Some(row) = rows.pop() {
-                                        out.push(Ok(row));
+                                        out.push(row);
                                     }
                                 }
                                 Err(SnapshotError::Malformed) => {

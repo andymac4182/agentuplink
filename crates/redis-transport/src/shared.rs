@@ -46,11 +46,11 @@ use crate::{
     diagnostics::{Diagnostics, Inner},
     error::{Error, Kind, Sent, Stage, Violation, broken},
     line::unasked,
-    pipeline::RetainedBudget,
+    pipeline::{Held, RetainedBudget},
     reply::{ReplyLimits, Scan, Scanner, Value, Values},
     request::{Caller, Parcel, Place, Reply, Request, short_get_key},
     script::Script,
-    words::{Left, Taken},
+    words::{Gone, Left, Taken},
 };
 
 /// How a [`Shared`] connection groups and bounds its work.
@@ -188,6 +188,152 @@ impl Shared {
     /// future competes for the same claim. Once the driver wins, even before
     /// the first socket write, it must consume every reply in order.
     pub async fn run(&self, request: Request, deadline: Instant) -> Result<Reply, Error> {
+        self.run_inner(request, deadline, None, None).await
+    }
+
+    pub(crate) async fn run_bounded(
+        &self,
+        request: Request,
+        deadline: Instant,
+        max_reply_bytes: usize,
+    ) -> Result<Reply, Error> {
+        self.run_inner(request, deadline, Some(max_reply_bytes), None)
+            .await
+    }
+
+    pub(crate) async fn run_with_hold(
+        &self,
+        request: Request,
+        deadline: Instant,
+        hold: Held,
+    ) -> Result<Reply, Error> {
+        self.run_inner(request, deadline, None, Some(hold)).await
+    }
+
+    pub(crate) fn try_reserve_retained(&self) -> Option<Held> {
+        self.room.retained.try_reserve()
+    }
+
+    /// Execute a merged read batch whose callers already hold their own
+    /// retained-reply reservations. `dispatch` lets the caller atomically
+    /// withdraw the merged request if it has not yet been claimed for the wire.
+    /// On partial failure, returns both the error and any already-read bytes so
+    /// completed prefix replies can be preserved per caller.
+    pub(crate) async fn run_merged(
+        &self,
+        request: Request,
+        deadline: Instant,
+        dispatch: Arc<Gone>,
+    ) -> Result<Vec<u8>, (Error, Vec<u8>)> {
+        let admitted_at = Instant::now();
+        if request.place() != Place::Shared {
+            return Err((
+                Error::unsent(
+                    Kind::Refused("the command needs a connection of its own"),
+                    Stage::Check,
+                ),
+                Vec::new(),
+            ));
+        }
+        if dispatch.is_withdrawn() {
+            return Err((Error::unsent(Kind::Closed, Stage::Queue), Vec::new()));
+        }
+        let gone = |sent| Error::new(self.room.queue_failure(), Stage::Queue, sent);
+        let mut caller = request
+            .close()
+            .ok_or_else(|| (gone(Sent::No), Vec::new()))?;
+        let parcel = caller
+            .hand_over_with_sent(deadline, dispatch)
+            .ok_or_else(|| (gone(Sent::No), Vec::new()))?;
+        let commands = parcel.commands;
+        if !self.room.taken.fits(commands, parcel.bytes.len()) {
+            let error = Error::unsent(Kind::TooLarge, Stage::Check);
+            self.room.diagnostics.note_admission_error(&error);
+            self.room
+                .diagnostics
+                .admission_wait(admitted_at.elapsed().as_nanos() as u64);
+            caller.put_back(parcel);
+            caller.keep();
+            return Err((error, Vec::new()));
+        }
+        if let Err(error) = self
+            .room
+            .enter(commands, parcel.bytes.len(), deadline)
+            .await
+        {
+            self.room.diagnostics.note_admission_error(&error);
+            self.room
+                .diagnostics
+                .admission_wait(admitted_at.elapsed().as_nanos() as u64);
+            caller.put_back(parcel);
+            caller.keep();
+            return Err((error, Vec::new()));
+        }
+        self.room.diagnostics.admitted();
+        self.room
+            .diagnostics
+            .admission_wait(admitted_at.elapsed().as_nanos() as u64);
+        if let Err(refused) = self.publish(Mail::Command(parcel)) {
+            if let Mail::Command(parcel) = refused {
+                self.room.leave(Taken::share(commands, parcel.bytes.len()));
+                caller.put_back(parcel);
+                caller.keep();
+            }
+            self.room.diagnostics.finished_active();
+            let error = gone(Sent::No);
+            self.room.diagnostics.note_admission_error(&error);
+            return Err((error, Vec::new()));
+        }
+        let redis_at = Instant::now();
+        let mut waits = Waits {
+            shared: self,
+            caller: Some(caller),
+            admitted: true,
+        };
+        let came_back = match &mut waits.caller {
+            Some(caller) => caller.come_back().await.is_some(),
+            None => false,
+        };
+        let mut caller = waits
+            .caller
+            .take()
+            .ok_or_else(|| (gone(Sent::No), Vec::new()))?;
+        waits.admitted = false;
+        self.room.diagnostics.finished_active();
+        self.room
+            .diagnostics
+            .redis_wait(redis_at.elapsed().as_nanos() as u64);
+        let Some(parcel) = caller.parcel_mut().filter(|_| came_back) else {
+            let error = if caller.had_left() {
+                Error::unanswered(Kind::Closed)
+            } else {
+                gone(Sent::No)
+            };
+            self.room.diagnostics.note_result(&Err(error.clone()));
+            return Err((error, Vec::new()));
+        };
+        if let Err(error) = std::mem::replace(&mut parcel.outcome, Ok(())) {
+            let partial = if error.completed() > 0 {
+                std::mem::take(&mut parcel.bytes)
+            } else {
+                Vec::new()
+            };
+            caller.keep();
+            self.room.diagnostics.note_result(&Err(error.clone()));
+            return Err((error, partial));
+        }
+        let wire = std::mem::take(&mut parcel.bytes);
+        caller.keep();
+        Ok(wire)
+    }
+
+    async fn run_inner(
+        &self,
+        request: Request,
+        deadline: Instant,
+        reply_limit: Option<usize>,
+        pre_reserved: Option<Held>,
+    ) -> Result<Reply, Error> {
         let admitted_at = Instant::now();
         if request.place() != Place::Shared {
             return Err(Error::unsent(
@@ -197,7 +343,8 @@ impl Shared {
         }
         let gone = |sent| Error::new(self.room.queue_failure(), Stage::Queue, sent);
         let mut caller = request.close().ok_or_else(|| gone(Sent::No))?;
-        let parcel = caller.hand_over(deadline).ok_or_else(|| gone(Sent::No))?;
+        let mut parcel = caller.hand_over(deadline).ok_or_else(|| gone(Sent::No))?;
+        parcel.reply_limit = reply_limit;
         let commands = parcel.commands;
         if !self.room.taken.fits(commands, parcel.bytes.len()) {
             let error = Error::unsent(Kind::TooLarge, Stage::Check);
@@ -209,22 +356,25 @@ impl Shared {
             caller.keep();
             return Err(error);
         }
-        let hold = match self.room.retained.reserve(deadline).await {
-            Ok(hold) => hold,
-            Err(error) => {
-                let error = if matches!(error.kind(), Kind::Closed) {
-                    gone(Sent::No)
-                } else {
-                    error
-                };
-                self.room.diagnostics.note_admission_error(&error);
-                self.room
-                    .diagnostics
-                    .admission_wait(admitted_at.elapsed().as_nanos() as u64);
-                caller.put_back(parcel);
-                caller.keep();
-                return Err(error);
-            }
+        let hold = match pre_reserved {
+            Some(hold) => hold,
+            None => match self.room.retained.reserve(deadline).await {
+                Ok(hold) => hold,
+                Err(error) => {
+                    let error = if matches!(error.kind(), Kind::Closed) {
+                        gone(Sent::No)
+                    } else {
+                        error
+                    };
+                    self.room.diagnostics.note_admission_error(&error);
+                    self.room
+                        .diagnostics
+                        .admission_wait(admitted_at.elapsed().as_nanos() as u64);
+                    caller.put_back(parcel);
+                    caller.keep();
+                    return Err(error);
+                }
+            },
         };
         if let Err(error) = self
             .room
@@ -407,7 +557,7 @@ impl Drop for Waits<'_> {
         let Some(caller) = self.caller.take() else {
             return;
         };
-        let waited = caller.withdraw();
+        let waited = caller.withdraw() || caller.was_withdrawn();
         // Close the return channel before asking the driver to sweep.
         drop(caller);
         if waited && self.shared.room.left.tell() {
@@ -657,6 +807,8 @@ struct Owed {
     parcel: Option<Box<Parcel>>,
     /// Commands whose answers are still to come.
     left: usize,
+    /// Optional per-request wire reply byte limit.
+    reply_limit: Option<usize>,
     /// For the last request of a batch: when that began to leave.
     ends_batch: Option<Instant>,
 }
@@ -987,9 +1139,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 self.out.extend_from_slice(&parcel.bytes);
             }
             parcel.bytes.clear();
+            let reply_limit = parcel.reply_limit;
             self.owed.push_back(Owed {
                 left: parcel.commands,
                 parcel: Some(parcel),
+                reply_limit,
                 ends_batch: None,
             });
             if let Some(width) = get_width {
@@ -1061,9 +1215,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 self.out.extend_from_slice(&parcel.bytes);
             }
             parcel.bytes.clear();
+            let reply_limit = parcel.reply_limit;
             self.owed.push_back(Owed {
                 left: parcel.commands,
                 parcel: Some(parcel),
+                reply_limit,
                 ends_batch: None,
             });
         }
@@ -1126,7 +1282,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
 
     /// One look at the stream: how many bytes came, and how many could have.
     fn read_once(&mut self, context: &mut Context<'_>) -> Poll<Result<(usize, usize), Kind>> {
-        if let Some(parcel) = self.owed.front_mut().and_then(|owed| owed.parcel.as_mut()) {
+        if let Some(owed) = self.owed.front_mut()
+            && owed.reply_limit.is_none()
+            && let Some(parcel) = owed.parcel.as_mut()
+        {
             // A long rest of an answer goes straight to where it belongs, and
             // so does any if that has much room.  What comes after it is
             // handed on from there.
@@ -1196,15 +1355,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             let (part, after) = rest.split_at(here);
             rest = after;
             if let Some(parcel) = &mut owed.parcel {
-                // In one step what it will most likely need, or its next
-                // pieces would each make it grow.
-                let likely = if whole {
-                    part.len().saturating_mul(owed.left - 1)
+                if let Some(limit) = owed.reply_limit {
+                    let next_len = parcel.bytes.len().saturating_add(part.len());
+                    let min_total = if whole {
+                        next_len
+                    } else {
+                        next_len.saturating_add(self.scanner.min_remaining())
+                    };
+                    if next_len > limit || min_total > limit {
+                        parcel.bytes.clear();
+                        if let Some(parcel) = owed.parcel.take() {
+                            parcel.go_back(Err(Error::unanswered(Kind::TooLarge)));
+                        }
+                    } else {
+                        let likely = if whole {
+                            part.len().saturating_mul(owed.left - 1)
+                        } else {
+                            self.scanner.likely_left()
+                        };
+                        let want = (part.len() + likely.min(AHEAD)).min(limit - parcel.bytes.len());
+                        make_room(&mut parcel.bytes, want);
+                        parcel.bytes.extend_from_slice(part);
+                    }
                 } else {
-                    self.scanner.likely_left()
-                };
-                make_room(&mut parcel.bytes, part.len() + likely.min(AHEAD));
-                parcel.bytes.extend_from_slice(part);
+                    // In one step what it will most likely need, or its next
+                    // pieces would each make it grow.
+                    let likely = if whole {
+                        part.len().saturating_mul(owed.left - 1)
+                    } else {
+                        self.scanner.likely_left()
+                    };
+                    make_room(&mut parcel.bytes, part.len() + likely.min(AHEAD));
+                    parcel.bytes.extend_from_slice(part);
+                }
             }
             if !whole {
                 break;

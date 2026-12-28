@@ -540,17 +540,28 @@ impl RetainedBudget {
         self.inner.close();
     }
 
-    pub(crate) async fn reserve(&self, deadline: Instant) -> Result<Held, Error> {
-        self.wait_open(deadline).await?;
-        self.inner.reserve_reply(deadline).await
+    pub(crate) fn try_reserve(&self) -> Option<Held> {
+        if self.inner.closed.load(Ordering::Acquire) || !self.inner.retained_open() {
+            return None;
+        }
+        match self.inner.try_retain() {
+            Ok(true) => Some(Held {
+                owner: Arc::clone(&self.inner),
+                bytes: 0,
+            }),
+            _ => None,
+        }
     }
 
-    pub(crate) async fn wait_open(&self, deadline: Instant) -> Result<(), Error> {
+    pub(crate) async fn reserve(&self, deadline: Instant) -> Result<Held, Error> {
+        if Instant::now() >= deadline {
+            return Err(Error::unsent(Kind::TimedOut, Stage::Queue));
+        }
+        if let Some(hold) = self.try_reserve() {
+            return Ok(hold);
+        }
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(Error::unsent(Kind::Closed, Stage::Queue));
-        }
-        if self.inner.retained_open() {
-            return Ok(());
         }
         timeout_at(deadline, async {
             loop {
@@ -558,8 +569,11 @@ impl RetainedBudget {
                 if self.inner.closed.load(Ordering::Acquire) {
                     return Err(Error::unsent(Kind::Closed, Stage::Queue));
                 }
-                if self.inner.retained_open() {
-                    return Ok(());
+                if self.inner.retained_open() && self.inner.try_retain()? {
+                    return Ok(Held {
+                        owner: Arc::clone(&self.inner),
+                        bytes: 0,
+                    });
                 }
                 freed.await;
             }
