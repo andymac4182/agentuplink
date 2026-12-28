@@ -1,5 +1,6 @@
 // Observe only the isolated page's own traffic. No probes, retries or browser
 // dependencies. Keep the machine, environment and device identities private.
+import { heldFailure } from "./trial-gate.mjs";
 import { openTrace } from "./trial-trace.mjs";
 
 export const deviceName = /^[0-9a-f]{16}--home\.t3-connect\.test$/u;
@@ -49,16 +50,25 @@ export function watchOpen() {
   let controls;
   let row;
   const endpointError = "Relay could not reach the environment endpoint";
+  const rendered = (node) => node?.checkVisibility({ visibilityProperty: true, opacityProperty: true });
   const visible = (root, text) => Array.from(root.querySelectorAll("*")).some((node) =>
-    node.textContent?.trim() === text && node.checkVisibility({ visibilityProperty: true, opacityProperty: true })
+    node.textContent?.trim() === text && rendered(node)
     && (node.innerText ?? node.textContent).trim() === text);
   const connecting = () => visible(controls, "Connecting…") || visible(row, "Connecting to example/app");
-  const read = (value, local, added) => {
+  // A visible wrapper's innerText can include a transparent child. Check
+  // the element carrying the message, including errors beside the controls.
+  const showsError = (node) => node.textContent?.includes(endpointError)
+    && !Array.from(node.children ?? []).some((child) => child.textContent?.includes(endpointError))
+    && rendered(node) && (node.innerText ?? node.textContent).includes(endpointError);
+  const visibleError = (root) => showsError(root) || Array.from(root.querySelectorAll?.("*") ?? []).some(showsError);
+  const noteError = () => {
+    clicks.flashedAt ??= now();
+    clicks.firstUi ??= "endpoint_error";
+  };
+  const read = (value, local, added, source) => {
     const text = value.trim();
-    if (text.includes(endpointError)) {
-      clicks.flashedAt ??= now();
-      clicks.firstUi ??= "endpoint_error";
-    }
+    if (text.includes(endpointError) && source && row.contains(source)
+        && (source.nodeType === 3 ? rendered(source.parentElement) : visibleError(source))) noteError();
     // A removed label alone cannot prove the user reached Connected.
     if (local && text === "Connected") {
       if (!added) {
@@ -84,16 +94,19 @@ export function watchOpen() {
       if (!row.contains(record.target)) continue;
       const local = controls.contains(record.target);
       if (record.type === "characterData") {
-        read(record.oldValue ?? "", local, false);
-        read(after.get(record), local, true);
+        read(record.oldValue ?? "", local, false, record.target);
+        read(after.get(record), local, true, record.target);
       } else if (record.type === "childList") {
         for (const node of record.removedNodes) read(node.textContent ?? "", local, false);
-        for (const node of record.addedNodes) read(before.get(node) ?? node.textContent ?? "", local, true);
+        for (const node of record.addedNodes) read(before.get(node) ?? node.textContent ?? "", local, true, node);
+      } else if (record.type === "attributes" && visibleError(record.target)) {
+        noteError();
       }
     }
-    // Old text and removed nodes can expose a transient error, but only
-    // the currently visible selected controls can establish Connecting.
-    if (controls?.isConnected && row.contains(controls) && connecting()) {
+    // Also sample on capture, even if no text mutation was delivered.
+    if (!controls?.isConnected || !row.contains(controls)) return;
+    if (visibleError(row)) noteError();
+    if (connecting()) {
       if (clicks.connectedAt !== undefined) clicks.staleUi = true;
       clicks.connectingAt ??= now();
     }
@@ -124,12 +137,12 @@ export function watchOpen() {
     const item = controls.parentElement;
     const peers = item?.querySelectorAll('button[aria-label^="Actions for "],button[title^="Actions for "]');
     row = peers?.length === 1 && peers[0] === actions ? item : controls;
-    if (visible(controls, "Connected") || connecting() || row.innerText?.includes(endpointError)) {
+    if (visible(controls, "Connected") || connecting() || visibleError(row)) {
       clicks.staleUi = true;
     }
     observer.observe(row, {
       subtree: true, childList: true, characterData: true, characterDataOldValue: true,
-      attributes: true, attributeFilter: ["class", "style", "hidden"],
+      attributes: true,
     });
   };
   const snapshot = () => {
@@ -182,10 +195,23 @@ const elapsed = (from, to) => Number.isFinite(from) && Number.isFinite(to) ? Mat
 const chronological = (a, b) => a.at - b.at || a.order - b.order;
 const byRequestTime = (a, b) => a.sent - b.sent;
 
+// Browser timings can become available only at completion. Refresh the
+// request's own start and tighten its header bound without sampling logs.
+function refreshTiming(request, attempt) {
+  const timing = request.timing();
+  const { startTime, responseStart } = timing;
+  if (startTime > 0) {
+    attempt.sent = startTime;
+    if (Number.isFinite(attempt.headersAt) && responseStart >= 0) {
+      attempt.headersAt = Math.min(attempt.headersAt, startTime + responseStart);
+    }
+  }
+  return timing;
+}
+
 // responseEnd is relative to startTime. If Chromium can't supply it, use
 // the time we finished reading the body. Headers alone are insufficient.
-function responseTime(request, observed) {
-  const { startTime, responseEnd } = request.timing();
+function responseTime({ startTime, responseEnd }, observed) {
   return startTime > 0 && responseEnd >= 0 ? startTime + responseEnd : observed;
 }
 
@@ -199,7 +225,9 @@ async function readAttempt(request, relay, attempt, clock, headers) {
   }
   const status = response.status();
   const body = await response.json().catch(() => null);
-  attempt.answered = responseTime(request, clock());
+  attempt.answered = responseTime(refreshTiming(request, attempt), clock());
+  // Even the body can finish before Playwright delivers either callback.
+  attempt.headersAt = Math.min(attempt.headersAt, attempt.answered);
   if (!body) {
     attempt.result = { status, code: "unreadable_response" };
   } else if (status === 200) {
@@ -222,15 +250,14 @@ export function completedHttp(result) {
 
 async function readHttp(request, attempt, clock) {
   const response = await request.response();
-  const { startTime } = request.timing();
-  if (startTime > 0) attempt.sent = startTime;
+  refreshTiming(request, attempt);
   if (!response) {
     attempt.result = { status: 0, code: "no_response" };
     return;
   }
   const status = response.status();
   const failed = await response.finished().catch(() => true) || request.failure?.();
-  attempt.answered = responseTime(request, clock());
+  attempt.answered = responseTime(refreshTiming(request, attempt), clock());
   attempt.result = failed ? { status, code: "body_failed" } : { status };
 }
 
@@ -385,15 +412,10 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
   // before any await or body decoding. Later notifications cannot upgrade it.
   function headers(request, attempt, response) {
     if (stopped) return;
-    const { startTime, responseStart } = request.timing();
-    if (startTime > 0) attempt.sent = startTime;
-    const observed = clock();
-    const at = startTime > 0 && responseStart >= 0 ? Math.min(observed, startTime + responseStart) : observed;
-    if (attempt.headersAt !== undefined) {
-      if (attempt.headersAt !== null) attempt.headersAt = Math.min(attempt.headersAt, at);
-      return;
-    }
-    attempt.headersAt = response ? at : null;
+    const first = attempt.headersAt === undefined;
+    if (first) attempt.headersAt = response ? clock() : null;
+    refreshTiming(request, attempt);
+    if (!first) return;
     if (response && attempt.trace?.routed) {
       const proof = counters(attempt.trace);
       attempt.atReply = Boolean(proof.matched && proof.valid && proof.ordered && !proof.partial && !proof.unreadable);
@@ -477,8 +499,7 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       && started <= gate.blocked && first && linked <= first.sent && trafficAfterRelease && (
       gate.cause === "offline_probe" && after.length === 1 && first.sent <= gate.armed && gate.blocked <= gate.armed
         && gate.armed <= gate.released && gate.released <= first.headersAt && gate.released <= first.answered
-      || gate.cause === "typed_502" && first.result?.typedTunnelDown && gate.blocked <= first.answered
-        && first.sent <= first.answered && first.answered <= gate.released
+      || gate.cause === "typed_502" && first.result?.typedTunnelDown && heldFailure(gate.blocked, first, gate.released)
     ));
     return {
       selection, overflow, openedMs: ms(opened), linkedMs: ms(linked),
@@ -579,7 +600,7 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
   async function decodeMetadata(response, request, url, start, linked, sequence) {
     const body = await response.json().catch(() => null);
     if (stopped) return;
-    const at = responseTime(request, clock());
+    const at = responseTime(request.timing(), clock());
     const rows = linked ? body?.environments : start ? [body] : body?.machines;
     if (!Array.isArray(rows) || rows.length > maxRecords) {
       overflow = true;
@@ -682,7 +703,7 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       clicks = await watcher.evaluate((state) => state.clicks());
       const latest = snapshot();
       verify(latest);
-      return connector.afterFailure(clicks.started, attempts[0].sent, attempts[0].answered);
+      return connector.afterFailure(clicks.started, attempts[0]);
     },
     async stop() {
       // Disarm release immediately. Keep listening through the final UI

@@ -1,3 +1,10 @@
+// Check the same request at release and in the final report. The body
+// identifies the failure, but the relay already decided it by the headers.
+export function heldFailure(blocked, { sent, headersAt, answered }, released) {
+  return Number.isFinite(headersAt) && blocked <= headersAt && sent <= headersAt
+    && headersAt <= answered && answered <= released;
+}
+
 // The selected POST must still be in flight, with a real connector
 // stream blocked, when its own ordered health wait reaches the log.
 export function connectorGate({ waitForReady, counters, clock = () => performance.timeOrigin + performance.now() }) {
@@ -89,11 +96,11 @@ export function connectorGate({ waitForReady, counters, clock = () => performanc
     },
     // The observer validates the fresh, typed control immediately before
     // calling this. A stream that arrived after the failure cannot explain it.
-    afterFailure(start, sent, answered) {
+    afterFailure(start, attempt) {
       const entry = blocked();
       const at = clock();
       if (waitForReady || release || closed || !entry
-          || !(start <= entry.at && entry.at <= answered && sent <= answered && answered <= at)) return false;
+          || !(start <= entry.at && heldFailure(entry.at, attempt, at))) return false;
       return allow(entry, "typed_502", at);
     },
     evidence() {

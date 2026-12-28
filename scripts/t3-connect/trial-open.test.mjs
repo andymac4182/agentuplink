@@ -28,14 +28,20 @@ const machineChanges = "/v1/machines/changes";
 const resetFeed = (cursor) => ({ machines: [], cursor, reset: true });
 const snapshot = (cursor, machines = [running]) => ({ cursor, machines });
 
-function openingRow(initial = "Open") {
+function openingRow(initial = "Open", hiddenMessage = "") {
   let at = 100;
   let emit;
   let listener;
   let observing = false;
   const label = { textContent: initial, checkVisibility: () => true };
+  const message = { textContent: hiddenMessage, checkVisibility: () => false };
   const row = { isConnected: true, contains: (element) => element === row || element.row === row, querySelectorAll: () => [label] };
-  const item = { contains: (element) => row.contains(element) || element.row === item, querySelectorAll: () => [actions] };
+  const item = {
+    contains: (element) => element === item || row.contains(element) || element.row === item,
+    querySelectorAll: (selector) => selector === "*" ? [label, message] : [actions],
+  };
+  label.row = row;
+  message.row = item;
   row.parentElement = item;
   const button = (label, parentElement) => ({
     textContent: label, row: parentElement, parentElement, getAttribute: () => null,
@@ -57,7 +63,7 @@ function openingRow(initial = "Open") {
       constructor(callback) { emit = callback; }
       observe(target, options) {
         assert.equal(target, item);
-        observing = options.characterDataOldValue && options.childList && options.subtree;
+        observing = options.characterDataOldValue && options.childList && options.subtree && options.attributes;
       }
       takeRecords() { return []; }
       disconnect() { observing = false; }
@@ -77,6 +83,11 @@ function openingRow(initial = "Open") {
     replaceControls() { actions.parentElement = {}; },
     hide() { label.checkVisibility = () => false; },
     reveal() { label.checkVisibility = () => true; },
+    toggleMessage(time, visible, attributeName = "hidden") {
+      at = time;
+      message.checkVisibility = () => visible;
+      if (attributeName) emit([{ type: "attributes", target: message, attributeName }]);
+    },
     remove(time, textContent) {
       at = time;
       label.textContent = "";
@@ -85,16 +96,18 @@ function openingRow(initial = "Open") {
     current() { return state.clicks(); },
     replaceText(time, ...values) {
       at = time;
-      const target = { row, textContent: values.pop() };
+      const target = { nodeType: 3, row, parentElement: label, textContent: values.pop() };
       label.textContent = target.textContent;
       emit(values.map((oldValue) => ({ type: "characterData", oldValue, target })));
     },
     show(time, textContent, area = "controls", oldValue) {
       at = time;
-      if (area === "controls") label.textContent = textContent;
-      const target = { row: area === "controls" ? row : area === "item" ? item : {}, textContent };
+      const node = area === "controls" ? label : area === "item" ? message : { row: {} };
+      node.textContent = textContent;
+      if (node === message) message.checkVisibility = () => true;
+      const target = { nodeType: 3, row: node.row, parentElement: node, textContent };
       emit([oldValue === undefined
-        ? { type: "childList", target, addedNodes: [{ textContent }], removedNodes: [] }
+        ? { type: "childList", target: node.row, addedNodes: [node], removedNodes: [] }
         : { type: "characterData", oldValue, target }]);
     },
     stop() {
@@ -106,6 +119,36 @@ function openingRow(initial = "Open") {
 }
 
 const flash = "Relay could not reach the environment endpoint.";
+for (const attribute of ["hidden", "class", "style", null]) {
+  test("the selected error revealed by " + (attribute ?? "final capture") + " counts once", bounded, () => {
+    const row = openingRow("Open", flash);
+    row.show(132, "Connecting…");
+    row.toggleMessage(158, true, attribute);
+    if (attribute) {
+      row.toggleMessage(165, false, attribute);
+      row.show(210, "Connected");
+    }
+    const ui = row.stop();
+    assert.deepEqual([ui.firstUi, ui.flashedAt, Boolean(ui.staleUi)], ["endpoint_error", 158, false]);
+  });
+}
+
+for (const change of ["added", "removed", "replaced"]) {
+  test("a hidden error that is " + change + " cannot establish the symptom", bounded, async () => {
+    const row = openingRow();
+    row.show(132, "Connecting…");
+    row.hide();
+    if (change === "added") row.show(158, flash);
+    if (change === "removed") row.remove(158, flash);
+    if (change === "replaced") row.show(158, "", "controls", flash);
+    row.reveal();
+    row.show(210, "Connected");
+    const { trial } = await negativeControl({ ui: row.stop() });
+    const report = await trial.stop();
+    assert.deepEqual([report.flashed, report.symptomObserved, report.firstUi], [false, false, "connected"]);
+  });
+}
+
 test("the real click handler ignores untrusted and other-row events and catches a same-frame error", bounded, () => {
   const row = openingRow();
   row.show(150, "Connecting…");
@@ -184,11 +227,12 @@ async function fixture({
   }
   function connect(at, reply, environment = running.environmentId, startTime = at, responseEnd, responseStart) {
     time = at;
+    const timing = { startTime, responseEnd, responseStart };
     const request = {
       method: () => "POST",
       headers: () => ({ traceparent: "private-original", "content-type": "application/json" }),
       url: () => relay.origin + "/v1/environments/" + encodeURIComponent(environment) + "/connect?private-query",
-      timing: () => ({ startTime, responseEnd, responseStart }),
+      timing: () => ({ ...timing }),
       response: async () => reply,
     };
     const tag = () => {
@@ -202,7 +246,7 @@ async function fixture({
       } });
     };
     return {
-      tag,
+      tag, timing,
       publish: () => page.emit("request", request),
       headers(when, status = 200) {
         time = when;
@@ -219,15 +263,15 @@ async function fixture({
     if (!routeFirst) event.tag();
     return event;
   }
-  function status(at, environment = running.environmentId, { code = 200, start = at } = {}) {
+  function status(at, environment = running.environmentId, { code = 200, start = at, atFinish = false } = {}) {
     time = at;
     let sent = start === at ? at : -1;
     page.emit("request", {
       method: () => "POST", timing: () => ({ startTime: sent, responseEnd: 1 }),
       url: () => relay.origin + "/v1/environments/" + encodeURIComponent(environment) + "/status",
       response: async () => {
-        sent = start;
-        return { status: () => code, finished: async () => null };
+        if (!atFinish) sent = start;
+        return { status: () => code, finished: async () => { sent = start; return null; } };
       },
     });
   }
@@ -790,6 +834,47 @@ async function negativeControl({ ui, marks, body = down, blockedAt = 136 } = {})
   const first = await trial.first();
   trial.at(160);
   return { trial, block, first };
+}
+
+for (const start of [156, 161]) {
+  test("status timing at completion puts the request at " + (start - 100) + " ms", bounded, async () => {
+    const { trial } = await negativeControl({ ui: { flashedAt: 158, firstUi: "endpoint_error" } });
+    assert.equal(await trial.release(), true);
+    trial.status(173, running.environmentId, { start, atFinish: true });
+    const report = await trial.stop();
+    assert.equal(report.statusMs, start - 100);
+    assert.equal(report.interveningAttempts, start < 158 ? 1 : 0);
+    assert.equal(report.symptomObserved, start > 158);
+    assert.equal(report.connector.ordered, start >= 160);
+  });
+}
+
+for (const [delivery, blockedAt] of [["page", 142], ["page", 148], ["completion", 148]]) {
+  test("earliest 502 headers via " + delivery + " with a stream blocked at " + (blockedAt - 100) + " ms", bounded, async () => {
+    const trial = await fixture({ hold: "negative" });
+    trial.select();
+    const body = Promise.withResolvers();
+    const post = trial.post(140, answer(502, body.promise), running.environmentId, 140, 10);
+    if (delivery === "page") post.headers(142, 502);
+    const block = trial.block(blockedAt);
+    trial.at(149);
+    await drain();
+    if (delivery === "completion") post.timing.responseStart = 2;
+    trial.at(150);
+    body.resolve(down);
+    const first = await trial.first();
+    trial.at(160);
+    const released = await trial.release();
+    trial.post(170, answer(200, success), running.environmentId, 170, 5).headers(172);
+    trial.http(180);
+    trial.ticket(183);
+    trial.socket(190).emit("framereceived");
+    const report = await trial.stop();
+    const expected = blockedAt <= 142;
+    assert.deepEqual([first.headersMs, report.headersMs, report.responseMs], [42, 42, 50]);
+    assert.deepEqual([released, await block.waiting, report.connector.ordered, report.recovered],
+      [expected, expected, expected, expected]);
+  });
 }
 
 for (const flashed of [true, false]) {
