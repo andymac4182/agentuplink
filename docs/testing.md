@@ -117,7 +117,9 @@ member and sticky placement before closing M7-C269.
 ### Joined relay checks
 
 Run the focused tests first, including the active forwarded read beside
-an idle exit, changed peer counts, a queued release at and below 110% of
+an idle exit (request FIN acknowledged before release, then an exact 200
+response on that stream, no retry and all admission permits recovered),
+changed peer counts, a queued release at and below 110% of
 the live average, failures and recoveries between ticks with zero and one
 tolerated peer, the 29/30-second settling boundary, stale health headers,
 a withdrawal before a queued release, real HTTP/3 observation, late owner

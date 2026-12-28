@@ -280,7 +280,7 @@ impl ProxyIngress {
     }
 
     /// Admit the next OPEN, a read without an offer, and make one with it.
-    async fn offer(&mut self, name: &str) {
+    async fn offer(&mut self, name: &str) -> tunnel_protocol::Open {
         use tunnel_protocol::{ControlMessage, Opened, http_open};
         let key = self.relays.key.clone();
         let open = self.relays.next_open().await;
@@ -306,6 +306,94 @@ impl ProxyIngress {
             .inbound_control(key, ControlMessage::Opened(opened))
             .await
             .expect("OPENED is delivered");
+        open
+    }
+
+    /// Complete the ordinary authorization challenge and consume the
+    /// request through FIN. The exit now owes the caller an HTTP response.
+    async fn receive_read(&mut self, open: &tunnel_protocol::Open) -> u64 {
+        use tunnel_protocol::{AuthorizationChallenge, Frame, FrameKind};
+
+        let challenge = AuthorizationChallenge::new(
+            "active-challenge",
+            &open.session_id,
+            open.epoch,
+            open.stream_id,
+            "active-read",
+            "active-nonce",
+            &open.service_id,
+            &open.metadata["permission_digest"],
+            open.metadata["grant_revision"].parse().expect("revision"),
+        );
+        let owner = &self.relays.fixture.handle;
+        owner
+            .inbound_control(
+                self.relays.key.clone(),
+                ControlMessage::AuthorizationChallenge(challenge),
+            )
+            .await
+            .expect("request authorization");
+        let carrier = &self.relays.carrier;
+        let mut request = Vec::new();
+        let mut sequence = 0;
+        loop {
+            let Some(DataOutbound::Binary(mut bytes)) = self.relays.data_rx.recv().await else {
+                panic!("the exit lost its data carrier during the read");
+            };
+            let frame = Frame::decode(bytes.as_slice()).expect("request frame");
+            bytes.release();
+            assert_eq!(frame.stream_id, open.stream_id);
+            match frame.kind {
+                FrameKind::Data => request.extend(frame.payload),
+                FrameKind::Fin => assert!(request.ends_with(&tunnel_http_forward::END_RECORD)),
+                FrameKind::Reset => panic!("the forwarded read was reset"),
+                _ => continue,
+            }
+            sequence += 1;
+            assert_eq!(frame.sequence, sequence);
+            let ack = Frame::ack(open.epoch, carrier.generation, open.stream_id, sequence);
+            owner
+                .inbound_data(carrier.clone(), ack.encode().expect("encode ACK"))
+                .await
+                .expect("deliver ACK");
+            if frame.kind == FrameKind::Fin {
+                return sequence;
+            }
+        }
+    }
+
+    /// Answer on the very same stream, including the response END and FIN.
+    async fn answer_read(&self, open: &tunnel_protocol::Open, ack: u64) {
+        use tunnel_http_forward::{
+            END_RECORD, Method, ResponseHead, encode_body, encode_response_head, proxy,
+        };
+        use tunnel_protocol::Frame;
+
+        let body = br#"{"survived":true}"#;
+        let profile = proxy::policies(4096, 4096).expect("proxy policy");
+        let head = ResponseHead {
+            status: 200,
+            headers: vec![],
+            body_length: Some(body.len() as u64),
+        };
+        let mut records = Vec::new();
+        encode_response_head(&head, &profile.response, Method::Get, &mut records)
+            .expect("HTTP head");
+        encode_body(body, &mut records);
+        records.extend_from_slice(&END_RECORD);
+        let carrier = &self.relays.carrier;
+        let generation = carrier.generation;
+        for frame in [
+            Frame::data(open.epoch, generation, open.stream_id, 1, ack, records),
+            Frame::fin(open.epoch, generation, open.stream_id, 2, ack),
+        ] {
+            self.relays
+                .fixture
+                .handle
+                .inbound_data(carrier.clone(), frame.encode().expect("response frame"))
+                .await
+                .expect("deliver response");
+        }
     }
 
     async fn finish(self, ended: WaitOutcome) {
@@ -692,8 +780,8 @@ async fn a_forwarded_call_asks_for_zstd_bodies_again_and_counts_one_hop() {
     assert_eq!(labels, ["on"]);
 }
 
-/// M7-C269. An actual forwarded read has reached OPENED on the first
-/// exit. Even when both exits are old enough, only the quiet one may go.
+/// M7-C269. The exit has the entire forwarded request and has yet to
+/// answer. Only the quiet exit may go. The original call must finish once.
 #[tokio::test]
 async fn even_out_keeps_an_active_forwarded_call() {
     let limits = crate::RelayLimits {
@@ -707,7 +795,13 @@ async fn even_out_keeps_an_active_forwarded_call() {
     owner.age_exit_for_test(ingress.relays.key.clone()).await;
     owner.age_exit_for_test(idle.key.clone()).await;
     let call = ingress.send(&selector(), 0).await;
-    ingress.offer("active-offer").await;
+    let open = ingress.offer("active-offer").await;
+    let ack = timeout(BUDGET, ingress.receive_read(&open))
+        .await
+        .expect("exit receives the full request");
+    let scope = OwnerScope::new(tenant_id(), device_id());
+    assert_eq!(ingress.scoped.in_flight(scope).await, 1);
+    assert_eq!(ingress.admission.available_permits(), PERMITS - 1);
 
     assert_eq!(
         owner.let_some_go(2, 0, Box::new(|| true)).await,
@@ -725,7 +819,14 @@ async fn even_out_keeps_an_active_forwarded_call() {
         Some((1, 0))
     );
     assert_eq!(ingress.relays.more_opens(), 0);
-    drop(call);
+    ingress.answer_read(&open, ack).await;
+    let reply = timeout(BUDGET, read(call)).await.expect("forwarded answer");
+    assert_eq!(reply, (200, serde_json::json!({"survived": true})));
+    assert_eq!(
+        ingress.relays.more_opens(),
+        0,
+        "the request was never retried"
+    );
     ingress.finish_all(WaitOutcome::Admitted, 0).await;
 }
 
