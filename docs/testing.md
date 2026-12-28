@@ -1342,9 +1342,11 @@ service closes its socket after every response in both cases.
 A separate session keeps an inner WebSocket open during a POST and its
 reply. Each body contains 18 MiB plus 17 bytes. In each direction the probe
 times a small HTTP exchange and a WebSocket ping/pong while the reader is
-paused, then again after the producer advances during the first 8 MiB of
-reading. The reader waits for both siblings before draining the remaining
-bytes. The probe checks byte order and EOF and reports the upload peak.
+paused, then again once production advances after reading resumes. The
+reader waits for both siblings before draining past the first 8 MiB.
+The second sample establishes progress after resumption. The producer can
+pause again before either sibling finishes, so continuous overlap is
+unmeasured. The probe checks byte order and EOF and reports the upload peak.
 
 The whole probe has a 30-second timeout. Use the microsecond observations
 only from a completed, passing run. There is no speed threshold or claim
