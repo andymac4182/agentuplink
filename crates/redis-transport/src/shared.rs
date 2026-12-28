@@ -21,13 +21,13 @@
 
 use std::{
     collections::VecDeque,
-    future::Future,
+    future::{Future, poll_fn},
     pin::{Pin, pin},
     sync::{
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
-    task::{Context, Poll, ready},
+    task::{Context, Poll, Waker, ready},
     time::Duration,
 };
 
@@ -37,12 +37,12 @@ use tokio::{
         Notify, Semaphore,
         mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     },
+    task::unconstrained,
     time::{Instant, Sleep, sleep_until, timeout_at},
 };
 
 use crate::{
     error::{Error, Kind, Sent, Stage, Violation, broken},
-    inbox::Inbox,
     line::unasked,
     reply::{ReplyLimits, Scan, Scanner, Value, Values},
     request::{Caller, Parcel, Place, Reply, Request},
@@ -107,6 +107,32 @@ enum Mail {
     Drain,
 }
 
+/// Only the driver and senders inside publish() hold strong references.
+/// If a send is still in progress when the driver stops, the last sender
+/// finishes rejecting the closed mailbox. No runtime is needed for that.
+#[derive(Default)]
+struct Publishers(OnceLock<Remaining>);
+
+struct Remaining {
+    mailbox: UnboundedReceiver<Mail>,
+    room: Arc<Room>,
+    timed_out: bool,
+    ending: bool,
+}
+
+impl Drop for Publishers {
+    fn drop(&mut self) {
+        let Some(mut rest) = self.0.take() else {
+            return;
+        };
+        // Every send has returned. No message can still be in publication.
+        while let Ok(mail) = rest.mailbox.try_recv() {
+            rest.room
+                .reject_mail(mail, rest.timed_out, &mut rest.ending);
+        }
+    }
+}
+
 /// One verified connection, shared by all clones of this handle.
 ///
 /// Dropping the last one ends the connection after the answers it still owes.
@@ -132,19 +158,18 @@ impl Shared {
             queue_bytes: config.queue_bytes.clamp(1, Taken::BYTES),
             ..config
         };
-        let (mailbox, incoming) = unbounded_channel();
-        let room = Arc::new(Room::new(config));
-        tokio::spawn(Driver::new(
-            stream,
-            Inbox(incoming),
-            Arc::clone(&room),
-            config,
-        ));
-        Self {
-            mailbox,
-            room,
-            config,
-        }
+        let (shared, driver) = Driver::pair(stream, config);
+        tokio::spawn(driver);
+        shared
+    }
+
+    fn publish(&self, mail: Mail) -> Result<(), Mail> {
+        // Cover the entire send, including the gap between obtaining the
+        // channel's permission and making this FIFO entry visible.
+        let Some(_publishing) = self.room.publishers.upgrade() else {
+            return Err(mail);
+        };
+        self.mailbox.send(mail).map_err(|refused| refused.0)
     }
 
     /// Send `request` once and wait for its answer, until `deadline`.
@@ -176,8 +201,8 @@ impl Shared {
             caller.keep();
             return Err(error);
         }
-        if let Err(refused) = self.mailbox.send(Mail::Command(parcel)) {
-            if let Mail::Command(parcel) = refused.0 {
+        if let Err(refused) = self.publish(Mail::Command(parcel)) {
+            if let Mail::Command(parcel) = refused {
                 // The receiver closed between admission and publication.
                 self.room.leave(Taken::share(commands, parcel.bytes.len()));
                 caller.put_back(parcel);
@@ -279,7 +304,7 @@ impl Shared {
     pub async fn drain(&self, deadline: Instant) -> Result<(), Error> {
         self.room.close(false);
         if self.room.shorten(deadline) {
-            let _ = self.mailbox.send(Mail::Drain);
+            let _ = self.publish(Mail::Drain);
         }
         self.room
             .result()
@@ -304,7 +329,7 @@ impl Drop for Waits<'_> {
         // Close the return channel before asking the driver to sweep.
         drop(caller);
         if waited && self.shared.room.left.tell() {
-            let _ = self.shared.mailbox.send(Mail::Sweep);
+            let _ = self.shared.publish(Mail::Sweep);
         }
     }
 }
@@ -320,9 +345,10 @@ impl std::fmt::Debug for Shared {
 
 /// The bound of what waits, and what the task says about the connection.
 ///
-/// A command with room gets in with one atomic step.  Only those that find
+/// A command reserves available room in one atomic step. Only those that find
 /// none wait in line, and only they use what has a lock inside.
 struct Room {
+    publishers: Weak<Publishers>,
     taken: Taken,
     closed: AtomicU8,
     line: Semaphore,
@@ -340,8 +366,9 @@ struct Room {
 }
 
 impl Room {
-    fn new(config: SharedConfig) -> Self {
+    fn new(config: SharedConfig, publishers: Weak<Publishers>) -> Self {
         Self {
+            publishers,
             taken: Taken::new(config.queue_commands, config.queue_bytes),
             closed: AtomicU8::new(0),
             line: Semaphore::new(1),
@@ -469,6 +496,24 @@ impl Room {
         }
     }
 
+    fn reject(&self, parcel: Box<Parcel>, timed_out: bool) {
+        self.leave(Taken::share(parcel.commands, parcel.bytes.len()));
+        let kind = if timed_out {
+            Kind::TimedOut
+        } else {
+            Kind::Closed
+        };
+        parcel.go_back(Err(Error::unsent(kind, Stage::Queue)));
+    }
+
+    fn reject_mail(&self, mail: Mail, timed_out: bool, ending: &mut bool) {
+        match mail {
+            Mail::Command(parcel) => self.reject(parcel, timed_out && !*ending),
+            Mail::Drain => *ending = true,
+            Mail::Sweep => {}
+        }
+    }
+
     // The lane distinguishes silence from a disconnect, even for callers
     // waiting for admission. Publish the cause before waking those callers.
     const CLOSED: u8 = 1;
@@ -588,7 +633,8 @@ impl Distance {
 /// The task that owns the connection.
 struct Driver<S> {
     stream: S,
-    mailbox: Inbox<Mail>,
+    mailbox: UnboundedReceiver<Mail>,
+    publishers: Arc<Publishers>,
     room: Arc<Room>,
     config: SharedConfig,
     /// Room for what comes out of the mailbox in one step.
@@ -617,6 +663,8 @@ struct Driver<S> {
     before_sweep: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
     before_dispatch: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    pending_at: Option<usize>,
 }
 
 /// What a connection reads into at first, and a busy one.
@@ -645,10 +693,19 @@ pub(crate) fn make_room(bytes: &mut Vec<u8>, more: usize) {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
-    fn new(stream: S, mailbox: Inbox<Mail>, room: Arc<Room>, config: SharedConfig) -> Self {
-        Self {
+    fn pair(stream: S, config: SharedConfig) -> (Shared, Self) {
+        let (sender, mailbox) = unbounded_channel();
+        let publishers = Arc::new(Publishers::default());
+        let room = Arc::new(Room::new(config, Arc::downgrade(&publishers)));
+        let shared = Shared {
+            mailbox: sender,
+            room: Arc::clone(&room),
+            config,
+        };
+        let driver = Self {
             stream,
             mailbox,
+            publishers,
             room,
             config,
             arrived: Vec::new(),
@@ -671,7 +728,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             before_sweep: None,
             #[cfg(test)]
             before_dispatch: None,
-        }
+            #[cfg(test)]
+            pending_at: None,
+        };
+        (shared, driver)
     }
 
     /// Everything that can go on now.  `Ready` ends the connection.
@@ -1117,7 +1177,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         self.waiting.shrink_to(8);
         self.owed.shrink_to(8);
     }
+}
 
+impl<S> Driver<S> {
     /// The connection is over: tell everybody how far they came.  Pending
     /// while a caller is between its place in the mailbox and its parcel in
     /// it, or that parcel would lie there and the caller wait for ever.
@@ -1125,7 +1187,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         if matches!(ended, Err(Kind::Protocol(_))) {
             self.room.closed.store(Room::PROTOCOL, Ordering::Release);
         }
-        self.room.close(matches!(ended, Err(Kind::TimedOut)));
+        let timed_out = matches!(ended, Err(Kind::TimedOut));
+        self.room.close(timed_out);
         self.mailbox.close();
         let why = ended.clone().err().unwrap_or(Kind::Closed);
         for owed in self.owed.drain(..) {
@@ -1135,26 +1198,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         }
         // Admission may already say Closed because a drain started. Work
         // ahead of its cutoff still needs the actual timeout classification.
-        let queued = if matches!(ended, Err(Kind::TimedOut)) {
-            Kind::TimedOut
-        } else {
-            Kind::Closed
-        };
-        let refuse = |parcel: Box<Parcel>, kind| {
-            self.room
-                .leave(Taken::share(parcel.commands, parcel.bytes.len()));
-            parcel.go_back(Err(Error::unsent(kind, Stage::Queue)));
-        };
         for parcel in self.waiting.drain(..) {
-            refuse(parcel, queued.clone());
+            self.room.reject(parcel, timed_out);
         }
-        while let Some(mail) = ready!(poll_last(&mut self.mailbox, context)) {
-            match mail {
-                Mail::Command(parcel) if self.ending => refuse(parcel, Kind::Closed),
-                Mail::Command(parcel) => refuse(parcel, queued.clone()),
-                Mail::Drain => self.ending = true,
-                Mail::Sweep => {}
+        loop {
+            // Model a publisher paused inside send with this many messages
+            // still behind the gap, including the one being published.
+            #[cfg(test)]
+            if self.pending_at == Some(self.mailbox.len()) {
+                self.pending_at = None;
+                return Poll::Pending;
             }
+            let Some(mail) = ready!(poll_last(&mut self.mailbox, context)) else {
+                break;
+            };
+            self.room.reject_mail(mail, timed_out, &mut self.ending);
         }
         self.room.finish(ended.clone());
         Poll::Ready(())
@@ -1163,17 +1221,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
 
 impl<S> Drop for Driver<S> {
     fn drop(&mut self) {
-        // Shutdown can skip end(), even before the first poll. Dropping the
-        // mailbox alone cannot wake callers that are still waiting for room.
-        // close preserves the cause already published by end().
-        self.room.close(false);
+        if self.room.outcome.get().is_some() {
+            return;
+        }
         // If poll_last yielded, the commands may already have received an
         // error. Keep that cause. Only completed cleanup can confirm success.
-        let cause = match self.ended.take() {
+        let ended = Err(match self.ended.take() {
             Some(Err(kind)) => kind,
             Some(Ok(())) | None => Kind::Closed,
-        };
-        self.room.finish(Err(cause));
+        });
+        // Shutdown can skip end() entirely. Reject everything ready, even
+        // if the task has spent its budget. Never wait for a paused sender.
+        let done = pin!(unconstrained(poll_fn(|cx| self.end(&ended, cx))))
+            .poll(&mut Context::from_waker(Waker::noop()));
+        if done.is_pending() {
+            // Preserve the position relative to the drain notice. Our own
+            // strong reference keeps the handoff alive even if the sender
+            // finishes between the pending poll and this store.
+            let (_, empty) = unbounded_channel();
+            let _ = self.publishers.0.set(Remaining {
+                mailbox: std::mem::replace(&mut self.mailbox, empty),
+                room: Arc::clone(&self.room),
+                timed_out: matches!(ended, Err(Kind::TimedOut)),
+                ending: self.ending,
+            });
+            self.room.finish(ended);
+        }
     }
 }
 
@@ -1193,7 +1266,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Future for Driver<S> {
 
 /// The next one in a mailbox that is closed, or `None` when no more can come.
 ///
-/// `try_recv` is not enough: it finds nothing, too, while a sender is between
+/// Until the last publisher leaves, `try_recv` can find nothing between
 /// its permission and its message.  That message would lie there for as long
 /// as anybody has a sender.
 fn poll_last<T>(mailbox: &mut UnboundedReceiver<T>, context: &mut Context<'_>) -> Poll<Option<T>> {

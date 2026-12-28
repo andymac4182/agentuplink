@@ -1190,6 +1190,46 @@ and workspace formatting, the default library check and strict library
 and all-target client Clippy also passed. No workspace build, formal
 verification or hosted checks were run.
 
+**AU-REDIS-DRIVER-07** compares normal and interrupted mailbox cleanup.
+Use the same client environment and checks as above, plus this filter.
+
+```sh
+cargo test --locked -j 1 -p redis-transport --lib -- drain_cleanup_rejects driver_drop_ drain_drop_during_cleanup
+```
+
+While the driver gathers A, the test publishes B (two commands),
+reserves room for C, polls a drain due now and publishes C. A's timeout
+uses up the Tokio budget and the final mailbox receive yields. At
+`abaa4ddc`, resuming cleanup returned `TimedOut / Queue / No` to B.
+Dropping the driver changed that to `Closed / Queue / No`, discarded
+C's return path and left queue credit charged. Ordinary shutdown also
+leaked credit with one request waiting and one still in the mailbox.
+
+The driver now rejects ready mail in FIFO order on either path. B gets
+`TimedOut / Queue / No` and C gets `Closed / Queue / No`. Neither reaches
+the socket. If a send is still publishing, the driver leaves the receiver
+and its position relative to the cutoff for the last active sender.
+Drain observers can receive the established failure immediately. Mail
+behind a publication gap waits for the senders to finish.
+
+The first yield uses the real Tokio receive. A test hook separately
+simulates a pending publication before B, at the marker and after it.
+Two publication guards outlive driver destruction on the same thread.
+The tests check exact command and byte credit before and after the last
+guard leaves. A synchronous wake inside each real command, sweep and
+drain send checks the guard lifetime. Other cases cover cancellation
+before the first driver poll, cleanup after the runtime stops, and
+`Sent::Unknown` for a dispatched write alongside a queued command.
+
+On macOS 27.0 arm64 with Rust 1.100.1, the `crates/redis-transport` tree
+`245f698cf59db9f0019b2a33c5f331a25abad173` passed all eight filtered
+checks and all 17 drain tests. The default client run passed 86 tests.
+Including six disposable loopback Redis 8.10.3 cases brought the total
+to 92. Client and workspace formatting, the default library check and
+strict library and all-target client Clippy passed. The specific pause
+inside Tokio's send is simulated. These checks exclude workspace builds,
+formal proofs, throughput measurements and hosted CI.
+
 ## Frame parsing and transport conformance
 
 Give the frame codec independent tests before introducing real sockets. Test round trips, negotiated versions, unknown frame kinds, malformed lengths, truncated payloads, invalid encoding, duplicate identifiers, sequence violations, binary payloads, and configured maximum sizes. Parsing must reject oversized input before allocating according to an attacker-supplied length.
