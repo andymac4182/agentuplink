@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T13:15:56+10:00
+Last updated: 2026-12-28T13:19:19+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5897,3 +5897,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T12:49:46+10:00 | M7-C266 | admission failure accounting, reruns pending | codex-heron includes local HTTP admission and typed refusal write failures in the drain counter without changing the decision or the wire. Added coverage for both HTTP operations, disabled accounting and unrelated streams. The coordinator owns validation. Confirmation of final buffered QUIC delivery is still open with the transport owner. |
 | 2026-12-28T12:59:27+10:00 | M7-C266 | dropped response handler, awaiting reruns | codex-heron counts cancellation before the last handler releases its tracker token. A normal refusal or an explicitly failed writer is accounted once. Added unpolled and held-authorization H3 cancellation regressions. The coordinator owns the reruns. The bounded QUIC acknowledgement remains open with transport. |
 | 2026-12-28T13:08:27+10:00 | M7-C263 / M7-C266 | dispatch timeout classification, reruns pending | codex-heron records whether the actor command was posted or the peer envelope write started. Earlier opt-in deadlines now return not_dispatched. A pending submitted command or partial envelope remains ambiguous and cannot trigger replay. Added paused actor queue and real H3 permit exhaustion cases. Static checks only pending coordinator validation, HTTP admission cleanup integration and transport confirmation. |
+| 2026-12-28T13:19:19+10:00 | M7-C263 / M7-C266 | deadline and queue readiness collision, coordinator rerun pending | codex-heron found that the operation timer could poll a newly available OPEN first, and a sub-millisecond deadline could pass before the timer woke. Opt-in submission checks the earlier absolute deadline before each poll. The paused-clock regression includes the ordinary ready-first default and both timer orders. No builds in this worktree. |

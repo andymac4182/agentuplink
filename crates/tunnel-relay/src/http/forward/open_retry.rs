@@ -439,17 +439,24 @@ async fn submit_open<T>(
     operation_by: Instant,
     open: impl Future<Output = T>,
 ) -> Option<T> {
-    let Some(at) = dispatch_by.filter(|at| *at <= operation_by) else {
-        return timeout_at(operation_by, open).await.ok();
+    let at = match dispatch_by {
+        Some(at) if at <= operation_by => at,
+        _ if crate::relay_beacon::ROLLING_UPDATE => operation_by,
+        _ => return timeout_at(operation_by, open).await.ok(),
     };
-    if Instant::now() >= at {
-        return None;
-    }
-    tokio::select! {
-        biased;
-        () = tokio::time::sleep_until(at) => None,
-        admitted = open => Some(admitted),
-    }
+    // Tokio polls the inner future first and rounds timer wakeups up to
+    // a millisecond. A permit can wake the task in that gap. Check the
+    // exact deadline before each poll that could dispatch, never after a
+    // poll that has returned a registration.
+    let mut open = std::pin::pin!(open);
+    let bounded = std::future::poll_fn(|cx| {
+        if Instant::now() >= at {
+            std::task::Poll::Ready(None)
+        } else {
+            open.as_mut().poll(cx).map(Some)
+        }
+    });
+    timeout_at(at, bounded).await.ok().flatten()
 }
 
 /// The further tries of one call.
@@ -968,6 +975,41 @@ mod tests {
                 );
                 assert!(!dispatched);
             }
+        }
+    }
+
+    /// An actor slot or peer permit can wake an already parked OPEN
+    /// before the timer wheel observes the deadline on the next tick.
+    #[tokio::test(start_paused = true)]
+    async fn a_permit_released_at_the_earliest_deadline_respects_the_rolling_cutoff() {
+        use tokio::sync::Semaphore;
+
+        for (dispatch, operation, released) in [
+            (None, 500, 500),
+            (Some(1_500), 500, 500),
+            (Some(500), 1_500, 500),
+            (Some(500), 1_500, 499),
+        ] {
+            let began = Instant::now();
+            let at = |us| began + Duration::from_micros(us);
+            let room = Semaphore::new(0);
+            let mut posted = false;
+            let mut attempt = Box::pin(submit_open(dispatch.map(at), at(operation), async {
+                let _permit = room.acquire().await.expect("capacity");
+                posted = true;
+            }));
+            assert!(futures_util::poll!(attempt.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_micros(released)).await;
+            room.add_permits(1);
+            let result = attempt.await;
+            // Without rolling updates a fresh operation keeps Tokio's
+            // ordinary ready-first behavior. Production sets a dispatch
+            // deadline only for rolling updates.
+            let expected =
+                released < 500 || (!crate::relay_beacon::ROLLING_UPDATE && dispatch != Some(500));
+            assert_eq!(result.is_some(), expected);
+            assert_eq!(posted, expected);
+            assert_eq!(room.available_permits(), 1);
         }
     }
 

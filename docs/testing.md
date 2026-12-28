@@ -154,7 +154,9 @@ member and sticky placement before closing M7-C269.
 
 ### Joined relay checks
 
-Check `open_retry::` in both modes. The opt-in retries at 480 ms and
+Check `open_retry::` in both modes. Release a permit exactly at the earlier
+of the operation and dispatch deadlines, including between timer ticks.
+The opt-in path must post no late OPEN. The opt-in retries at 480 ms and
 980 ms cover the 250 ms pauses starting at 175 ms and at a queued slot's
 release at 680 ms, respectively. Hold the permit or authorization beyond
 the original deadline. The peer loopback tests for held grants require
