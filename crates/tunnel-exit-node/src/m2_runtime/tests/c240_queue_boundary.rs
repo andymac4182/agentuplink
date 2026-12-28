@@ -54,10 +54,19 @@ impl Fixture {
     /// Exercise the limits selected by a real OPEN, including the
     /// asymmetric receive and replay sizes of a minimum-byte session.
     fn open_echo(&mut self, id: u64, operation: &str) -> AuthorizationConfirmed {
+        self.open_echo_with_credit(id, operation, LIMIT as u64)
+    }
+
+    fn open_echo_with_credit(
+        &mut self,
+        id: u64,
+        operation: &str,
+        credit: u64,
+    ) -> AuthorizationConfirmed {
         self.actor.streams.remove(&id);
         let mut open = test_open(id);
         open.operation = operation.to_owned();
-        open.initial_send_window = LIMIT as u64;
+        open.initial_send_window = credit;
         open.initial_receive_window = LIMIT as u64;
         self.actor.handle_open(open).expect("admit echo");
         let messages = drain_control_messages(&mut self.control);
@@ -975,7 +984,7 @@ async fn c240_unary_echo_waits_behind_a_sibling_without_combining_requests() {
 #[tokio::test]
 async fn c240_canaries_wait_for_a_feedback_release_without_losing_accepted_input() {
     for frozen in [false, true] {
-        check_canaries(frozen, MAX_PAYLOAD_LEN - 1, true).await;
+        check_canaries(frozen, MAX_PAYLOAD_LEN - 1, true, None).await;
     }
 }
 
@@ -983,18 +992,33 @@ async fn c240_canaries_wait_for_a_feedback_release_without_losing_accepted_input
 async fn c240_canaries_at_the_full_bulk_ceiling_start_without_an_unsent_ack() {
     for frozen in [false, true] {
         for feedback in [false, true] {
-            check_canaries(frozen, MAX_PAYLOAD_LEN, feedback).await;
+            check_canaries(frozen, MAX_PAYLOAD_LEN, feedback, None).await;
         }
     }
 }
 
-async fn check_canaries(frozen: bool, len: usize, feedback: bool) {
+/// A two-byte expansion followed by a one-byte ACK leaves one byte
+/// above the ordinary bulk ceiling. Both other streams have credit.
+#[tokio::test]
+async fn c240_one_byte_ack_allows_other_canaries_above_the_bulk_ceiling() {
+    for slots in [1, 3] {
+        for frozen in [false, true] {
+            check_canaries(frozen, MAX_PAYLOAD_LEN, false, Some(slots)).await;
+        }
+    }
+}
+
+async fn check_canaries(frozen: bool, len: usize, feedback: bool, stalled_slots: Option<usize>) {
     use futures_util::FutureExt as _;
 
     let full = len == MAX_PAYLOAD_LEN;
     let mut fixture = Fixture::new(false);
     fixture.actor.streams.remove(&STREAM);
     fixture.actor.config.limits.max_streams = 3;
+    if let Some(slots) = stalled_slots {
+        fixture.actor.config.limits.max_queue_frames = slots;
+    }
+    let canary = if stalled_slots.is_some() { "!!" } else { "!" };
     fixture.actor.config.validate().unwrap();
     let mut confirmations = Vec::new();
     let mut peers = Vec::new();
@@ -1002,21 +1026,26 @@ async fn check_canaries(frozen: bool, len: usize, feedback: bool) {
     let input = Direction::RelayToConnector;
     let output = Direction::ConnectorToRelay;
     for id in 1..=3 {
-        confirmations.push(fixture.open_echo(id, "echo_stream"));
+        let credit = if id == 1 && stalled_slots.is_some() {
+            1
+        } else {
+            LIMIT as u64
+        };
+        confirmations.push(fixture.open_echo_with_credit(id, "echo_stream", credit));
         fixture
             .actor
             .streams
             .get_mut(&id)
             .unwrap()
             .export
-            .device_canary = Some("!".into());
+            .device_canary = Some(canary.into());
         let body = vec![id as u8; len - M2_RECORD_HEADER_BYTES];
         let frame = Frame::data(1, 1, id, 1, 0, record(&body));
-        let mut peer = StreamState::new(id, LIMIT as u64).unwrap();
+        let mut peer = StreamState::with_credits(id, LIMIT as u64, credit).unwrap();
         peer.send_frame(input, &frame).unwrap();
         fixture.deliver(&frame).await.unwrap();
         peers.push(peer);
-        expected.push(record(&[b"!".as_slice(), &body].concat()));
+        expected.push(record(&[canary.as_bytes(), &body].concat()));
     }
     if frozen {
         fixture.actor.apply_admission(AdmissionEvent::Freeze);
@@ -1040,7 +1069,7 @@ async fn check_canaries(frozen: bool, len: usize, feedback: bool) {
     if feedback || frozen {
         assert!(actor.pending_outputs.is_empty());
         assert_eq!(actor.retained_without_writer(), 3 * len);
-        assert_eq!(actor.pending_echo_growth, Some(1));
+        assert_eq!(actor.pending_echo_growth, Some(canary.len()));
         for stream in actor.streams.values() {
             assert!(stream.auth.confirmed());
             assert_eq!(stream.pending_bytes, len);
@@ -1100,9 +1129,35 @@ async fn check_canaries(frozen: bool, len: usize, feedback: bool) {
         actor.apply_admission(AdmissionEvent::Resume);
     }
     let mut received = vec![Vec::new(); 3];
-    for turn in 0..12 {
+    for turn in 0..if stalled_slots.is_some() { 40 } else { 12 } {
+        if stalled_slots.is_some() && turn == 1 {
+            assert_eq!(actor.retained_without_writer(), BULK + 1);
+            assert_eq!(actor.streams.totals().replay_bytes, 0);
+            assert_eq!(actor.streams[&1].echo_data_room(), 0);
+        }
+        if stalled_slots.is_some() && turn == 12 {
+            assert_eq!(received[0], expected[0][..1]);
+            assert_eq!(received[1].len(), expected[1].len());
+            assert_eq!(received[2].len(), expected[2].len());
+            assert_eq!(actor.aggregate_retained_bytes(), expected[0].len() - 1);
+            // Grant more credit to the first stream only after both
+            // unrelated siblings delivered every byte in order.
+            let grant = Frame::window_update(1, 1, 1, LIMIT as u64);
+            peers[0].send_frame(input, &grant).unwrap();
+            actor
+                .handle_frame(fixture.key.clone(), grant)
+                .await
+                .unwrap();
+        }
         actor.progress_pending_outputs().await.unwrap();
-        if full && turn == 0 {
+        if let Some(slots) = stalled_slots {
+            assert!(actor.pending_outputs.len() <= slots);
+            assert!(actor.aggregate_retained_bytes() <= LIMIT - M2_FEEDBACK_BYTES);
+            if turn == 0 {
+                assert_eq!(actor.streams.totals().replay_bytes, 1);
+                assert_eq!(actor.retained_without_writer(), BULK + 2);
+            }
+        } else if full && turn == 0 {
             // The first canary displaces one byte of the encoded copy,
             // never any feedback space. No external ACK freed capacity.
             assert_eq!(actor.retained_without_writer(), BULK + 1);

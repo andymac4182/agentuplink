@@ -1033,13 +1033,24 @@ async fn pre_snapshot_confirmation_waits_and_a_fitting_write_survives() {
 /// each appear to fit if the ledger ignores the second peer replay.
 #[tokio::test]
 async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
-    for (operation, early) in [
-        (None, false),
-        (Some(HTTP_FORWARD_OPERATION), false),
-        (Some(FS_STREAM_OPERATION), false),
-        (Some(HTTP_FORWARD_OPERATION), true),
-        (Some(FS_STREAM_OPERATION), true),
+    #[derive(Clone, Copy)]
+    enum Arrival {
+        DuringReplay,
+        BeforeSnapshot,
+        FailureAnnounced,
+        WriterClosed,
+    }
+    for (operation, arrival) in [
+        (None, Arrival::DuringReplay),
+        (None, Arrival::FailureAnnounced),
+        (None, Arrival::WriterClosed),
+        (Some(HTTP_FORWARD_OPERATION), Arrival::DuringReplay),
+        (Some(FS_STREAM_OPERATION), Arrival::DuringReplay),
+        (Some(HTTP_FORWARD_OPERATION), Arrival::BeforeSnapshot),
+        (Some(FS_STREAM_OPERATION), Arrival::BeforeSnapshot),
     ] {
+        let early = matches!(arrival, Arrival::BeforeSnapshot);
+        let crossing = matches!(arrival, Arrival::FailureAnnounced | Arrival::WriterClosed);
         let (mut actor, old, mut active, control) =
             test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
         actor.config.limits.max_queue_bytes = MIN_QUEUE;
@@ -1056,7 +1067,11 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
         let output = Direction::ConnectorToRelay;
         let mut peers = Vec::new();
         for &id in ids {
-            let mut stream = super::output_progress::confirmed_stream(id);
+            let mut stream = if crossing && id == 2 {
+                test_stream()
+            } else {
+                super::output_progress::confirmed_stream(id)
+            };
             stream.sequence = StreamState::new(id, MIN_QUEUE as u64).unwrap();
             if id == 2 {
                 stream.export.device_canary = Some("!".into());
@@ -1098,6 +1113,47 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
         );
         peers[1].send_frame(input, &first).unwrap();
         peers[last as usize - 1].send_frame(input, &second).unwrap();
+        let mut active = Some(active);
+        if crossing {
+            // DATA arrived under the original grant challenge. The writer
+            // can fail before the control confirmation wins the actor turn.
+            // Its ordered WriterFailed event has not been processed yet.
+            actor
+                .handle_frame(old.clone(), first.clone())
+                .await
+                .unwrap();
+            assert_eq!(actor.streams[&2].pending_bytes, MAX_PAYLOAD_LEN);
+            actor
+                .active
+                .writer_failure_announced
+                .store(true, Ordering::Release);
+            if matches!(arrival, Arrival::WriterClosed) {
+                drop(active.take());
+            }
+            actor
+                .handle_authorization_confirmed(AuthorizationConfirmed::new(
+                    "confirm-after-announcement",
+                    "challenge",
+                    "session",
+                    1,
+                    2,
+                    "challenge",
+                    "nonce",
+                    "permission",
+                    1,
+                    5000,
+                ))
+                .await
+                .unwrap();
+            assert!(actor.streams[&2].auth.is_current());
+            assert_eq!(
+                actor.progress_pending_outputs().await.unwrap(),
+                WriterWait::Idle
+            );
+            assert!(actor.pending_outputs.is_empty());
+            assert_eq!(actor.pending_echo_growth, Some(1));
+            assert_eq!(actor.retained_without_writer(), 2 * MAX_PAYLOAD_LEN);
+        }
         drop(active);
         actor.mark_carrier_closed(&old, true, true).await.unwrap();
         let mut f = after_loss(actor, old, control, ids).await;
@@ -1162,7 +1218,10 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
         first.generation = generation;
         second.generation = generation;
         assert_eq!(pending(&f.actor), Some((1, 1)));
-        assert_eq!(f.actor.missing_peer_replay_bytes(), 130_744);
+        assert_eq!(
+            f.actor.missing_peer_replay_bytes(),
+            if crossing { 65_208 } else { 130_744 }
+        );
         // An identical repeat must not spend the reservation twice.
         for _ in 0..2 {
             f.actor
@@ -1200,7 +1259,16 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
         assert!(f.actor.aggregate_retained_bytes() <= MIN_QUEUE);
         let replay = super::output_progress::drain_frames(&mut writer);
         assert_eq!(replay[0], Frame::data(1, generation, 1, 1, 0, outbound));
-        assert_eq!(replay.len(), 5);
+        if crossing {
+            // The first DATA can now be a duplicate whose window update
+            // still belongs to the old carrier. Never repeat the replay.
+            assert_eq!(
+                replay.iter().filter(|f| f.kind == FrameKind::Data).count(),
+                1
+            );
+        } else {
+            assert_eq!(replay.len(), 5);
+        }
         for frame in &replay {
             let peer = &mut peers[frame.stream_id as usize - 1];
             peer.receive_frame(output, frame).unwrap();

@@ -4003,7 +4003,13 @@ impl M2Actor {
     /// write, expanding it would be irreversible once it joined the FIFO.
     fn echo_growth_reserve(&self) -> usize {
         if self.recovery.as_ref().map_or_else(
-            || is_recovery_placeholder(&self.active.key),
+            // The writer announces failure before the actor processes the
+            // ordered loss event. The old key can still be installed here.
+            || {
+                is_recovery_placeholder(&self.active.key)
+                    || self.active.writer_failure_announced.load(Ordering::Acquire)
+                    || self.active.tx.is_closed()
+            },
             |recovery| recovery.replay.is_none(),
         ) {
             self.config.limits.max_queue_bytes
@@ -7462,21 +7468,25 @@ impl M2Actor {
     /// we have not sequenced anything. On an active writer with no
     /// runnable output, use space reserved for the first encoded copy.
     /// A sibling waiting for peer credit cannot generate a freeing ACK.
-    /// Bound the expansion to half of that space. The first prefix is
-    /// shortened by the actual growth, leaving the feedback reserve intact.
     /// Never convert missing peer replay or a frozen writer into new debt.
     fn can_start_echo_progress(&self) -> bool {
         !self.admission.writes_frozen()
             && self.recovery.is_none()
+            && !self.active.writer_failure_announced.load(Ordering::Acquire)
             && !self.active.tx.is_closed()
             && self.streams.totals().replay_bytes == 0
             && self.next_pending_output().is_none()
-            && self.retained_without_writer()
-                <= self
-                    .config
-                    .limits
-                    .max_queue_bytes
-                    .saturating_sub(critical_reserved_bytes(self.config.limits.max_queue_bytes))
+    }
+
+    /// A one-byte grant can leave part of an earlier canary charged
+    /// above the ordinary bulk ceiling even after that byte is ACKed.
+    /// Use at most half the remaining space, always leaving room for
+    /// feedback and at least one byte in the next encoded DATA frame.
+    fn echo_progress_room(&self) -> usize {
+        let limit = self.config.limits.max_queue_bytes;
+        let free = limit.saturating_sub(self.retained_without_writer());
+        let growth = free.min(critical_reserved_bytes(limit)) / 2;
+        growth.min(free.saturating_sub(tunnel_protocol::HEADER_LEN + M2_FEEDBACK_BYTES + 1))
     }
 
     /// Transfer just the current input. A full FIFO or a canary that
@@ -7488,7 +7498,7 @@ impl M2Actor {
         direct: bool,
     ) -> Result<(), ClientError> {
         while let Some(stream) = self.streams.get(&stream_id)
-            && stream.auth.confirmed()
+            && stream.auth.is_current()
             && let Some(item) = stream.pending.front()
         {
             if !direct
@@ -7500,10 +7510,15 @@ impl M2Actor {
             }
             let mut take = None;
             if stream.is_echo()
+                && stream.canary_len() > 0
                 && let BufferedInput::Data(payload) = item
             {
-                let progress_limit =
-                    critical_reserved_bytes(self.config.limits.max_queue_bytes) / 2;
+                // Under pressure do not expand an entire batch for a
+                // stream with only a tiny credit grant. The smallest
+                // indivisible expansion is a single record's canary.
+                let progress_limit = self
+                    .echo_progress_room()
+                    .min(stream.echo_data_room().max(stream.canary_len()));
                 let (growth, prefix) = stream.echo_growth(payload, progress_limit);
                 if growth > 0
                     && self
@@ -7513,9 +7528,9 @@ impl M2Actor {
                     if self.can_start_echo_progress()
                         && self.data_budget.current() == 0
                         && stream.echo_data_room() > 0
+                        && progress_limit >= stream.canary_len()
                     {
-                        // The minimum progress limit covers even a maximum
-                        // canary. Split only between complete records.
+                        // Split only between complete records.
                         debug_assert!(growth <= progress_limit || prefix > 0);
                         take = Some(prefix);
                     } else {
@@ -7578,12 +7593,14 @@ impl M2Actor {
                 || {
                     // Even a release between the preflight and this wait must
                     // wake the actor. With no DATA credit, wait for peer input.
+                    let room = self.echo_progress_room();
                     if self.can_start_echo_progress()
                         && self.streams.values().any(|stream| {
-                            stream.auth.confirmed()
+                            stream.auth.is_current()
                                 && stream.is_echo()
-                                && !stream.pending.is_empty()
+                                && matches!(stream.pending.front(), Some(BufferedInput::Data(_)))
                                 && stream.echo_data_room() > 0
+                                && stream.canary_len() <= room
                         })
                     {
                         WriterWait::Bytes(1)
@@ -7616,7 +7633,7 @@ impl M2Actor {
             .streams
             .iter()
             .filter(|(_, stream)| {
-                !stream.pending.is_empty() && stream.is_echo() && stream.auth.confirmed()
+                !stream.pending.is_empty() && stream.is_echo() && stream.auth.is_current()
             })
             .map(|(&id, _)| id)
             .collect::<Vec<_>>();
@@ -9380,7 +9397,9 @@ impl M2Actor {
                 if matches!(kind, FrameKind::Data | FrameKind::Fin)
                     && let Some(stream) = self.streams.get_mut(&stream_id)
                     && stream.is_echo()
-                    && stream.auth.confirmed()
+                    // A cancelled grant can remember confirmation, but
+                    // its adapter will never drain another input slot.
+                    && stream.auth.is_current()
                     && (!stream.pending.is_empty()
                         || (kind == FrameKind::Data
                             && (stream.canary_len() > 0
@@ -12510,9 +12529,7 @@ impl M2Actor {
         {
             return None;
         }
-        let limit = self.config.limits.max_queue_bytes;
-        let can_expand =
-            self.retained_without_writer() <= limit.saturating_sub(critical_reserved_bytes(limit));
+        let growth_room = self.echo_progress_room();
         self.streams.iter().find_map(|(&id, stream)| {
             let item = stream.pending.front()?;
             (stream.is_echo()
@@ -12521,9 +12538,7 @@ impl M2Actor {
                 && !stream.input.reset()
                 && !has_pending_output_for_stream(&self.pending_outputs, id)
                 && (matches!(item, BufferedInput::Fin) || stream.echo_data_room() > 0)
-                && (can_expand
-                    || !matches!(item, BufferedInput::Data(_))
-                    || stream.canary_len() == 0))
+                && (!matches!(item, BufferedInput::Data(_)) || stream.canary_len() <= growth_room))
                 .then_some(id)
         })
     }
@@ -15461,6 +15476,116 @@ mod tests {
 
         drop(actor);
         while receiver.recv().await.is_some() {}
+
+        // Cancellation after a confirmation preserves the historical
+        // confirmation bit. Late traffic is still sequenced and ACKed,
+        // but it must never enter the queue behind a stalled sibling.
+        for canary in [None, Some("!".to_owned())] {
+            cancelled_echo_forget_with_stalled_sibling(canary).await;
+        }
+    }
+
+    async fn cancelled_echo_forget_with_stalled_sibling(canary: Option<String>) {
+        let (mut actor, key, mut receiver, _control) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        actor.config.limits.max_queue_frames = 1;
+        actor.config.limits.max_streams = 2;
+        actor.config.limits.grant_timeout_ms = 5000;
+        actor.config.validate().unwrap();
+        let mut stream = output_progress::confirmed_stream(7);
+        stream.export.device_canary = canary;
+        actor.streams.insert(7, stream);
+        let mut other = output_progress::confirmed_stream(8);
+        other.sequence = StreamState::with_credits(8, 0, 65_536).unwrap();
+        actor.streams.insert(8, other);
+        let sibling = record(b"sibling");
+        actor
+            .emit_or_defer(PendingOutput {
+                stream_id: 8,
+                kind: FrameKind::Data,
+                payload: sibling.clone(),
+                reset_reason: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(actor.pending_outputs.len(), 1);
+        assert!(actor.next_pending_output().is_none());
+        actor
+            .handle_cancel(Cancel::new(
+                "cancel-confirmed",
+                "session",
+                1,
+                7,
+                "operation",
+            ))
+            .await
+            .unwrap();
+        assert!(actor.streams[&7].auth.invalidated());
+        assert!(actor.streams[&7].auth.confirmed());
+        let mut relay = StreamState::new(7, 65_536).unwrap();
+        let input = Direction::RelayToConnector;
+        let output = Direction::ConnectorToRelay;
+        let frames = output_progress::drain_frames(&mut receiver);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].kind, FrameKind::Reset);
+        relay.receive_frame(output, &frames[0]).unwrap();
+        relay.mark_delivered(output, 1).unwrap();
+        for frame in [
+            Frame::data(1, 1, 7, 1, 1, record(b"late")),
+            Frame::fin(1, 1, 7, 2, 1),
+        ] {
+            relay.send_frame(input, &frame).unwrap();
+            actor.handle_frame(key.clone(), frame).await.unwrap();
+        }
+        actor.flush_pending_carrier_controls_for_key(&key).unwrap();
+        for frame in output_progress::drain_frames(&mut receiver) {
+            assert!(matches!(
+                frame.kind,
+                FrameKind::Ack | FrameKind::WindowUpdate
+            ));
+            relay.receive_frame(output, &frame).unwrap();
+        }
+        let final_state =
+            ResumeDirectionState::from_sequence_snapshot(7, relay.snapshot().direction(input))
+                .unwrap();
+        assert_eq!((final_state.last_emitted, final_state.peer_acked), (2, 2));
+        let forget = tunnel_protocol::rotation_control::StreamForget {
+            message_id: "forget-after-cancel".to_owned(),
+            reply_to: String::new(),
+            session_id: "session".to_owned(),
+            epoch: 1,
+            stream_id: 7,
+            operation_id: "operation".to_owned(),
+            direction: input,
+            final_state,
+        };
+        actor
+            .handle_stream_forget(forget)
+            .expect("late input cannot obstruct a valid owner proof");
+        assert_eq!(actor.streams[&7].pending_bytes, 0);
+        assert!(actor.streams[&7].pending.is_empty());
+        assert!(matches!(receiver.try_recv(), Ok(CarrierCommand::Barrier)));
+        actor.handle_barrier_complete(&key).unwrap();
+        assert!(!actor.streams.contains_key(&7));
+        assert!(!actor.pending_forgets.contains_key(&7));
+        assert_eq!(actor.aggregate_retained_bytes(), sibling.len());
+        actor
+            .handle_frame(
+                key.clone(),
+                Frame::window_update(1, 1, 8, sibling.len() as u64),
+            )
+            .await
+            .unwrap();
+        actor.progress_pending_outputs().await.unwrap();
+        assert_eq!(
+            output_progress::drain_frames(&mut receiver),
+            [Frame::data(1, 1, 8, 1, 0, sibling)]
+        );
+        actor
+            .handle_frame(key, Frame::ack(1, 1, 8, 1))
+            .await
+            .unwrap();
+        assert_eq!(actor.aggregate_retained_bytes(), 0);
     }
 
     /// What the connector did with one stream whose refresh challenge the
