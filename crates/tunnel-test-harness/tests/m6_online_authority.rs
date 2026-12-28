@@ -1136,10 +1136,14 @@ impl Fixture {
             drop(sender);
             task.shutdown().await
         };
+        // A completed future can win the same poll as its timeout. Even a
+        // successful join must finish strictly inside the exchange bound.
+        let expired = "non-owner public canary exceeded exchange deadline";
         let finished = timeout(EXCHANGE_BOUND, exchange)
             .await
-            .map_err(|_| "non-owner public canary exceeded exchange deadline")
-            .and_then(|result| result);
+            .map_err(|_| expired)
+            .and_then(|result| result)
+            .and_then(|()| require(started.elapsed() < EXCHANGE_BOUND, expired));
         let result = finish_exchange(phase, reply, finished);
         if let Err(reason) = result {
             // Failure-only local reads. No new canary, retry, healthy-path
@@ -1259,12 +1263,17 @@ impl EchoTask {
         // The sender is gone. Allow Hyper to finish and surface an error even
         // after an exact echo. Drop still aborts the task on either deadline.
         let task = self.0.as_mut().ok_or("missing canary connection task")?;
+        let started = tokio::time::Instant::now();
         let result = timeout(IO_BOUND, task)
             .await
             .map_err(|_| "canary connection join deadline")?
             .map_err(|_| "canary connection task did not join")?;
         self.0 = None;
-        result
+        result?;
+        require(
+            started.elapsed() < IO_BOUND,
+            "canary connection join deadline",
+        )
     }
 }
 

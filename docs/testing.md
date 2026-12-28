@@ -1024,7 +1024,10 @@ credit. Check the Redis run and the durable tenant/device owner epoch
 before the first attempt, after every attempt and at the end. This catches
 a claim released before the next read. During the 75-second split without
 commands, check that the copy starts with the original session's epoch
-on a different run, and require an exact echo from the original side.
+on a different run. Require an exact echo from the original side with
+HTTP cleanup complete before 75 s. Later echoes cannot supply that
+evidence or erase an earlier timely echo. A failed exchange still fails
+the watch.
 When the cluster is serving, the revoked credential must instead receive
 the relay's explicit identity rejection. A local credential error fails
 that probe.
@@ -1044,18 +1047,23 @@ SIGINT to a running child followed by a clean exit. An exit visible before
 or immediately after signalling fails the check because the order is uncertain.
 
 With the old Redis still reachable after an incorrect declaration, the
-first exact new-owner echo starts a continuous check. From that pair onward,
+first exact new-owner echo starts a continuous check. Record the time and
+the passive authority publication baseline when the bounded body matches,
+before joining the HTTP connection task. From that pair onward,
 require HTTP 503 with `CLUSTER_UNREADY` and `execution=not_dispatched` from
 the old side and HTTP 200 with the exact echo from the new side. Connection
 errors, timeouts and malformed replies fail. A pre-takeover peer failure with
 unknown execution proves neither service nor refusal before dispatch.
 Sample passive publication and relay state every 100 ms independently of
-in-flight calls. Allow 25 s per adoption from the first echo and then the
-first adoption. Require a final pair sent after two more adopted publications
-and at least 40 s of observation. Keep the eight-second exchange and
-150-second split bounds. Both Redis processes and both TLS paths stay up
-through explicit authority shutdown. These samples cannot establish external
-fencing or continuity of open streams.
+in-flight calls, including while the first join is pending. Observe the
+first adoption less than 25 s after the checked echo and the next less
+than 25 s after the first adoption. A successful join cannot restart
+either clock. A failed join fails the pair even if an adoption was observed.
+Require a final pair sent after both adoptions and at least 40 s from the
+checked echo. Keep the eight-second exchange and 150-second split bounds.
+Both Redis processes and both TLS paths stay up through explicit authority
+shutdown. These samples cannot establish external fencing or continuity of
+open streams.
 
 For a matched local comparison, keep the same test, authority, relay and
 Redis executables and record their hashes. Run serially, saving each result
@@ -1072,10 +1080,13 @@ TUNNEL_RESTART_STATE_LAYOUT=shared cargo test --locked -p tunnel-test-harness --
 TUNNEL_RESTART_STATE_LAYOUT=separate cargo test --locked -p tunnel-test-harness --test m6_online_authority -- --include-ignored --exact restart::a_fast_rebind_does_not_reuse_the_old_authoritys_confirmation restart::two_live_redis_and_a_wrong_word_end_the_old_owner --test-threads=1 --show-output
 ```
 
-Expect 12 restart controls, three authority exit controls and two process
-results per layout. Repeat the matched cases in reverse layout order.
-Keep failures visible and compare the
-worker cause, file and parent sync times and scheduling delays when present.
+Expect 14 restart controls, three authority exit controls and two process
+results per layout. On a paused clock, one control checks an echo at T,
+joins successfully at T+1.5 s and rejects adoption at T+25.5 s. Another
+rejects a first original-side echo completed at the 75 s cutoff. Repeat
+the matched cases in reverse layout order. Keep failures visible and
+compare the worker cause, file and parent sync times and scheduling
+delays when present.
 Never infer a disk stall from an unavailable relay or a missing timing field.
 Passing pairs cannot attribute an earlier failure. Keep the one-second
 authority watchdog and two-second relay save limit unchanged.

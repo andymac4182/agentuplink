@@ -1,7 +1,7 @@
 //! Evidence rules for the group restart scenarios. Keep the unit controls
 //! outside the filter for the sixteen process tests.
 use super::*;
-use std::{ffi::OsStr, os::unix::fs::DirBuilderExt};
+use std::{ffi::OsStr, os::unix::fs::DirBuilderExt, sync::OnceLock};
 use tokio::time::{Instant as Clock, Interval};
 use tunnel_exit_node::ClientError;
 
@@ -130,6 +130,23 @@ impl CanaryReply {
                 Err("unexpected execution or authorization while waiting for service")
             }
         }
+    }
+
+    /// A late echo cannot supply the missing witness or move an earlier one
+    /// outside the watch. Still check every refusal, including late replies.
+    pub(super) fn record_old_echo(
+        self,
+        last: &mut Option<Duration>,
+        completed: Duration,
+        bound: Duration,
+    ) -> GateResult {
+        if self != Self::Echo {
+            return self.require_refusal();
+        }
+        if completed < bound {
+            *last = Some(completed);
+        }
+        Ok(())
     }
 
     pub(super) fn require_takeover(old: Self, new: Self) -> GateResult {
@@ -296,9 +313,47 @@ pub(super) fn check_epoch(
 
 pub(super) const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 
+/// The response checker and the timer run in the same select loop. Publish
+/// the first checked echo synchronously so a tick can observe its baseline
+/// even while the HTTP task is still joining. Never recapture it on retry.
+#[derive(Default)]
+pub(super) struct FirstEcho(OnceLock<(Clock, GateResult<PublicationObservation>)>);
+
+impl FirstEcho {
+    pub(super) fn check(
+        &self,
+        status: u16,
+        body: &[u8],
+        expected: &[u8],
+        publication: impl FnOnce() -> GateResult<PublicationObservation>,
+    ) -> GateResult<CanaryReply> {
+        let reply = CanaryReply::parse(status, body, expected)?;
+        if reply == CanaryReply::Echo {
+            self.0.get_or_init(|| {
+                let checked = Clock::now();
+                (checked, publication())
+            });
+        }
+        Ok(reply)
+    }
+
+    pub(super) fn start_if_checked(
+        &self,
+        rounds: &mut Option<SplitRounds>,
+    ) -> GateResult<Option<Clock>> {
+        if rounds.is_none()
+            && let Some((checked, baseline)) = self.0.get()
+        {
+            *rounds = Some(SplitRounds::start(*checked, baseline.clone()?)?);
+            return Ok(Some(*checked));
+        }
+        Ok(None)
+    }
+}
+
 pub(super) enum Event {
-    OldEcho,
-    NewEcho,
+    OldEchoComplete,
+    NewEchoComplete,
     Tick,
 }
 
@@ -323,14 +378,14 @@ pub(super) async fn observe_pair(
             result = &mut new, if new_reply.is_none() => {
                 let reply = result?;
                 if reply == CanaryReply::Echo {
-                    observe(Event::NewEcho)?;
+                    observe(Event::NewEchoComplete)?;
                 }
                 new_reply = Some(reply);
             }
             result = &mut old, if old_reply.is_none() => {
                 let reply = result?;
                 if reply == CanaryReply::Echo {
-                    observe(Event::OldEcho)?;
+                    observe(Event::OldEchoComplete)?;
                 }
                 old_reply = Some(reply);
             }
@@ -453,6 +508,31 @@ mod tests {
     use std::future::ready;
 
     #[test]
+    fn only_a_completed_echo_inside_the_split_watch_proves_old_service() {
+        let bound = Duration::from_secs(75);
+        let earlier = bound - Duration::from_nanos(1);
+        for mut last in [None, Some(earlier)] {
+            let original = last;
+            for late in [bound, bound + SAMPLE_INTERVAL] {
+                Echo.record_old_echo(&mut last, late, bound).unwrap();
+                assert_eq!(last, original);
+                assert!(
+                    UnknownExecution
+                        .record_old_echo(&mut last, late, bound)
+                        .is_err()
+                );
+            }
+        }
+        let mut last = None;
+        ClusterUnready
+            .record_old_echo(&mut last, earlier, bound)
+            .unwrap();
+        assert_eq!(last, None);
+        Echo.record_old_echo(&mut last, earlier, bound).unwrap();
+        assert_eq!(last, Some(earlier));
+    }
+
+    #[test]
     fn unavailability_alone_never_completes_a_refusal_watch() {
         use DeviceEvidence::{ClosedBeforeWelcome, ControlRefused, OwnerBusy};
         let unavailable = CanaryReply::parse_refusal(
@@ -515,9 +595,17 @@ mod tests {
             let observed = Some(Ok(reply));
             assert_eq!(finish_exchange("clean", observed, Ok(())), Ok(reply));
             let failed = EchoTask(Some(tokio::spawn(async { Err("connection failed") })));
+            let failed = failed.shutdown().await;
             let stalled = EchoTask(Some(tokio::spawn(std::future::pending::<GateResult>())));
+            let late = EchoTask(Some(tokio::spawn(async {
+                sleep(IO_BOUND).await;
+                Ok(())
+            })));
+            let late = late.shutdown().await;
+            assert_eq!(late, Err("canary connection join deadline"));
             for cleanup in [
-                failed.shutdown().await,
+                failed,
+                late,
                 stalled.shutdown().await,
                 Err("exchange deadline"),
             ] {
@@ -714,7 +802,7 @@ mod tests {
             },
             ready(Ok(Echo)),
             |event| {
-                if matches!(event, Event::NewEcho) {
+                if matches!(event, Event::NewEchoComplete) {
                     assert!(first_echo.replace(Clock::now()).is_none());
                 }
                 Ok(())
@@ -752,6 +840,75 @@ mod tests {
                 .map(|node| (node.to_owned(), version))
                 .collect(),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_cleanup_cannot_postpone_the_first_adoption_deadline() {
+        let first = FirstEcho::default();
+        let mut rounds = None;
+        let refusal = br#"{"code":"CLUSTER_UNREADY","execution":"not_dispatched"}"#;
+        let unexpected =
+            || -> GateResult<PublicationObservation> { panic!("unexpected publication read") };
+        assert_eq!(
+            first.check(503, refusal, b"echo", unexpected),
+            Ok(ClusterUnready)
+        );
+        assert!(first.check(200, b"wrong", b"echo", unexpected).is_err());
+        assert_eq!(first.start_if_checked(&mut rounds), Ok(None));
+        let broken = FirstEcho::default();
+        assert_eq!(
+            broken.check(200, b"echo", b"echo", || Err("baseline failed")),
+            Ok(Echo)
+        );
+        assert_eq!(broken.check(200, b"echo", b"echo", unexpected), Ok(Echo));
+        assert_eq!(broken.start_if_checked(&mut rounds), Err("baseline failed"));
+        let mut ticks = tokio::time::interval(SAMPLE_INTERVAL);
+        let start = Clock::now();
+        let cleanup = Duration::from_millis(1500);
+        let mut sampled_during_cleanup = false;
+        let (old, new) = observe_pair(
+            &mut ticks,
+            ready(Ok(ClusterUnready)),
+            async {
+                let checked = first.check(200, b"echo", b"echo", || Ok(publication(1, 4)));
+                let task = EchoTask(Some(tokio::spawn(async move {
+                    sleep(cleanup).await;
+                    Ok(())
+                })));
+                finish_exchange("delayed-success", Some(checked), task.shutdown().await)
+            },
+            |event| {
+                if let Some(checked) = first.start_if_checked(&mut rounds)? {
+                    assert_eq!(checked, start);
+                }
+                if matches!(event, Event::Tick)
+                    && let Some(watch) = &mut rounds
+                {
+                    sampled_during_cleanup |= start.elapsed() < cleanup;
+                    watch.observe(publication(2, 9), || Ok(relay(2, 9)))?;
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        CanaryReply::require_takeover(old, new).unwrap();
+        assert!(sampled_during_cleanup);
+        assert_eq!(first.check(200, b"echo", b"echo", unexpected), Ok(Echo));
+        assert_eq!(first.start_if_checked(&mut rounds), Ok(None));
+        let mut rounds = rounds.unwrap();
+        assert_eq!(rounds.started, start);
+        assert_eq!(rounds.baseline.membership_high_water, 1);
+        assert_eq!(rounds.target.as_ref().unwrap().checkpoint_version, 10);
+        // T+25.5 s is only 24 s after cleanup. A clock started at the
+        // completed exchange would wrongly accept the first adoption.
+        tokio::time::sleep_until(start + Duration::from_millis(25_500)).await;
+        assert!(Clock::now() < start + cleanup + PUBLISH_BOUND);
+        assert_eq!(
+            rounds.observe(publication(2, 10), || Ok(relay(2, 10))),
+            Err("new owner did not adopt the next confirmed round")
+        );
+        assert_eq!(rounds.adopted, 0);
     }
 
     // Hold one exchange from second 20 to second 27 on the paused clock.

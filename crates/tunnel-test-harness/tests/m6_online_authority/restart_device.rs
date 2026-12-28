@@ -120,6 +120,15 @@ impl DeviceProbe {
             }
             Err(reason) => Err(reason),
         };
+        // A direct OWNER_BUSY reply must meet the same deadline as the
+        // authenticated fallback. Always check the epoch, even on failure.
+        let result = result.and_then(|evidence| {
+            require(
+                tokio::time::Instant::now() < deadline,
+                "late device evidence",
+            )?;
+            Ok(evidence)
+        });
         let owner = self.unchanged(admin).await;
         if result.is_err() || owner.is_err() {
             eprintln!("restart device: evidence={result:?} unchanged_owner={owner:?}");

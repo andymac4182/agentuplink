@@ -7,7 +7,7 @@
 
 use super::*;
 use restart_checks::{
-    DeviceEvidence, Event, RefusalWatch, SAMPLE_INTERVAL, SplitRounds, observe_pair,
+    DeviceEvidence, Event, FirstEcho, RefusalWatch, SAMPLE_INTERVAL, SplitRounds, observe_pair,
     staged_checkpoint_progress,
 };
 use restart_device::{DeviceProbe, ready_session, stop_second};
@@ -314,9 +314,14 @@ impl Group {
     /// While the relays own the checkpoint permits, observe only the
     /// independent state file. Approval cleared its previous confirmation.
     async fn wait_for_fresh_publication(&self) -> GateResult<u64> {
+        let started = Instant::now();
         timeout(PUBLISH_BOUND, async {
             loop {
                 if let Some(confirmed) = self.fixture.publication(None)?.confirmed {
+                    require(
+                        started.elapsed() < PUBLISH_BOUND,
+                        "late authority confirmation",
+                    )?;
                     return Ok(confirmed.membership_version);
                 }
                 sleep(Duration::from_millis(100)).await;
@@ -358,12 +363,13 @@ impl Group {
         admin: &mut redis::aio::MultiplexedConnection,
         before: &(String, Option<String>),
     ) -> GateResult {
+        let started = Instant::now();
         timeout(PUBLISH_BOUND, async {
             loop {
                 let (run, marker) = self.transition(admin).await?;
                 require(marker == before.1, "approval replaced a staged transition")?;
                 if run == self.fixture.redis_run {
-                    return Ok::<(), &'static str>(());
+                    return require(started.elapsed() < PUBLISH_BOUND, "late transition commit");
                 }
                 require(run == before.0, "unexpected intermediate run binding")?;
                 sleep(Duration::from_millis(100)).await;
@@ -462,6 +468,7 @@ impl Group {
 
     async fn all_unready(&self) -> GateResult {
         for relay in &self.fixture.relays {
+            let started = Instant::now();
             let (status, _) = common::health_request(
                 relay.consumer,
                 &self.fixture.pki.server_ca.certificate_der,
@@ -470,6 +477,10 @@ impl Group {
             .await
             .map_err(|_| "read a relay's readiness")?;
             require(status == 503, "a relay accepted an unapproved or older run")?;
+            require(
+                started.elapsed() < common::PROBE_TIMEOUT,
+                "late readiness refusal",
+            )?;
         }
         Ok(())
     }
@@ -481,6 +492,7 @@ impl Group {
             "a relay process is missing",
         )?;
         for (relay, process) in fixture.relays.iter().zip(&mut fixture.relay_processes) {
+            let started = Instant::now();
             wait_for_ready(
                 process,
                 relay.consumer,
@@ -488,6 +500,10 @@ impl Group {
             )
             .await
             .map_err(|_| "a serving relay did not return to readiness")?;
+            require(
+                started.elapsed() < common::READY_DEADLINE,
+                "late relay readiness",
+            )?;
         }
         Ok(())
     }
@@ -498,9 +514,14 @@ where
     F: Future<Output = (Group, GateResult)> + Send + 'static,
 {
     let group = Group::start(mode).await.expect("start the group");
+    let started = Instant::now();
     let (group, outcome) = timeout(SCENARIO_BOUND, scenario(group))
         .await
         .expect("the scenario ran past its bound");
+    let outcome = outcome.and(require(
+        started.elapsed() < SCENARIO_BOUND,
+        "late scenario result",
+    ));
     let Group {
         mut fixture,
         redis,
@@ -1157,12 +1178,17 @@ impl Group {
         let relay = &self.fixture.relays[2];
         let ca = &self.fixture.pki.server_ca.certificate_der;
         for (path, expected) in [("/livez", 200), ("/readyz", 503)] {
+            let started = Instant::now();
             let (status, _) = common::health_request(relay.consumer, ca, path)
                 .await
                 .map_err(|_| "pinned relay health unavailable")?;
             require(
                 status == expected,
                 "the pinned member did not stay live and unready",
+            )?;
+            require(
+                started.elapsed() < common::PROBE_TIMEOUT,
+                "late pinned relay health",
             )?;
         }
         self.probe(2, "pinned-third").await?.require_refusal()?;
@@ -1224,19 +1250,29 @@ impl Group {
         )?;
         // As its supervisor does: a relay that starts again needs a newer
         // record of its group than the one it noted, and ends without it.
-        let started = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
+            require(
+                Instant::now() < deadline,
+                "replacement relay startup deadline",
+            )?;
             let relay = &self.fixture.relays[2];
             let mut process = self.spawn_member(2, binary, opt_in).await?;
+            let readiness = Instant::now() + common::READY_DEADLINE;
             let ready = wait_for_ready(
                 &mut process,
                 relay.consumer,
                 &self.fixture.pki.server_ca.certificate_der,
             )
             .await;
-            if ready.is_ok() || started.elapsed() > Duration::from_secs(60) {
+            let completed = Instant::now();
+            if ready.is_ok() || completed >= deadline {
                 self.fixture.relay_processes.push(process);
-                return ready.map_err(|_| "the replacement relay did not become ready");
+                ready.map_err(|_| "the replacement relay did not become ready")?;
+                return require(
+                    completed < deadline.min(readiness),
+                    "replacement relay became ready too late",
+                );
             }
             process
                 .shutdown(PROCESS_BOUND)
@@ -1296,22 +1332,26 @@ impl Group {
         let started = Instant::now();
         loop {
             self.fixture.connector = ready_session(self.fixture.client_config.clone()).await?;
-            if self.fixture.connector.is_some() {
-                break;
-            }
             require(
                 started.elapsed() < PROCESS_BOUND * 2,
                 "the device did not join",
             )?;
+            if self.fixture.connector.is_some() {
+                break;
+            }
             sleep(Duration::from_millis(500)).await;
         }
         // The others route to a relay that is back once its peers have seen it.
         let started = Instant::now();
-        while !self.probe(0, "to-the-other-way").await?.served()? {
+        loop {
+            let served = self.probe(0, "to-the-other-way").await?.served()?;
             require(
                 started.elapsed() < PUBLISH_BOUND,
                 "no route to the third relay",
             )?;
+            if served {
+                break;
+            }
             sleep(Duration::from_millis(500)).await;
         }
         self.call(2, "on-the-other-way").await?;
@@ -1348,22 +1388,18 @@ scenario!(
             .ok_or("missing original device epoch")?;
         device.require_copy(&group.fixture.redis_run, original)?;
         let mut watch = RefusalWatch::default();
-        let mut served = Duration::ZERO;
+        let mut served = None;
         let watched = Duration::from_secs(75);
         while split.elapsed() < watched {
             let old = group.probe(2, "old-relay").await?;
-            if old == CanaryReply::Echo {
-                served = split.elapsed();
-            } else {
-                old.require_refusal()?;
-            }
+            old.record_old_echo(&mut served, split.elapsed(), watched)?;
             watch.canary(group.probe(1, "no-command-copy").await?)?;
             watch.device(device.check(&mut admin).await?, split.elapsed() < watched)?;
             sleep(Duration::from_millis(250)).await;
         }
         device.finish(&mut admin, "no-command-copy", watch).await?;
-        eprintln!("two Redis, no command: the old relay served for {served:?}");
-        require(!served.is_zero(), "the old relay served no call at all")?;
+        let served = served.ok_or("no completed old-relay echo within the split watch")?;
+        eprintln!("two Redis, no command: last timely old-relay echo at {served:?}");
         group.authority_ends().await
     }
 );
@@ -1457,7 +1493,8 @@ impl Group {
         split: Instant,
         session: &mut Option<ConnectionHandle>,
     ) -> GateResult {
-        let mut old_served = Duration::ZERO;
+        let mut old_served = None;
+        let first = FirstEcho::default();
         let mut rounds: Option<SplitRounds> = None;
         let mut ticks = tokio::time::interval(SAMPLE_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1467,41 +1504,43 @@ impl Group {
                 *session = ready_session(self.second_device()).await?;
             }
             let fixture = &self.fixture;
-            let probe = |relay, phase| {
-                fixture.exchange_at(relay, phase, &fixture.consumer_token, CanaryReply::parse)
-            };
+            // exchange_at calls this checker on the bounded body, before
+            // dropping the sender or waiting for the HTTP connection task.
+            let new = fixture.exchange_at(
+                1,
+                "new-owner",
+                &fixture.consumer_token,
+                |status, body, expected| {
+                    first.check(status, body, expected, || fixture.publication(None))
+                },
+            );
             let observe = |event| {
+                if let Some(checked) = first.start_if_checked(&mut rounds)? {
+                    require(
+                        session.is_some(),
+                        "new owner answered without a new session",
+                    )?;
+                    eprintln!(
+                        "two Redis, wrong word: last completed old echo {old_served:?}, first checked new echo {:?}",
+                        checked.into_std().saturating_duration_since(split)
+                    );
+                }
                 match event {
-                    Event::OldEcho => old_served = split.elapsed(),
-                    Event::NewEcho if rounds.is_none() => {
-                        require(
-                            session.is_some(),
-                            "new owner answered without a new session",
-                        )?;
-                        let started = tokio::time::Instant::now();
-                        rounds = Some(SplitRounds::start(started, fixture.publication(None)?)?);
-                        eprintln!(
-                            "two Redis, wrong word: old owner until {old_served:?}, new one from {:?}",
-                            split.elapsed()
-                        );
+                    Event::OldEchoComplete => old_served = Some(split.elapsed()),
+                    Event::NewEchoComplete => {
+                        require(rounds.is_some(), "new echo missing its checked baseline")?
                     }
                     Event::Tick => {
                         if let Some(watch) = &mut rounds {
                             watch.sample(fixture)?;
                         }
                     }
-                    Event::NewEcho => {}
                 }
                 Ok(())
             };
             let sent = tokio::time::Instant::now();
-            let (old, new) = observe_pair(
-                &mut ticks,
-                probe(2, "old-owner"),
-                probe(1, "new-owner"),
-                observe,
-            )
-            .await?;
+            let (old, new) =
+                observe_pair(&mut ticks, self.probe(2, "old-owner"), new, observe).await?;
             if let Some(watch) = &mut rounds {
                 // This includes the very first new echo. Complete every
                 // in-flight pair even when the second adoption arrives.
