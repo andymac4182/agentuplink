@@ -641,19 +641,19 @@ impl MembershipFenceFile {
         let still_here = |file: &File| {
             let opened = Observed::file(file).map_err(|_| Error::Io)?;
             #[cfg(unix)]
-            {
+            let links = {
                 use std::os::unix::fs::MetadataExt;
-                if opened.nlink() != 1 {
-                    return Err(Error::PathChanged);
-                }
-            }
+                opened.nlink()
+            };
             #[cfg(windows)]
-            if winapi_util::file::information(file)
+            let links = winapi_util::file::information(file)
                 .map_err(|_| Error::Io)?
-                .number_of_links()
-                != 1
-            {
-                return Err(Error::PathChanged);
+                .number_of_links();
+            #[cfg(any(unix, windows))]
+            match links {
+                1 => {}
+                2 if self.has_creation_link(&opened)? => {}
+                _ => return Err(Error::PathChanged),
             }
             let current = Observed::path_no_follow(&self.path).map_err(|_| Error::PathChanged)?;
             if !same_file_metadata(&opened, &current) {
@@ -667,6 +667,43 @@ impl MembershipFenceFile {
             .map_err(|_| Error::Io)?;
         file.sync_all().map_err(|_| Error::DurableSync)?;
         still_here(&file)
+    }
+
+    // A crash after publishing the first hard link can leave both names
+    // for the same file. Only accept the writer's exact temporary name in
+    // this private directory, and only as the one other link. Do not unlink
+    // a pathname found by scanning: it might be replaced after inspection.
+    #[cfg(any(unix, windows))]
+    fn has_creation_link(
+        &self,
+        opened: &Observed,
+    ) -> Result<bool, MembershipVersionStateStoreError> {
+        use MembershipVersionStateStoreError as Error;
+
+        let parent = parent_directory(&self.path);
+        ensure_parent_directory(parent)?;
+        for entry in fs::read_dir(parent).map_err(|_| Error::Io)? {
+            let entry = entry.map_err(|_| Error::Io)?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some((_, suffix)) = name.rsplit_once(".tmp-") else {
+                continue;
+            };
+            let Ok(id) = uuid::Uuid::try_parse(suffix) else {
+                continue;
+            };
+            if id.get_version_num() != 4
+                || id.get_variant() != uuid::Variant::RFC4122
+                || self.temporary_name(id)? != name
+            {
+                continue;
+            }
+            let alias = Observed::path_no_follow(&entry.path()).map_err(|_| Error::PathChanged)?;
+            if alias.is_file() && same_file_metadata(opened, &alias) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn validate_envelope(
@@ -706,15 +743,16 @@ impl MembershipFenceFile {
 
         let mut timing = SaveTiming::default();
         let temp = self.write_temporary(bytes, &mut timing)?;
-        let result = match fs::hard_link(&temp, &self.path) {
+        let result = fs::hard_link(&temp, &self.path);
+        // Sync the final directory state including the temporary unlink.
+        let _ = fs::remove_file(&temp);
+        match result {
             Ok(()) => sync_parent_directory(parent, &parent_metadata),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 Err(MembershipVersionStateStoreError::AlreadyExists)
             }
             Err(_) => Err(MembershipVersionStateStoreError::Io),
-        };
-        let _ = fs::remove_file(&temp);
-        result
+        }
     }
 
     fn replace_atomically(
@@ -737,6 +775,15 @@ impl MembershipFenceFile {
         result
     }
 
+    fn temporary_name(&self, id: uuid::Uuid) -> Result<String, MembershipVersionStateStoreError> {
+        let name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(MembershipVersionStateStoreError::InvalidPath)?;
+        Ok(format!(".{name}.tmp-{}", id.simple()))
+    }
+
     fn write_temporary(
         &self,
         bytes: &[u8],
@@ -745,14 +792,7 @@ impl MembershipFenceFile {
         let parent = parent_directory(&self.path);
         let _parent_metadata = ensure_parent_directory(parent)?;
         for _ in 0..MAX_TEMP_FILE_ATTEMPTS {
-            let temp_name = format!(
-                ".{}.tmp-{}",
-                self.path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or(MembershipVersionStateStoreError::InvalidPath)?,
-                uuid::Uuid::new_v4().simple()
-            );
+            let temp_name = self.temporary_name(uuid::Uuid::new_v4())?;
             let temp = parent.join(temp_name);
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
@@ -1560,6 +1600,51 @@ mod tests {
 
     #[cfg(any(unix, windows))]
     #[test]
+    fn interrupted_first_digest_link_allows_refresh_and_retirement() {
+        let directory = TestDirectory::new();
+        let primary = MembershipFenceFile {
+            path: directory.state_path(),
+            identity: identity(),
+        };
+        let beside = primary.beside().expect("sibling");
+        let parent = ensure_parent_directory(&directory.0).expect("private parent");
+        let bytes = primary.encode_digests(&digests(2)).expect("original");
+        let temp = beside
+            .write_temporary(&bytes, &mut SaveTiming::default())
+            .expect("temporary");
+        fs::hard_link(&temp, &beside.path).expect("publish");
+        sync_parent_directory(&directory.0, &parent).expect("sync both names");
+        // Simulate a stop before the writer removes its temporary name.
+        assert_eq!(primary.load_digests().expect("initial"), digests(2));
+        let foreign = directory.0.join("also-used");
+        fs::hard_link(&beside.path, &foreign).expect("third name");
+        assert_eq!(
+            primary.save_digests(&digests(3)),
+            Err(MembershipVersionStateStoreError::PathChanged)
+        );
+        assert_eq!(
+            primary.retire_digests(),
+            Err(MembershipVersionStateStoreError::PathChanged)
+        );
+        assert_eq!(fs::read(&foreign).expect("preserved"), bytes);
+        fs::remove_file(foreign).expect("restore interrupted creation");
+
+        primary.save_digests(&digests(3)).expect("refresh");
+        assert_eq!(primary.load_digests().expect("updated"), digests(3));
+        let fresh =
+            MembershipVersionStateStore::bootstrap(&primary.path, identity()).expect("retire");
+        assert_eq!(
+            fresh.file.load_digests().expect("empty"),
+            MembershipRecordDigests::default()
+        );
+        assert_eq!(
+            fs::read(&temp).expect("temporary"),
+            fs::read(&beside.path).expect("retired")
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
     fn shared_digest_inode_is_neither_retired_nor_rewritten() {
         let directory = TestDirectory::new();
         let primary = MembershipFenceFile {
@@ -1567,8 +1652,26 @@ mod tests {
             identity: identity(),
         };
         primary.save_digests(&digests(2)).expect("seed");
-        let sibling = primary.beside().expect("sibling").path;
-        fs::hard_link(&sibling, directory.0.join("also-used")).expect("link");
+        let sibling = primary.beside().expect("sibling");
+        let bytes = fs::read(&sibling.path).expect("original");
+        // A real temporary with identical bytes but a different file identity
+        // cannot explain this alias, nor can a similar-looking name.
+        let decoy = sibling
+            .write_temporary(&bytes, &mut SaveTiming::default())
+            .expect("decoy");
+        #[cfg(unix)]
+        {
+            let symlink = sibling
+                .temporary_name(uuid::Uuid::new_v4())
+                .expect("symlink name");
+            std::os::unix::fs::symlink(&sibling.path, directory.0.join(symlink)).expect("symlink");
+        }
+        let alias = directory.0.join(
+            sibling
+                .temporary_name(uuid::Uuid::nil())
+                .expect("lookalike"),
+        );
+        fs::hard_link(&sibling.path, &alias).expect("link");
         assert_eq!(
             primary.retire_digests(),
             Err(MembershipVersionStateStoreError::PathChanged)
@@ -1578,6 +1681,8 @@ mod tests {
             Err(MembershipVersionStateStoreError::PathChanged)
         );
         assert_eq!(primary.load_digests().expect("preserved"), digests(2));
+        assert_eq!(fs::read(alias).expect("alias"), bytes);
+        assert_eq!(fs::read(decoy).expect("decoy"), bytes);
     }
 
     #[cfg(feature = "rolling-update")]
