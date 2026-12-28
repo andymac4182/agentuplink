@@ -12585,13 +12585,13 @@ impl RelayActor {
             }
         };
         // Every RESET retains its reason through ACK, independently of
-        // the encoded writer copy. FIN has no retained payload. An overload
-        // RESET also needs reserved room to publish the writer copy.
-        let overload_reset = stream
-            .sequence
-            .direction(Direction::ConnectorToRelay)
-            .discarding_data()
-            && matches!(terminal, Terminal::Reset(_));
+        // the encoded writer copy. FIN has no retained payload. A deferred
+        // peer RESET reply is flow control just like the inline reply, even
+        // when the first attempt ran out of writer slots rather than bytes.
+        let receive = stream.sequence.direction(Direction::ConnectorToRelay);
+        let reserved_reset = matches!(terminal, Terminal::Reset(_))
+            && (receive.discarding_data()
+                || matches!(receive.receive_terminal(), Some(Terminal::Reset(_))));
         let retained = frame.payload.len();
         if !reserve_m2_inbound_bytes(&queue_budget, stream, frame.kind, retained) {
             return false;
@@ -12601,7 +12601,7 @@ impl RelayActor {
             &queue_budget,
             &mut stream.sequence,
             frame,
-            overload_reset,
+            reserved_reset,
         ) {
             release_m2_bytes(&queue_budget, stream, retained);
             return false;
