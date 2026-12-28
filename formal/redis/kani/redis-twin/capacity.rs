@@ -49,14 +49,15 @@ fn twin_claim() {
         drop(queued);
         assert!(gate.used.load(Ordering::Relaxed) == word(items, bytes, held + 1));
         drop(ticket);
-    } else if !closed && head {
-        // If both resources are missing either one may be awaited first.
-        let applicable = match result {
-            Ok(SLOT_WAIT) => held == slots as u64,
-            Ok(QUEUE_WAIT) => items == queue as u64 || bytes + n > limit as u64,
-            _ => false,
-        };
-        assert!(applicable, "no applicable wake condition");
+    } else if !closed {
+        // Wide claims try the separate slot first. Inline claims check
+        // queue pressure and older waiters before the packed caller field.
+        let queue_blocked = (!head && (wait_queue || wait_slot))
+            || items == queue as u64
+            || bytes + n > limit as u64;
+        let slot_first = held == slots as u64 && (!inline || !queue_blocked);
+        let reason = if slot_first { SLOT_WAIT } else { QUEUE_WAIT };
+        assert!(result == Ok(reason), "wrong admission wake condition");
     }
     assert!(gate.used.load(Ordering::Relaxed) == before);
     assert!(
@@ -69,7 +70,7 @@ fn twin_claim() {
     }
     kani::cover!(accepted && inline && held == 4094, "last inline slot");
     kani::cover!(
-        accepted && !inline && held == 4095,
+        accepted && slots == 4096 && held == 4095,
         "first wide configuration"
     );
     kani::cover!(

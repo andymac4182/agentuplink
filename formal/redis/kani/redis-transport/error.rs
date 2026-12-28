@@ -7,12 +7,12 @@ fn transport_lost_reply() {
     let sent = Gone::new();
     // A kept caller must lose the previous submission's marker on hand_over.
     if kani::any() {
-        sent.set();
+        assert!(sent.set());
     }
     sent.reset();
     let committed: bool = kani::any();
     if committed {
-        sent.set();
+        assert!(sent.set());
     }
     let why = if kani::any() {
         Kind::Closed

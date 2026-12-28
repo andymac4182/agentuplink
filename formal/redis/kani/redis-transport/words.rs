@@ -62,9 +62,73 @@ fn transport_reservation() {
         "count alone"
     );
     kani::cover!(
-        queued && accepted && bytes == Taken::BYTES && commands == Taken::COMMANDS,
+        queued
+            && accepted
+            && bytes == Taken::BYTES
+            && commands == Taken::COMMANDS
+            && add > 0
+            && n > 0
+            && count + add == commands
+            && size + n == bytes,
         "maximum limits through waiter path"
     );
+}
+
+// Releasing one reservation must leave the other live, even for equal-sized
+// reservations. The ownership rule for choosing which one to return is in Lean.
+#[kani::proof]
+#[kani::unwind(3)]
+fn transport_partial_refund() {
+    let (a, b, x, y): (usize, usize, usize, usize) = kani::any();
+    kani::assume((1..=Taken::COMMANDS).contains(&a) && (1..=Taken::COMMANDS).contains(&b));
+    kani::assume((1..=Taken::BYTES).contains(&x) && (1..=Taken::BYTES).contains(&y));
+    kani::assume(a + b <= Taken::COMMANDS && x + y <= Taken::BYTES);
+    let gate = Taken::new(a + b, x + y);
+    let first = Taken::share(a, x);
+    let second = Taken::share(b, y);
+    assert!(gate.enter(first) && gate.enter(second));
+    assert!(!gate.leave(first));
+    assert!(
+        gate.word.load(Ordering::Acquire) == second,
+        "refund cleared a live charge"
+    );
+    assert!(!gate.enter(Taken::share(a + b, x + y)));
+    assert!(gate.enter(first));
+    assert!(!gate.leave(second));
+    assert!(gate.word.load(Ordering::Acquire) == first);
+    assert!(!gate.leave(first));
+    assert!(gate.word.load(Ordering::Acquire) == 0);
+    kani::cover!(a == b && x == y, "equal charges");
+    kani::cover!(a != b && x != y && x + y == Taken::BYTES, "full byte field");
+}
+
+// Each round starts with exclusive ownership of the returned parcel.
+// Loom checks concurrent races. Here we check both serial orders and retries.
+#[kani::proof]
+#[kani::unwind(3)]
+fn transport_claim() {
+    let decision = Gone::new();
+    let order: [bool; 2] = kani::any();
+    for dispatch_first in order {
+        assert!(!decision.get());
+        let granted = if dispatch_first {
+            decision.set()
+        } else {
+            decision.withdraw()
+        };
+        assert!(granted, "old decision blocked fresh owner");
+        assert!(
+            !decision.set() && !decision.withdraw(),
+            "second decision succeeded"
+        );
+        assert!(
+            decision.get() == dispatch_first,
+            "claim changed after arbitration"
+        );
+        decision.reset();
+    }
+    kani::cover!(order == [false, true], "withdraw before next handoff");
+    kani::cover!(order == [true, false], "sent marker cleared on reuse");
 }
 
 // Check four sequential notification or consumption steps against the

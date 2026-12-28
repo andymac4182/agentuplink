@@ -21,8 +21,12 @@ toolchain installation, exact commands, negative controls, assumptions and
 cleanup for AU-FORMAL-01. Kani checks selected production Rust transitions
 in `redis-transport` and `redis-twin`. Lean checks general lifecycle, credit,
 FIFO, slot reuse and script fallback properties of the corresponding models.
-Both run locally without a Redis process. They complement the client tests,
-Loom interleavings and shared contract tests. Neither is a default build step.
+Both run locally without a Redis process. The separate
+[Loom checks](../crates/redis-transport/loom/tests/claims.rs) exercise the
+production claim and notification words across two threads, including a
+publication that misses the first collection and shares an earlier wake.
+Run these alongside the [driver schedules](#shared-redis-driver-schedules)
+and shared contract tests. None of the formal checks is a default build step.
 
 ## Current bootstrap checks
 

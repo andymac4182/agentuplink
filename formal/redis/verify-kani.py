@@ -14,8 +14,17 @@ ROOT = HERE.parent.parent
 # module -> proof name -> required number of satisfiable coverage properties
 PROOFS = {
     "redis-transport": {
-        "words": {"transport_reservation": 4, "transport_withdrawals": 2},
+        "words": {
+            "transport_reservation": 4, "transport_withdrawals": 2,
+            "transport_claim": 2, "transport_partial_refund": 2,
+        },
         "error": {"transport_lost_reply": 2, "transport_script_code": 2},
+        "shared": {
+            "transport_dispatch": 5,
+            "transport_queued_expiry": 3,
+            "transport_owed_expiry": 3,
+            "transport_ready_reply": 3,
+        },
         "reply": {
             "transport_reply_budget": 4,
             "transport_reply_cursor": 2,
@@ -44,6 +53,12 @@ CONTROLS = {
         "after & BYTES > self.bytes", "after & BYTES > self.bytes + 1",
         "transport admission differs from component limits",
     ),
+    ("redis-transport", "shared"): (
+        "transport_dispatch",
+        "if !parcel.sent.set() {\n                continue;\n            }",
+        "let _ = parcel.sent.set();",
+        "lost claim reached the output buffer",
+    ),
     ("redis-twin", "handoff"): (
         "twin_lost_reply",
         "*cell.state.get_mut() & SENT == 0", "*cell.state.get_mut() & SENT != 0",
@@ -56,17 +71,35 @@ CONTROLS = {
 }
 
 
-def stage_target(crate):
-    """Reuse the exact lane types and operations with observable resource drops."""
-    source = (crate / "src/lane.rs").read_text()
-    blocks = []
-    for header in ("pub(crate) enum Group {", "pub(crate) enum Target {", "impl Target {"):
-        check(source.count(header) == 1, f"Missing or ambiguous Target item: {header}")
-        start = source.index(header)
-        # The first closing brace at column zero ends this top-level item.
-        end = source.index("\n}", start) + 2
-        blocks.append(source[start:end])
-    (crate / "proof-target.rs").write_text("\n\n".join(blocks))
+def item(source, header):
+    """Copy a rustfmt-formatted item up to its matching indentation."""
+    check(source.splitlines().count(header) == 1, f"Missing or ambiguous item: {header}")
+    start = source.index("\n" + header + "\n") + 1
+    close = "\n" + header[:len(header) - len(header.lstrip())] + "}"
+    end = source.index(close + "\n", start) + len(close)
+    return source[start:end]
+
+
+def stage_transitions(crate):
+    """Use the original transitions with observable returns or resource drops."""
+    if crate.name == "redis-twin":
+        source = (crate / "src/lane.rs").read_text()
+        headers = ("pub(crate) enum Group {", "pub(crate) enum Target {", "impl Target {")
+        (crate / "proof-target.rs").write_text("\n\n".join(item(source, h) for h in headers))
+    else:
+        source = (crate / "src/shared.rs").read_text()
+        request = (crate / "src/request.rs").read_text()
+        blocks = [
+            item(request, "pub(crate) struct Parcel {"),
+            item(request, "impl Parcel {"),
+            item(source, "struct Owed {"),
+            "impl Driver {",
+            item(source, "    fn gather(&mut self) {"),
+            item(source, "    fn expire(&mut self, now: Instant) {"),
+            item(source, "    fn deliver(parcel: Box<Parcel>) {"),
+            "}",
+        ]
+        (crate / "proof-driver.rs").write_text("\n\n".join(blocks))
 
 
 def stage(work):
@@ -86,8 +119,7 @@ def stage(work):
         for name in ("Cargo.toml", "README.md", "tests"):
             (dst / name).symlink_to(src / name)
         shutil.copytree(src / "src", dst / "src")
-        if src.name == "redis-twin":
-            stage_target(dst)
+        stage_transitions(dst)
         proofs = HERE / "kani" / src.name
         if {p.stem for p in proofs.glob("*.rs")} != set(PROOFS[src.name]):
             raise SystemExit(f"Proof inventory mismatch for {src.name}")
@@ -146,11 +178,12 @@ def validate(report, expected, negative):
         print(f"{name} passed, {covers['total']} covers reached", flush=True)
 
 
-def run_kani(target, report, args, expected, negative=None, *, env=None):
+def run_kani(target, report, args, expected, negative=None, *, timeout_seconds, env=None):
     check(shutil.disk_usage(target).free > 7 * 2**30, "Need 7 GiB available before checking")
     args.extend([
         "--target-dir", target, "--output-format", "terse", "-Z", "export-json",
-        "--export-json", report, "-Z", "unstable-options", "--harness-timeout", "300s",
+        "--export-json", report, "-Z", "unstable-options",
+        "--harness-timeout", f"{timeout_seconds}s",
     ])
     if negative:
         print(f"Checking a deliberate mutation. Expecting: {negative}", flush=True)
@@ -161,16 +194,25 @@ def run_kani(target, report, args, expected, negative=None, *, env=None):
           f"Unexpected verifier status for {report.stem}: {result.returncode}")
 
 
-def verify(driver, target, work, crate, *, mutate=None):
-    expected = {
+def inventory(crate, selected):
+    return {
         f"{module}::proofs::{name}": count
         for module, harnesses in PROOFS[crate].items()
         for name, count in harnesses.items()
+        if not selected or name in selected
     }
+
+
+def verify(driver, target, work, crate, *, timeout_seconds, selected, mutate=None):
+    expected = inventory(crate, selected)
     report = work / f"{crate}-{mutate or 'positive'}.json"
     args = [driver, "kani", "--manifest-path", work / "Cargo.toml", "-p", crate, "--lib"]
     if mutate is None:
-        run_kani(target, report, args, expected)
+        if selected:
+            args.append("--exact")
+            for name in expected:
+                args.extend(["--harness", name])
+        run_kani(target, report, args, expected, timeout_seconds=timeout_seconds)
         return
     name, old, new, negative = CONTROLS[crate, mutate]
     package = work / "crates" / crate
@@ -181,13 +223,12 @@ def verify(driver, target, work, crate, *, mutate=None):
     args.extend(["--exact", "--harness", full])
     try:
         file.write_text(text.replace(old, new))
-        if mutate == "lane":
-            stage_target(package)
-        run_kani(target, report, args, {full: expected[full]}, negative)
+        stage_transitions(package)
+        run_kani(target, report, args, {full: expected[full]}, negative,
+                 timeout_seconds=timeout_seconds)
     finally:
         file.write_text(text)
-        if mutate == "lane":
-            stage_target(package)
+        stage_transitions(package)
 
 
 def main():
@@ -195,7 +236,14 @@ def main():
     parser.add_argument("tools", type=Path, help="Directory populated by install.sh")
     parser.add_argument("--negative", action="store_true", help="Also check the client mutations")
     parser.add_argument("--crate", choices=PROOFS, help="Check just this client")
+    parser.add_argument("--harness", action="append", default=[],
+                        help="Check a named harness, e.g. transport_claim (repeatable)")
+    parser.add_argument("--timeout-seconds", type=int, default=45,
+                        help="Solver wall time per harness, including controls (default 45)")
     options = parser.parse_args()
+    if options.timeout_seconds < 1:
+        parser.error("--timeout-seconds must be positive")
+    print(f"Per-harness timeout: {options.timeout_seconds}s", flush=True)
     tools = options.tools.resolve()
     kani = tools / "kani-0.69.0/bin"
     driver = kani / "kani-driver"
@@ -210,25 +258,38 @@ def main():
         PATH=str(kani) + os.pathsep + os.environ["PATH"],
         CARGO_TARGET_DIR=str(target),
         CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0", CARGO_INCREMENTAL="0",
+        CARGO_BUILD_JOBS="1",
     )
     crates = [options.crate] if options.crate else list(PROOFS)
-    controls = [(c, m) for c, m in CONTROLS if options.negative and c in crates]
+    selected = set(options.harness)
+    groups = {c: inventory(c, selected) for c in crates}
+    timers = "redis-twin" in crates and (not selected or bool(selected.intersection(TIMERS)))
+    names = [n.split("::")[-1] for group in groups.values() for n in group]
+    if timers:
+        names.extend(TIMERS)
+    if selected and sorted(options.harness) != sorted(names):
+        parser.error("Unknown, duplicate or out-of-scope --harness")
+    controls = [(c, m) for (c, m), (name, *_) in CONTROLS.items()
+                if options.negative and c in crates and name in names]
+    if options.negative and not controls:
+        parser.error("No negative control for the selected harnesses")
     with tempfile.TemporaryDirectory(prefix="redis-kani-", dir=target) as tmp:
         work = Path(tmp)
         stage(work)
-        for crate in crates:
-            verify(driver, target, work, crate)
-        if "redis-twin" in crates:
+        for crate, group in groups.items():
+            if group:
+                verify(driver, target, work, crate, timeout_seconds=options.timeout_seconds,
+                       selected=selected)
+        if timers:
             # Compile the actual deadline index against an ordered tick type.
             run_kani(target, work / "timers.json", [driver, HERE / "timers.rs"], TIMERS,
+                     timeout_seconds=options.timeout_seconds,
                      env=dict(os.environ, RUSTFLAGS="--edition=2024 --check-cfg=cfg(test)"))
         for crate, module in controls:
-            verify(driver, target, work, crate, mutate=module)
-    counts = [
-        count for crate in crates for module in PROOFS[crate].values()
-        for count in module.values()
-    ]
-    if "redis-twin" in crates:
+            verify(driver, target, work, crate, timeout_seconds=options.timeout_seconds,
+                   selected=selected, mutate=module)
+    counts = [count for group in groups.values() for count in group.values()]
+    if timers:
         counts.extend(TIMERS.values())
     print(f"Kani verified {len(counts)} harnesses, reached {sum(counts)} covers "
           f"and detected {len(controls)} deliberate mutations")
