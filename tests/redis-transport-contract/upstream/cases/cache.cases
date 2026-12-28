@@ -1,0 +1,24 @@
+# Client-side cache assertions are excluded even when their data path has a useful control.
+[redis/src/caching/bench_harness.rs]
+81 98 108 | - runtime::uncached | = | Neither client has a cache benchmark harness, opt-in mode or hit and invalidation policy.
+[redis/src/caching/cache_manager.rs]
+383 | - | = | No per-command client TTL.
+469 501 | - runtime::uncached | = | No command cache key or GET/MGET cache sharing. Exercise argument boundaries and live reads separately.
+528 586 | - wire::refuses_resp3 | = | No invalidation push or shared epoch across cache managers.
+[redis/src/caching/config.rs]
+54 | - | = | No default client TTL or cache configuration.
+[redis/src/caching/sharded_lru.rs]
+289 334 368 | - | = | No client LRU expiry, shared-value storage or command-key index.
+414 445 483 522 | - | = | No cache flush epoch or deferred insertion after invalidation.
+[redis/examples/async-caching.rs]
+main | - runtime::uncached | = | No caching throughput example, cache statistics or RESP3 negotiation. Check repeated live reads instead.
+[redis/tests/test_cache.rs]
+40 98 337 356 403 469 | - runtime::uncached | = | No opt-in or transparent cache, typed sharing, hits or misses. Check repeated GET, MGET and grouped requests via two live connections.
+154 224 | - | = | No per-JSON-path client cache or hit counters, even when JSON commands can be sent.
+525 588 | - runtime::uncached | = | No cached command key segmentation. Verify distinct hash field arguments and absent reads. Only transport also checks GETRANGE boundaries.
+695 1230 | - | = | No cache insert from in-flight responses and no invalidation or flush epoch.
+726 787 850 909 | - | = | No cache statistics across reconnects, distributed MGET cache or cluster slot invalidation.
+1100 1119 | - runtime::uncached | - | No caching of read-only patterns or BITCOUNT. Transport verifies live repeated KEYS and bit counts. Twin lacks both verbs.
+1173 | - group::ordered_updates | = | No pipeline composed entirely of cache hits. Check ordinary pipeline progress separately.
+1194 | - runtime::uncached | = | No invalidation counters. Confirm both deleted keys are absent and the unchanged third is still available.
+1262 | - runtime::uncached | - | No tracked cache invalidation. Verify post-FLUSHDB and post-FLUSHALL reads only through transport.

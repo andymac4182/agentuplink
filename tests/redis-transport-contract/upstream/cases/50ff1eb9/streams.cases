@@ -1,0 +1,3 @@
+[redis/src/commands/streams.rs]
+xackdel_unknown_code | - streams::retention::status_shapes | - runtime::excluded_verbs | No typed XAckDelStatusCode conversion or diagnostic for unknown code 3. Transport must preserve it in position. Twin refuses XACKDEL.
+xdelex_non_integer_reply | - streams::retention::status_shapes | - runtime::excluded_verbs | No typed XDelExStatusCode conversion or diagnostic for nil. Transport must preserve a null distinct from -1. Twin refuses XDELEX.

@@ -1,0 +1,16 @@
+[redis/tests/test_script.rs]
+11 | scripts::write_and_read | = | A GET result and an argument survive in distinct returned array positions.
+28 40 | scripts::cold_pipeline | - scripts::cold_pipeline | Explicit SCRIPT LOAD returns the opaque cache identifier, both alone and in a pipeline. Twin only permits EVAL/EVALSHA.
+52 | scripts::cold_pipeline scripts::no_replay | = | A cold pipeline returns NOSCRIPT in place. Top-level prepared calls use one fallback, and an error after a write never causes replay.
+64 | scripts::cold_pipeline | - scripts::cold_pipeline | Exact load result plus two different invocation sums in one pipeline. Twin cannot issue SCRIPT LOAD. Check its warm EVALSHA pair separately.
+[redis/tests/test_async.rs]
+793 | scripts::write_and_read scripts::no_replay | = | Two SET/GET script rounds with changed bytes and a one-key list. Transport also enumerates matching keys. Twin returns the supplied KEYS array.
+823 | scripts::cold_pipeline | - scripts::cold_pipeline | Explicit load and identifier equality. Twin caches through EVAL only.
+832 | scripts::write_and_read | = | Preserve integer, string, true, false and nested array positions in the Lua result.
+[redis/src/script.rs]
+23 | scripts::cold_pipeline | = | Prepared addition with two positional arguments and integer response.
+290 | scripts::packed | = | Byte-exact EVALSHA header, identifier, key count and key. No public invocation args_size method.
+[redis/src/lib.rs]
+461 475 | scripts::cold_pipeline | = | Addition alone and twice after loading. Test the necessary cold-cache error too.
+[redis/src/commands/mod.rs]
+2902 2935 | scripts::cold_pipeline | - scripts::cold_pipeline | Load in the same pipeline as invocations, verify the identifier and sums. Twin has no load verb.

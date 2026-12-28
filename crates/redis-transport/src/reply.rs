@@ -6,6 +6,9 @@
 
 use crate::error::{ErrorLine, Violation};
 
+#[cfg(test)]
+mod budget;
+
 /// Deepest nesting the scanner can follow.
 const DEPTH: usize = 32;
 
@@ -49,7 +52,7 @@ enum State {
     Marker,
     Number {
         of: Of,
-        negative: bool,
+        sign: Option<u8>,
         digits: u8,
         value: u64,
     },
@@ -136,7 +139,14 @@ impl Scanner {
         body.saturating_add(rest).min(self.bytes)
     }
 
-    pub(crate) fn scan(&mut self, input: &[u8]) -> Result<Scan, Violation> {
+    /// `owed` counts this reply and the remaining top-level replies of
+    /// the same request. Nested elements and later callers do not count.
+    pub(crate) fn scan(&mut self, input: &[u8], owed: usize) -> Result<Scan, Violation> {
+        debug_assert!(owed > 0);
+        // An invalid byte outside this request's budget must not change
+        // the error just because it arrived in the same read. Bound both
+        // whole_value and the incremental path before either looks ahead.
+        let input = &input[..input.len().min(self.bytes)];
         let mut state = self.state;
         let mut at = 0;
         while let Some(&byte) = input.get(at) {
@@ -148,14 +158,14 @@ impl Scanner {
                     if let Some(end) = whole_value(&input[at..]) {
                         at += end;
                         if self.value_ends() {
-                            return self.whole(at);
+                            return self.whole(at, owed);
                         }
                         continue;
                     }
                     at += 1;
                     let number = |of| State::Number {
                         of,
-                        negative: false,
+                        sign: None,
                         digits: 0,
                         value: 0,
                     };
@@ -171,7 +181,7 @@ impl Scanner {
                 }
                 State::Number {
                     of,
-                    mut negative,
+                    mut sign,
                     mut digits,
                     mut value,
                 } => {
@@ -179,6 +189,11 @@ impl Scanner {
                     loop {
                         match next {
                             b'0'..=b'9' if digits < 19 => {
+                                // A padded integer can have more than 19 bytes but at
+                                // most 19 significant digits. Still charge every byte.
+                                if of == Of::Integer && value == 0 {
+                                    digits = 0;
+                                }
                                 value = value * 10 + u64::from(next - b'0');
                                 digits += 1;
                             }
@@ -186,19 +201,25 @@ impl Scanner {
                                 at += 1;
                                 state = State::NumberEnd {
                                     of,
-                                    negative,
+                                    negative: sign == Some(b'-'),
                                     value,
                                 };
                                 break;
                             }
-                            b'-' if digits == 0 && !negative => negative = true,
+                            b'-' | b'+'
+                                if sign.is_none()
+                                    && digits == 0
+                                    && (next == b'-' || of == Of::Integer) =>
+                            {
+                                sign = Some(next)
+                            }
                             _ => return Err(Violation::Syntax),
                         }
                         at += 1;
                         let Some(&byte) = input.get(at) else {
                             state = State::Number {
                                 of,
-                                negative,
+                                sign,
                                 digits,
                                 value,
                             };
@@ -223,7 +244,10 @@ impl Scanner {
                         }
                         (Of::Bulk | Of::Array, true, 1) => true,
                         (Of::Bulk, false, _) => {
-                            let left = self.fits(value, 1, at)?;
+                            // A non-null bulk needs a trailing CRLF even
+                            // when empty. Check it before waiting for a body.
+                            let overhead = at.checked_add(2).ok_or(Violation::Limit)?;
+                            let left = self.fits(value, 1, overhead)?;
                             state = if left == 0 {
                                 State::BodyReturn
                             } else {
@@ -249,7 +273,7 @@ impl Scanner {
                     };
                     if ended {
                         if self.value_ends() {
-                            return self.whole(at);
+                            return self.whole(at, owed);
                         }
                         state = State::Marker;
                     }
@@ -293,21 +317,26 @@ impl Scanner {
                     }
                     at += 1;
                     if self.value_ends() {
-                        return self.whole(at);
+                        return self.whole(at, owed);
                     }
                     state = State::Marker;
                 }
             }
         }
+        // Only a final reply may consume the last byte via whole(). Here at
+        // least one more byte is required, even if the peer stays silent.
+        if at >= self.bytes {
+            return Err(Violation::Limit);
+        }
         self.state = state;
-        self.bytes = self.bytes.checked_sub(at).ok_or(Violation::Limit)?;
+        self.bytes -= at;
         Ok(Scan::More)
     }
 
-    /// `count` things of `size` each still fit after `at` bytes of this
-    /// piece, before any of them has come.
-    fn fits(&self, count: u64, size: usize, at: usize) -> Result<usize, Violation> {
-        let left = self.bytes.checked_sub(at).ok_or(Violation::Limit)?;
+    /// Check the declared items against the bytes left after this piece's
+    /// prefix and any mandatory trailer. Charge bytes only as they arrive.
+    fn fits(&self, count: u64, size: usize, overhead: usize) -> Result<usize, Violation> {
+        let left = self.bytes.checked_sub(overhead).ok_or(Violation::Limit)?;
         usize::try_from(count)
             .ok()
             .filter(|count| count.checked_mul(size).is_some_and(|size| size <= left))
@@ -326,9 +355,14 @@ impl Scanner {
         true
     }
 
-    fn whole(&mut self, at: usize) -> Result<Scan, Violation> {
+    fn whole(&mut self, at: usize, owed: usize) -> Result<Scan, Violation> {
         self.state = State::Marker;
         self.bytes = self.bytes.checked_sub(at).ok_or(Violation::Limit)?;
+        // Only the last reply can spend the last byte. A peer may never
+        // send another marker to trigger the next scan.
+        if self.bytes == 0 && owed > 1 {
+            return Err(Violation::Limit);
+        }
         Ok(Scan::Whole(at))
     }
 }
@@ -460,14 +494,21 @@ fn read(bytes: &[u8]) -> Option<(Value<'_>, usize)> {
 }
 
 /// The number after the marker, and what comes after its line.  `None` if it
-/// is not all here or has more than nineteen digits.
+/// is incomplete or has more than nineteen significant decimal digits.
 #[inline]
 fn number(bytes: &[u8]) -> Option<(bool, u64, usize)> {
-    let (_, rest) = bytes.split_first()?;
-    let (negative, rest) = match rest {
+    let (&marker, rest) = bytes.split_first()?;
+    let (negative, mut rest) = match rest {
         [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] if marker == b':' => (false, rest),
         _ => (false, rest),
     };
+    if marker == b':' {
+        while let [b'0', b'0'..=b'9', ..] = rest {
+            rest = &rest[1..];
+        }
+    }
+    let prefix = bytes.len() - rest.len();
     let mut number = 0_u64;
     for (count, byte) in rest.iter().enumerate().take(20) {
         let digit = byte.wrapping_sub(b'0');
@@ -476,7 +517,7 @@ fn number(bytes: &[u8]) -> Option<(bool, u64, usize)> {
             continue;
         }
         let ends = count > 0 && *byte == b'\r' && rest.get(count + 1) == Some(&b'\n');
-        return ends.then_some((negative, number, count + 3 + usize::from(negative)));
+        return ends.then_some((negative, number, prefix + count + 2));
     }
     None
 }
@@ -614,7 +655,7 @@ mod tests {
     }
 
     fn scan_all(input: &[u8], limits: ReplyLimits) -> Result<Scan, Violation> {
-        Scanner::new(limits).scan(input)
+        Scanner::new(limits).scan(input, 1)
     }
 
     #[test]
@@ -635,8 +676,11 @@ mod tests {
             for split in 1..=splits {
                 let mut scanner = Scanner::new(ReplyLimits::default());
                 if split < whole {
-                    assert_eq!(scanner.scan(&wire[..split]), Ok(Scan::More), "{split}");
-                    assert_eq!(scanner.scan(&wire[split..]), Ok(Scan::Whole(whole - split)));
+                    assert_eq!(scanner.scan(&wire[..split], 1), Ok(Scan::More), "{split}");
+                    assert_eq!(
+                        scanner.scan(&wire[split..], 1),
+                        Ok(Scan::Whole(whole - split))
+                    );
                 }
             }
             let mut scanner = Scanner::new(ReplyLimits::default());
@@ -646,7 +690,7 @@ mod tests {
                 } else {
                     Scan::More
                 };
-                assert_eq!(scanner.scan(&[*byte]), Ok(expected));
+                assert_eq!(scanner.scan(&[*byte], 1), Ok(expected));
             }
             let mut values = Values::new(&wire, 2);
             assert_eq!(hold(values.next().unwrap()), value);
@@ -685,7 +729,7 @@ mod tests {
             let slow = wire
                 .iter()
                 .enumerate()
-                .find_map(|(at, byte)| match scanner.scan(&[*byte]) {
+                .find_map(|(at, byte)| match scanner.scan(&[*byte], 1) {
                     Ok(Scan::More) => None,
                     Ok(Scan::Whole(_)) => Some(Ok(Scan::Whole(at + 1))),
                     Err(violation) => Some(Err(violation)),
@@ -698,7 +742,7 @@ mod tests {
                     let mut values = Values::new(&wire[..end], 1);
                     hold(values.next().expect("readable")).write(&mut again);
                     assert_eq!(length(Values::new(&wire[..end], 1)), Some(end));
-                    // Only a zero in front of a number can differ.
+                    // Writing removes leading zeroes and redundant signs.
                     assert!(again.len() <= end);
                 }
                 Ok(Scan::More) => {}
@@ -706,6 +750,41 @@ mod tests {
             }
         }
         assert!(refused > 10_000, "{refused}");
+    }
+
+    fn integer_at_every_split(literal: &str, want: i64) {
+        // The second item also exercises length() when walking past the inner array.
+        let wire = format!("*2\r\n*1\r\n:{literal}\r\n:7\r\n");
+        let bytes = wire.as_bytes();
+        for split in 0..bytes.len() {
+            let mut scanner = Scanner::new(ReplyLimits::default());
+            assert_eq!(scanner.scan(&bytes[..split], 1), Ok(Scan::More));
+            assert_eq!(
+                scanner.scan(&bytes[split..], 1),
+                Ok(Scan::Whole(bytes.len() - split))
+            );
+        }
+        assert_eq!(length(Values::new(bytes, 1)), Some(bytes.len()));
+        assert_eq!(
+            hold(Values::new(bytes, 1).next().unwrap()),
+            Held::Array(vec![
+                Held::Array(vec![Held::Integer(want)]),
+                Held::Integer(7)
+            ])
+        );
+    }
+
+    #[test]
+    fn integer_explicit_plus() {
+        integer_at_every_split("+9", 9);
+        integer_at_every_split("+9223372036854775807", i64::MAX);
+    }
+
+    #[test]
+    fn integer_padded_magnitude() {
+        integer_at_every_split("00000000000000000000000000000", 0);
+        integer_at_every_split("-00009223372036854775808", i64::MIN);
+        integer_at_every_split("+00000000000000000000000000004", 4);
     }
 
     #[test]
@@ -717,6 +796,14 @@ mod tests {
             (b"$-2\r\n", Violation::Syntax),
             (b"*-2\r\n", Violation::Syntax),
             (b"$+3\r\n", Violation::Syntax),
+            (b"*+1\r\n", Violation::Syntax),
+            (b":+\r\n", Violation::Syntax),
+            (b":++1\r\n", Violation::Syntax),
+            (b":+-1\r\n", Violation::Syntax),
+            (b":-+1\r\n", Violation::Syntax),
+            (b":0+1\r\n", Violation::Syntax),
+            (b":+0009223372036854775808\r\n", Violation::Syntax),
+            (b":-0009223372036854775809\r\n", Violation::Syntax),
             (b"$\r\n", Violation::Syntax),
             (b":-\r\n", Violation::Syntax),
             (b":--1\r\n", Violation::Syntax),
@@ -738,6 +825,25 @@ mod tests {
                 "{:?}",
                 String::from_utf8_lossy(wire)
             );
+        }
+    }
+
+    #[test]
+    fn incomplete_value_cannot_wait_after_using_the_last_byte() {
+        for prefix in [
+            &b":00000000000000000000"[..],
+            b"$3\r",
+            b"*2\r\n:3\r\n:4\r",
+            b"+done\r",
+        ] {
+            for split in 0..prefix.len() {
+                let mut scanner = Scanner::new(ReplyLimits {
+                    bytes: prefix.len(),
+                    ..ReplyLimits::default()
+                });
+                assert_eq!(scanner.scan(&prefix[..split], 1), Ok(Scan::More));
+                assert_eq!(scanner.scan(&prefix[split..], 1), Err(Violation::Limit));
+            }
         }
     }
 
@@ -768,12 +874,12 @@ mod tests {
 
         // A pipeline shares one budget, and the next command has a new one.
         let mut scanner = Scanner::new(limits(8, 9, 0, 9));
-        assert_eq!(scanner.scan(b":1\r\n"), Ok(Scan::Whole(4)));
-        assert_eq!(scanner.scan(b":1\r\n"), Ok(Scan::Whole(4)));
+        assert_eq!(scanner.scan(b":1\r\n", 2), Ok(Scan::Whole(4)));
+        assert_eq!(scanner.scan(b":1\r\n", 1), Ok(Scan::Whole(4)));
         scanner.renew();
-        assert_eq!(scanner.scan(b":1\r\n"), Ok(Scan::Whole(4)));
+        assert_eq!(scanner.scan(b":1\r\n", 2), Ok(Scan::Whole(4)));
         assert_eq!(
-            scanner.scan(b":1234"),
+            scanner.scan(b":1234", 1),
             Ok(Scan::More).and(Err(Violation::Limit))
         );
     }

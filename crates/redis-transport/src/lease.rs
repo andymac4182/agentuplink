@@ -19,10 +19,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{
-        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-        oneshot,
-    },
+    sync::{Notify, Semaphore, oneshot},
     task::JoinSet,
     time::{Instant, sleep_until, timeout_at},
 };
@@ -38,9 +35,11 @@ use crate::{
 /// How many leased connections there are and how long they stay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LeaseConfig {
-    /// Idle, in use and being made, all together.
+    /// Idle, in use and being made, all together. Clamped to one through
+    /// Tokio's maximum channel capacity.
     pub connections: usize,
-    /// Callers that wait for one.  The next is refused at once.
+    /// Callers that wait for one. The next is refused at once. Also
+    /// bounds queued acquisition messages, including cancelled requests.
     pub waiting: usize,
     /// How long one stays without use.
     pub idle: Duration,
@@ -60,22 +59,61 @@ impl Default for LeaseConfig {
 
 type Answer<S, I> = Result<Leased<S, I>, Error>;
 
+struct Want<S, I> {
+    deadline: Instant,
+    // A sweep can answer an expired entry in place before removing it.
+    reply: Option<oneshot::Sender<Answer<S, I>>>,
+}
+
+impl<S, I> Want<S, I> {
+    fn is_closed(&self) -> bool {
+        self.reply.as_ref().is_none_or(oneshot::Sender::is_closed)
+    }
+
+    fn send(&mut self, answer: Answer<S, I>) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(answer);
+        }
+    }
+
+    fn waiting(&mut self, now: Instant) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        if self.deadline <= now {
+            self.send(Err(Error::unsent(Kind::TimedOut, Stage::Lease)));
+            return false;
+        }
+        true
+    }
+}
+
+struct Waiters {
+    count: AtomicUsize,
+    turn: Semaphore,
+    cancelled: Notify,
+}
+
 /// Hands out connections of one [`Factory`], each to one caller at a time.
 ///
 /// When the last clone is gone the idle ones are closed, and those in use
 /// when their callers are done.
 pub struct Leases<S, I> {
-    wants: Outbox<oneshot::Sender<Answer<S, I>>>,
-    waiting: Arc<AtomicUsize>,
+    wants: Outbox<Want<S, I>>,
+    waiters: Arc<Waiters>,
     config: LeaseConfig,
+    #[cfg(test)]
+    pause_before_slot: bool,
 }
 
 impl<S, I> Clone for Leases<S, I> {
     fn clone(&self) -> Self {
         Self {
             wants: self.wants.clone(),
-            waiting: Arc::clone(&self.waiting),
+            waiters: Arc::clone(&self.waiters),
             config: self.config,
+            #[cfg(test)]
+            pause_before_slot: self.pause_before_slot,
         }
     }
 }
@@ -84,7 +122,7 @@ impl<S, I> std::fmt::Debug for Leases<S, I> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Leases")
-            .field("waiting", &self.waiting)
+            .field("waiting", &self.waiters.count)
             .finish_non_exhaustive()
     }
 }
@@ -102,15 +140,31 @@ where
         V: Verify<Identity = I>,
         D: Dial<Stream = S>,
     {
+        let (leases, owner) = Self::pair(factory, config);
+        tokio::spawn(owner.run());
+        leases
+    }
+
+    fn pair<V, D>(factory: Arc<Factory<V, D>>, config: LeaseConfig) -> (Self, Owner<V, D>)
+    where
+        V: Verify<Identity = I>,
+        D: Dial<Stream = S>,
+    {
         let config = LeaseConfig {
-            connections: config.connections.max(1),
+            connections: config.connections.clamp(1, Semaphore::MAX_PERMITS),
             ..config
         };
-        let (wants, incoming) = inbox::channel();
-        let (back, returned) = unbounded_channel();
+        let (wants, incoming) = inbox::channel(config.waiting);
+        let (back, returned) = inbox::channel(config.connections);
+        let waiters = Arc::new(Waiters {
+            count: AtomicUsize::new(0),
+            turn: Semaphore::new(1),
+            cancelled: Notify::new(),
+        });
         let owner = Owner {
             factory,
             config,
+            waiters: Arc::clone(&waiters),
             incoming,
             returned,
             back,
@@ -119,37 +173,83 @@ where
             making: JoinSet::new(),
             in_use: 0,
         };
-        tokio::spawn(owner.run());
-        Self {
+        let leases = Self {
             wants,
-            waiting: Arc::new(AtomicUsize::new(0)),
+            waiters,
             config,
-        }
+            #[cfg(test)]
+            pause_before_slot: false,
+        };
+        (leases, owner)
     }
 
-    /// A connection of one's own, until it is dropped.  First come, first
-    /// served, until `deadline`.
+    /// A connection of one's own, until it is dropped. Callers are served
+    /// in the order they register for a publication turn. Both assignment
+    /// and receipt must precede `deadline`.
     pub async fn lease(&self, deadline: Instant) -> Result<Leased<S, I>, Error> {
-        struct Waits<'a>(&'a AtomicUsize);
+        struct Waits<'a> {
+            waiters: &'a Waiters,
+            published: bool,
+        }
         impl Drop for Waits<'_> {
             fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::Relaxed);
+                self.waiters.count.fetch_sub(1, Ordering::Relaxed);
+                if self.published {
+                    // The reply receiver has gone away. One wake suffices
+                    // for all cancellations since the last owner sweep.
+                    self.waiters.cancelled.notify_one();
+                }
             }
         }
-        let before = self.waiting.fetch_add(1, Ordering::Relaxed);
-        let _waits = Waits(&self.waiting);
+        let before = self.waiters.count.fetch_add(1, Ordering::Relaxed);
+        let mut waits = Waits {
+            waiters: &self.waiters,
+            published: false,
+        };
         let no = |kind| Error::unsent(kind, Stage::Lease);
         if before >= self.config.waiting {
             let why = "too many callers wait for a connection of their own";
             return Err(no(Kind::Refused(why)));
         }
-        let (sender, answer) = oneshot::channel();
-        self.wants.send(sender).map_err(|_| no(Kind::Closed))?;
-        match timeout_at(deadline, answer).await {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => Err(no(Kind::Closed)),
-            Err(_) => Err(no(Kind::TimedOut)),
-        }
+        // Cancellation frees the caller's place immediately. Its message
+        // still occupies a mailbox slot until the owner collects it. Wait
+        // for that space and the connection under the same deadline.
+        let wait = async {
+            // Register even on the last poll of a Tokio turn. Observing a
+            // free permit cannot grant the right to publish: a previous
+            // caller can acquire it before a mailbox slot opens.
+            let turn = tokio::task::unconstrained(self.waiters.turn.acquire())
+                .await
+                .map_err(|_| no(Kind::Closed))?;
+            #[cfg(test)]
+            if self.pause_before_slot {
+                tokio::task::yield_now().await;
+            }
+            // Only the head waits for space, with the usual task budget.
+            let slot = self.wants.reserve().await.ok_or_else(|| no(Kind::Closed))?;
+            if deadline <= Instant::now() {
+                return Err(no(Kind::TimedOut));
+            }
+            let (sender, answer) = oneshot::channel();
+            slot.send(Want {
+                deadline,
+                reply: Some(sender),
+            });
+            drop(turn);
+            waits.published = true;
+            let result = answer.await;
+            waits.published = false;
+            // A ready answer can win the poll against the timeout. Keep
+            // established errors, but return a late lease to the pool.
+            let lease = result.map_err(|_| no(Kind::Closed))??;
+            if deadline <= Instant::now() {
+                return Err(no(Kind::TimedOut));
+            }
+            Ok(lease)
+        };
+        timeout_at(deadline, wait)
+            .await
+            .unwrap_or_else(|_| Err(no(Kind::TimedOut)))
     }
 }
 
@@ -159,7 +259,9 @@ where
 /// given up or a transaction is still open.
 pub struct Leased<S, I> {
     connection: Option<Verified<S, I>>,
-    back: UnboundedSender<Option<Verified<S, I>>>,
+    back: Outbox<Option<Verified<S, I>>>,
+    #[cfg(test)]
+    before_return: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin, I> Leased<S, I> {
@@ -188,10 +290,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I> Leased<S, I> {
 
 impl<S, I> Drop for Leased<S, I> {
     fn drop(&mut self) {
-        let connection = self.connection.take();
-        let _ = self
-            .back
-            .send(connection.filter(|connection| connection.line.is_clean()));
+        let connection = self
+            .connection
+            .take()
+            .filter(|connection| connection.line.is_clean());
+        // Each lease returns once and stays counted in in_use until the
+        // owner receives that return. Even a discarded connection has a
+        // slot for its None. Only owner shutdown can refuse the return.
+        if let Some(slot) = self.back.try_reserve() {
+            #[cfg(test)]
+            if let Some(hook) = self.before_return.take() {
+                hook();
+            }
+            slot.send(connection);
+        }
     }
 }
 
@@ -211,24 +323,36 @@ type Made<V, D> = Verified<<D as Dial>::Stream, <V as Verify>::Identity>;
 struct Owner<V: Verify, D: Dial> {
     factory: Arc<Factory<V, D>>,
     config: LeaseConfig,
-    incoming: Inbox<oneshot::Sender<Answer<D::Stream, V::Identity>>>,
+    waiters: Arc<Waiters>,
+    incoming: Inbox<Want<D::Stream, V::Identity>>,
     /// What callers had, or `None` for one that is closed.
-    returned: UnboundedReceiver<Option<Made<V, D>>>,
-    back: UnboundedSender<Option<Made<V, D>>>,
+    returned: Inbox<Option<Made<V, D>>>,
+    back: Outbox<Option<Made<V, D>>>,
     /// The one used last is at the back and goes first.
     idle: VecDeque<(Instant, Made<V, D>)>,
-    line: VecDeque<oneshot::Sender<Answer<D::Stream, V::Identity>>>,
+    line: VecDeque<Want<D::Stream, V::Identity>>,
     making: JoinSet<Result<Made<V, D>, Error>>,
     in_use: usize,
 }
 
+impl<V: Verify, D: Dial> Drop for Owner<V, D> {
+    fn drop(&mut self) {
+        // The mailbox wakes its head. Wake those behind it independently.
+        self.waiters.turn.close();
+    }
+}
+
 impl<V: Verify, D: Dial> Owner<V, D> {
     async fn run(mut self) {
+        let mut expires = None;
         loop {
-            let oldest = self
-                .idle
-                .front()
-                .map(|(since, _)| *since + self.config.idle);
+            // After service there can be idle connections or a waiting
+            // line, never both. A single timer covers either case.
+            let wake = expires.or_else(|| {
+                self.idle
+                    .front()
+                    .map(|(since, _)| *since + self.config.idle)
+            });
             tokio::select! {
                 Some(connection) = self.returned.recv() => {
                     self.in_use -= 1;
@@ -246,11 +370,14 @@ impl<V: Verify, D: Dial> Owner<V, D> {
                     Some(want) => self.line.push_back(want),
                     None => return,
                 },
-                () = sleep_until(oldest.unwrap_or_else(Instant::now)), if oldest.is_some() => {
-                    self.idle.pop_front();
+                () = self.waiters.cancelled.notified(), if !self.line.is_empty() => {},
+                () = sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {
+                    if expires.is_none() {
+                        self.idle.pop_front();
+                    }
                 }
             }
-            self.serve();
+            expires = self.serve();
         }
     }
 
@@ -260,24 +387,44 @@ impl<V: Verify, D: Dial> Owner<V, D> {
         }
     }
 
-    /// Give what is there to those who wait, and make what is missing.
-    fn serve(&mut self) {
-        self.line.retain(|want| !want.is_closed());
-        while !self.line.is_empty()
-            && let Some((_, mut connection)) = self.idle.pop_back()
+    /// Give what is there to those who wait, make what is missing and
+    /// return the earliest deadline still in the line.
+    fn serve(&mut self) -> Option<Instant> {
+        while let Some(want) = self.line.front_mut()
+            && let Some((_, connection)) = self.idle.back_mut()
         {
             if !connection.line.is_quiet() {
                 // Redis closed it while nobody looked.
+                self.idle.pop_back();
                 continue;
             }
-            if let Some(want) = self.line.pop_front() {
+            // Probe the stream first, then sample time for this assignment.
+            // Skipping a waiter leaves the idle lifetime unchanged.
+            if want.waiting(Instant::now())
+                && let Some((_, connection)) = self.idle.pop_back()
+            {
                 self.in_use += 1;
                 // If its caller has just left, it comes back by itself.
-                let _ = want.send(Ok(Leased {
+                want.send(Ok(Leased {
                     connection: Some(connection),
                     back: self.back.clone(),
+                    #[cfg(test)]
+                    before_return: None,
                 }));
             }
+            self.line.pop_front();
+        }
+        let mut earliest = None;
+        if !self.line.is_empty() {
+            let now = Instant::now();
+            self.line.retain_mut(|want| {
+                if !want.waiting(now) {
+                    return false;
+                }
+                earliest =
+                    Some(earliest.map_or(want.deadline, |at: Instant| at.min(want.deadline)));
+                true
+            });
         }
         while self.making.len() < self.line.len()
             && self.making.len() + self.in_use + self.idle.len() < self.config.connections
@@ -289,19 +436,24 @@ impl<V: Verify, D: Dial> Owner<V, D> {
                 factory.connect(far).await
             });
         }
+        earliest
     }
 
     /// A connection could not be made.  While others may still come the first
     /// in line hears of it, and otherwise all: each would only try the same.
     fn fail(&mut self, error: &Error) {
-        let hear = if self.in_use > 0 || !self.making.is_empty() {
-            1
-        } else {
-            self.line.len()
-        };
-        self.line.retain(|want| !want.is_closed());
-        for want in self.line.drain(..hear.min(self.line.len())) {
-            let _ = want.send(Err(error.clone()));
+        let one = self.in_use > 0 || !self.making.is_empty();
+        while let Some(mut want) = self.line.pop_front() {
+            if !want.waiting(Instant::now()) {
+                continue;
+            }
+            want.send(Err(error.clone()));
+            if one {
+                break;
+            }
         }
     }
 }
+
+#[cfg(test)]
+mod schedules;
