@@ -91,7 +91,10 @@ before and none now.
 
 Each row is 20,000 calls in 20 seconds, to all transports. "Spread" sends them
 to every connected exit in turn, "busy" to 5 exits of each kind. Every call was
-answered. Times are in milliseconds.
+answered. Times are in milliseconds. These historical minima considered
+only seconds with answers. The table alone cannot rule out a second with
+no completions. Use the [current calculation](#answers-in-the-slowest-second)
+for new stall comparisons.
 
 | Bytes each way | Exits connected | Calls | Answers in the slowest second | p50 | p99 |
 | --- | ---: | --- | ---: | ---: | ---: |
@@ -420,11 +423,24 @@ scripts/relay-fleet.py --ws 4400 --h2 1000 --h3 10200 --t3 4400 --rate 180 \
 ```
 
 `fleet.toml` holds the first block of this page. Each step prints a line of
-JSON: `slowest_second` is the least number of answers in a whole second, and
-`back_seconds` says when each part of the exits was back. 20,000 exits need
-16 GB of memory and 20,000 open files for a process. `--hostile holds,deaf` adds
-attackers, one kind after the other. `--drop` ends one
+JSON. The `back_seconds` field says when each part of the exits was back.
+20,000 exits need 16 GB of memory and 20,000 open files for a process.
+`--hostile holds,deaf` adds attackers, one kind after the other. `--drop` ends one
 process with all its exits at once and checks the others.
+
+### Answers in the slowest second
+
+`slowest_second` is the smallest number of checked replies completed in
+any interior second of the scheduled call run, summed across callers.
+The first and last scheduled seconds and any later replies are excluded.
+An empty interior second counts as zero even if the next second catches
+up. A run shorter than three seconds has no interior second and reports
+`null`.
+
+For a five-second run, count replies in the intervals [1, 2), [2, 3) and
+[3, 4) seconds after the scheduled start. If 1,000 replies complete in the
+first interval and 2,000 in the third, with none in the second, the
+minimum is zero.
 
 ### Restart answer deadline
 

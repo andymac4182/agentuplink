@@ -321,6 +321,22 @@ fn times(mut micros: Vec<u32>) -> Option<serde_json::Value> {
     Some(json!({"p50": at(5_000), "p95": at(9_500), "p99": at(9_900), "max": at(10_000)}))
 }
 
+/// Exclude the first and last scheduled seconds and any later drain.
+/// An empty interior second leaves no entry in the callers' sparse counts.
+fn slowest_second(answers: &BTreeMap<u64, u64>, seconds: u32) -> Option<u64> {
+    if seconds < 3 {
+        return None;
+    }
+    let mut minimum = u64::MAX;
+    for second in 1..u64::from(seconds - 1) {
+        let Some(&count) = answers.get(&second) else {
+            return Some(0);
+        };
+        minimum = minimum.min(count);
+    }
+    Some(minimum)
+}
+
 fn load(arguments: &Arguments, targets: Vec<Target>) -> Result<Load, Failure> {
     let ca = std::fs::read(arguments.directory.join("public-ca.pem"))?;
     let tls = |protocol: &[u8]| {
@@ -612,10 +628,7 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
             "milliseconds": times(all),
             "first": {"answered": first.len(), "milliseconds": times(first)},
             "again": {"answered": again.len(), "milliseconds": times(again)},
-            "slowest_second": results.seconds.iter()
-                .filter(|(second, _)| **second > 0 && **second < u64::from(seconds) - 1)
-                .map(|(_, count)| count)
-                .min(),
+            "slowest_second": slowest_second(&results.seconds, seconds),
         })
     );
     Ok(())
@@ -638,6 +651,37 @@ mod tests {
             until: timestamp(deadline),
             clock_ns: move || timestamp(Instant::now()),
         }
+    }
+
+    #[test]
+    fn slowest_second_keeps_a_stall_even_if_the_next_second_catches_up() {
+        let mut answers = BTreeMap::from([(0, 1), (1, 1_000), (3, 2_000), (4, 2), (5, 3)]);
+        assert_eq!(slowest_second(&answers, 5), Some(0));
+        answers.insert(2, 970);
+        // The lower counts during startup, shutdown and drain stay excluded.
+        assert_eq!(slowest_second(&answers, 5), Some(970));
+    }
+
+    #[test]
+    fn slowest_second_includes_every_interior_position() {
+        let mut answers = BTreeMap::from([(1, 120), (2, 130), (3, 110), (4, 140)]);
+        assert_eq!(slowest_second(&answers, 6), Some(110));
+        for second in 1..=4 {
+            let count = answers.remove(&second).unwrap();
+            assert_eq!(slowest_second(&answers, 6), Some(0), "missing {second}");
+            answers.insert(second, count);
+        }
+    }
+
+    #[test]
+    fn slowest_second_distinguishes_no_eligible_second_from_no_answers() {
+        let answers = BTreeMap::from([(1, 7)]);
+        for seconds in 0..=2 {
+            assert_eq!(slowest_second(&answers, seconds), None);
+        }
+        assert_eq!(slowest_second(&answers, 3), Some(7));
+        assert_eq!(slowest_second(&BTreeMap::new(), 3), Some(0));
+        assert_eq!(slowest_second(&BTreeMap::new(), u32::MAX), Some(0));
     }
 
     #[test]
