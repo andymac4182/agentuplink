@@ -120,64 +120,106 @@ async function control(t, {width = 1, cap, mode}) {
   return {ok, failed, errors};
 }
 
-// Optional real hop. The parent provisions a single private fixture and feeds
-// the generated identity through stdin. No transport or metrics are mocked.
+// The parent starts exactly one wave at a time. Check identities before
+// sending, even when a retry would fail before reaching the origin.
+function smokeLedger(phase, id) {
+  if (!Number.isInteger(phase) || phase < 0 || phase > 2) throw Error('smoke phase');
+  const width = phase === 2 ? 1 : 8;
+  const paths = Array.from({length:width}, (_, i) => '/load/' + phase + '/' + i + '?upload=65536&download=65536');
+  const calls = [], receipts = [], incoming = new Set();
+  function start({method, path, headers, host, agent}) {
+    const index = paths.indexOf(path);
+    if (method !== 'POST' || host !== '127.0.0.1' || agent !== false ||
+        headers['x-exit-node-id'] !== id || index < 0 || calls.some(c => c.index === index)) {
+      throw Error('unexpected or repeated smoke call');
+    }
+    const call = {index};
+    calls.push(call);
+    return call;
+  }
+  function accept({method, url}) {
+    const index = paths.indexOf(url);
+    if (method !== 'POST' || index < 0 || !calls.some(c => c.index === index) || incoming.has(index)) {
+      throw Error('unexpected or repeated origin request');
+    }
+    incoming.add(index);
+    return index;
+  }
+  return {width, calls, receipts, start, accept};
+}
+
+function observeResponse(call, res) {
+  if (call.status !== undefined) throw Error('duplicate smoke response');
+  call.status = res.statusCode;
+  if (call.status === 200) return; // runStep checks the full indexed receipt and body.
+  let text = '';
+  res.on('data', chunk => {
+    if (text.length + chunk.length > 8192) throw Error('oversize smoke error');
+    text += chunk.toString();
+  });
+  res.once('end', () => {
+    let error;
+    try { error = JSON.parse(text).error; } catch {}
+    if (call.status !== 502 || !res.complete || error?.code !== 'HTTP_STREAM_INTERRUPTED' ||
+        !['dispatched','unknown'].includes(error.execution)) throw Error('unexpected smoke error');
+    call.code = error.code;
+    call.execution = error.execution;
+  });
+}
+
+// Optional real hop. No transport or metrics are mocked. Only the private
+// pipe to the parent carries synthetic indexes and the unabridged load step.
 async function relaySmoke() {
   let raw = '';
   for await (const chunk of process.stdin) {
     raw += chunk;
     if (raw.length > 65536) throw Error('configuration');
   }
-  const {id, service, bearer, ca, port, metricsPort, originPort} = JSON.parse(raw);
-  const request = https.request;
-  let observed;
-  https.request = function (options) {
-    const client = request(options);
-    const counts = observed;
-    client.on('response', res => {
-      if (res.statusCode === 200) { ++counts.okHeads; return; }
-      let text = '';
-      res.on('data', chunk => { if (text.length < 8192) text += chunk.toString(); });
-      res.on('end', () => {
-        let error;
-        try { error = JSON.parse(text).error; } catch {}
-        const execution = ['unknown','dispatched','not_dispatched'].includes(error?.execution)
-          ? error.execution : 'unclassified';
-        const code = error?.code === 'HTTP_STREAM_INTERRUPTED' ? error.code : 'other';
-        const key = [res.statusCode, code, execution].join('/');
-        counts.errors[key] = (counts.errors[key] || 0) + 1;
-      });
+  const {id, service, bearer, ca, port, metricsPort, originPort, idlePort, phase} = JSON.parse(raw);
+  const {width, calls, receipts, start, accept} = smokeLedger(phase, id);
+  const fixture = {uploadBytes:65536, downloadBytes:65536, delayMs:1900, close:true, pathTiming:true};
+  const {server} = createOrigin({...fixture, label:'a'});
+  const {server:idle} = createOrigin({...fixture, label:'b'});
+  if (phase === 0) server.maxConnections = 4;
+  let accepted = 0, idleConnections = 0, injected = false;
+  server.on('connection', () => ++accepted);
+  idle.on('connection', () => ++idleConnections);
+  server.prependListener('request', (req, res) => {
+    const index = accept(req);
+    // Every complete upload must also appear in the origin's validated
+    // receipt counters. Aborts, rejections and partial replies fail the gate.
+    req.once('end', () => {
+      if (!req.complete) throw Error('incomplete smoke upload');
+      receipts.push(index);
+      if (phase === 2) setTimeout(() => {
+        if (res.destroyed || res.headersSent) return;
+        injected = true;
+        res.destroy();
+      }, 1500);
     });
+  });
+  const request = https.request;
+  https.request = options => {
+    const call = start(options);
+    const client = request(options);
+    client.on('response', res => observeResponse(call, res));
     return client;
   };
+  let step, a, b;
   try {
-    for (const [phase, name, width] of [[0,'limited',8], [1,'normal',8], [2,'renewal-witness',1]]) {
-      const {server} = createOrigin({label:'a', uploadBytes:65536, downloadBytes:65536,
-        delayMs:1900, close:true, pathTiming:true});
-      if (phase === 0) server.maxConnections = 4;
-      // An intentional post-receipt close exposes the grant counters that
-      // the owner and exit log only for failed exchanges.
-      if (phase === 2) server.once('request', (req,res) => {
-        req.once('end', () => setTimeout(() => res.destroy(), 1500));
-      });
-      observed = {okHeads:0, errors:{}};
-      server.listen(originPort, '127.0.0.1');
-      await once(server, 'listening');
-      let step, origin;
-      try {
-        step = await runStep({target:'local', selector:'a', id, service, bearer, ca, port,
-          metricsPort, connection:'fresh', profile:'medium', phase, pathTiming:true,
-          concurrency:width, requests:width, warmup:0, seconds:0, rate:0});
-      } finally {
-        origin = await server.shutdown();
-      }
-      const {attempted, peakInFlight, ok, failed, errors, failures, unknownPosts, elapsedMs} = step;
-      console.log(JSON.stringify({name, cap:server.maxConnections, attempted, peakInFlight, ok,
-        failed, errors, failures, unknownPosts, elapsedMs, observed, origin}));
+    for (const [listener, localPort] of [[server, originPort], [idle, idlePort]]) {
+      listener.listen(localPort, '127.0.0.1');
+      await once(listener, 'listening');
     }
+    step = await runStep({target:'local', selector:'a', id, service, bearer, ca, port,
+      metricsPort, connection:'fresh', profile:'medium', phase, pathTiming:true,
+      concurrency:width, requests:width, warmup:0, seconds:0, rate:0});
   } finally {
     https.request = request;
+    [a, b] = await Promise.all([server, idle].map(s => s.listening && s.shutdown()));
   }
+  console.log(JSON.stringify({step, cap:server.maxConnections, calls, receipts, injected,
+    accepted, idleConnections, origins:{a,b}}));
 }
 
 if (require.main === module && process.argv[2] === '--relay-smoke') {
@@ -195,5 +237,46 @@ if (require.main === module && process.argv[2] === '--relay-smoke') {
   test(name, {timeout:5000}, async t => {
     const result = await control(t, plan);
     assert.deepEqual(result, {ok:(plan.width ?? 1) - failed, failed, errors:error ? {[error]:failed} : {}});
+  });
+}
+
+if (process.argv[2] !== '--relay-smoke') {
+  test('offline smoke blocks retries before sending or accepting a duplicate', () => {
+    const {start, accept} = smokeLedger(0, 'a');
+    const path = '/load/0/5?upload=65536&download=65536';
+    const options = {host:'127.0.0.1', agent:false, method:'POST', path, headers:{'x-exit-node-id':'a'}};
+    const incoming = {method:'POST', url:path};
+    assert.throws(() => accept(incoming), /unexpected/);
+    assert.throws(() => start({...options, headers:{'x-exit-node-id':'b'}}), /unexpected/);
+    assert.throws(() => start({...options, path:path.replace('/0/', '/1/')}), /unexpected/);
+    assert.deepEqual(start(options), {index:5});
+    assert.throws(() => start(options), /repeated/);
+    assert.equal(accept(incoming), 5);
+    assert.throws(() => accept(incoming), /repeated/);
+  });
+
+  test('offline smoke accepts only the three fixed wave sizes', () => {
+    assert.deepEqual([0, 1, 2].map(p => smokeLedger(p, 'a').width), [8, 8, 1]);
+    for (const phase of [undefined, null, '1', -1, 0.5, 3, 8000]) {
+      assert.throws(() => smokeLedger(phase, 'a'), /phase/);
+    }
+  });
+
+  test('offline smoke distinguishes exact gateway outcomes from other errors', () => {
+    function observe(execution, statusCode = 502, complete = true) {
+      const res = Object.assign(new (require('node:events').EventEmitter)(), {statusCode, complete});
+      const call = {index:0};
+      observeResponse(call, res);
+      res.emit('data', Buffer.from(JSON.stringify({error:{code:'HTTP_STREAM_INTERRUPTED', execution}})));
+      res.emit('end');
+      assert.throws(() => observeResponse(call, res), /duplicate/);
+      return call;
+    }
+    for (const execution of ['unknown','dispatched']) {
+      assert.deepEqual(observe(execution), {index:0, status:502, code:'HTTP_STREAM_INTERRUPTED', execution});
+    }
+    assert.throws(() => observe('not_dispatched'), /unexpected/);
+    assert.throws(() => observe('dispatched', 503), /unexpected/);
+    assert.throws(() => observe('unknown', 502, false), /unexpected/);
   });
 }

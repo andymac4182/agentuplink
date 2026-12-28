@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T13:29:35+10:00
+Last updated: 2026-12-28T13:42:07+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5852,3 +5852,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T12:53:44+10:00 | SWITCHYARD-11B | first completion | [One isolated smoke](http-interruption-controls.md#staged-relay-smoke), 15.1 s, 17 POSTs. Four drops before receipt and one deliberate close after receipt. Twelve verified responses, five uncertain outcomes. The four limited 502s were three dispatched and one unknown at the caller. All five owner resets were 4004 without recorded authorization failure or writer parks. Both hashes rechecked. All 49 children reaped. |
 | 2026-12-28T12:53:44+10:00 | SWITCHYARD-11 | exploratory evidence | The staged builds can reproduce the symptom with an injected cap. Keep the original 8,000-call attribution open pending historical inputs and the matched builds. No runtime changes. |
 | 2026-12-28T13:29:35+10:00 | SWITCHYARD-11C | new scope | Check each phase, join relay and exit evidence, prevent replay, bound cleanup and pin the next small control. Offline verification only. |
+| 2026-12-28T13:42:07+10:00 | SWITCHYARD-11C | implementation | Split the fixed 17 attempts into gated waves. Check the exit and stream joins, caller and receipt indexes, exact failure sets, idle exit, session continuity, fresh connections and HTTP openings. Require bounded fallback cleanup even when startup and cleanup fail. The earlier run retains its original aggregate evidence. |
