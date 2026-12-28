@@ -62,6 +62,8 @@ struct Delivery {
     completed: AtomicU64,
     waiter: AtomicWaker,
     abandoned: AtomicBool,
+    // A peer that closed with no reply pending no longer needs a pump.
+    peer_closed: AtomicBool,
 }
 
 impl Delivery {
@@ -158,13 +160,12 @@ impl Socket {
         // A peer Close can finish the reader while the writer still
         // owns a reply or has more in the queue. Neither can be assumed
         // to have reached the sink just because its receiver is alive.
-        if self.inbound.is_closed() && self.outstanding() {
+        let lost_writer = self.outbound.get_ref().is_some_and(mpsc::Sender::is_closed)
+            && !self.sent.peer_closed.load(Ordering::Acquire);
+        if lost_writer || (self.inbound.is_closed() && self.outstanding()) {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        match self.outbound.get_ref() {
-            Some(outbound) if outbound.is_closed() => Err(io::ErrorKind::BrokenPipe.into()),
-            _ => Ok(()),
-        }
+        Ok(())
     }
 
     /// Ordinary flushes allow pipelining. Before carry starts its final
@@ -207,7 +208,6 @@ async fn pump(
     sent: Arc<Delivery>,
 ) {
     let unheard = AtomicBool::new(false);
-    let peer_ended = AtomicBool::new(false);
     let reading = async {
         // Dropped with this, which is the end for whoever reads.
         let inbound = inbound;
@@ -227,12 +227,13 @@ async fn pump(
                     continue;
                 }
                 let _ = inbound.send(Err(io::ErrorKind::TimedOut.into())).await;
-                return;
+                return false;
             };
             silent = Duration::ZERO;
             unheard.store(false, Ordering::Relaxed);
             let item = match message {
-                None | Some(Ok(Message::Close(_))) => return,
+                Some(Ok(Message::Close(_))) => return true,
+                None => return false,
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 Some(Ok(Message::Binary(bytes))) => Ok(bytes),
                 Some(Ok(Message::Text(_))) => Err(io::ErrorKind::InvalidData.into()),
@@ -242,16 +243,17 @@ async fn pump(
             // Once nobody reads any more, the rest is thrown away.
             let _ = inbound.send(item).await;
             if last {
-                return;
+                return false;
             }
         }
     };
     let reading = async {
-        reading.await;
-        peer_ended.store(true, Ordering::Relaxed);
+        let peer_closed = reading.await;
         // The last inbound sender has dropped, even if the sink is stuck.
         sent.waiter.wake();
+        peer_closed
     };
+    let mut writing_reply = false;
     let writing = async {
         let mut completed = 0_u64;
         let mut pings = tokio::time::interval_at(Instant::now() + PING, PING);
@@ -265,26 +267,14 @@ async fn pump(
                     }
                     None => break,
                 },
-                _ = pings.tick() => {
-                    // A late heartbeat must not turn a fully drained
-                    // peer Close into a write failure.
-                    if peer_ended.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    Message::Ping(Buffer::new())
-                }
+                _ = pings.tick() => Message::Ping(Buffer::new()),
             };
-            let reply = matches!(message, Message::Binary(_));
+            writing_reply = matches!(message, Message::Binary(_));
             // The owner can leave while this task is already running,
             // including between the reader and writer in a single poll.
             let mut sending = std::pin::pin!(sink.send(message));
             let delivered = std::future::poll_fn(|cx| {
-                // After peer Close the codec can report a successful
-                // flush without flushing the underlying transport.
-                // Only a reply completed before that point counts.
-                if sent.abandoned.load(Ordering::Acquire)
-                    || (reply && peer_ended.load(Ordering::Relaxed))
-                {
+                if sent.abandoned.load(Ordering::Acquire) {
                     return Poll::Ready(false);
                 }
                 sending.as_mut().poll(cx).map(|result| result.is_ok())
@@ -293,14 +283,15 @@ async fn pump(
             if !delivered {
                 outbound.close();
                 sent.waiter.wake();
-                return;
+                return false;
             }
-            if reply {
+            if writing_reply {
+                writing_reply = false;
                 completed = completed.wrapping_add(1);
                 sent.complete(completed);
             }
         }
-        let _ = sink.close().await;
+        true
     };
     let given_up = async {
         let _ = left.await;
@@ -309,10 +300,37 @@ async fn pump(
             tokio::time::sleep(LINGER).await;
         }
     };
+    tokio::pin!(given_up, reading);
+    let drained = tokio::select! {
+        biased;
+        () = &mut given_up => return,
+        // Read first. After peer Close the codec can report success for
+        // a pending send without flushing the underlying transport.
+        peer_closed = &mut reading => {
+            if peer_closed
+                && !writing_reply
+                && outbound.is_empty()
+                && !sent.abandoned.load(Ordering::Acquire)
+            {
+                // The codec has queued a Close response. Send it now,
+                // even if the device keeps its response side open.
+                sent.peer_closed.store(true, Ordering::Release);
+                let _ = tokio::time::timeout(LINGER, sink.close()).await;
+            }
+            return;
+        }
+        drained = writing => drained,
+    };
+    // The device ended first. Preserve the reader through the handshake.
+    let closing = async {
+        if drained {
+            let _ = sink.close().await;
+        }
+    };
     tokio::select! {
         biased;
         () = given_up => {}
-        _ = futures_util::future::join(reading, writing) => {}
+        _ = futures_util::future::join(reading, closing) => {}
     }
 }
 
@@ -991,9 +1009,10 @@ mod tests {
             let stopped = task.as_mut().now_or_never().is_some();
             if delay {
                 // The owner can be busy while the next heartbeat falls due.
-                assert!(!stopped);
                 tokio::time::sleep(PING).await;
-                let _ = task.as_mut().now_or_never();
+                if !stopped {
+                    let _ = task.as_mut().now_or_never();
+                }
             }
             if !device_first {
                 service.shutdown().await.unwrap();
@@ -1063,6 +1082,170 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Fill the transport up to the last few bytes, or leave it empty.
+    /// The device reads EOF but keeps its response open until the peer
+    /// has observed the Close or the bounded handshake has expired.
+    async fn peer_first_close(
+        udp: bool,
+        reply: bool,
+        room: Option<usize>,
+        release: bool,
+        heartbeat: bool,
+    ) -> (bool, Vec<u8>, bool) {
+        use tokio::io::AsyncReadExt as _;
+
+        let (mut peer, server) = tokio::io::duplex(256);
+        let mut socket = upgraded(server, &mut peer).await;
+        let binary = if reply { &[0x82, 1, b'x'][..] } else { &[] };
+        let mut prefix = Vec::new();
+        if let Some(room) = room {
+            let size = 252 - binary.len() - room;
+            socket
+                .send(Message::Binary(Buffer::from(vec![0; size])))
+                .await
+                .unwrap();
+            prefix.extend([0x82, 126, 0, size as u8]);
+            prefix.resize(4 + size, 0);
+        }
+        prefix.extend_from_slice(binary);
+        let (sink, stream) = socket.split();
+        let (tx, inbound) = mpsc::channel(INBOUND);
+        let (outbound, rx) = mpsc::channel(1);
+        let (lifetime, left) = oneshot::channel();
+        let connection = Socket::from_channels(inbound, outbound, lifetime);
+        let sent = connection.sent.clone();
+        let client = reply_client(connection, udp);
+        let (mut device, mut service) = tokio::io::duplex(16);
+        let mut transfer =
+            std::pin::pin!(crate::carry(client, &mut device, std::future::pending()));
+        let mut wire = Vec::new();
+        let on_time = {
+            let mut task = std::pin::pin!(pump(sink, stream, tx, rx, left, sent.clone()));
+            if reply {
+                let input = if udp {
+                    datagram(b"x")
+                } else {
+                    Buffer::from_static(b"x")
+                };
+                service.write_all(&input).await.unwrap();
+            }
+            assert!(transfer.as_mut().now_or_never().is_none());
+            assert!(task.as_mut().now_or_never().is_none());
+            assert_eq!(sent.completed.load(Ordering::Acquire), u64::from(reply));
+            if heartbeat {
+                tokio::time::sleep(PING).await;
+                assert!(task.as_mut().now_or_never().is_none());
+            }
+            // A masked Close with status 1000, echoed without a mask.
+            peer.write_all(&[0x88, 0x82, 1, 2, 3, 4, 0x02, 0xea])
+                .await
+                .unwrap();
+            let began = Instant::now();
+            let stopped = task.as_mut().now_or_never().is_some();
+            assert!(transfer.as_mut().now_or_never().is_none());
+            assert_eq!(service.read(&mut [0]).now_or_never().unwrap().unwrap(), 0);
+            if release {
+                tokio::time::sleep(LINGER / 2).await;
+                wire.resize(if heartbeat { 6 } else { 4 }, 0);
+                peer.read_exact(&mut wire).await.unwrap();
+            }
+            let finished = stopped
+                || tokio::time::timeout(LINGER + Duration::from_secs(1), task)
+                    .await
+                    .is_ok();
+            let elapsed = began.elapsed();
+            finished
+                && match (room, release) {
+                    (None, _) | (Some(_), true) => elapsed < LINGER,
+                    (Some(_), false) => {
+                        elapsed >= LINGER && elapsed < LINGER + Duration::from_secs(1)
+                    }
+                }
+        };
+        peer.read_to_end(&mut wire).await.unwrap();
+        assert!(wire.starts_with(&prefix));
+        service.shutdown().await.unwrap();
+        let done = tokio::time::timeout(PING, transfer).await.unwrap().done;
+        (on_time, wire.split_off(prefix.len()), done)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_first_close_is_answered_before_device_eof() {
+        let mut observed = Vec::new();
+        for udp in [false, true] {
+            for reply in [false, true] {
+                observed.push(peer_first_close(udp, reply, None, false, false).await);
+            }
+        }
+        assert_eq!(observed, vec![(true, vec![0x88, 2, 3, 0xe8], true); 4]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_first_close_resumes_a_partial_response_or_expires() {
+        let mut observed = Vec::new();
+        let mut expected = Vec::new();
+        let close = [0x88, 2, 3, 0xe8];
+        for udp in [false, true] {
+            for room in 0..close.len() {
+                for release in [true, false] {
+                    observed.push(peer_first_close(udp, true, Some(room), release, false).await);
+                    let len = if release { close.len() } else { room };
+                    expected.push((true, close[..len].to_vec(), true));
+                }
+            }
+        }
+        assert_eq!(observed, expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_first_close_bounds_an_already_blocked_heartbeat() {
+        for udp in [false, true] {
+            let stalled = peer_first_close(udp, true, Some(0), false, true).await;
+            let released = peer_first_close(udp, true, Some(0), true, true).await;
+            assert_eq!(stalled, (true, Vec::new(), true));
+            assert_eq!(released, (true, vec![0x89, 0, 0x88, 2, 3, 0xe8], true));
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_peer_observes_close_with_the_writer_still_open() {
+        use tokio::{
+            io::AsyncReadExt as _,
+            net::{TcpListener, TcpStream},
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        for udp in [false, true] {
+            let check = async {
+                let (mut peer, (server, _)) =
+                    tokio::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+                let socket = upgraded(server, &mut peer).await;
+                let mut client = reply_client(Socket::new(socket), udp);
+                queue_reply(&mut client, udp).await;
+                let mut reply = [0; 3];
+                peer.read_exact(&mut reply).await.unwrap();
+                assert_eq!(reply, [0x82, 1, b'x']);
+                peer.write_all(&[0x88, 0x82, 1, 2, 3, 4, 0x02, 0xea])
+                    .await
+                    .unwrap();
+                assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+                let mut close = [0; 4];
+                peer.read_exact(&mut close).await.unwrap();
+                assert_eq!(close, [0x88, 2, 3, 0xe8]);
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+                assert_eq!(
+                    client.write(b"late").await.unwrap_err().kind(),
+                    io::ErrorKind::BrokenPipe
+                );
+                client.shutdown().await.unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(2), check)
+                .await
+                .unwrap();
         }
     }
 
@@ -1415,8 +1598,8 @@ mod tests {
                 left,
                 socket.sent.clone()
             ));
-            // The pump saw the Close. Do not poll its writer again before EOF.
-            assert!(task.as_mut().now_or_never().is_none());
+            // The pump saw and answered Close before device EOF.
+            assert!(task.as_mut().now_or_never().is_some());
             assert!(socket.inbound.is_closed());
             let client = Bytes {
                 socket,
