@@ -12,6 +12,7 @@ mod error;
 mod inbox;
 mod lease;
 mod line;
+mod recycle;
 mod reply;
 mod request;
 mod shared;

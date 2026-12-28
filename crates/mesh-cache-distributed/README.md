@@ -32,7 +32,7 @@ Use the same [Store](../mesh-cache/src/store.rs) contract for an in-process stor
 
 ## Redis
 
-Enable `features = ["redis"]` and give [RedisStore](src/redis.rs) an established `redis_twin::Lane`. Clone a store to share its lane and immutable namespace. See the [loopback example](examples/redis.rs). The application sets connection policy and installs a replacement lane if a connection ends.
+Enable `features = ["redis"]` and give [RedisStore](src/redis.rs) an established `redis_transport::Shared` connection. Clone a store to share its connection and immutable namespace. See the [loopback example](examples/redis.rs). The application sets connection policy and installs a replacement connection if a connection ends.
 
 Reads use one EVAL round trip for the remaining expiry and a bounded range in the same Redis observation. The server runs PTTL and, for a live key, GETRANGE. A non-expiring value is ineligible, an oversized value is an error and an empty expiring value is a hit. Writes use SET PX and invalidations use DEL. There is no automatic replay. Choose key and value limits that leave space for the namespace, command framing and reply overhead in the lane. Set the application's own upper bound for request time and Redis memory.
 

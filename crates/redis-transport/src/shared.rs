@@ -1,11 +1,12 @@
 //! One connection that many callers share.
 //!
 //! Commands that wait for it go out together.  Over TLS, Redis takes one TLS
-//! record from a connection in each turn of its loop, and with `appendfsync
-//! always` a turn ends with a sync of the disk, so a command in a record of
-//! its own costs its connection a whole sync.  The first commands go at once,
-//! and those that come while [`SharedConfig::batches`] batches are unanswered
-//! go in one record after them.  A quiet connection waits for nothing.
+//! record from a connection in each turn of its loop.  On a Redis that syncs
+//! its disk for every turn, a command in a record of its own costs a whole
+//! sync.  In-memory ElastiCache and Valkey have no such stall, so a gathered
+//! batch is written and flushed at once.  The first commands go at once, and
+//! those that come while [`SharedConfig::batches`] batches are unanswered go
+//! in one record after them.  A quiet connection waits for nothing.
 //!
 //! One task owns the socket, the queue and every deadline.  It alone decides
 //! that a command leaves, in the step that puts its bytes in front of the
@@ -45,7 +46,7 @@ use crate::{
     error::{Error, Kind, Sent, Stage, Violation, broken},
     line::unasked,
     reply::{ReplyLimits, Scan, Scanner, Value, Values},
-    request::{Caller, Parcel, Place, Reply, Request},
+    request::{Caller, Parcel, Place, Reply, Request, short_get_key},
     words::{Left, Taken},
 };
 
@@ -874,6 +875,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             }
             started.get_or_insert(now);
             commands += parcel.commands;
+            let get_width = short_get_key(&parcel.bytes).map(<[u8]>::len);
             if commands == parcel.commands && size > self.config.batch_bytes {
                 // Alone, so it need not be copied.
                 std::mem::swap(&mut self.out, &mut parcel.bytes);
@@ -886,6 +888,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 parcel: Some(parcel),
                 ends_batch: None,
             });
+            if let Some(width) = get_width {
+                self.gather_get_run(width, &mut commands, &mut freed);
+            }
         }
         if freed > 0 {
             self.room.leave(freed);
@@ -898,6 +903,64 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             if self.silent.is_none() {
                 self.set_silent(Some(now));
             }
+        }
+    }
+
+    /// After a short `GET`, take following equal-width `GET`s as one tiled run.
+    fn gather_get_run(&mut self, width: usize, commands: &mut usize, freed: &mut u64) {
+        while let Some(next) = self.waiting.front() {
+            let Some(key) = short_get_key(&next.bytes) else {
+                break;
+            };
+            if key.len() != width {
+                break;
+            }
+            let size = next.bytes.len();
+            let abandoned = next.abandoned();
+            if !abandoned {
+                let full = self.out.len() + size > self.config.batch_bytes
+                    || *commands + next.commands > self.config.batch_commands;
+                if full && next.deadline > Instant::now() {
+                    break;
+                }
+            }
+            let Some(mut parcel) = self.waiting.pop_front() else {
+                break;
+            };
+            *freed += Taken::share(parcel.commands, size);
+            if abandoned {
+                continue;
+            }
+            #[cfg(test)]
+            if let Some(hook) = self.before_dispatch.take() {
+                hook();
+            }
+            let deadline = self.room.until(parcel.deadline);
+            if deadline <= Instant::now() {
+                parcel.go_back(Err(Error::unsent(Kind::TimedOut, Stage::Queue)));
+                continue;
+            }
+            if !parcel.sent.set() {
+                continue;
+            }
+            *commands += parcel.commands;
+            // Framing is identical across the run; only the key bytes change.
+            let start = self.out.len();
+            if start >= size {
+                self.out.extend_from_within(start - size..start);
+                if let Some(key) = short_get_key(&parcel.bytes) {
+                    let key_at = self.out.len() - 2 - key.len();
+                    self.out[key_at..key_at + key.len()].copy_from_slice(key);
+                }
+            } else {
+                self.out.extend_from_slice(&parcel.bytes);
+            }
+            parcel.bytes.clear();
+            self.owed.push_back(Owed {
+                left: parcel.commands,
+                parcel: Some(parcel),
+                ends_batch: None,
+            });
         }
     }
 
@@ -918,6 +981,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         }
         if self.unflushed {
             self.room.check_drain()?;
+            // In-memory Redis has no fsync stall, so flush as soon as the
+            // gathered bytes are written rather than waiting for another turn.
             match Pin::new(&mut self.stream).poll_flush(context) {
                 Poll::Ready(Ok(())) => self.unflushed = false,
                 Poll::Ready(Err(error)) => return Err(broken(&error)),

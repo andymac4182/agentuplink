@@ -64,11 +64,8 @@ async fn redis_and_layered_redis_follow_the_same_contract() {
         .unwrap();
     assert!(addr.ip().is_loopback());
     let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let lane = redis_twin::Session::with_config(stream, redis_twin::Config::default())
-        .unwrap()
-        .into_lane()
-        .unwrap();
-    let redis = RedisStore::new(lane, b"shared-contract", 256, 1024).unwrap();
+    let shared = redis_transport::share_verified(stream, redis_transport::SharedConfig::default());
+    let redis = RedisStore::new(shared, b"shared-contract", 256, 1024).unwrap();
     contract(redis.clone()).await;
     contract(Layered::new(memory(), redis, Limits::default()).unwrap()).await;
 }
