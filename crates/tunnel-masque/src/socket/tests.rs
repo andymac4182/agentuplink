@@ -15,6 +15,30 @@ use tokio::sync::{mpsc, oneshot};
 const PING: &[u8] = b"ping";
 const PRIOR_BINARY: &[u8] = b"prior-binary";
 
+#[test]
+#[ignore = "manual QUIC layout report"]
+fn idle_quic_layout() {
+    use crate::tests::{layout, output_layout};
+
+    layout::<quinn::SendStream>();
+    layout::<quinn::RecvStream>();
+    layout::<h3::quic::WriteBuf<Bytes>>();
+    layout::<Option<h3::quic::WriteBuf<Bytes>>>();
+    layout::<h3_quinn::SendStream<Bytes>>();
+    layout::<h3_quinn::RecvStream>();
+    layout::<super::ServerStream>();
+    layout::<h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>>();
+    layout::<h3::server::RequestStream<h3_quinn::RecvStream, Bytes>>();
+    layout::<super::Writer>();
+    layout::<super::Reader>();
+    layout::<crate::codec::Decoder>();
+    layout::<super::Input>();
+    layout::<Socket>();
+    output_layout(super::Input::read);
+    output_layout(|input| stream::try_unfold(input, super::Input::read));
+    output_layout(|writer: &'static mut super::Writer| writer.write(Bytes::new(), false));
+}
+
 fn socket(credit: oneshot::Receiver<()>, output: mpsc::Sender<Message>) -> Pin<Box<Socket>> {
     let writer = sink::unfold(Some(credit), move |credit, message| {
         let output = output.clone();

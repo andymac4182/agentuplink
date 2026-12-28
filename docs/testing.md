@@ -118,9 +118,9 @@ lint and tests, networking acceptance and RSS measurements remain open.
 
 Quinn 0.11.12 wraps the event with close and rebind alternatives. A model
 of that wrapper had the same stride. Tokio 1.54.2 uses 32 slots per block
-on 64-bit targets, plus four words of bookkeeping. A block with 32 slots
-saves **3,072 fixed bytes**. Empty blocks can be reused or reclaimed.
-A live coalesced event with its box costs 224 bytes before allocator
+on 64-bit targets, plus four words of bookkeeping. At the modelled stride,
+32 slots save **3,072 bytes of event storage**. Empty blocks can be reused
+or reclaimed. A live coalesced event with its box costs 224 bytes before allocator
 overhead, 16 more than the inline event. Neither number predicts RSS.
 The public `DatagramEvent` is a separate return value. Its `Incoming`
 variant still dominated at 376 bytes in the fixture. Compact 64-bit
@@ -190,6 +190,50 @@ separate. After reviewing the samples and finishing all checks, run
 only this trial's directory. The [workspace](#current-bootstrap-checks),
 [device](#direct-device-transport-checks), M1, M2 and [M7](#repeatable-m7-harness-commands)
 gates still apply before integration.
+
+#### Idle QUIC layout reports
+
+Run from the workspace root with cached dependencies and
+`CARGO_TARGET_DIR` set to the absolute path of this worktree's private target.
+Expect **four Quinn protocol tests and two MASQUE tests per mode**. A zero
+match is inconclusive. No listener, Redis or allocator hook is needed.
+
+```bash
+(
+  set -eu
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:?set the private worktree target}"
+  export CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true
+  git rev-parse HEAD
+  run_idle_quic_layout() {
+    cargo +1.100.1 test --locked --lib "$@" -- \
+      idle_quic_layout --ignored --nocapture --test-threads=1
+    cargo +1.100.1 clippy --locked --lib --tests "$@" -- -D warnings
+  }
+  proto=(--manifest-path vendor/quinn-proto/Cargo.toml --no-default-features)
+  run_idle_quic_layout "${proto[@]}" --features rustls-aws-lc-rs
+  run_idle_quic_layout -p tunnel-masque
+  run_idle_quic_layout "${proto[@]}" --features rustls-aws-lc-rs,compact-quic-events
+  run_idle_quic_layout -p tunnel-masque --features compact-quic-events
+)
+```
+
+- `layout` reports inline size and alignment in bytes. Nested rows overlap.
+  Cross-check `Connection` and `ConnectionEvent` in quinn-proto 0.11.19's
+  own tests (`bytes` 1.12.1) and as a workspace dependency (`bytes` 1.12.2).
+  Compare Linux and macOS separately. Adding `--release` to both Cargo lines
+  still builds a test harness and can change future layouts.
+- `fixture` reports lengths and capacities before stream opening and for
+  one or 64 synthetic one-byte fragments before and after drain. The
+  assembler reset is a separate reuse case. These slot counts describe
+  synthetic collections. The fixture never performs a handshake.
+  `event_data_only` covers just 32 protocol events. Quinn 0.11.12's outer
+  event stride remains modelled. No live Tokio block count follows from it.
+- H3's `ConnectionInner` is visible. Quinn's `Connection` is a handle to
+  private runtime state. The MASQUE connection, read and write futures
+  exclude the enclosing task and scheduler. The reports cover the reader
+  adapter and omit the anonymous writer adapter. Heap allocations, block
+  reuse and two-socket relay RSS including fixed overhead require separate
+  observations.
 
 ## TCP slow-start checks
 

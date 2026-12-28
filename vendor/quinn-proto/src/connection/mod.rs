@@ -4183,6 +4183,52 @@ fn negotiate_max_idle_timeout(x: Option<VarInt>, y: Option<VarInt>) -> Option<Du
 mod tests {
     use super::*;
 
+    pub(super) fn layout<T>() {
+        let name = std::any::type_name::<T>();
+        let size = std::mem::size_of::<T>();
+        let align = std::mem::align_of::<T>();
+        println!("layout {name} size_bytes={size} align_bytes={align}");
+    }
+
+    pub(super) fn slots(name: &str, len: usize, capacity: usize) {
+        println!("fixture {name} len={len} capacity={capacity}");
+    }
+
+    #[test]
+    #[ignore = "manual QUIC layout report"]
+    fn idle_quic_layout() {
+        println!(
+            "quinn-proto {}-{} debug_assertions={} compact={}",
+            std::env::consts::ARCH,
+            std::env::consts::OS,
+            cfg!(debug_assertions),
+            cfg!(feature = "compact-quic-events"),
+        );
+        layout::<Connection>();
+        layout::<State>();
+        layout::<ConnectionSide>();
+        layout::<ConnectionStats>();
+        layout::<TransportParameters>();
+        layout::<TimerTable>();
+        layout::<CidState>();
+        layout::<CidQueue>();
+        layout::<PathData>();
+        layout::<Option<(ConnectionId, PathData)>>();
+        layout::<PacketSpace>();
+        layout::<[PacketSpace; 3]>();
+        layout::<spaces::PendingAcks>();
+        layout::<Retransmits>();
+        layout::<SentPacket>();
+        layout::<ThinRetransmits>();
+        layout::<frame::Crypto>();
+        layout::<frame::StreamMeta>();
+        layout::<StreamMetaVec>();
+        layout::<ConnectionEvent>();
+        layout::<DatagramConnectionEvent>();
+        let bytes = std::mem::size_of::<[ConnectionEvent; 32]>();
+        println!("event_data_only slots=32 bytes={bytes}");
+    }
+
     #[cfg(feature = "rustls-ring")]
     #[test]
     fn large_initial_token_leaves_room_for_close() {

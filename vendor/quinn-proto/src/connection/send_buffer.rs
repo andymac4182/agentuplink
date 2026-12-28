@@ -244,6 +244,29 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "manual QUIC layout report"]
+    fn idle_quic_layout() {
+        use crate::connection::tests::{layout, slots};
+
+        layout::<SendBuffer>();
+        layout::<Bytes>();
+        for count in [1, 64] {
+            println!("fixture stream segments={count}");
+            let mut buffer = SendBuffer::new();
+            for _ in 0..count {
+                buffer.write(Bytes::from_static(b"x"));
+            }
+            let segments = &buffer.unacked_segments;
+            slots("stream_filled", segments.len(), segments.capacity());
+            assert_eq!(buffer.poll_transmit(128).0, 0..count);
+            buffer.ack(0..count);
+            let segments = &buffer.unacked_segments;
+            assert!(segments.is_empty());
+            slots("stream_acked", segments.len(), segments.capacity());
+        }
+    }
+
+    #[test]
     fn fragment_with_length() {
         let mut buf = SendBuffer::new();
         const MSG: &[u8] = b"Hello, world!";
