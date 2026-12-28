@@ -741,6 +741,43 @@ async fn draining_answers_what_was_taken_and_nothing_after() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn concurrent_drains_wait_for_a_cancelled_writes_reply() {
+    let (shared, mut redis) = connect();
+    let write = ask(&shared, "INCR k");
+    redis.expect(&["INCR k"]).await;
+    write.abort();
+    assert!(write.await.unwrap_err().is_cancelled());
+
+    let join = || {
+        let shared = shared.clone();
+        tokio::spawn(async move { shared.drain(Instant::now() + SECOND).await })
+    };
+    let first = join();
+    settle().await;
+    assert!(shared.is_lost());
+    assert!(!first.is_finished());
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    let ended = {
+        let shared = shared.clone();
+        tokio::spawn(async move { shared.ended().await })
+    };
+    let others = [(); 8].map(|()| join());
+    settle().await;
+    assert!(!ended.is_finished());
+    assert!(others.iter().all(|drain| !drain.is_finished()));
+    assert_eq!(error_of(ask(&shared, "INCR k")).await.sent(), Sent::No);
+    redis.say(":1\r\n").await;
+    for drain in others {
+        drain.await.unwrap().unwrap();
+    }
+    ended.await.unwrap();
+    assert_eq!(redis.0.read(&mut [0; 1]).await.unwrap(), 0);
+    assert_eq!(shared.drain(Instant::now()).await, Ok(()));
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_last_handle_ends_the_connection_after_the_answers() {
     let (shared, mut redis) = connect();
     let asked = ask(&shared, "GET 1");

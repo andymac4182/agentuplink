@@ -69,6 +69,8 @@ python3 -B -m unittest scripts.test_http_load_receipts \
 
 The three commands passed 8, 3 and 21 tests respectively. Python was
 3.14.5. Workspace formatting passed with `cargo --locked fmt --all -- --check`.
+After incorporating `d7223d51`, the offline tests and formatting passed
+again. The socket test and both ends of the fixture were unchanged.
 
 ## Identify the original fixture before interpreting 8,000
 
@@ -76,7 +78,8 @@ The three commands passed 8, 3 and 21 tests respectively. Python was
   rejected 129. More require a timed HTTP/2 plan, an expanded profile and
   multiple generators. The local origin normally allows 256 connections.
   Its separate limit of 128 active requests returns HTTP 429. The four-slot
-  cap was injected for this test. By default 24 consecutive errors stop
+  cap was injected for this test. The origin sets 5 s for incoming headers
+  and requests and 15 s for idle sockets. By default 24 consecutive errors stop
   new work, and fatal validation errors stop it immediately. Compare
   `attempted`, `ok`, `failed` and `peakInFlight` with the plan.
 * **Rust fleet.** The [driver](../scripts/relay-fleet.py) runs separate
@@ -90,8 +93,8 @@ The three commands passed 8, 3 and 21 tests respectively. Python was
   has a 5 s request-header timer and no matching Node connection cap.
 
 The fleet example, Node caller and Node origin are identical at `6f9701ef`,
-`2f8b6855`, `9fc1ca3f` and `d9e25628`. The second parent of `2f8b6855`,
-`6f9701ef`, isolates the shared-renewal change. The older run's actual
+`2f8b6855`, `9fc1ca3f`, `d9e25628` and `d7223d51`. Comparing `2f8b6855` to
+its second parent `6f9701ef` isolates shared renewals. The older run's actual
 revision is unconfirmed. At `4565a9eb`, the parent of the initial change,
 the fleet caller still used POST for an empty upload and discarded the
 connection after a fully read refusal. Pin method and reuse when comparing.
@@ -104,14 +107,16 @@ can then emit `HTTP_STREAM_INTERRUPTED` after handler dispatch, even if the
 origin never accepted a request. A [bare non-cancellation reset](../crates/tunnel-http-bridge/src/carrier.rs)
 also yields that code with execution `unknown`. The Node caller labels a
 502 with `dispatched` as `HTTP_INTERRUPTED_AFTER_DISPATCH` and retains
-`HTTP_STREAM_INTERRUPTED` for `unknown`. Keep the HTTP status, code and
-execution together. A caller timeout and a [gateway deadline](../crates/tunnel-http-bridge/src/status.rs)
-have distinct outcomes.
+`HTTP_STREAM_INTERRUPTED` for `unknown`. For that same interruption code,
+503 with `not_dispatched` maps to `NOT_DISPATCHED`. Keep the HTTP status,
+code and execution together. The [gateway](../crates/tunnel-http-bridge/src/status.rs)
+maps an upstream deadline to 504 `HTTP_DEADLINE_EXCEEDED`. The caller's
+own timer records `TIMEOUT`.
 
 1. Recover the original fixture, versions, method, sizes, delay, rate,
    concurrency, origin limits and aggregate errors. Keep raw logs private.
 2. On an isolated loopback stack, start with `9fc1ca3f`. Compare the same
-   short controls on `6f9701ef` and `2f8b6855`, with a current-main control.
+   short controls on `6f9701ef` and `2f8b6855` and check `d7223d51` as well.
    Keep width, limits and caller deadline fixed while holding some requests
    through a confirmed refresh. Use dedicated Redis and no automatic replay.
 3. With `AGENT_TUNNEL_HTTP_EXCHANGE_LOG=1` on the exit and relay, correlate
