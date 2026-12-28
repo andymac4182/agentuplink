@@ -273,3 +273,44 @@ server's code. It gives no credit for cluster discovery, slot routing or
 retries. Likewise a rejected subscription checks lane integrity without
 covering message delivery. The source-specific limitations in the TSV
 apply even when another check on the same row passes.
+
+## Local verification at 5513f5d9
+
+Both audits passed independently on Rust 1.100.1 with disposable loopback
+Redis 8.10.3 and the modules above. Each audit ran 78 existing probe rows
+per client and 195 Transport and 113 Twin integration tests, including
+five local-only checks and 24 named seed checks per client. A single
+test can support multiple source rows. Zero upstream test binaries or
+feature variants ran.
+
+| Pin | Client | Test bodies with local adaptations | All rows with local adaptations | Excluded with a related check | Excluded without a check |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 50ff1eb9 | Transport | 400 of 1,290 | 512 | 610 | 378 |
+| 50ff1eb9 | Twin | 178 of 1,290 | 245 | 775 | 480 |
+| beae89b8 | Transport | 400 of 1,288 | 512 | 608 | 378 |
+| beae89b8 | Twin | 178 of 1,288 | 245 | 773 | 480 |
+
+The last three columns partition the source rows for that client. For
+example, a guard that checks a rejected RESP3 frame counts only under
+“Excluded with a related check”. The two typed stream conversions added
+at the newer pin account for both increases in that column.
+
+The audits also ran all 95 Transport crate checks, including those
+normally ignored. Separately, 140 Twin crate checks passed, including
+doctests. The live Twin checks used a dedicated loopback child.
+To repeat the additional checks, use the [Twin fixture instructions](../../../crates/redis-twin/README.md)
+to set `REDIS_TWIN_TEST_ADDRESS` for that child only. Run serially from
+the repository root with the same Cargo target directory throughout.
+
+```sh
+export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+M=tests/redis-transport-contract/Cargo.toml
+cargo test --locked -p redis-twin -- --include-ignored --test-threads=1
+cargo fmt --all -- --check
+cargo fmt --manifest-path "$M" --all -- --check
+cargo clippy --locked -p redis-transport --all-targets -- -D warnings
+cargo clippy --locked -p redis-twin --all-targets -- -D warnings
+cargo clippy --locked --manifest-path "$M" --features upstream-seeds --all-targets -- -D warnings
+cargo clippy --locked --manifest-path "$M" --features upstream-seeds,transport --all-targets -- -D warnings
+```
