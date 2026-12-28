@@ -883,20 +883,23 @@ fn publication_witness(
     let (stem, id) = name.rsplit_once(".tmp-").ok_or(Error::InvalidPath)?;
     let path = temp.with_file_name(format!("{stem}.pub-{id}"));
     #[cfg(unix)]
-    let identity = {
+    let bytes = {
         use std::os::unix::fs::MetadataExt;
-        let info = file.metadata().map_err(|_| Error::Io)?;
-        (info.dev(), info.ino())
+        // The same volume can have a different st_dev on a replacement
+        // instance. Only the inode and exact name persist within it. Live
+        // alias and path comparisons still require both device and inode.
+        let inode = file.metadata().map_err(|_| Error::Io)?.ino();
+        format!("membership-records-v2 {inode} {name}\n")
     };
     #[cfg(windows)]
-    let identity = {
+    let bytes = {
         let info = winapi_util::file::information(file).map_err(|_| Error::Io)?;
-        (info.volume_serial_number(), info.file_index())
+        format!(
+            "membership-records-v1 {} {} {name}\n",
+            info.volume_serial_number(),
+            info.file_index()
+        )
     };
-    let bytes = format!(
-        "membership-records-v1 {} {} {name}\n",
-        identity.0, identity.1
-    );
     Ok((path, bytes.into_bytes()))
 }
 
@@ -932,7 +935,25 @@ fn publication_witness_matches(path: &Path, expected: &[u8]) -> bool {
     let Ok(file) = open_checked_file(path, FileAccess::Read) else {
         return false;
     };
-    private_publication_file(&file) && read_bounded(&file).is_ok_and(|bytes| bytes == expected)
+    if !private_publication_file(&file) {
+        return false;
+    }
+    let Ok(bytes) = read_bounded(&file) else {
+        return false;
+    };
+    // Older Unix witnesses included the device number. Require its original
+    // decimal encoding but compare only the exact inode and name suffix.
+    #[cfg(unix)]
+    if let Ok(text) = std::str::from_utf8(&bytes)
+        && let Some(fields) = text.strip_prefix("membership-records-v1 ")
+        && let Some((device, rest)) = fields.split_once(' ')
+    {
+        return device
+            .parse::<u64>()
+            .is_ok_and(|value| value.to_string() == device)
+            && expected.strip_prefix(b"membership-records-v2 ") == Some(rest.as_bytes());
+    }
+    bytes == expected
 }
 
 fn record_publication(
@@ -1836,6 +1857,61 @@ mod tests {
         assert_eq!(
             fs::read(&temp).expect("temporary"),
             fs::read(&beside.path).expect("retired")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_digest_publication_survives_a_change_of_device_number() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = TestDirectory::new();
+        let primary = MembershipFenceFile {
+            path: directory.state_path(),
+            identity: identity(),
+        };
+        let sibling = primary.beside().expect("sibling");
+        let parent = ensure_parent_directory(&directory.0).expect("private parent");
+        let bytes = primary.encode_digests(&digests(2)).expect("original");
+        let (temp, file) = sibling
+            .write_temporary(&bytes, &mut SaveTiming::default())
+            .expect("temporary");
+        let witness = record_publication(&temp, &file, &parent).expect("record publication");
+        let info = file.metadata().expect("metadata");
+        drop(file);
+        let name = temp.file_name().expect("name").to_str().expect("UTF-8");
+        assert_eq!(
+            fs::read_to_string(&witness).expect("read witness"),
+            format!("membership-records-v2 {} {name}\n", info.ino())
+        );
+        fs::hard_link(&temp, &sibling.path).expect("publish");
+        sync_parent_directory(&directory.0, &parent).expect("sync both names");
+
+        // Simulate a v1 writer on a previous attachment of this volume.
+        let previous_device = info.dev() ^ 1;
+        let previous = |inode| format!("membership-records-v1 {previous_device} {inode} {name}\n");
+        for invalid in [
+            previous(info.ino() ^ 1),
+            format!(
+                "membership-records-v1 +{previous_device} {} {name}\n",
+                info.ino()
+            ),
+        ] {
+            fs::write(&witness, invalid).expect("wrong inode or malformed device");
+            assert_eq!(
+                primary.retire_digests(),
+                Err(MembershipVersionStateStoreError::PathChanged)
+            );
+            assert_eq!(fs::read(&temp).expect("preserved"), bytes);
+        }
+
+        fs::write(&witness, previous(info.ino())).expect("same inode on previous device");
+        primary.save_digests(&digests(3)).expect("refresh");
+        assert_eq!(primary.load_digests().expect("updated"), digests(3));
+        primary.retire_digests().expect("retire");
+        assert_eq!(
+            primary.load_digests().expect("empty"),
+            MembershipRecordDigests::default()
         );
     }
 
