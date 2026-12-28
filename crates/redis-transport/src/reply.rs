@@ -358,10 +358,13 @@ impl Scanner {
     fn whole(&mut self, at: usize, owed: usize) -> Result<Scan, Violation> {
         self.state = State::Marker;
         self.bytes = self.bytes.checked_sub(at).ok_or(Violation::Limit)?;
-        // Only the last reply can spend the last byte. A peer may never
-        // send another marker to trigger the next scan.
-        if self.bytes == 0 && owed > 1 {
-            return Err(Violation::Limit);
+        // Each later top-level reply needs one slot and at least "+\r\n".
+        // Compare by division so even a large reply count cannot wrap.
+        if owed > 1 {
+            let later = owed - 1;
+            if later > self.bytes / LEAST || later > self.values {
+                return Err(Violation::Limit);
+            }
         }
         Ok(Scan::Whole(at))
     }
