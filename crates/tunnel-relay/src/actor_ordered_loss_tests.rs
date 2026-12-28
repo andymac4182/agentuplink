@@ -567,6 +567,151 @@ async fn check_replay_pressure(capacity: usize, reserve: usize) {
     assert_eq!(f.actor.sessions[&key.scope()].total_replayed_frames, 3);
 }
 
+/// Supply the peer's final READY pair from the frames it actually saw,
+/// after the real candidate ACK has allowed the actor to send READY.
+async fn activate_after_replay(f: &mut Fixture, peer: &StreamSnapshot, generation: u64) {
+    let key = f.data.carrier.session.clone();
+    let id = f.stream.stream_id;
+    let plan = f
+        .stream_mut()
+        .sequence
+        .reconcile_ranges(peer)
+        .expect("same history");
+    let verdict = ValidatedRecovery::from_sequence_ranges(&plan).expect("verdict");
+    let recovery = f
+        .actor
+        .session_mut(&key)
+        .unwrap()
+        .rotation
+        .as_mut()
+        .unwrap()
+        .recovery
+        .as_mut()
+        .unwrap();
+    assert!(recovery.progress.ready_sent());
+    for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+        let index = direction_index(direction);
+        let entry =
+            ResumeDirectionState::from_sequence_snapshot(id, peer.direction(direction)).unwrap();
+        recovery.ready_remote_snapshots[index].insert(id, entry);
+        recovery
+            .progress
+            .on_event(RecoveryEvent::RemoteReady(index))
+            .unwrap();
+    }
+    f.actor.activate_recovery(&key, vec![verdict]).await;
+    assert_eq!(f.actor.sessions[&key.scope()].generation, generation);
+}
+
+#[tokio::test]
+async fn byte_saturated_recovery_replays_data_and_terminals_before_unfreezing() {
+    for terminal in [false, true] {
+        let mut f = Fixture::open().await;
+        let _watchers = f.attach_http();
+        let key = f.data.carrier.session.clone();
+        let id = f.stream.stream_id;
+        let payload = vec![0x5a; tunnel_protocol::MAX_PAYLOAD_LEN];
+        let mut prefix = f.write_http(&payload);
+        assert!(matches!(prefix.try_recv(), Ok(Ok(HttpWrite::Accepted))));
+        let mut expected = vec![FrameKind::Data];
+        if terminal {
+            assert!(f.finish_http());
+            assert!(
+                f.actor
+                    .reset_http_stream(
+                        &key,
+                        id,
+                        &f.stream.operation_id,
+                        tunnel_protocol::reset_reason::CANCELLED
+                    )
+                    .accepted
+            );
+            expected.extend([FrameKind::Fin, FrameKind::Reset]);
+        }
+        assert_eq!(m6c160_drain_kinds(&mut f.data.rx), expected);
+        f.data.close_for_disconnect();
+        f.recover().await;
+        while f.control.rx.try_recv().is_ok() {}
+        let mut suffix = (!terminal).then(|| f.write_http(b"after"));
+        let budget = f.actor.sessions[&key.scope()].queue_budget.clone();
+        // Stand in for the remaining frozen siblings. None may release its
+        // charge until the replacement activates. All writer slots are free.
+        let siblings = budget.data_limit() - budget.used();
+        assert!(budget.reserve_data(siblings));
+        let mut peer = StreamState::new(id, wire::M2_INITIAL_WINDOW_BYTES as u64).unwrap();
+        let (generation, mut rx) = f.attach_candidate(8, &peer.snapshot());
+        let candidate = f.actor.sessions[&key.scope()]
+            .rotation
+            .as_ref()
+            .unwrap()
+            .candidate
+            .as_ref()
+            .unwrap();
+        let carrier = CarrierKey {
+            session: key.clone(),
+            generation,
+            connection_id: candidate.context.connection_id.clone(),
+        };
+        let last = expected.len() as u64;
+        for (index, kind) in expected.into_iter().enumerate() {
+            f.actor.prepare_recovery_plans(&key).await;
+            f.actor.prepare_recovery_plans(&key).await;
+            assert_eq!(rx.len(), 1, "only one copy may cross the data limit");
+            let DataOutbound::Binary(mut bytes) = rx.try_recv().expect("replay") else {
+                panic!("expected a replay frame");
+            };
+            assert_eq!(budget.used(), budget.data_limit() + bytes.as_slice().len());
+            let protected = tunnel_protocol::MAX_CONTROL_MESSAGE_BYTES
+                + CARRIER_FEEDBACK_SLOTS * (tunnel_protocol::HEADER_LEN + size_of::<u16>());
+            assert!(budget.reserve_control(protected));
+            assert!(budget.used() <= budget.limit());
+            budget.release(protected);
+            let frame = Frame::decode(bytes.as_slice()).unwrap();
+            bytes.release();
+            assert_eq!(
+                (frame.generation, frame.sequence, frame.kind),
+                (generation, index as u64 + 1, kind)
+            );
+            if kind == FrameKind::Data {
+                assert_eq!(frame.payload, payload);
+            }
+            peer.receive_frame(Direction::RelayToConnector, &frame)
+                .unwrap();
+            assert_eq!(budget.used(), budget.data_limit());
+        }
+        assert_eq!(f.actor.sessions[&key.scope()].total_replayed_frames, last);
+        assert!(rx.is_empty());
+        f.actor
+            .inbound_data(
+                carrier,
+                Frame::ack(key.epoch, generation, id, last)
+                    .encode()
+                    .unwrap(),
+            )
+            .await;
+        activate_after_replay(&mut f, &peer.snapshot(), generation).await;
+        if let Some(reply) = suffix.as_mut() {
+            assert!(matches!(reply.try_recv(), Ok(Ok(HttpWrite::Accepted))));
+        }
+        let mut sent = Vec::new();
+        while let Ok(DataOutbound::Binary(mut bytes)) = rx.try_recv() {
+            let frame = Frame::decode(bytes.as_slice()).unwrap();
+            bytes.release();
+            if frame.sequence != 0 {
+                sent.push((frame.sequence, frame.payload));
+            }
+        }
+        if terminal {
+            assert!(sent.is_empty());
+        } else {
+            assert_eq!(sent, [(2, b"after".to_vec())]);
+        }
+        while f.control.rx.try_recv().is_ok() {}
+        budget.release(siblings);
+        assert_eq!(budget.used(), if terminal { 0 } else { 5 });
+    }
+}
+
 #[tokio::test]
 async fn announced_loss_holds_http_upload_until_activation_without_double_charging() {
     let mut f = Fixture::open().await;
@@ -612,6 +757,50 @@ async fn announced_loss_holds_http_upload_until_activation_without_double_chargi
     assert_eq!(f.stream_mut().budget_bytes, initial + 6);
     assert!(f.stream_mut().pending_terminal.is_none());
     assert!(f.actor.http_maintenance.writer_held.is_empty());
+}
+
+#[tokio::test]
+async fn cancelled_upload_during_recovery_releases_both_parked_chunks_and_replaces_fin() {
+    let mut f = Fixture::open().await;
+    let _watchers = f.attach_http();
+    let initial = f.stream_mut().budget_bytes;
+    let key = f.data.carrier.session.clone();
+    let id = f.stream.stream_id;
+    let operation = f.stream.operation_id.clone();
+
+    f.data.close_for_disconnect();
+    let mut first = f.write_http(b"one");
+    f.recover().await;
+    let mut second = f.write_http(b"two");
+    assert!(f.finish_http());
+    assert_eq!(f.stream_mut().budget_bytes, initial + 6);
+    assert_eq!(f.stream_mut().pending_terminal, Some(Terminal::Fin));
+    for _ in 0..2 {
+        assert!(f.actor.close_echo_stream(&key, id, &operation));
+        assert_eq!(f.stream_mut().budget_bytes, initial);
+        assert!(f.stream_mut().pending_records.is_empty());
+        assert_eq!(
+            f.stream_mut().pending_terminal,
+            Some(Terminal::Reset(tunnel_protocol::reset_reason::CANCELLED))
+        );
+    }
+    for reply in [&mut first, &mut second] {
+        assert!(matches!(
+            reply.try_recv(),
+            Ok(Err(EchoOutcome::Failure { .. }))
+        ));
+    }
+    let mut successor = f.activate_empty().await;
+    let kinds = m6c160_drain_kinds(&mut successor);
+    assert_eq!(
+        kinds
+            .into_iter()
+            .filter(|kind| *kind != FrameKind::WindowUpdate)
+            .collect::<Vec<_>>(),
+        [FrameKind::Reset]
+    );
+    assert!(f.stream_mut().pending_terminal.is_none());
+    assert_eq!(f.stream_mut().pending_record_bytes, 0);
 }
 
 #[tokio::test]

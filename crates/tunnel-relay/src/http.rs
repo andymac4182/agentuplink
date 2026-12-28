@@ -5594,7 +5594,7 @@ async fn handle_peer_consumer_stream(
             service_id,
             grant,
             consumer_expires_at,
-            request_id.clone(),
+            (request_id.clone(), admission_context.clone()),
         )
         .await
     {

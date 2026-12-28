@@ -233,7 +233,7 @@ async fn a_stranded_forwarded_echo_open_returns_shutdown() {
             SERVICE,
             grant(),
             expires(),
-            "request".to_owned(),
+            ("request".to_owned(), None),
         ),
     )
     .await

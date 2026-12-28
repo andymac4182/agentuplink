@@ -258,7 +258,7 @@ impl Stage {
                 service_id(),
                 grant,
                 expires,
-                request.to_owned(),
+                (request.to_owned(), None),
             )
             .await;
         while self._control_rx.try_recv().is_ok() {}

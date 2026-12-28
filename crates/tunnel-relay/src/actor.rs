@@ -3392,48 +3392,97 @@ pub(crate) struct ControlRegistration {
     pub(crate) place: Option<CleanupPlace>,
 }
 
-/// What a socket gets when it is admitted, and the actor's cleanup of it.
+/// An admission reply can carry a socket or a stream, or merely tell an
+/// HTTP caller to wait. Only an actual registration needs a cleanup place.
 trait Admitted: Sized {
-    fn place(&mut self) -> &mut Option<CleanupPlace>;
-    fn cleanup(&self) -> TerminalCleanup;
+    fn set_place(&mut self, place: Option<CleanupPlace>);
+    fn cleanup(self) -> Option<TerminalCleanup>;
 }
 
 impl Admitted for ControlRegistration {
-    fn place(&mut self) -> &mut Option<CleanupPlace> {
-        &mut self.place
+    fn set_place(&mut self, place: Option<CleanupPlace>) {
+        self.place = place;
     }
 
-    fn cleanup(&self) -> TerminalCleanup {
-        TerminalCleanup::Control(self.key.clone())
+    fn cleanup(self) -> Option<TerminalCleanup> {
+        Some(TerminalCleanup::Control(self.key))
     }
 }
 
 impl Admitted for DataRegistration {
-    fn place(&mut self) -> &mut Option<CleanupPlace> {
-        &mut self.place
+    fn set_place(&mut self, place: Option<CleanupPlace>) {
+        self.place = place;
     }
 
-    fn cleanup(&self) -> TerminalCleanup {
-        TerminalCleanup::Data(self.carrier.clone())
+    fn cleanup(self) -> Option<TerminalCleanup> {
+        Some(TerminalCleanup::Data(self.carrier))
     }
 }
 
-/// A socket's task that waits to be admitted.  The actor ends an admission
-/// that it cannot deliver.  One that it has delivered and nobody took, because
-/// the task ended just then, is ended here: its device would find it in its
-/// way (M6-C893).
+impl Admitted for ConsumerStreamRegistration {
+    fn set_place(&mut self, place: Option<CleanupPlace>) {
+        self.place = place;
+    }
+
+    fn cleanup(self) -> Option<TerminalCleanup> {
+        Some(TerminalCleanup::EchoStream {
+            key: self.key,
+            stream_id: self.stream_id,
+            operation_id: self.operation_id,
+            cause: None,
+            peer_admission: PeerAdmissionAtClose::LiveOrLocal,
+        })
+    }
+}
+
+impl Admitted for HttpStreamRegistration {
+    fn set_place(&mut self, place: Option<CleanupPlace>) {
+        self.base.set_place(place);
+    }
+
+    fn cleanup(self) -> Option<TerminalCleanup> {
+        self.base.cleanup()
+    }
+}
+
+impl Admitted for HttpAdmission {
+    fn set_place(&mut self, place: Option<CleanupPlace>) {
+        if let Self::Admitted(stream) = self {
+            stream.set_place(place);
+        }
+    }
+
+    fn cleanup(self) -> Option<TerminalCleanup> {
+        match self {
+            Self::Admitted(stream) => (*stream).cleanup(),
+            Self::Wait(_) => None,
+        }
+    }
+}
+
+/// The actor ends an admission it cannot deliver. If the caller disappears
+/// after a successful send but before taking the reply, use the place it
+/// reserved before sending the command, even on a full command queue.
 struct Waiting<'a, R: Admitted> {
     handle: &'a RelayHandle,
     receiver: oneshot::Receiver<Result<R, RelayError>>,
     place: Option<CleanupPlace>,
+    admission: Option<PeerAdmissionCancellation>,
 }
 
 impl<R: Admitted> Drop for Waiting<'_, R> {
     fn drop(&mut self) {
         self.receiver.close();
-        if let Ok(Ok(admitted)) = self.receiver.try_recv() {
-            let dispatcher = &self.handle.terminal_cleanup;
-            drop(dispatcher.guard(admitted.cleanup(), self.place.take(), None));
+        if let Ok(Ok(admitted)) = self.receiver.try_recv()
+            && let Some(cleanup) = admitted.cleanup()
+        {
+            // The peer can go away after the actor's reply but before the
+            // HTTP handler installs its guard. Classify that same edge here.
+            drop(self.handle.terminal_cleanup.guard(
+                cleanup,
+                self.place.take(),
+                self.admission.take(),
+            ));
         }
     }
 }
@@ -3589,7 +3638,8 @@ fn data_occupancy(sender: &mpsc::Sender<DataOutbound>) -> ChannelOccupancy {
 /// frames (`max_queue_messages` slots of 64 bytes, 8 KiB at the default 128),
 /// released as the socket task takes each one. The guarantee is therefore
 /// the reservation less that bound, still more than three full control
-/// messages.
+/// messages. During recovery, one retained frame can temporarily share the
+/// reserve when bulk bytes cannot drain before READY. See `queue_replay`.
 pub(crate) const RESERVED_CONTROL_SLOTS: usize = 4;
 
 /// Bytes of the shared session budget reserved for control messages:
@@ -4738,6 +4788,22 @@ struct M2Stream {
 }
 
 impl M2Stream {
+    /// A parked HTTP chunk may belong to a partially transmitted request,
+    /// even after every earlier byte was ACKed. Echo records stand alone.
+    fn parked_execution(&self) -> &'static str {
+        if self.http.is_some()
+            && self
+                .sequence
+                .direction(Direction::RelayToConnector)
+                .sent_bytes()
+                > 0
+        {
+            "unknown"
+        } else {
+            "not_dispatched"
+        }
+    }
+
     /// End the stream, and list it in its session's `ended`. Both change
     /// together here and nowhere else: a stream that is ended but not listed
     /// would keep its place on the exit for as long as the session lasts.
@@ -6782,15 +6848,17 @@ impl RelayHandle {
         &self,
         receiver: oneshot::Receiver<Result<R, RelayError>>,
         place: CleanupPlace,
+        admission: Option<PeerAdmissionCancellation>,
     ) -> Result<R, RelayError> {
         let mut waiting = Waiting {
             handle: self,
             receiver,
             place: Some(place),
+            admission,
         };
         let reply = self.actor_completion.reply(&mut waiting.receiver).await;
         let mut admitted = reply.ok_or(RelayError::Shutdown)??;
-        *admitted.place() = waiting.place.take();
+        admitted.set_place(waiting.place.take());
         Ok(admitted)
     }
 
@@ -6877,7 +6945,7 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        self.admitted(receiver, place).await
+        self.admitted(receiver, place, None).await
     }
 
     /// Register a device control stream that arrived through an authenticated
@@ -6901,7 +6969,7 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        self.admitted(receiver, place).await
+        self.admitted(receiver, place, None).await
     }
 
     pub(crate) async fn attach_data(
@@ -6921,7 +6989,7 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        self.admitted(receiver, place).await
+        self.admitted(receiver, place, None).await
     }
 
     /// Attach a data carrier whose device TLS session terminated at another
@@ -6944,7 +7012,7 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        self.admitted(receiver, place).await
+        self.admitted(receiver, place, None).await
     }
 
     /// Queue one command once the mailbox has a place for it.
@@ -7040,7 +7108,7 @@ impl RelayHandle {
         service_id: Uuid,
         grant: GrantSnapshot,
         consumer_expires_at: chrono::DateTime<Utc>,
-        request_id: String,
+        peer: (String, Option<PeerAdmissionCancellation>),
     ) -> Result<ConsumerStreamRegistration, RelayError> {
         self.open_echo_stream_inner(
             consumer,
@@ -7048,7 +7116,7 @@ impl RelayHandle {
             service_id,
             grant,
             consumer_expires_at,
-            Some(request_id),
+            Some(peer),
         )
         .await
     }
@@ -7060,8 +7128,12 @@ impl RelayHandle {
         service_id: Uuid,
         grant: GrantSnapshot,
         consumer_expires_at: chrono::DateTime<Utc>,
-        request_id: Option<String>,
+        peer: Option<(String, Option<PeerAdmissionCancellation>)>,
     ) -> Result<ConsumerStreamRegistration, RelayError> {
+        let (request_id, admission) = match peer {
+            Some((request_id, admission)) => (Some(request_id), admission),
+            None => (None, None),
+        };
         let place = self.cleanup_place(RelayError::StreamLimit)?;
         let (response, receiver) = oneshot::channel();
         self.tx
@@ -7076,9 +7148,7 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        let mut registration = self.reply(receiver).await.ok_or(RelayError::Shutdown)??;
-        registration.place = Some(place);
-        Ok(registration)
+        self.admitted(receiver, place, admission).await
     }
 
     pub(crate) async fn write_echo_stream(
@@ -7172,15 +7242,9 @@ impl RelayHandle {
                 })
                 .await
                 .map_err(|_| RelayError::Shutdown)?;
-            let wait = match self.reply(receiver).await.ok_or(RelayError::Shutdown)?? {
-                HttpAdmission::Admitted(mut stream) => {
-                    stream.base.place = Some(place);
-                    return Ok(*stream);
-                }
-                HttpAdmission::Wait(wait) => {
-                    drop(place);
-                    *wait
-                }
+            let wait = match self.admitted(receiver, place, None).await? {
+                HttpAdmission::Admitted(stream) => return Ok(*stream),
+                HttpAdmission::Wait(wait) => *wait,
             };
             // No OPEN, stream ID or body has been dispatched. Wait off
             // the actor with a single bound even if another caller takes
@@ -7239,9 +7303,7 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        let mut registration = self.reply(receiver).await.ok_or(RelayError::Shutdown)??;
-        registration.base.place = Some(place);
-        Ok(registration)
+        self.admitted(receiver, place, None).await
     }
 
     /// The pump owns at most one unaccepted DATA chunk. Only the owner actor
@@ -8440,6 +8502,11 @@ impl RelayActor {
                 return false;
             };
             self.handle_terminal_cleanup(cleanup).await;
+            // The cleanup lane runs outside the command hook. A refused
+            // CANCEL must fence this session before another admission, even
+            // if no ordinary command or tick follows the dropped handler.
+            self.refresh_http_session_state(HttpMaintenanceScope::None)
+                .await;
             if !self.lifecycle.is_running() {
                 return false;
             }
@@ -8651,6 +8718,9 @@ impl RelayActor {
                 request_id,
                 response,
             } => {
+                if response.is_closed() {
+                    return;
+                }
                 self.open_echo_stream_with_request_id(
                     consumer,
                     device_id,
@@ -8739,6 +8809,9 @@ impl RelayActor {
                 capabilities,
                 response,
             } => {
+                if response.is_closed() {
+                    return;
+                }
                 self.open_consumer_stream(
                     consumer,
                     device_id,
@@ -11417,10 +11490,9 @@ impl RelayActor {
         let _ = self.flush_owner_stream_forgets(key);
     }
 
-    /// Fence a stream and release its waiter/application state.  A retained
-    /// terminal tombstone keeps its budget charge until STREAM_FORGET because
-    /// the StreamState replay/reorder buffers remain live for late-frame
-    /// fencing; physical removal is the only path that may release it.
+    /// Fence a stream and release its waiter/application state. The
+    /// tombstone keeps replay and reorder bytes for late-frame fencing.
+    /// Unsequenced records discarded here need no such retention.
     fn release_echo_stream_state(
         stream: &mut M2Stream,
         queue_budget: &QueueBudget,
@@ -11433,11 +11505,13 @@ impl RelayActor {
         if let Some(discarded) = stream.http.as_mut().map(HttpStreamState::release) {
             release_m2_bytes(queue_budget, stream, discarded);
         }
+        let parked = std::mem::take(&mut stream.pending_record_bytes);
         if release_budget {
             queue_budget.release(stream.budget_bytes);
             stream.budget_bytes = 0;
+        } else {
+            release_m2_bytes(queue_budget, stream, parked);
         }
-        stream.pending_record_bytes = 0;
         // Partially received response bytes are retained, not cleared: the
         // connector may still complete the record it was answering, and
         // clearing mid-record would misalign every later length prefix on
@@ -12510,20 +12584,16 @@ impl RelayActor {
                 Frame::reset(epoch, generation, stream_id, sequence, ack, reason)
             }
         };
-        // A budget refusal must still be able to cancel its own stream.
-        // Charge an overload RESET's replay bytes until acknowledged and
-        // the encoded writer item only until it leaves the carrier queue.
+        // Every RESET retains its reason through ACK, independently of
+        // the encoded writer copy. FIN has no retained payload. An overload
+        // RESET also needs reserved room to publish the writer copy.
         let overload_reset = stream
             .sequence
             .direction(Direction::ConnectorToRelay)
             .discarding_data()
             && matches!(terminal, Terminal::Reset(_));
-        let retained = if overload_reset {
-            frame.payload.len()
-        } else {
-            0
-        };
-        if !reserve_m2_inbound_bytes(&queue_budget, stream, FrameKind::Reset, retained) {
+        let retained = frame.payload.len();
+        if !reserve_m2_inbound_bytes(&queue_budget, stream, frame.kind, retained) {
             return false;
         }
         if !queue_sequence_update(
@@ -18814,7 +18884,7 @@ impl RelayActor {
                 let encoded = frame
                     .encode_for_carrier(session.key.epoch, attempt.new_generation)
                     .map_err(|error| RelayError::Protocol(error.to_string()))?;
-                if queue_data(&candidate.tx, &session.queue_budget, encoded).is_err() {
+                if queue_replay(&candidate.tx, &session.queue_budget, encoded).is_err() {
                     break;
                 }
                 rotation.replayed_frames = rotation.replayed_frames.saturating_add(1);
@@ -21004,10 +21074,11 @@ impl RelayActor {
             // see `release_echo_stream_state`.
             session.queue_budget.release(pending_bytes);
             stream.budget_bytes = stream.budget_bytes.saturating_sub(pending_bytes);
+            let execution = stream.parked_execution();
             for (_, waiter) in std::mem::take(&mut stream.pending_records) {
                 let _ = waiter.send(Err(EchoOutcome::Failure {
                     code: outcome_code,
-                    execution: "not_dispatched",
+                    execution,
                 }));
             }
             stream.orphaned_response_records = stream
@@ -21538,20 +21609,7 @@ impl RelayActor {
                 execution: "unknown",
             }));
         }
-        // A parked HTTP chunk can belong to a partially transmitted
-        // request. Only an entirely unsequenced operation is safe to call
-        // not dispatched. Record streams have one waiter per operation.
-        let execution = if stream.http.is_some()
-            && stream
-                .sequence
-                .direction(Direction::RelayToConnector)
-                .sent_bytes()
-                > 0
-        {
-            "unknown"
-        } else {
-            "not_dispatched"
-        };
+        let execution = stream.parked_execution();
         for (_, waiter) in stream.pending_records.drain(..) {
             let _ = waiter.send(Err(EchoOutcome::Failure {
                 code: "RESOURCE_EXHAUSTED",
@@ -21599,8 +21657,7 @@ impl RelayActor {
         let deferred_limit = self.options.limits.max_queue_messages;
         let mut queue: Option<(mpsc::Sender<DataOutbound>, QueueBudget, Vec<u8>)> = None;
         let mut window_queue: Option<(mpsc::Sender<DataOutbound>, QueueBudget, Vec<u8>)> = None;
-        let mut reset_queue: Option<(mpsc::Sender<DataOutbound>, QueueBudget, Vec<u8>)> = None;
-        let mut reset_sequence: Option<StreamState> = None;
+        let mut reset_queue = None;
         // The carrier generation and cumulative sequence of `queue`'s ACK,
         // so a backpressure refusal can owe it (task row M6-C160).
         let mut ack_owed_as: Option<(u64, u64)> = None;
@@ -22047,15 +22104,14 @@ impl RelayActor {
                             execution: "unknown",
                         }));
                     }
-                    // As in `release_echo_stream_state`: the queued records'
-                    // budget charge stays with the tombstone until
-                    // STREAM_FORGET; only the waiters and the byte count go.
-                    stream.pending_record_bytes = 0;
+                    // The unsequenced queue goes away now. Its bytes
+                    // cannot be replayed and should not block siblings
+                    // waiting for room until the terminal is acknowledged.
+                    let parked = std::mem::take(&mut stream.pending_record_bytes);
+                    release_m2_bytes(&queue_budget, stream, parked);
+                    let execution = stream.parked_execution();
                     for (_, waiter) in stream.pending_records.drain(..) {
-                        let _ = waiter.send(Err(EchoOutcome::Failure {
-                            code,
-                            execution: "not_dispatched",
-                        }));
+                        let _ = waiter.send(Err(EchoOutcome::Failure { code, execution }));
                     }
                 }
             }
@@ -22150,8 +22206,12 @@ impl RelayActor {
                     .is_ok()
                     && let Ok(bytes) = reset.encode()
                 {
-                    reset_sequence = Some(candidate_sequence);
-                    reset_queue = Some((data_tx.clone(), queue_budget.clone(), bytes));
+                    reset_queue = Some((
+                        data_tx.clone(),
+                        bytes,
+                        candidate_sequence,
+                        reset.payload.len(),
+                    ));
                 } else {
                     invalid = true;
                 }
@@ -22278,28 +22338,31 @@ impl RelayActor {
                 }
             }
         }
-        if let Some((data_tx, budget, bytes)) = reset_queue {
-            match queue_flow_control(&data_tx, &budget, bytes) {
-                Ok(()) => {}
-                Err(QueueRefusal::Closed)
-                    if !self.disconnect_pending(key, received_stream_id, &data_tx) =>
-                {
-                    self.protocol_failure(key, QueueRefusal::Closed.flow_control_close_reason())
-                        .await;
-                    return;
+        if let Some((data_tx, bytes, sequence, retained)) = reset_queue {
+            let Some(session) = self.session_mut(key) else {
+                return;
+            };
+            let budget = &session.queue_budget;
+            let Some(stream) = session.streams.get_mut(&received_stream_id) else {
+                return;
+            };
+            // This fast path answers a peer RESET without waiting for the
+            // terminal retry below. Commit the same replay charge as that
+            // path, and roll it back if the writer did not accept the frame.
+            if reserve_m2_inbound_bytes(budget, stream, FrameKind::Reset, retained) {
+                match queue_flow_control(&data_tx, budget, bytes) {
+                    Ok(()) => stream.sequence = sequence,
+                    Err(refusal) => {
+                        release_m2_bytes(budget, stream, retained);
+                        if refusal == QueueRefusal::Closed
+                            && !self.disconnect_pending(key, received_stream_id, &data_tx)
+                        {
+                            self.protocol_failure(key, refusal.flow_control_close_reason())
+                                .await;
+                            return;
+                        }
+                    }
                 }
-                // The RESET was not sequenced: leave the stream's send side
-                // untouched so the peer-terminal path below sequences and
-                // retries it.
-                Err(QueueRefusal::Budget | QueueRefusal::Full | QueueRefusal::Closed) => {
-                    reset_sequence = None;
-                }
-            }
-            if let Some(sequence) = reset_sequence.take()
-                && let Some(session) = self.session_mut(key)
-                && let Some(stream) = session.streams.get_mut(&received_stream_id)
-            {
-                stream.sequence = sequence;
             }
         }
         if let Some(operation) = overloaded_operation {
@@ -25454,6 +25517,35 @@ fn queue_data(
         return Err(QueueRefusal::Budget);
     }
     enqueue_data(sender, budget, bytes)
+}
+
+/// Replay is a prerequisite for READY. Frozen uploads may hold every data
+/// byte until activation, so ordinary writer backpressure can never clear
+/// on its own. Allow one replay copy at a time to share the reserve, leaving
+/// room for a maximum control message and the candidate's feedback slots.
+/// Only the actor queues frames. Writer tasks can only lower these charges.
+fn queue_replay(
+    sender: &mpsc::Sender<DataOutbound>,
+    budget: &QueueBudget,
+    bytes: Vec<u8>,
+) -> Result<(), QueueRefusal> {
+    if bytes.len() <= budget.data_limit().saturating_sub(budget.used()) {
+        return queue_data(sender, budget, bytes);
+    }
+    const FEEDBACK: usize =
+        CARRIER_FEEDBACK_SLOTS * (tunnel_protocol::HEADER_LEN + size_of::<u16>());
+    const PROTECTED: usize = tunnel_protocol::MAX_CONTROL_MESSAGE_BYTES + FEEDBACK;
+    const _: () = assert!(PROTECTED + tunnel_protocol::MAX_FRAME_LEN <= RESERVED_CONTROL_BYTES);
+    let ceiling = budget.limit().saturating_sub(PROTECTED);
+    if bytes.len() <= tunnel_protocol::MAX_FRAME_LEN
+        && budget.usage.writer_bytes.load(Ordering::Acquire) == 0
+        && let Some(used) = budget.reserve_up_to(bytes.len(), ceiling)
+    {
+        budget.pressure().latch_bytes(used);
+        return enqueue_data(sender, budget, bytes);
+    }
+    budget.pressure().record_data_refusal();
+    Err(QueueRefusal::Budget)
 }
 
 /// Why [`queue_data_pair`] refused, and whether its first frame had already

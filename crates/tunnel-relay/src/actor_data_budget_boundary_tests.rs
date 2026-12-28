@@ -316,6 +316,15 @@ impl HttpFixture {
             super::http_stream::HttpWindows::negotiate(&session.queue_budget, &[]);
     }
 
+    async fn command_handle(&mut self) -> super::RelayHandle {
+        let mut options = self.actor.options.clone();
+        options.shutdown = tokio_util::sync::CancellationToken::new();
+        let mut handle = super::RelayHandle::spawn(options, self.actor.catalog.clone());
+        let _ = handle.shutdown().await;
+        handle.speak_to_for_test(&mut self.actor);
+        handle
+    }
+
     /// Start a second request with a minimal queue and a connector
     /// that cannot split a full HTTP record. Nothing has reached the
     /// connector for this second request when the helper returns.
@@ -328,11 +337,7 @@ impl HttpFixture {
         self.use_legacy_queue(256 * 1024);
         let first = self.admit_http(0).await;
         self.registrations.push(first);
-        let mut options = self.actor.options.clone();
-        options.shutdown = tokio_util::sync::CancellationToken::new();
-        let mut handle = super::RelayHandle::spawn(options, self.actor.catalog.clone());
-        let _ = handle.shutdown().await;
-        handle.speak_to_for_test(&mut self.actor);
+        let handle = self.command_handle().await;
         let requester = handle.clone();
         let grant = self.grant(Utc::now());
         let consumer = AuthenticatedConsumer {
@@ -1790,6 +1795,358 @@ async fn deferred_http_credit_reissues_an_unchanged_limit_before_the_next_tick()
     assert!(fixture.drain_data().is_empty());
     assert_eq!(fixture.actor.snapshot().http_delayed_credit_bytes, [0; 3]);
     assert_eq!(fixture.session_budget().0, 0);
+}
+
+/// Drive the handle and actor independently. Cancelling before the actor
+/// receives the command needs no OPEN. After it sends its reply, the caller
+/// must return the exact stream through the reserved cleanup lane.
+#[tokio::test]
+async fn cancelled_stream_admissions_survive_a_full_command_queue() {
+    for operation in [
+        crate::HTTP_FORWARD_OPERATION,
+        crate::FS_SESSION_OPERATION,
+        crate::ECHO_OPERATION,
+    ] {
+        for delivered in [false, true] {
+            let mut fixture = HttpFixture::new(1).await;
+            let handle = fixture.command_handle().await;
+            let mut grant = fixture.grant(Utc::now());
+            grant.permissions.operations = BTreeSet::from([operation.to_owned()]);
+            let consumer = AuthenticatedConsumer {
+                tenant_id: grant.tenant_id,
+                principal_id: grant.principal_id,
+            };
+            let (device, service, expires) = (grant.device_id, grant.service_id, grant.valid_until);
+            let mut open = Box::pin(async {
+                match operation {
+                    crate::ECHO_OPERATION => handle
+                        .open_echo_stream(consumer, device, service, grant, expires)
+                        .await
+                        .map(drop),
+                    crate::FS_SESSION_OPERATION => handle
+                        .open_fs_stream(
+                            consumer,
+                            device,
+                            service,
+                            grant,
+                            expires,
+                            None,
+                            "read".into(),
+                        )
+                        .await
+                        .map(drop),
+                    _ => handle
+                        .open_http_stream(
+                            consumer,
+                            device,
+                            service,
+                            grant,
+                            expires,
+                            super::HttpRoute::Local(super::HttpOpening::Ordinary),
+                            false,
+                        )
+                        .await
+                        .map(drop),
+                }
+            });
+            assert!(futures_util::poll!(open.as_mut()).is_pending());
+            let command = fixture.actor.rx.try_recv().expect("queued admission");
+            if !delivered {
+                drop(open);
+                fixture.actor.handle(command).await;
+                assert!(fixture.control_rx.is_empty());
+                assert!(fixture.actor.terminal_cleanup_rx.is_empty());
+                assert_eq!(
+                    fixture.actor.sessions[&fixture.key.scope()].next_stream_id,
+                    2
+                );
+                continue;
+            }
+
+            fixture.actor.handle(command).await;
+            let ControlMessage::Open(sent) = fixture.recv_control().await else {
+                panic!("expected an OPEN");
+            };
+            assert_eq!(sent.stream_id, 2);
+            let _other_places: Vec<_> =
+                std::iter::from_fn(|| handle.terminal_cleanup.place()).collect();
+            while handle.tx.try_send(super::Command::Tick).is_ok() {}
+            assert_eq!(handle.tx.capacity(), 0);
+            drop(open);
+            assert_eq!(fixture.actor.terminal_cleanup_rx.len(), 1);
+            assert!(!fixture.actor.drain_terminal_cleanup().await);
+            assert!(fixture.stream(2).closed.is_cancelled());
+            assert!(fixture.stream(2).admission.registration_dropped());
+            assert!(!fixture.stream(1).closed.is_cancelled());
+            assert!(
+                fixture.drain_data().is_empty(),
+                "the exit has not accepted it yet"
+            );
+
+            fixture
+                .actor
+                .inbound_control(
+                    fixture.key.clone(),
+                    ControlMessage::Opened(Opened::new(
+                        "late-opened",
+                        sent.message_id,
+                        fixture.key.session_id.clone(),
+                        EPOCH,
+                        sent.stream_id,
+                        sent.operation_id,
+                        sent.initial_receive_window,
+                        sent.initial_send_window,
+                    )),
+                )
+                .await;
+            let frames = fixture.drain_data();
+            assert_eq!(frames.len(), 1);
+            let expected = if operation == crate::ECHO_OPERATION {
+                FrameKind::Fin
+            } else {
+                FrameKind::Reset
+            };
+            assert_eq!((frames[0].stream_id, frames[0].kind), (2, expected));
+            assert!(!fixture.stream(1).closed.is_cancelled());
+        }
+    }
+}
+
+#[tokio::test]
+async fn forwarded_admission_keeps_the_peer_edge_until_the_handler_can_take_it() {
+    for cancelled in [false, true] {
+        let mut fixture = HttpFixture::new(0).await;
+        let handle = fixture.command_handle().await;
+        let mut grant = fixture.grant(Utc::now());
+        grant.permissions.operations = BTreeSet::from([crate::ECHO_OPERATION.to_owned()]);
+        let consumer = AuthenticatedConsumer {
+            tenant_id: grant.tenant_id,
+            principal_id: grant.principal_id,
+        };
+        let expires = grant.valid_until;
+        let token = tokio_util::sync::CancellationToken::new();
+        let admission = super::PeerAdmissionCancellation::from_token_with_deadline(
+            token.clone(),
+            std::time::Instant::now() + StdDuration::from_secs(60),
+        );
+        let mut open = Box::pin(handle.open_forwarded_echo_stream(
+            consumer,
+            grant.device_id,
+            grant.service_id,
+            grant,
+            expires,
+            ("forwarded-before-guard".into(), Some(admission)),
+        ));
+        assert!(futures_util::poll!(open.as_mut()).is_pending());
+        let command = fixture.actor.rx.try_recv().expect("forwarded OPEN");
+        fixture.actor.handle(command).await;
+        let ControlMessage::Open(sent) = fixture.recv_control().await else {
+            panic!("expected an OPEN");
+        };
+        // The connector confirms this stream while the handler has not
+        // polled its successful admission reply yet.
+        fixture
+            .actor
+            .inbound_control(
+                fixture.key.clone(),
+                ControlMessage::Opened(Opened::new(
+                    "forwarded-opened",
+                    sent.message_id,
+                    fixture.key.session_id.clone(),
+                    EPOCH,
+                    sent.stream_id,
+                    sent.operation_id,
+                    sent.initial_receive_window,
+                    sent.initial_send_window,
+                )),
+            )
+            .await;
+        fixture
+            .actor
+            .session_mut(&fixture.key)
+            .unwrap()
+            .streams
+            .get_mut(&sent.stream_id)
+            .unwrap()
+            .authorized_until = Some(std::time::Instant::now() + StdDuration::from_secs(60));
+        while handle.tx.try_send(super::Command::Tick).is_ok() {}
+        if cancelled {
+            token.cancel();
+        }
+        drop(open);
+        let cleanup = fixture
+            .actor
+            .terminal_cleanup_rx
+            .try_recv()
+            .expect("reserved cleanup");
+        let expected = if cancelled {
+            super::PeerAdmissionAtClose::Cancelled
+        } else {
+            super::PeerAdmissionAtClose::LiveOrLocal
+        };
+        assert!(matches!(&cleanup, super::TerminalCleanup::EchoStream {
+            cause: None, peer_admission, ..
+        } if *peer_admission == expected));
+        fixture.actor.handle_terminal_cleanup(cleanup).await;
+        assert_eq!(
+            fixture.stream(sent.stream_id).clean_close.offered(),
+            !cancelled
+        );
+        let frames = fixture.drain_data();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].kind, FrameKind::Fin);
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_handler_fences_a_refused_cancel_before_the_next_command() {
+    let mut fixture = HttpFixture::new(1).await;
+    let handle = fixture.command_handle().await;
+    let guard = handle.echo_cleanup_guard(
+        fixture.key.clone(),
+        1,
+        fixture.registration(1).base.operation_id.clone(),
+        handle.terminal_cleanup.place(),
+        None,
+    );
+    fixture.fill_data_writer();
+    let control = &fixture.actor.sessions[&fixture.key.scope()].control_tx;
+    while control.try_send(ControlOutbound::Close).is_ok() {}
+    drop(guard);
+    assert!(!fixture.actor.drain_terminal_cleanup().await);
+    assert!(!fixture.actor.sessions.contains_key(&fixture.key.scope()));
+    assert_eq!(fixture.actor.snapshot().http_cancel_refusals, [0, 0, 1, 0]);
+    assert_eq!(
+        fixture
+            .actor
+            .session_terminal_events
+            .back()
+            .map(|event| event.reason),
+        Some(super::CANCEL_UNDELIVERABLE)
+    );
+}
+
+#[tokio::test]
+async fn ordinary_reset_ack_releases_only_its_reason_and_preserves_a_receive_gap() {
+    let mut fixture = HttpFixture::new(1).await;
+    let operation = fixture.registration(1).base.operation_id.clone();
+    let gap = b"still waiting for the first frame";
+    fixture
+        .inbound(Frame::data(EPOCH, GENERATION, 1, 2, 2, gap.to_vec()))
+        .await;
+    let _ = fixture.drain_data();
+    assert_eq!(fixture.session_budget().0, gap.len());
+
+    assert!(
+        fixture
+            .actor
+            .reset_http_stream(&fixture.key, 1, &operation, reset_reason::CANCELLED,)
+            .accepted
+    );
+    let frames = fixture.drain_data();
+    let reset = frames
+        .iter()
+        .find(|frame| frame.kind == FrameKind::Reset)
+        .unwrap();
+    assert_eq!((reset.sequence, reset.payload.len()), (3, 2));
+    assert_eq!(fixture.stream(1).budget_bytes, gap.len() + 2);
+    assert_eq!(fixture.session_budget().0, gap.len() + 2);
+    for _ in 0..2 {
+        fixture
+            .inbound(Frame::ack(EPOCH, GENERATION, 1, reset.sequence))
+            .await;
+        assert_eq!(fixture.stream(1).budget_bytes, gap.len());
+        assert_eq!(fixture.session_budget().0, gap.len());
+    }
+}
+
+#[tokio::test]
+async fn peer_reset_reply_retains_its_own_reason_in_addition_to_the_received_one() {
+    let mut fixture = HttpFixture::new(0).await;
+    let registration = fixture.admit_http(0).await;
+    fixture.registrations.push(registration);
+    fixture
+        .inbound(Frame::reset(
+            EPOCH,
+            GENERATION,
+            1,
+            1,
+            0,
+            reset_reason::CANCELLED,
+        ))
+        .await;
+    let replies = fixture.drain_data();
+    let reply = replies
+        .iter()
+        .find(|frame| frame.kind == FrameKind::Reset)
+        .unwrap();
+    assert_eq!(reply.payload.len(), 2);
+    assert_eq!(fixture.stream(1).budget_bytes, 4);
+    assert_eq!(fixture.session_budget().0, 4);
+}
+
+#[tokio::test]
+async fn dropped_parked_chunks_free_their_charge_but_keep_the_replay_prefix() {
+    for peer_reset in [false, true] {
+        let mut fixture = HttpFixture::new(0).await;
+        let registration = fixture.admit_http(0).await;
+        let operation = registration.base.operation_id.clone();
+        fixture.registrations.push(registration);
+        let mut prefix = pending_upload(1024);
+        let tail = prefix.split_off(512);
+        let (tx, mut accepted) = oneshot::channel();
+        fixture
+            .actor
+            .write_echo_stream(fixture.key.clone(), 1, operation.clone(), prefix, tx);
+        assert!(matches!(accepted.try_recv(), Ok(Ok(_))));
+        let sent = fixture.drain_data();
+        assert_eq!(sent.len(), 1);
+        let replay = sent[0].payload.len();
+        assert_eq!(replay, 512);
+        assert_eq!(fixture.session_budget().0, replay);
+
+        fixture.fill_data_writer();
+        let (tx, mut rx) = oneshot::channel();
+        fixture
+            .actor
+            .write_echo_stream(fixture.key.clone(), 1, operation.clone(), tail, tx);
+        assert_eq!(fixture.stream(1).pending_record_bytes, 512);
+        assert_eq!(fixture.session_budget().0, replay + 512);
+        let mut expected = replay;
+        if peer_reset {
+            let reset = Frame::reset(EPOCH, GENERATION, 1, 1, 0, reset_reason::CANCELLED);
+            expected += reset.payload.len();
+            fixture.inbound(reset).await;
+        } else {
+            assert!(fixture.actor.close_echo_stream(&fixture.key, 1, &operation));
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Err(super::EchoOutcome::Failure {
+                execution: "unknown",
+                ..
+            }))
+        ));
+        assert!(fixture.stream(1).pending_records.is_empty());
+        assert_eq!(fixture.stream(1).pending_record_bytes, 0);
+        let _ = fixture.drain_control();
+        let _ = fixture.drain_data();
+        assert_eq!(
+            fixture
+                .stream(1)
+                .sequence
+                .direction(Direction::RelayToConnector)
+                .replay_bytes(),
+            replay
+        );
+        // A received RESET retains its own small protocol payload until
+        // retirement. Only the discarded body has left the stream.
+        let retained = fixture.stream(1).budget_bytes;
+        assert_eq!(retained, expected);
+        assert_eq!(fixture.session_budget().0, retained);
+        assert!(fixture.actor.close_echo_stream(&fixture.key, 1, &operation));
+        assert_eq!(fixture.session_budget().0, retained);
+    }
 }
 
 #[tokio::test]
