@@ -28,7 +28,8 @@ use crate::{
     connect::{Dial, Factory, Verify},
     error::{Error, Kind, Sent, Stage},
     request::{Place, Reply, Request},
-    shared::{Script, Shared, SharedConfig},
+    script::Script,
+    shared::{Shared, SharedConfig},
 };
 
 /// Whether a failed request may be sent again.

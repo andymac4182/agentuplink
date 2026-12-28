@@ -217,6 +217,11 @@ impl Shared {
         let hold = match self.room.retained.reserve(deadline).await {
             Ok(hold) => hold,
             Err(error) => {
+                let error = if matches!(error.kind(), Kind::Closed) {
+                    gone(Sent::No)
+                } else {
+                    error
+                };
                 self.room.diagnostics.note_admission_error(&error);
                 self.room
                     .diagnostics
