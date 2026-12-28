@@ -130,6 +130,41 @@ async fn after_loss(
 }
 
 impl RecoveryFixture {
+    async fn exchange(
+        &mut self,
+        stage: ResumeStage,
+        peers: &[StreamState],
+        replies: &[Resumed],
+    ) -> Vec<Resumed> {
+        for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+            let mut request = self.snapshot_request(direction);
+            request.entries = peers
+                .iter()
+                .map(|peer| {
+                    ResumeDirectionState::from_sequence_snapshot(
+                        peer.stream_id(),
+                        peer.snapshot().direction(direction),
+                    )
+                    .expect("peer snapshot")
+                })
+                .collect();
+            if stage == ResumeStage::Ready {
+                request.stage = stage;
+                request.message_id = format!("ready-{}", direction_index(direction));
+                request.reply_to = replies
+                    .iter()
+                    .find(|r| r.direction == direction)
+                    .expect("snapshot reply")
+                    .message_id
+                    .clone();
+            }
+            self.actor.handle_resume(request).await.expect("resume");
+        }
+        let replies = resumed_messages(&drain_control_messages(&mut self.control), stage);
+        assert_eq!(replies.len(), 2);
+        replies
+    }
+
     fn snapshot_request(&self, direction: Direction) -> Resume {
         Resume {
             message_id: format!("snapshot-{}", direction_index(direction)),
@@ -379,6 +414,733 @@ async fn retained_replay_redrives_after_candidate_pressure_without_duplication()
     );
     assert!(drain_control_messages(&mut fixture.control).is_empty());
     assert_eq!(fixture.actor.rotation.phase(), RotationPhase::Recovering);
+}
+
+const MIN_QUEUE: usize = 256 * 1024;
+
+async fn fill_sibling(actor: &mut M2Actor, replay_payload: usize) -> Vec<Vec<u8>> {
+    let bulk = MIN_QUEUE
+        - (MIN_QUEUE / 4).max(replay_payload + tunnel_protocol::HEADER_LEN + M2_FEEDBACK_BYTES);
+    let mut room = bulk - actor.aggregate_retained_bytes();
+    let mut pending = Vec::new();
+    while room > 0 {
+        let len = room.min(MAX_PAYLOAD_LEN);
+        let record = record(&vec![1; len - M2_RECORD_HEADER_BYTES]);
+        actor
+            .emit_or_defer(PendingOutput {
+                stream_id: 2,
+                kind: FrameKind::Data,
+                payload: record.clone(),
+                reset_reason: None,
+            })
+            .await
+            .expect("defer sibling");
+        pending.push(record);
+        room -= len;
+    }
+    assert_eq!(actor.aggregate_retained_bytes(), bulk);
+    assert_eq!(
+        actor.pending_output_bytes,
+        pending.iter().map(Vec::len).sum::<usize>()
+    );
+    assert!(actor.ensure_bulk_retained_capacity(1).is_err());
+    pending
+}
+
+/// Frozen application outputs leave only the terminal reserve. They wait
+/// for recovery, so the replay needed to finish it cannot wait for them.
+#[tokio::test]
+async fn terminal_replay_uses_the_reserve_behind_a_full_frozen_backlog() {
+    let limit = MIN_QUEUE;
+    for kind in [FrameKind::Fin, FrameKind::Reset] {
+        let (mut actor, old, mut active, control) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        actor.config.limits.max_queue_bytes = limit;
+        actor.config.limits.grant_timeout_ms = 5_000;
+        actor.config.validate().expect("minimum queue profile");
+        actor.data_budget = Arc::new(QueueBudget::new(limit));
+        for id in TWO_STREAM_IDS {
+            let mut stream = test_stream();
+            stream.sequence = StreamState::new(id, 4096).expect("stream");
+            actor.streams.insert(id, stream);
+        }
+        actor
+            .emit_terminal(PendingOutput {
+                stream_id: 1,
+                kind,
+                payload: Vec::new(),
+                reset_reason: (kind == FrameKind::Reset).then_some(M2_RESET_PROTOCOL),
+            })
+            .await
+            .expect("first transmission");
+        let mut original = match active.try_recv().expect("old writer") {
+            CarrierCommand::Frame(item) => Frame::decode(&item.bytes).expect("terminal"),
+            _ => panic!("expected terminal frame"),
+        };
+        drop(active);
+        actor
+            .mark_carrier_closed(&old, true, true)
+            .await
+            .expect("lost before ACK");
+        let mut fixture = after_loss(actor, old, control, &TWO_STREAM_IDS).await;
+        let _ = fill_sibling(&mut fixture.actor, original.payload.len()).await;
+        let bulk = fixture.actor.aggregate_retained_bytes();
+        let (candidate, mut rx) = c274_carrier(&fixture.successor);
+        let mut held: Vec<_> = (0..candidate.tx.capacity())
+            .map(|_| candidate.tx.clone().try_reserve_owned().expect("hold slot"))
+            .collect();
+        fixture.actor.candidate = Some(candidate);
+        for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+            let request = fixture.snapshot_request(direction);
+            fixture
+                .actor
+                .handle_resume(request)
+                .await
+                .expect("snapshot");
+        }
+        assert_eq!(pending(&fixture.actor), Some((1, 1)));
+        assert!(rx.is_empty());
+        drop(held.pop().expect("one terminal slot"));
+        fixture
+            .actor
+            .drive_recovery_replay()
+            .expect("replay terminal");
+        assert_eq!(pending(&fixture.actor), None);
+        assert_eq!(
+            fixture.actor.aggregate_retained_bytes(),
+            bulk + original.encoded_len()
+        );
+        assert!(fixture.actor.aggregate_retained_bytes() <= limit);
+        original.generation = fixture.successor.generation;
+        let CarrierCommand::Frame(item) = rx.try_recv().expect("replayed terminal") else {
+            panic!("expected terminal frame")
+        };
+        assert_eq!(Frame::decode(&item.bytes).expect("valid replay"), original);
+        drop(item);
+        drop(held);
+        fixture.actor.drive_recovery_replay().expect("idempotent");
+        assert!(rx.is_empty());
+        assert_eq!(fixture.actor.aggregate_retained_bytes(), bulk);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FsWrite {
+    BeforeReplay,
+    DuringReplay,
+}
+
+// A 9P Tversion packet with NOTAG, msize 8192 and version 9P2000.L.
+// The original send consumed the entire request credit before carrier loss.
+const FS_REQUEST: &[u8] = b"\x15\0\0\0\x64\xff\xff\0\x20\0\0\x08\0\x39P2000.L";
+
+async fn replay_abandoned_fs_request(f: &mut RecoveryFixture, peer: &StreamState) {
+    let key = &f.successor;
+    let input = Direction::RelayToConnector;
+    let mut frame = peer
+        .direction(input)
+        .retained_frame(1)
+        .unwrap()
+        .unwrap()
+        .clone();
+    frame.generation = key.generation;
+    let before = f.actor.aggregate_retained_bytes();
+    assert!(
+        f.actor
+            .ensure_bulk_retained_capacity(frame.payload.len())
+            .is_err()
+    );
+    for _ in 0..2 {
+        f.actor
+            .handle_carrier_message(key.clone(), Message::Binary(frame.encode().unwrap().into()))
+            .await
+            .expect("validated discard, including identical replay");
+    }
+    let state = f.actor.streams[&3].sequence.direction(input);
+    assert!(state.discarding_data());
+    assert_eq!(
+        (state.recv_contiguous(), state.delivered_contiguous()),
+        (1, 1)
+    );
+    assert_eq!(state.received_bytes(), FS_REQUEST.len() as u64);
+    assert_eq!(state.receive_credit(), state.received_bytes());
+    let snapshot = state.snapshot();
+    frame.payload[0] ^= 1;
+    assert!(matches!(f.actor.handle_frame(key.clone(), frame).await,
+        Err(ClientError::Protocol(detail)) if detail.contains("duplicate sequence")));
+    let excess = Frame::data(1, key.generation, 3, 2, 0, vec![0]);
+    assert!(matches!(f.actor.handle_frame(key.clone(), excess).await,
+        Err(ClientError::Protocol(detail)) if detail.contains("credit exceeded")));
+    assert_eq!(
+        f.actor.streams[&3].sequence.direction(input).snapshot(),
+        snapshot
+    );
+    assert_eq!(f.actor.aggregate_retained_bytes(), before);
+    let feedback = &f.actor.candidate.as_ref().unwrap().pending_controls[&3];
+    assert_eq!(feedback.acknowledged, Some(1));
+    assert_eq!(feedback.window_limit, None);
+    assert!(f.control.is_empty(), "no second unknown outcome");
+}
+
+async fn refuse_frozen_fs_write(f: &mut RecoveryFixture) {
+    assert!(f.actor.admission.writes_frozen());
+    let before = f.actor.aggregate_retained_bytes();
+    let (reply, mut result) = oneshot::channel();
+    f.actor
+        .handle_http_request(HttpActorRequest::Write {
+            stream_id: 3,
+            data: vec![7; 1024],
+            fin: false,
+            reply,
+        })
+        .await
+        .expect("only the filesystem exchange ends");
+    assert_eq!(result.try_recv(), Ok(false));
+    let stream = &f.actor.streams[&3];
+    assert!(stream.auth.invalidated());
+    assert!(stream.output.reset_queued());
+    assert_eq!(stream.http.as_ref().unwrap().retained_bytes(), 0);
+    assert_eq!(f.actor.aggregate_retained_bytes(), before);
+    let messages = drain_control_messages(&mut f.control);
+    let [ControlMessage::ResultStatus(status)] = messages.as_slice() else {
+        panic!("one status for the refused 9P write")
+    };
+    assert_eq!(status.stream_id, 3);
+    assert_eq!(status.outcome, "outcome_unknown");
+    assert_eq!(status.detail.as_ref().unwrap().execution, "unknown");
+}
+
+#[tokio::test]
+async fn full_frozen_sibling_allows_data_fin_replay_activation_and_delivery() {
+    for len in [1024, MAX_PAYLOAD_LEN] {
+        replay_with_full_sibling(len, FrameKind::Fin, None).await;
+    }
+}
+
+#[tokio::test]
+async fn a_retained_reset_reason_cannot_strand_the_preceding_data_replay() {
+    replay_with_full_sibling(MAX_PAYLOAD_LEN, FrameKind::Reset, None).await;
+}
+
+#[tokio::test]
+async fn further_reset_reasons_wait_without_consuming_the_last_replay_space() {
+    let (mut actor, key, mut writer, _control) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+    actor.config.limits.max_queue_bytes = MIN_QUEUE;
+    actor.data_budget = Arc::new(QueueBudget::new(MIN_QUEUE));
+    let last = 3 + M2_CARRIER_RESERVED_FRAMES as u64;
+    for id in 1..=last {
+        let mut stream = super::output_progress::confirmed_stream(id);
+        stream.sequence = StreamState::new(id, MIN_QUEUE as u64).unwrap();
+        actor.streams.insert(id, stream);
+    }
+    actor
+        .emit_or_defer(PendingOutput {
+            stream_id: 1,
+            kind: FrameKind::Data,
+            payload: vec![3; MAX_PAYLOAD_LEN],
+            reset_reason: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(super::output_progress::drain_frames(&mut writer).len(), 1);
+    let sibling = fill_sibling(&mut actor, MAX_PAYLOAD_LEN).await;
+    for id in 3..=last {
+        actor
+            .emit_terminal(PendingOutput {
+                stream_id: id,
+                kind: FrameKind::Reset,
+                payload: Vec::new(),
+                reset_reason: Some(M2_RESET_PROTOCOL),
+            })
+            .await
+            .unwrap();
+        let frames = super::output_progress::drain_frames(&mut writer);
+        if id == last {
+            assert!(frames.is_empty());
+            assert!(actor.streams[&id].output.reset_queued());
+            assert_eq!(actor.pending_outputs.len(), sibling.len() + 1);
+        } else {
+            assert_eq!(frames.len(), 1);
+            assert_eq!(
+                (frames[0].stream_id, frames[0].kind),
+                (id, FrameKind::Reset)
+            );
+        }
+    }
+    assert_eq!(
+        actor.aggregate_retained_bytes() + MAX_FRAME_LEN + M2_FEEDBACK_HEADERS,
+        MIN_QUEUE
+    );
+    actor
+        .handle_frame(key.clone(), Frame::ack(1, 1, 1, 1))
+        .await
+        .unwrap();
+    let mut resets = 0;
+    for _ in 0..=sibling.len() {
+        actor.progress_pending_outputs().await.unwrap();
+        for frame in super::output_progress::drain_frames(&mut writer) {
+            if frame.kind == FrameKind::Reset {
+                assert_eq!((frame.stream_id, frame.sequence), (last, 1));
+                resets += 1;
+            }
+            actor
+                .handle_frame(
+                    key.clone(),
+                    Frame::ack(1, 1, frame.stream_id, frame.sequence),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(resets, 1);
+    assert!(actor.pending_outputs.is_empty());
+    assert_eq!(
+        actor.aggregate_retained_bytes(),
+        M2_CARRIER_RESERVED_FRAMES * size_of::<u16>()
+    );
+}
+
+#[tokio::test]
+async fn frozen_fs_responses_cannot_spend_replay_space_or_exceed_the_ceiling() {
+    for timing in [FsWrite::BeforeReplay, FsWrite::DuringReplay] {
+        replay_with_full_sibling(MAX_PAYLOAD_LEN, FrameKind::Fin, Some(timing)).await;
+    }
+}
+
+#[tokio::test]
+async fn candidate_writer_only_holds_back_copies_that_would_crowd_out_peer_replay() {
+    for full in [false, true] {
+        let (mut actor, old, mut active, control) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        actor.config.limits.max_queue_bytes = MIN_QUEUE;
+        actor.config.limits.grant_timeout_ms = 5_000;
+        actor.config.validate().unwrap();
+        actor.data_budget = Arc::new(QueueBudget::new(MIN_QUEUE));
+        let mut peers = Vec::new();
+        for id in TWO_STREAM_IDS {
+            let mut stream = super::output_progress::confirmed_stream(id);
+            stream.sequence = StreamState::new(id, MIN_QUEUE as u64).unwrap();
+            actor.streams.insert(id, stream);
+            peers.push(StreamState::new(id, MIN_QUEUE as u64).unwrap());
+        }
+        for marker in [1, 2] {
+            actor
+                .emit_or_defer(PendingOutput {
+                    stream_id: 1,
+                    kind: FrameKind::Data,
+                    payload: record(&vec![marker; MAX_PAYLOAD_LEN / 2 - M2_RECORD_HEADER_BYTES]),
+                    reset_reason: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(super::output_progress::drain_frames(&mut active).len(), 1);
+        }
+        let lengths: &[usize] = if full { &[65_536, 65_208] } else { &[32] };
+        for (index, &len) in lengths.iter().enumerate() {
+            let payload = record(&vec![3; len - M2_RECORD_HEADER_BYTES]);
+            peers[1]
+                .send_frame(
+                    Direction::RelayToConnector,
+                    &Frame::data(1, old.generation, 2, index as u64 + 1, 0, payload),
+                )
+                .unwrap();
+        }
+        drop(active);
+        actor.mark_carrier_closed(&old, true, true).await.unwrap();
+        let mut f = after_loss(actor, old, control, &TWO_STREAM_IDS).await;
+        let (candidate, mut writer) = c274_carrier(&f.successor);
+        f.actor.candidate = Some(candidate);
+        let _ = f.exchange(ResumeStage::Snapshot, &peers, &[]).await;
+        // Both encoded copies would leave only 200 bytes for ACKs beside
+        // the large peer backlog. A short peer replay needs no such delay.
+        assert_eq!(pending(&f.actor), full.then_some((1, 2)));
+        let mut sent = replay_frames(&mut writer);
+        assert_eq!(sent.len(), if full { 1 } else { 2 });
+        f.actor.drive_recovery_replay().unwrap();
+        sent.extend(replay_frames(&mut writer));
+        assert_eq!(pending(&f.actor), None);
+        let generation = f.successor.generation;
+        assert_eq!(sent, [(1, generation, 1), (1, generation, 2)]);
+        assert_eq!(f.actor.aggregate_retained_bytes(), MAX_PAYLOAD_LEN);
+    }
+}
+
+/// Both sides are entitled to replay after the snapshots. Retaining the
+/// outgoing copy until the incoming frame is processed must not reduce the
+/// input allowance. Conversely, a blocked sender must still replay after
+/// the peer has used the last byte of that allowance.
+#[tokio::test]
+async fn simultaneous_candidate_replay_fits_both_orders_and_drains_after_ready() {
+    for peer_first in [false, true] {
+        let (mut actor, old, mut active, control) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        actor.config.limits.max_queue_bytes = MIN_QUEUE;
+        actor.config.limits.grant_timeout_ms = 5_000;
+        actor.config.validate().unwrap();
+        actor.data_budget = Arc::new(QueueBudget::new(MIN_QUEUE));
+        let ids = [1, 2, 3];
+        let mut peers = Vec::new();
+        for id in ids {
+            let mut stream = super::output_progress::confirmed_stream(id);
+            stream.sequence = StreamState::new(id, MIN_QUEUE as u64).unwrap();
+            actor.streams.insert(id, stream);
+            peers.push(StreamState::new(id, MIN_QUEUE as u64).unwrap());
+        }
+        let input = Direction::RelayToConnector;
+        let output = Direction::ConnectorToRelay;
+        let outbound = record(&vec![1; MAX_PAYLOAD_LEN - M2_RECORD_HEADER_BYTES]);
+        let sibling = record(&vec![2; MAX_PAYLOAD_LEN - M2_RECORD_HEADER_BYTES]);
+        let incoming = record(&vec![3; 65_208 - M2_RECORD_HEADER_BYTES]);
+        actor
+            .emit_or_defer(PendingOutput {
+                stream_id: 1,
+                kind: FrameKind::Data,
+                payload: outbound.clone(),
+                reset_reason: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(super::output_progress::drain_frames(&mut active).len(), 1);
+        let mut replay = Frame::data(1, old.generation, 3, 1, 0, incoming.clone());
+        peers[2].send_frame(input, &replay).unwrap();
+        drop(active);
+        actor.mark_carrier_closed(&old, true, true).await.unwrap();
+        let mut f = after_loss(actor, old, control, &ids).await;
+        f.actor
+            .emit_or_defer(PendingOutput {
+                stream_id: 2,
+                kind: FrameKind::Data,
+                payload: sibling.clone(),
+                reset_reason: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(f.actor.aggregate_retained_bytes(), 131_072);
+        let (candidate, mut writer) = c274_carrier(&f.successor);
+        let tx = candidate.tx.clone();
+        let held = peer_first.then(|| tx.try_reserve_many(tx.max_capacity()).unwrap());
+        f.actor.candidate = Some(candidate);
+        let replies = f.exchange(ResumeStage::Snapshot, &peers, &[]).await;
+        let generation = f.successor.generation;
+        replay.generation = generation;
+        assert_eq!(pending(&f.actor), peer_first.then_some((1, 1)));
+        if !peer_first {
+            assert_eq!(f.actor.aggregate_retained_bytes(), 196_672);
+            assert!(
+                f.actor
+                    .ensure_bulk_retained_capacity(incoming.len())
+                    .is_err()
+            );
+        }
+        f.actor
+            .handle_carrier_message(
+                f.successor.clone(),
+                Message::Binary(replay.encode().unwrap().into()),
+            )
+            .await
+            .expect("simultaneous incoming replay");
+        assert!(f.actor.admission.writes_frozen());
+        assert_eq!(f.actor.retained_without_writer(), 196_280);
+        assert!(!f.actor.inbound_frame_fits(&f.successor, &replay));
+        assert_eq!(f.actor.pending_outputs.len(), 2);
+        drop(held);
+        f.actor.drive_recovery_replay().unwrap();
+        assert_eq!(pending(&f.actor), None);
+        assert_eq!(f.actor.aggregate_retained_bytes(), 196_280 + MAX_FRAME_LEN);
+        f.actor
+            .flush_pending_carrier_controls_for_key(&f.successor)
+            .unwrap();
+        assert!(f.actor.aggregate_retained_bytes() <= MIN_QUEUE);
+        let sent = super::output_progress::drain_frames(&mut writer);
+        assert_eq!(
+            sent,
+            [
+                Frame::data(1, generation, 1, 1, 0, outbound),
+                Frame::ack(1, generation, 3, 1),
+                Frame::window_update(1, generation, 3, (MIN_QUEUE + incoming.len()) as u64),
+            ]
+        );
+        for frame in &sent {
+            let peer = &mut peers[frame.stream_id as usize - 1];
+            peer.receive_frame(output, frame).unwrap();
+            if frame.kind == FrameKind::Data {
+                peer.mark_delivered(output, frame.sequence).unwrap();
+            }
+        }
+        f.actor
+            .handle_frame(f.successor.clone(), Frame::ack(1, generation, 1, 1))
+            .await
+            .unwrap();
+        let _ = f.exchange(ResumeStage::Ready, &peers, &replies).await;
+        assert!(f.actor.recovery.is_none());
+        assert_eq!(f.actor.active.key, f.successor);
+        let mut delivered = Vec::new();
+        for _ in 0..4 {
+            assert!(f.actor.aggregate_retained_bytes() <= MIN_QUEUE);
+            for frame in super::output_progress::drain_frames(&mut writer) {
+                if matches!(frame.kind, FrameKind::WindowUpdate | FrameKind::Ack) {
+                    continue;
+                }
+                assert_eq!(
+                    (frame.kind, frame.generation, frame.sequence),
+                    (FrameKind::Data, generation, 1)
+                );
+                f.actor
+                    .handle_frame(
+                        f.successor.clone(),
+                        Frame::ack(1, generation, frame.stream_id, frame.sequence),
+                    )
+                    .await
+                    .unwrap();
+                delivered.push((frame.stream_id, frame.payload));
+            }
+            f.actor.progress_pending_outputs().await.unwrap();
+        }
+        assert_eq!(delivered, [(2, sibling), (3, incoming)]);
+        assert!(f.actor.pending_outputs.is_empty());
+        assert_eq!(f.actor.aggregate_retained_bytes(), 0);
+    }
+}
+
+/// Replay with free writer slots but no bulk bytes. READY must activate
+/// the same candidate and its sibling's retained records must then leave
+/// in order even if the replay ACK freed only a small one.
+async fn replay_with_full_sibling(len: usize, terminal: FrameKind, fs: Option<FsWrite>) {
+    let (mut actor, old, mut active, control) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+    actor.config.limits.max_queue_bytes = MIN_QUEUE;
+    actor.config.limits.grant_timeout_ms = 5_000;
+    actor.config.validate().expect("minimum queue profile");
+    actor.data_budget = Arc::new(QueueBudget::new(MIN_QUEUE));
+    let ids: &[u64] = if fs.is_some() {
+        &[1, 2, 3]
+    } else {
+        &TWO_STREAM_IDS
+    };
+    let mut peers: Vec<_> = ids
+        .iter()
+        .map(|&id| {
+            let mut stream = super::output_progress::confirmed_stream(id);
+            stream.sequence = StreamState::new(id, MIN_QUEUE as u64).expect("stream");
+            if id == 3 {
+                stream.sequence =
+                    StreamState::with_credits(id, MIN_QUEUE as u64, FS_REQUEST.len() as u64)
+                        .unwrap();
+                stream.operation = FS_STREAM_OPERATION.to_owned();
+                stream.http = Some(DeviceHttpState::new(
+                    tunnel_http_bridge::reset_signal_pair().0,
+                    MIN_QUEUE as u64,
+                    tunnel_http_bridge::PauseController::new(false),
+                    None,
+                ));
+            }
+            actor.streams.insert(id, stream);
+            if id == 3 {
+                let mut peer =
+                    StreamState::with_credits(id, FS_REQUEST.len() as u64, MIN_QUEUE as u64)
+                        .unwrap();
+                peer.send_frame(
+                    Direction::RelayToConnector,
+                    &Frame::data(1, old.generation, id, 1, 0, FS_REQUEST.to_vec()),
+                )
+                .unwrap();
+                peer
+            } else {
+                StreamState::new(id, MIN_QUEUE as u64).expect("peer stream")
+            }
+        })
+        .collect();
+    actor
+        .emit_or_defer(PendingOutput {
+            stream_id: 1,
+            kind: FrameKind::Data,
+            payload: record(&vec![3; len - M2_RECORD_HEADER_BYTES]),
+            reset_reason: None,
+        })
+        .await
+        .expect("DATA");
+    let mut expected = super::output_progress::drain_frames(&mut active);
+    let before_loss = if terminal == FrameKind::Reset {
+        // The first copy has drained. The two sibling outputs cannot
+        // fit their own copies and defer before the RESET is sequenced.
+        let records = fill_sibling(&mut actor, len).await;
+        assert_eq!(
+            records.iter().map(Vec::len).collect::<Vec<_>>(),
+            [65_536, 65_208]
+        );
+        assert_eq!(actor.aggregate_retained_bytes(), 196_280);
+        Some(records)
+    } else {
+        None
+    };
+    actor
+        .emit_terminal(PendingOutput {
+            stream_id: 1,
+            kind: terminal,
+            payload: Vec::new(),
+            reset_reason: (terminal == FrameKind::Reset).then_some(M2_RESET_PROTOCOL),
+        })
+        .await
+        .expect("sequence terminal");
+    expected.extend(super::output_progress::drain_frames(&mut active));
+    assert_eq!(expected.len(), 2);
+    assert_eq!(
+        (expected[0].kind, expected[1].kind),
+        (FrameKind::Data, terminal)
+    );
+    if terminal == FrameKind::Reset {
+        assert_eq!(actor.aggregate_retained_bytes(), 196_282);
+    }
+    drop(active);
+    actor
+        .mark_carrier_closed(&old, true, true)
+        .await
+        .expect("lost before ACK");
+    let mut f = after_loss(actor, old, control, ids).await;
+    let sibling = match before_loss {
+        Some(records) => records,
+        None => fill_sibling(&mut f.actor, len).await,
+    };
+    if fs == Some(FsWrite::BeforeReplay) {
+        refuse_frozen_fs_write(&mut f).await;
+    }
+    let (candidate, mut writer) = c274_carrier(&f.successor);
+    f.actor.candidate = Some(candidate);
+    let generation = f.successor.generation;
+    let output = Direction::ConnectorToRelay;
+    let mut replies: Vec<Resumed> = Vec::new();
+    for stage in [ResumeStage::Snapshot, ResumeStage::Ready] {
+        replies = f.exchange(stage, &peers, &replies).await;
+        assert!(f.actor.aggregate_retained_bytes() <= MIN_QUEUE);
+        if stage == ResumeStage::Snapshot {
+            assert_eq!(pending(&f.actor), None);
+            assert_eq!(f.actor.rotation.phase(), RotationPhase::Recovering);
+            assert!(f.actor.admission.writes_frozen());
+            for frame in &mut expected {
+                frame.generation = generation;
+            }
+            if fs == Some(FsWrite::DuringReplay) {
+                assert!(f.actor.aggregate_retained_bytes() + 1024 > MIN_QUEUE);
+                refuse_frozen_fs_write(&mut f).await;
+            }
+            if len == MAX_PAYLOAD_LEN {
+                // The terminal consumed one feedback slot. The remaining
+                // three ACKs must fit, but a fourth would exceed the
+                // aggregate ceiling despite ample free writer slots.
+                let ack = Frame::ack(1, generation, 1, 0).encode().unwrap();
+                for _ in 1..M2_CARRIER_RESERVED_FRAMES {
+                    f.actor
+                        .queue_reserved_carrier_bytes(&f.successor, ack.clone())
+                        .expect("reserved feedback");
+                }
+                assert!(matches!(
+                    f.actor.queue_reserved_carrier_bytes(&f.successor, ack),
+                    Err(ClientError::QueueLimit)
+                ));
+                assert!(f.actor.aggregate_retained_bytes() <= MIN_QUEUE);
+            }
+            if fs.is_some() {
+                replay_abandoned_fs_request(&mut f, &peers[2]).await;
+            }
+            let mut replay = super::output_progress::drain_frames(&mut writer);
+            if len == MAX_PAYLOAD_LEN {
+                assert_eq!(
+                    replay.split_off(expected.len()),
+                    vec![Frame::ack(1, generation, 1, 0); M2_CARRIER_RESERVED_FRAMES - 1]
+                );
+            }
+            assert_eq!(replay, expected);
+            if fs.is_some() {
+                f.actor
+                    .flush_pending_carrier_controls_for_key(&f.successor)
+                    .unwrap();
+                let feedback = super::output_progress::drain_frames(&mut writer);
+                assert_eq!(feedback, [Frame::ack(1, generation, 3, 1)]);
+                peers[2].receive_frame(output, &feedback[0]).unwrap();
+            }
+            for frame in replay {
+                peers[0]
+                    .receive_frame(output, &frame)
+                    .expect("replayed frame");
+                peers[0]
+                    .mark_delivered(output, frame.sequence)
+                    .expect("received");
+            }
+            f.actor
+                .handle_frame(f.successor.clone(), Frame::ack(1, generation, 1, 2))
+                .await
+                .expect("replay ACK");
+            assert!(f.actor.admission.writes_frozen());
+        }
+    }
+    assert!(f.actor.recovery.is_none());
+    assert_eq!(f.actor.active.key, f.successor);
+    assert_eq!(f.actor.rotation.phase(), RotationPhase::Active);
+    let mut delivered = Vec::new();
+    let mut fs_resets = 0;
+    // First drain any reissued windows. Then allow a turn for each
+    // retained record and the optional filesystem RESET.
+    for _ in 0..=sibling.len() + 1 {
+        assert!(f.actor.aggregate_retained_bytes() <= MIN_QUEUE);
+        for frame in super::output_progress::drain_frames(&mut writer) {
+            if matches!(frame.kind, FrameKind::WindowUpdate | FrameKind::Ack) {
+                continue;
+            }
+            if frame.stream_id == 3 {
+                assert!(fs.is_some());
+                assert_eq!(
+                    (frame.generation, frame.kind, frame.sequence),
+                    (generation, FrameKind::Reset, 1)
+                );
+                assert_eq!(
+                    frame.reset_reason().unwrap(),
+                    Some(tunnel_protocol::reset_reason::ADAPTER_FAILURE)
+                );
+                fs_resets += 1;
+                f.actor
+                    .handle_frame(f.successor.clone(), Frame::ack(1, generation, 3, 1))
+                    .await
+                    .expect("filesystem RESET ACK");
+                continue;
+            }
+            assert_eq!(
+                (frame.stream_id, frame.generation, frame.kind),
+                (2, generation, FrameKind::Data)
+            );
+            assert_eq!(frame.sequence, delivered.len() as u64 + 1);
+            peers[1]
+                .receive_frame(output, &frame)
+                .expect("sibling DATA");
+            peers[1]
+                .mark_delivered(output, frame.sequence)
+                .expect("sibling delivered");
+            delivered.push(frame.payload);
+            f.actor
+                .handle_frame(
+                    f.successor.clone(),
+                    Frame::ack(1, generation, 2, frame.sequence),
+                )
+                .await
+                .expect("sibling ACK");
+        }
+        f.actor
+            .progress_pending_outputs()
+            .await
+            .expect("writer drained");
+    }
+    assert_eq!(delivered, sibling);
+    assert_eq!(fs_resets, usize::from(fs.is_some()));
+    if fs.is_some() {
+        assert_eq!(
+            f.actor.streams[&3]
+                .sequence
+                .direction(Direction::RelayToConnector)
+                .receive_credit(),
+            FS_REQUEST.len() as u64
+        );
+        assert!(f.control.is_empty());
+    }
+    assert!(writer.is_empty() && f.actor.pending_outputs.is_empty());
+    assert_eq!(f.actor.aggregate_retained_bytes(), 0);
 }
 
 #[tokio::test]

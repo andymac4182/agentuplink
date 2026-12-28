@@ -1336,12 +1336,9 @@ impl M2Actor {
         // Parking also retains bytes. Temporary credit or carrier pressure
         // can wait, but a write without room even to park must release this
         // exchange instead of taking capacity from the next request.
-        if self.ensure_bulk_retained_capacity(data.len()).is_err()
-            && self
-                .streams
-                .get(&stream_id)
-                .is_some_and(|stream| stream.operation == HTTP_FORWARD_OPERATION)
-        {
+        // HTTP and 9P use the same writer. Either adapter may already
+        // have applied the operation, so report an unknown outcome.
+        if self.ensure_bulk_retained_capacity(data.len()).is_err() {
             let _ = reply.send(false);
             return self.http_overload(stream_id).await;
         }
@@ -1390,7 +1387,10 @@ impl M2Actor {
                 payload: data,
                 reset_reason: None,
             };
-            return match self.emit_or_defer_with(&mut output, false).await {
+            return match self
+                .emit_or_defer_with(&mut output, OutputReservation::Ordinary)
+                .await
+            {
                 Ok(()) => Ok(None),
                 Err(ClientError::QueueLimit) => Ok(Some(output.payload)),
                 Err(error) => Err(error),
@@ -2544,6 +2544,7 @@ mod tests {
                 },
             },
             sequence: StreamState::new(1, 1024).expect("test sequence"),
+            buffered_sequences: Vec::new(),
             pending: VecDeque::new(),
             pending_bytes: 0,
             record_buffer: Vec::new(),

@@ -468,6 +468,14 @@ struct ConnectionLifecycle {
     stops_received: Arc<std::sync::atomic::AtomicU64>,
 }
 
+impl Drop for ConnectionLifecycle {
+    fn drop(&mut self) {
+        // The Arc releases its value exactly once. Concurrent handle drops
+        // can both observe two owners before either releases its own Arc.
+        self.cancellation.cancel();
+    }
+}
+
 impl ConnectionLifecycle {
     /// Hand the supervisor join handle to a joiner task that owns it by
     /// value.  The joiner serves stop requests strictly in order: the first
@@ -1149,14 +1157,6 @@ impl ConnectionHandle {
     /// Alias used by callers that model supervisor lifecycle as shutdown.
     pub async fn shutdown(&self) -> Result<(), ClientError> {
         self.stop().await
-    }
-}
-
-impl Drop for ConnectionHandle {
-    fn drop(&mut self) {
-        if Arc::strong_count(&self.lifecycle) == 1 {
-            self.lifecycle.cancellation.cancel();
-        }
     }
 }
 
@@ -3864,6 +3864,32 @@ mod tests {
             }
         }
         assert_eq!(refused, 9, "invalidated is terminal; six legal transitions");
+    }
+
+    #[tokio::test]
+    async fn the_last_lifecycle_release_cancels_even_after_handle_drop_checks() {
+        let cancellation = CancellationToken::new();
+        let supervisor = cancellation.clone();
+        let (finished, stopped) = oneshot::channel();
+        let join = tokio::spawn(async move {
+            supervisor.cancelled().await;
+            finished.send(()).expect("stop observer");
+            Ok(())
+        });
+        let handle = ConnectionHandle {
+            transport: ConnectionTransport::WebSocket,
+            readiness: watch::channel(Readiness::Connecting).1,
+            status: watch::channel(ConnectionStatus::default()).1,
+            lifecycle: ConnectionLifecycle::spawn(cancellation.clone(), join),
+        };
+        // Model another dropping handle between its destructor and the
+        // release of its fields. Neither destructor sees a sole owner.
+        let last_release = handle.lifecycle.clone();
+        drop(handle);
+        assert!(!cancellation.is_cancelled());
+        drop(last_release);
+        assert!(cancellation.is_cancelled());
+        stopped.await.expect("the supervisor observed cancellation");
     }
 
     #[tokio::test]

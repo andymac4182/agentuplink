@@ -232,6 +232,7 @@ pub(super) enum DialFailure {
 /// Dial a candidate, redialling a `429` or `503` upgrade answer and a relay
 /// that was not reached.
 ///
+/// `started` is sampled when handling PREPARE, before spawning the dial.
 /// `dial_once` makes one dial and answers `Err(Some(_))` only for one of the
 /// two.  The first dial may take the whole `attempt_budget`; a redial
 /// and the wait before it must end inside [`redial_budget`].  Returns the
@@ -240,6 +241,7 @@ pub(super) enum DialFailure {
 /// is not a refusal, a dial that outran its bound, or cancellation.  The
 /// caller aborting this future is the other way it ends.
 pub(super) async fn dial_outcome<S, D, F>(
+    started: tokio::time::Instant,
     mut dial_once: D,
     attempt_budget: Duration,
     cancellation: &tokio_util::sync::CancellationToken,
@@ -249,7 +251,6 @@ where
     D: FnMut() -> F,
     F: Future<Output = Result<S, Option<NotOpened>>>,
 {
-    let started = tokio::time::Instant::now();
     let redial_budget = redial_budget(attempt_budget);
     let mut redials = 0_u32;
     loop {
@@ -258,11 +259,32 @@ where
         } else {
             redial_budget
         };
+        // A queued task can first run after its deadline, or wake late
+        // from a retry wait. Never start even one poll of a stale dial.
+        if cancellation.is_cancelled() {
+            return Err(DialFailure::Lost);
+        }
         let remaining = bound.saturating_sub(started.elapsed());
-        let refusal = match tokio::time::timeout(remaining, dial_once()).await {
-            Ok(Ok(socket)) => return Ok(socket),
-            Ok(Err(Some(refusal))) => refusal,
-            Ok(Err(None)) | Err(_) => return Err(DialFailure::Lost),
+        if redials != 0 && remaining < MIN_DIAL {
+            return Err(DialFailure::RefusedBeforeUpgrade);
+        }
+        if remaining.is_zero() {
+            return Err(DialFailure::Lost);
+        }
+        let result = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(DialFailure::Lost),
+            () = tokio::time::sleep_until(started + bound) => return Err(DialFailure::Lost),
+            result = dial_once() => result,
+        };
+        // The final poll itself can run across the deadline.
+        if cancellation.is_cancelled() || started.elapsed() >= bound {
+            return Err(DialFailure::Lost);
+        }
+        let refusal = match result {
+            Ok(socket) => return Ok(socket),
+            Err(Some(refusal)) => refusal,
+            Err(None) => return Err(DialFailure::Lost),
         };
         match decide(redials, refusal, started.elapsed(), redial_budget, random()) {
             Decision::Redial(wait) => {
@@ -289,9 +311,15 @@ where
     D: FnMut() -> F,
     F: Future<Output = Result<S, Option<NotOpened>>>,
 {
-    dial_outcome(dial_once, attempt_budget, cancellation, random)
-        .await
-        .ok()
+    dial_outcome(
+        tokio::time::Instant::now(),
+        dial_once,
+        attempt_budget,
+        cancellation,
+        random,
+    )
+    .await
+    .ok()
 }
 
 #[cfg(test)]
@@ -504,6 +532,123 @@ mod tests {
             0
         }
 
+        #[tokio::test(start_paused = true)]
+        async fn a_late_start_or_a_pre_cancelled_attempt_never_dials() {
+            for cancelled in [false, true] {
+                let started = Instant::now();
+                let cancellation = CancellationToken::new();
+                let budget = Duration::from_secs(2);
+                if cancelled {
+                    cancellation.cancel();
+                } else {
+                    tokio::time::advance(budget).await;
+                }
+                let dials = AtomicU32::new(0);
+                let result = dial_outcome(
+                    started,
+                    || {
+                        dials.fetch_add(1, Ordering::SeqCst);
+                        std::future::ready(Ok(()))
+                    },
+                    budget,
+                    &cancellation,
+                    no_jitter,
+                )
+                .await;
+                assert_eq!(result, Err(DialFailure::Lost));
+                assert_eq!(dials.load(Ordering::SeqCst), 0);
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_late_retry_wake_rechecks_the_original_ticket_budget() {
+            let budget = Duration::from_secs(30);
+            let ticket = redial_budget(budget);
+            assert!(ticket < budget);
+            for remaining in [
+                Duration::ZERO,
+                MIN_DIAL - Duration::from_millis(1),
+                MIN_DIAL,
+            ] {
+                let started = Instant::now();
+                let cancellation = CancellationToken::new();
+                let dials = AtomicU32::new(0);
+                // Some of the ticket lifetime passed before the task ran.
+                tokio::time::advance(Duration::from_secs(1)).await;
+                let attempt = dial_outcome(
+                    started,
+                    || async {
+                        if dials.fetch_add(1, Ordering::SeqCst) == 0 {
+                            Err(Some(REFUSED))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    budget,
+                    &cancellation,
+                    no_jitter,
+                );
+                tokio::pin!(attempt);
+                assert!(futures_util::poll!(&mut attempt).is_pending());
+                assert_eq!(dials.load(Ordering::SeqCst), 1);
+                tokio::time::advance(ticket - remaining - started.elapsed()).await;
+                if remaining == MIN_DIAL {
+                    assert_eq!(attempt.await, Ok(()));
+                    assert_eq!(dials.load(Ordering::SeqCst), 2);
+                } else {
+                    assert_eq!(attempt.await, Err(DialFailure::RefusedBeforeUpgrade));
+                    assert_eq!(dials.load(Ordering::SeqCst), 1);
+                }
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_stopped_or_expired_dial_cannot_return_a_ready_socket() {
+            for cancelled in [false, true] {
+                let budget = Duration::from_secs(2);
+                let cancellation = CancellationToken::new();
+                let (send, receive) = tokio::sync::oneshot::channel();
+                let mut receiver = Some(receive);
+                let attempt = dial_outcome(
+                    Instant::now(),
+                    || {
+                        let receive = receiver.take().expect("only one dial");
+                        async move { Ok(receive.await.expect("socket")) }
+                    },
+                    budget,
+                    &cancellation,
+                    no_jitter,
+                );
+                tokio::pin!(attempt);
+                assert!(futures_util::poll!(&mut attempt).is_pending());
+                send.send("socket").expect("dial in flight");
+                if cancelled {
+                    cancellation.cancel();
+                } else {
+                    tokio::time::advance(budget).await;
+                }
+                assert_eq!(attempt.await, Err(DialFailure::Lost));
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn stopping_an_in_flight_dial_does_not_wait_for_its_deadline() {
+            let cancellation = CancellationToken::new();
+            let started = Instant::now();
+            let attempt = dial_outcome::<(), _, _>(
+                started,
+                std::future::pending,
+                Duration::from_secs(10),
+                &cancellation,
+                no_jitter,
+            );
+            tokio::pin!(attempt);
+            assert!(futures_util::poll!(&mut attempt).is_pending());
+            cancellation.cancel();
+            assert_eq!(attempt.await, Err(DialFailure::Lost));
+            assert_eq!(started.elapsed(), Duration::ZERO);
+        }
+
         /// 503, then 429 naming one second, then the upgrade: one socket,
         /// three dials, and the named delay was waited out.
         #[tokio::test(start_paused = true)]
@@ -551,6 +696,7 @@ mod tests {
             assert!(started.elapsed() <= Duration::from_millis(1_500));
 
             let never: Result<(), _> = dial_outcome(
+                Instant::now(),
                 || async { Err(Some(NotOpened::Unreached)) },
                 Duration::from_secs(10),
                 &CancellationToken::new(),
@@ -656,6 +802,7 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn only_refusals_throughout_report_refused_before_upgrade() {
             let refused: Result<(), _> = dial_outcome(
+                Instant::now(),
                 || async { Err(Some(REFUSED)) },
                 Duration::from_secs(2),
                 &CancellationToken::new(),
@@ -666,6 +813,7 @@ mod tests {
 
             let dials = AtomicU32::new(0);
             let then_lost: Result<(), _> = dial_outcome(
+                Instant::now(),
                 || async {
                     match dials.fetch_add(1, Ordering::SeqCst) {
                         0 => Err(Some(REFUSED)),
@@ -682,6 +830,7 @@ mod tests {
 
             let dials = AtomicU32::new(0);
             let then_hung: Result<(), _> = dial_outcome(
+                Instant::now(),
                 || async {
                     if dials.fetch_add(1, Ordering::SeqCst) == 0 {
                         return Err(Some(REFUSED));
@@ -698,6 +847,7 @@ mod tests {
             let cancellation = CancellationToken::new();
             cancellation.cancel();
             let cancelled: Result<(), _> = dial_outcome(
+                Instant::now(),
                 || async { Err(Some(REFUSED)) },
                 Duration::from_secs(10),
                 &cancellation,

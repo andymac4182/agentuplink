@@ -321,9 +321,10 @@ async fn socket_pair() -> (ClientWebSocket, WebSocketStream<TcpStream>) {
 async fn candidate_abort_closes_socket_before_queued_opened_event_runs() {
     let mut warm = Warm::dialling();
     let mut peer = warm.queue_opened().await;
+    let deadline = warm.actor.rotation_close_deadline();
     let evidence = warm
         .actor
-        .close_candidate_resources()
+        .close_candidate_resources(deadline)
         .await
         .expect("closure");
     assert!(evidence.local_closed);
@@ -338,6 +339,144 @@ async fn candidate_abort_closes_socket_before_queued_opened_event_runs() {
     let event = warm.events.recv().await.expect("stale notification");
     warm.actor.handle_event(event).await.expect("ignored");
     assert!(warm.actor.candidate.is_none());
+}
+
+/// Either half of the handshake can be delayed in the actor queues. The
+/// overlap budget is still live, so only the owner can settle the attempt.
+#[tokio::test]
+async fn a_handshake_crossing_its_deadline_waits_for_the_owner_abort() {
+    for ready_first in [false, true] {
+        for timer_first in [false, true] {
+            let mut warm = Warm::dialling();
+            let old = warm.actor.active.key.clone();
+            let overlap = warm.actor.rotation.status().deadline_ms.expect("overlap");
+            let handshake = warm
+                .actor
+                .rotation
+                .handshake_deadline_ms()
+                .expect("handshake");
+            assert!(handshake < overlap);
+            let peer = warm.queue_opened().await;
+            let ready = ControlMessage::DataReady(DataReady::new(
+                "ready",
+                "prepare",
+                "session",
+                1,
+                warm.attempt.new_generation,
+                warm.attempt.new_connection_id.clone(),
+            ));
+            if ready_first {
+                warm.actor
+                    .handle_control(ready.clone())
+                    .await
+                    .expect("early DATA_READY");
+            } else {
+                let opened = warm.events.recv().await.expect("socket opened");
+                warm.actor.handle_event(opened).await.expect("early socket");
+            }
+            assert!(warm.actor.candidate.is_none());
+            warm.actor.rotation_started = Instant::now() - Duration::from_millis(handshake);
+            // No peer is required to complete a local close.
+            drop(peer);
+            if timer_first {
+                warm.actor
+                    .handle_rotation_deadline()
+                    .await
+                    .expect("timer first");
+            }
+            if ready_first {
+                let opened = warm.events.recv().await.expect("socket opened");
+                warm.actor.handle_event(opened).await.expect("late socket");
+            } else {
+                warm.actor
+                    .handle_control(ready)
+                    .await
+                    .expect("late DATA_READY");
+            }
+            warm.actor
+                .handle_rotation_deadline()
+                .await
+                .expect("deadline");
+            assert_eq!(warm.actor.rotation.phase(), RotationPhase::Aborting);
+            assert!(warm.actor.candidate.is_none() && warm.actor.pending_candidate.is_none());
+            assert!(warm.actor.pending_candidate_close.as_ref().is_some_and(
+                |(attempt, evidence)| attempt == &warm.attempt && evidence.local_closed
+            ));
+            assert_eq!(warm.actor.admission, Admission::Frozen);
+            assert_eq!(warm.actor.active.key, old);
+            settle_crossed_quiesce(&mut warm).await;
+            assert_eq!(warm.actor.active.key, old);
+            warm.stop().await;
+        }
+    }
+}
+
+async fn settle_crossed_quiesce(warm: &mut Warm) {
+    let quiesce = warm.quiesce();
+    warm.actor
+        .handle_control(quiesce)
+        .await
+        .expect("crossed QUIESCE");
+    assert!(warm.actor.quiesce.pending().is_none());
+    assert_eq!(warm.actor.admission, Admission::Frozen);
+    let abort = warm.abort();
+    warm.actor.handle_control(abort).await.expect("owner ABORT");
+    let aborted = drain_control_messages(&mut warm.control)
+        .into_iter()
+        .find_map(|message| match message {
+            ControlMessage::RotateAborted(aborted) => Some(aborted),
+            _ => None,
+        })
+        .expect("connector ABORTED");
+    assert_eq!(warm.actor.admission, Admission::Frozen);
+    warm.actor
+        .handle_control(ControlMessage::RotateAborted(RotateAborted {
+            message_id: "owner-aborted".to_owned(),
+            reply_to: aborted.message_id,
+            attempt: warm.attempt.clone(),
+            reason: aborted.reason,
+            closed_connection_id: warm.attempt.new_connection_id.clone(),
+        }))
+        .await
+        .expect("owner ABORTED");
+    assert_eq!(warm.actor.rotation.phase(), RotationPhase::Active);
+    assert_eq!(warm.actor.admission, Admission::Open);
+}
+
+/// The handshake clock runs through warming until QUIESCE. The owner can
+/// already have sent it when this side reaches the deadline.
+#[tokio::test]
+async fn installed_warming_candidate_expiring_before_quiesce_waits_for_abort() {
+    let (mut warm, _peer) = Warm::filling().await;
+    let old = warm.actor.active.key.clone();
+    assert!(warm.actor.candidate.is_some());
+    assert!(warm.actor.admission.accepting());
+    let deadline = warm
+        .actor
+        .rotation
+        .handshake_deadline_ms()
+        .expect("preparing");
+    warm.actor.rotation_started = Instant::now() - Duration::from_millis(deadline);
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    warm.actor
+        .handle_rotation_deadline()
+        .await
+        .expect("handshake expires");
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(warm.actor.rotation.phase(), RotationPhase::Aborting);
+    assert_eq!(warm.actor.admission, Admission::Frozen);
+    assert_eq!(warm.order(), WarmOrder::Stop);
+    assert!(warm.actor.candidate.is_none() && warm.actor.pending_candidate.is_none());
+    assert!(
+        warm.actor
+            .pending_candidate_close
+            .as_ref()
+            .is_some_and(|(attempt, evidence)| attempt == &warm.attempt && evidence.local_closed)
+    );
+    settle_crossed_quiesce(&mut warm).await;
+    assert_eq!(warm.actor.active.key, old);
+    warm.stop().await;
 }
 
 #[test]
@@ -557,6 +696,52 @@ async fn a_barrier_overtakes_a_round() {
     let sent = warm.counts().bytes_sent;
     // The second round is twice the first.
     assert!(sent > before && sent < 3 * before, "{sent} after {before}");
+    warm.stop().await;
+}
+
+/// The actor cannot make space for BarrierComplete while it joins the
+/// carrier. The session itself stays live throughout this close.
+#[tokio::test]
+async fn a_full_actor_queue_cannot_hold_a_closing_writer_at_a_barrier() {
+    let mut warm = Warm::dialling();
+    let owner = warm.install().await;
+    let writer = warm.actor.candidate.as_ref().expect("installed").tx.clone();
+    for _ in 0..M2_EVENT_CAPACITY {
+        warm.actor
+            .events
+            .try_send(ActorEvent::Data(CarrierEvent::BarrierComplete {
+                key: warm.actor.active.key.clone(),
+            }))
+            .expect("fill event queue");
+    }
+    writer.try_send(CarrierCommand::Barrier).expect("barrier");
+    // Acquiring every permit proves that the writer has taken the command.
+    // The event queue is full, so that command cannot yet be completed.
+    drop(
+        timeout(WITHIN, writer.reserve_many(M2_CARRIER_QUEUE_FRAMES))
+            .await
+            .expect("barrier taken")
+            .expect("writer live"),
+    );
+    assert_eq!(warm.events.len(), M2_EVENT_CAPACITY);
+    drop(owner);
+    tokio::time::pause();
+    let before = tokio::time::Instant::now();
+    let abort = warm.abort();
+    warm.actor.handle_control(abort).await.expect("ABORT");
+    assert!(
+        before.elapsed() < M2_CLOSE_TIMEOUT,
+        "close waited for its own event queue"
+    );
+    assert!(writer.is_closed());
+    assert!(!warm.actor.cancellation.is_cancelled());
+    assert_eq!(warm.events.len(), M2_EVENT_CAPACITY);
+    assert!(
+        warm.actor
+            .pending_candidate_close
+            .as_ref()
+            .is_some_and(|(_, evidence)| evidence.local_closed)
+    );
     warm.stop().await;
 }
 
