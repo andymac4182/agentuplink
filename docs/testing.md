@@ -84,6 +84,8 @@ second request in the first owner-side catalog read while the only active
 call finishes and the exit leaves. Check `peer_writer_failures` and
 `peer_responses_pending` on `exits_let_go`. The paused writer tests exercise
 cancelled records, failed finish and a stuck finish in both tracking modes.
+The admission counter test covers HTTP forward and CONNECT, a successful
+refusal, a failed refusal and an unrelated echo stream.
 A live shutdown with a delayed final QUIC packet still requires a separate
 delivery check. Successful local finish alone cannot close that case.
 Also run `cargo test --locked -p tunnel-test-harness --features

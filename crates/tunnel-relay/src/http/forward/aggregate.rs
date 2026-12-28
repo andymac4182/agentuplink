@@ -290,7 +290,7 @@ impl HopAggregates {
         self.responses.get().map(|state| &state.handlers)
     }
 
-    pub(super) fn record_response_failure(&self) -> bool {
+    pub(in crate::http) fn record_response_failure(&self) -> bool {
         let Some(state) = self.responses.get() else {
             return false;
         };
