@@ -161,6 +161,8 @@ enum Ask {
 pub(crate) struct Gateway {
     asks: mpsc::Sender<Ask>,
     stop: CancellationToken,
+    /// A redial retires the cached lanes, including waits for their welcome.
+    network: watch::Sender<()>,
 }
 
 impl Gateway {
@@ -169,7 +171,11 @@ impl Gateway {
         let stop = within.child_token();
         let door = Door::new(&stop).await?;
         let (asks, asked) = mpsc::channel(64);
-        let gateway = Self { asks, stop };
+        let gateway = Self {
+            asks,
+            stop,
+            network: watch::Sender::new(()),
+        };
         let owner = Owner {
             options: Arc::new(options),
             gateway: gateway.clone(),
@@ -188,9 +194,20 @@ impl Gateway {
 
     /// Where the machine answers, once it lets this app in.
     pub(crate) async fn open(&self) -> Result<Address, Failed> {
-        // No connection for an app that is not there.
-        self.ask(Ask::Address).await??;
-        self.lane(Lane::Requests).await?.ready.await?;
+        let mut network = self.network.subscribe();
+        loop {
+            // No connection for an app that is not there.
+            self.ask(Ask::Address).await??;
+            // Only an outstanding Open follows a redial. Never replay a
+            // request or cut an upgraded stream that may still be working.
+            let welcome = async { self.lane(Lane::Requests).await?.ready.await };
+            tokio::select! {
+                biased;
+                _ = network.changed() => continue,
+                ready = welcome => ready?,
+            }
+            break;
+        }
         // A window that comes back wants both, and two at once cost no more
         // time than one.
         let sockets = self.clone();
@@ -382,6 +399,7 @@ impl Owner {
         self.look_if_let_in();
         self.requests = None;
         self.sockets = None;
+        self.gateway.network.send_replace(());
     }
 
     async fn reopen(&mut self) {
@@ -457,7 +475,8 @@ impl Owner {
         let started = opening.clone();
         let options = self.options.clone();
         let gateway = self.gateway.clone();
-        tokio::spawn(async move {
+        let mut network = gateway.network.subscribe();
+        let drive = async move {
             let Ok(opened) = started.await else { return };
             if opened.ready.await.is_err() {
                 let _ = gateway.asks.send(Ask::Lost(lane, number)).await;
@@ -468,6 +487,14 @@ impl Owner {
             tokio::select! {
                 () = stop.cancelled() => {}
                 () = options.tickets.put(&options.id, tickets, stop.clone()) => {}
+            }
+        };
+        tokio::spawn(async move {
+            // No need to keep an evicted lane alive for the cache. Requests
+            // already using it still own their own copy of the shared wait.
+            tokio::select! {
+                _ = network.changed() => {}
+                () = drive => {}
             }
         });
         *self.slot(lane) = Some(opening.clone());

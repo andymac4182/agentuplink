@@ -773,6 +773,26 @@ async fn a_pending_gateway_observes_redial() {
 }
 
 #[tokio::test]
+async fn an_open_after_redial_does_not_wait_for_the_silent_old_network() {
+    let (relay, home, app, call, first) = before_welcome().await;
+    assert!(matches!(app.call(Call::Redial).await, Answer::Done));
+    // Only the first connection is stalled. It will never answer.
+    let second = app.ask(call).await;
+    let retry = tokio::time::timeout(Duration::from_secs(3), second)
+        .await
+        .expect("the new open waited on the old network");
+    let retry = opened(retry);
+    let joined = tokio::time::timeout(Duration::from_secs(1), first)
+        .await
+        .expect("the first caller missed the shared result");
+    let joined = opened(joined);
+    assert!(retry.key == joined.key && retry.inside == joined.inside);
+    assert_eq!(home.store.approved().unwrap().len(), 1);
+    assert!(relay.came() >= 2);
+    retry.works().await;
+}
+
+#[tokio::test]
 async fn two_opens_of_the_same_invitation_share_one_gateway() {
     let (relay, home, app, call, first) = before_welcome().await;
     let second = app.ask(call).await;
