@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T12:39:16+10:00
+Last updated: 2026-12-28T13:28:16+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1873,6 +1873,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | AU-REDIS-DRIVER-05 | [x] Stop Redis dispatch and completion at drain expiry. | verified local | codex-kookaburra | [Drain checks at `129be2e4`](testing.md#shared-redis-drain-schedules). The queued INCR sent zero bytes. A partial write stopped after one byte with an uncertain outcome. Equality, cancellation and a shorter cutoff between reply deliveries all prevented late success. | 2026-12-27T21:21:38+10:00 |
 | AU-REDIS-DRIVER-06 | [x] Preserve an established Redis failure when shutdown interrupts final mailbox cleanup. | verified local | codex-kookaburra | [Driver drop checks](testing.md#shared-redis-drain-schedules). A timeout or protocol failure survives driver loss for every drain. The dispatched write remains uncertain. Interrupted cleanup without a failure returns Closed to drains. | 2026-12-28T10:33:54+10:00 |
 | AU-REDIS-DRIVER-07 | [x] Preserve FIFO rejection and refund queue credit if the driver drops during mailbox cleanup. | verified local | codex-kookaburra | [Interrupted cleanup checks](testing.md#shared-redis-drain-schedules). Before the cutoff, queued work keeps the timeout. Later publications get Closed. The driver returns without waiting for publication and the last active sender releases remaining credit. | 2026-12-28T10:53:08+10:00 |
+| AU-HTTP-PIN-01 | [x] Distinguish the historical HTTP pin from current recovery controls. | verified local | codex-teal | Checked the [HTTP pin qualification](production-readiness.md#verified-http-build) against the pinned and current source and operator docs. Documentation scope only. Artifact and target acceptance remain open. | 2026-12-28T13:28:16+10:00 |
 
 On macOS arm64 at `f85eba7e`, Rust 1.100.1 and Node 26.15.1, 14 focused Rust tests and 21 AI SDK tests passed.
 Workspace formatting and strict all-targets Clippy for the eight named crates passed.
@@ -5839,3 +5840,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T10:53:08+10:00 | AU-REDIS-DRIVER-07 | first completion | Both regressions reproduced on `abaa4ddc`. [Client tree `245f698cf59d`](testing.md#shared-redis-drain-schedules) passed eight cleanup checks and 17 drain tests including simulated publication gaps, exact command and byte credit and shutdown without a runtime. On macOS 27.0 arm64 with Rust 1.100.1, client and workspace formatting, the default library check, strict client Clippy and all 86 default tests passed. All 92 passed with disposable loopback Redis 8.10.3. AU-FORMAL-01 remains separate. |
 | 2026-12-28T12:12:32+10:00 | T3C-72 | new scope and implementation | Copied the generated contract and updated the non-scheduled T3 Code pin. Byte comparison and five synthetic property checks passed. Local acceptance is pending. |
 | 2026-12-28T12:34:49+10:00 | T3C-72 | first completion | On macOS arm64, `0a890a3e` with T3 Code `061f64d7` passed the strict contract comparison, the 45-operation inventory check with its existing push-address exclusions, 41 unit and nine store tests, formatting and strict workspace Clippy. The two local `verify.mjs` runs passed 13 steps each on Redis 8.10.3 and Node 26.15.1 with OpenID Connect and with passkeys behind the CloudFront stand-in. Both included pairing, WebSocket calls, relay and host restarts and unlinking. Hosted CI remains unverified for this revision. |
+| 2026-12-28T13:28:16+10:00 | AU-HTTP-PIN-01 | new scope and first completion | Checked the historical HTTP pin and current renewal and restart witness references locally. The historical evidence is preserved. Artifact and target acceptance remain open. |
