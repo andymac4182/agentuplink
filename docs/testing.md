@@ -85,7 +85,10 @@ call finishes and the exit leaves. Check `peer_writer_failures` and
 `peer_responses_pending` on `exits_let_go`. The paused writer tests exercise
 cancelled records, failed finish and a stuck finish in both tracking modes.
 The admission counter test covers HTTP forward and CONNECT, a successful
-refusal, a failed refusal and an unrelated echo stream.
+refusal, a failed refusal and an unrelated echo stream. The cancellation
+checks drop a handler before polling it and stop a real H3 server while
+an HTTP handler waits on the first catalog read. Both must release the
+tracker token after accounting for the lost response.
 A live shutdown with a delayed final QUIC packet still requires a separate
 delivery check. Successful local finish alone cannot close that case.
 Also run `cargo test --locked -p tunnel-test-harness --features

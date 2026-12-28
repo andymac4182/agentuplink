@@ -820,7 +820,9 @@ only the time left in the same window, with their existing terminal timeout.
 The `exits_let_go` event reports `peer_responses_pending` and the number
 of local `peer_writer_failures` during the window. This counts failures
 to send an HTTP admission or typed refusal as well as failures writing an
-admitted stream. The latter mark the owner response aborted. The original
+admitted stream. A handler cancelled before returning also counts once,
+even while awaiting its first catalog read. A failed stream writer marks
+the owner response aborted. The original
 admission decision stands on a refusal. Local finish can still leave the final
 packet buffered in QUIC. It does not confirm receipt by the ingress.
 A call that stays open does not make the window longer. A second stop signal ends the process at once, as in any other step. The service manager has to allow for this time and about ten seconds more: `TimeoutStopSec` is 45 s for a cluster node in `deploy/aws` and `kill_timeout` 60 s on Fly.

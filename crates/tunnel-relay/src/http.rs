@@ -4719,13 +4719,11 @@ pub(crate) fn peer_ingress_handler_with_control_attach_barrier(
         // Count the HTTP request as soon as the authenticated peer hands
         // it over. The last exit can leave during even the first catalog
         // read. Keep the guard through every refusal and the final writer.
-        let response = handle
-            .http_hop_aggregates()
-            .responses()
-            .filter(|responses| {
-                !responses.is_closed() && is_forwarded_http(&request.envelope().request)
-            })
-            .map(tokio_util::task::TaskTracker::token);
+        let response = if is_forwarded_http(&request.envelope().request) {
+            handle.http_hop_aggregates().begin_response()
+        } else {
+            None
+        };
         // The verifier decides; the token only says which one to ask.
         let edge = match &request.envelope().request {
             InternalRequest::ConsumerStreams(stream) => public_edge
@@ -4738,8 +4736,7 @@ pub(crate) fn peer_ingress_handler_with_control_attach_barrier(
             None => (oidc, http_forward),
         };
         async move {
-            let _response = response;
-            handle_peer_ingress(
+            let sent = handle_peer_ingress(
                 request,
                 handle,
                 catalog,
@@ -4749,7 +4746,11 @@ pub(crate) fn peer_ingress_handler_with_control_attach_barrier(
                 http_forward,
                 control_attach_barrier,
             )
-            .await
+            .await;
+            if let Some(response) = response {
+                response.returned();
+            }
+            sent
         }
     }
 }

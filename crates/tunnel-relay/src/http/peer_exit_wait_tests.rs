@@ -855,6 +855,51 @@ async fn a_forwarded_call_asks_for_zstd_bodies_again_and_counts_one_hop() {
     assert_eq!(labels, ["on"]);
 }
 
+/// M7-C266. The transport drops the callback while its first read is
+/// pending. There is no successful return or writer result to count.
+#[tokio::test]
+async fn leaving_peer_writers_count_cancellation_during_authorization() {
+    use crate::http::gated_catalog::CONSUMERS;
+
+    let slot = Arc::default();
+    let mut ingress = ProxyIngress::with_exports(
+        "peer-leaving-cancel",
+        Duration::from_secs(5),
+        1,
+        crate::RelayLimits::default(),
+        None,
+        proxy_exports(),
+        OwnerAnswers::Held(Arc::clone(&slot)),
+    )
+    .await;
+    ingress.slots.clear();
+    let owner = ingress.relays.fixture.handle.clone();
+    let peers = owner.http_hop_aggregates();
+    peers.track_responses();
+    let writers = peers.responses().expect("enabled");
+    let catalog = slot.get().expect("owner catalog");
+    catalog.hold(CONSUMERS);
+    let call = ingress.send(&selector(), 0).await;
+    timeout(BUDGET, catalog.until_held(1))
+        .await
+        .expect("consumer read");
+    assert_eq!(writers.len(), 1);
+    writers.close();
+    ingress.relays.fixture.stop_server().await;
+    timeout(BUDGET, writers.wait())
+        .await
+        .expect("handler dropped");
+    assert_eq!(peers.response_failures(), Some(1));
+    catalog.until_held(0).await;
+    catalog.release(CONSUMERS);
+    let (status, body) = read(call).await;
+    let error = body.get("error").unwrap_or(&body);
+    assert!(status >= 500, "{status} {body}");
+    assert_eq!(error["execution"], "unknown", "{body}");
+    assert_eq!(ingress.relays.more_opens(), 0);
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}
+
 /// M7-C266. A second peer request is already here when the only active
 /// stream ends. Its first consumer lookup has not returned. It must still
 /// get its own pre-dispatch refusal once the owner has gone.

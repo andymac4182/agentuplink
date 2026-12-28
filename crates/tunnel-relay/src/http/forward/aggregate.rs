@@ -26,7 +26,7 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::{Notify, mpsc, oneshot};
 #[cfg(test)]
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
+use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 use tunnel_cluster::peer_frame::CONNECTION_BYTE_BUDGET;
 
 /// The aggregate bound per direction per peer, in encoded hop bytes.
@@ -270,7 +270,31 @@ pub(crate) struct HopAggregates {
 #[derive(Debug, Default)]
 struct Responses {
     handlers: TaskTracker,
-    failed: AtomicU64,
+    failed: Arc<AtomicU64>,
+}
+
+/// The authenticated handler owns this before the future is even polled.
+/// On cancellation count the failed response before dropping the tracker
+/// token, so a waking drain sees that failure even for its last handler.
+pub(in crate::http) struct PendingResponse {
+    _token: TaskTrackerToken,
+    on_cancel: Option<Arc<AtomicU64>>,
+}
+
+impl PendingResponse {
+    /// Normal returns, including typed refusals, have already accounted
+    /// for the local writer's own result.
+    pub(in crate::http) fn returned(mut self) {
+        self.on_cancel = None;
+    }
+}
+
+impl Drop for PendingResponse {
+    fn drop(&mut self) {
+        if let Some(failed) = &self.on_cancel {
+            failed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl std::fmt::Debug for HopAggregateLookup {
@@ -288,6 +312,17 @@ impl HopAggregates {
 
     pub(crate) fn responses(&self) -> Option<&TaskTracker> {
         self.responses.get().map(|state| &state.handlers)
+    }
+
+    pub(in crate::http) fn begin_response(&self) -> Option<PendingResponse> {
+        let state = self.responses.get()?;
+        // Take the token before checking closure. A concurrent close
+        // cannot observe an empty tracker after we accept the handler.
+        let token = state.handlers.token();
+        (!state.handlers.is_closed()).then(|| PendingResponse {
+            _token: token,
+            on_cancel: Some(Arc::clone(&state.failed)),
+        })
     }
 
     pub(in crate::http) fn record_response_failure(&self) -> bool {
@@ -358,6 +393,30 @@ async fn run_registry(mut lookups: mpsc::Receiver<HopAggregateLookup>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn leaving_peer_writers_account_for_a_handler_dropped_before_poll() {
+        let peers = HopAggregates::default();
+        assert!(peers.begin_response().is_none());
+        peers.track_responses();
+        let tracker = peers.responses().expect("enabled");
+        let cancelled = peers.begin_response().expect("first");
+        let unpolled = async move { cancelled.returned() };
+        let sent = peers.begin_response().expect("second");
+        let failed = peers.begin_response().expect("third");
+        assert_eq!(tracker.len(), 3);
+        tracker.close();
+        assert!(peers.begin_response().is_none());
+        sent.returned();
+        assert!(peers.record_response_failure());
+        failed.returned();
+        assert_eq!(tracker.len(), 1);
+        assert_eq!(peers.response_failures(), Some(1));
+        drop(unpolled);
+        assert!(tracker.is_empty());
+        tracker.wait().await;
+        assert_eq!(peers.response_failures(), Some(2));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_sender_waits_for_the_shared_bound_and_resumes_on_release() {

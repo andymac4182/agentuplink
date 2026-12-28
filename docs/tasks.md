@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T12:49:46+10:00
+Last updated: 2026-12-28T12:59:27+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5892,3 +5892,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T12:42:36+10:00 | M7-C266 | local writer failure accounting, transport confirmation pending | codex-heron records local send and finish failures, join failure and timeout at the owner. The opt-in drain logs pending responses and writer failures and preserves the original deadline. Added paused tests for cancelled writes, failed finish and timeout. Delivery of a buffered final packet through actual shutdown remains open until the transport owner exposes a bounded acknowledgement result. Coordinator reruns pending. |
 | 2026-12-28T12:49:46+10:00 | M7-C263 / M7-C266 | intermediate evidence at 6d2b7079 | Coordinator reports 218 focused checks, 7 default and 7 opt-in persistence checks and 3 example checks passed. Both three-relay controls exited successfully. First upgrade answered 660/660 calls across 277 startup retries. Warm 20 s paced users answered 510/510 group requests, 410/410 calls, 22/22 downloads and 23/23 uploads including drain. The service saw 1,069 requests and zero duplicate IDs. Later revisions require reruns. Osprey owns the remaining cold startup work. |
 | 2026-12-28T12:49:46+10:00 | M7-C266 | admission failure accounting, reruns pending | codex-heron includes local HTTP admission and typed refusal write failures in the drain counter without changing the decision or the wire. Added coverage for both HTTP operations, disabled accounting and unrelated streams. The coordinator owns validation. Confirmation of final buffered QUIC delivery is still open with the transport owner. |
+| 2026-12-28T12:59:27+10:00 | M7-C266 | dropped response handler, awaiting reruns | codex-heron counts cancellation before the last handler releases its tracker token. A normal refusal or an explicitly failed writer is accounted once. Added unpolled and held-authorization H3 cancellation regressions. The coordinator owns the reruns. The bounded QUIC acknowledgement remains open with transport. |
