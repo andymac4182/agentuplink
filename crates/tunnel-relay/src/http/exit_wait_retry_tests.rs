@@ -504,7 +504,8 @@ async fn fill_hold(stage: &Stage) -> Vec<JoinHandle<()>> {
             let handle = stage.handle.clone();
             let (consumer, grant) = (consumer.clone(), grant.clone());
             tokio::spawn(async move {
-                let route = HttpRoute::Forwarded(format!("held-{index}"), HttpOpening::Ordinary);
+                let route =
+                    HttpRoute::Forwarded(format!("held-{index}"), HttpOpening::Ordinary, None);
                 let expires = Utc::now() + ChronoDuration::minutes(1);
                 let _ = handle
                     .open_http_stream(consumer, device, service, grant, expires, route, false)

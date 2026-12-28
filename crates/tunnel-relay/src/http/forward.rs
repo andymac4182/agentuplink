@@ -4789,7 +4789,7 @@ pub(crate) async fn handle_peer_http_stream(
             service_id,
             grant,
             consumer_expires_at,
-            HttpRoute::Forwarded(request_id.clone(), opening),
+            HttpRoute::Forwarded(request_id.clone(), opening, admission_context.clone()),
             asked_body_zstd == PeerBodyZstd::V1 && export.body_zstd,
         )
         .await

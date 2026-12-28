@@ -413,7 +413,8 @@ async fn a_forwarded_call_that_waited_outlasts_a_freeze_of_the_owner() {
         .map(|index| {
             let (owner, consumer, grant) = (owner.clone(), consumer.clone(), grant.clone());
             tokio::spawn(async move {
-                let route = HttpRoute::Forwarded(format!("held-{index}"), HttpOpening::Ordinary);
+                let route =
+                    HttpRoute::Forwarded(format!("held-{index}"), HttpOpening::Ordinary, None);
                 let expires = Utc::now() + ChronoDuration::minutes(1);
                 let _ = owner
                     .open_http_stream(

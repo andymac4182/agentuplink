@@ -352,7 +352,11 @@ impl HttpFixture {
                     grant.service_id,
                     grant,
                     Utc::now() + Duration::seconds(30),
-                    super::HttpRoute::Forwarded("second".to_owned(), super::HttpOpening::Ordinary),
+                    super::HttpRoute::Forwarded(
+                        "second".to_owned(),
+                        super::HttpOpening::Ordinary,
+                        None,
+                    ),
                     true,
                 )
                 .await
@@ -1995,6 +1999,118 @@ async fn forwarded_admission_keeps_the_peer_edge_until_the_handler_can_take_it()
         let frames = fixture.drain_data();
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].kind, FrameKind::Fin);
+    }
+}
+
+#[tokio::test]
+async fn unread_forwarded_http_admission_preserves_typed_peer_expiry() {
+    use crate::membership_runtime::PeerInvalidationReason::{MembershipRevoked, TrustExpired};
+
+    for (wait, reason) in [None, Some(TrustExpired), Some(MembershipRevoked)]
+        .into_iter()
+        .flat_map(|reason| [(false, reason), (true, reason)])
+    {
+        let mut fixture = HttpFixture::new(0).await;
+        if wait {
+            fixture.use_legacy_queue(256 * 1024);
+            let first = fixture.admit_http(0).await;
+            fixture.registrations.push(first);
+        }
+        let handle = fixture.command_handle().await;
+        let grant = fixture.grant(Utc::now());
+        let expires = grant.valid_until;
+        let consumer = AuthenticatedConsumer {
+            tenant_id: grant.tenant_id,
+            principal_id: grant.principal_id,
+        };
+        let admission = super::PeerAdmissionCancellation::from_token(
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let mut open = Box::pin(handle.open_http_stream(
+            consumer,
+            grant.device_id,
+            grant.service_id,
+            grant,
+            expires,
+            super::HttpRoute::Forwarded(
+                "forwarded-http-before-guard".into(),
+                super::HttpOpening::Ordinary,
+                Some(admission.clone()),
+            ),
+            false,
+        ));
+        assert!(futures_util::poll!(open.as_mut()).is_pending());
+        let command = fixture.actor.rx.try_recv().expect("forwarded HTTP request");
+        fixture.actor.handle(command).await;
+        if wait {
+            assert!(futures_util::poll!(open.as_mut()).is_pending());
+            assert!(fixture.control_rx.is_empty());
+            assert!(fixture.actor.terminal_cleanup_rx.is_empty());
+            fixture.registrations[0].base.closed.cancel();
+            assert!(futures_util::poll!(open.as_mut()).is_pending());
+            let retry = fixture
+                .actor
+                .rx
+                .try_recv()
+                .expect("same admission after capacity");
+            fixture.actor.handle(retry).await;
+        }
+        let ControlMessage::Open(sent) = fixture.recv_control().await else {
+            panic!("expected one HTTP OPEN");
+        };
+        fixture
+            .actor
+            .inbound_control(
+                fixture.key.clone(),
+                ControlMessage::Opened(Opened::new(
+                    "forwarded-http-opened",
+                    sent.message_id,
+                    fixture.key.session_id.clone(),
+                    EPOCH,
+                    sent.stream_id,
+                    sent.operation_id,
+                    sent.initial_receive_window,
+                    sent.initial_send_window,
+                )),
+            )
+            .await;
+        // The edge is invalidated while the successful reply is still
+        // unread. Observe its typed reason even before token cancellation.
+        while handle.tx.try_send(super::Command::Tick).is_ok() {}
+        if let Some(reason) = reason {
+            assert!(!admission.with_reason_for_test(reason).is_cancelled());
+        }
+        drop(open);
+        let cleanup = fixture
+            .actor
+            .terminal_cleanup_rx
+            .try_recv()
+            .expect("reserved HTTP cleanup");
+        let expected =
+            (reason == Some(TrustExpired)).then_some(StreamTerminalCause::PeerMembershipExpired);
+        let edge = if reason.is_some() {
+            super::PeerAdmissionAtClose::Cancelled
+        } else {
+            super::PeerAdmissionAtClose::LiveOrLocal
+        };
+        assert!(matches!(&cleanup, super::TerminalCleanup::EchoStream {
+            stream_id, cause, peer_admission, ..
+        } if *stream_id == sent.stream_id && *cause == expected && *peer_admission == edge));
+        fixture.actor.handle_terminal_cleanup(cleanup).await;
+        let event = fixture
+            .actor
+            .stream_terminal_events
+            .back()
+            .expect("terminal evidence");
+        assert_eq!((event.stream_id, event.cause), (sent.stream_id, expected));
+        assert_eq!(
+            event.request_id.as_deref(),
+            Some("forwarded-http-before-guard")
+        );
+        assert!(fixture.actor.terminal_cleanup_rx.is_empty());
+        assert!(
+            matches!(fixture.drain_data().as_slice(), [frame] if frame.kind == FrameKind::Reset && frame.stream_id == sent.stream_id)
+        );
     }
 }
 

@@ -7246,9 +7246,9 @@ impl RelayHandle {
         route: HttpRoute,
         allow_body_zstd: bool,
     ) -> Result<HttpStreamRegistration, RelayError> {
-        let (mut request_id, opening) = match route {
-            HttpRoute::Local(kind) => (None, kind),
-            HttpRoute::Forwarded(id, kind) => (Some(id), kind),
+        let (mut request_id, opening, admission) = match route {
+            HttpRoute::Local(kind) => (None, kind, None),
+            HttpRoute::Forwarded(id, kind, edge) => (Some(id), kind, edge),
         };
         let mut expected = None;
         let mut wait_deadline = None;
@@ -7271,7 +7271,9 @@ impl RelayHandle {
                 })
                 .await
                 .map_err(|_| RelayError::Shutdown)?;
-            let wait = match self.admitted(receiver, place, None).await? {
+            // Each attempt can deliver an unread registration, including
+            // the one made after a capacity wait on the same peer request.
+            let wait = match self.admitted(receiver, place, admission.clone()).await? {
                 HttpAdmission::Admitted(stream) => return Ok(*stream),
                 HttpAdmission::Wait(wait) => *wait,
             };

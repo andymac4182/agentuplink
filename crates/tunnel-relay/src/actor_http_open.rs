@@ -17,7 +17,12 @@ use super::{DeviceSession, M2Stream, RelayActor, SessionKey};
 /// but the operation its caller was authorized for here.
 pub(crate) enum HttpRoute {
     Local(HttpOpening),
-    Forwarded(String, HttpOpening),
+    // Retain the peer edge until the handler can install its cleanup guard.
+    Forwarded(
+        String,
+        HttpOpening,
+        Option<super::PeerAdmissionCancellation>,
+    ),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
