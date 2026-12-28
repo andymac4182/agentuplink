@@ -14,6 +14,7 @@ test("Open requires a subsequent socket and one verified opted-in mint in both r
   const machine = { down: 1, unreachable: 0, prepared: 1, verified: 1 };
   const open = {
     ...selected, replyMatches: true, soleReplyAttempt: 1, firstFrameMs: 460, otherRequests: 0,
+    firstHttp: { status: 200 }, credentialBeforeHttp: true, httpBeforeSocket: true, firstUi: "connected", uiOrdered: true,
     requests: 1, status: 200, connecting: true, flashed: false,
     relayAgeMs: 1250, responseMs: 400, socketMs: 450, connectedMs: 500,
   };
@@ -21,7 +22,7 @@ test("Open requires a subsequent socket and one verified opted-in mint in both r
     verifyStartup(open, { deviceReturn });
     const options = { deviceReturn, waitForReady: true, hold: true };
     const check = (change = {}) => {
-      const evidence = { ...open, machine, ...change };
+      const evidence = { ...open, machine, connector: { cause: "offline_probe", ordered: true }, ...change };
       verifyStartup(evidence, options);
     };
     check();
@@ -34,15 +35,25 @@ test("Open requires a subsequent socket and one verified opted-in mint in both r
     assert.throws(() => check({ requests: 2 }), /only one/u);
     assert.throws(() => check({ connecting: false }), /connecting state/u);
     assert.throws(() => check({ connectedMs: null }), /never reached/u);
+    assert.throws(() => check({ firstHttp: null }), /first selected device HTTP/u);
+    assert.throws(() => check({ credentialBeforeHttp: false }), /before the first device HTTP/u);
+    assert.throws(() => check({ uiOrdered: false }), /out of order/u);
     assert.throws(() => check({ machine: { ...machine, prepared: 2 } }), /prepared mint/u);
     assert.throws(() => check({ machine: { ...machine, verified: 0 } }), /verified mint/u);
     assert.throws(() => check({ machine: { ...machine, down: 0 } }), /probed offline/u);
+    assert.throws(() => check({ machine: { ...machine, partial: true } }), /incomplete/u);
+    assert.throws(() => check({ connector: undefined }), /fresh offline probe/u);
+    assert.throws(() => check({ connector: { cause: "typed_502", ordered: true } }), /fresh offline probe/u);
+    assert.throws(() => check({ connector: { cause: "offline_probe", ordered: false } }), /fresh offline probe/u);
     if (deviceReturn) assert.throws(() => check({ relayAgeMs: 900 }), /startup grace/u);
   }
 });
 
 test("the held control requires the first POST to report a down tunnel before release", () => {
-  const first = { ...selected, status: 502, reason: "endpoint_request_failed", failure: "tunnel_down", relayAgeMs: 1000 };
+  const first = {
+    ...selected, status: 502, reason: "endpoint_request_failed", failure: "tunnel_down", relayAgeMs: 1000,
+    code: "environment_endpoint_unavailable", typedTunnelDown: true, requests: 1, connectedMs: null,
+  };
   for (const deviceReturn of [false, true]) {
     const options = { deviceReturn, hold: true, waitForReady: false };
     const check = (change = {}) => verifyFirst({ ...first, ...change }, options);
@@ -55,8 +66,12 @@ test("the held control requires the first POST to report a down tunnel before re
     for (const status of [0, 200, 504]) assert.throws(() => check({ status }), /502/u);
     assert.throws(() => check({ reason: undefined }), /endpoint_request_failed/u);
     assert.throws(() => check({ failure: "origin_unreachable" }), /tunnel_down/u);
+    assert.throws(() => check({ code: "auth_invalid" }), /environment_endpoint_unavailable/u);
+    assert.throws(() => check({ extraError: true }), /typed/u);
+    assert.throws(() => check({ requests: 2 }), /another connect/u);
+    assert.throws(() => check({ sockets: 1 }), /device traffic/u);
     if (deviceReturn) assert.throws(() => check({ relayAgeMs: 999 }), /startup grace/u);
-    assert.throws(() => verifyStartup({ ...first, connectedMs: 800 }, options), /first connect/u);
+    assert.throws(() => verifyStartup(first, options), /first connect/u);
   }
 });
 
@@ -84,10 +99,11 @@ test("step 6 counts the relay POSTs only and records a bounded diagnostic", () =
   assert.ok(!request(relay.origin + path + "/another"));
   assert.deepEqual(outcome(502, {
     reason: "endpoint_request_failed", endpointFailure: "tunnel_down", message: "omit", traceId: "omit",
-  }), { status: 502, reason: "endpoint_request_failed", failure: "tunnel_down" });
-  assert.deepEqual(outcome(502, { reason: "omit", endpointFailure: "omit", endpointStatus: "omit" }), { status: 502 });
+  }), { status: 502, typedTunnelDown: false, reason: "endpoint_request_failed", failure: "tunnel_down" });
+  assert.deepEqual(outcome(502, { reason: "omit", endpointFailure: "omit", endpointStatus: "omit" }),
+    { status: 502, typedTunnelDown: false });
   assert.deepEqual(outcome(502, { endpointFailure: "invalid_response", endpointStatus: 503 }),
-    { status: 502, failure: "invalid_response", upstream: 503 });
+    { status: 502, typedTunnelDown: false, failure: "invalid_response", upstream: 503 });
   assert.deepEqual(outcome(200, null), { status: 200 });
 });
 
@@ -97,6 +113,6 @@ test("endpoint and API deadlines have distinct redacted outcomes", () => {
   const api = "relay_request_deadline_exceeded";
   assert.deepEqual(outcome(504, { ...extra, code: endpoint }), { status: 504, code: endpoint });
   assert.deepEqual(outcome(504, { ...extra, error: api }), { status: 504, code: api });
-  assert.deepEqual(outcome(504, { code: api, error: endpoint }), { status: 504 });
-  assert.deepEqual(outcome(504, { ...extra, code: "discard", error: "discard" }), { status: 504 });
+  assert.deepEqual(outcome(504, { code: api, error: endpoint }), { status: 504, extraError: true });
+  assert.deepEqual(outcome(504, { ...extra, code: "discard", error: "discard" }), { status: 504, extraError: true });
 });

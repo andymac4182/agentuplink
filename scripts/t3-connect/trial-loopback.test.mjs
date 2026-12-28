@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { test } from "node:test";
+import { connectorGate } from "./trial-gate.mjs";
 import { attach, listenerArgs } from "./trial-loopback.mjs";
 
 test("the networkless guest reaches exactly the three local fixtures over its stdio", { timeout: 5000 }, async (t) => {
@@ -22,8 +23,17 @@ test("the networkless guest reaches exactly the three local fixtures over its st
     stdio: ["pipe", "pipe", "inherit"],
   });
   t.after(() => child.kill());
-  const connector = Promise.withResolvers();
-  const { listeners, close } = await attach(child, ports, connector.promise);
+  const counts = { down: 0 };
+  const connector = connectorGate({ waitForReady: true, counters: () => counts });
+  t.after(() => connector.close());
+  const blocked = Promise.withResolvers();
+  const { listeners, close } = await attach(child, ports, {
+    wait(stream) {
+      const pending = connector.wait(stream);
+      blocked.resolve();
+      return pending;
+    },
+  });
   t.after(close);
   const post = async (name) => {
     const answer = await fetch("http://127.0.0.1:" + listeners[name], {
@@ -33,8 +43,11 @@ test("the networkless guest reaches exactly the three local fixtures over its st
   };
   let connected = false;
   const waiting = post("connector").then(() => { connected = true; });
-  await Promise.all(["relay", "git", "relay"].map(post));
+  await Promise.all([blocked.promise, ...["relay", "git", "relay"].map(post)]);
   assert.equal(connected, false, "link and checkout do not imply a ready connector");
-  connector.resolve();
+  assert.ok(Number.isFinite(connector.evidence().blocked));
+  connector.observe(0);
+  counts.down++;
+  assert.ok(connector.logChanged());
   await waiting;
 });

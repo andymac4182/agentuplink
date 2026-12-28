@@ -6,7 +6,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { setTimeout as tick } from "node:timers/promises";
-import { disposableImage, disposableRedis, machineCounts, prerequisites, seedRepository, waitingForConnector } from "./trial-local.mjs";
+import { disposableImage, disposableRedis, prerequisites, relayCounters, seedRepository } from "./trial-local.mjs";
+import { connectorGate } from "./trial-gate.mjs";
 import { attachMachine } from "./trial-loopback.mjs";
 import { EMAIL, Stack, listen } from "./stack.mjs";
 import { exercise } from "./trial-browser.mjs";
@@ -34,26 +35,6 @@ function webApp(web) {
 function close(server) {
   server.close();
   server.closeAllConnections();
-}
-
-// Wait for the first failed health check. In the negative control only,
-// release after the first failed POST so the app can recover on its own.
-function holdConnector(directory, cleanup, cancel, waitForReady) {
-  const gate = Promise.withResolvers();
-  if (!waitForReady) return { ready: gate.promise, afterFirst: gate.resolve };
-  const file = path.join(directory, "relay.log");
-  const watcher = fs.watch(file, () => {
-    let lines;
-    try { lines = fs.readFileSync(file, "utf8").split("\n"); }
-    catch { return cancel(); }
-    if (!lines.some(waitingForConnector)) return;
-    watcher.close();
-    console.log("step 6  relay observed tunnel_down before mint, releasing connector");
-    gate.resolve();
-  });
-  watcher.on("error", cancel);
-  cleanup.defer(() => watcher.close());
-  return { ready: gate.promise };
 }
 
 async function run({ binaries, socketPath, web, chrome, require, ...inputs }, options) {
@@ -99,8 +80,19 @@ async function run({ binaries, socketPath, web, chrome, require, ...inputs }, op
   cleanup.defer(() => stack.stop());
   await stack.start();
   const relayStarted = performance.now();
-  const counters = () => machineCounts(fs.readFileSync(path.join(directory, "relay.log"), "utf8"));
-  const connector = options.hold ? holdConnector(directory, cleanup, cancel, options.waitForReady) : undefined;
+  const log = path.join(directory, "relay.log");
+  const counters = relayCounters(log, cleanup, cancel);
+  const connector = options.hold ? connectorGate({ waitForReady: options.waitForReady, counters }) : undefined;
+  if (connector) {
+    cleanup.defer(() => connector.close());
+    if (options.waitForReady) {
+      const watcher = fs.watch(log, () => {
+        if (connector.logChanged()) watcher.close();
+      });
+      watcher.on("error", cancel);
+      cleanup.defer(() => watcher.close());
+    }
+  }
   const signed = await stack.signIn("t3-web", stack.authenticator);
   signal.throwIfAborted();
 
@@ -156,7 +148,8 @@ async function run({ binaries, socketPath, web, chrome, require, ...inputs }, op
       await manager.tick();
       for (const { id, state } of await machines()) {
         if (state !== "running" || attached.has(id)) continue;
-        const bridge = await attachMachine(socketPath, id, ports, connector?.ready);
+        if (connector && attached.size) throw new Error("Expected a single held machine");
+        const bridge = await attachMachine(socketPath, id, ports, connector);
         attached.set(id, bridge);
         // Give the fixture repository a name distinct from the machine's own
         // local repositories. Only git in this disposable container sees it.
@@ -225,7 +218,7 @@ async function run({ binaries, socketPath, web, chrome, require, ...inputs }, op
   signal.throwIfAborted();
   await exercise({
     chromium, chrome, origin, pin, image, saved, checkMachine, oldSettings, options, relayStarted, counters,
-    clientId: github.clientId, privateKey: github.privateKey, cleanup, signal, afterFirst: connector?.afterFirst,
+    clientId: github.clientId, privateKey: github.privateKey, cleanup, signal, connector,
   });
   signal.throwIfAborted();
 }

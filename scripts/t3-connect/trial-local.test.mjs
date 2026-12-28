@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fixtureChecks, machineCounts, revision, seedRepository, trialResources, waitingForConnector } from "./trial-local.mjs";
+import { fixtureChecks, machineCounts, relayCounters, revision, seedRepository, trialResources, waitingForConnector } from "./trial-local.mjs";
 
 test("the staged fixture check rejects empty builds, wrong pins and a substitute connector", (t) => {
   const directory = mkdtempSync(join(process.cwd(), ".jay-fixture-"));
@@ -21,7 +21,7 @@ test("the staged fixture check rejects empty builds, wrong pins and a substitute
 
 test("the relay trace yields only machine probe and mint counts", () => {
   const record = (message, failure) => JSON.stringify({
-    target: "t3_connect::environment", fields: { message: "t3-connect: " + message, failure, discard: "omit" },
+    target: "t3_connect::environment", fields: { message: "t3-connect: " + message, failure, attempt: 1, discard: "omit" },
   });
   const lines = [
     record("waiting for machine health", "TunnelDown"),
@@ -49,7 +49,7 @@ test("the disposable Git fixture has only the setup example and no remote", (t) 
   assert.match(read("log", "-1", "--format=%s"), /\[skip ci\]/u);
 });
 
-test("only a failed tunnel check for the first Open releases the held connector", () => {
+test("only an actual relay health retry counts as an offline event", () => {
   const event = {
     target: "t3_connect::environment",
     fields: { message: "t3-connect: waiting for machine health", failure: "TunnelDown", attempt: 1 },
@@ -59,7 +59,32 @@ test("only a failed tunnel check for the first Open releases the held connector"
   assert.ok(!waitingForConnector(line.slice(0, -1)));
   assert.ok(!waitingForConnector(line.replace("TunnelDown", "OriginUnreachable")));
   assert.ok(!waitingForConnector(line.replace("t3_connect::environment", "elsewhere")));
+  for (const attempt of [undefined, 0, 1.5, 20, "1"]) {
+    assert.ok(!waitingForConnector(JSON.stringify({ ...event, fields: { ...event.fields, attempt } })));
+  }
   assert.ok(!waitingForConnector(JSON.stringify({ ...event, fields: { failure: "TunnelDown" } })));
+});
+
+test("the bounded relay reader excludes an unfinished line and cancels on overflow", (t) => {
+  const directory = mkdtempSync(join(process.cwd(), ".jay-fixture-"));
+  t.after(() => rmSync(directory, { recursive: true }));
+  using cleanup = new DisposableStack();
+  const file = join(directory, "relay.log");
+  const line = JSON.stringify({
+    target: "t3_connect::environment",
+    fields: { message: "t3-connect: waiting for machine health", failure: "TunnelDown", attempt: 2, discard: "omit" },
+  });
+  writeFileSync(file, line);
+  let cancelled = false;
+  const counters = relayCounters(file, cleanup, () => { cancelled = true; });
+  const empty = { down: 0, unreachable: 0, prepared: 0, verified: 0 };
+  assert.deepEqual(counters(), { ...empty, partial: true });
+  writeFileSync(file, "\n", { flag: "a" });
+  assert.deepEqual(counters(), { ...empty, down: 1, partial: false });
+  assert.equal(cancelled, false);
+  writeFileSync(file, Buffer.alloc(1024 * 1024), { flag: "a" });
+  assert.deepEqual(counters(), { unreadable: true });
+  assert.equal(cancelled, true);
 });
 
 test("an existing trial or base image stops preparation after one read", () => {

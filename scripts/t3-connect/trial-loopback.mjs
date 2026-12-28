@@ -51,7 +51,7 @@ export function listenerArgs(ports) {
   return ["--input-type=module", "-e", readFileSync(import.meta.filename, "utf8"), "trial-listeners", JSON.stringify(ports)];
 }
 
-export async function attach(child, ports, connectorReady = Promise.resolve()) {
+export async function attach(child, ports, connector) {
   const { promise, resolve, reject } = Promise.withResolvers();
   const failed = () => reject(new Error("Trial listeners did not start"));
   const timer = setTimeout(failed, 10_000);
@@ -72,7 +72,10 @@ export async function attach(child, ports, connectorReady = Promise.resolve()) {
     }
     const fixture = names.find((name) => route === "/" + name);
     if (!fixture) return stream.close();
-    if (fixture === "connector") await connectorReady;
+    if (fixture === "connector" && connector && !await connector.wait(stream)) {
+      if (!stream.destroyed && !stream.closed) stream.close();
+      return;
+    }
     if (stream.destroyed || stream.closed) return;
     stream.respond({ ":status": 200 });
     pair(createConnection(ports[fixture], loopback), stream);
@@ -92,9 +95,9 @@ export async function attach(child, ports, connectorReady = Promise.resolve()) {
   }
 }
 
-export async function attachMachine(socketPath, id, ports, connectorReady) {
+export async function attachMachine(socketPath, id, ports, connector) {
   const child = spawn("docker", [
     "--host", "unix://" + socketPath, "exec", "-i", id, "node", ...listenerArgs(ports),
   ], { stdio: ["pipe", "pipe", "ignore"] });
-  return await attach(child, ports, connectorReady);
+  return await attach(child, ports, connector);
 }
