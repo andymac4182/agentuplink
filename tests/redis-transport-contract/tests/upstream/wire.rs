@@ -809,6 +809,27 @@ fn limited(io: DuplexStream, limit: usize) -> Lane {
     .unwrap()
 }
 
+// Hold the peer open, with no remaining bytes and no input timer. The
+// outer deadline also bounds a regression that never issues the request.
+async fn at_cap<T>(
+    query: impl Future<Output = T>,
+    peer: &mut DuplexStream,
+    count: usize,
+    input: &[u8],
+) -> T {
+    let start = Instant::now();
+    let (result, ()) = timeout(Duration::from_millis(50), async {
+        tokio::join!(query, async {
+            receive(peer, &PING.repeat(count)).await;
+            peer.write_all(input).await.unwrap();
+        })
+    })
+    .await
+    .expect("missing dispatch or delayed reply at the byte limit");
+    assert_eq!(start.elapsed(), Duration::ZERO, "waited for a timer");
+    result
+}
+
 #[tokio::test(start_paused = true)]
 async fn incomplete_at_cap() {
     let (io, mut peer) = duplex(128);
@@ -836,16 +857,11 @@ async fn incomplete_at_cap() {
             Err(Error::OutcomeUnknown)
         );
     }
-    let start = Instant::now();
     #[cfg(feature = "transport")]
     let query = lane.0.run(transport::Request::new("PING"), end());
     #[cfg(not(feature = "transport"))]
     let query = command(&lane, "PING");
-    let (result, ()) = tokio::join!(query, async {
-        receive(&mut peer, PING).await;
-        peer.write_all(prefix.as_bytes()).await.unwrap();
-    });
-    assert_eq!(start.elapsed(), Duration::ZERO, "waited for a timer");
+    let result = at_cap(query, &mut peer, 1, prefix.as_bytes()).await;
     #[cfg(feature = "transport")]
     {
         let failure = result.unwrap_err();
@@ -858,6 +874,60 @@ async fn incomplete_at_cap() {
     #[cfg(not(feature = "transport"))]
     assert_eq!(result, Err(Error::OutcomeUnknown));
     assert_eq!(command(&lane, "PING").await, Err(Error::NotDispatched));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_at_cap() {
+    const LIMIT: usize = 9;
+    for (bytes, complete) in [
+        (b":2\r\n:30\r\n".as_slice(), true),
+        (b":2\r\n:0000", false),
+        (b":123456\r\n:", false),
+        // Transport currently needs one byte of the next reply or a
+        // deadline here. See REDIS-RS-07 for the held-open reproducer.
+        #[cfg(not(feature = "transport"))]
+        (b":123456\r\n", false),
+    ] {
+        let (io, mut peer) = duplex(128);
+        #[cfg(feature = "transport")]
+        let lane = limited(io, LIMIT);
+        #[cfg(not(feature = "transport"))]
+        let lane = fixture::Session::with_config(
+            io,
+            fixture::Config {
+                reply_bytes: LIMIT,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .into_lane()
+        .unwrap();
+        let pair = [args("PING"), args("PING")];
+        #[cfg(feature = "transport")]
+        let query = async {
+            match lane.0.run(request(&pair), end()).await {
+                Ok(reply) => Ok(reply.values().map(adapter::owned).collect::<Vec<_>>()),
+                Err(error) => {
+                    assert_eq!(error.sent(), transport::Sent::Unknown);
+                    assert!(matches!(
+                        error.kind(),
+                        transport::Kind::Protocol(transport::Violation::Limit)
+                    ));
+                    Err(failure(error))
+                }
+            }
+        };
+        #[cfg(not(feature = "transport"))]
+        let query = pipeline(&lane, &pair);
+        let result = at_cap(query, &mut peer, 2, bytes).await;
+        if complete {
+            assert_eq!(result.unwrap(), [Int(2), Int(30)]);
+            assert_eq!(frame(&lane, &mut peer, b":7\r\n", &[1]).await, Ok(Int(7)));
+        } else {
+            assert_eq!(result, Err(Error::OutcomeUnknown));
+            assert_eq!(command(&lane, "PING").await, Err(Error::NotDispatched));
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

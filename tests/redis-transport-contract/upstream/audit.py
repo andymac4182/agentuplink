@@ -20,8 +20,8 @@ MANIFEST = HERE.parent / "Cargo.toml"
 LOCAL_ONLY = {
     "commands::set_removal", "commands::sorted_counts_and_removal", "commands::milliseconds",
     "commands::server_time", "commands::leased_wait", "commands::shared_expire_and_single_error",
-    "wire::incomplete_at_cap", "wire::numeric_line_limit", "wire::padded_lengths",
-    "wire::alignment::malformed_after_dispatch",
+    "wire::incomplete_at_cap", "wire::pipeline_at_cap", "wire::numeric_line_limit",
+    "wire::padded_lengths", "wire::alignment::malformed_after_dispatch",
 }
 PROBES = {
     "request_cut": range(29), "failed_flush": [29], "reply_cut": range(6),

@@ -182,6 +182,18 @@ after 21 bytes and verifies immediate failure if a value is unfinished.
 A complete integer of exactly that size succeeds. This limit check adds
 no source credit.
 
+The local-only `wire::pipeline_at_cap` sends two PINGs with a combined
+nine-byte reply budget. Both lanes accept `:2\r\n:30\r\n`, reject the
+unfinished `:2\r\n:0000` immediately and reject `:123456\r\n:`.
+**Open timing gap (REDIS-RS-07).** With only `:123456\r\n` followed by
+silence the first value is complete but no second reply can fit. Twin
+immediately retires the lane. The Transport shared and leased drivers
+at `a2dda806` waited until a 100 ms caller deadline and returned
+`TimedOut` with unknown outcome. Adding the next marker yielded
+`Protocol(Limit)` with zero virtual time elapsed. Only the Twin
+test expects immediate failure between replies. Transport's scanner
+does not know how many replies the driver still expects.
+
 Null bulks and null arrays remain different values. The [upstream
 parser](https://github.com/redis-rs/redis-rs/blob/beae89b8cf8880bb69520421cdba8a68344efda3/redis/src/parser.rs#L163)
 accepts negative bulk and array lengths as nil. Both local clients accept
@@ -236,7 +248,7 @@ SREM, ZREM, ZCOUNT, EXPIRE, PEXPIRE and TIME on both clients. They also
 verify leased WAIT and shared-lane refusal. WAITAOF runs on a Transport
 lease with persistence disabled and is refused by Twin. Redis has no
 replica in this fixture. The audit requires six local command tests and
-four local parser checks and rejects linking them to a source row.
+five local parser checks and rejects linking them to a source row.
 
 Two pipeline differences affect callers. With a [single failing HSET](../tests/upstream/commands.rs),
 Transport returns a server error for the call and Twin returns a
