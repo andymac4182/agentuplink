@@ -28,7 +28,7 @@ python3 -I -B formal/redis/verify-kani.py "$work/tools" --negative \
 This first Kani command selects four checks and the corresponding byte-limit
 control. Omit all `--harness` arguments for the full inventory. Use
 `--crate redis-transport` or `--crate redis-twin` for one client, including
-the standalone timer check with Twin. Omit `--negative` for positive checks
+the standalone timer checks with Twin. Omit `--negative` for positive checks
 only. A selection must match exactly and must include a control if requested.
 The solver limit defaults to 45 seconds per harness, including controls.
 `--timeout-seconds` changes the wall limit without changing the proof bounds.
@@ -119,7 +119,7 @@ or recovery across connections.
 temporary workspace in the dedicated target. It preserves `Cargo.toml`, `Cargo.lock`,
 the workspace membership and the path dependencies. In each selected private
 module it appends one child module pointing at a checked-in proof. Nineteen
-harnesses call production methods directly in the two library crates. Ten
+harnesses call production methods directly in the two library crates. Twelve
 more check the Transport driver, Twin handoff, expiry and the deadline index
 with the abstractions below. The normal build has no proof feature or test
 hook. A local Cargo wrapper supplies `--locked` for Kani's own Cargo invocations.
@@ -140,6 +140,7 @@ hook. A local Cargo wrapper supplies `--locked` for Kani's own Cargo invocations
 | [Twin scripts](kani/redis-twin/script.rs) | `Call::use_source` permits one source attempt on a hash miss. Cases cover success, unsent, unknown, server `BUSY` and server `NOSCRIPT`, including another miss after fallback. |
 | [Twin bulk replies](kani/redis-twin/wire.rs) | After a validated one-byte bulk, `ArrayLayout::observe` and `following` see an arbitrary seven-byte candidate, then a valid frame. The fast path must stop at a mismatch or truncation for every cut of that suffix. This checks which complete replies qualify for batching. The driver supplies the separate group and byte limits. |
 | [Twin deadlines](timers.rs) | A standalone crate includes the production `Deadlines` index directly with ordered `u8` ticks in place of `tokio::time::Instant`. Two out-of-order insertions at ticks 2 and 1, repeated disarm, removal and reuse at tick 3 must preserve the correct owner and due result for every observation tick. |
+| [Twin driver hints and expiry](timers.rs) | `Driver::withdraw` sees a delayed active or waiting mark after both maps reuse the same index. Only a currently withdrawn owner in the indicated map may be retired. `Driver::expire` with one unit of work must handle the earlier of a queued and a dispatched request, choosing the latter on a tie. Both paths disarm the active deadline without losing its count, byte budget or occupied index. |
 
 The four dispatch, expiry and reply proofs use `stage_transitions` to copy the methods
 above and `Owed` verbatim from [shared.rs](../../crates/redis-transport/src/shared.rs)
@@ -203,6 +204,14 @@ samples tick 1 against an arbitrary ordered byte deadline. Only the initialized
 bitmap is supplied as cache state. Both indices range independently from 0 to
 31. The real `Cancellations::mark` and `drain` run with a full word of budget.
 
+The standalone timer checks copy `Slot`, `Driver::withdraw` and `Driver::expire`
+from [driver.rs](../../crates/redis-twin/src/driver.rs) along with the same
+`Target` transitions. The waiting and active maps use real `Deadlines` with
+ordered byte ticks. Cancellation flags vary independently. Each active
+replacement starts with two replies and 16 bytes left. A flag represents
+the producer and a marker stands in for a retained layout. Prior completion
+and removal are supplied by the harness.
+
 The runner checks Kani's JSON report against the complete selected inventory.
 Every declared coverage target must be reached. A missing harness, timeout,
 unwind failure, reachable unsupported operation, unresolved check or unreachable
@@ -210,10 +219,11 @@ harness assertion fails the run. With `--negative`, the runner also mutates a
 private copy of one production module at a time. Allowing one extra Transport
 byte, ignoring a failed dispatch claim, skipping abandonment on receipt,
 omitting the line close at shutdown, failing to renew the reply budget,
-marking the opposite Twin cancellation map, reversing Twin's sent-bit
+accepting an active hint without inspecting its owner, marking the
+opposite Twin cancellation map, reversing Twin's sent-bit
 classification and leaving a producer attached at pipeline expiry must each
 trigger the named assertion failure. The runner regenerates the copied
-transitions after each mutation. Kani prints `FAILED` for all eight controls in a full run.
+transitions after each mutation. Kani prints `FAILED` for all nine controls in a full run.
 The runner accepts each only after finding its intended counterexample.
 
 These checks do not explore scheduling, task wakeup races, the Tokio

@@ -42,3 +42,125 @@ fn twin_timer_retirement() {
     kani::cover!(now == 2, "old deadlines only");
     kani::cover!(now == 3, "reused slot due");
 }
+
+// Use the same verbatim Target transitions as the expiry check. Neither
+// withdrawal nor the timer loop reads a payload or calls an I/O method.
+type Value = u8;
+mod wire {
+    pub struct ArrayLayout;
+}
+pub(crate) struct Producer(bool);
+impl Producer {
+    fn is_closed(&self) -> bool {
+        self.0
+    }
+}
+struct Request {
+    reply: Producer,
+}
+struct Driver {
+    active: Deadlines<Slot>,
+    waiting: Deadlines<Request>,
+}
+use time::Instant;
+include!(concat!(env!("TWIN_TRANSITIONS"), "/proof-target.rs"));
+include!(concat!(env!("TWIN_TRANSITIONS"), "/proof-time.rs"));
+
+fn request(closed: bool) -> Request {
+    Request {
+        reply: Producer(closed),
+    }
+}
+
+fn slot(closed: bool) -> Slot {
+    Slot {
+        target: Target::Pipeline {
+            reply: Some(Producer(closed)),
+            values: Group::View(wire::ArrayLayout),
+            count: 2,
+            bytes_left: 16,
+        },
+        end_of_batch: true,
+    }
+}
+
+fn check_active(active: &Deadlines<Slot>, id: usize, detached: bool) {
+    assert!(active.vacant() != id);
+    let current = active
+        .present(id)
+        .expect("active reply removed before final frame");
+    assert!(current.end_of_batch);
+    let Target::Pipeline {
+        reply,
+        count,
+        bytes_left,
+        values,
+    } = &current.target
+    else {
+        panic!("lost group")
+    };
+    assert!(*count == 2 && *bytes_left == 16);
+    assert!(
+        reply.is_none() == detached,
+        "active hint displaced current owner"
+    );
+    assert!(active.next() == (!detached).then_some(2));
+    match values {
+        Group::Owned(items) => assert!(detached && items.is_empty()),
+        Group::View(_) => assert!(!detached),
+    }
+}
+
+// Make both maps reuse index 0. A mark from the previous occupant must
+// consult only the new occupant and must never delete outstanding replies.
+#[kani::proof]
+#[kani::unwind(3)]
+fn twin_timer_withdrawal() {
+    let (sent, parked, active): (bool, bool, bool) = kani::any();
+    let mut driver = Driver {
+        active: Deadlines::new(),
+        waiting: Deadlines::new(),
+    };
+    let id = driver.active.push(
+        1,
+        Slot {
+            target: Target::One(None, false),
+            end_of_batch: true,
+        },
+    );
+    // Assume the previous group's final reply and waiting removal.
+    driver.active.remove(id);
+    assert!(driver.active.push(2, slot(active)) == id);
+    assert!(driver.waiting.push(1, request(true)) == id);
+    driver.waiting.remove(id);
+    assert!(driver.waiting.push(3, request(parked)) == id);
+    driver.withdraw(id, sent);
+    let removed = !sent && parked;
+    assert!(driver.waiting.present(id).is_none() == removed);
+    assert!(driver.waiting.next() == (!removed).then_some(3));
+    check_active(&driver.active, id, sent && active);
+    kani::cover!(sent && active, "disarm and detach only the active owner");
+    kani::cover!(!sent && parked, "remove only the waiting owner");
+    kani::cover!(sent && !active && parked, "stale active mark");
+    kani::cover!(!sent && !parked && active, "stale waiting mark");
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+fn twin_timer_priority() {
+    let due: u8 = kani::any();
+    let mut driver = Driver {
+        active: Deadlines::new(),
+        waiting: Deadlines::new(),
+    };
+    let id = driver.active.push(2, slot(false));
+    let w = driver.waiting.push(due, request(false));
+    let mut left = 1;
+    driver.expire(u8::MAX, &mut left);
+    assert!(left == 0);
+    assert!(driver.waiting.present(w).is_none() == (due < 2));
+    check_active(&driver.active, id, due >= 2);
+    kani::cover!(due == 1, "queue deadline earlier");
+    kani::cover!(due == 2, "active wins deadline tie");
+    kani::cover!(due == 3, "active deadline earlier");
+}

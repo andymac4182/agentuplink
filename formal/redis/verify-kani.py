@@ -49,7 +49,7 @@ PROOFS = {
         "wire": {"twin_bulk_prefix": 4},
     },
 }
-TIMERS = {"twin_timer_retirement": 4}
+TIMERS = {"twin_timer_retirement": 4, "twin_timer_withdrawal": 4, "twin_timer_priority": 3}
 # Mutate a private copy of the production code, never the oracle.
 CONTROLS = {
     "transport_reservation": (
@@ -72,6 +72,10 @@ CONTROLS = {
     "transport_shutdown": (
         "self.line.close();", "let _ = &self.line;",
         "line waiters missed shutdown",
+    ),
+    "twin_timer_withdrawal": (
+        ".is_some_and(|slot| slot.target.withdrawn())", ".is_some()",
+        "active hint displaced current owner",
     ),
     "twin_indexed": (
         ".mark(indexed - 1, before & SENT != 0);", ".mark(indexed - 1, before & SENT == 0);",
@@ -103,6 +107,15 @@ def stage_transitions(crate):
         source = (crate / "src/lane.rs").read_text()
         headers = ("pub(crate) enum Group {", "pub(crate) enum Target {", "impl Target {")
         (crate / "proof-target.rs").write_text("\n\n".join(item(source, h) for h in headers))
+        driver = (crate / "src/driver.rs").read_text()
+        timers = [
+            item(driver, "struct Slot {"),
+            "impl Driver {",
+            item(driver, "    fn withdraw(&mut self, id: usize, sent: bool) {"),
+            item(driver, "    fn expire(&mut self, now: Instant, left: &mut usize) {"),
+            "}",
+        ]
+        (crate / "proof-time.rs").write_text("\n\n".join(timers))
         commit = item(source, "    pub fn commit_at(&self, waiting: Option<usize>, active: usize) -> bool {")
         withdraw = item((crate / "src/handoff.rs").read_text(), "    fn withdraw(&self) {")
         (crate / "proof-commit.rs").write_text(
@@ -246,21 +259,28 @@ def inventory(crate, selected):
     }
 
 
-def verify(driver, target, work, crate, *, timeout_seconds, selected, mutate=None):
-    expected = inventory(crate, selected)
-    report = work / f"{crate}-{mutate or 'positive'}.json"
-    args = [driver, "kani", "--manifest-path", work / "Cargo.toml", "-p", crate, "--lib"]
+def verify(driver, target, work, suite, expected, *, timeout_seconds, selected, mutate=None):
+    report = work / f"{suite}-{mutate or 'positive'}.json"
+    env = None
+    if suite == "timers":
+        # Compile the actual deadline index against an ordered tick type.
+        package = work / "crates/redis-twin"
+        args = [driver, HERE / "timers.rs"]
+        env = dict(os.environ, RUSTFLAGS="--edition=2024 --check-cfg=cfg(test)",
+                   TWIN_TRANSITIONS=str(package))
+    else:
+        package = work / "crates" / suite
+        args = [driver, "kani", "--manifest-path", work / "Cargo.toml", "-p", suite, "--lib"]
     if mutate is None:
         if selected:
             args.append("--exact")
             for name in expected:
                 args.extend(["--harness", name])
-        run_kani(target, report, args, expected, timeout_seconds=timeout_seconds)
+        run_kani(target, report, args, expected, timeout_seconds=timeout_seconds, env=env)
         return
     old, new, negative = CONTROLS[mutate]
-    full, = (name for name in expected if name.endswith(f"::{mutate}"))
-    module = full.split("::")[0]
-    package = work / "crates" / crate
+    full, = (name for name in expected if name.split("::")[-1] == mutate)
+    module = "driver" if suite == "timers" else full.split("::")[0]
     file = package / "src" / f"{module}.rs"
     text = file.read_text()
     check(text.count(old) == 1, "Missing or ambiguous mutation site")
@@ -269,7 +289,7 @@ def verify(driver, target, work, crate, *, timeout_seconds, selected, mutate=Non
         file.write_text(text.replace(old, new))
         stage_transitions(package)
         run_kani(target, report, args, {full: expected[full]}, negative,
-                 timeout_seconds=timeout_seconds)
+                 timeout_seconds=timeout_seconds, env=env)
     finally:
         file.write_text(text)
         stage_transitions(package)
@@ -311,34 +331,26 @@ def main():
     check(set(CONTROLS).issubset(registered), "Control without a matching harness")
     selected = set(options.harness)
     groups = {c: inventory(c, selected) for c in crates}
-    timers = "redis-twin" in crates and (not selected or bool(selected.intersection(TIMERS)))
+    if "redis-twin" in crates:
+        groups["timers"] = {n: c for n, c in TIMERS.items() if not selected or n in selected}
     names = [n.split("::")[-1] for group in groups.values() for n in group]
-    if timers:
-        names.extend(TIMERS)
     if selected and sorted(options.harness) != sorted(names):
         parser.error("Unknown, duplicate or out-of-scope --harness")
-    controls = [(crate, full.split("::")[-1]) for crate, group in groups.items()
+    controls = [(suite, full.split("::")[-1]) for suite, group in groups.items()
                 for full in group if options.negative and full.split("::")[-1] in CONTROLS]
     if options.negative and not controls:
         parser.error("No negative control for the selected harnesses")
     with tempfile.TemporaryDirectory(prefix="redis-kani-", dir=target) as tmp:
         work = Path(tmp)
         stage(work)
-        for crate, group in groups.items():
+        for suite, group in groups.items():
             if group:
-                verify(driver, target, work, crate, timeout_seconds=options.timeout_seconds,
+                verify(driver, target, work, suite, group, timeout_seconds=options.timeout_seconds,
                        selected=selected)
-        if timers:
-            # Compile the actual deadline index against an ordered tick type.
-            run_kani(target, work / "timers.json", [driver, HERE / "timers.rs"], TIMERS,
-                     timeout_seconds=options.timeout_seconds,
-                     env=dict(os.environ, RUSTFLAGS="--edition=2024 --check-cfg=cfg(test)"))
-        for crate, name in controls:
-            verify(driver, target, work, crate, timeout_seconds=options.timeout_seconds,
+        for suite, name in controls:
+            verify(driver, target, work, suite, groups[suite], timeout_seconds=options.timeout_seconds,
                    selected=selected, mutate=name)
     counts = [count for group in groups.values() for count in group.values()]
-    if timers:
-        counts.extend(TIMERS.values())
     print(f"Kani verified {len(counts)} harness{'es' if len(counts) != 1 else ''}, "
           f"reached {sum(counts)} covers and detected {len(controls)} deliberate "
           f"mutation{'s' if len(controls) != 1 else ''}")
