@@ -120,7 +120,69 @@ async function control(t, {width = 1, cap, mode}) {
   return {ok, failed, errors};
 }
 
-for (const [name, plan, error, failed] of [
+// Optional real hop. The parent provisions a single private fixture and feeds
+// the generated identity through stdin. No transport or metrics are mocked.
+async function relaySmoke() {
+  let raw = '';
+  for await (const chunk of process.stdin) {
+    raw += chunk;
+    if (raw.length > 65536) throw Error('configuration');
+  }
+  const {id, service, bearer, ca, port, metricsPort, originPort} = JSON.parse(raw);
+  const request = https.request;
+  let observed;
+  https.request = function (options) {
+    const client = request(options);
+    const counts = observed;
+    client.on('response', res => {
+      if (res.statusCode === 200) { ++counts.okHeads; return; }
+      let text = '';
+      res.on('data', chunk => { if (text.length < 8192) text += chunk.toString(); });
+      res.on('end', () => {
+        let error;
+        try { error = JSON.parse(text).error; } catch {}
+        const execution = ['unknown','dispatched','not_dispatched'].includes(error?.execution)
+          ? error.execution : 'unclassified';
+        const code = error?.code === 'HTTP_STREAM_INTERRUPTED' ? error.code : 'other';
+        const key = [res.statusCode, code, execution].join('/');
+        counts.errors[key] = (counts.errors[key] || 0) + 1;
+      });
+    });
+    return client;
+  };
+  try {
+    for (const [phase, name, width] of [[0,'limited',8], [1,'normal',8], [2,'renewal-witness',1]]) {
+      const {server} = createOrigin({label:'a', uploadBytes:65536, downloadBytes:65536,
+        delayMs:1900, close:true, pathTiming:true});
+      if (phase === 0) server.maxConnections = 4;
+      // An intentional post-receipt close exposes the grant counters that
+      // the owner and exit log only for failed exchanges.
+      if (phase === 2) server.once('request', (req,res) => {
+        req.once('end', () => setTimeout(() => res.destroy(), 1500));
+      });
+      observed = {okHeads:0, errors:{}};
+      server.listen(originPort, '127.0.0.1');
+      await once(server, 'listening');
+      let step, origin;
+      try {
+        step = await runStep({target:'local', selector:'a', id, service, bearer, ca, port,
+          metricsPort, connection:'fresh', profile:'medium', phase, pathTiming:true,
+          concurrency:width, requests:width, warmup:0, seconds:0, rate:0});
+      } finally {
+        origin = await server.shutdown();
+      }
+      const {attempted, peakInFlight, ok, failed, errors, failures, unknownPosts, elapsedMs} = step;
+      console.log(JSON.stringify({name, cap:server.maxConnections, attempted, peakInFlight, ok,
+        failed, errors, failures, unknownPosts, elapsedMs, observed, origin}));
+    }
+  } finally {
+    https.request = request;
+  }
+}
+
+if (require.main === module && process.argv[2] === '--relay-smoke') {
+  relaySmoke().catch(() => { console.error('Relay smoke failed'); process.exitCode = 1; });
+} else for (const [name, plan, error, failed] of [
   ['four callers fit four origin connections', {width:4, cap:4}, null, 0],
   ['four of eight connections reset before a receipt', {width:8, cap:4}, 'CONNECTION_RESET', 4],
   ['eight callers fit the default cap', {width:8}, null, 0],
