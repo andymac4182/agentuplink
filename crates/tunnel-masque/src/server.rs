@@ -596,10 +596,12 @@ mod tests {
         layout::<h3::connection::ConnectionInner<h3_quinn::Connection, Bytes>>();
         layout::<Driver>();
         // The inner connection future, excluding the outer cancellation task.
-        output_layout(|(incoming, came, second, local, profile, occupied, handler)| {
-            let setup = Box::pin(set_up(incoming, came, second, local, profile, occupied));
-            connection(setup, handler)
-        });
+        output_layout(
+            |(incoming, came, second, local, profile, occupied, handler)| {
+                let setup = Box::pin(set_up(incoming, came, second, local, profile, occupied));
+                connection(setup, handler)
+            },
+        );
     }
 
     #[test]
