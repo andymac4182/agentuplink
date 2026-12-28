@@ -17,7 +17,7 @@ use bytes::Bytes;
 use http::{Request, Response};
 use http_body_util::{BodyExt, combinators::BoxBody};
 use hyper::{body::Body as _, client::conn::http2::SendRequest};
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::{
     DigitallySignedStruct, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -38,6 +38,8 @@ use crate::{
     pass::{PASS, PassKey},
     provider, to_sign, write_frame,
 };
+
+mod upload;
 
 pub type Body = BoxBody<Bytes, io::Error>;
 
@@ -227,8 +229,10 @@ impl Connection {
             }
         }
         self.http.ready().await.map_err(io::Error::other)?;
+        let (body, guard) = upload::watch(body);
         let answer = self.http.send_request(Request::from_parts(head, body));
         let (mut head, body) = answer.await.map_err(io::Error::other)?.into_parts();
+        let body = upload::Reply::new(body, guard);
         let body = if packed::unmark(&mut head.headers)? {
             Unpack::new(body)?.map_err(io::Error::other).boxed()
         } else {
@@ -375,7 +379,7 @@ pub(crate) async fn connect_with<S: Io + 'static>(
         .map_err(io::Error::other)?;
     write_frame(&mut tls, &hello(&exported)?).await?;
     let answered = Arc::new(OnceLock::new());
-    let (http, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+    let (http, connection) = hyper::client::conn::http2::Builder::new(upload::Executor)
         .timer(TokioTimer::new())
         .initial_stream_window_size(8 << 20)
         .initial_connection_window_size(16 << 20)

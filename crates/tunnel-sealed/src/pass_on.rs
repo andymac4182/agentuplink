@@ -10,10 +10,7 @@ use hyper::{
     ext::Protocol,
 };
 use hyper_util::{
-    client::legacy::{
-        Client, ResponseFuture,
-        connect::{CaptureConnection, HttpConnector, capture_connection},
-    },
+    client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use tokio::{io::AsyncWriteExt, time::timeout};
@@ -26,8 +23,10 @@ use tunnel_connector::LoopbackOrigin;
 use crate::{
     link::Io,
     packed::{self, Pack, Unpack},
-    share::{Connector, Share, cancel_upload, is_full},
+    share::{Connector, Share, is_full},
 };
+
+mod upload;
 
 pub(crate) type Body = BoxBody<Bytes, Failure>;
 type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -87,21 +86,6 @@ pub(crate) struct Service {
     /// The WebSockets of this connection, which end with it.
     bridges: TaskTracker,
     ended: CancellationToken,
-}
-
-/// Keep the HTTP/1 checkout alive until cancellation has marked that
-/// connection unusable. Once headers arrive, normal response handling owns it.
-struct PendingRequest {
-    response: ResponseFuture,
-    upload: Option<CaptureConnection>,
-}
-
-impl Drop for PendingRequest {
-    fn drop(&mut self) {
-        if let Some(upload) = &self.upload {
-            cancel_upload(upload);
-        }
-    }
 }
 
 pub(crate) fn nothing() -> Body {
@@ -283,15 +267,7 @@ impl Service {
         } else {
             boxed(body)
         };
-        let mut request = Request::from_parts(head, body);
-        let upload = (!request.body().is_end_stream()).then(|| capture_connection(&mut request));
-        let mut pending = PendingRequest {
-            response: self.client.request(request),
-            upload,
-        };
-        let response = (&mut pending.response).await;
-        pending.upload = None;
-        let mut answer = match response {
+        let mut answer = match upload::send(&self.client, Request::from_parts(head, body)).await {
             Ok(answer) => answer,
             Err(error) => return failed(&error),
         };
@@ -305,7 +281,7 @@ impl Service {
             && !body.is_end_stream()
             && packed::packs_answer(&method, asked.path(), head.status, &head.headers);
         if !packs {
-            return Response::from_parts(head, boxed(body));
+            return Response::from_parts(head, body.map_err(Into::into).boxed());
         }
         let Ok(body) = Pack::new(body) else {
             return plain(StatusCode::SERVICE_UNAVAILABLE);

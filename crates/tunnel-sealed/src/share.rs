@@ -8,7 +8,7 @@ use std::{
     io,
     pin::Pin,
     sync::{Arc, Weak},
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
@@ -20,7 +20,7 @@ use hyper_util::{
 };
 use tokio::{
     net::TcpStream,
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     time::timeout,
 };
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
@@ -172,19 +172,39 @@ impl Service<Uri> for Connector {
             std::future::poll_fn(|cx| http.poll_ready(cx)).await?;
             let io = http.call(uri).await?;
             let stop = CancellationToken::new();
+            // This HTTP/1 socket serves at most one request at a time.
+            let (after, flush) = mpsc::channel(1);
             Ok(Held {
                 io,
                 _taken: taken,
                 stopped: Box::pin(stop.clone().cancelled_owned()),
-                stop,
+                upload: StopUpload { stop, after },
+                flush,
             })
         })
     }
 }
 
 /// Only this connector puts this handle in the connection metadata.
-#[derive(Clone)]
-struct StopUpload(CancellationToken);
+#[derive(Clone, Debug)]
+struct StopUpload {
+    stop: CancellationToken,
+    after: mpsc::Sender<oneshot::Sender<()>>,
+}
+
+/// The request body is gone, but bytes may still be in the HTTP/1 buffer.
+pub(crate) fn after_flush(capture: &CaptureConnection, flushed: oneshot::Sender<()>) {
+    if let Some(connection) = capture.connection_metadata().as_ref() {
+        let mut extras = Extensions::new();
+        connection.get_extras(&mut extras);
+        if let Some(upload) = extras.get::<StopUpload>()
+            && upload.after.try_send(flushed).is_err()
+        {
+            connection.poison();
+            upload.stop.cancel();
+        }
+    }
+}
 
 /// The HTTP/1 driver can still be flushing a request to a stopped reader
 /// after the app has cancelled it. Wake that socket even if the service
@@ -194,8 +214,8 @@ pub(crate) fn cancel_upload(capture: &CaptureConnection) {
         connection.poison();
         let mut extras = Extensions::new();
         connection.get_extras(&mut extras);
-        if let Some(StopUpload(stop)) = extras.get::<StopUpload>() {
-            stop.cancel();
+        if let Some(upload) = extras.get::<StopUpload>() {
+            upload.stop.cancel();
         }
     }
 }
@@ -205,7 +225,8 @@ pub(crate) fn cancel_upload(capture: &CaptureConnection) {
 pub(crate) struct Held {
     io: TokioIo<TcpStream>,
     _taken: [OwnedSemaphorePermit; 2],
-    stop: CancellationToken,
+    upload: StopUpload,
+    flush: mpsc::Receiver<oneshot::Sender<()>>,
     stopped: Pin<Box<WaitForCancellationFutureOwned>>,
 }
 
@@ -220,7 +241,7 @@ impl Held {
 
 impl Connection for Held {
     fn connected(&self) -> Connected {
-        self.io.connected().extra(StopUpload(self.stop.clone()))
+        self.io.connected().extra(self.upload.clone())
     }
 }
 
@@ -256,7 +277,14 @@ impl Write for Held {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
+        ready!(Pin::new(&mut self.io).poll_flush(cx))?;
+        if let Ok(flushed) = self.flush.try_recv()
+            && flushed.send(()).is_err()
+        {
+            // The response ended first. Never pool this socket.
+            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
