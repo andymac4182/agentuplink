@@ -542,11 +542,35 @@ mod private_tests {
             .expect("fixture has public settings");
         std::fs::write(&path, private)?;
         check_private(&arguments, &plan)?;
-        for key in ["redis_url", "redis_namespace", "deployment_incarnation"] {
-            let changed = private.replace(&format!("{key} = \""), &format!("{key} = \"changed-"));
+        let other_port = if plan.redis_port == 6379 { 6380 } else { 6379 };
+        for (key, value, replacement) in [
+            (
+                "redis_url",
+                plan.redis_url(),
+                format!("rediss://localhost:{other_port}/0"),
+            ),
+            (
+                "redis_namespace",
+                plan.namespace.clone(),
+                "other-fleet".into(),
+            ),
+            (
+                "deployment_incarnation",
+                plan.incarnation.clone(),
+                "other-plan".into(),
+            ),
+        ] {
+            let changed = private.replace(
+                &format!(r#"{key} = "{value}""#),
+                &format!(r#"{key} = "{replacement}""#),
+            );
             assert_ne!(changed, private);
             std::fs::write(&path, changed)?;
-            assert!(check_private(&arguments, &plan).is_err(), "{key}");
+            assert_eq!(
+                check_private(&arguments, &plan).unwrap_err().to_string(),
+                "private-catalog Redis settings disagree with plan.json",
+                "{key}"
+            );
         }
         std::fs::write(&path, private)?;
         for kind in [Kind::WebSocket, Kind::MasqueH2, Kind::Masque] {
