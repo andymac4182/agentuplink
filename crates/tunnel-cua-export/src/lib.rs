@@ -8,7 +8,7 @@
 //! substitute for one another:
 //!
 //! * [`child`] is **lifecycle**: start the backend, kill it, reap it, signal
-//!   its process group, arm a [`tunnel_deadman`] sentinel. It knows nothing
+//!   its process group, arm a `tunnel-deadman` sentinel. It knows nothing
 //!   about `computer.v1` and cannot form an opinion about whether the backend
 //!   *works*.
 //! * [`health`] is **health**, and it is a probe rather than a config echo.
@@ -60,7 +60,7 @@
 //! * **Trigger** — whether anything sends the group signal at all — **is
 //!   closed**. A `SIGKILL`, a `process::exit` or a crash of this process runs
 //!   no `Drop`, so without a sentinel even an ordinary **in-group** child is
-//!   orphaned. [`child`] arms a [`tunnel_deadman::Deadman`] per backend and
+//!   orphaned. [`child`] arms a `tunnel-deadman` sentinel per backend and
 //!   stands it down only after the leader is killed and reaped.
 //! * **Reach** — which processes a signal can touch — is **not closed on
 //!   macOS, and a deadman does not close it.** The sentinel sends the same
@@ -73,8 +73,8 @@
 //! Because a missing sentinel reverts to the old behaviour indistinguishably
 //! from correct operation, three visibility layers carry it — and all three
 //! already exist, so this crate inherits rather than rebuilds them:
-//! [`tunnel_deadman::Deadman::arm`] warns once per process,
-//! [`tunnel_deadman::availability`] answers before any child exists, and
+//! `tunnel_deadman::Deadman::arm` warns once per process,
+//! `tunnel_deadman::availability` answers before any child exists, and
 //! `tunnel-exit-node doctor` reports `process_containment` as a **degradation,
 //! not a refusal** — it changes neither the verdict nor the exit code.
 //!

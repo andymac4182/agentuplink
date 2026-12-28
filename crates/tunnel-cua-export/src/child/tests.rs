@@ -14,6 +14,7 @@
 use super::*;
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 fn sleeper(workspace: &std::path::Path) -> BackendProcess {
@@ -100,11 +101,11 @@ async fn dropping_the_handle_ends_the_backend() {
     let counters = Arc::new(ChildCounters::default());
     let (pid, mut finished) = {
         let child = spawn(&sleeper(workspace.path()), &counters).expect("started");
-        (child.pid(), child.phase.subscribe())
+        (child.pid(), child.subscribe_phase())
     };
     tokio::time::timeout(
         Duration::from_secs(10),
-        finished.wait_for(|phase| *phase == ChildPhase::Exited),
+        finished.wait_for(|phase| phase.is_exited()),
     )
     .await
     .expect("the supervisor finished within the bound after the drop")
@@ -253,13 +254,13 @@ fn a_repeated_request_a_late_request_and_a_second_reap_are_refused() {
 
 #[test]
 fn the_published_phase_changes_only_on_a_legal_step() {
-    let phase = watch::Sender::new(ChildPhase::Running);
-    assert!(apply(&phase, ChildTransition::KillRequested));
-    assert!(!apply(&phase, ChildTransition::KillRequested));
-    assert_eq!(*phase.borrow(), ChildPhase::KillRequested);
-    assert!(apply(&phase, ChildTransition::Reaped));
-    assert!(!apply(&phase, ChildTransition::KillRequested));
-    assert_eq!(*phase.borrow(), ChildPhase::Exited);
+    let phase = tunnel_child_process::PhaseCell::new();
+    assert!(phase.apply(ChildTransition::KillRequested));
+    assert!(!phase.apply(ChildTransition::KillRequested));
+    assert_eq!(ChildPhase::from(phase.get()), ChildPhase::KillRequested);
+    assert!(phase.apply(ChildTransition::Reaped));
+    assert!(!phase.apply(ChildTransition::Reaped));
+    assert_eq!(ChildPhase::from(phase.get()), ChildPhase::Exited);
 }
 
 /// The owner's handle and the supervising task both hold the phase channel

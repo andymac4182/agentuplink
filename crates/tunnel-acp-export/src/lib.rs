@@ -36,7 +36,7 @@
 //!   `tunnel-acp-fixture` ships a descendant that deliberately escapes and
 //!   survives so the test measures the survival rather than asserting a
 //!   containment that does not exist. **Trigger**: whether anything sends the
-//!   signal at all. That half *is* closed, by the [`tunnel_deadman`] sentinel
+//!   signal at all. That half *is* closed, by the `tunnel-deadman` sentinel
 //!   — see [`child`] — and it is closed for in-group members only, because a
 //!   sentinel sends the same group signal from a different process and
 //!   therefore inherits the same reach.

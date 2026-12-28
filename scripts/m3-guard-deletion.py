@@ -97,7 +97,7 @@ FIXTURE = REPO / "crates" / "tunnel-mcp-fixture"
 CLIENT = REPO / "crates" / "tunnel-exit-node"
 
 DEADMAN_LIB = DEADMAN / "src" / "lib.rs"
-CHILD = EXPORT / "src" / "child.rs"
+CHILD_PROCESS = REPO / "crates" / "tunnel-child-process" / "src" / "process.rs"
 FIXTURE_LIB = FIXTURE / "src" / "lib.rs"
 DOCTOR = CLIENT / "src" / "doctor.rs"
 HARNESS = REPO / "crates" / "tunnel-test-harness"
@@ -200,7 +200,7 @@ CASES: list[Case] = [
         "every stdio child is watched by a parent-death sentinel",
         [
             (
-                CHILD,
+                CHILD_PROCESS,
                 "    let deadman = group.and_then(tunnel_deadman::Deadman::arm);",
                 "    let deadman: Option<tunnel_deadman::Deadman> = None;",
             )
@@ -224,7 +224,7 @@ CASES: list[Case] = [
         "an orderly end stands the sentinel down rather than letting it fire",
         [
             (
-                CHILD,
+                CHILD_PROCESS,
                 "            if tokio::task::spawn_blocking(move || deadman.stand_down())\n                .await\n                .unwrap_or(false)\n            {\n                supervisor_counters\n                    .deadman_stood_down\n                    .fetch_add(1, Ordering::Relaxed);\n            }",
                 "            drop(deadman);",
             )

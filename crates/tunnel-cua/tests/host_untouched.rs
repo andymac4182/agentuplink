@@ -768,19 +768,21 @@ const M5_ALLOWED_DEPENDENCIES: &[(&str, &[&str])] = &[
         &["serde", "serde_json", "toml", "tunnel-http-forward"],
     ),
     (
-        // The supervisor owns processes and a clock. `rustix` is the safe
-        // process-group signalling every export in this workspace uses, and
-        // `tunnel-deadman` is the parent-death sentinel. **No HTTP client**:
-        // the health probe is a trait the caller implements, so this crate
-        // cannot be pointed at a backend at all. `serde_json` is a
-        // dev-dependency only -- a probe payload in a test -- because the
-        // production path reads a typed `Dispatch`, never a body.
+        // The supervisor owns processes and a clock. `tunnel-child-process` is
+        // the shared process-group and `tunnel-deadman` supervisor crate used
+        // by every export in this workspace (carrying `rustix` under
+        // `cfg(unix)` and `tunnel-deadman`). **No HTTP client**: the health
+        // probe is a trait the caller implements, so this crate cannot be
+        // pointed at a backend at all. `serde_json` and `tunnel-deadman` are
+        // dev-dependencies only -- test probes and sentinel availability
+        // checks -- because the production path delegates process supervision
+        // to `tunnel-child-process` and reads a typed `Dispatch`, never a body.
         "tunnel-cua-export",
         &[
-            "rustix",
             "serde_json",
             "tempfile",
             "tokio",
+            "tunnel-child-process",
             "tunnel-cua",
             "tunnel-deadman",
         ],

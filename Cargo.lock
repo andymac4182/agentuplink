@@ -4232,6 +4232,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tunnel-acp",
+ "tunnel-child-process",
  "tunnel-deadman",
  "tunnel-http-bridge",
  "tunnel-http-forward",
@@ -4345,6 +4346,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunnel-child-process"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "rustix",
+ "tempfile",
+ "tokio",
+ "tunnel-deadman",
+]
+
+[[package]]
 name = "tunnel-cluster"
 version = "0.1.0"
 dependencies = [
@@ -4434,10 +4446,10 @@ dependencies = [
 name = "tunnel-cua-export"
 version = "0.1.0"
 dependencies = [
- "rustix",
  "serde_json",
  "tempfile",
  "tokio",
+ "tunnel-child-process",
  "tunnel-cua",
  "tunnel-deadman",
 ]
@@ -4645,14 +4657,13 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "rustix",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",
  "toml",
- "tunnel-deadman",
+ "tunnel-child-process",
  "tunnel-http-bridge",
  "tunnel-http-forward",
  "tunnel-mcp",

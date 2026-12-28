@@ -658,6 +658,8 @@ EXPORT = REPO / "crates" / "tunnel-acp-export"
 FIXTURE = REPO / "crates" / "tunnel-acp-fixture"
 LIFECYCLE = CRATE / "src" / "lifecycle.rs"
 CHILD = EXPORT / "src" / "child.rs"
+CHILD_PROCESS = REPO / "crates" / "tunnel-child-process" / "src" / "process.rs"
+CHILD_STDIO = REPO / "crates" / "tunnel-child-process" / "src" / "stdio.rs"
 SUPERVISOR = EXPORT / "src" / "supervisor.rs"
 
 C2_CARGO_TEST = [
@@ -890,7 +892,7 @@ C2_CASES: list[tuple[str, list[Edit], bool]] = [
         "an oversized line is refused before it is reassembled",
         [
             (
-                CHILD,
+                CHILD_STDIO,
                 "        if line.len().saturating_add(take) > limit {",
                 "        if line.len().saturating_add(take) > usize::MAX {",
             )
@@ -920,7 +922,7 @@ C2_CASES: list[tuple[str, list[Edit], bool]] = [
         "every end of a child's life signals its process group",
         [
             (
-                CHILD,
+                CHILD_PROCESS,
                 """        if kill_group(group) {
             supervisor_counters
                 .group_kills
@@ -996,7 +998,7 @@ C2_CASES: list[tuple[str, list[Edit], bool]] = [
         "the child handle kills the group synchronously, not only from a task",
         [
             (
-                CHILD,
+                CHILD_PROCESS,
                 """        self.phase.request_kill();
         if !self.phase.get().is_exited() {
             let _ = kill_group(self.pid);
@@ -1004,7 +1006,7 @@ C2_CASES: list[tuple[str, list[Edit], bool]] = [
                 "        self.phase.request_kill();",
             ),
             (
-                CHILD,
+                CHILD_PROCESS,
                 """        if !self.reaped {
             let _ = kill_group(self.group);
         }
@@ -1022,7 +1024,7 @@ C2_CASES: list[tuple[str, list[Edit], bool]] = [
         "the handle's own Drop signals the group when no task can run",
         [
             (
-                CHILD,
+                CHILD_PROCESS,
                 """        self.phase.request_kill();
         if !self.phase.get().is_exited() {
             let _ = kill_group(self.pid);
@@ -1041,7 +1043,7 @@ C2_CASES: list[tuple[str, list[Edit], bool]] = [
         "the reap guard signals the group when its task is dropped unrun",
         [
             (
-                CHILD,
+                CHILD_PROCESS,
                 """        if !self.reaped {
             let _ = kill_group(self.group);
         }
@@ -1069,10 +1071,10 @@ C2_CASES: list[tuple[str, list[Edit], bool]] = [
         "a stderr flood is counted",
         [
             (
-                CHILD,
-                """                counters
-                    .stderr_bytes
-                    .fetch_add(read as u64, Ordering::Relaxed);
+                CHILD_STDIO,
+                """                        counters
+                            .stderr_bytes
+                            .fetch_add(read as u64, Ordering::Relaxed);
 """,
                 "",
             )
@@ -1083,11 +1085,14 @@ C2_CASES: list[tuple[str, list[Edit], bool]] = [
         "the stderr sink reports passing its cap",
         [
             (
-                CHILD,
-                """                if total > cap && !reported {
-                    reported = true;
-                    counters.stderr_over_cap.fetch_add(1, Ordering::Relaxed);
-                }
+                CHILD_STDIO,
+                """                        if let Some(cap) = cap
+                            && total > cap
+                            && !reported
+                        {
+                            reported = true;
+                            counters.stderr_over_cap.fetch_add(1, Ordering::Relaxed);
+                        }
 """,
                 "",
             )
@@ -2706,7 +2711,7 @@ C7_CASES: list[tuple[str, list[Edit], bool]] = [
         "every ACP stdio child is watched by a parent-death sentinel",
         [
             (
-                CHILD,
+                CHILD_PROCESS,
                 "    let deadman = group.and_then(tunnel_deadman::Deadman::arm);",
                 "    let deadman: Option<tunnel_deadman::Deadman> = None;",
             )
@@ -2738,7 +2743,7 @@ C7_CASES: list[tuple[str, list[Edit], bool]] = [
         "an orderly ACP shutdown stands the sentinel down rather than letting it fire",
         [
             (
-                CHILD,
+                CHILD_PROCESS,
                 "            if tokio::task::spawn_blocking(move || deadman.stand_down())\n                .await\n                .unwrap_or(false)\n            {\n                supervisor_counters\n                    .deadman_stood_down\n                    .fetch_add(1, Ordering::Relaxed);\n            }",
                 "            drop(deadman);",
             )

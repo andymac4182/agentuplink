@@ -19,6 +19,7 @@ members = [
     "crates/tunnel-authority-core",
     "crates/tunnel-caller",
     "crates/tunnel-catalog",
+    "crates/tunnel-child-process",
     "crates/tunnel-cluster",
     "crates/tunnel-connect",
     "crates/tunnel-connector",

@@ -149,7 +149,7 @@ REGISTRIES = DEVICE / "src" / "registries.rs"
 EXPORT = REPO / "crates" / "tunnel-cua-export"
 DEADMAN = REPO / "crates" / "tunnel-deadman"
 SUPERVISION = CRATE / "src" / "supervision.rs"
-EXPORT_CHILD = EXPORT / "src" / "child.rs"
+CHILD_PROCESS = REPO / "crates" / "tunnel-child-process" / "src" / "process.rs"
 EXPORT_HEALTH = EXPORT / "src" / "health.rs"
 EXPORT_SUPERVISOR = EXPORT / "src" / "supervisor.rs"
 DEADMAN_LIB = DEADMAN / "src" / "lib.rs"
@@ -1214,8 +1214,8 @@ CASES_C4: list[tuple[str, list[Edit], bool]] = [
         "every supervised CUA backend is watched by a parent-death sentinel",
         [
             (
-                EXPORT_CHILD,
-                "    let deadman = tunnel_deadman::Deadman::arm(pid);",
+                CHILD_PROCESS,
+                "    let deadman = group.and_then(tunnel_deadman::Deadman::arm);",
                 "    let deadman: Option<tunnel_deadman::Deadman> = None;",
             )
         ],
@@ -1239,8 +1239,8 @@ CASES_C4: list[tuple[str, list[Edit], bool]] = [
         "the supervisor signals the backend's whole process group, not only its leader",
         [
             (
-                EXPORT_CHILD,
-                """        if kill_group(pid) {
+                CHILD_PROCESS,
+                """        if kill_group(group) {
             supervisor_counters
                 .group_kills
                 .fetch_add(1, Ordering::Relaxed);
@@ -1254,7 +1254,7 @@ CASES_C4: list[tuple[str, list[Edit], bool]] = [
         # The backend must lead a group of its own. Without this it shares the
         # device's group, and the group kill above would signal the device.
         "a supervised backend is started as the leader of its own process group",
-        [(EXPORT_CHILD, "    command.process_group(0);", "")],
+        [(CHILD_PROCESS, "    command.process_group(0);", "")],
         False,
     ),
     # ----------------------------------------------- the restart invalidation
