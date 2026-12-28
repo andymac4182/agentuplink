@@ -700,6 +700,7 @@ async fn session_with_place(
         // `msize` bounds the complete 9P message; the WebSocket frame bound is
         // the same number plus nothing, because one binary message is exactly
         // one 9P message.
+        .read_buffer_size(16 * 1024)
         .max_message_size(MAX_MESSAGE_BYTES as usize)
         .max_frame_size(MAX_MESSAGE_BYTES as usize)
         .write_buffer_size(0)

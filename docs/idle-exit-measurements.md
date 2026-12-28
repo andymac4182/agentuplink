@@ -123,7 +123,8 @@ Keep the forwarding client separate from these relay comparisons.
   [TCP and UDP fixtures](../crates/tunnel-relay/tests/public/connect.rs).
   Compare newly opened, used and re-idled connections. The caller uses
   registry tungstenite 0.30.0. The [relay's 0.29.0 patch](../vendor/tungstenite/UPSTREAM_PATCH.md)
-  stays unchanged.
+  now also frees an empty write buffer and keeps handshake leftover without
+  spare read capacity.
 
 ## macOS small-sample baseline
 
@@ -156,3 +157,35 @@ workspace pins `rustls` 0.23.49. Current `tokio-rustls` 0.26.6,
 `quinn` 0.11.12, `hyper-rustls` 0.27.11, `rustls-platform-verifier` 0.7.1,
 `tokio-tungstenite` 0.29/0.30 and `async-tungstenite` 0.35 all require
 `rustls` 0.23. A clean upgrade is not available today.
+
+## macOS WebSocket per-socket sample
+
+On 2026-12-28, the same macOS 27.0 arm64 host, Rust 1.100.1, measured
+release `tunnel-relay` builds from this revision with the device-only
+`private-catalog` fixture. Each count used a fresh relay, 30 seconds to
+settle and 30 one-second `ps` RSS samples. The host was not quiet: swap
+was about 9.2 GiB used of 10 GiB, so a first pass compressed some idle
+RSS. The table below is the second pass, whose 30 samples stayed within
+80 KiB of each other on the default and quiet-TLS relays. `footprint`
+dirty totals moved with the same slopes. No 20,000-exit run was made.
+
+Tungstenite idle-buffer release is already the default on this tree, so
+that row matches the default relay. Quiet TLS stayed opt-in.
+`alloc-mimalloc` and `alloc-jemalloc` are opt-in relay features.
+
+| Variant | Empty relay RSS | RSS at 16 exits | RSS at 48 exits | Bytes per additional exit | Projected RSS at 20,000 exits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Default | 20,447,232 | 26,165,248 | 27,918,336 | 54,784 (53.5 KiB) | 1,116,127,232 (1,064.42 MiB) |
+| Quiet TLS on | 20,676,608 | 26,017,792 | 27,885,568 | 58,368 (57.0 KiB) | 1,188,036,608 (1,133.00 MiB) |
+| Tungstenite idle-buffer shrink | 20,447,232 | 26,165,248 | 27,918,336 | 54,784 (53.5 KiB) | 1,116,127,232 (1,064.42 MiB) |
+| mimalloc | 22,429,696 | 28,508,160 | 32,980,992 | 139,776 (136.5 KiB) | 2,817,949,696 (2,687.41 MiB) |
+| jemalloc | 23,871,488 | 30,670,848 | 34,766,848 | 128,000 (125.0 KiB) | 2,583,871,488 (2,464.17 MiB) |
+| Best combination | 20,447,232 | 26,165,248 | 27,918,336 | 54,784 (53.5 KiB) | 1,116,127,232 (1,064.42 MiB) |
+
+The best combination on this sample is the default path: system
+allocator, quiet TLS off, and the vendored tungstenite idle-buffer
+release. Quiet TLS did not reduce the 16-to-48 slope. Both allocators
+raised empty RSS and the per-exit slope on this small macOS process.
+Keep the system allocator and `device_quiet_tls = false` as defaults.
+The 1,064 MiB projection remains above the 500–900 MiB band. This is a
+macOS small-sample projection, not a Linux 20,000-exit measurement.
