@@ -2094,6 +2094,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh-redis"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "mesh-test-support"
 version = "0.1.0"
 dependencies = [

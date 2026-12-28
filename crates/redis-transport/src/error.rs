@@ -155,6 +155,8 @@ pub struct Error {
     kind: Kind,
     stage: Stage,
     sent: Sent,
+    /// Fully read replies of a pipeline whose later answers never came.
+    completed: u16,
 }
 
 /// What an error of the stream says, TLS's own errors by their kind.
@@ -175,7 +177,12 @@ pub(crate) fn broken(error: &std::io::Error) -> Kind {
 
 impl Error {
     pub(crate) fn new(kind: Kind, stage: Stage, sent: Sent) -> Self {
-        Self { kind, stage, sent }
+        Self {
+            kind,
+            stage,
+            sent,
+            completed: 0,
+        }
     }
 
     pub(crate) fn unsent(kind: Kind, stage: Stage) -> Self {
@@ -192,6 +199,13 @@ impl Error {
 
     pub(crate) fn at(self, stage: Stage) -> Self {
         Self { stage, ..self }
+    }
+
+    pub(crate) fn with_completed(self, completed: usize) -> Self {
+        Self {
+            completed: u16::try_from(completed).unwrap_or(u16::MAX),
+            ..self
+        }
     }
 
     /// For a caller's check of a new connection that says no.
@@ -213,6 +227,13 @@ impl Error {
     #[must_use]
     pub fn sent(&self) -> Sent {
         self.sent
+    }
+
+    /// How many replies of this request were read whole before it failed.
+    /// Later commands of the same pipeline may still have run.
+    #[must_use]
+    pub fn completed(&self) -> usize {
+        usize::from(self.completed)
     }
 
     #[must_use]

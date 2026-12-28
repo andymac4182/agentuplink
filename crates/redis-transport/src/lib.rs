@@ -12,6 +12,7 @@ mod error;
 mod inbox;
 mod lease;
 mod line;
+mod owner;
 mod recycle;
 mod reply;
 mod request;
@@ -25,6 +26,7 @@ mod atomics {
 pub use connect::{ConnectConfig, Dial, Endpoint, Factory, Fresh, Login, Stream, Verified, Verify};
 pub use error::{Error, ErrorLine, Kind, Sent, ServerError, Stage, TlsFailure, Violation};
 pub use lease::{LeaseConfig, Leased, Leases};
+pub use owner::{Owner, OwnerConfig, OwnerStats, RetryPolicy};
 pub use reply::{ReplyLimits, Value, Values};
 pub use request::{Place, Reply, Request};
 pub use shared::{Script, Shared, SharedConfig};

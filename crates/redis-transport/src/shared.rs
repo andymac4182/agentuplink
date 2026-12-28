@@ -1207,8 +1207,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             earliest = Some(earliest.map_or(deadline, |earliest| earliest.min(deadline)));
         };
         for owed in &mut self.owed {
-            if let Some(parcel) = owed.parcel.take_if(|parcel| parcel.deadline <= now) {
-                parcel.go_back(Err(Error::unanswered(Kind::TimedOut)));
+            if owed
+                .parcel
+                .as_ref()
+                .is_some_and(|parcel| parcel.deadline <= now)
+            {
+                if let Some(parcel) = owed.parcel.take() {
+                    let completed = parcel.commands.saturating_sub(owed.left);
+                    parcel.go_back(Err(
+                        Error::unanswered(Kind::TimedOut).with_completed(completed)
+                    ));
+                }
             } else if let Some(parcel) = &owed.parcel {
                 later(parcel.deadline);
             }
@@ -1258,7 +1267,8 @@ impl<S> Driver<S> {
         let why = ended.clone().err().unwrap_or(Kind::Closed);
         for owed in self.owed.drain(..) {
             if let Some(parcel) = owed.parcel {
-                parcel.go_back(Err(Error::unanswered(why.clone())));
+                let completed = parcel.commands.saturating_sub(owed.left);
+                parcel.go_back(Err(Error::unanswered(why.clone()).with_completed(completed)));
             }
         }
         // Admission may already say Closed because a drain started. Work
@@ -1431,7 +1441,8 @@ mod tests {
             } else {
                 assert!(shared.protocol_failed());
                 for error in [first.unwrap_err(), next.unwrap_err()] {
-                    assert_eq!(error, Error::unanswered(Kind::Protocol(Violation::Limit)));
+                    assert_eq!(error.kind(), &Kind::Protocol(Violation::Limit));
+                    assert_eq!(error.sent(), Sent::Unknown);
                 }
             }
         }
