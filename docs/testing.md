@@ -145,9 +145,12 @@ and both manifests outside the target directory.
 )
 ```
 
-Inspect both `results.json` files and the corresponding samples, and investigate
-any regressions before accepting the comparison. After all checks, trials and
-follow-up work finish, set `OUT` to the printed run directory and use
+For each successful rate, inspect `results.json` and the samples. A failed
+trial stops the runner and can leave only logs, samples and `builds.json`.
+Keep those failures in the evidence and investigate regressions before
+accepting a comparison. See the [2026-12-28 paired runs](evidence/mpath-09-forwarding.md)
+for an example with a rejected rate. After all checks, trials and follow-up
+work finish, set `OUT` to the printed run directory and use
 `cargo clean --locked --target-dir "${OUT:?}/target"` in the same worktree.
 If a run fails, preserve its logs and diagnose the failure before rerunning.
 
