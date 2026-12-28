@@ -191,22 +191,25 @@ function refreshTiming(request, attempt, completedAt = attempt.answered) {
   if (startTime > 0) attempt.sent = startTime;
   // A later callback can supply responseEnd alone. Only correct a body
   // already read, never turn a pending response into a completed one.
-  if (completedAt !== undefined) attempt.answered = responseTime(timing, completedAt);
+  const end = responseTime(timing, completedAt);
+  if (completedAt !== undefined) attempt.answered = end;
   if (Number.isFinite(attempt.headersAt)) {
-    if (startTime > 0 && responseStart >= 0) attempt.headersAt = Math.min(attempt.headersAt, startTime + responseStart);
-    if (Number.isFinite(attempt.answered)) attempt.headersAt = Math.min(attempt.headersAt, attempt.answered);
+    if (startTime > 0 && Number.isFinite(responseStart) && responseStart >= 0) {
+      attempt.headersAt = Math.min(attempt.headersAt, startTime + responseStart);
+    }
+    if (Number.isFinite(end)) attempt.headersAt = Math.min(attempt.headersAt, end);
   }
 }
 
 // responseEnd is relative to startTime. If Chromium can't supply it, use
 // the time we finished reading the body. Headers alone are insufficient.
 function responseTime({ startTime, responseEnd }, observed) {
-  return startTime > 0 && responseEnd >= 0 ? startTime + responseEnd : observed;
+  return startTime > 0 && Number.isFinite(responseEnd) && responseEnd >= 0 ? startTime + responseEnd : observed;
 }
 
 async function readAttempt(request, relay, attempt, clock, headers) {
   const response = await request.response();
-  headers(request, attempt, response);
+  headers(request, attempt, Boolean(response));
   if (!response) {
     attempt.answered = clock();
     attempt.result = { status: 0, code: "no_response" };
@@ -397,13 +400,13 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
   // The page response event can precede request.response() by an arbitrary
   // interval. Stop the hold and freeze the proof on the first notification,
   // before any await or body decoding. Later notifications cannot upgrade it.
-  function headers(request, attempt, response) {
+  function headers(request, attempt, hasResponse = true) {
     if (stopped) return;
     const first = attempt.headersAt === undefined;
-    if (first) attempt.headersAt = response ? clock() : null;
+    if (first) attempt.headersAt = hasResponse ? clock() : null;
     refreshTiming(request, attempt);
     if (!first) return;
-    if (response && attempt.trace?.routed) {
+    if (hasResponse && attempt.trace?.routed) {
       const proof = counters(attempt.trace);
       attempt.atReply = Boolean(proof.matched && proof.valid && proof.ordered && !proof.partial && !proof.unreadable);
     }
@@ -555,6 +558,12 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     return Boolean(inFlight);
   }
 
+  // Completion can be the only notification with a usable responseEnd.
+  function onRequestFinished(request) {
+    const attempt = connects.get(request);
+    if (attempt) headers(request, attempt);
+  }
+
   function onResponse(response) {
     const url = new URL(response.url());
     if (url.origin !== relay.origin) return;
@@ -562,7 +571,7 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     const target = environmentRequest(request, relay, url);
     if (target?.operation === "connect") {
       const attempt = register(request, target);
-      if (attempt) headers(request, attempt, response);
+      if (attempt) headers(request, attempt);
       return;
     }
     if (!response.ok()) return;
@@ -679,6 +688,7 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
   if (counters) await page.route(connectPath, tagConnect);
   page.on("request", onRequest);
   page.on("response", onResponse);
+  page.on("requestfinished", onRequestFinished);
   page.on("websocket", onSocket);
   return {
     async firstAnswer() {
@@ -714,6 +724,7 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       } finally {
         page.off("request", onRequest);
         page.off("response", onResponse);
+        page.off("requestfinished", onRequestFinished);
         page.off("websocket", onSocket);
         for (const off of detach) off();
         await finishMetadata();

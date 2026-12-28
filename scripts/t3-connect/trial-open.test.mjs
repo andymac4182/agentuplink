@@ -250,7 +250,7 @@ async function fixture({
       } });
     };
     return {
-      tag, timing,
+      tag, timing, finish: () => page.emit("requestfinished", request),
       publish: () => page.emit("request", request),
       headers(when, status = 200) {
         time = when;
@@ -343,22 +343,26 @@ test("an error and Connected first sampled together have no known order", bounde
   assert.deepEqual([report.flashed, report.firstUi, report.symptomObserved], [true, "uncertain", false]);
 });
 
-test("a late responseEnd alone can disprove a held 502 after release", bounded, async () => {
-  const trial = await fixture({ hold: "negative" });
-  trial.select();
-  const post = trial.post(140, answer(502, down), running.environmentId, 140, -1, -1);
-  trial.block(148);
-  trial.at(150);
-  const first = await trial.first();
-  trial.at(160);
-  assert.equal(await trial.release(), true);
-  post.timing.responseEnd = 4;
-  post.headers(165, 502);
-  const report = await trial.stop();
-  assert.equal(first.responseMs, 50);
-  assert.deepEqual([report.headersMs, report.responseMs, report.postDurationMs], [44, 44, 4]);
-  assert.deepEqual([report.connector.blockedMs, report.connector.ordered], [48, false]);
-});
+for (const via of ["response", "requestfinished"]) {
+  test("a late responseEnd alone via " + via + " can disprove a held 502", bounded, async () => {
+    const trial = await fixture({ hold: "negative" });
+    trial.select();
+    const post = trial.post(140, answer(502, down), running.environmentId, 140, -1, -1);
+    trial.block(148);
+    trial.at(150);
+    const first = await trial.first();
+    trial.at(160);
+    assert.equal(await trial.release(), true);
+    post.timing.responseEnd = 4;
+    trial.at(165);
+    if (via === "response") post.headers(165, 502);
+    else post.finish();
+    const report = await trial.stop();
+    assert.equal(first.responseMs, 50);
+    assert.deepEqual([report.headersMs, report.responseMs, report.postDurationMs], [44, 44, 4]);
+    assert.deepEqual([report.connector.blockedMs, report.connector.ordered], [48, false]);
+  });
+}
 
 test("only the started machine's link, connect reply and actual device socket count", bounded, async () => {
   const trial = await fixture();

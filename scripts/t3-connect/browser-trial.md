@@ -167,10 +167,11 @@ Only `--wait-for-ready` adds a fresh W3C `traceparent` per connect POST.
 The [trace reader](trial-trace.mjs) matches the selected request's
 `trace_id` and requires one relay-generated `open_id` throughout. Any health
 waits must precede exactly one prepared mint and one verified reply, in
-order. `machine.atReply` freezes that evidence at the first page response
-event or response promise, whichever arrives first. Later log entries
-cannot supply missing proof. The final trace must still agree. The observer
-counts each Playwright Request once, starting at its first callback.
+order. `machine.atReply` freezes that evidence at the first response
+notification for that request, including a completion event if it arrives
+first. Later log entries cannot supply missing proof. The final trace must
+still agree. The observer counts each Playwright Request once, starting at
+its first callback.
 `routedRequests` counts routed POSTs. In readiness runs every route must
 pair with its own page request. A nonzero `unmatchedRequests` invalidates
 release and the final verdict, including during route cleanup.
@@ -188,11 +189,13 @@ to `/api/auth/websocket-ticket`, each returning 200. The sole socket to
 that device must use `/ws`, follow the completed ticket response, receive
 a server frame and stay open through the final UI read. The observer
 records frame arrival without inspecting content. Connecting must be
-visible on the selected row. The observer checks the error message's
-visibility on text and attribute changes and again at final capture.
-Hidden or removed text alone cannot establish a visible error. A recorded
-transition in the DOM does not prove a frame reached the screen. Connected
-must follow the first socket frame and remain visible on the original controls.
+visible on the selected row. The observer samples text and visibility
+together on each batch of DOM changes and at final capture. If an error
+appears only in replaced or removed text, `errorVisibilityUncertain` records
+that gap. The trial cannot establish a visible symptom or a clean Open from
+that history. Even a visible DOM sample cannot prove a frame reached the
+screen. Connected must follow the first socket frame and remain visible on
+the original controls.
 
 Times are milliseconds from Start. Compare `postDurationMs` with
 `socketToFrameMs` to separate credential acquisition from socket startup.
@@ -201,11 +204,14 @@ or earlier browser timing. At completion the observer refreshes each
 connect, status and device request's timing. This can reveal an intervening
 request or move the header bound earlier without changing the frozen mint
 evidence. `responseMs` uses browser response end or, for a connect without
-that timing, the end of the JSON read.
+that timing, the end of the JSON read. A later `responseEnd` for that POST
+can correct `responseMs` and tighten `headersMs` even without a
+`responseStart`. The final report checks the hold again with those times.
+
 `connectingMs`, `flashedMs` and `connectedMs` mark each first observed DOM
-transition. `firstUi` preserves the order of changes to a single label
-even when the page delivers them together. A premature
-Connected remains a failure even if a later locator check at `observedMs`
+transition. `firstUi` records the first visible result. If the endpoint error
+and Connected first appear in the same sample, their order is `uncertain`.
+A premature Connected remains a failure even if a later check at `observedMs`
 would have succeeded. Observation waits up to 25 seconds for the first
 result in request order and up to 30 seconds for Connected. The observer
 keeps listening through route cleanup. At shutdown it gives already
