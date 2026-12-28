@@ -243,6 +243,7 @@ impl AsyncWrite for Bytes {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.socket.flushed()?;
         if !self.ends_inside {
             self.socket.close();
         }
@@ -464,5 +465,40 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_websocket_reply_needs_its_writer_until_shutdown() {
+        for lost in [false, true] {
+            let (_inbound, inbound) = mpsc::channel(INBOUND);
+            let (tx, outbound) = mpsc::channel(1);
+            let client = Bytes {
+                socket: Socket {
+                    inbound,
+                    outbound: PollSender::new(tx),
+                    _lifetime: oneshot::channel().0,
+                },
+                unread: Buffer::new(),
+                ends_inside: false,
+            };
+            let (mut device, mut service) = tokio::io::duplex(1);
+            service.write_all(b"x").await.unwrap();
+            let mut transfer =
+                std::pin::pin!(crate::carry(client, &mut device, std::future::pending()));
+            assert!(transfer.as_mut().now_or_never().is_none());
+            assert_eq!(outbound.len(), 1);
+            // The writer can fail with an accepted reply still in its
+            // queue. The next step sees the device's end of stream.
+            let writer = (!lost).then_some(outbound);
+            service.shutdown().await.unwrap();
+            assert_eq!(transfer.await.done, !lost);
+            if let Some(mut writer) = writer {
+                assert_eq!(writer.try_recv().unwrap(), &b"x"[..]);
+                assert_eq!(
+                    writer.try_recv(),
+                    Err(mpsc::error::TryRecvError::Disconnected)
+                );
+            }
+        }
     }
 }
