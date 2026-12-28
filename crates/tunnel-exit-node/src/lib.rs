@@ -2325,6 +2325,10 @@ use auth_lifecycle::{AuthEvent, AuthLifecycle, IllegalAuthTransition};
 #[derive(Debug)]
 enum BufferedInput {
     Data(Vec<u8>),
+    // A confirmed echo can start directly from an accepted input slot
+    // when all FIFO slots belong to credit-stalled siblings. Never parse
+    // the remaining bytes or apply the canary a second time.
+    EchoSuffix(Box<m2_runtime::DeferredOutput>),
     Fin,
 }
 

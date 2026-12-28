@@ -1531,7 +1531,7 @@ impl PendingOutput {
 /// head can be sequenced. The rest is stored in reverse chunk order so
 /// that advancing the head transfers ownership without moving a suffix.
 #[derive(Debug)]
-struct DeferredOutput {
+pub(super) struct DeferredOutput {
     head: PendingOutput,
     remaining: Vec<Vec<u8>>,
 }
@@ -1545,6 +1545,10 @@ impl std::ops::Deref for DeferredOutput {
 }
 
 impl DeferredOutput {
+    fn bytes(&self) -> usize {
+        self.payload.len() + self.remaining.iter().map(Vec::len).sum::<usize>()
+    }
+
     /// Called only once the prefix has been sequenced. A single-byte
     /// credit grant must not turn a large record into one Vec per byte.
     fn advance(&mut self, prefix: usize) -> bool {
@@ -3991,6 +3995,21 @@ impl M2Actor {
     fn fresh_bulk_reserve(&self) -> usize {
         self.bulk_headroom()
             .saturating_add(self.missing_peer_replay_bytes())
+    }
+
+    /// After a loss, the owner may already have sent DATA that we have
+    /// never seen. Until both snapshots have been reconciled, keep a
+    /// confirmed echo in its original input slot. Unlike a parked adapter
+    /// write, expanding it would be irreversible once it joined the FIFO.
+    fn echo_growth_reserve(&self) -> usize {
+        if self.recovery.as_ref().map_or_else(
+            || is_recovery_placeholder(&self.active.key),
+            |recovery| recovery.replay.is_none(),
+        ) {
+            self.config.limits.max_queue_bytes
+        } else {
+            self.fresh_bulk_reserve()
+        }
     }
 
     /// An encoded replay copy can use the writer reserve. Beyond it,
@@ -7430,7 +7449,7 @@ impl M2Actor {
         }
         // Only the initial confirmation needs the anchor's reply correlation.
         self.release_http_open_reserved_stream(stream_id);
-        self.dispatch_buffered_inputs(stream_id).await?;
+        self.dispatch_buffered_inputs(stream_id, false).await?;
         if refresh_before_poll && self.pending_authorization_refresh.is_none() {
             // The original challenge may release held input exactly once.
             // Recheck both clocks after that work, before issuing a new nonce.
@@ -7463,22 +7482,34 @@ impl M2Actor {
     /// Transfer just the current input. A full FIFO or a canary that
     /// cannot yet fit leaves both input and reassembly charged in place.
     /// A FIN can still use its reserved slot after all preceding DATA.
-    async fn dispatch_buffered_inputs(&mut self, stream_id: u64) -> Result<(), ClientError> {
+    async fn dispatch_buffered_inputs(
+        &mut self,
+        stream_id: u64,
+        direct: bool,
+    ) -> Result<(), ClientError> {
         while let Some(stream) = self.streams.get(&stream_id)
             && stream.auth.confirmed()
             && let Some(item) = stream.pending.front()
         {
+            if !direct
+                && stream.is_echo()
+                && !matches!(item, BufferedInput::Fin)
+                && self.pending_outputs.len() >= self.config.limits.max_queue_frames.max(1)
+            {
+                break;
+            }
             let mut take = None;
             if stream.is_echo()
                 && let BufferedInput::Data(payload) = item
             {
-                if self.pending_outputs.len() >= self.config.limits.max_queue_frames.max(1) {
-                    break;
-                }
                 let progress_limit =
                     critical_reserved_bytes(self.config.limits.max_queue_bytes) / 2;
                 let (growth, prefix) = stream.echo_growth(payload, progress_limit);
-                if growth > 0 && self.ensure_bulk_retained_capacity(growth).is_err() {
+                if growth > 0
+                    && self
+                        .ensure_retained_capacity_leaving(growth, self.echo_growth_reserve())
+                        .is_err()
+                {
                     if self.can_start_echo_progress()
                         && self.data_budget.current() == 0
                         && stream.echo_data_room() > 0
@@ -7509,6 +7540,18 @@ impl M2Actor {
                     stream.pending_bytes -= payload.len();
                     self.dispatch_payload(stream_id, payload).await?;
                 }
+                BufferedInput::EchoSuffix(output) => {
+                    if direct {
+                        self.send_buffered_echo_prefix(output)?;
+                        break;
+                    }
+                    // An ordinary FIFO slot opened before the next prefix.
+                    // Transfer the already prepared tail, retaining its order.
+                    let bytes = output.bytes();
+                    stream.pending_bytes -= bytes;
+                    self.pending_output_bytes += bytes;
+                    self.pending_outputs.0.push_back(*output);
+                }
                 BufferedInput::Fin => self.dispatch_fin(stream_id).await?,
             }
         }
@@ -7528,7 +7571,7 @@ impl M2Actor {
         self.config
             .limits
             .max_queue_bytes
-            .checked_sub(self.fresh_bulk_reserve())
+            .checked_sub(self.echo_growth_reserve())
             .and_then(|bulk| bulk.checked_sub(self.retained_without_writer()))
             .and_then(|room| room.checked_sub(growth))
             .map_or_else(
@@ -7558,7 +7601,8 @@ impl M2Actor {
         let limit = self.config.limits.max_queue_frames.max(1);
         let slot_opened = released_slot && self.pending_outputs.len() + 1 == limit;
         let growth_ready = self.pending_echo_growth.is_some_and(|growth| {
-            self.ensure_bulk_retained_capacity(growth).is_ok()
+            self.ensure_retained_capacity_leaving(growth, self.echo_growth_reserve())
+                .is_ok()
                 || (self.data_budget.current() == 0 && self.can_start_echo_progress())
         });
         if self.pending_outputs.len() >= limit || (!slot_opened && !growth_ready) {
@@ -7577,7 +7621,7 @@ impl M2Actor {
             .map(|(&id, _)| id)
             .collect::<Vec<_>>();
         for id in ready {
-            self.dispatch_buffered_inputs(id).await?;
+            self.dispatch_buffered_inputs(id, false).await?;
             if self.pending_outputs.len() >= limit {
                 break;
             }
@@ -9363,7 +9407,7 @@ impl M2Actor {
                         }
                     }
                     if try_now {
-                        self.dispatch_buffered_inputs(stream_id).await?;
+                        self.dispatch_buffered_inputs(stream_id, false).await?;
                     }
                     continue;
                 }
@@ -9426,7 +9470,7 @@ impl M2Actor {
             stream.peer_reset_discarded_record |= stream
                 .pending
                 .iter()
-                .any(|input| matches!(input, BufferedInput::Data(_)));
+                .any(|input| !matches!(input, BufferedInput::Fin));
             stream.pending.clear();
             stream.pending_bytes = 0;
         }
@@ -10198,12 +10242,31 @@ impl M2Actor {
             .max_queue_frames
             .max(1)
             .saturating_sub(self.pending_outputs.len());
+        if slots == 0 {
+            // Only the direct path dispatches with no FIFO slot. Reuse
+            // the accepted input slot for the prepared batch. Its first
+            // prefix leaves in this turn, with the rest charged in place.
+            let stream = self.streams.get_mut(&stream_id).expect("confirmed echo");
+            stream.pending_bytes += bytes;
+            stream
+                .pending
+                .push_front(BufferedInput::EchoSuffix(Box::new(DeferredOutput {
+                    head: PendingOutput {
+                        stream_id,
+                        kind: FrameKind::Data,
+                        payload: responses.as_ref().concat(),
+                        reset_reason: None,
+                    },
+                    remaining: Vec::new(),
+                })));
+            return Ok(());
+        }
         let chunks = responses
             .as_ref()
             .iter()
             .map(|r| r.len().div_ceil(MAX_PAYLOAD_LEN))
             .sum::<usize>();
-        if chunks > slots && slots > 0 {
+        if chunks > slots {
             // One input may complete many length-prefixed records. Under
             // frame pressure keep its bounded response batch in one slot.
             // The FIFO splits it before sequencing, never on replay.
@@ -10929,7 +10992,7 @@ impl M2Actor {
             // snapshot work that deferred while control RESUME was ahead of
             // this data socket, then flush the snapshot replies it was
             // waiting to back with a real carrier.
-            self.maybe_prepare_recovery_plans(true)?;
+            self.maybe_prepare_recovery_plans(true).await?;
         } else {
             self.apply_pending_quiesce()?;
         }
@@ -11795,7 +11858,7 @@ impl M2Actor {
                     self.resend_recovery_reply(&ControlMessage::Resume(resume))?;
                     return Ok(());
                 }
-                self.maybe_prepare_recovery_plans(true)?;
+                self.maybe_prepare_recovery_plans(true).await?;
             }
             ResumeStage::Ready => {
                 let duplicate = {
@@ -11850,7 +11913,10 @@ impl M2Actor {
         ))
     }
 
-    fn maybe_prepare_recovery_plans(&mut self, queue_replay: bool) -> Result<(), ClientError> {
+    async fn maybe_prepare_recovery_plans(
+        &mut self,
+        queue_replay: bool,
+    ) -> Result<(), ClientError> {
         let Some(recovery) = self.recovery.as_ref() else {
             return Ok(());
         };
@@ -11912,6 +11978,10 @@ impl M2Actor {
         recovery.local_plans = plans;
         if let Some(cursor) = cursor {
             recovery.replay = Some(cursor);
+            // Reserve the validated missing DATA only after applying the
+            // peer's cumulative ACKs. A write parked before the snapshot
+            // must not displace it, or be interrupted if it still fits.
+            self.make_room_for_peer_replay().await?;
             self.drive_recovery_replay()?;
         }
         Ok(())
@@ -12182,7 +12252,7 @@ impl M2Actor {
             // once against the fresh READY pair after replay and ACK progress;
             // feeding the stale initial pair back into StreamState would look
             // like an ACK regression.
-            self.maybe_prepare_recovery_plans(false)?;
+            self.maybe_prepare_recovery_plans(false).await?;
             if let Some(recovery) = self.recovery.as_mut() {
                 recovery
                     .progress
@@ -12427,6 +12497,111 @@ impl M2Actor {
         None
     }
 
+    /// All FIFO entries are waiting on peer credit. A confirmed sibling
+    /// with its own credit can use the writer directly from its input slot.
+    /// No reserved terminal slot or extra DATA slot is borrowed. Wait for
+    /// the first ACK before advancing another prefix under this pressure.
+    fn full_fifo_echo(&self) -> Option<u64> {
+        if self.pending_outputs.len() < self.config.limits.max_queue_frames.max(1)
+            || self.streams.totals().buffered_inputs == 0
+            || self.streams.totals().replay_bytes != 0
+            || self.active.tx.max_capacity() <= M2_CARRIER_RESERVED_FRAMES
+            || self.active.writer_failure_announced.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let limit = self.config.limits.max_queue_bytes;
+        let can_expand =
+            self.retained_without_writer() <= limit.saturating_sub(critical_reserved_bytes(limit));
+        self.streams.iter().find_map(|(&id, stream)| {
+            let item = stream.pending.front()?;
+            (stream.is_echo()
+                && stream.auth.is_current()
+                && !stream.terminal()
+                && !stream.input.reset()
+                && !has_pending_output_for_stream(&self.pending_outputs, id)
+                && (matches!(item, BufferedInput::Fin) || stream.echo_data_room() > 0)
+                && (can_expand
+                    || !matches!(item, BufferedInput::Data(_))
+                    || stream.canary_len() == 0))
+                .then_some(id)
+        })
+    }
+
+    /// Called only when the active writer has no eligible FIFO entry.
+    /// Require an empty writer for the same progress reserve as a normal
+    /// first prefix. A capacity wake never depends on the stalled stream.
+    async fn progress_full_fifo_echo(&mut self) -> Result<WriterWait, ClientError> {
+        let Some(id) = self.full_fifo_echo() else {
+            return Ok(self.echo_growth_wait());
+        };
+        let slots = M2_CARRIER_RESERVED_FRAMES + 1;
+        if self.data_budget.current() != 0 {
+            return Ok(WriterWait::Bytes(1));
+        }
+        if self.active.tx.capacity() < slots {
+            return Ok(WriterWait::Slots(slots));
+        }
+        self.dispatch_buffered_inputs(id, true).await?;
+        if self.streams.totals().replay_bytes == 0
+            && self.streams.get(&id).is_some_and(|stream| {
+                matches!(stream.pending.front(), Some(BufferedInput::EchoSuffix(_)))
+            })
+        {
+            // The writer refused even with slots available. Do not spin
+            // on an already-writable carrier awaiting a loss or an ACK.
+            return Ok(WriterWait::Idle);
+        }
+        // An incomplete record or a terminal may have made another
+        // sibling eligible without creating any replay to acknowledge.
+        if let Some((index, _)) = self.next_pending_output() {
+            return Ok(self
+                .pending_writer_slots(index)
+                .map_or(WriterWait::Idle, WriterWait::Slots));
+        }
+        Ok(if self.full_fifo_echo().is_some() {
+            WriterWait::Slots(slots)
+        } else {
+            self.echo_growth_wait()
+        })
+    }
+
+    /// Transfer just the sequenced bytes to replay. A refused reservation
+    /// leaves the original input slot and its entire charge intact.
+    fn send_buffered_echo_prefix(
+        &mut self,
+        mut output: Box<DeferredOutput>,
+    ) -> Result<(), ClientError> {
+        let id = output.stream_id;
+        let prefix =
+            self.deferred_data_prefix(output.payload.len().min(self.streams[&id].echo_data_room()));
+        debug_assert!(prefix > 0);
+        self.streams
+            .get_mut(&id)
+            .expect("confirmed echo")
+            .pending_bytes -= prefix;
+        match self.emit_output(&mut output.head, Some(prefix)) {
+            Ok(()) => {
+                if !output.advance(prefix) {
+                    return Ok(());
+                }
+            }
+            Err(ClientError::QueueLimit) => {
+                self.streams
+                    .get_mut(&id)
+                    .expect("confirmed echo")
+                    .pending_bytes += prefix;
+            }
+            Err(error) => return Err(error),
+        }
+        self.streams
+            .get_mut(&id)
+            .expect("confirmed echo")
+            .pending
+            .push_front(BufferedInput::EchoSuffix(output));
+        Ok(())
+    }
+
     /// Number of writer slots needed to make progress without spending the
     /// feedback reserve on DATA. Never request an impossible reservation.
     fn pending_writer_slots(&self, index: usize) -> Option<usize> {
@@ -12499,7 +12674,7 @@ impl M2Actor {
         let turns = self.pending_outputs.len().min(OUTPUT_PROGRESS_BATCH);
         for _ in 0..turns {
             let Some((index, prefix)) = self.next_pending_output() else {
-                return Ok(self.echo_growth_wait());
+                return self.progress_full_fifo_echo().await;
             };
             let Some(slots) = self.pending_writer_slots(index) else {
                 return Ok(self.echo_growth_wait());
@@ -12532,9 +12707,11 @@ impl M2Actor {
                 return Ok(WriterWait::Slots(1));
             }
         }
+        let Some((index, _)) = self.next_pending_output() else {
+            return self.progress_full_fifo_echo().await;
+        };
         Ok(self
-            .next_pending_output()
-            .and_then(|(index, _)| self.pending_writer_slots(index))
+            .pending_writer_slots(index)
             .map_or_else(|| self.echo_growth_wait(), WriterWait::Slots))
     }
 
@@ -12550,7 +12727,32 @@ impl M2Actor {
             }
             self.retry_buffered_echo_inputs(true).await?;
         }
+        if !self.admission.writes_frozen()
+            && self.recovery.is_none()
+            && !self.active.tx.is_closed()
+            && self.next_pending_output().is_none()
+        {
+            self.progress_full_fifo_echo().await?;
+        }
         Ok(())
+    }
+
+    /// At the minimum queue size a fully charged input FIFO can leave
+    /// exactly 64 KiB free. Shorten only the first sequencing of a DATA
+    /// prefix. A retransmission always uses its original frame boundary.
+    fn deferred_data_prefix(&self, prefix: usize) -> usize {
+        if self.data_budget.current() == 0 && self.streams.totals().replay_bytes == 0 {
+            let room = self
+                .config
+                .limits
+                .max_queue_bytes
+                .saturating_sub(self.aggregate_retained_bytes())
+                .saturating_sub(tunnel_protocol::HEADER_LEN + M2_FEEDBACK_BYTES);
+            if room > 0 {
+                return prefix.min(room);
+            }
+        }
+        prefix
     }
 
     /// Remove the pending charge before checking the frame's replay and
@@ -12565,23 +12767,9 @@ impl M2Actor {
             .0
             .remove(index)
             .expect("selected pending output");
-        // At the minimum queue size a fully charged input FIFO can
-        // leave exactly 64 KiB free. Frame a smaller prefix only before
-        // its first sequencing, with no writer or replay bytes to drain.
-        // The suffix stays charged and uses the same FIFO slot.
         let len = output.payload.len();
-        let limit = self.config.limits.max_queue_bytes;
-        let overhead = tunnel_protocol::HEADER_LEN + M2_FEEDBACK_BYTES;
-        if output.kind == FrameKind::Data
-            && self.data_budget.current() == 0
-            && self.streams.totals().replay_bytes == 0
-        {
-            let room = limit
-                .saturating_sub(self.aggregate_retained_bytes())
-                .saturating_sub(overhead);
-            if room > 0 {
-                prefix = prefix.min(room);
-            }
+        if output.kind == FrameKind::Data {
+            prefix = self.deferred_data_prefix(prefix);
         }
         self.pending_output_bytes -= prefix;
         match self.emit_output(&mut output.head, Some(prefix)) {

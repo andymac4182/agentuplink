@@ -177,6 +177,7 @@ fn pending_payloads(actor: &M2Actor) -> Vec<Option<Vec<u8>>> {
         .iter()
         .map(|input| match input {
             BufferedInput::Data(bytes) => Some(bytes.clone()),
+            BufferedInput::EchoSuffix(_) => panic!("expected undispatched input"),
             BufferedInput::Fin => None,
         })
         .collect()
@@ -1135,7 +1136,16 @@ async fn check_canaries(frozen: bool, len: usize, feedback: bool) {
 
 #[tokio::test]
 async fn c240_canary_progress_does_not_need_an_unrelated_window_update() {
+    for slots in [1, 2, 8] {
+        canary_beside_stalled_sibling(slots).await;
+    }
+}
+
+async fn canary_beside_stalled_sibling(slots: usize) {
     let mut fixture = Fixture::new(false);
+    fixture.actor.config.limits.max_queue_frames = slots;
+    fixture.actor.config.limits.max_streams = 2;
+    fixture.actor.config.validate().unwrap();
     let mut stalled = super::output_progress::confirmed_stream(2);
     stalled.sequence = StreamState::with_credits(2, 0, LIMIT as u64).unwrap();
     fixture.actor.streams.insert(2, stalled);
@@ -1170,6 +1180,7 @@ async fn c240_canary_progress_does_not_need_an_unrelated_window_update() {
     let mut received = Vec::new();
     for _ in 0..8 {
         fixture.actor.progress_pending_outputs().await.unwrap();
+        assert!(fixture.actor.pending_outputs.len() <= slots);
         assert!(fixture.actor.aggregate_retained_bytes() <= LIMIT - M2_FEEDBACK_BYTES);
         for frame in super::output_progress::drain_frames(&mut fixture.carrier) {
             assert_eq!((frame.kind, frame.stream_id), (FrameKind::Data, STREAM));
@@ -1180,6 +1191,7 @@ async fn c240_canary_progress_does_not_need_an_unrelated_window_update() {
                 .unwrap();
         }
     }
+    assert_eq!(received.len(), expected.len(), "FIFO slots {slots}");
     assert_eq!(received, expected);
     assert_eq!(fixture.actor.aggregate_retained_bytes(), sibling.len());
     assert_eq!(fixture.actor.pending_outputs.len(), 1);
@@ -1194,6 +1206,120 @@ async fn c240_canary_progress_does_not_need_an_unrelated_window_update() {
     );
     fixture.deliver(&Frame::ack(1, 1, 2, 1)).await.unwrap();
     assert_eq!(fixture.actor.aggregate_retained_bytes(), 0);
+}
+
+/// The input slot owns the transformed tail until it either rejoins
+/// the ordinary FIFO or is cancelled. Neither path may repeat the canary.
+#[tokio::test]
+async fn c240_full_fifo_partial_prefix_rejoins_in_order_or_cancels() {
+    for reset in [false, true] {
+        let mut f = Fixture::new(false);
+        f.actor.config.limits.max_queue_frames = 1;
+        f.actor.config.limits.max_streams = 2;
+        f.actor.config.validate().unwrap();
+        let stream = f.actor.streams.get_mut(&STREAM).unwrap();
+        stream.sequence = StreamState::with_credits(STREAM, 1, LIMIT as u64).unwrap();
+        stream.export.device_canary = Some("!".into());
+        let mut other = super::output_progress::confirmed_stream(2);
+        other.sequence = StreamState::with_credits(2, 0, LIMIT as u64).unwrap();
+        f.actor.streams.insert(2, other);
+        let sibling = record(b"other");
+        f.actor
+            .emit_or_defer(PendingOutput {
+                stream_id: 2,
+                kind: FrameKind::Data,
+                payload: sibling.clone(),
+                reset_reason: None,
+            })
+            .await
+            .unwrap();
+        let expected = record(b"!echo");
+        let frame = f.data(record(b"echo"));
+        f.deliver(&frame).await.unwrap();
+        send_confirmation(&mut f).await;
+        let tx = f.actor.active.tx.clone();
+        let held = tx.try_reserve_many(tx.max_capacity()).unwrap();
+        assert_eq!(
+            f.actor.progress_pending_outputs().await.unwrap(),
+            WriterWait::Slots(M2_CARRIER_RESERVED_FRAMES + 1)
+        );
+        drop(held);
+        f.actor
+            .active
+            .writer_failure_announced
+            .store(true, Ordering::Release);
+        assert_eq!(
+            f.actor.progress_pending_outputs().await.unwrap(),
+            WriterWait::Idle
+        );
+        assert_eq!(pending_payloads(&f.actor), [Some(frame.payload.clone())]);
+        f.actor
+            .active
+            .writer_failure_announced
+            .store(false, Ordering::Release);
+        assert_eq!(
+            f.actor.progress_pending_outputs().await.unwrap(),
+            WriterWait::Idle
+        );
+        assert_eq!(
+            super::output_progress::drain_frames(&mut f.carrier),
+            [Frame::data(1, 1, STREAM, 1, 1, expected[..1].to_vec())]
+        );
+        assert_eq!(f.actor.pending_outputs.len(), 1);
+        assert_eq!(f.actor.streams[&STREAM].pending_bytes, expected.len() - 1);
+        assert_eq!(
+            f.actor.aggregate_retained_bytes(),
+            expected.len() + sibling.len()
+        );
+        if reset {
+            let terminal = Frame::reset(1, 1, STREAM, 2, 0, M2_RESET_PROTOCOL);
+            f.sender
+                .send_frame(Direction::RelayToConnector, &terminal)
+                .unwrap();
+            f.deliver(&terminal).await.unwrap();
+            f.actor.progress_pending_outputs().await.unwrap();
+            let out = super::output_progress::drain_frames(&mut f.carrier);
+            assert_eq!(out.iter().filter(|f| f.kind == FrameKind::Reset).count(), 1);
+            assert!(!out.iter().any(|f| f.kind == FrameKind::Data));
+            assert_eq!(f.actor.streams[&STREAM].pending_bytes, 0);
+            assert_eq!(
+                f.actor.aggregate_retained_bytes(),
+                sibling.len() + 1 + size_of::<u16>()
+            );
+            f.deliver(&Frame::ack(1, 1, STREAM, 2)).await.unwrap();
+        } else {
+            f.deliver(&Frame::ack(1, 1, STREAM, 1)).await.unwrap();
+            assert_eq!(
+                f.actor.progress_pending_outputs().await.unwrap(),
+                WriterWait::Idle
+            );
+        }
+        f.deliver(&Frame::window_update(1, 1, 2, sibling.len() as u64))
+            .await
+            .unwrap();
+        f.actor.progress_pending_outputs().await.unwrap();
+        assert_eq!(
+            super::output_progress::drain_frames(&mut f.carrier),
+            [Frame::data(1, 1, 2, 1, 0, sibling)]
+        );
+        f.deliver(&Frame::ack(1, 1, 2, 1)).await.unwrap();
+        if !reset {
+            assert_eq!(f.actor.pending_output_bytes, expected.len() - 1);
+            assert_eq!(f.actor.streams[&STREAM].pending_bytes, 0);
+            assert_eq!(f.actor.pending_outputs.len(), 1);
+            f.deliver(&Frame::window_update(1, 1, STREAM, expected.len() as u64))
+                .await
+                .unwrap();
+            f.actor.progress_pending_outputs().await.unwrap();
+            assert_eq!(
+                super::output_progress::drain_frames(&mut f.carrier),
+                [Frame::data(1, 1, STREAM, 2, 1, expected[1..].to_vec())]
+            );
+            f.deliver(&Frame::ack(1, 1, STREAM, 2)).await.unwrap();
+        }
+        assert!(f.actor.pending_outputs.is_empty());
+        assert_eq!(f.actor.aggregate_retained_bytes(), 0);
+    }
 }
 
 /// More than one turn of expansion in the first input, with a header

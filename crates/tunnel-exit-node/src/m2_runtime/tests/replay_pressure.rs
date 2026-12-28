@@ -136,6 +136,18 @@ impl RecoveryFixture {
         peers: &[StreamState],
         replies: &[Resumed],
     ) -> Vec<Resumed> {
+        let messages = self.exchange_messages(stage, peers, replies).await;
+        let replies = resumed_messages(&messages, stage);
+        assert_eq!(replies.len(), 2);
+        replies
+    }
+
+    async fn exchange_messages(
+        &mut self,
+        stage: ResumeStage,
+        peers: &[StreamState],
+        replies: &[Resumed],
+    ) -> Vec<ControlMessage> {
         for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
             let mut request = self.snapshot_request(direction);
             request.entries = peers
@@ -160,9 +172,7 @@ impl RecoveryFixture {
             }
             self.actor.handle_resume(request).await.expect("resume");
         }
-        let replies = resumed_messages(&drain_control_messages(&mut self.control), stage);
-        assert_eq!(replies.len(), 2);
-        replies
+        drain_control_messages(&mut self.control)
     }
 
     fn snapshot_request(&self, direction: Direction) -> Resume {
@@ -374,6 +384,7 @@ async fn retained_replay_redrives_after_candidate_pressure_without_duplication()
         fixture
             .actor
             .maybe_prepare_recovery_plans(true)
+            .await
             .expect("partial replay");
         assert_eq!(pending(&fixture.actor), Some((2, 1)));
         assert_eq!(rx.len(), 1);
@@ -902,14 +913,132 @@ async fn simultaneous_candidate_replay_fits_both_orders_and_drains_after_ready()
     }
 }
 
+/// A confirmation and an adapter response can cross the owner's loss
+/// notice. Keep the input unchanged until the peer snapshot is known.
+/// A parked response that fits beside the actual replay must survive.
+#[tokio::test]
+async fn pre_snapshot_confirmation_waits_and_a_fitting_write_survives() {
+    let (mut actor, old, active, control) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+    actor.config.limits.max_queue_bytes = MIN_QUEUE;
+    actor.config.limits.grant_timeout_ms = 5_000;
+    actor.config.validate().unwrap();
+    actor.data_budget = Arc::new(QueueBudget::new(MIN_QUEUE));
+    let mut echo = test_stream();
+    echo.export.device_canary = Some("!".into());
+    echo.sequence = StreamState::new(1, MIN_QUEUE as u64).unwrap();
+    actor.streams.insert(1, echo);
+    let mut adapter = super::output_progress::confirmed_stream(2);
+    adapter.sequence = StreamState::new(2, MIN_QUEUE as u64).unwrap();
+    adapter.operation = FS_STREAM_OPERATION.to_owned();
+    adapter.http = Some(DeviceHttpState::new(
+        tunnel_http_bridge::reset_signal_pair().0,
+        MIN_QUEUE as u64,
+        tunnel_http_bridge::PauseController::new(false),
+        None,
+    ));
+    actor.streams.insert(2, adapter);
+    let mut peers = [
+        StreamState::new(1, MIN_QUEUE as u64).unwrap(),
+        StreamState::new(2, MIN_QUEUE as u64).unwrap(),
+    ];
+    let input = Direction::RelayToConnector;
+    let first = Frame::data(1, old.generation, 1, 1, 0, record(b"first"));
+    let mut later = Frame::data(1, old.generation, 1, 2, 0, record(b"later"));
+    peers[0].send_frame(input, &first).unwrap();
+    peers[0].send_frame(input, &later).unwrap();
+    actor
+        .handle_frame(old.clone(), first.clone())
+        .await
+        .unwrap();
+    drop(active);
+    actor.mark_carrier_closed(&old, true, true).await.unwrap();
+    actor
+        .streams
+        .get_mut(&1)
+        .unwrap()
+        .auth
+        .transition(AuthEvent::Confirm)
+        .unwrap();
+    actor.dispatch_buffered_inputs(1, false).await.unwrap();
+    assert_eq!(actor.streams[&1].pending_bytes, first.payload.len());
+    assert_eq!(actor.pending_echo_growth, Some(1));
+    assert_eq!(
+        actor.progress_pending_outputs().await.unwrap(),
+        WriterWait::Idle
+    );
+    let mut f = after_loss(actor, old, control, &[1, 2]).await;
+    let (reply, mut result) = oneshot::channel();
+    f.actor
+        .handle_http_request(HttpActorRequest::Write {
+            stream_id: 2,
+            data: vec![7; 1024],
+            fin: false,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        f.actor.progress_pending_outputs().await.unwrap(),
+        WriterWait::Idle
+    );
+    assert!(f.actor.pending_outputs.is_empty());
+    assert_eq!(
+        f.actor.retained_without_writer(),
+        first.payload.len() + 1024
+    );
+    let (candidate, mut writer) = c274_carrier(&f.successor);
+    f.actor.candidate = Some(candidate);
+    let snapshots = f.exchange(ResumeStage::Snapshot, &peers, &[]).await;
+    assert_eq!(f.actor.missing_peer_replay_bytes(), later.payload.len());
+    assert!(matches!(
+        result.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    later.generation = f.successor.generation;
+    f.actor
+        .handle_frame(f.successor.clone(), later)
+        .await
+        .unwrap();
+    let _ = f.exchange(ResumeStage::Ready, &peers, &snapshots).await;
+    assert!(f.actor.recovery.is_none());
+    assert_eq!(result.try_recv(), Ok(true));
+    let mut response = Vec::new();
+    let mut writes = 0;
+    for frame in super::output_progress::drain_frames(&mut writer) {
+        if frame.kind != FrameKind::Data {
+            continue;
+        }
+        match frame.stream_id {
+            1 => response.extend_from_slice(&frame.payload),
+            2 => {
+                assert_eq!(frame.payload, vec![7; 1024]);
+                writes += 1;
+            }
+            _ => panic!("unknown stream"),
+        }
+        f.actor
+            .handle_frame(
+                f.successor.clone(),
+                Frame::ack(1, f.successor.generation, frame.stream_id, frame.sequence),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(response, [record(b"!first"), record(b"!later")].concat());
+    assert_eq!(writes, 1);
+    assert_eq!(f.actor.aggregate_retained_bytes(), 0);
+}
+
 /// The writer cannot run yet. A canary and a late adapter response
 /// each appear to fit if the ledger ignores the second peer replay.
 #[tokio::test]
 async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
-    for operation in [
-        None,
-        Some(HTTP_FORWARD_OPERATION),
-        Some(FS_STREAM_OPERATION),
+    for (operation, early) in [
+        (None, false),
+        (Some(HTTP_FORWARD_OPERATION), false),
+        (Some(FS_STREAM_OPERATION), false),
+        (Some(HTTP_FORWARD_OPERATION), true),
+        (Some(FS_STREAM_OPERATION), true),
     ] {
         let (mut actor, old, mut active, control) =
             test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
@@ -976,7 +1105,59 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
         let tx = candidate.tx.clone();
         let held = tx.try_reserve_many(tx.max_capacity()).unwrap();
         f.actor.candidate = Some(candidate);
-        let replies = f.exchange(ResumeStage::Snapshot, &peers, &[]).await;
+        // A late adapter write can park before either peer snapshot
+        // arrives. Its reply and any following FIN are still outstanding.
+        let mut waiting = Vec::new();
+        if early {
+            let (write, written) = oneshot::channel();
+            let (finish, finished) = oneshot::channel();
+            for request in [
+                HttpActorRequest::Write {
+                    stream_id: 3,
+                    data: vec![7; 1024],
+                    fin: false,
+                    reply: write,
+                },
+                HttpActorRequest::Finish {
+                    stream_id: 3,
+                    reply: finish,
+                },
+            ] {
+                f.actor.handle_http_request(request).await.unwrap();
+            }
+            waiting = vec![written, finished];
+            assert!(
+                waiting
+                    .iter_mut()
+                    .all(|rx| matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)))
+            );
+            assert_eq!(f.actor.retained_without_writer(), MAX_PAYLOAD_LEN + 1024);
+        }
+        let messages = f
+            .exchange_messages(ResumeStage::Snapshot, &peers, &[])
+            .await;
+        let replies = resumed_messages(&messages, ResumeStage::Snapshot);
+        assert_eq!(replies.len(), 2);
+        if early {
+            assert_eq!(f.actor.retained_without_writer(), MAX_PAYLOAD_LEN);
+            for mut rx in waiting {
+                assert_eq!(rx.try_recv(), Ok(false));
+            }
+            let statuses = messages
+                .iter()
+                .filter_map(|m| match m {
+                    ControlMessage::ResultStatus(status) => Some(status),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let [status] = statuses.as_slice() else {
+                panic!("one unambiguous report for the interrupted write")
+            };
+            assert_eq!(status.stream_id, 3);
+            assert_eq!(status.outcome, "outcome_unknown");
+            assert_eq!(status.detail.as_ref().unwrap().execution, "unknown");
+            assert!(f.actor.streams[&3].output.reset_queued());
+        }
         let generation = f.successor.generation;
         first.generation = generation;
         second.generation = generation;
@@ -999,7 +1180,7 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
         }
         assert!(f.actor.ensure_bulk_retained_capacity(0).is_ok());
         assert!(f.actor.ensure_bulk_retained_capacity(1).is_err());
-        if operation.is_some() {
+        if operation.is_some() && !early {
             refuse_frozen_adapter_write(&mut f).await;
         }
         f.actor
@@ -1325,6 +1506,7 @@ async fn snapshot_replies_wait_for_critical_spill_room() {
     fixture
         .actor
         .maybe_prepare_recovery_plans(true)
+        .await
         .expect("snapshot pressure stays bounded");
     assert!(data.is_empty(), "replay must not precede its control pair");
     let recovery = fixture.actor.recovery.as_ref().expect("recovery");
@@ -1377,6 +1559,7 @@ async fn snapshot_replies_wait_for_critical_spill_room() {
     fixture
         .actor
         .maybe_prepare_recovery_plans(true)
+        .await
         .expect("redrive remains idempotent");
     assert!(drain_control_messages(&mut fixture.control).is_empty());
     assert_eq!(
@@ -1442,6 +1625,7 @@ async fn ready_replies_wait_for_final_replay_ack_and_spill_room() {
     fixture
         .actor
         .maybe_prepare_recovery_plans(true)
+        .await
         .expect("initial replay prefix");
     let snapshot_messages = drain_control_messages(&mut fixture.control);
     let snapshots = resumed_messages(&snapshot_messages, ResumeStage::Snapshot);
@@ -1558,6 +1742,7 @@ async fn recovery_activation_retries_parked_http_data_and_fin_immediately() {
     fixture
         .actor
         .maybe_prepare_recovery_plans(true)
+        .await
         .expect("initial replay and snapshots");
     let snapshot_messages = drain_control_messages(&mut fixture.control);
     let snapshots = resumed_messages(&snapshot_messages, ResumeStage::Snapshot);
@@ -1681,7 +1866,7 @@ async fn an_invalid_later_stream_cannot_prune_an_earlier_retained_prefix() {
         }
         let (candidate, mut rx) = c274_carrier(&f.successor);
         f.actor.candidate = Some(candidate);
-        let result = f.actor.maybe_prepare_recovery_plans(true);
+        let result = f.actor.maybe_prepare_recovery_plans(true).await;
         let first = f.actor.streams[&1].sequence.direction(direction);
         let second = f.actor.streams[&2].sequence.direction(direction);
         assert_eq!(
@@ -1739,7 +1924,7 @@ async fn a_full_recovery_journal_cannot_publish_an_unrecorded_snapshot() {
     f.actor.control_journal = Some(journal);
     let (candidate, rx) = c274_carrier(&f.successor);
     f.actor.candidate = Some(candidate);
-    let result = f.actor.maybe_prepare_recovery_plans(true);
+    let result = f.actor.maybe_prepare_recovery_plans(true).await;
     assert!(
         matches!(result,Err(ClientError::Protocol(detail)) if detail.contains("journal completion failed"))
     );
@@ -1754,7 +1939,10 @@ async fn recovery_snapshots_replay_the_exact_journaled_response_without_more_dat
     let mut f = two_stream_recovery().await;
     let (candidate, mut rx) = c274_carrier(&f.successor);
     f.actor.candidate = Some(candidate);
-    f.actor.maybe_prepare_recovery_plans(true).expect("plan");
+    f.actor
+        .maybe_prepare_recovery_plans(true)
+        .await
+        .expect("plan");
     assert_eq!(replay_frames(&mut rx).len(), 4);
     let original = drain_control_messages(&mut f.control);
     assert_eq!(original.len(), 2);
@@ -1791,6 +1979,7 @@ async fn an_empty_roster_still_requires_both_snapshot_requests() {
     f.actor.candidate = Some(candidate);
     f.actor
         .maybe_prepare_recovery_plans(true)
+        .await
         .expect("no requests");
     for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
         assert!(f.actor.recovery.as_ref().unwrap().replay.is_none());
@@ -1826,6 +2015,7 @@ async fn a_mismatched_candidate_cannot_announce_or_start_replay() {
         f.actor.candidate = Some(candidate);
         f.actor
             .maybe_prepare_recovery_plans(true)
+            .await
             .expect("wait for the named candidate");
         assert!(f.actor.recovery.as_ref().unwrap().replay.is_none());
         assert!(rx.is_empty() && drain_control_messages(&mut f.control).is_empty());
@@ -1834,6 +2024,7 @@ async fn a_mismatched_candidate_cannot_announce_or_start_replay() {
     f.actor.candidate = Some(candidate);
     f.actor
         .maybe_prepare_recovery_plans(true)
+        .await
         .expect("install matching candidate");
     assert_eq!(replay_frames(&mut rx).len(), 4);
     assert_eq!(

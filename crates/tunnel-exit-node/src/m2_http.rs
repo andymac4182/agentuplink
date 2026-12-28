@@ -1543,6 +1543,44 @@ impl M2Actor {
         }
     }
 
+    /// A response can arrive between carrier loss and the peer's snapshot.
+    /// It is already charged but the handler still awaits its reply. If the
+    /// validated replay needs that space, fail only enough parked exchanges
+    /// to make room, largest first. Never discard sequenced DATA or an
+    /// acknowledged write. A held FIN shares its write's failure.
+    pub(super) async fn make_room_for_peer_replay(&mut self) -> Result<(), ClientError> {
+        let short = |actor: &Self| {
+            let missing = actor.missing_peer_replay_bytes();
+            missing > 0
+                && actor
+                    .retained_without_writer()
+                    .saturating_add(actor.bulk_headroom())
+                    .saturating_add(missing)
+                    > actor.config.limits.max_queue_bytes
+        };
+        if !short(self) {
+            return Ok(());
+        }
+        let mut parked = self
+            .streams
+            .iter()
+            .filter_map(|(&id, stream)| {
+                let len = stream.http.as_ref()?.parked_len()?;
+                (len > 0).then_some((len, id))
+            })
+            .collect::<Vec<_>>();
+        parked.sort_unstable();
+        for (_, id) in parked.into_iter().rev() {
+            self.http_overload(id).await?;
+            // Abandoning this request can also release buffered input
+            // and remove some of the missing DATA from our obligations.
+            if !short(self) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Retry parked writes, held FINs and resets when admission resumes and on the tick.
     pub(super) async fn retry_all_http_parked(&mut self) -> Result<(), ClientError> {
         let parked = self
