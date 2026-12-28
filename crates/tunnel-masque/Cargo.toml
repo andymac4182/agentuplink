@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+compact-quic-events = ["quinn-proto/compact-quic-events"]
+
 [dependencies]
 aws-lc-rs = "1.20.0"
 bytes = "1.12.2"

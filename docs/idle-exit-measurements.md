@@ -1,7 +1,6 @@
 # Measuring idle relay memory per exit
 
-AU-IDLE-02 is a plan. No fleet or performance run has taken place on this
-branch. Using decimal MB, the target is **200,000,000 bytes of resident relay memory with
+The full fleet measurement for AU-IDLE-02 remains open. Using decimal MB, the target is **200,000,000 bytes of resident relay memory with
 20,000 ready exits**. That gives each exit 10,000 bytes (9.77 KiB) including
 its share of the fixed process cost. Report both the total and the marginal
 cost. The latter alone cannot establish the target.
@@ -17,9 +16,9 @@ steady device connections and record any temporary third during rotation.
 
 | Case | Control and change | Population and primary measurement |
 | --- | --- | --- |
-| Default path | `d9e25628` and `9ae63cb9`, omit the new key on both | Direct WebSocket, then HTTP/2. Check the wrapper's cost even when the option is off. |
-| Quiet TLS | Same `9ae63cb9` binary, `device_quiet_tls = false` and `true` | Compare WebSocket at 1,000 and 4,000 exits, then HTTP/2 at 500 and 2,000. Measure resident relay bytes per ready exit. Repeat HTTP/3 and T3 as unchanged controls. |
-| Smaller QUIC events | Same base, quiet TLS off, compare a control build with a separate opt-in adaptation of `65ce20bb` | HTTP/3 at 500 and 2,000. Check the cost of joining, coalesced packets, busy traffic and re-idling as well as idle RSS. Use WebSocket as an unchanged control. |
+| Default path | The matching main revision and trial revision, with the new key omitted on both | Direct WebSocket, then HTTP/2. Check the wrapper's cost even when the option is off. |
+| Quiet TLS | Same trial binary, `device_quiet_tls = false` and `true` | Compare WebSocket at 1,000 and 4,000 exits, then HTTP/2 at 500 and 2,000. Measure resident relay bytes per ready exit. Repeat HTTP/3 and T3 as unchanged controls. |
+| Smaller QUIC events | Same base, quiet TLS off, compare default and `--features compact-quic-events` builds of the same revision | HTTP/3 at 500 and 2,000. Check the cost of joining, coalesced packets, busy traffic and re-idling as well as idle RSS. Use WebSocket as an unchanged control. |
 | Forwarding client | Same client base, compare its default with an opt-in 16 KiB read buffer from `0c79af10` | Hold one device, first with one forwarding WebSocket, then with 16. Measure the forwarding process per open connection, separately for TCP and UDP. Direct TCP CONNECT bypasses this buffer. Exclude this case from the relay savings. |
 
 For the TLS comparison start the relay via `serve` with the prepared file
@@ -34,15 +33,19 @@ starts device supervisors or T3 connectors. T3 uses the
 opens a caller's connection on demand. Connecting more idle exits does not
 create these forwarding sockets.
 
-Treat the source sizes as hypotheses. Two 4 KiB TLS buffers give 8,192 bytes
-per eligible exit. If each of two QUIC queues retains one 32-slot block and
-the queued element shrinks from 208 to 128 bytes, the difference is 5,120
-bytes per HTTP/3 exit. Verify the actual channel element, block count and
-allocator rounding on the measured build. The [historical second mix](relay-capacity.md#measurements)
-has 4,400 WebSocket, 1,000 HTTP/2, 10,200 HTTP/3 and 4,400 T3 exits.
-Those two estimates together give about 92 MiB for this mix. Even that full
-reduction would leave most of the gap from the [historical 1,569 MiB](relay-capacity.md#memory-for-an-exit)
-to 190.73 MiB. Profile live allocations by transport after measuring RSS,
+The [standalone layout checks](testing.md#compact-quic-events) found 208 bytes
+per default event and 112 with the feature on. Each retained 32-slot block
+would shrink by 3,072 bytes. Check how many blocks remain, the channel
+element stride and allocator rounding on each measured build. Two such blocks
+per HTTP/3 exit would save 6,144 bytes. Dropping two 4 KiB TLS buffers
+would save 8,192 bytes per eligible WebSocket or HTTP/2 exit.
+
+The [historical second mix](relay-capacity.md#measurements) has 4,400
+WebSocket, 1,000 HTTP/2, 10,200 HTTP/3 and 4,400 T3 exits. Under those
+assumptions, the two changes together account for about 102 MiB of a
+1,378 MiB gap between [historical RSS](relay-capacity.md#memory-for-an-exit)
+and the 190.73 MiB target. The estimate says nothing about actual residency.
+Profile live allocations by transport after measuring RSS,
 especially retained certificates, task sizes, HTTP/2 buffers and QUIC queues.
 
 ## Collect comparable samples
@@ -84,22 +87,20 @@ especially retained certificates, task sizes, HTTP/2 buffers and QUIC queues.
 
 ## Candidate checks before measuring
 
-Neither follow-up patch is applied. Both source commits change behavior
-unconditionally. Any trial needs a separate opt-in with the current default
-unchanged.
+The [QUIC trial](testing.md#compact-quic-events) is off by default.
+Keep the forwarding client separate from these relay comparisons.
 
-- **QUIC.** Keep the four source edits and the
-  [quinn-proto patch record](../vendor/quinn-proto/UPSTREAM_PATCH.md)
-  together. Preserve earlier patches, both licences, upstream archive
-  checksum and VCS commit, version 0.11.19 and both lockfiles. The new
-  representation boxes long headers and any coalesced tail. Check both
+- **QUIC.** Preserve earlier patches, both licences, upstream archive
+  checksum and VCS commit, version 0.11.19 and both lockfiles. A short
+  header stays inline. The queued form stores the first header and its
+  coalesced tail in one allocation when both are present. Check both
   conversions, packet space and connection ID, both the initial and the
   established paths for trailing bytes, and unchanged order and byte
   accounting. Check peers as well as devices because the patch applies
   across the dependency graph. The vendor crate is excluded from workspace
   tests. Use `cargo test --locked --manifest-path vendor/quinn-proto/Cargo.toml --lib`
-  with the trial feature on and off. Check that the enabled build runs
-  `shared::tests::a_queued_event_is_small`. Repeat
+  with the trial feature on and off. Check that both builds run
+  `packet::queue_tests::event_layout`. Repeat
   `python3 -I -B scripts/m6-release-checks.py --check provenance` and
   the workspace and network gates. A layout assertion cannot establish RSS.
 - **Forwarding.** Keep the [1 MiB message limit](../crates/tunnel-exit-node/src/connector/forward.rs)
