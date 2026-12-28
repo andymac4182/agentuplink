@@ -148,8 +148,10 @@ impl Shared {
     /// A single command that Redis refused is an error.  Of several commands
     /// each has its own answer, errors among them.
     ///
-    /// Dropping the future withdraws a request that still waits.  One that
-    /// has left is answered to nobody.
+    /// The driver checks this request's deadline immediately before it tries
+    /// to claim the request for dispatch. Equality is too late. Dropping the
+    /// future competes for the same claim. Once the driver wins, even before
+    /// the first socket write, it must consume every reply in order.
     pub async fn run(&self, request: Request, deadline: Instant) -> Result<Reply, Error> {
         if request.place() != Place::Shared {
             return Err(Error::unsent(
@@ -172,6 +174,8 @@ impl Shared {
         }
         if let Err(refused) = self.mailbox.send(Some(parcel)) {
             if let Some(parcel) = refused.0 {
+                // The receiver closed between admission and publication.
+                self.room.leave(Taken::share(commands, parcel.bytes.len()));
                 caller.put_back(parcel);
                 caller.keep();
             }
@@ -289,8 +293,8 @@ impl Drop for Waits<'_> {
         let Some(caller) = self.caller.take() else {
             return;
         };
-        let waited = !caller.had_left();
-        // Its request counts as abandoned from here on.
+        let waited = caller.withdraw();
+        // Close the return channel before asking the driver to sweep.
         drop(caller);
         if waited && self.shared.room.left.tell() {
             let _ = self.shared.mailbox.send(None);
@@ -529,6 +533,10 @@ struct Driver<S> {
     /// How the connection ended.
     ended: Option<Result<(), Kind>>,
     drained: VecDeque<Box<Parcel>>,
+    #[cfg(test)]
+    before_sweep: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    before_dispatch: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// What a connection reads into at first, and a busy one.
@@ -580,6 +588,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             ending: false,
             ended: None,
             drained: VecDeque::new(),
+            #[cfg(test)]
+            before_sweep: None,
+            #[cfg(test)]
+            before_dispatch: None,
         }
     }
 
@@ -621,6 +633,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     /// Take what callers have put into the mailbox.
     fn collect(&mut self, context: &mut Context<'_>) {
         let mut left = false;
+        let mut freed = 0;
         while !self.ending {
             match self
                 .mailbox
@@ -635,6 +648,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                     left = true;
                     continue;
                 };
+                // Its cancellation may have shared an earlier notification
+                // after that poll stopped receiving but before left.hear().
+                // Drain markers still close the connection if their caller left.
+                if parcel.commands > 0 && parcel.abandoned() {
+                    freed += Taken::share(parcel.commands, parcel.bytes.len());
+                    continue;
+                }
                 if self.earliest.is_none_or(|due| parcel.deadline < due) {
                     self.earliest = Some(parcel.deadline);
                 }
@@ -648,8 +668,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             }
         }
         if left {
+            #[cfg(test)]
+            if let Some(hook) = self.before_sweep.take() {
+                hook();
+            }
             self.room.left.hear();
-            let mut freed = 0;
             self.waiting.retain(|parcel| {
                 let stays = !parcel.abandoned();
                 if !stays {
@@ -657,25 +680,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 }
                 stays
             });
-            if freed > 0 {
-                self.room.leave(freed);
-            }
+        }
+        if freed > 0 {
+            self.room.leave(freed);
         }
     }
 
-    /// Put the next batch in front of the socket.  From here on its commands
-    /// count as sent.
+    /// Claim each request separately, keeping its commands together.
     fn gather(&mut self) {
-        let now = Instant::now();
+        let mut started = None;
         let (mut commands, mut freed) = (0, 0);
         while let Some(next) = self.waiting.front() {
             let size = next.bytes.len();
             let abandoned = next.abandoned();
-            let late = next.deadline <= now;
-            if !(abandoned || late) && commands > 0 {
+            if !abandoned && commands > 0 {
                 let full = self.out.len() + size > self.config.batch_bytes
                     || commands + next.commands > self.config.batch_commands;
-                if full {
+                if full && next.deadline > Instant::now() {
                     break;
                 }
             }
@@ -686,11 +707,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             if abandoned {
                 continue;
             }
-            if late {
+            let now = Instant::now();
+            if parcel.deadline <= now {
                 parcel.go_back(Err(Error::unsent(Kind::TimedOut, Stage::Queue)));
                 continue;
             }
-            parcel.sent.set();
+            #[cfg(test)]
+            if let Some(hook) = self.before_dispatch.take() {
+                hook();
+            }
+            // Withdrawal may have won since the earlier abandonment check.
+            if !parcel.sent.set() {
+                continue;
+            }
+            started.get_or_insert(now);
             commands += parcel.commands;
             if commands == parcel.commands && size > self.config.batch_bytes {
                 // Alone, so it need not be copied.
@@ -708,7 +738,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         if freed > 0 {
             self.room.leave(freed);
         }
-        if commands > 0 {
+        if let Some(now) = started {
             if let Some(last) = self.owed.back_mut() {
                 last.ends_batch = Some(now);
             }
@@ -1034,6 +1064,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     }
 }
 
+impl<S> Drop for Driver<S> {
+    fn drop(&mut self) {
+        // Shutdown can skip end(), even before the first poll. Dropping the
+        // mailbox alone cannot wake callers that are still waiting for room.
+        // close preserves the cause already published by end().
+        self.room.close(false);
+    }
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> Future for Driver<S> {
     type Output = ();
 
@@ -1056,6 +1095,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Future for Driver<S> {
 fn poll_last<T>(mailbox: &mut UnboundedReceiver<T>, context: &mut Context<'_>) -> Poll<Option<T>> {
     mailbox.poll_recv(context)
 }
+
+#[cfg(test)]
+mod schedules;
 
 #[cfg(test)]
 mod tests {
