@@ -17,6 +17,22 @@ fn transport_reply_debt() {
 
 mod mailbox {
     include!("../../mailbox.rs");
+
+    pub(super) mod caller {
+        include!("../../caller.rs");
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+fn transport_caller_loss() {
+    mailbox::caller::loss();
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+fn transport_caller_drop() {
+    mailbox::caller::cancel();
 }
 
 #[kani::proof]

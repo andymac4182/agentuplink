@@ -104,16 +104,20 @@ struct Driver<S> {
 
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/proof-mailbox.rs"));
 
+fn room() -> Arc<Room> {
+    Arc::new(Room {
+        taken: Taken::new(2, 2 * super::PING.len()),
+        left: Left::new(),
+        closed: AtomicU8::new(0),
+        line: Calls::default(),
+        freed: Calls::default(),
+    })
+}
+
 fn driver() -> Driver<()> {
     Driver {
         _stream: (),
-        room: Arc::new(Room {
-            taken: Taken::new(2, 2 * super::PING.len()),
-            left: Left::new(),
-            closed: AtomicU8::new(0),
-            line: Calls::default(),
-            freed: Calls::default(),
-        }),
+        room: room(),
         mailbox: Inbox::default(),
         arrived: Arrivals::default(),
         waiting: VecDeque::with_capacity(1),

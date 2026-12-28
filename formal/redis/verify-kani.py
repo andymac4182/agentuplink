@@ -26,6 +26,8 @@ PROOFS = {
             "transport_ready_reply": 3,
             "transport_reply_debt": 3,
             "transport_collect": 3,
+            "transport_caller_loss": 3,
+            "transport_caller_drop": 3,
             "transport_shutdown": 4,
         },
         "reply": {
@@ -67,6 +69,14 @@ CONTROLS = {
     "transport_reply_debt": (
         "self.scanner.renew();", "let _ = &self.scanner;",
         "reply budget out of step with the queue",
+    ),
+    "transport_caller_drop": (
+        "if waited && self.shared.room.left.tell() {", "if waited {",
+        "incorrect cancellation wake count",
+    ),
+    "transport_caller_loss": (
+        "self.room.leave(Taken::share(commands, parcel.bytes.len()));", "let _ = commands;",
+        "failed publication kept its reservation",
     ),
     "transport_collect": (
         "if parcel.commands > 0 && parcel.abandoned() {", "if false {",
@@ -191,6 +201,24 @@ def stage_transitions(crate):
             "}",
         ]
         (crate / "proof-replies.rs").write_text("\n\n".join(replies))
+        caller = [
+            "impl Caller {",
+            item(request, "    pub(crate) fn hand_over(&mut self, deadline: Instant) -> Option<Box<Parcel>> {"),
+            item(request, "    pub(crate) fn had_left(&self) -> bool {"),
+            item(request, "    pub(crate) fn withdraw(&self) -> bool {"),
+            item(request, "    pub(crate) fn put_back(&mut self, parcel: Box<Parcel>) {"),
+            item(request, "    pub(crate) fn parcel_mut(&mut self) -> Option<&mut Parcel> {"),
+            "}",
+            "impl Room {",
+            item(source, "    async fn enter(&self, commands: usize, bytes: usize, deadline: Instant) -> Result<(), Error> {"),
+            "}",
+            item(source, "struct Waits<'a> {"),
+            item(source, "impl Drop for Waits<'_> {"),
+            "impl Shared {",
+            item(source, "    pub async fn run(&self, request: Request, deadline: Instant) -> Result<Reply, Error> {"),
+            "}",
+        ]
+        (crate / "proof-caller.rs").write_text("\n\n".join(caller))
         resources = [
             "impl Room {",
             item(source, "    fn leave(&self, share: u64) {"),

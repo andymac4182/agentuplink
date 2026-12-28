@@ -119,16 +119,17 @@ or recovery across connections.
 temporary workspace in the dedicated target. It preserves `Cargo.toml`, `Cargo.lock`,
 the workspace membership and the path dependencies. In each selected private
 module it appends one child module pointing at a checked-in proof. Nineteen
-harnesses call production methods directly in the two library crates. Fifteen
-more check the Transport driver and Twin handoff, cache, expiry and deadlines
+harnesses call production methods directly in the two library crates. Seventeen
+more check the Transport caller and driver and the Twin handoff, cache and deadlines
 with the abstractions below. The normal build has no proof feature or test
 hook. A local Cargo wrapper supplies `--locked` for Kani's own Cargo invocations.
 
 | Proof source | Production boundary and symbolic cases |
 | --- | --- |
 | [Transport words](kani/redis-transport/words.rs) | `Taken` compares actual packed admission with independent command and byte limits through the configured maxima of 2²⁰ and 2³⁹ − 1. One existing charge and one candidate cover immediate and waiter admission, joint release and refill. A partial return leaves a second live charge intact. `Gone` admits one decision across both orders and repeated attempts, then resets under exclusive ownership. `Left` coalesces notifications over four arbitrary tell or hear operations. |
-| [Transport errors](kani/redis-transport/error.rs) | `Gone` is reset before reuse. The harness selects the loss constructor given the sent marker and timeout or closure. Unsent and unknown remain distinct and neither permits script fallback. The loss harness supplies the branch decision. The driver checks below exercise the actual timeout decisions. The async caller's disconnect path is outside these checks. A separate check passes `NOSCRIPT` and `NOSCRIPX` through `Error::answered` and `is_noscript`. |
+| [Transport errors](kani/redis-transport/error.rs) | `Gone` is reset before reuse. The harness selects the loss constructor given the sent marker and timeout or closure. Unsent and unknown remain distinct and neither permits script fallback. The loss harness supplies the branch decision. The driver checks below exercise the actual timeout decisions. The caller check exercises disconnection separately. A separate check passes `NOSCRIPT` and `NOSCRIPX` through `Error::answered` and `is_noscript`. |
 | [Transport driver](kani/redis-transport/shared.rs) | For one queued PING, `Driver::gather` must release the queue charge exactly once and dispatch only a live, unexpired request. Both buffer paths and a withdrawal with a still-open return channel are covered. Separate checks start `expire` with one queued or one sent request. They must give at most one outcome, preserve any owed frame and return only expired queue credit, with an optional second sweep for a detached sent request. `deliver` checks an already complete reply against the deadline, including equality and a disconnected receiver. |
+| [Transport caller](caller.rs) | After one earlier reservation, `Shared::run` must reset a previously sent marker, publish once, refund a rejected publication without spending the other caller's charge and report a lost driver as unsent or unknown according to the dispatch claim. Dropping a pending future executes `Waits::drop`. Only a winning withdrawal with no earlier notification sends a wake. |
 | [Transport collection and shutdown](mailbox.rs) | `Driver::collect` receives C without a fresh cancellation word. It must release a cancelled request, retain a live one and preserve a dropped drain marker. The check observes a blocked queue head and an unrelated charge. `Driver::drop` must close the line, signal the head, and preserve any earlier close cause, including a timeout or protocol failure. |
 | [Transport reply debt](replies.rs) | After one complete reply and expiry, the first pipeline owes one or two more frames ahead of a live caller. `Driver::answer`, `settle` and `progress` must retain the budget until the last frame, close the correct batch, deliver only the next caller's reply exactly once and reject a surplus frame. |
 | [Transport replies](kani/redis-transport/reply.rs) | `Scanner::fits`, `whole` and `renew` match widened arithmetic for two lengths, an optional request boundary and element costs of one or three bytes. `value_ends` decrements two nested array counts and reports a complete reply only on the final element of both. `Values::next` on a fixed status pair consumes only its allowed prefix of zero or one frame, even on repeated calls after exhaustion. |
@@ -157,6 +158,17 @@ and ready delivery each sample tick 1. Expiry uses an arbitrary observation
 tick, at or after dispatch for a sent request. A repeat uses that same tick.
 These are separate transitions. The proofs assume the input snapshots,
 exclude timer scheduling and wakeups, and do not model concurrent withdrawal.
+
+The caller checks poll the original `Shared::run` future once. They include
+`Room::enter`, the five `Caller` methods for handoff, marker access and
+parcel return, and the original `Waits` guard. A fixed shared PING has
+immediate credit. The modeled mailbox may reject publication, accept and
+lose its driver, or leave the future pending. On acceptance it can perform
+the real dispatch claim before returning. An atomic bit records modeled
+receiver closure, which must precede any notification. These checks exclude
+the waiting path, successful replies and recycling by the thread-local pool.
+The mailbox only simulates a claim. It does not stage a batch, perform a
+write or model driver-side refunds of accepted commands.
 
 Two additional checks use verbatim `Driver::collect`, `Driver::drop`,
 `Room::leave`, `Room::queue_failure` and `Room::close`, the real `Taken` and
@@ -250,13 +262,14 @@ unwind failure, reachable unsupported operation, unresolved check or unreachable
 harness assertion fails the run. With `--negative`, the runner also mutates a
 private copy of one production module at a time. Allowing one extra Transport
 byte, ignoring a failed dispatch claim, skipping abandonment on receipt,
-omitting the line close at shutdown, failing to renew the reply budget,
+omitting the line close at shutdown, losing a rejected publication's credit,
+duplicating a coalesced wake, failing to renew the reply budget,
 accepting an active hint without inspecting its owner, freeing a Twin index
 one reply early, caching a shared cell, skipping the ready-state reset,
 marking the opposite cancellation map, reversing Twin's sent-bit
 classification and leaving a producer attached at pipeline expiry must each
 trigger the named assertion failure. The runner regenerates the copied
-transitions after each mutation. Kani prints `FAILED` for all twelve controls in a full run.
+transitions after each mutation. Kani prints `FAILED` for all fourteen controls in a full run.
 The runner accepts each only after finding its intended counterexample.
 
 These checks do not explore scheduling, task wakeup races, the Tokio
