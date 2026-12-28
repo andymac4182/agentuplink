@@ -97,6 +97,9 @@ pub(super) struct UnansweredHop {
 pub(super) enum OpenRefusal {
     /// The wait ended before an attempt reached the actor or peer.
     WaitExpired,
+    /// The peer transport's own stream deadline expired before the
+    /// envelope. The caller may still have time to select another exit.
+    CheckoutTimeout,
     Local(RelayError),
     /// This relay's own actor did not answer in time, so the outcome is
     /// unknown.
@@ -114,6 +117,19 @@ enum NotReady {
 }
 
 impl OpenRefusal {
+    /// The transport can time out opening a request stream before the
+    /// relay deadline. Only the caller of the envelope writer knows
+    /// whether a write was attempted. Keep the original fault diagnostic.
+    fn peer_open(error: PeerRuntimeError, dispatch: Option<HttpDispatch>) -> Self {
+        match (dispatch, error) {
+            (
+                Some(HttpDispatch::Preparing),
+                PeerRuntimeError::Transport(PeerTransportError::Timeout),
+            ) => Self::CheckoutTimeout,
+            (_, error) => Self::Peer(error),
+        }
+    }
+
     /// `None` for every other refusal. Those are final, and some of them do
     /// not say whether the call ran.
     fn not_ready(&self) -> Option<NotReady> {
@@ -122,7 +138,11 @@ impl OpenRefusal {
             | Self::Peer(PeerRuntimeError::RotationFreeze { .. }) => Some(NotReady::Freeze),
             Self::Local(RelayError::OwnerNotReady)
             | Self::Peer(PeerRuntimeError::OwnerNotReady { .. }) => Some(NotReady::Recovery),
-            Self::WaitExpired | Self::Local(_) | Self::LocalTimeout | Self::Peer(_) => None,
+            Self::WaitExpired
+            | Self::CheckoutTimeout
+            | Self::Local(_)
+            | Self::LocalTimeout
+            | Self::Peer(_) => None,
         }
     }
 
@@ -146,23 +166,24 @@ impl OpenRefusal {
     fn way_failed(&self) -> bool {
         matches!(
             self,
-            Self::Peer(
-                PeerRuntimeError::PeerAbsent { .. }
-                    | PeerRuntimeError::Transport(
-                        PeerTransportError::Capacity
-                            | PeerTransportError::GoAway
-                            | PeerTransportError::Timeout
-                            | PeerTransportError::Silent
-                            | PeerTransportError::Quic(_)
-                            | PeerTransportError::H3(_)
-                    )
-                    | PeerRuntimeError::NotReached(
-                        PeerTransportError::Timeout
-                            | PeerTransportError::Silent
-                            | PeerTransportError::Quic(_)
-                            | PeerTransportError::H3(_)
-                    )
-            )
+            Self::CheckoutTimeout
+                | Self::Peer(
+                    PeerRuntimeError::PeerAbsent { .. }
+                        | PeerRuntimeError::Transport(
+                            PeerTransportError::Capacity
+                                | PeerTransportError::GoAway
+                                | PeerTransportError::Timeout
+                                | PeerTransportError::Silent
+                                | PeerTransportError::Quic(_)
+                                | PeerTransportError::H3(_)
+                        )
+                        | PeerRuntimeError::NotReached(
+                            PeerTransportError::Timeout
+                                | PeerTransportError::Silent
+                                | PeerTransportError::Quic(_)
+                                | PeerTransportError::H3(_)
+                        )
+                )
         )
     }
 
@@ -183,7 +204,7 @@ impl OpenRefusal {
 
     pub(super) fn into_response(self) -> Response {
         match self {
-            Self::WaitExpired => gateway_error(
+            Self::WaitExpired | Self::CheckoutTimeout => gateway_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "PEER_UNAVAILABLE",
                 "not_dispatched",
@@ -300,7 +321,10 @@ pub(super) async fn open_exchange(
     // exchange retain their own deadlines once the envelope has left.
     let exchange = match submit_open(dispatch_by, answer_by, open).await {
         Some(Ok(exchange)) => exchange,
-        Some(Err(error)) => return Err(Unanswered::Refused(error).refusal(&state.handle, &fault)),
+        Some(Err(error)) => {
+            state.handle.record_peer_fault(&fault, &error);
+            return Err(OpenRefusal::peer_open(error, dispatch));
+        }
         None if dispatch == Some(HttpDispatch::Preparing) => {
             state
                 .handle
@@ -1083,6 +1107,32 @@ mod tests {
             ),
         ] {
             assert_eq!(refusal.not_ready(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transport_timeout_only_precedes_dispatch_before_the_envelope() {
+        for (progress, execution) in [
+            (Some(HttpDispatch::Preparing), "not_dispatched"),
+            (Some(HttpDispatch::Submitted), "unknown"),
+            (None, "unknown"),
+        ] {
+            let timed_out = PeerRuntimeError::Transport(PeerTransportError::Timeout);
+            let refusal = OpenRefusal::peer_open(timed_out, progress);
+            // GROUP-05 additionally requires the application request to be
+            // untouched. A connection failure is never an owner refusal.
+            assert!(refusal.way_failed());
+            assert!(!refusal.way_broke());
+            assert!(!refusal.while_moving());
+            assert!(refusal.not_ready().is_none());
+            let response = refusal.into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .expect("body");
+            let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+            assert_eq!(body["code"], "PEER_UNAVAILABLE");
+            assert_eq!(body["execution"], execution);
         }
     }
 
