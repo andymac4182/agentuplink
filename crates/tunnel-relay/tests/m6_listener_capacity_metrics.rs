@@ -1,6 +1,6 @@
 //! Task row M6-C154: the consumer listener's over-capacity refusals reach
 //! `/metrics` from a real over-limit connection. DEP-25 also checks that
-//! a failed device TLS negotiation reaches only the opt-in series.
+//! TLS refusals on both listeners reach only the opt-in series.
 //!
 //! The render of `tunnel_relay_listener_capacity_refusals_total{listener}` is
 //! tested from a synthetic snapshot in `src/metrics_tests.rs`.  This test
@@ -279,7 +279,11 @@ async fn over_limit_consumer_connections_are_counted_in_the_scraped_series() -> 
     // A successful TLS handshake followed by a capacity 503 is not a
     // handshake refusal. Only the next group of connections should count.
     assert!(!after.lines().any(|line| line.starts_with(TLS_REFUSALS)));
-    timeout(BUDGET, check_device_refusals(device, metrics, &device_cert)).await??;
+    timeout(
+        BUDGET,
+        check_tls_refusals(consumer, device, metrics, &device_cert),
+    )
+    .await??;
     timeout(BUDGET, running.shutdown())
         .await
         .map_err(|_| "the relay did not shut down")??;
@@ -293,7 +297,8 @@ const TLS_REFUSALS: &str = "tunnel_relay_tls_handshakes_refused_total";
 
 /// Cross the log burst with genuine TLS failures. An older client's
 /// classical group cannot negotiate with the direct device listener.
-async fn check_device_refusals(
+async fn check_tls_refusals(
+    consumer: SocketAddr,
     device: SocketAddr,
     metrics: SocketAddr,
     certificate: &str,
@@ -312,9 +317,16 @@ async fn check_device_refusals(
     for _ in 0..attempts {
         assert!(handshake(device, client.clone()).await.is_err());
     }
-    let expected = format!(
+    // The consumer listener supports this client's group but presents
+    // a different certificate. Only the device certificate is trusted.
+    assert!(handshake(consumer, client).await.is_err());
+    let device_sample = format!(
         r#"{TLS_REFUSALS}{{listener="device",reason="no_common_key_exchange"}} {attempts}"#
     );
+    let consumer_sample = format!(
+        r#"{TLS_REFUSALS}{{listener="consumer",reason="peer_refused_server_certificate_unknown_ca"}} 1"#
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
     loop {
         let text = scrape(metrics).await?;
         if !cfg!(feature = "tls-refusal-diagnostics") {
@@ -327,8 +339,14 @@ async fn check_device_refusals(
             .lines()
             .filter(|line| line.starts_with(TLS_REFUSALS))
             .collect();
-        if samples == [expected.as_str()] {
+        if samples.len() == 2
+            && samples.contains(&device_sample.as_str())
+            && samples.contains(&consumer_sample.as_str())
+        {
             return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("unexpected TLS refusal samples: {samples:?}").into());
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
