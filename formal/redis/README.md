@@ -75,15 +75,17 @@ used Apple Silicon.
 The Lean files are executable specifications. The correspondence to Rust is
 manual. The checker requires every named theorem to pass `#print axioms`
 with no dependencies and treats warnings as errors. It builds imports in a
-private directory. Six controls change temporary copies. They must fail the
+private directory. Seven controls change temporary copies. They must fail the
 corresponding proof when a timeout requeues dispatched work, a stale hint
 retires a live owner, rejection emits a dispatch, removal releases a slot
-with debt, a refund leaves the charge available to return again, or the
-last publisher loses the FIFO drain cutoff.
+with debt, a refund leaves the charge available to return again, the
+last publisher loses the FIFO drain cutoff, or collecting a notification
+clears the drain deadline.
 
 | Specification | Rust correspondence and guarantee |
 | --- | --- |
 | [Lifecycle](lean/Lifecycle.lean) | One submission from its wait for capacity through `Driver::gather` or `Request::commit_at`, expiry, receiver loss, a final frame or disconnect. For any finite event list the independent emission counts agree with the phase. At most one admission, handoff and terminal outcome occur. A terminal outcome survives any suffix. A pre-dispatch timeout is unsent. A dispatched timeout is uncertain, including a final frame sampled exactly at the deadline. Withdrawal records the caller leaving, without promising a notification to that caller. |
+| [Drain](lean/Drain.lean) | `Room::shorten`, `drain_notice.hear`, `until` and the first `finish`. For any finite interleaving of deadline updates and notification collection, a sample is on time exactly when it precedes the request deadline and every published drain deadline. `Lifecycle.deadline` then classifies late dispatch attempts as unsent and late replies as uncertain. A late drain converts success to timeout and preserves prior errors. |
 | [Credit](lean/Credit.lean) | Transport `Taken` charges commands and bytes, with zero caller charge in this abstraction. Twin `Capacity` charges one item, encoded bytes and a caller slot. A queue return and a later slot return are separate events. At every legal prefix, each charge total equals returned plus held and held never exceeds its limit. A closed gate rejects future admissions even after refunds. |
 | [Owned](lean/Owned.lean) | Each successful admission adds a fresh logical ticket. Queue, caller or combined refunds can return only the ticket's remaining components. For arbitrary finite action lists, held credit equals the sum of outstanding tickets and stays within each limit. Other tickets are unchanged by a refund, even with equal charges. A returned component stays zero across every suffix. |
 | [Cleanup](lean/Cleanup.lean) | For any finite sequence of command, drain and sweep mail, the driver and final publisher can split FIFO rejection at any position. Carrying the cutoff across that split preserves the ordered owners, commands, bytes and timeout classification. A successful exact refill followed by failed command-only and byte-only probes determines both original charges. The example with 13 bytes left shows why another full PING is insufficient. |
@@ -95,6 +97,11 @@ last publisher loses the FIFO drain cutoff.
 
 ### How to interpret the models
 
+- `Drain` starts with no limit or pending notice. Ticks have already
+  been clamped and ordered relative to the clock origin. The model uses
+  one sequential observation order up to the first seal. It excludes the
+  atomic encoding and races between recording and publishing a notice.
+  The Kani clock check covers the encoded boundaries and repeated seals.
 - A submission has a fresh logical identity distinct from a reusable storage
   index. `Reuse` labels successive owners with a logical epoch. Rust's bitmap
   stores only an index and the waiting or active bit. We assume a withdrawal

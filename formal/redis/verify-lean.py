@@ -11,6 +11,7 @@ import tempfile
 SOURCES = Path(__file__).resolve().parent / "lean"
 THEOREMS = {
     "Lifecycle": "deadline oneStep accounting atMostOnce classification terminalStable gateTerminal",
+    "Drain": "coalesced restart one every collected effective late finish",
     "Credit": "restore preserve conservation fromEmpty refusedAfterClose",
     "Reuse": "withdrawHint staleHarmless drainBlocksReuse noReadmission",
     "Wire": (
@@ -29,6 +30,8 @@ THEOREMS = {
 }
 
 CONTROLS = [
+    ("Drain", ".hear => (⟨c.due, false⟩, false)", ".hear => (⟨none, false⟩, false)",
+     "before now c.due"),
     ("Cleanup", ".drain :: rest => cutoff true rest", ".drain :: rest => cutoff ending rest",
      "reject timeout (cutoff true rest) suffix"),
     ("Owned", "keep p a :: rest", "a :: rest", "⊢ owner (clear p (a :: xs) 0) 0 r = keep"),
