@@ -4,9 +4,8 @@ import { openTrace } from "./trial-trace.mjs";
 
 export const deviceName = /^[0-9a-f]{16}--home\.t3-connect\.test$/u;
 
-function environmentRequest(request, relay) {
+function environmentRequest(request, relay, url = new URL(request.url())) {
   if (request.method() === "OPTIONS") return;
-  const url = new URL(request.url());
   if (url.origin !== relay.origin) return;
   const match = /^\/v1\/environments\/([^/]+)\/(connect|status)$/u.exec(url.pathname);
   if (!match || (match[2] === "connect" && request.method() !== "POST")) return;
@@ -51,13 +50,11 @@ export function watchOpen() {
   let row;
   const endpointError = "Relay could not reach the environment endpoint";
   const visible = (root, text) => Array.from(root.querySelectorAll("*")).some((node) =>
-    node.textContent?.trim() === text && node.checkVisibility({ visibilityProperty: true, opacityProperty: true }));
+    node.textContent?.trim() === text && node.checkVisibility({ visibilityProperty: true, opacityProperty: true })
+    && (node.innerText ?? node.textContent).trim() === text);
+  const connecting = () => visible(controls, "Connecting…") || visible(row, "Connecting to example/app");
   const read = (value, local, added) => {
     const text = value.trim();
-    if ((local && text === "Connecting…") || text === "Connecting to example/app") {
-      if (added && clicks.connectedAt !== undefined) clicks.staleUi = true;
-      clicks.connectingAt ??= now();
-    }
     if (text.includes(endpointError)) {
       clicks.flashedAt ??= now();
       clicks.firstUi ??= "endpoint_error";
@@ -89,10 +86,16 @@ export function watchOpen() {
       if (record.type === "characterData") {
         read(record.oldValue ?? "", local, false);
         read(after.get(record), local, true);
-      } else {
+      } else if (record.type === "childList") {
         for (const node of record.removedNodes) read(node.textContent ?? "", local, false);
         for (const node of record.addedNodes) read(before.get(node) ?? node.textContent ?? "", local, true);
       }
+    }
+    // Old text and removed nodes can expose a transient error, but only
+    // the currently visible selected controls can establish Connecting.
+    if (controls?.isConnected && row.contains(controls) && connecting()) {
+      if (clicks.connectedAt !== undefined) clicks.staleUi = true;
+      clicks.connectingAt ??= now();
     }
   };
   const observer = new MutationObserver(changes);
@@ -121,10 +124,13 @@ export function watchOpen() {
     const item = controls.parentElement;
     const peers = item?.querySelectorAll('button[aria-label^="Actions for "],button[title^="Actions for "]');
     row = peers?.length === 1 && peers[0] === actions ? item : controls;
-    if (visible(controls, "Connected") || visible(controls, "Connecting…") || row.innerText?.includes(endpointError)) {
+    if (visible(controls, "Connected") || connecting() || row.innerText?.includes(endpointError)) {
       clicks.staleUi = true;
     }
-    observer.observe(row, { subtree: true, childList: true, characterData: true, characterDataOldValue: true });
+    observer.observe(row, {
+      subtree: true, childList: true, characterData: true, characterDataOldValue: true,
+      attributes: true, attributeFilter: ["class", "style", "hidden"],
+    });
   };
   const snapshot = () => {
     changes(observer.takeRecords());
@@ -171,6 +177,7 @@ function linkedHost(endpoint, relay) {
 const now = () => performance.timeOrigin + performance.now();
 const fixture = "github.com/example/app";
 const maxRecords = 32;
+const metadataDeadlineMs = 250;
 const elapsed = (from, to) => Number.isFinite(from) && Number.isFinite(to) ? Math.round(to - from) : null;
 const chronological = (a, b) => a.at - b.at || a.order - b.order;
 const byRequestTime = (a, b) => a.sent - b.sent;
@@ -182,15 +189,9 @@ function responseTime(request, observed) {
   return startTime > 0 && responseEnd >= 0 ? startTime + responseEnd : observed;
 }
 
-async function readAttempt(request, relay, attempt, clock, changed, counters) {
+async function readAttempt(request, relay, attempt, clock, headers) {
   const response = await request.response();
-  const { startTime } = request.timing();
-  if (startTime > 0) attempt.sent = startTime;
-  // A late JSON body is not evidence that health checks are still running.
-  attempt.headers = true;
-  changed();
-  // A late pair of log lines cannot retroactively validate a credential.
-  if (attempt.trace?.routed && response) attempt.atReply = counters(attempt.trace);
+  headers(request, attempt, response);
   if (!response) {
     attempt.answered = clock();
     attempt.result = { status: 0, code: "no_response" };
@@ -276,6 +277,42 @@ function bootstrapReport(requests, started, replies, socket) {
   };
 }
 
+// A row version orders changes to that machine. The feed cursor orders
+// snapshots, including empty ones. A reset revokes the old view until a
+// full list reaches the reset cursor and any subsequent changes.
+function runningEnvironment(updates, id, started, opened) {
+  let previous;
+  let environment;
+  let cursor = 0;
+  let reset = false;
+  let needsList = false;
+  for (const item of updates.filter((entry) => entry.at >= started).sort(chronological)) {
+    const known = Number.isSafeInteger(item.cursor) && item.cursor >= 0;
+    if (known) cursor = Math.max(cursor, item.cursor);
+    if (item.reset) {
+      if (!known || item.at > opened) return;
+      reset = true;
+      needsList = true;
+      environment = undefined;
+      continue;
+    }
+    const matches = item.rows.filter((row) => row.id === id);
+    const [row] = matches;
+    if (row) {
+      if (matches.length !== 1 || !row.owned || !Number.isSafeInteger(row.version) || row.version <= 0
+          || row.version < previous?.version || (row.version === previous?.version &&
+            (row.state !== previous.state || row.environment !== previous.environment))) return;
+      previous = row;
+    }
+    if (reset && (!known || item.cursor < cursor || (needsList && !item.full))) continue;
+    if (item.full) needsList = false;
+    else if (!row) continue;
+    if (item.at <= opened) environment = row?.environment;
+    else if (!environment || row?.environment !== environment) return;
+  }
+  return environment;
+}
+
 // Match the new machine to its running row and to that row's environment.
 // The list, changes and link JSON can finish decoding in any order.
 export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000, connector, account, counters } = {}) {
@@ -294,26 +331,7 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
   let stopped = false;
   let clicks;
   let order = 0;
-  let pending = 0;
-
-  // The page request event and the Playwright route can arrive in either
-  // order. Give that exact Request one fresh parent and keep the context's
-  // existing allowlist in force via fallback. Only readiness trials opt in.
-  const traces = new WeakMap();
-  function traceFor(request) {
-    if (!traces.has(request)) traces.set(request, openTrace());
-    return traces.get(request);
-  }
-  const connectPath = (url) => url.origin === relay.origin && /^\/v1\/environments\/[^/]+\/connect$/u.test(url.pathname);
-  const tagConnect = (route) => {
-    const request = route.request();
-    if (stopped || !isConnect(request, relay)) return route.fallback();
-    const trace = traceFor(request);
-    const before = counters(trace);
-    trace.routed = before.valid && !before.matched && !before.unreadable;
-    changed();
-    return route.fallback({ headers: { ...request.headers(), traceparent: trace.traceparent } });
-  };
+  const pending = new Set();
 
   const add = (list, record) => {
     if (list.length >= maxRecords) {
@@ -323,41 +341,74 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     list.push(record);
     return true;
   };
+
+  // The first callback for a Request owns its entry. A route-only retry
+  // must already be visible while the browser reads the UI for release.
+  const connects = new WeakMap();
+  function register(request, target) {
+    const existing = connects.get(request);
+    if (existing) return existing;
+    const { startTime } = request.timing();
+    const attempt = { sent: startTime > 0 ? startTime : clock(), environment: target.environment };
+    if (!add(attempts, attempt)) {
+      changed();
+      return;
+    }
+    if (counters) attempt.trace = openTrace();
+    connects.set(request, attempt);
+    return attempt;
+  }
+  const connectPath = (url) => url.origin === relay.origin && /^\/v1\/environments\/[^/]+\/connect$/u.test(url.pathname);
+  const tagConnect = (route) => {
+    const request = route.request();
+    const target = environmentRequest(request, relay);
+    if (stopped || target?.operation !== "connect") return route.fallback();
+    const attempt = register(request, target);
+    if (!attempt) return route.fallback();
+    if (!attempt.routeSeen) {
+      attempt.routeSeen = true;
+      const before = counters(attempt.trace);
+      attempt.trace.routed = before.valid && !before.matched && !before.unreadable;
+      changed();
+    }
+    // Opt-in trials only. Preserve the context's existing allowlist.
+    return route.fallback({ headers: { ...request.headers(), traceparent: attempt.trace.traceparent } });
+  };
+
+  // The page response event can precede request.response() by an arbitrary
+  // interval. Stop the hold and freeze the proof on the first notification,
+  // before any await or body decoding. Later notifications cannot upgrade it.
+  function headers(request, attempt, response) {
+    if (stopped) return;
+    const { startTime, responseStart } = request.timing();
+    if (startTime > 0) attempt.sent = startTime;
+    const observed = clock();
+    const at = startTime > 0 && responseStart >= 0 ? Math.min(observed, startTime + responseStart) : observed;
+    if (attempt.headersAt !== undefined) {
+      if (attempt.headersAt !== null) attempt.headersAt = Math.min(attempt.headersAt, at);
+      return;
+    }
+    attempt.headersAt = response ? at : null;
+    if (response && attempt.trace?.routed) {
+      const proof = counters(attempt.trace);
+      attempt.atReply = Boolean(proof.matched && proof.valid && proof.ordered && !proof.partial && !proof.unreadable);
+    }
+    changed();
+  }
+
   const select = () => {
     const { started, opened, starts, opens } = clicks;
     if (starts !== 1 || opens !== 1 || !Number.isFinite(started) || !Number.isFinite(opened) || started > opened) {
       return { selection: "missing_or_ambiguous_click" };
     }
-    if (pending) return { selection: "pending_update" };
+    if (pending.size) return { selection: "pending_update" };
     const creation = created[0];
     if (created.length !== 1 || !creation.id || !(started <= creation.sent && creation.sent <= creation.at && creation.at <= opened)) {
       return { selection: "missing_or_ambiguous_machine" };
     }
     const { id } = creation;
-    // A full list replaces the previous observation, a delta only replaces
-    // the rows it names. Neither can lend a stale ID to the clicked row.
-    const rows = updates.filter((item) => item.at >= started).sort(chronological)
-      .map((item) => ({ ...item, rows: item.rows.filter((row) => row.id === id) }))
-      .filter((item) => item.full || item.rows.length);
-    // A later HTTP response can carry an older version. Never let it
-    // turn a paused or foreign machine back into the clicked running row.
-    let previous;
-    for (const item of rows) {
-      if (!item.rows.length) continue;
-      const [row] = item.rows;
-      if (item.rows.length !== 1 || !row.owned || !Number.isSafeInteger(row.version) || row.version <= 0
-          || row.version < previous?.version || (row.version === previous?.version &&
-            (row.state !== previous.state || row.environment !== previous.environment))) {
-        return { selection: "missing_or_ambiguous_environment" };
-      }
-      previous = row;
-    }
-    const current = rows.findLastIndex((item) => item.at <= opened);
-    const environment = rows[current]?.rows[0]?.environment;
-    if (!environment || rows.slice(current).some((item) =>
-      item.rows.length !== 1 || item.rows[0].environment !== environment)) {
-      return { selection: "missing_or_ambiguous_environment" };
-    }
+    const environment = runningEnvironment(updates, id, started, opened);
+    if (!environment) return { selection: "missing_or_ambiguous_environment" };
 
     // Empty lists while linking are normal. Once visible, the complete
     // binding must remain unique through the request and socket. Retain
@@ -387,6 +438,7 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     const selected = attempts.filter((attempt) => attempt.environment === environment);
     const after = selected.filter((attempt) => attempt.sent >= opened).sort(byRequestTime);
     const first = after[0];
+    const unmatchedRequests = attempts.filter((item) => !item.pageSeen || (counters && !item.routeSeen)).length;
     const machine = Number.isFinite(end) && first?.trace?.routed ? counters(first.trace) : undefined;
     const status = statuses.filter((item) => item.environment === environment).sort(byRequestTime);
     const requests = http.filter((item) => item.host === host).sort(byRequestTime);
@@ -415,18 +467,18 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       && connectingAt <= connectedAt && socket?.frame <= connectedAt && connectedAt <= end);
     const trafficAfterRelease = gate && [...requests, ...status, ...after.slice(1)].every((item) => item.sent >= gate.released)
       && device.every((item) => item.at >= gate.released) && (connectedAt === undefined || connectedAt >= gate.released);
-    const ordered = Boolean(gate && !overflow && !clicks.staleUi && selected.length === attempts.length && selected.length === after.length
+    const ordered = Boolean(gate && !overflow && !unmatchedRequests && !clicks.staleUi
+      && selected.length === attempts.length && selected.length === after.length
       && started <= gate.blocked && first && linked <= first.sent && trafficAfterRelease && (
-      gate.cause === "offline_probe" && first.sent <= gate.armed && gate.blocked <= gate.armed
-        && gate.armed <= gate.released && gate.released <= first.answered
+      gate.cause === "offline_probe" && after.length === 1 && first.sent <= gate.armed && gate.blocked <= gate.armed
+        && gate.armed <= gate.released && gate.released <= first.headersAt && gate.released <= first.answered
       || gate.cause === "typed_502" && first.result?.typedTunnelDown && gate.blocked <= first.answered
         && first.sent <= first.answered && first.answered <= gate.released
     ));
     return {
       selection, overflow, openedMs: ms(opened), linkedMs: ms(linked),
-      ...(machine && { machine: {
-        ...machine, atReply: Boolean(first.atReply?.ordered && !first.atReply.partial && !first.atReply.unreadable),
-      } }),
+      ...(machine && { machine: { ...machine, atReply: first.atReply === true } }),
+      headersMs: ms(first?.headersAt), routedRequests: attempts.filter((item) => item.routeSeen).length, unmatchedRequests,
       requests: after.length, otherRequests: attempts.length - selected.length,
       beforeOpen: selected.length - after.length + [...requests, ...status].filter((item) => item.sent < opened).length
         + device.filter((item) => item.at < opened).length,
@@ -470,7 +522,7 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
 
   async function refresh() {
     const latest = await watcher.evaluate((state) => state.clicks());
-    if (stopped) return false;
+    if (stopping) return false;
     clicks = latest;
     return changed();
   }
@@ -479,7 +531,7 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     if (!clicks || stopping) return false;
     const result = snapshot();
     const inFlight = !overflow && !result.beforeOpen && result.linkBeforePost && result.requests === 1
-      && !result.otherRequests && !attempts[0].headers && !attempts[0].result
+      && !result.otherRequests && !result.unmatchedRequests && attempts[0].headersAt === undefined && !attempts[0].result
       && !result.statusRequests && !result.deviceRequests && !result.sockets && result.connectedMs === null
       && !result.staleUi && !result.currentConnected && !result.flashed && !result.firstUi && attempts[0].trace?.routed;
     connector?.observe(inFlight ? { started: clicks.started, trace: attempts[0].trace, refresh } : undefined);
@@ -488,25 +540,39 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
     return Boolean(inFlight);
   }
 
-  async function onResponse(response) {
+  function onResponse(response) {
     const url = new URL(response.url());
-    if (url.origin !== relay.origin || !response.ok()) return;
+    if (url.origin !== relay.origin) return;
     const request = response.request();
+    const target = environmentRequest(request, relay, url);
+    if (target?.operation === "connect") {
+      const attempt = register(request, target);
+      if (attempt) headers(request, attempt, response);
+      return;
+    }
+    if (!response.ok()) return;
     const method = request.method();
     const start = method === "POST" && url.pathname === "/v1/machines";
     const list = method === "GET" && ["/v1/machines", "/v1/machines/changes"].includes(url.pathname);
     const linked = method === "GET" && url.pathname === "/v1/environments";
     if (!start && !list && !linked) return;
-    if (overflow || pending >= maxRecords) {
+    if (overflow || pending.size >= maxRecords) {
       overflow = true;
       changed();
       return;
     }
-    const sequence = ++order;
-    pending++;
+    const task = decodeMetadata(response, request, url, start, linked, ++order)
+      .catch(() => { overflow = true; })
+      .finally(() => {
+        pending.delete(task);
+        changed();
+      });
+    pending.add(task);
     changed();
+  }
+
+  async function decodeMetadata(response, request, url, start, linked, sequence) {
     const body = await response.json().catch(() => null);
-    pending--;
     if (stopped) return;
     const at = responseTime(request, clock());
     const rows = linked ? body?.environments : start ? [body] : body?.machines;
@@ -519,36 +585,60 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       })) });
     } else {
       if (start && body?.repository === fixture && body.id) add(created, { sent: request.timing().startTime, at, id: body.id });
-      const full = (url.pathname === "/v1/machines" && list) || body?.reset === true;
+      const full = !start && url.pathname === "/v1/machines";
       // User-scoped lists omit user. The admin's everyone=1 view includes it.
       const everyone = url.searchParams.get("everyone") === "1";
-      add(updates, { at, order: sequence, full, rows: rows.map((item) => ({
-        id: item?.id, version: item?.version, state: item?.state,
-        owned: item?.repository === fixture && (item.user === undefined ? !everyone : item.user === account)
-          && (item.owner === undefined || item.owner === account),
-        environment: item?.repository === fixture && item.state === "running" ? item.environmentId : undefined,
-      })) });
+      add(updates, {
+        at, order: sequence, full, reset: !start && body?.reset === true, cursor: body?.cursor,
+        rows: rows.map((item) => ({
+          id: item?.id, version: item?.version, state: item?.state,
+          owned: item?.repository === fixture && (item.user === undefined ? !everyone : item.user === account)
+            && (item.owner === undefined || item.owner === account),
+          environment: item?.repository === fixture && item.state === "running" ? item.environmentId : undefined,
+        })),
+      });
     }
-    changed();
+  }
+
+  // Wait only for metadata whose headers were observed before detaching.
+  // No delay on the idle path. A timeout leaves pending_update in force.
+  async function finishMetadata() {
+    if (!pending.size) return;
+    let timer;
+    try {
+      await Promise.race([
+        Promise.all(pending),
+        new Promise((resolve) => { timer = setTimeout(resolve, metadataDeadlineMs); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   const onRequest = (request) => {
     if (request.method() === "OPTIONS") return;
     const url = new URL(request.url());
-    const target = environmentRequest(request, relay);
+    const target = environmentRequest(request, relay, url);
+    if (target?.operation === "connect") {
+      const attempt = register(request, target);
+      if (!attempt || attempt.pageSeen) return;
+      attempt.pageSeen = true;
+      readAttempt(request, relay, attempt, clock, headers)
+        .catch(() => { attempt.result = { status: 0, code: "no_response" }; }).then(changed);
+      changed();
+      return;
+    }
     const device = url.protocol === "https:" && url.port === relay.port && deviceName.test(url.hostname)
       && !url.username && !url.password;
     if (!target && !device) return;
     const { startTime } = request.timing();
     const sent = startTime > 0 ? startTime : clock();
-    const list = device ? http : target.operation === "status" ? statuses : attempts;
+    const list = device ? http : statuses;
     const attempt = device ? { sent, host: url.host, operation: deviceOperation(request.method(), url.pathname) }
       : { sent, environment: target.environment };
     if (add(list, attempt)) {
-      if (list === attempts && counters) attempt.trace = traceFor(request);
-      const reading = list === attempts ? readAttempt(request, relay, attempt, clock, changed, counters)
-        : readHttp(request, attempt, clock);
-      reading.catch(() => { attempt.result = { status: 0, code: "no_response" }; }).then(changed);
+      readHttp(request, attempt, clock)
+        .catch(() => { attempt.result = { status: 0, code: "no_response" }; }).then(changed);
     }
     changed();
   };
@@ -590,27 +680,31 @@ export async function observeOpen(page, relay, { clock = now, timeoutMs = 25_000
       return connector.afterFailure(clicks.started, attempts[0].sent, attempts[0].answered);
     },
     async stop() {
-      // Disarm release immediately, but keep observing traffic until the
-      // selected UI snapshot returns. A socket can fail during that read.
+      // Disarm release immediately. Keep listening through the final UI
+      // read and route teardown so those callbacks share one verdict.
       stopping = true;
       connector?.observe(undefined);
-      let final;
+      let end;
       try {
-        clicks = await watcher.evaluate((state) => state.stop());
-        const end = clock();
-        final = { ...snapshot(end), observedMs: elapsed(clicks.started, end) };
+        try {
+          clicks = await watcher.evaluate((state) => state.stop());
+          end = clock();
+        } finally {
+          try {
+            if (counters) await page.unroute(connectPath, tagConnect);
+          } finally {
+            await watcher.dispose();
+          }
+        }
       } finally {
-        stopped = true;
         page.off("request", onRequest);
         page.off("response", onResponse);
         page.off("websocket", onSocket);
         for (const off of detach) off();
-        try {
-          if (counters) await page.unroute(connectPath, tagConnect);
-        } finally {
-          await watcher.dispose();
-        }
+        await finishMetadata();
+        stopped = true;
       }
+      const final = { ...snapshot(end), observedMs: elapsed(clicks.started, end) };
       ready.resolve(final);
       return final;
     },

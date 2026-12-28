@@ -28,6 +28,7 @@ export function verifyOpen({ requests, status, connecting, flashed, connectedMs,
 export function verifyFirst(first, options, { beforeRelease = true } = {}) {
   const { relayAgeMs, status, reason, failure } = first;
   assert.equal(first.overflow, false, "the bounded observation overflowed");
+  assert.ok(!first.unmatchedRequests, "unmatched connect route or page event");
   assert.equal(first.selection, "matched", "missing or ambiguous selection");
   assert.ok(!first.staleUi, "the selected row or its result was stale");
   assert.equal(first.beforeOpen, 0, "the selected environment was contacted before Open");

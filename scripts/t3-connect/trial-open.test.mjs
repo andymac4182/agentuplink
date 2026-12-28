@@ -72,6 +72,12 @@ function openingRow(initial = "Open") {
     detach() { row.isConnected = false; },
     replaceControls() { actions.parentElement = {}; },
     hide() { label.checkVisibility = () => false; },
+    reveal() { label.checkVisibility = () => true; },
+    remove(time, textContent) {
+      at = time;
+      label.textContent = "";
+      emit([{ type: "childList", target: row, addedNodes: [], removedNodes: [{ textContent }] }]);
+    },
     current() { return state.clicks(); },
     replaceText(time, ...values) {
       at = time;
@@ -114,6 +120,7 @@ async function fixture({
   let time = 100;
   let disposed = false;
   let closing;
+  let cleanup;
   const sockets = [];
   page.evaluateHandle = async () => ({
     evaluate: async (read) => read({
@@ -131,6 +138,7 @@ async function fixture({
   page.route = async (match, handle) => { route = { match, handle }; };
   page.unroute = async (match, handle) => {
     assert.deepEqual(route, { match, handle });
+    cleanup?.();
     route = undefined;
   };
   const log = { text: "", partial: false };
@@ -167,30 +175,45 @@ async function fixture({
   }
   function select({ rows = [running], links = [link], linkedAt = 135, sent = 109 } = {}) {
     list(110, "/v1/machines", machine, "POST", sent);
-    list(120, "/v1/machines/changes?after=1", { machines: rows });
+    list(120, "/v1/machines/changes?after=1", { machines: rows, cursor: 2, reset: false });
     list(linkedAt, "/v1/environments", { environments: links });
   }
-  function post(at, reply, environment = running.environmentId, startTime = at, responseEnd) {
+  function connect(at, reply, environment = running.environmentId, startTime = at, responseEnd, responseStart) {
     time = at;
     const request = {
       method: () => "POST",
       headers: () => ({ traceparent: "private-original", "content-type": "application/json" }),
       url: () => relay.origin + "/v1/environments/" + encodeURIComponent(environment) + "/connect?private-query",
-      timing: () => ({ startTime, responseEnd }),
+      timing: () => ({ startTime, responseEnd, responseStart }),
       response: async () => reply,
     };
     const tag = () => {
       if (!route) return;
       assert.equal(route.match(new URL(request.url())), true);
-      route.handle({ request: () => request, fallback: ({ headers }) => {
+      route.handle({ request: () => request, fallback: ({ headers } = {}) => {
+        if (!headers) return;
         assert.equal(headers["content-type"], "application/json");
         assert.match(headers.traceparent, /^00-[a-f0-9]{32}-[a-f0-9]{16}-01$/u);
         parents.push(headers.traceparent.split("-")[1]);
       } });
     };
-    if (routeFirst) tag();
-    page.emit("request", request);
-    if (!routeFirst) tag();
+    return {
+      tag,
+      publish: () => page.emit("request", request),
+      headers(when, status = 200) {
+        time = when;
+        page.emit("response", {
+          url: request.url, request: () => request, status: () => status, ok: () => status === 200,
+        });
+      },
+    };
+  }
+  function post(...args) {
+    const event = connect(...args);
+    if (routeFirst) event.tag();
+    event.publish();
+    if (!routeFirst) event.tag();
+    return event;
   }
   function status(at, environment = running.environmentId, { code = 200, start = at } = {}) {
     time = at;
@@ -236,9 +259,9 @@ async function fixture({
     return check(await trace.stop());
   }
   return {
-    first: trace?.firstAnswer, list, select, post, status, http, ticket, socket, stop, at: (at) => { time = at; },
+    first: trace?.firstAnswer, list, select, post, connect, status, http, ticket, socket, stop, at: (at) => { time = at; },
     block, release, connector, record, log, parents, onStop: (callback) => { closing = callback; },
-    page, counters, clock, check,
+    page, counters, clock, check, onCleanup: (callback) => { cleanup = callback; },
   };
 }
 
@@ -995,13 +1018,13 @@ test("an intervening origin failure leaves the selected error unattributed throu
 
 // Keep the selected POST pending until the test chooses the exact log
 // prefix visible to the gate and at response headers. No relay or browser.
-async function opening({ held = true, routeFirst = false } = {}) {
+async function opening({ held = true, routeFirst = false, responseStart } = {}) {
   const marks = { ...click };
   const trial = await fixture({ ready: true, hold: held ? "positive" : undefined, marks, routeFirst, timeoutMs: 500 });
   const reply = Promise.withResolvers();
   trial.select();
   const block = held && trial.block(136);
-  trial.post(140, reply.promise);
+  const post = trial.post(140, reply.promise, running.environmentId, 140, undefined, responseStart);
   const first = trial.first();
   await drain();
   if (held) assert.equal(trial.connector.evidence().armed, 140);
@@ -1028,7 +1051,7 @@ async function opening({ held = true, routeFirst = false } = {}) {
     assert.equal(await block.waiting, false);
     return report;
   }
-  return { trial, marks, finish, cancel };
+  return { trial, marks, finish, cancel, post };
 }
 
 for (const routeFirst of [false, true]) {
@@ -1299,3 +1322,209 @@ for (const mode of ["positive", "negative", "early Connected", "ticket retry", "
     if (mode === "reversed mints") assert.equal(report.machine.ordered, false);
   });
 }
+
+// Separate route, request, headers and body delivery. Playwright can
+// deliver the request event during cleanup after routing a second POST.
+for (const phase of ["during release", "after release", "during the final UI read"]) {
+  test("callback order keeps a routed retry " + phase, bounded, async () => {
+    const { trial, finish } = await opening();
+    const retry = () => {
+      const second = trial.connect(phase === "during the final UI read" ? 299 : 146, answer(200, success));
+      second.tag();
+      trial.onCleanup(second.publish);
+    };
+    trial.record("down");
+    const release = trial.connector.logChanged();
+    if (phase === "during release") retry();
+    const released = await release;
+    trial.record("prepared");
+    trial.record("verified");
+    if (phase === "after release") retry();
+    if (phase === "during the final UI read") trial.onStop(retry);
+    const report = await finish();
+    assert.equal(trial.parents.length, 2);
+    assert.equal(released, phase !== "during release");
+    assert.deepEqual([report.routedRequests, report.unmatchedRequests], [2, 0]);
+    assert.equal(report.connector.ordered, false);
+    assert.deepEqual([report.requests, report.connectRetries, report.retries], [2, 1, 1]);
+    assert.throws(() => verifyStartup(report, positive));
+  });
+}
+
+test("callback order disarms at headers before a delayed response promise", bounded, async () => {
+  const { trial, post, finish } = await opening();
+  post.headers(144);
+  trial.at(145);
+  trial.record("down");
+  const released = await trial.connector.logChanged();
+  trial.record("prepared");
+  trial.record("verified");
+  const report = await finish();
+  assert.equal(released, false);
+  assert.deepEqual([report.headersMs, report.responseMs], [44, 55]);
+  assert.equal(report.machine.atReply, false);
+  assert.throws(() => verifyStartup(report, positive));
+});
+
+test("callback order freezes incomplete mint evidence at the first response event", bounded, async () => {
+  const { trial, post, finish } = await opening();
+  trial.record("down");
+  assert.equal(await trial.connector.logChanged(), true);
+  trial.record("prepared");
+  post.headers(150);
+  trial.record("verified");
+  const report = await finish();
+  assert.equal(report.machine.atReply, false);
+  assert.throws(() => verifyStartup(report, positive));
+});
+
+test("a reset cursor barrier cannot be cleared by a delayed stale running list", bounded, async () => {
+  const report = await sequence({ before(trial) {
+    trial.list(123, "/v1/machines/changes", { machines: [], cursor: 3, reset: true });
+    trial.list(128, "/v1/machines", { machines: [running], cursor: 2 }, "GET", 121);
+  } });
+  assert.throws(() => verifyStartup(report, {}), /selection/u);
+});
+
+for (const mode of ["hidden", "removed", "old text"]) {
+  test("Connecting visibility cannot come from " + mode + " content", bounded, async () => {
+    const row = openingRow();
+    if (mode === "hidden") {
+      row.hide();
+      row.show(135, "Connecting…");
+      row.reveal();
+    }
+    if (mode === "removed") row.remove(135, "Connecting…");
+    row.show(210, "Connected", "controls", mode === "old text" ? "Connecting…" : undefined);
+    const report = await sequence({ ui: { connectingAt: undefined, ...row.stop() } });
+    assert.throws(() => verifyStartup(report, {}), /connecting state|order/u);
+  });
+}
+
+test("a stable list decoding at shutdown can finish before the final verdict", bounded, async () => {
+  const report = await sequence({ after(trial) {
+    trial.onStop(() => {
+      const late = Promise.withResolvers();
+      trial.list(299, "/v1/machines", late.promise);
+      setImmediate(() => late.resolve({ machines: [running], cursor: 3 }));
+    });
+  } });
+  verifyStartup(report, {});
+});
+
+test("a route seen before the page request needs a fresh probe after pairing", bounded, async () => {
+  const trial = await fixture({ hold: "positive", timeoutMs: 500 });
+  trial.select();
+  const block = trial.block(136);
+  const reply = Promise.withResolvers();
+  const post = trial.connect(140, reply.promise);
+  post.tag();
+  const first = trial.first();
+  await drain();
+  trial.record("down");
+  assert.equal(await trial.connector.logChanged(), false);
+  post.publish();
+  post.publish();
+  assert.equal(await trial.connector.logChanged(), false);
+  trial.at(145);
+  trial.record("down");
+  assert.equal(await trial.connector.logChanged(), true);
+  assert.equal(await block.waiting, true);
+  trial.record("prepared");
+  trial.record("verified");
+  post.headers(150);
+  post.headers(152);
+  trial.at(155);
+  reply.resolve(answer(200, success));
+  assert.equal((await first).headersMs, 50);
+  trial.http(165);
+  trial.ticket(170);
+  trial.socket(180).emit("framereceived");
+  const report = await trial.stop();
+  assert.deepEqual([report.requests, report.routedRequests, report.unmatchedRequests, report.retries], [1, 1, 0, 0]);
+  assert.deepEqual([report.headersMs, report.responseMs], [50, 55]);
+  verifyStartup(report, positive);
+});
+
+for (const phase of ["UI", "cleanup"]) {
+  test("an unmatched route during " + phase + " cannot pass with the first trace", bounded, async () => {
+    const { trial, finish } = await opening();
+    trial.record("down");
+    assert.equal(await trial.connector.logChanged(), true);
+    trial.record("prepared");
+    trial.record("verified");
+    const retry = () => trial.connect(299, answer(200, success)).tag();
+    if (phase === "UI") trial.onStop(retry);
+    else trial.onCleanup(retry);
+    const report = await finish();
+    assert.deepEqual([report.requests, report.routedRequests, report.unmatchedRequests, report.retries], [2, 2, 1, 1]);
+    assert.throws(() => verifyStartup(report, positive), /unmatched/u);
+  });
+}
+
+test("identical URLs on different Request objects cannot satisfy each other's callbacks", bounded, async () => {
+  const trial = await fixture({ hold: "positive" });
+  trial.select();
+  const block = trial.block(136);
+  const reply = Promise.withResolvers();
+  trial.connect(140, reply.promise).tag();
+  trial.connect(140, reply.promise).publish();
+  const first = trial.first();
+  await drain();
+  trial.record("down");
+  assert.equal(await trial.connector.logChanged(), false);
+  const report = await trial.stop();
+  reply.resolve(null);
+  await first;
+  assert.equal(await block.waiting, false);
+  assert.deepEqual([report.requests, report.unmatchedRequests], [2, 2]);
+  assert.throws(() => verifyStartup(report, positive), /unmatched/u);
+});
+
+test("route-only notifications share the bounded request collection", bounded, async () => {
+  const trial = await fixture({ ready: true });
+  trial.select();
+  for (let i = 0; i < 45; i++) trial.connect(140 + i, null).tag();
+  const report = await trial.stop();
+  assert.deepEqual([report.overflow, report.routedRequests, report.unmatchedRequests, trial.parents.length], [true, 32, 32, 32]);
+  assert.throws(() => verifyStartup(report, { waitForReady: true }), /overflow/u);
+});
+
+for (const status of [200, 502]) {
+  test("a " + status + " response event racing the gate disarms it before the promise", bounded, async () => {
+    const { trial, post, cancel } = await opening();
+    trial.record("down");
+    const release = trial.connector.logChanged();
+    post.headers(146, status);
+    assert.equal(await release, false);
+    const report = await cancel();
+    assert.equal(report.headersMs, 46);
+    assert.equal(report.connector.releasedMs, null);
+  });
+}
+
+test("a delayed page event cannot upgrade a response-promise snapshot", bounded, async () => {
+  const { trial, post, finish } = await opening();
+  trial.record("down");
+  assert.equal(await trial.connector.logChanged(), true);
+  trial.record("prepared");
+  const report = await finish(() => {
+    trial.record("verified");
+    post.headers(160);
+  });
+  assert.equal(report.headersMs, 55);
+  assert.equal(report.machine.atReply, false);
+  assert.throws(() => verifyStartup(report, positive), /ordered Open/u);
+});
+
+test("browser timing can disprove release order even if both header callbacks are delayed", bounded, async () => {
+  const { trial, finish } = await opening({ responseStart: 4 });
+  trial.record("down");
+  assert.equal(await trial.connector.logChanged(), true);
+  trial.record("prepared");
+  trial.record("verified");
+  const report = await finish();
+  assert.deepEqual([report.headersMs, report.connector.releasedMs, report.responseMs], [44, 45, 55]);
+  assert.equal(report.connector.ordered, false);
+  assert.throws(() => verifyStartup(report, positive), /offline probe/u);
+});
