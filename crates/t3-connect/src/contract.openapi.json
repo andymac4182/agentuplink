@@ -871,6 +871,9 @@
              },
              "linkedAt": {
               "type": "string"
+             },
+             "cloudMachineId": {
+              "type": "string"
              }
             },
             "required": [
@@ -3398,6 +3401,9 @@
                 "fastWorktreeCheckout": {
                  "type": "boolean"
                 },
+                "createWorktreeAhead": {
+                 "type": "boolean"
+                },
                 "threadAutoSettlementScope": {
                  "type": "boolean"
                 },
@@ -3473,6 +3479,9 @@
                 "previewTunnelSetting": {
                  "type": "boolean"
                 },
+                "sealedConnections": {
+                 "type": "boolean"
+                },
                 "threadPullRequests": {
                  "type": "boolean"
                 },
@@ -3522,6 +3531,9 @@
                  "type": "boolean"
                 },
                 "ignoredFileSearch": {
+                 "type": "boolean"
+                },
+                "base64FileTransfer": {
                  "type": "boolean"
                 },
                 "windowsDrivePaths": {
@@ -3622,6 +3634,9 @@
                  "type": "boolean"
                 },
                 "shellOlderSettled": {
+                 "type": "boolean"
+                },
+                "wrappedHistory": {
                  "type": "boolean"
                 },
                 "htmlPreviewTheme": {

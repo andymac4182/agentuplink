@@ -163,8 +163,8 @@ pub struct EnvironmentRecord {
     pub label: String,
     pub endpoint: ManagedEndpoint,
     pub linked_at: String,
-    /// Not in T3's contract.  An app connects to a cloud machine when someone
-    /// opens it, and to everything else by itself.
+    /// Optional in the pinned T3 Code contract. An app connects to a cloud
+    /// machine when someone opens it, and to everything else by itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cloud_machine_id: Option<String>,
 }
