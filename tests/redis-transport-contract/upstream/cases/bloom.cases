@@ -1,0 +1,16 @@
+[redis/tests/test_module_bloom.rs]
+24 102 | bloom::membership | - runtime::excluded_verbs | Redis filter absent then present, single add, duplicate, cardinality, type, INFO and ITEMS, membership and nonfilter key behavior including nonmutation. No Valkey run. Twin has no BF commands.
+60 | bloom::insert | - runtime::excluded_verbs | Repeated MADD, INSERT into existing and absent keys, NOCREATE, NONSCALING, full filter error inside the reply and retained members.
+217 | bloom::insert bloom::membership | - runtime::excluded_verbs | Default and explicit expansion, capacity, existing item and wrong type with original string intact.
+257 311 | bloom::dump | - runtime::excluded_verbs | Scan each binary chunk through terminal cursor, delete and load in order, check metadata and membership under the original and another name. Iteration is caller-owned.
+
+[redis/src/bloom.rs]
+306 640 | bloom::dump | - runtime::excluded_verbs | Integer cursor plus binary bulk chunk, repeated until terminal reply.
+373 389 404 419 | - bloom::untyped | - runtime::excluded_verbs | No typed info rejection on status, empty, extra or nonnumeric arrays. Preserve each raw shape.
+434 449 467 498 | - wire::refuses_resp3 | = | RESP3 map conversion and arity checks require an unsupported reply type.
+483 | bloom::membership | - runtime::excluded_verbs | INFO ITEMS yields a single integer in an array. No implicit float conversion.
+516 530 544 | - bloom::untyped | - runtime::excluded_verbs | No integer or status coercion to float or nil-to-zero default. Preserve all three values.
+558 573 591 606 621 | - bloom::untyped | - runtime::excluded_verbs | No typed dump decoder for non-array, wrong cursor, wrong body or missing and extra fields. Preserve each raw shape.
+
+[redis/examples/bloom.rs]
+main | bloom::membership bloom::insert bloom::dump | - runtime::excluded_verbs | Single and grouped insertion, present and absent candidates, dump, delete, restore, check and clean up.

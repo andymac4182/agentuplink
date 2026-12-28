@@ -49,6 +49,19 @@ Configuration tests must preserve these defaults and reject invalid values:
 
 Every arm now builds its future through `boxed` in `src/main.rs`: the future is created in that helper's frame and `main` holds a pointer. After the change `main`'s frame is 19 KiB and `verify-m2-faults` needs between 2048 and 2304 KiB, so about 5.8 MiB of the default stack is free at its deepest point. **A new command arm must go through `boxed`.** `tests/main_stack_frame.rs` runs the built binary's `--help` with the main-thread stack limited to 1024 KiB (`ulimit -s`); the frame is allocated on the first poll whichever command is asked for, so an arm added without `boxed` that brings the frame back over that limit aborts the test (red against the previous `main`: SIGABRT). The stack a gate needs is measured the same way: `( ulimit -s <KiB> && tunnel-test-harness <gate> )`.
 
+## Redis client contract
+
+[REDIS-RS-01](../tests/redis-transport-contract/upstream/README.md) pins the
+third-party redis-rs source inventory. The two standalone
+[contract probes](../tests/redis-transport-contract/src/main.rs) use virtual
+time and byte streams. The [case audit](../tests/redis-transport-contract/upstream/README.md#verify-the-case-mapping)
+compares both clients with that inventory and runs the mapped checks
+using disposable loopback Redis. It requires an explicit module directory
+for the opt-in module tests and a pinned Git archive for the 24 raw inputs.
+The TSV lists upstream feature and version guards separately from passing
+local adaptations. These checks cover client contracts only.
+They do not select a catalog client or verify relay recovery.
+
 ## Direct device transport checks
 
 Use a disposable Redis instance with `TEST_REDIS_URL` set as below.
