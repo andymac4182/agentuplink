@@ -130,8 +130,10 @@ variant unchanged.
 **Bounded follow-up.** Run from a clean checkout on a disposable local
 Linux host with cached dependencies and TLS-enabled Redis. Use one private
 target for all commands. The vendor crate is excluded from workspace tests.
-The [allocation check](../scripts/check-quic-event-allocations.sh) links the
-existing System allocator counters only into its single-test processes.
+The [queue checks](../scripts/check-quic-event-allocations.sh) run layout
+and round-trip tests first so Cargo creates the target and its cache tag.
+They link the existing System allocator counters only into the isolated
+allocation test processes.
 The two dependency trees should differ only by `compact-quic-events`.
 
 ```bash
@@ -148,7 +150,7 @@ bash scripts/check-quic-event-allocations.sh
 for f in rustls-aws-lc-rs rustls-aws-lc-rs,compact-quic-events; do
   opts=(--locked --manifest-path vendor/quinn-proto/Cargo.toml --no-default-features --features "$f")
   cargo +1.100.1 test "${opts[@]}" --lib -- --test-threads=1 --nocapture \
-    packet::queue_tests:: packet::tests::header_encoding tests::lifecycle \
+    packet::tests::header_encoding tests::lifecycle \
     tests::version_negotiate_client tests::token::stateless_retry \
     tests::pending_incoming_survives_server_config_change tests::zero_rtt_incoming_buffer_size
   cargo +1.100.1 clippy "${opts[@]}" --all-targets -- -D warnings

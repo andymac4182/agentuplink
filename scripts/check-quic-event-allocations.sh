@@ -3,7 +3,14 @@
 set -euo pipefail
 
 : "${CARGO_TARGET_DIR:?set a private target directory for this trial}"
-mkdir -p "$CARGO_TARGET_DIR"
+quinn=(--locked --manifest-path vendor/quinn-proto/Cargo.toml --no-default-features --lib)
+modes=(rustls-aws-lc-rs "rustls-aws-lc-rs,compact-quic-events")
+
+# Let Cargo create and tag the private target before adding the meter.
+for features in "${modes[@]}"; do
+    cargo +1.100.1 test "${quinn[@]}" --features "$features" -- \
+        --test-threads=1 --nocapture packet::queue_tests::
+done
 meter=$(mktemp -d "$CARGO_TARGET_DIR/quic-meter.XXXXXXXX")/libqueue_heap.rlib
 
 # Reuse the existing System allocator counters without instrumenting Quinn
@@ -14,11 +21,10 @@ meter=$(mktemp -d "$CARGO_TARGET_DIR/quic-meter.XXXXXXXX")/libqueue_heap.rlib
 } | rustc +1.100.1 --edition 2024 --crate-type rlib --crate-name queue_heap - -o "$meter"
 
 case_name=packet::queue_tests::allocation_counts
-for features in rustls-aws-lc-rs rustls-aws-lc-rs,compact-quic-events; do
+for features in "${modes[@]}"; do
     echo "quinn-proto features=$features"
     binary=$(
-        cargo +1.100.1 rustc --locked --manifest-path vendor/quinn-proto/Cargo.toml \
-            --no-default-features --features "$features" --lib --profile test \
+        cargo +1.100.1 rustc "${quinn[@]}" --features "$features" --profile test \
             --message-format=json-render-diagnostics -- --cfg au_queue_alloc --extern "queue_heap=$meter" |
         python3 -I -B -c '
 import json, sys

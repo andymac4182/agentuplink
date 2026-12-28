@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T11:15:45+10:00
+Last updated: 2026-12-28T11:19:08+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5839,3 +5839,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T10:53:08+10:00 | AU-REDIS-DRIVER-07 | first completion | Both regressions reproduced on `abaa4ddc`. [Client tree `245f698cf59d`](testing.md#shared-redis-drain-schedules) passed eight cleanup checks and 17 drain tests including simulated publication gaps, exact command and byte credit and shutdown without a runtime. On macOS 27.0 arm64 with Rust 1.100.1, client and workspace formatting, the default library check, strict client Clippy and all 86 default tests passed. All 92 passed with disposable loopback Redis 8.10.3. AU-FORMAL-01 remains separate. |
 | 2026-12-28T10:50:54+10:00 | AU-QUIC-EVENTS-01 | new scope | codex-sandpiper inspected `65ce20bb^..65ce20bb` under `vendor/quinn-proto` at base `d9e25628`. Limit the experiment to queued events, with no default or protocol change. Separate fixed layout, extra heap requests and full idle RSS. |
 | 2026-12-28T11:15:45+10:00 | AU-QUIC-EVENTS-01 | implementation and standalone evidence | On macOS 27.0 arm64, Rust 1.100.1, [four functional and layout checks plus one allocator check](testing.md#compact-quic-events) passed in isolation for both flag states and each locked `bytes` version. The compact event used 112 bytes aligned to 8, down from 208. Short headers incurred no allocation. Five negative controls failed as intended. Workspace format, locked feature inspection, fixture strict Clippy and ShellCheck passed. No full Cargo build, acceptance or RSS run. |
+| 2026-12-28T11:19:08+10:00 | AU-QUIC-EVENTS-01 | trial cleanup | At `49cc500d`, creating a private target before Cargo left it without `CACHEDIR.TAG`. The [runner](../scripts/check-quic-event-allocations.sh) now starts with the ordinary tests. On a fresh target the standalone fixture passed four ordinary and one isolated allocator check per mode, then `cargo +1.100.1 clean --locked --target-dir "$CARGO_TARGET_DIR"` removed the target. The full trial is still pending. |
