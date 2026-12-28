@@ -1,6 +1,7 @@
 """Serial fixture review, separate from the two source-credit audits."""
 import argparse
 import os
+import re
 import signal
 
 import audit
@@ -74,6 +75,22 @@ def contracts(mode):
             audit.probes(audit.cargo("run", *options))
 
 
+def twin_doctests():
+    docs = ["cargo", "test", "--locked", "--offline", "-j", "1", "-p", "redis-twin", "--doc", "--"]
+    examples = audit.listed(docs)
+    require(len(examples) == 2, "unexpected Twin doctest inventory")
+    # Rustdoc can split a spaced --exact name and select zero tests. Check
+    # both line suffixes against the complete listing before running either.
+    filters = {}
+    for name in sorted(examples):
+        match = re.search(r"\(line ([0-9]+\))$", name)
+        require(match and sum(match[1] in other for other in examples) == 1,
+                f"missing or ambiguous Twin doctest filter for {name}")
+        filters[name] = match[1]
+    for name, token in filters.items():
+        audit.run_case(docs, name, token)
+
+
 def offline():
     # Unit tests and the three stream-only binaries run in full. Each
     # executable with a fixture must match its entire scripted roster.
@@ -87,16 +104,19 @@ def offline():
         "redis_twin": None,
         "redis": regular | {"coalesced_tail_is_processed_without_a_follow_up_read"},
     })
-    docs = ["cargo", "test", "--locked", "--offline", "-j", "1", "-p", "redis-twin", "--doc", "--"]
-    examples = audit.listed(docs)
-    require(len(examples) == 2, "unexpected Twin doctest inventory")
-    audit.run_cases(docs, examples)
+    twin_doctests()
     contracts("offline")
+    repeat_offline()
+
+
+def repeat_offline():
     repeat = {"disposable::stalled_close_defers_reaping", "disposable::simulated_owner_exits_on_parent_eof",
               "disposable::owner_exit_precedes_readiness_error", audit.TLS_GUARD}
-    path = audit.binaries(["-p", "redis-transport", "--test", "real"], {"real"})["real"]
+    program = audit.binaries(["-p", "redis-transport", "--test", "real"], {"real"})["real"]
+    names, ignored = audit.roster("real", program)
+    require(repeat <= names - ignored, "missing or ignored offline repeat")
     for _ in range(3):
-        audit.run_cases([path], repeat)
+        audit.run_cases(program, repeat)
 
 
 def live():
@@ -132,7 +152,7 @@ def unseeded_live():
 
 
 if __name__ == "__main__":
-    stages = {"offline": offline, "live": live, "repeat-live": repeat_live,
+    stages = {"doctests": twin_doctests, "offline": offline, "live": live, "repeat-live": repeat_live,
               "unseeded-live": unseeded_live}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=stages)

@@ -74,8 +74,11 @@ need verification together, including the two source audits.
 Start at the repository root in a fresh worktree with cached dependencies,
 GNU `timeout`, Python 3.10+ and no existing `target`. Use the same shell
 and private target throughout one trial. The [review runner](../tests/redis-transport-contract/upstream/trial.py)
-selects binaries from Cargo's current JSON output. It checks the test
-and ignored lists, then runs each exact name in a separate process.
+selects binaries from Cargo's current JSON output. It checks the features,
+test lists and ignored flags, then runs one case per process. Cargo
+builds both client contracts as `upstream`. The ten Twin live names are
+also in Transport, so the runner checks client-specific registrations
+and the selected file identity through both listings and each run.
 A missing name, wrong mode, timeout, failure or anything other than one
 matching pass stops the trial. It checks for leftover fixtures before
 each case and again on every exit path, including failure. The shell
@@ -103,6 +106,31 @@ fixture_trial() {
   return "$result"
 }
 ```
+
+#### Coordinator runner check
+
+From the repository root, run just the synthetic isolation tests without
+Cargo, child processes, services or a target directory.
+
+```sh
+TMPDIR="$PWD" python3 -I -B -m unittest discover -f -s tests/redis-transport-contract/upstream -p test_audit.py -k CaseIsolation
+```
+
+After host clearance, use the setup above. For a short Twin-only check,
+warm the target before the 30-second listing deadline. The second
+command runs just the two documentation examples.
+
+```sh
+timeout -k 5s 180s cargo test --offline --locked -j 1 -p redis-twin --no-run
+fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" doctests
+```
+
+Rust 1.100.1 can select zero doctests with a spaced name and `--exact`.
+The runner derives a whitespace-free line suffix from each listing,
+requires it to match only that example and checks the full reported
+name. Expect two separate one-pass summaries. Stop on any mismatch.
+The [offline stage](#offline-fixture-checks) includes this check.
+The [live stage](#live-plan-after-independent-review) stays on hold.
 
 #### Offline fixture checks
 

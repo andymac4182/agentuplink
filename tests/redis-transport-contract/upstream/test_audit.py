@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 import audit
+import trial
 from inventory import Case, STREAM_PIN
 
 
@@ -190,10 +191,18 @@ class CaseIsolation(unittest.TestCase):
         return (f"test {name} ... ok\n"
                 "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out;\n")
 
+    def artifact(self, name="upstream", features=("upstream",)):
+        path = self.root / (name + "-current")
+        path.write_text("synthetic")
+        path.chmod(0o700)
+        return {"reason": "compiler-artifact", "profile": {"test": True},
+                "manifest_path": str(audit.MANIFEST), "features": list(features),
+                "target": {"name": name, "kind": ["test"]}, "executable": str(path)}
+
     def test_one_invocation_and_result_for_each_selected_name(self):
-        path = str(self.root / "shared-current")
-        artifact = json.dumps({"reason": "compiler-artifact", "profile": {"test": True},
-                               "target": {"name": "shared"}, "executable": path})
+        entry = self.artifact("shared", ())
+        path = entry["executable"]
+        artifact = json.dumps(entry)
         for mode, flags, names in [("offline", [], ["a"]), ("live", ["--ignored"], ["b"]),
                                    ("full", ["--include-ignored"], ["a", "b"])]:
             outputs = [artifact, "a: test\nb: test\n", "b: test\n", *map(self.ok, names)]
@@ -210,7 +219,7 @@ class CaseIsolation(unittest.TestCase):
         for all_tests, ignored in [("a: test\n", "a: test\n"), ("", ""), ("b: test\n", ""),
                                    ("a: test\na: test\n", ""), ("a: test\nb: test\n", ""),
                                    ("a: test\n", "b: test\n"), ("a: bench\n", "")]:
-            with patch.object(audit, "binaries", return_value={"shared": "executable"}), \
+            with patch.object(audit, "binaries", return_value={"shared": ["executable"]}), \
                     patch.object(audit, "checked_command", side_effect=[all_tests, ignored]), \
                     patch.object(audit, "run_cases") as run, self.assertRaises(ValueError):
                 audit.suite([], {"shared"}, mode="offline", selected={"shared": {"a"}})
@@ -221,11 +230,150 @@ class CaseIsolation(unittest.TestCase):
             names = {f"{module}::{name}" for name in audit.FIXTURE}
             live = {f"{module}::{name}" for name in audit.LIVE_FIXTURE}
             for wrong in (live - {min(live)}, live | {min(names - live)}):
-                with patch.object(audit, "binaries", return_value={binary: "executable"}), \
+                with patch.object(audit, "binaries", return_value={binary: ["executable"]}), \
                         patch.object(audit, "listed", side_effect=[names, wrong]), \
                         patch.object(audit, "run_cases") as run, self.assertRaisesRegex(ValueError, "fixture"):
                     audit.suite([], {binary}, mode="full")
                 run.assert_not_called()
+
+    @staticmethod
+    def contract_listing(transport):
+        # Both binaries can answer every name in the short Twin live trial.
+        live = trial.CONTRACT_LIVE | trial.fixture("server::disposable", audit.LIVE_FIXTURE)
+        if transport:
+            live |= {"acl::info", "setup::roles"}
+        other = trial.SCRIPTED_TRANSPORT if transport else {"runtime::excluded_verbs"}
+        return ["".join(f"{name}: test\n" for name in sorted(items))
+                for items in (live | trial.SCRIPTED | other, live)]
+
+    def test_shared_live_names_require_the_requested_client(self):
+        twin = self.artifact()
+        transport = self.artifact(features=("transport", "upstream"))
+        answers = []
+        for entry, client in ((twin, False), (transport, True)):
+            names = trial.CONTRACT_LIVE | ({"acl::info", "setup::roles"} if client else set())
+            answers.extend([json.dumps(entry), *self.contract_listing(client), *map(self.ok, sorted(names))])
+        with redirect_stderr(self.log), patch.object(audit, "checked_command", side_effect=answers) as run:
+            trial.contracts("live")
+        cases = [call.args[0][-1] for call in run.call_args_list if "--exact" in call.args[0]]
+        self.assertEqual(len(cases), 22)
+        self.assertEqual(set(cases[:10]), trial.CONTRACT_LIVE)
+        self.assertEqual(set(cases[10:]), trial.CONTRACT_LIVE | {"acl::info", "setup::roles"})
+
+        # Even a complete set of matching live names cannot establish identity.
+        for entry, listing, reason in [
+            (transport, self.contract_listing(True), "Cargo features"),
+            (twin, self.contract_listing(True), "wrong client listing"),
+        ]:
+            outputs = [json.dumps(entry), *listing]
+            with redirect_stderr(self.log), patch.object(audit, "checked_command", side_effect=outputs) as run, \
+                    self.assertRaisesRegex(ValueError, reason):
+                trial.contracts("live")
+            self.assertFalse(any("--exact" in call.args[0] for call in run.call_args_list))
+
+    def test_contract_rejects_incomplete_or_unrelated_artifacts(self):
+        entry = self.artifact()
+        wrong = [
+            {k: v for k, v in entry.items() if k != "features"},
+            dict(entry, features=["upstream", "upstream"]),
+            dict(entry, features=["upstream", "upstream-seeds"]),
+            dict(entry, manifest_path=str(self.root / "Cargo.toml")),
+            dict(entry, target={"name": "upstream", "kind": ["bin"]}),
+        ]
+        for item in wrong:
+            with patch.object(audit, "cargo", return_value=json.dumps(item)), \
+                    patch.object(audit, "listed") as listing, self.assertRaises(ValueError):
+                trial.contracts("live")
+            listing.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "Unix private target")
+    def test_executable_cannot_be_a_link_or_alias_another_target(self):
+        entry = self.artifact("real", ())
+        other = self.root / "alias"
+        other.symlink_to(entry["executable"])
+        alias = dict(entry, executable=str(other), target={"name": "upstream_tls", "kind": ["test"]})
+        with patch.object(audit, "cargo", return_value=json.dumps(alias)), \
+                self.assertRaisesRegex(ValueError, "regular executable"):
+            audit.binaries([], {"upstream_tls"})
+        other.unlink()
+        other.hardlink_to(entry["executable"])
+        output = "\n".join(map(json.dumps, (entry, alias)))
+        with patch.object(audit, "cargo", return_value=output), \
+                self.assertRaisesRegex(ValueError, "duplicate test executable"):
+            audit.binaries([], {"real", "upstream_tls"})
+
+    def test_seed_feature_and_registration_must_agree(self):
+        marker = {"setup::urls"}
+        seeds = {f"wire::seeds::case_{i}" for i in range(24)}
+        entry = self.artifact(features=("upstream-seeds", "transport", "upstream"))
+        options = ["--features", "transport", "--features", "upstream-seeds", "--test", "upstream"]
+        with patch.object(audit, "cargo", return_value=json.dumps(entry)):
+            features = audit.binaries(options, {"upstream"})["upstream"].features
+        audit.check_client(marker | seeds, set(), features)
+        for names, ignored, enabled in [
+            (marker, set(), features),
+            (marker | seeds, {min(seeds)}, features),
+            (marker | seeds, set(), features - {"upstream-seeds"}),
+            (marker | seeds, marker, features),
+            (marker | seeds | {"runtime::excluded_verbs"}, set(), features),
+        ]:
+            with self.assertRaises(ValueError):
+                audit.check_client(names, ignored, enabled)
+
+    def test_replacing_twin_after_listing_prevents_first_live_case(self):
+        entry = self.artifact()
+        path = Path(entry["executable"])
+        listed = audit.listed
+
+        def swap_after_listing(*args):
+            result = listed(*args)
+            if "--ignored" in args:
+                previous = path.stat()
+                other = self.root / "transport"
+                other.write_text("transport")
+                other.chmod(0o700)
+                os.utime(other, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+                self.assertEqual(other.stat().st_size, previous.st_size)
+                other.replace(path)
+            return result
+
+        outputs = [json.dumps(entry), *self.contract_listing(False)]
+        with redirect_stderr(self.log), patch.object(audit, "listed", side_effect=swap_after_listing), \
+                patch.object(audit, "checked_command", side_effect=outputs) as run, \
+                self.assertRaisesRegex(ValueError, "executable changed"):
+            trial.contracts("live")
+        self.assertEqual(run.call_count, 3)
+
+    def test_in_place_change_invalidates_listing_or_passing_result(self):
+        for phase in (1, 2, 3):
+            entry = self.artifact()
+            outputs = [json.dumps(entry), *self.contract_listing(False), self.ok(min(trial.CONTRACT_LIVE))]
+            responses = enumerate(outputs)
+
+            def change_while_running(command, **kwargs):
+                index, output = next(responses)
+                if index == phase:
+                    Path(entry["executable"]).write_text("changed in place")
+                return output
+
+            with self.subTest(phase=phase), redirect_stderr(self.log), \
+                    patch.object(audit, "checked_command", side_effect=change_while_running) as run, \
+                    self.assertRaisesRegex(ValueError, "executable changed"):
+                trial.contracts("live")
+            self.assertEqual(run.call_count, phase + 1)
+
+    def test_offline_repeats_check_the_new_artifact_before_dispatch(self):
+        # The repeat build is selected again after the contract probes.
+        # Its TLS check cannot go missing or become ignored.
+        names = trial.fixture("disposable", audit.FIXTURE)
+        ignored = trial.fixture("disposable", audit.LIVE_FIXTURE)
+        artifact = json.dumps(self.artifact("real", ()))
+        for tests, skipped in [(names, ignored), (names | {audit.TLS_GUARD}, ignored | {audit.TLS_GUARD})]:
+            with patch.object(audit, "cargo", return_value=artifact), \
+                    patch.object(audit, "listed", side_effect=[tests, skipped]), \
+                    patch.object(audit, "run_cases") as run, self.assertRaisesRegex(ValueError, "repeat"):
+                trial.repeat_offline()
+            run.assert_not_called()
 
     def test_doctest_names_and_listing_totals(self):
         name = "crates/redis-twin/src/lib.rs - (line 11)"
@@ -236,6 +384,60 @@ class CaseIsolation(unittest.TestCase):
         with patch.object(audit, "checked_command", return_value=listing.replace("1 test,", "2 tests,")):
             with self.assertRaisesRegex(ValueError, "incomplete"):
                 audit.listed(["docs"])
+
+    def test_twin_doctests_use_unique_filters_and_keep_full_names(self):
+        names = [f"crates/redis-twin/src/lib.rs - (line {n})" for n in (11, 27)]
+
+        def rustdoc(command, **kwargs):
+            if "--list" in command:
+                return "".join(f"{name}: test\n" for name in reversed(names))
+            # Model the observed successful command with zero selected cases.
+            if "--exact" in command:
+                return "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out;\n"
+            token = command[-1]
+            self.assertEqual(token.split(), [token])
+            match, = [name for name in names if token in name]
+            return self.ok(match)
+
+        with redirect_stderr(self.log), patch.object(audit, "checked_command", side_effect=rustdoc) as run:
+            trial.twin_doctests()
+        commands = [c.args[0] for c in run.call_args_list]
+        docs = ["cargo", "test", "--locked", "--offline", "-j", "1", "-p", "redis-twin", "--doc", "--"]
+        self.assertEqual(commands, [[*docs, "--list", "--format=terse"],
+                                    *[[*docs, "--test-threads=1", "--format=pretty", token]
+                                      for token in ("11)", "27)")]])
+
+    def test_twin_doctests_reject_ambiguous_inventory_before_dispatch(self):
+        for entries in [(), ("11",), ("11", "27", "33"), ("11", "111"), ("11", "11"), ("11", "x")]:
+            listing = "".join(f"file-{i}.rs - (line {n}): test\n" for i, n in enumerate(entries))
+            with self.subTest(entries=entries), \
+                    patch.object(audit, "checked_command", side_effect=[listing]) as run, \
+                    self.assertRaisesRegex(ValueError, "doctest"):
+                trial.twin_doctests()
+            run.assert_called_once()
+
+    def test_doctest_filter_never_relaxes_result_or_cleanup_checks(self):
+        a, b = ("lib.rs - (line 11)", "lib.rs - (line 27)")
+        listing = f"{a}: test\n{b}: test\n"
+        for output in ["test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out;\n",
+                       self.ok("11)"), self.ok("other.rs - (line 11)"), self.ok(b),
+                       self.ok(a) + self.ok(b), self.ok(a).replace("0 ignored", "1 ignored")]:
+            with self.subTest(output=output), redirect_stderr(self.log), \
+                    patch.object(audit, "checked_command", side_effect=[listing, output]) as run, \
+                    self.assertRaises(ValueError):
+                trial.twin_doctests()
+            self.assertEqual(run.call_count, 2)
+
+        def leave_residue(command, **kwargs):
+            if "--list" in command:
+                return listing
+            (self.root / "redis-contract-doc").mkdir()
+            return self.ok(a)
+
+        with redirect_stderr(self.log), patch.object(audit, "checked_command", side_effect=leave_residue) as run, \
+                self.assertRaisesRegex(ValueError, "fixture residue"):
+            trial.twin_doctests()
+        self.assertEqual(run.call_count, 2)
 
     def test_bad_result_failure_or_timeout_stops_before_the_next_case(self):
         for result in ["", self.ok("other"), self.ok("a") + self.ok("b"),

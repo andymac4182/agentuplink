@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, TemporaryFile
@@ -187,10 +188,35 @@ def clean_target():
     return target
 
 
+def executable_id(path):
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK),
+            f"expected a regular executable for {path.name}")
+    # Catch replacement and in-place writes without rereading an entire
+    # binary per case. Execution alone can update atime, so omit it.
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+@dataclass(frozen=True)
+class Executable:
+    path: Path
+    identity: tuple[int, ...]
+    features: frozenset[str]
+
+    def check(self):
+        require(executable_id(self.path) == self.identity, f"test executable changed: {self.path.name}")
+
+
 def binaries(options, targets):
     # Only executables emitted by this exact build. A shared target can
     # hold both versions of upstream, and old binaries after a source edit.
     root = clean_target()
+    # Both contract clients build a target named upstream. Match Cargo's
+    # enabled features to this invocation, including the implied feature.
+    features = {name for i, flag in enumerate(options) if flag == "--features"
+                for name in options[i + 1].replace(",", " ").split()}
+    if "upstream-seeds" in features:
+        features.add("upstream")
     output = cargo("test", *options, "--no-run", "--message-format=json")
     found = {}
     for line in output.splitlines():
@@ -200,16 +226,37 @@ def binaries(options, targets):
             continue
         name = entry["target"]["name"]
         path = Path(entry["executable"])
-        require(name not in found and path.is_absolute() and path.resolve().is_relative_to(root.resolve())
-                and str(path) not in found.values(),
+        require(name not in found and path.is_absolute() and path.resolve().is_relative_to(root.resolve()),
                 f"ambiguous or non-private executable for {name}")
-        found[name] = str(path)
+        if name == "upstream":
+            require(entry.get("manifest_path") == str(MANIFEST) and entry["target"].get("kind") == ["test"]
+                    and {"upstream"} <= features <= {"upstream", "upstream-seeds", "transport"},
+                    "unexpected upstream test target")
+        reported = entry.get("features")
+        require(isinstance(reported, list) and all(isinstance(f, str) for f in reported)
+                and sorted(reported) == sorted(features),
+                f"{name}: expected Cargo features {sorted(features)}, got {reported}")
+        identity = executable_id(path)
+        require(all(other.path != path and other.identity[:2] != identity[:2] for other in found.values()),
+                f"duplicate test executable for {name}")
+        found[name] = Executable(path, identity, frozenset(features))
     require(found.keys() == set(targets), f"expected binaries {sorted(targets)}, got {sorted(found)}")
     return found
 
 
+def test_output(command, *args, **kwargs):
+    # Rustdoc is launched through Cargo. For built tests retain the same
+    # artifact from selection through both listings and every result.
+    if isinstance(command, Executable):
+        command.check()
+        output = checked_command([str(command.path), *args], **kwargs)
+        command.check()
+        return output
+    return checked_command([*command, *args], **kwargs)
+
+
 def listed(command, *flags):
-    output = checked_command([*command, "--list", "--format=terse", *flags], timeout=30, echo=False)
+    output = test_output(command, "--list", "--format=terse", *flags, timeout=30, echo=False)
     lines = [line for line in output.splitlines() if line]
     if lines and (summary := re.fullmatch(r"(\d+) tests?, 0 benchmarks", lines[-1])):
         lines.pop()
@@ -219,42 +266,64 @@ def listed(command, *flags):
     return set(names)
 
 
+def run_case(command, name, *selection):
+    # Selectors can differ for rustdoc. Only the full listed name earns a pass.
+    clean_target()
+    print(f"Checking {name}", file=sys.stderr, flush=True)
+    try:
+        output = test_output(command, "--test-threads=1", "--format=pretty", *selection, timeout=60)
+        passed(output, exact=name)
+    finally:
+        clean_target()
+
+
 def run_cases(command, names, *flags):
     # One process per case. Serial libtest alone keeps going after failure.
     require(names, "empty case selection")
     for name in sorted(names):
-        clean_target()
-        print(f"Checking {name}", file=sys.stderr, flush=True)
-        try:
-            output = checked_command([*command, "--test-threads=1", "--format=pretty",
-                                      *flags, "--exact", name], timeout=60)
-            passed(output, exact=name)
-        finally:
-            clean_target()
+        run_case(command, name, *flags, "--exact", name)
+
+
+def check_client(names, ignored, features):
+    # All ten Twin live trial names also occur in Transport. Verify a
+    # mutually exclusive pair of scripted cases before dispatching any.
+    marker = "setup::urls" if "transport" in features else "runtime::excluded_verbs"
+    require(names & {"setup::urls", "runtime::excluded_verbs"} == {marker} and marker not in ignored,
+            f"wrong client listing for {sorted(features)}")
+    seeds = {name for name in names if name.startswith("wire::seeds::")}
+    require(len(seeds) == (24 if "upstream-seeds" in features else 0) and not seeds & ignored,
+            f"wrong seed listing for {sorted(features)}")
+
+
+def roster(target, program):
+    names = listed(program)
+    ignored = listed(program, "--ignored")
+    require(ignored <= names, f"{target}: inconsistent ignored listing")
+    if target in FIXTURE_MODULES:
+        module = FIXTURE_MODULES[target]
+        check_fixture(names, target, module, FIXTURE)
+        check_fixture(ignored, target, module, LIVE_FIXTURE)
+    if target == "upstream":
+        check_client(names, ignored, program.features)
+    return names, ignored
 
 
 def suite(options, targets, *, mode, selected=None):
     """Run one explicit slice of a fresh build, retaining the binary identity."""
     flags = {"offline": (), "live": ("--ignored",), "full": ("--include-ignored",)}[mode]
-    paths = binaries(options, targets)
+    programs = binaries(options, targets)
     if selected is not None:
-        require(selected.keys() == paths.keys() and mode != "full", "incomplete binary selection")
+        require(selected.keys() == programs.keys() and mode != "full", "incomplete binary selection")
     results = {}
-    for target, path in sorted(paths.items()):
-        names = listed([path])
-        ignored = listed([path], "--ignored")
-        require(ignored <= names, f"{target}: inconsistent ignored listing")
-        if target in FIXTURE_MODULES:
-            module = FIXTURE_MODULES[target]
-            check_fixture(names, target, module, FIXTURE)
-            check_fixture(ignored, target, module, LIVE_FIXTURE)
+    for target, program in sorted(programs.items()):
+        names, ignored = roster(target, program)
         available = {"offline": names - ignored, "live": ignored, "full": names}[mode]
         wanted = available if selected is None or selected[target] is None else selected[target]
         require(wanted <= available, f"{target}: missing or wrong mode: {sorted(wanted-available)}")
         if mode == "offline":
             require(available == wanted, f"{target}: unreviewed offline checks: {sorted(available-wanted)}")
         print(f"Checking {target} ({mode})", file=sys.stderr, flush=True)
-        run_cases([path], wanted, *flags)
+        run_cases(program, wanted, *flags)
         results[target] = wanted
         print(f"{target}: {len(wanted)} {mode} checks passed", file=sys.stderr)
     return results

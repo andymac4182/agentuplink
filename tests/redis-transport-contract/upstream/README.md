@@ -36,6 +36,9 @@ contract checks on Unix. Transport alone has the Bloom, vector schema,
 URL and two stream checks. Only Twin has `runtime::excluded_verbs`.
 Both clients run the library checks, including the request, reply, wire
 and pool tests. Every case has a separate invocation and residue check.
+The [Twin doctest check](../../../docs/testing.md#coordinator-runner-check)
+uses unique whitespace-free filters and verifies full result names.
+Other Rust cases keep `--exact`.
 The two scripted cleanup workers re-enter their test binary with a
 private directory and a held loopback port. They start no Redis and
 accept no traffic. No seeded input is supplied. The full audit requires
@@ -386,6 +389,13 @@ checks the union against the mapping. Missing, skipped, failed or
 ambiguous results fail the audit. Static audits also
 reject any link to a local-only check. Logs and totals go to stderr. An
 audit that fails does not write a results table.
+
+Both clients have an `upstream` test executable. The runner checks the
+manifest, Cargo features and seed registrations. It expects only Twin
+to list `runtime::excluded_verbs` and only Transport to list `setup::urls`.
+Before and after each listing and case it compares the executable's
+device, inode, size, modification time and change time with the initial
+selection. Keep the private target exclusive throughout the run.
 
 The audit also requires the exact supervisor tests for each integration
 binary. On Unix there are nine under `server::disposable` for each client
