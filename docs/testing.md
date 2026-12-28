@@ -1287,12 +1287,12 @@ cargo test --locked -p tunnel-http-bridge --test body_zstd a_websocket_is_never_
 cargo clippy --locked -p tunnel-sealed --all-targets -- -D warnings
 ```
 
-[The flow tests](../crates/tunnel-sealed/src/tests/flow.rs) open one sealed
-WebSocket over bounded in-memory streams. They use the real app and machine,
-TLS, HTTP/2 and a TCP service on `127.0.0.1`. A small exchange completes before
-each case. The service normally closes the HTTP/1 socket after its reply so a
-pooled socket cannot hide a leaked permit. The pooling cases explicitly
-require the next request on the same socket.
+Each [loopback session](../crates/tunnel-sealed/src/tests/flow.rs) opens one
+sealed WebSocket over bounded in-memory streams. The real app and machine
+use TLS, HTTP/2 and a TCP service on `127.0.0.1`. A small exchange completes
+at the start of the session. The service normally closes the HTTP/1 socket
+after its reply so a pooled socket cannot hide a leaked permit. The pooling
+cases check exactly which requests use the same socket.
 
 For each direction, the generator produces 18 MiB plus 17 bytes in 32 KiB
 pieces with the offset in every word. Identity encoding keeps these bodies
@@ -1371,6 +1371,27 @@ This catches treating the end of production as a completed flush.
 Rerun these cases on Hyper upgrades. [Upload cancellation](../crates/tunnel-sealed/src/upload.rs)
 uses the HTTP/2 task that drives a pending request body and the HTTP/1
 writer's flush before the socket returns to the pool.
+
+The following focused run at `137ecb5cad8a4c4d94089d846a9aa5f6bb147e8d`
+passed 44 tests in 15.41 s, including the eight early response cases and
+the nine earlier flow tests. The optional probe stayed ignored and 47
+tests were filtered out.
+
+```sh
+cargo test --locked -p tunnel-sealed --lib -- --test-threads=1 \
+  tests::flow:: packed::tests:: tests::smaller:: tests::share:: \
+  tests::a_websocket tests::a_service_that_never_answers_is_let_go \
+  tests::an_answer_cut_short_is_an_error \
+  tests::crowd::an_upload_that_was_cut_does_not_look_whole \
+  tests::a_removed_app_is_out_with_all_it_has_open \
+  tests::the_same_machine_takes_tls_that_was_passed_through
+```
+
+This run used Rust 1.100.1 on shared macOS 27.0 arm64 with one build job,
+incremental compilation off and dev and test debug information disabled.
+The one-minute load averages before and after the run were 9.91 and 15.74,
+with 10,207 and 10,151 MiB of swap in use. These are local functional
+checks. The full crate and timing results below predate this fix.
 
 #### Optional sealed reuse and progress probe
 
