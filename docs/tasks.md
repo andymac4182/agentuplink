@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T13:43:16+10:00
+Last updated: 2026-12-28T13:44:42+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5955,3 +5955,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T12:54:24+10:00 | REDIS-RS-09 | Proof handoff | Murre should check all three exits through `Scanner::whole`. After debiting the consumed bytes and accounting for array children, `owed - 1` must fit both unused slots and `remaining_bytes / 3`. Equality is valid, including zero on a final reply. Do not precharge later replies or apply this rule to a nested `More` with prepaid slots. Auk should keep `Owed.left` and `Turn.left` per request, decrement only on `Whole`, preserve shared debt after cancellation or expiry and renew only between requests. These post-dispatch budget and flush errors leave the outcome unknown and prevent reuse. |
 | 2026-12-28T13:28:54+10:00 | AU-REDIS-FIXTURE-03 | cleanup review | At `84404c2a` a malformed acknowledgement could hide a fallback kill. Require the requested exit cause before accepting the readiness error, including SIGKILL for a Unix kill. Keep the cleanup and listener checks on both paths. |
 | 2026-12-28T13:28:54+10:00 | AU-REDIS-FIXTURE-05 | integration and failure isolation | Joined main `4eaec5c4`, the lease changes at `72d9d269` and the parser changes at `7279fcc9` over `301ce07a` at `14840ac1`. A serial multi-test harness could run more fixtures after failure. Require a separate invocation, one matching result and a residue check for each case. Reconcile the joined registrations and both pinned decision sets before handing off the trial. |
+| 2026-12-28T13:44:42+10:00 | AU-REDIS-FIXTURE-03 | static review | At `dff0668f6d4717ee628c3f3295cd2895391e33f8` the original wait must prove exit 204 for EOF and SIGKILL for a Unix kill. A fallback timeout or invalid registration wins over the malformed acknowledgement. [Direct formatting and static checks](testing.md#static-review-of-the-joined-fixtures) passed. The new Unix status regression and live cleanup await execution. |
+| 2026-12-28T13:44:42+10:00 | AU-REDIS-FIXTURE-05 | static review | At `dff0668f` the [isolated runner](testing.md#static-review-of-the-joined-fixtures) passed 22 in-process Python checks with child launches disabled. The two local decision sets reconcile with 222 Transport and 139 Twin contract declarations each. Mocked selections preserved the 35 short live cases and all prior focused coverage. No Cargo, Redis, native builds, upstream audits or process tests ran. Keep open for the coordinator's staged trial after clearance. |

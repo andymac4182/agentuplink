@@ -141,6 +141,69 @@ The runner repeats the four Transport checks for close, parent loss,
 exit attribution and TLS cancellation three times each. The Python
 suite includes two process tests, so it also needs subprocess clearance.
 
+#### Static review of the joined fixtures
+
+At `dff0668f6d4717ee628c3f3295cd2895391e33f8` on macOS arm64,
+direct rustfmt with Rust 1.100.1 and 22 in-process Python 3.14.5 tests
+passed. The two process tests were excluded. To repeat only these
+checks from the repository root, without creating a target, run
+
+```sh
+RUSTUP_TOOLCHAIN=1.100.1 rustfmt --edition 2024 --check \
+  crates/redis-transport/tests/support/disposable.rs crates/redis-transport/tests/real.rs \
+  crates/redis-transport/tests/upstream_tls.rs crates/redis-twin/tests/redis.rs \
+  tests/redis-transport-contract/tests/upstream/main.rs
+TMPDIR="$PWD" python3 -I -B - <<'PY'
+from pathlib import Path
+import sys
+import unittest
+
+def local_only(event, args):
+    if event.startswith(("subprocess.", "socket.connect", "socket.bind", "os.system",
+                         "os.spawn", "os.fork", "os.exec", "os.posix_spawn", "os.kill")):
+        raise AssertionError(event)
+
+sys.addaudithook(local_only)
+sys.path.insert(0, str(Path("tests/redis-transport-contract/upstream").resolve()))
+import test_audit, test_inventory
+groups = (test_inventory.SourceGuards, test_audit.Decisions, test_audit.CaseIsolation,
+          test_audit.Results)
+checks = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(g) for g in groups)
+result = unittest.TextTestRunner(failfast=True).run(checks)
+sys.exit(0 if result.wasSuccessful() and not result.skipped and result.testsRun else 1)
+PY
+```
+
+The table counts Unix declarations and the two Twin documentation
+examples. It does not report execution. A static comparison followed
+the module and feature gates, the shared helper and the seed macro.
+For each pin, the local decisions link 200 Transport and 117 Twin
+contract names, including the seeds. Each client adds 11 local-only
+cases, nine supervisor cases and two identity guards. The 1,498 and
+1,500 decision keys retain their previous dispositions. No upstream
+tree was read.
+
+| Target | Offline | Live | Seed | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Transport crate | 152 | 19 | 0 | 171 |
+| Twin crate, including docs | 144 | 5 | 0 | 149 |
+| Transport contract | 65 | 133 | 24 | 222 |
+| Twin contract | 61 | 54 | 24 | 139 |
+
+With command execution replaced by synthetic listings and results,
+the selections retained all previous offline filters, the 35 short live
+cases and all 14 cases in each two-crate fault repeat. The new Unix
+exit-status test appears in five binaries. The focused set grows from
+187 to 192 distinct checks across the Twin suite, the other short
+live cases and the additional lifecycle checks. Each full audit selects
+393 Transport and 139 Twin checks, plus both in-memory probes.
+
+No Cargo, Clippy, native compilation, Rust test, Redis server or full
+audit ran at this revision. Confirm Cargo artifact selection, actual
+libtest and doctest output, owner exit status and residue handling in
+the cleared trial. A failed OS kill or permanently suspended supervisor
+can still delay reaping indefinitely.
+
 #### Offline cleanup results
 
 At `84404c2a0060eb92fe5aa54ed78a6a868211c072` on macOS 27.0 arm64 with Rust
