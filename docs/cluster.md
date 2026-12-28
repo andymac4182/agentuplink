@@ -798,7 +798,11 @@ an individual session. It counts an outstanding rotation hold as busy. When
 an older HTTP stream finishes and a newer one is still open, one exit at a
 time can pause new HTTP admission for up to 250 ms if it is eligible to go.
 A new request gets the existing owner-not-ready response before dispatch.
-The ingress can retry under its existing movement deadline. Admitted streams
+The ingress can retry under its existing movement deadline. A
+`rolling-update` ingress whose next backoff would exhaust the 500 ms
+unchanged-owner wait can make one last attempt at 480 ms after a typed
+owner-not-ready refusal. The owner and grant are checked again. A timeout
+or a submitted call with an unknown outcome never qualifies. Admitted streams
 keep running, rotation holds retain their rules and the actor adds no queue.
 If the exit stays busy, admission resumes for at least 500 ms before another
 pause. The final quarter and the overall stop deadline remain unchanged.

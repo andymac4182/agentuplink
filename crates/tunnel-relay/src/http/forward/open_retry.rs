@@ -107,7 +107,7 @@ pub(super) enum OpenRefusal {
 enum NotReady {
     /// A scheduled data rotation, and the owner's hold is full or too slow.
     Freeze,
-    /// The exit has no usable data connection now.
+    /// The owner has no usable data connection or has paused new OPENs.
     Recovery,
 }
 
@@ -498,6 +498,38 @@ impl Retry {
         Err(response)
     }
 
+    /// Schedule the next lookup for an owner still present. The ordinary
+    /// backoff can skip the end of a 250 ms admission pause. Only a typed
+    /// pre-dispatch refusal on an unchanged owner gets one last attempt,
+    /// leaving a permit polling interval inside the original half second.
+    fn next_owner_try(
+        &mut self,
+        now: Instant,
+        new: bool,
+        refusal: &OpenRefusal,
+        deadline: Instant,
+    ) -> Option<Instant> {
+        let delay = self.delay;
+        self.delay = (delay * 2).min(LONGEST_DELAY);
+        let until = if new {
+            deadline
+        } else {
+            self.began + LONGEST_LETTING_GO
+        };
+        if now + delay < until {
+            return Some(now + delay);
+        }
+        if new
+            || !crate::relay_beacon::ROLLING_UPDATE
+            || refusal.not_ready() != Some(NotReady::Recovery)
+        {
+            return None;
+        }
+        // Absolute, so another refusal at this instant cannot spin.
+        let last = until - PERMIT_DELAY;
+        (now < last).then_some(last)
+    }
+
     /// The next try of a call whose exit is on its way to another relay, or
     /// whose way to that relay broke.
     async fn after_move(
@@ -560,18 +592,14 @@ impl Retry {
                     matches!(came, Ok(Ok(_)))
                 }
                 Ok(Whereabouts::Here { new }) => {
-                    let delay = self.delay;
-                    self.delay = (delay * 2).min(LONGEST_DELAY);
-                    let until = if new {
-                        deadline
-                    } else {
-                        self.began + LONGEST_LETTING_GO
+                    let Some(at) = self.next_owner_try(Instant::now(), new, &refusal, deadline)
+                    else {
+                        return false;
                     };
-                    let ready = Instant::now() + delay < until;
-                    if ready {
-                        sleep(delay).await;
-                    }
-                    ready
+                    tokio::time::sleep_until(at).await;
+                    !crate::relay_beacon::ROLLING_UPDATE
+                        || new
+                        || Instant::now() < self.began + LONGEST_LETTING_GO
                 }
             }
         };
@@ -721,6 +749,63 @@ async fn check_again(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unchanged_owner_can_resume_before_the_last_try() {
+        let began = Instant::now();
+        let at = |ms| began + Duration::from_millis(ms);
+        let deadline = began + MAX_MOVE_WAIT;
+        for refusal in [
+            OpenRefusal::Local(RelayError::OwnerNotReady),
+            OpenRefusal::Peer(PeerRuntimeError::OwnerNotReady {
+                retry_after_ms: OWNER_NOT_READY_RETRY_AFTER_MS,
+            }),
+        ] {
+            let mut retry = Retry::new(Some(began));
+            // Admission closes at 175 ms. The 200 ms backoff after 325 ms
+            // used to give up before it reopened at 425 ms.
+            let mut again = |now| retry.next_owner_try(at(now), false, &refusal, deadline);
+            assert_eq!(again(175), Some(at(225)));
+            assert_eq!(again(225), Some(at(325)));
+            let last = again(325);
+            if crate::relay_beacon::ROLLING_UPDATE {
+                assert_eq!(last, Some(at(480)));
+                assert!((at(425)..at(500)).contains(&last.expect("one last try")));
+            } else {
+                assert_eq!(last, None);
+            }
+            assert_eq!(again(480), None);
+            assert_eq!(again(500), None);
+        }
+    }
+
+    #[test]
+    fn no_final_owner_try_after_other_refusals_or_a_changed_owner_deadline() {
+        let began = Instant::now();
+        let now = began + Duration::from_millis(325);
+        let mut retry = Retry::new(Some(began));
+        retry.delay = Duration::from_millis(200);
+        for refusal in [
+            OpenRefusal::LocalTimeout,
+            OpenRefusal::Local(RelayError::DeviceOffline),
+            OpenRefusal::Peer(PeerRuntimeError::Closed),
+            OpenRefusal::Peer(PeerRuntimeError::Transport(PeerTransportError::Timeout)),
+            OpenRefusal::Peer(PeerRuntimeError::RotationFreeze {
+                retry_after_ms: 250,
+            }),
+        ] {
+            assert_eq!(
+                retry.next_owner_try(now, false, &refusal, began + MAX_MOVE_WAIT),
+                None
+            );
+        }
+        let refused = OpenRefusal::Local(RelayError::OwnerNotReady);
+        let deadline = began + MAX_MOVE_WAIT;
+        assert_eq!(
+            retry.next_owner_try(deadline - FIRST_DELAY, true, &refused, deadline),
+            None
+        );
+    }
 
     #[test]
     fn only_a_refusal_before_dispatch_allows_another_try() {
