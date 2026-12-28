@@ -6,7 +6,7 @@ use std::{
     future::poll_fn,
     io,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use bytes::Bytes;
@@ -20,7 +20,7 @@ use hyper_util::client::legacy::{
 use tokio::sync::oneshot;
 
 use crate::{
-    app, pass_on,
+    app, packed, pass_on,
     share::{Connector, after_flush, cancel_upload},
 };
 
@@ -96,8 +96,13 @@ impl<F: Future<Output = ()> + Send + 'static> hyper::rt::Executor<F> for AppExec
 }
 
 enum Writer {
-    App { deferred: bool },
-    Service(CaptureConnection),
+    App {
+        deferred: bool,
+    },
+    Service {
+        connection: CaptureConnection,
+        remaining: Option<u64>,
+    },
 }
 
 struct Sending<E> {
@@ -106,14 +111,21 @@ struct Sending<E> {
     end: Option<oneshot::Sender<()>>,
 }
 
-impl<E> Drop for Sending<E> {
-    fn drop(&mut self) {
-        // The last frame can still be buffered in the HTTP/1 driver.
-        if let Writer::Service(connection) = &self.writer
+impl<E> Sending<E> {
+    fn notify_after_flush(&mut self) {
+        if let Writer::Service { connection, .. } = &self.writer
             && let Some(end) = self.end.take()
         {
             after_flush(connection, end);
         }
+    }
+}
+
+impl<E> Drop for Sending<E> {
+    fn drop(&mut self) {
+        // For a streaming body without a known length the driver drops
+        // the body when it queues the end of the message.
+        self.notify_after_flush();
     }
 }
 
@@ -130,13 +142,18 @@ impl<E: From<io::Error>> HttpBody for Sending<E> {
             Writer::App { deferred } if this.end.is_some() => {
                 // Hyper tries the body once on the shared connection before
                 // giving a pending body its own task. Defer that first poll.
-                if UPLOAD.try_with(|slot| slot.set(this.end.take())).is_err() && !*deferred {
+                if UPLOAD.try_with(|slot| slot.set(this.end.take())).is_ok() {
+                    // Hand control back to AppExecutor. Its cancellation
+                    // check must run before even a ready source is polled.
+                    return Poll::Pending;
+                }
+                if !*deferred {
                     *deferred = true;
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
             }
-            Writer::Service(_) => {
+            Writer::Service { .. } => {
                 // The socket may be writable while the app is waiting for
                 // the reply before it produces the next request frame.
                 if let Some(end) = &mut this.end
@@ -148,7 +165,22 @@ impl<E: From<io::Error>> HttpBody for Sending<E> {
             }
             Writer::App { .. } => {}
         }
-        Pin::new(&mut this.body).poll_frame(cx)
+        let item = ready!(Pin::new(&mut this.body).poll_frame(cx));
+        if let Writer::Service {
+            remaining: Some(left),
+            ..
+        } = &mut this.writer
+            && let Some(Ok(frame)) = &item
+            && let Some(data) = frame.data_ref()
+        {
+            *left = left.saturating_sub(data.len() as u64);
+            if *left == 0 {
+                // A full HTTP/1 queue can flush the final data before
+                // dropping this body. Register for that flush now.
+                this.notify_after_flush();
+            }
+        }
+        Poll::Ready(item)
     }
 
     fn is_end_stream(&self) -> bool {
@@ -205,12 +237,18 @@ pub(crate) async fn to_service(
     let upload = if request.body().is_end_stream() {
         None
     } else {
+        // Hyper can infer Content-Length from an exact body size.
+        let remaining =
+            packed::length(request.headers()).or_else(|| request.body().size_hint().exact());
         let connection = capture_connection(&mut request);
         let (end, flushed) = oneshot::channel();
         request = request.map(|body| {
             Sending {
                 body,
-                writer: Writer::Service(connection.clone()),
+                writer: Writer::Service {
+                    connection: connection.clone(),
+                    remaining,
+                },
                 end: Some(end),
             }
             .boxed()

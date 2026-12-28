@@ -192,7 +192,7 @@ struct StopUpload {
     after: mpsc::Sender<oneshot::Sender<()>>,
 }
 
-/// The request body is gone, but bytes may still be in the HTTP/1 buffer.
+/// Acknowledge the end of the request only after the HTTP/1 buffer drains.
 pub(crate) fn after_flush(capture: &CaptureConnection, flushed: oneshot::Sender<()>) {
     if let Some(connection) = capture.connection_metadata().as_ref() {
         let mut extras = Extensions::new();

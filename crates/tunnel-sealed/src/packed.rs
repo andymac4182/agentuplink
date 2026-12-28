@@ -122,7 +122,7 @@ fn plain_number(value: &HeaderValue) -> Option<u64> {
     digits.then(|| text.parse().ok()).flatten()
 }
 
-fn length(headers: &HeaderMap) -> Option<u64> {
+pub(crate) fn length(headers: &HeaderMap) -> Option<u64> {
     plain_number(headers.get(header::CONTENT_LENGTH)?)
 }
 
