@@ -627,7 +627,7 @@ async fn redis_transport_switch_survives_restart_and_returns_to_default() {
     assert!(
         fs::read_to_string(&log)
             .unwrap()
-            .contains("Redis transport in use: authorization")
+            .contains("tunnel-relay: Redis transport in use: authorization fallbacks=0\n")
     );
     assert!(machine.add_tenant());
     a_token_later().await;
@@ -647,7 +647,7 @@ async fn redis_transport_switch_survives_restart_and_returns_to_default() {
     tokio::time::timeout(SOON, async {
         while !fs::read_to_string(&log)
             .unwrap()
-            .contains("Redis transport in use: off")
+            .contains("tunnel-relay: Redis transport in use: off fallbacks=0\n")
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -655,4 +655,106 @@ async fn redis_transport_switch_survives_restart_and_returns_to_default() {
     .await
     .expect("relay did not confirm return to redis-rs");
     machine.until("ok").await;
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server"]
+async fn redis_transport_switch_reports_a_fallback_even_after_repair() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::{Barrier, mpsc};
+    use tunnel_catalog::{Catalog, RedisCatalog, RedisTransport};
+    use tunnel_relay::redis_transport::use_configured;
+
+    let mut machine = Machine::new().await;
+    let port = machine.redis_port;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        machine.start_redis(DURABLE).await;
+        // Each time the proxy is armed, spoil one reply from this primary.
+        // No watcher subscribes until after the lane has fallen back.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let spoil = Arc::new(AtomicBool::new(false));
+        let arm = Arc::clone(&spoil);
+        let (pause, mut next) = mpsc::channel::<Arc<Barrier>>(1);
+        let proxy = tokio::spawn(async move {
+            for _ in 0..2 * tunnel_catalog::LANE_CONNECTIONS {
+                let (mut client, _) = listener.accept().await.unwrap();
+                if let Ok(gate) = next.try_recv() {
+                    gate.wait().await; // the new connection has arrived
+                    gate.wait().await; // the existing lane has fallen back
+                }
+                let spoil = Arc::clone(&spoil);
+                tokio::spawn(async move {
+                    let mut redis = TcpStream::connect(("127.0.0.1", port)).await?;
+                    let (mut requests, mut replies) = client.split();
+                    let (mut from, mut to) = redis.split();
+                    let forward = async {
+                        let mut buf = [0; 4096];
+                        while let n @ 1.. = from.read(&mut buf).await? {
+                            if spoil.swap(false, Ordering::AcqRel) {
+                                return replies.write_all(b"?unreadable\r\n").await;
+                            }
+                            replies.write_all(&buf[..n]).await?;
+                        }
+                        Ok(())
+                    };
+                    tokio::select! {
+                        result = tokio::io::copy(&mut requests, &mut to) => result.map(drop),
+                        result = forward => result,
+                    }
+                });
+            }
+        });
+        let catalog = RedisCatalog::connect(&url, "fleet-check").await.unwrap();
+        let mode = RedisTransport::Maintenance;
+        let prefix = "tunnel-relay: Redis transport in use: maintenance";
+        // One lane fails its opening probe, the other can still change.
+        arm.store(true, Ordering::Release);
+        assert!(
+            use_configured(&catalog, mode).await.starts_with(
+                "tunnel-relay: Redis transport maintenance is not in use on every lane"
+            )
+        );
+        assert_eq!(
+            use_configured(&catalog, mode).await,
+            format!("{prefix} fallbacks=0")
+        );
+        // Hold the first authorization connection open while an already
+        // switched maintenance lane falls back. Sampling before use_transport
+        // completes would miss it. Neither check relies on the watcher.
+        let gate = Arc::new(Barrier::new(2));
+        pause.send(Arc::clone(&gate)).await.unwrap();
+        let fingerprint = "a".repeat(64);
+        let fall_back = async {
+            gate.wait().await;
+            arm.store(true, Ordering::Release);
+            assert!(
+                catalog
+                    .resolve_device(&fingerprint, chrono::Utc::now())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(*catalog.lanes_gone_back().borrow(), 1);
+            gate.wait().await;
+        };
+        let mode = RedisTransport::Authorization;
+        let (line, ()) = tokio::join!(use_configured(&catalog, mode), fall_back);
+        let expected = "tunnel-relay: Redis transport in use: authorization fallbacks=1";
+        assert_eq!(line, expected);
+        // An unchanged reload replaces the failed lane. A second one skips
+        // healthy connections. Both must retain the evidence.
+        for _ in 0..2 {
+            assert_eq!(use_configured(&catalog, mode).await, expected);
+            assert!(
+                catalog
+                    .resolve_device(&fingerprint, chrono::Utc::now())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        proxy.abort();
+    })
+    .await
+    .expect("Redis fallback check exceeded its deadline");
 }

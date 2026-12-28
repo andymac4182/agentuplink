@@ -910,8 +910,11 @@ Redis go over the workspace's own client,
 the relays of a cluster can differ.
 
 To change it while the relay serves, edit the key and send `SIGHUP`. No device
-is disconnected and no call fails for it. The relay logs `Redis transport in
-use: maintenance`. If a new connection isn't good, those that have none stay as
+is disconnected and no call fails for it. On success the relay logs
+`Redis transport in use: maintenance fallbacks=0` for maintenance mode.
+The count records automatic returns to redis-rs since startup. Reloading
+the same setting can restore a lane and leaves the count intact.
+If a new connection isn't good, those that have none stay as
 they were and the line says so. An answer that the new client can't read ends
 that connection, the one that takes its place is redis-rs's again, and the
 relay logs it. Without `[cluster]`, put the key in the file before the start,

@@ -239,7 +239,54 @@ async fn connect_http2(load: &Load, index: usize) -> Result<Http2Caller, Failure
     Ok((sender, tokio::spawn(connection)))
 }
 
-async fn caller(load: Arc<Load>, mut caller: Caller) -> Results {
+// The Linux fleet driver uses the same host clock to bracket each SIGHUP.
+#[cfg(unix)]
+fn switch_time_ns() -> u64 {
+    use rustix::time::{ClockId, clock_gettime};
+    let now = clock_gettime(ClockId::Monotonic);
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+}
+
+#[cfg(not(unix))]
+fn switch_time_ns() -> u64 {
+    unreachable!("transport switching requires Unix signals")
+}
+
+type Answer = Result<Result<(), Failure>, tokio::time::error::Elapsed>;
+
+/// Time the actual request through validation, excluding scheduling, statistics
+/// and writing progress. Late answers still contribute to the ordinary totals.
+async fn timed_call(
+    request: impl Future<Output = Result<(), Failure>>,
+    progress_until: Option<Instant>,
+) -> (Answer, Option<(u64, u64)>) {
+    let started = progress_until.map(|until| (switch_time_ns(), until));
+    let answer = tokio::time::timeout(TIMEOUT, request).await;
+    let span = started.and_then(|(start, until)| {
+        let end = switch_time_ns();
+        (matches!(answer, Ok(Ok(()))) && Instant::now() < until).then_some((start, end))
+    });
+    (answer, span)
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test(start_paused = true)]
+async fn switch_progress_requires_an_on_time_success() {
+    let deadline = Some(Instant::now() + Duration::from_millis(1));
+    let good = || async { Ok(()) };
+    assert!(timed_call(good(), None).await.1.is_none());
+    assert!(timed_call(good(), deadline).await.1.is_some());
+    let refused = async { Err("incomplete answer".into()) };
+    assert!(timed_call(refused, deadline).await.1.is_none());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let (late, span) = timed_call(good(), deadline).await;
+    assert!(matches!(late, Ok(Ok(()))) && span.is_none());
+    let later = Some(Instant::now() + TIMEOUT * 2);
+    let (timeout, span) = timed_call(std::future::pending(), later).await;
+    assert!(timeout.is_err() && span.is_none());
+}
+
+async fn caller(load: Arc<Load>, mut caller: Caller, progress_until: Option<Instant>) -> Results {
     let mut results = Results::default();
     loop {
         let index = load.next.fetch_add(1, Ordering::Relaxed);
@@ -250,7 +297,7 @@ async fn caller(load: Arc<Load>, mut caller: Caller) -> Results {
         let due = load.started + Duration::from_secs_f64(index as f64 / load.rate);
         tokio::time::sleep_until(due).await;
         let target = &load.targets[usize::try_from(index).unwrap_or(0) % load.targets.len()];
-        let asked = tokio::time::timeout(TIMEOUT, caller.ask(&load, target)).await;
+        let (asked, span) = timed_call(caller.ask(&load, target), progress_until).await;
         // An answer was read to its end, so its connection is good. Dialling
         // again after each refusal would load a full relay with handshakes.
         let keep = asked.as_ref().is_ok_and(reusable);
@@ -263,6 +310,14 @@ async fn caller(load: Arc<Load>, mut caller: Caller) -> Results {
                     .seconds
                     .entry(load.started.elapsed().as_secs())
                     .or_default() += 1;
+                if let Some((start, end)) = span {
+                    use std::io::Write;
+
+                    println!("call {index} {start} {end}");
+                    std::io::stdout()
+                        .flush()
+                        .expect("flush switch call progress");
+                }
                 continue;
             }
             Ok(Err(error)) => error.to_string(),
@@ -583,6 +638,9 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
     if load.targets.is_empty() {
         return Err("no exits to call".into());
     }
+    let progress_until = arguments
+        .get("switch-progress", false)?
+        .then(|| load.started + Duration::from_secs(u64::from(seconds)));
     let mut running = Vec::with_capacity(callers);
     let mut shared = None;
     let owns = load.targets.iter().any(|it| matches!(it, Target::Own(..)));
@@ -596,7 +654,7 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
             own: shared.clone(),
             _probe_driver: None,
         };
-        running.push(tokio::spawn(caller(load.clone(), one)));
+        running.push(tokio::spawn(caller(load.clone(), one, progress_until)));
     }
     let mut results = Results::default();
     for one in running {
