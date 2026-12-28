@@ -225,7 +225,10 @@ tolerated peer, the 29/30-second settling boundary, stale health headers,
 a catalog outage and recovery with surviving admissions, ordinary renewal,
 trust expiry and a temporary change of the approved peer key,
 a withdrawal before a queued release, real HTTP/3 observation, late owner
-release, token checks and the shared wait budget. Run the `wait05_` tests
+release, token checks and the shared wait budget. The `recovery_scan_`
+tests check each endpoint on the same listener and route sample, including
+pending withdrawals, strict tolerance, ordered stop and the exact freshness
+boundaries. Run the `wait05_` tests
 with and without `rolling-update`. Check the expired-offer reopen after
 entry recovery followed by owner loss, and after an initially ready OPEN
 followed by loss of readiness. Both opt-in cases must end on the original

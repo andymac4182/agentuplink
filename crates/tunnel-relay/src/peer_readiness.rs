@@ -419,10 +419,16 @@ impl RequiredRoute {
 
     /// Whether this route is excused as absent right now.
     fn excused(&self, freshness: Duration) -> bool {
+        self.excused_at(freshness, Instant::now)
+    }
+
+    // A scan can supply one time for every route. Other readers need
+    // the clock only when there is an absence to check.
+    fn excused_at(&self, freshness: Duration, now: impl FnOnce() -> Instant) -> bool {
         self.state == PeerProbeState::Absent
             && self
                 .last_absence
-                .is_some_and(|last_absence| last_absence.elapsed() <= freshness)
+                .is_some_and(|last| now().saturating_duration_since(last) <= freshness)
     }
 }
 
@@ -1105,6 +1111,22 @@ impl RouteTable {
             PeerProbeState::Unreachable | PeerProbeState::Absent => Some(RouteRefusal::Gone),
             PeerProbeState::CapacityExhausted => Some(RouteRefusal::Full),
             _ => None,
+        }
+    }
+
+    /// Evaluate this exact route on the same table and clock as its peers.
+    fn way_at(&self, route: &RequiredRoute, now: Instant) -> WayTo {
+        if route.excused_at(self.probe_ttl, || now) {
+            WayTo::Gone
+        } else if self.refuses(route) != Some(RouteRefusal::Gone) {
+            WayTo::Open
+        } else if route
+            .answered
+            .is_some_and(|answered| now.saturating_duration_since(answered) < WAY_LOST_LATELY)
+        {
+            WayTo::LostLately
+        } else {
+            WayTo::Lost
         }
     }
 
@@ -1875,31 +1897,24 @@ impl PeerReadiness {
     /// Whether this relay serves and a peer that it misses answered a moment
     /// ago.
     pub(crate) fn lost_a_way_lately(&self) -> bool {
-        let table = self.current_table();
-        self.snapshot().listener == PeerListenerState::Bound
-            && (table.routes.values())
-                .any(|route| self.way_to(&route.target.node_id) == WayTo::LostLately)
+        let Some((PeerListenerState::Bound, table)) = self.admission_sample() else {
+            return false;
+        };
+        let now = Instant::now();
+        table
+            .routes
+            .values()
+            .any(|route| table.way_at(route, now) == WayTo::LostLately)
     }
 
     /// The way to `node_id`, for a request that was refused for want of one.
     pub(crate) fn way_to(&self, node_id: &str) -> WayTo {
         let table = self.current_table();
-        let route = (table.routes.values()).find(|route| route.target.node_id == node_id);
-        let Some(route) = route else {
-            return WayTo::Open;
-        };
-        if route.excused(table.probe_ttl) {
-            WayTo::Gone
-        } else if table.refuses(route) != Some(RouteRefusal::Gone) {
-            WayTo::Open
-        } else if route
-            .answered
-            .is_some_and(|answered| answered.elapsed() < WAY_LOST_LATELY)
-        {
-            WayTo::LostLately
-        } else {
-            WayTo::Lost
-        }
+        table
+            .routes
+            .values()
+            .find(|route| route.target.node_id == node_id)
+            .map_or(WayTo::Open, |route| table.way_at(route, Instant::now()))
     }
 
     /// Publish a bounded route-specific capacity observation.
@@ -3051,6 +3066,80 @@ mod tests {
             }
             queued
         }};
+    }
+
+    /// A node lookup would find only the first endpoint and miss the mark
+    /// on the other. Scanning the installed routes grants no route identity.
+    #[tokio::test]
+    async fn recovery_scan_checks_each_endpoint_and_pending_withdrawals() {
+        let readiness = PeerReadiness::new(1).expect("capacity").tolerating(1);
+        readiness.set_listener_state(PeerListenerState::Bound);
+        let first = target("peer", "a");
+        let mut second = first.clone();
+        second.peer_endpoint = "10.0.0.4:8444".to_owned();
+        readiness
+            .replace_required_routes([first.clone(), second.clone()])
+            .await
+            .expect("routes");
+        for route in [&first, &second] {
+            readiness
+                .record_probe(route, PeerProbeState::Reachable)
+                .await
+                .expect("probe");
+        }
+        assert!(
+            readiness.route_readiness(first.node_id()).is_none(),
+            "ambiguous identity"
+        );
+        assert!(!readiness.lost_a_way_lately());
+        let queued = fill_owner_queue!(readiness);
+        assert_eq!(readiness.issue_unreachable_mark(&second), Some(true));
+        assert!(readiness.lost_a_way_lately(), "second route is lost");
+        assert_eq!(readiness.route_refusal(&first), None);
+        assert_eq!(readiness.route_refusal(&second), Some(RouteRefusal::Gone));
+        {
+            let mut withdraw = Box::pin(readiness.withdraw_trust());
+            assert!(futures_util::poll!(withdraw.as_mut()).is_pending());
+        }
+        assert!(
+            !readiness.lost_a_way_lately(),
+            "trust withdrawal applies immediately"
+        );
+        for change in queued {
+            change.await;
+        }
+        assert!(!readiness.lost_a_way_lately());
+    }
+
+    #[tokio::test]
+    async fn recovery_scan_obeys_listener_tolerance_and_exact_expiry() {
+        let ttl = Duration::from_secs(2);
+        for tolerated in [0, 1] {
+            let (readiness, _, peer) = ready_with_two_routes_tolerating(ttl, tolerated).await;
+            assert!(readiness.mark_route_unreachable(&peer).await);
+            assert_eq!(readiness.lost_a_way_lately(), tolerated == 1);
+            if tolerated == 1 {
+                assert_eq!(readiness.way_to(peer.node_id()), WayTo::LostLately);
+                let table = readiness.current_table();
+                let mut route = table.routes[&peer.key()].clone();
+                let answered = route.answered.expect("answered");
+                let expires = answered + WAY_LOST_LATELY;
+                assert_eq!(
+                    table.way_at(&route, expires - Duration::from_nanos(1)),
+                    WayTo::LostLately
+                );
+                assert_eq!(table.way_at(&route, expires), WayTo::Lost);
+                route.state = PeerProbeState::Absent;
+                route.last_absence = Some(answered);
+                assert_eq!(table.way_at(&route, answered + ttl), WayTo::Gone);
+                assert_eq!(
+                    table.way_at(&route, answered + ttl + Duration::from_nanos(1)),
+                    WayTo::LostLately
+                );
+            }
+            readiness.begin_ordered_stop();
+            assert!(!readiness.lost_a_way_lately());
+        }
     }
 
     /// The reviewed interleaving: the owner's queue is full, a failed open
