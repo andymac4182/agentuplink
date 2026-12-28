@@ -89,6 +89,8 @@ pub struct Machine {
     store: Store,
     fingerprint: Fingerprint,
     origin: LoopbackOrigin,
+    #[cfg(test)]
+    pub(crate) before_settings: Option<Arc<tokio::sync::Notify>>,
     pub(crate) room: Room,
     direct: watch::Sender<Vec<String>>,
     expected: Expected,
@@ -145,6 +147,8 @@ impl Machine {
             fingerprint: Fingerprint::of(&key.subject_public_key_info()),
             store,
             origin,
+            #[cfg(test)]
+            before_settings: None,
             room: Room::default(),
             direct: watch::Sender::default(),
             expected: Expected::new(),
@@ -410,6 +414,10 @@ impl Machine {
             .keep_alive_interval(ASK_IF_THERE)
             .keep_alive_timeout(ASK_IF_THERE)
             .enable_connect_protocol();
+        #[cfg(test)]
+        if let Some(resume) = &self.before_settings {
+            resume.notified().await;
+        }
         let connection = http.serve_connection(
             TokioIo::new(tls),
             service_fn(|request| {
