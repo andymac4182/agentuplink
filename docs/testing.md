@@ -1490,7 +1490,10 @@ small POST on the same sealed connection. Start that request without waiting
 for the old producer to stop. Then check that the producer stopped early and
 drain the old socket to EOF. TCP can still deliver queued bytes. They must
 form a strict, ordered prefix of the one upload. Check the new request's
-method, path and body, and reject extra connections at teardown.
+method, path and body. At teardown, read any extra sockets. A speculative
+dial can close without sending a request. Fail on any unexpected bytes.
+`an_idle_dial_has_no_request_bytes` checks both an empty connection and
+a queued POST behind one.
 
 A split 413 checks delivery through the last byte of a response eligible for
 packing. Other cases drop the response partway through while the upload is
@@ -1528,6 +1531,37 @@ incremental compilation off and dev and test debug information disabled.
 The one-minute load averages before and after the run were 9.91 and 15.74,
 with 10,207 and 10,151 MiB of swap in use. These are local functional
 checks. The full crate and timing results below predate this fix.
+
+#### Sealed upload cancellation and socket reuse
+
+```sh
+cargo test --locked -p tunnel-sealed --lib tests::flow::early::completion:: -- --test-threads=1
+```
+
+The [poll and flush tests](../crates/tunnel-sealed/src/tests/flow/early/completion.rs)
+control when the producer first runs and when the service can read its bytes.
+The two original cases at `1fe3ce8b` failed with sealed production code
+unchanged from `77d3d931`.
+
+* On the app side, poll the wrapper once as the shared HTTP/2 connection
+  does. Drop the response guard before scheduling the upload on
+  `AppExecutor`. The ready source must drop with zero polls. A live guard
+  permits one poll. The old executor polled once after cancellation.
+* On the machine side, use `to_service` directly so HTTP/2 cannot combine or
+  split frames. Read a nonempty 413 through a mutable reference and keep
+  its response guard. After a pending write, supply 16 one-byte frames on
+  the driver's second poll, filling its vectored write queue. The service
+  must receive all 16 bytes in order. The previous writer aborted the
+  next POST with `BodyWrite(ConnectionAborted)`.
+* Exercise both a Content-Length header and an exact size hint. In each
+  case, require the next POST on the same TCP socket. Drop the old guard
+  while the POST is outstanding. Require another POST on that socket
+  after both earlier responses have dropped. Check both paths, each payload
+  and EOF. The fixture never retries a failed POST.
+
+These checks depend on the pinned Hyper driver's polling order. They
+use a single-thread runtime, explicit gates and bounded test timeouts.
+A successful flush only confirms that the local writer drained its buffer.
 
 #### Optional sealed reuse and progress probe
 

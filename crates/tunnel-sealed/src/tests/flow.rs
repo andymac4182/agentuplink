@@ -283,14 +283,47 @@ impl Session {
         while let Some(done) = self.serving.join_next().await {
             done.unwrap();
         }
-        // Every expected socket was accepted explicitly. No retry or
-        // replay may have opened another one behind the test's back.
-        let listener = self.origin.into_std().unwrap();
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+        assert!(!extra_request(self.origin).await.unwrap());
     }
+}
+
+/// An idle connection can win a race with a new dial. After the client
+/// has gone away only request bytes count as another delivery.
+async fn extra_request(origin: TcpListener) -> io::Result<bool> {
+    let listener = origin.into_std()?;
+    loop {
+        let socket = match listener.accept() {
+            Ok((socket, _)) => socket,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        socket.set_nonblocking(true)?;
+        let mut socket = TcpStream::from_std(socket)?;
+        if socket.read(&mut [0]).await? != 0 {
+            return Ok(true);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_idle_dial_has_no_request_bytes() {
+    timeout(LIMIT, async {
+        for sent in [false, true] {
+            let origin = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let addr = origin.local_addr().unwrap();
+            drop(TcpStream::connect(addr).await.unwrap());
+            if sent {
+                let mut socket = TcpStream::connect(addr).await.unwrap();
+                socket
+                    .write_all(b"POST /extra HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(extra_request(origin).await.unwrap(), sent);
+        }
+    })
+    .await
+    .unwrap();
 }
 
 async fn answer_ping(request: Request<Incoming>, reply: Reply, answer: Answer) {
