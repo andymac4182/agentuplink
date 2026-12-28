@@ -177,14 +177,17 @@ tunnel-exit-node apps invite --name desk
 
 **`--direct ask` keeps the port closed until an app asks for it.** Set it explicitly with `--sealed on` or
 `--sealed only`. A later `join` remembers the choice. Use `--direct off` to forget it. The app comes in
-by the relay first. In its first message, which
-the relay can't read, it names the addresses its own computer has. If the machine is on what may be the same network,
-it opens a port there that the system picks, and names it in its answer. That costs no extra round trip.
+by the relay first and names its local addresses in its encrypted hello. Where the machine finds a
+possible match, it lets the system choose a port and names it in the welcome. That costs no extra round trip.
 
 - It listens only at the machine's private, link-local and Tailscale addresses, and never at one that the internet knows.
-- It closes after 30 seconds if no app comes, 5 minutes after the last one left, when the address goes away, and after a
-  sleep.
-- The fork's gateway keeps the temporary address in memory and uses it only while the local address list matches.
+- Each listener has its own timer, checked once a second. An unused port expires 30 seconds after its last
+  offer. Once an app uses it, it stays open for five minutes after the last app leaves. A visit shorter
+  than one check counts too. A TCP connection alone does not renew it.
+- The machine drops the listener when its address disappears and drops all temporary listeners on shutdown
+  or a detected sleep. A canceled request does not keep a port open if the reply can no longer be delivered.
+- The fork keeps temporary addresses in memory. It compares local addresses when choosing a route.
+  A change during an outstanding request or delayed retry is a separate client case.
 - The machine checks at most 32 hints. It compares the first half of a private IPv4 address or the `/64` of a
   private IPv6 address. Shared IPv4 space and Tailscale's IPv6 prefix have special rules. These guesses can
   open a port unnecessarily or leave the app on the relay.
@@ -502,10 +505,11 @@ Steps 1 to 3 show whether it's pleasant to use. Step 4 shows whether it holds.
 ### On-demand direct TCP
 
 The [paired test](testing.md#paired-sealed-client-on-loopback-e2ee-15) on macOS used the fork at
-`6d4597b2` and the client before it at `061f64d7`. The current client could use a temporary port
-and return to the relay when its synthetic network changed. The earlier client continued over the relay.
-The connector supplied only loopback as a candidate. This does not establish which interfaces a real
-machine would discover.
+`6d4597b2` and the client before it at `061f64d7`. The earlier client continued over the relay.
+With the current client, a GET and a new WebSocket echo succeeded over the relay after both direct
+sockets were lost. In a separate run the client's own watcher promoted new traffic to direct TCP
+while a relayed upload and WebSocket continued. The connector supplied only loopback as a candidate.
+This does not establish which interfaces a real machine would discover.
 
 The test configures the Rust connector directly. In that fork, the managed server's
 `SealedConnections.ts` accepts only a fixed listen address, so its settings cannot yet select

@@ -41,6 +41,16 @@ const HOST: &str = "app--home.example.test";
 const SECRET: &str = "the-secret-of-this-test";
 const HOUR: Duration = Duration::from_secs(3600);
 
+#[test]
+fn the_app_sends_interface_hints_only_on_request_and_within_the_limit() {
+    let key = AppKey::generate().unwrap();
+    let plain = key.hello(&[0; 32], None, None).unwrap();
+    assert!(serde_json::to_value(plain).unwrap().get("here").is_none());
+    let addresses = [std::net::IpAddr::from([127, 0, 0, 1]); crate::MOST_HERE + 1];
+    let ask = key.hello(&[0; 32], None, Some(&addresses)).unwrap();
+    assert_eq!(ask.here.unwrap().len(), crate::MOST_HERE);
+}
+
 /// A service that says what it got, echoes WebSockets and counts both.
 #[derive(Clone, Default)]
 struct Seen {

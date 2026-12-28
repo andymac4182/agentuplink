@@ -33,7 +33,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     ALPN, Answer, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, Invite, LARGE_FRAME, MAX_FRAME,
-    PATH, Refusal,
+    MOST_HERE, PATH, Refusal,
     link::{self, Io},
     packed::{self, Pack, Unpack},
     pass::{PASS, PassKey},
@@ -110,7 +110,12 @@ impl AppKey {
             invite: invite.map(|(invite, _)| invite.secret()),
             name: invite.map(|(_, name)| name.to_owned()),
             zstd: true,
-            here: here.map(|here| here.iter().map(ToString::to_string).collect()),
+            here: here.map(|here| {
+                here.iter()
+                    .take(MOST_HERE)
+                    .map(ToString::to_string)
+                    .collect()
+            }),
         })
     }
 }
@@ -297,7 +302,7 @@ pub async fn connect_websocket<S: Io + 'static>(
 
 /// The same, by the relay, for an app that the machine knows and that would
 /// like to come to the machine itself.  Its computer has the addresses `here`,
-/// which only the machine hears.  [`Connection::direct`] says where it can
+/// of which the machine hears the first 32.  [`Connection::direct`] says where it can
 /// come, once there was an answer.
 ///
 /// # Errors

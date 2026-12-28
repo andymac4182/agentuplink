@@ -22,8 +22,8 @@ use tokio_tungstenite::{
 use tunnel_connector::{Door, LoopbackOrigin};
 
 use crate::{
-    ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, LARGE_FRAME, PATH,
-    Refusal, Store, ask,
+    ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, LARGE_FRAME,
+    MOST_HERE, PATH, Refusal, Store, ask,
     direct::{Bounds, Handshake, Place},
     invite::MOST_DIRECT,
     link::{self, Io},
@@ -72,9 +72,8 @@ pub struct Asked {
     pub answer: oneshot::Sender<Vec<String>>,
 }
 
-/// Those that wait at once, and the addresses that are read of one app.
+/// Those that wait at once.
 const ASKED: usize = 16;
-const MOST_HERE: usize = 32;
 /// For a port to open.
 const OPENS: Duration = Duration::from_millis(500);
 
@@ -297,7 +296,10 @@ impl Machine {
             return (kept, false);
         };
         let here = here.iter().take(MOST_HERE);
-        let here = here.filter_map(|ip| ip.parse().ok()).collect();
+        let here: Vec<IpAddr> = here.filter_map(|ip| ip.parse().ok()).collect();
+        if here.is_empty() {
+            return (kept, false);
+        }
         let (answer, answered) = oneshot::channel();
         // The app waits for its welcome meanwhile, and does well without.
         if opener.try_send(Asked { here, answer }).is_err() {
@@ -517,7 +519,7 @@ impl Machine {
             .await
             .map_err(in_time)?
             .map_err(Ended::Failed)?;
-        let hello: Hello = timeout(step, read_frame(&mut tls))
+        let mut hello: Hello = timeout(step, read_frame(&mut tls))
             .await
             .map_err(in_time)?
             .map_err(Ended::Failed)?;
@@ -526,7 +528,7 @@ impl Machine {
             .1
             .export_keying_material([0; 32], EXPORTER, None)
             .map_err(|error| Ended::Failed(io::Error::other(error)))?;
-        let (unpacks, here) = (hello.zstd, hello.here.clone().filter(|_| by_relay));
+        let (unpacks, here) = (hello.zstd, hello.here.take().filter(|_| by_relay));
         let app = self.check(&exported, hello).await;
         let answer = match app {
             Ok(app) => {

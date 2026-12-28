@@ -11,19 +11,19 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use futures_util::future::{BoxFuture, join_all};
 use tokio::{
     net::TcpListener,
     time::{Instant, MissedTickBehavior, interval},
 };
-use tokio_util::task::AbortOnDropHandle;
 use tunnel_sealed::{Asked, DirectActivity, Machine};
 
 use super::direct::{From, accept, is_shared, own_addresses};
 
 /// For an app to come once it was told where.
-const FOR_ONE_THAT_ASKED: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+const FOR_ONE_THAT_ASKED: Duration = Duration::from_secs(30);
 /// After the last one left, for when it comes back.
-const AFTER_THE_LAST: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 300 });
+const AFTER_THE_LAST: Duration = Duration::from_secs(300);
 const LOOK: Duration = Duration::from_secs(1);
 /// The computer slept, and may be anywhere now.
 const SLEPT: Duration = Duration::from_secs(10);
@@ -32,7 +32,9 @@ struct Port {
     at: SocketAddr,
     until: Instant,
     activity: Arc<DirectActivity>,
-    _open: AbortOnDropHandle<()>,
+    // Dropping the port must close the socket before the owner returns.
+    // A spawned task could retain it until cancellation was polled.
+    accepting: BoxFuture<'static, ()>,
 }
 
 /// Open ports as apps ask for them, and close them, until it is dropped.
@@ -47,46 +49,75 @@ pub(super) async fn serve_at(machine: &Arc<Machine>, own_addresses: impl Fn() ->
     look.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut looked = SystemTime::now();
     loop {
-        tokio::select! {
-            Some(Asked { here, answer }) = asked.recv() => {
-                let mut at = Vec::new();
-                for own in own_addresses() {
-                    if here.iter().any(|app| may_be_near(*app, own))
-                        && let Some(port) = open(&mut ports, own, machine).await
-                    {
-                        at.push(port.to_string());
-                    }
+        let request = tokio::select! {
+            biased;
+            _ = look.tick() => None,
+            _ = join_all(ports.iter_mut().map(|port| &mut port.accepting)), if !ports.is_empty() => return,
+            next = asked.recv() => match next {
+                Some(request) => Some(request),
+                None => return,
+            },
+        };
+        // A relay request can arrive before the first timer tick after sleep.
+        let now = SystemTime::now();
+        if now.duration_since(looked).map_or(true, |gap| gap > SLEPT) {
+            ports.clear();
+        }
+        looked = now;
+        if let Some(request) = request {
+            offer(&mut ports, request, machine, &own_addresses).await;
+        } else if !ports.is_empty() {
+            let (now, own) = (Instant::now(), own_addresses());
+            ports.retain_mut(|port| {
+                if port.activity.used_since_last_check() {
+                    port.until = now + AFTER_THE_LAST;
                 }
-                let _ = answer.send(at);
-            }
-            _ = look.tick() => {
-                let slept = looked.elapsed().map_or(true, |since| since > SLEPT);
-                looked = SystemTime::now();
-                if slept {
-                    ports.clear();
-                }
-                if ports.is_empty() {
-                    continue;
-                }
-                let (now, own) = (Instant::now(), own_addresses());
-                ports.retain_mut(|port| {
-                    if port.activity.used_since_last_check() {
-                        port.until = now + AFTER_THE_LAST;
-                    }
-                    port.until > now && own.contains(&port.at.ip())
-                });
-            }
+                port.until > now && own.contains(&port.at.ip())
+            });
         }
     }
 }
 
-/// The port at `own`, which stays open for a while from now on.
-async fn open(ports: &mut Vec<Port>, own: IpAddr, machine: &Arc<Machine>) -> Option<SocketAddr> {
-    let until = Instant::now() + FOR_ONE_THAT_ASKED;
-    if let Some(port) = ports.iter_mut().find(|port| port.at.ip() == own) {
-        port.until = port.until.max(until);
-        return Some(port.at);
+/// A relay connection can stop waiting while a port is being opened.
+/// Only keep or renew listeners if the answer was delivered.
+async fn offer(
+    ports: &mut Vec<Port>,
+    Asked { here, answer }: Asked,
+    machine: &Arc<Machine>,
+    own_addresses: impl FnOnce() -> Vec<IpAddr>,
+) {
+    if answer.is_closed() {
+        return;
     }
+    let before = ports.len();
+    let mut at = Vec::new();
+    for own in own_addresses() {
+        if !here.iter().any(|app| may_be_near(*app, own)) {
+            continue;
+        }
+        if let Some(port) = ports.iter().find(|port| port.at.ip() == own) {
+            at.push(port.at);
+        } else if let Some(port) = open(own, machine).await {
+            at.push(port.at);
+            ports.push(port);
+        }
+    }
+    if answer
+        .send(at.iter().map(ToString::to_string).collect())
+        .is_err()
+    {
+        ports.truncate(before);
+        return;
+    }
+    let until = Instant::now() + FOR_ONE_THAT_ASKED;
+    for port in ports {
+        if at.contains(&port.at) {
+            port.until = port.until.max(until);
+        }
+    }
+}
+
+async fn open(own: IpAddr, machine: &Arc<Machine>) -> Option<Port> {
     // One that cannot be opened is none: the app goes on by the relay.
     let listener = TcpListener::bind((own, 0)).await.ok()?;
     let at = listener.local_addr().ok()?;
@@ -94,13 +125,12 @@ async fn open(ports: &mut Vec<Port>, own: IpAddr, machine: &Arc<Machine>) -> Opt
     let activity = Arc::new(DirectActivity::default());
     let visits = activity.clone();
     let accepting = async move { accept(&listener, From::Near, &machine, Some(&visits)).await };
-    ports.push(Port {
+    Some(Port {
         at,
-        until,
+        until: Instant::now() + FOR_ONE_THAT_ASKED,
         activity,
-        _open: AbortOnDropHandle::new(tokio::spawn(accepting)),
-    });
-    Some(at)
+        accepting: Box::pin(accepting),
+    })
 }
 
 /// Whether an app at `app` may be on a network where this machine has `own`.
@@ -131,6 +161,7 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
     };
+    use tokio_util::task::AbortOnDropHandle;
     use tunnel_connector::LoopbackOrigin;
     use tunnel_sealed::{
         Store,
@@ -165,6 +196,8 @@ mod tests {
     struct Desk {
         machine: Arc<Machine>,
         key: AppKey,
+        addresses: tokio::sync::watch::Sender<Vec<IpAddr>>,
+        checks: tokio::sync::watch::Receiver<u64>,
         _open: Option<AbortOnDropHandle<()>>,
         _home: tempfile::TempDir,
     }
@@ -178,16 +211,24 @@ mod tests {
             machine.at(HOST).await.unwrap();
             let machine = Arc::new(machine);
             let key = AppKey::generate().unwrap();
+            let (addresses, own) = tokio::sync::watch::channel(vec![HERE]);
+            let (checked, checks) = tokio::sync::watch::channel(0);
             let open = opens.then(|| {
                 let machine = machine.clone();
                 AbortOnDropHandle::new(tokio::spawn(async move {
                     // Not every computer that runs this is on a network.
-                    serve_at(&machine, || vec![HERE]).await;
+                    serve_at(&machine, || {
+                        checked.send_modify(|tick| *tick += 1);
+                        own.borrow().clone()
+                    })
+                    .await;
                 }))
             });
             let desk = Self {
                 machine,
                 key,
+                addresses,
+                checks,
                 _open: open,
                 _home: home,
             };
@@ -226,6 +267,20 @@ mod tests {
             ask(&mut app).await?;
             Ok(app)
         }
+
+        /// Advance the production timers between real connections. Wait
+        /// until the owner actually checks its addresses on the next tick.
+        async fn after(&self, by: Duration) {
+            let mut checks = self.checks.clone();
+            checks.borrow_and_update();
+            tokio::time::pause();
+            tokio::time::advance(by).await;
+            tokio::time::resume();
+            tokio::time::timeout(LOOK * 2, checks.changed())
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 
     async fn ask(app: &mut Connection) -> std::io::Result<()> {
@@ -235,18 +290,14 @@ mod tests {
         app.send(request).await.map(|_| ())
     }
 
-    async fn closes(at: &str) -> Duration {
-        let began = Instant::now();
-        let closed = async {
-            while TcpStream::connect(at).await.is_ok() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        };
-        tokio::time::timeout(SOON, closed).await.expect("it closes");
-        began.elapsed()
+    async fn closed(at: &str) {
+        let error = TcpStream::connect(at)
+            .await
+            .expect_err("listener stayed open");
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn a_port_opens_for_an_app_that_asks_and_closes_after_it() {
         let (desk, own) = (Desk::new(true).await, HERE);
         // Asked for by an app on another network, or by none, it stays shut.
@@ -269,19 +320,31 @@ mod tests {
         let app = desk.comes(at).await.unwrap();
         assert_eq!(desk.machine.inside_directly(), 1);
         // For as long as somebody is there, and a while after.
-        tokio::time::sleep(FOR_ONE_THAT_ASKED + LOOK * 2).await;
+        desk.after(FOR_ONE_THAT_ASKED + LOOK).await;
         let second = desk.comes(at).await.unwrap();
         // An app that came directly has no need to ask, and is told of none.
         assert_eq!(second.direct(), Some(&[][..]));
         drop((app, second));
-        let took = closes(at).await;
-        assert!(took > AFTER_THE_LAST - LOOK * 2, "{took:?}");
+        tokio::time::timeout(SOON, async {
+            while desk.machine.inside_directly() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        desk.after(LOOK).await;
+        desk.after(AFTER_THE_LAST - LOOK * 3).await;
+        drop(TcpStream::connect(at).await.unwrap());
+        desk.after(LOOK * 4).await;
+        closed(at).await;
         // The next one that asks has another.
         let again = desk.asks(&[own]).await;
         let at = &again.direct().unwrap()[0];
-        // Nobody comes, though strangers knock.
-        let took = closes(at).await;
-        assert!(took <= FOR_ONE_THAT_ASKED + LOOK * 2, "{took:?}");
+        // A TCP connection alone does not renew an unused listener.
+        desk.after(FOR_ONE_THAT_ASKED - LOOK * 2).await;
+        drop(TcpStream::connect(at).await.unwrap());
+        desk.after(LOOK * 3).await;
+        closed(at).await;
     }
 
     /// Started without it, the machine says nothing of other ways.
@@ -298,20 +361,71 @@ mod tests {
     #[tokio::test]
     async fn a_busy_port_does_not_keep_an_unused_offer_open() {
         let desk = Desk::new(true).await;
-        // Two independent listeners on the same loopback address stand in
-        // for two networks. Only the first has an app using it.
-        let mut other = Vec::new();
-        let busy = open(&mut other, HERE, &desk.machine).await.unwrap();
+        // Use IPv6 and IPv4 loopback. On IPv4-only machines bind two
+        // independent listeners on the same address instead.
+        let other = match open(Ipv6Addr::LOCALHOST.into(), &desk.machine).await {
+            Some(port) => port,
+            None => open(HERE, &desk.machine).await.unwrap(),
+        };
+        let busy = other.at;
+        let _open = AbortOnDropHandle::new(tokio::spawn(other.accepting));
         let mut app = desk.comes(&busy.to_string()).await.unwrap();
         let by_relay = desk.asks(&[HERE]).await;
         let unused = &by_relay.direct().unwrap()[0];
         assert_ne!(busy.to_string(), *unused);
-        tokio::time::sleep(FOR_ONE_THAT_ASKED + LOOK * 2).await;
+        desk.after(FOR_ONE_THAT_ASKED + LOOK).await;
         ask(&mut app).await.unwrap();
-        assert!(
-            TcpStream::connect(unused).await.is_err(),
-            "unused port stayed open"
-        );
+        closed(unused).await;
+    }
+
+    #[tokio::test]
+    async fn losing_an_address_closes_even_a_busy_listener() {
+        let desk = Desk::new(true).await;
+        let by_relay = desk.asks(&[HERE]).await;
+        let at = &by_relay.direct().unwrap()[0];
+        let _app = desk.comes(at).await.unwrap();
+        desk.addresses.send_replace(Vec::new());
+        desk.after(LOOK * 2).await;
+        closed(at).await;
+        assert!(!desk.asks(&[HERE]).await.direct_is_passing());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_neither_opens_nor_extends_a_port() {
+        let desk = Desk::new(false).await;
+        let mut ports = Vec::new();
+        let request = || {
+            let (answer, receiver) = tokio::sync::oneshot::channel();
+            (
+                Asked {
+                    here: vec![HERE],
+                    answer,
+                },
+                receiver,
+            )
+        };
+        let (asked, receiver) = request();
+        drop(receiver);
+        offer(&mut ports, asked, &desk.machine, || panic!("already gone")).await;
+        let (asked, receiver) = request();
+        offer(&mut ports, asked, &desk.machine, || {
+            drop(receiver);
+            vec![HERE]
+        })
+        .await;
+        assert!(ports.is_empty());
+        let (asked, receiver) = request();
+        offer(&mut ports, asked, &desk.machine, || vec![HERE]).await;
+        assert_eq!(receiver.await.unwrap(), [ports[0].at.to_string()]);
+        let until = Instant::now() + LOOK;
+        ports[0].until = until;
+        let (asked, receiver) = request();
+        offer(&mut ports, asked, &desk.machine, || {
+            drop(receiver);
+            vec![HERE]
+        })
+        .await;
+        assert_eq!(ports[0].until, until);
     }
 
     #[test]

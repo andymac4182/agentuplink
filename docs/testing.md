@@ -104,6 +104,12 @@ does not check stored approval continuity. The ordinary public suite has no
 dependency on the fork. Physical interfaces, OS sleep, the desktop UI and
 hosted infrastructure are outside this test.
 
+Run the listener checks independently with
+`cargo test --locked -p tunnel-exit-node --lib connector::on_request::tests`.
+They use real loopback sockets and advance Tokio's clock between connections
+to cross the production 30-second offer and 300-second idle deadlines. They
+do not wait five wall-clock minutes or put the computer to sleep.
+
 ## Direct device transport checks
 
 Use a disposable Redis instance with `TEST_REDIS_URL` set as below.
