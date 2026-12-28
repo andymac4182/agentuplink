@@ -161,11 +161,12 @@ fn own(
             service.to_string(),
             LocalExport {
                 kind: LocalExportKind::HttpForward,
-                proxy: Some(HttpProxyConfig {
-                    upstream: format!("http://127.0.0.1:{}", fleet.origin_port),
-                    host_header: verify_posts.then(|| crate::post::private_host(device, service)),
-                    ..Default::default()
-                }),
+                proxy: Some(private_proxy(
+                    fleet.origin_port,
+                    device,
+                    service,
+                    verify_posts,
+                )),
                 ..Default::default()
             },
         )]
@@ -183,6 +184,19 @@ fn own(
         resilience: Resilience::Unattended,
         reconnect_now: Default::default(),
     })
+}
+
+pub(super) fn private_proxy(
+    port: u16,
+    device: Uuid,
+    service: Uuid,
+    verify_posts: bool,
+) -> HttpProxyConfig {
+    HttpProxyConfig {
+        upstream: format!("http://127.0.0.1:{port}"),
+        host_header: verify_posts.then(|| crate::post::private_host(device, service)),
+        ..Default::default()
+    }
 }
 
 async fn hold(

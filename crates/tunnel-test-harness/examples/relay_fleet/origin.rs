@@ -18,7 +18,7 @@ const LARGEST: usize = 16 * 1024 * 1024;
 
 static ZEROS: [u8; LARGEST] = [0; LARGEST];
 
-async fn answer(
+pub(super) async fn answer(
     request: Request<impl Body<Data = Bytes> + Unpin>,
     verify_posts: bool,
 ) -> Result<Response<Full<Chain<Bytes, Bytes>>>, Infallible> {

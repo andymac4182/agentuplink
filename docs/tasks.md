@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T14:44:49+10:00
+Last updated: 2026-12-28T14:47:23+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5863,3 +5863,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T14:34:16+10:00 | AU-FLEET-POST-01 | implementation | On the patch after `309cc571`, codex-bittern added opt-in POST byte checks to the Rust fleet example only. Private exits set a fixed device and service Host. Public calls use the connector’s configured authority. Each caller checks status and the full response through EOF before counting a success. The three requested sizes, same-size swaps, malformed streams, concurrent calls and partial totals have test cases. Direct Rust formatting passed on the patch and on the in-memory combination with `d61342a9`. No compilation, test execution or live measurements yet. |
 | 2026-12-28T14:41:11+10:00 | AU-FLEET-POST-01 | static review | Extended the Rust example after `b568e8d1` with request construction cases for both HTTP listeners, unchanged default methods and bodies, and rejection of swapped or unfinished answers before switch progress. Ready empty frames yield to the timeout. Direct rustfmt and the in-memory Rust merge with `d61342a9` passed. The 15 new test cases are unexecuted while builds and runtime checks are on hold. |
 | 2026-12-28T14:44:49+10:00 | AU-FLEET-POST-01 | integration review | At `4a6c363a` including `1da52f95`, a trial merge with `d61342a9` combined all seven Rust files and retained the other driver unchanged. Only the tracker conflicted. Keeping the later timestamp and both sets of events preserved the exact history counts in memory. Checked the one-relay runbook syntax and options against both drivers. No Cargo, runtime, Redis or capacity result. Still require the example tests, Clippy and matched one-relay runs in both modes, including concurrent sign-ins on the joined driver. |
+| 2026-12-28T14:47:23+10:00 | AU-FLEET-POST-01 | test coverage | After `acc50a8b`, extended the request routing test to derive the private route from outgoing headers, validate the exit’s actual proxy configuration and pass all three size pairs through the example origin handler. Public Host forwarding is simulated. The default proxy keeps its loopback destination and has no Host override. Rust formatting and static combination with `d61342a9` passed. Execution remains pending. |

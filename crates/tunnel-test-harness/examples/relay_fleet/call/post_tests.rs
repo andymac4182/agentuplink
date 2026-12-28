@@ -1,6 +1,6 @@
 use super::*;
-use crate::post::{Run, answer};
-use http::Method;
+use crate::post::Run;
+use http::{Method, Response};
 
 fn fleet() -> Fleet {
     serde_json::from_value(json!({
@@ -18,6 +18,11 @@ fn own() -> Target {
     Target::Own(Uuid::from_u128(1), Uuid::from_u128(2))
 }
 
+fn private_route(headers: &http::HeaderMap) -> (Uuid, Uuid) {
+    let id = |key: &str| Uuid::parse_str(headers[key].to_str().unwrap()).unwrap();
+    (id(EXIT_NODE_ID), id(SERVICE_ID))
+}
+
 #[tokio::test]
 async fn ordinary_requests_keep_their_method_route_and_body_on_both_listeners() {
     let fleet = fleet();
@@ -32,10 +37,7 @@ async fn ordinary_requests_keep_their_method_route_and_body_on_both_listeners() 
             match &target {
                 Target::Own(device, service) => {
                     assert_eq!(request.uri().to_string(), "https://localhost:8001/256");
-                    for (key, id) in [(EXIT_NODE_ID, device), (SERVICE_ID, service)] {
-                        let value = request.headers()[key].to_str().unwrap();
-                        assert_eq!(Uuid::parse_str(value).unwrap(), *id);
-                    }
+                    assert_eq!(private_route(request.headers()), (*device, *service));
                     assert!(request.headers().contains_key(header::AUTHORIZATION));
                 }
                 Target::Public(_) => {
@@ -53,30 +55,57 @@ async fn ordinary_requests_keep_their_method_route_and_body_on_both_listeners() 
 #[tokio::test]
 async fn checked_requests_bind_to_the_authority_the_exit_supplies() {
     let mut fleet = fleet();
-    let run = Run::start(256, 256, 3, 1).unwrap();
-    for (index, target, port, authority) in [
-        (0, own(), 8443, PRIVATE),
+    for (target, port, authority, up, down) in [
+        (own(), 8443, PRIVATE, 65536, 65536),
         (
-            1,
             Target::Public(PUBLIC.into()),
             8443,
             "m3--home.fleet.test:8443",
+            4096,
+            16384,
         ),
-        (2, Target::Public(PUBLIC.into()), 443, PUBLIC),
+        (Target::Public(PUBLIC.into()), 443, PUBLIC, 256, 256),
     ] {
+        let run = Run::start(up, down, 1, 1).unwrap();
         fleet.public_port = port;
         let Outgoing { request, expected } = target
-            .prepare(&fleet, &Bytes::new(), 256, Some((run, index)))
+            .prepare(&fleet, &Bytes::new(), down, Some((run, 0)))
             .unwrap();
         assert_eq!(request.method(), Method::POST);
         let (head, upload) = request.into_parts();
-        // The proxy forwards the path and body, replacing Host on its upstream leg.
-        let forwarded = Request::post(head.uri.path())
-            .header(header::HOST, authority)
+        let host = match target {
+            Target::Own(..) => {
+                let (device, service) = private_route(&head.headers);
+                let proxy = |checked| {
+                    crate::exits::private_proxy(fleet.origin_port, device, service, checked)
+                };
+                let ordinary = proxy(false);
+                assert!(ordinary.host_header.is_none());
+                assert_eq!(ordinary.upstream, "http://127.0.0.1:8003");
+                let checked = proxy(true);
+                checked.validate().unwrap();
+                assert_eq!(checked.upstream, ordinary.upstream);
+                checked.host_header.unwrap()
+            }
+            Target::Public(_) => {
+                let public = head.headers[header::HOST].to_str().unwrap();
+                public.strip_suffix(":443").unwrap_or(public).to_owned()
+            }
+        };
+        assert_eq!(host, authority);
+        // Forward just the method, path and body with the exit's upstream Host.
+        let forwarded = Request::builder()
+            .method(head.method)
+            .uri(head.uri.path())
+            .header(header::HOST, host)
             .body(upload)
             .unwrap();
-        let reply = answer(forwarded).await;
-        expected.unwrap().check(reply.map(Full::new)).await.unwrap();
+        let reply = crate::origin::answer(forwarded, true).await.unwrap();
+        let (head, body) = reply.into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.len(), down);
+        let received = Response::from_parts(head, Full::new(bytes));
+        expected.unwrap().check(received).await.unwrap();
     }
 }
 
@@ -84,7 +113,6 @@ async fn checked_requests_bind_to_the_authority_the_exit_supplies() {
 #[tokio::test(start_paused = true)]
 async fn swapped_or_unfinished_replies_never_produce_progress() {
     use futures_util::{StreamExt, stream};
-    use http::Response;
     use http_body_util::StreamBody;
     use hyper::body::Frame;
 
@@ -95,7 +123,7 @@ async fn swapped_or_unfinished_replies_never_produce_progress() {
         .header(header::HOST, PRIVATE)
         .body(Full::new(upload))
         .unwrap();
-    let reply = answer(request).await.into_body();
+    let reply = crate::post::answer(request).await.into_body();
     let (_, _, wrong) = run.request(1, PRIVATE);
     let (rejected, progress) = timed_call(
         async |sent| {
