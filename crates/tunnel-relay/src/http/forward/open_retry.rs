@@ -504,6 +504,18 @@ impl Retry {
         }
     }
 
+    /// Both a local and a forwarded refusal can prove an offer expired.
+    /// Only that existing proof allows a bodyless read to reopen. Keep
+    /// the clock across the fresh token, grant and owner checks.
+    pub(super) fn carry_offer_clock(&self, mut response: Response) -> Response {
+        if crate::relay_beacon::ROLLING_UPDATE
+            && let Some(expired) = response.extensions_mut().get_mut::<OfferExpired>()
+        {
+            expired.first_wait = Some(self.began);
+        }
+        response
+    }
+
     /// No further try is opened after this.
     pub(super) fn until(&self) -> Option<Instant> {
         self.until
@@ -851,7 +863,8 @@ pub(super) async fn still_unready(state: &HttpState, began: Instant) -> Option<R
     let refused = cluster_unready_response(state)?;
     let place = state.peer.as_ref()?.waiting_place_for_a_way();
     let deadline = began + MAX_MOVE_WAIT;
-    let ready = place.is_some() && timeout_at(deadline, ready_again(state)).await == Ok(true);
+    let ready =
+        place.is_some() && before_dispatch(Some(deadline), ready_again(state)).await == Some(true);
     (!ready).then_some(refused)
 }
 
@@ -884,6 +897,30 @@ async fn check_again(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn wait05_only_a_proven_local_expiry_can_carry_the_clock() {
+        let began = Instant::now();
+        let retry = Retry::new(None);
+        tokio::time::advance(Duration::from_millis(1_100)).await;
+        let local =
+            |code| retry.carry_offer_clock(refused_open_response(Some(code)).expect("refusal"));
+        let expired = local(crate::actor::OFFER_EXPIRED_CODE);
+        let proof = expired
+            .extensions()
+            .get::<OfferExpired>()
+            .expect("exact refusal");
+        assert_eq!(
+            proof.first_wait,
+            crate::relay_beacon::ROLLING_UPDATE.then_some(began)
+        );
+        assert!(
+            local("DEVICE_REJECTED")
+                .extensions()
+                .get::<OfferExpired>()
+                .is_none()
+        );
+    }
 
     #[test]
     fn an_unchanged_owner_can_resume_before_the_last_try() {

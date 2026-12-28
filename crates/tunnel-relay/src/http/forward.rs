@@ -3233,8 +3233,11 @@ fn refused_credential(
 
 /// On the answer of a call that the exit refused because its offer had ended.
 /// Nothing of the call ran.
-#[derive(Clone, Copy)]
-struct OfferExpired;
+#[derive(Clone, Copy, Default)]
+struct OfferExpired {
+    // A second OPEN shares the original clock on this ingress.
+    first_wait: Option<tokio::time::Instant>,
+}
 
 /// On a call that is opened once more, now without an offer.
 #[derive(Clone, Copy)]
@@ -3264,15 +3267,20 @@ fn http_forward_route_inner(
     } else {
         (request, None)
     };
-    forward_once(state, request, target).then(move |response| match again {
-        Some(again) if response.extensions().get::<OfferExpired>().is_some() => {
-            tracing::debug!(phase = "http_forward_offer_expired_reopen");
-            let (state, parts) = *again;
-            let request = Request::from_parts(parts, axum::body::Body::empty());
-            let target = PublicForwardTarget::HttpProxy;
-            Either::Left(Box::pin(forward_once(state, request, target)))
-        }
-        _ => Either::Right(std::future::ready(response)),
+    forward_once(state, request, target, None).then(move |response| {
+        let Some((again, expired)) = again.zip(response.extensions().get::<OfferExpired>()) else {
+            return Either::Right(std::future::ready(response));
+        };
+        tracing::debug!(phase = "http_forward_offer_expired_reopen");
+        let (state, parts) = *again;
+        let request = Request::from_parts(parts, axum::body::Body::empty());
+        let target = PublicForwardTarget::HttpProxy;
+        Either::Left(Box::pin(forward_once(
+            state,
+            request,
+            target,
+            expired.first_wait,
+        )))
     })
 }
 
@@ -3280,6 +3288,7 @@ async fn forward_once(
     state: HttpState,
     mut request: Request,
     target: PublicForwardTarget,
+    mut first_wait: Option<tokio::time::Instant>,
 ) -> Response {
     let stage_start = matches!(&target, PublicForwardTarget::HttpProxy).then(Instant::now);
     if !crate::relay_beacon::ROLLING_UPDATE
@@ -3323,18 +3332,15 @@ async fn forward_once(
     };
     // Check the token before taking a bounded place for a broken route.
     // enter() authenticates it again after the wait, including key changes.
-    let first_wait = if crate::relay_beacon::ROLLING_UPDATE && !cluster_is_ready(&state) {
+    if crate::relay_beacon::ROLLING_UPDATE && !cluster_is_ready(&state) {
         if let Err(error) = oidc.identify(&authorization) {
             return refused_credential(&error, &exports, oidc, headers, request.uri());
         }
-        let began = tokio::time::Instant::now();
+        let began = *first_wait.get_or_insert_with(tokio::time::Instant::now);
         if let Some(response) = open_retry::still_unready(&state, began).await {
             return response;
         }
-        Some(began)
-    } else {
-        None
-    };
+    }
     // The caller is known before the call takes a place here, so a request
     // without a valid token never holds one.
     let (claims, permit) = match state
@@ -3848,7 +3854,9 @@ async fn forward_known_call(
                 let admitted = admitted(&prepared, held_place.clone());
                 let sent = forward_remote(&state, remote, prepared, body, permits).await;
                 let unread = match sent {
-                    Ok(response) => return connect::admit(response, admitted),
+                    Ok(response) => {
+                        return connect::admit(retry.carry_offer_clock(response), admitted);
+                    }
                     Err(unread) => *unread,
                 };
                 (body, permit, scope_permit) = (unread.body, unread.relay, unread.slot);
@@ -4029,7 +4037,7 @@ async fn forward_known_call(
     )
     .await
     {
-        return explained;
+        return retry.carry_offer_clock(explained);
     }
     if is_http_proxy
         && !bodyless_reply
@@ -4394,7 +4402,7 @@ pub(crate) fn open_refusal_response(open_refusal: Option<&str>) -> Option<Respon
         "DEVICE_REJECTED" => Some(failure_outcome("DEVICE_REJECTED", "not_dispatched")),
         crate::actor::OFFER_EXPIRED_CODE => {
             let mut response = failure_outcome("DEVICE_REJECTED", "not_dispatched");
-            response.extensions_mut().insert(OfferExpired);
+            response.extensions_mut().insert(OfferExpired::default());
             Some(response)
         }
         _ => None,

@@ -220,7 +220,11 @@ tolerated peer, the 29/30-second settling boundary, stale health headers,
 a catalog outage and recovery with surviving admissions, ordinary renewal,
 trust expiry and a temporary change of the approved peer key,
 a withdrawal before a queued release, real HTTP/3 observation, late owner
-release, token checks and the shared wait budget. Exercise both
+release, token checks and the shared wait budget. Run the `wait05_` tests
+with and without `rolling-update`. Check the expired-offer reopen after
+entry recovery followed by owner loss, and after an initially ready OPEN
+followed by loss of readiness. Both opt-in cases must end on the original
+two-second budget without another device OPEN. Exercise both
 store modes, including default rejection of an equal-version restart and
 the opt-in immediate reopen, interrupted first link with a matching
 publication record, unwitnessed UUID aliases, mismatched records, changed

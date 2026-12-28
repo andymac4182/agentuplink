@@ -302,9 +302,14 @@ impl ProxyIngress {
 
     /// Admit the next OPEN, a read without an offer, and make one with it.
     async fn offer(&mut self, name: &str) -> tunnel_protocol::Open {
+        let open = self.relays.next_open().await;
+        self.offer_on(&open, name).await;
+        open
+    }
+
+    async fn offer_on(&self, open: &tunnel_protocol::Open, name: &str) {
         use tunnel_protocol::{ControlMessage, Opened, http_open};
         let key = self.relays.key.clone();
-        let open = self.relays.next_open().await;
         assert_eq!(
             open.metadata.get(http_open::BODYLESS_READ_KEY),
             Some(&http_open::BODYLESS_READ.to_owned())
@@ -327,7 +332,6 @@ impl ProxyIngress {
             .inbound_control(key, ControlMessage::Opened(opened))
             .await
             .expect("OPENED is delivered");
-        open
     }
 
     /// Complete the ordinary authorization challenge and consume the
@@ -1307,6 +1311,89 @@ async fn wait05_a_read_whose_offer_came_too_late_is_opened_once_more() {
         assert_refused(&reply, 503, "DEVICE_REJECTED", "");
         assert_eq!(ingress.relays.more_opens(), 0, "{label}");
         first.abort();
+        ingress.relays.shutdown().await;
+    }
+}
+
+/// The single permitted reopen shares the existing recovery budget. Exercise
+/// both entry followed by owner loss and initial OPEN followed by entry loss.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn wait05_an_expired_offer_keeps_the_original_recovery_clock() {
+    use tunnel_protocol::{http_open, open_refusal};
+    for (label, entry_wait, code) in [
+        ("offer-owner-budget", true, "PEER_UNAVAILABLE"),
+        ("offer-entry-budget", false, "CLUSTER_UNREADY"),
+    ] {
+        let ways = Ways::new(true).await;
+        ways.back().await;
+        let mut ingress = ProxyIngress::build_watching(
+            label,
+            Duration::from_secs(5),
+            2,
+            crate::RelayLimits {
+                http_open_reservations: true,
+                ..crate::RelayLimits::default()
+            },
+            Some(Arc::clone(&ways.readiness)),
+        )
+        .await;
+        ingress.slots.clear();
+        let first = ingress.send(&selector(), 0).await;
+        let seed = ingress.relays.next_open().await;
+        let runtime = Arc::clone(&ingress.relays.fixture.runtime);
+        // Leave one place to make the start of the wait observable.
+        let mut occupied =
+            std::iter::from_fn(|| runtime.waiting_place_for_a_way()).collect::<Vec<_>>();
+        drop(occupied.pop().expect("one recovery place"));
+        if entry_wait {
+            ways.found(&ways.owner, PeerProbeState::Unreachable).await;
+            ways.found(&ways.other, PeerProbeState::Unreachable).await;
+        } else {
+            ingress.offer_on(&seed, "the-offer").await;
+        }
+        let began = Instant::now();
+        let second = answer(ingress.send(&selector(), 0).await);
+        let earlier = Duration::from_millis(1_100);
+        if entry_wait {
+            until(|| async { runtime.waiting_place_for_a_way().is_none() }).await;
+            tokio::time::sleep(earlier).await;
+            // The offer is usable for only 500 ms. Issue it just before
+            // recovery so the second read really opens on the offer.
+            ingress.offer_on(&seed, "the-offer").await;
+            ways.back().await;
+            ways.found(&ways.other, PeerProbeState::Reachable).await;
+        }
+        let open = ingress.relays.next_open().await;
+        assert_eq!(
+            open.metadata
+                .get(http_open::RESERVATION)
+                .map(String::as_str),
+            Some("the-offer")
+        );
+        if !entry_wait {
+            tokio::time::sleep(earlier).await;
+            ways.found(&ways.other, PeerProbeState::Unreachable).await;
+        }
+        ways.found(&ways.owner, PeerProbeState::Unreachable).await;
+        assert_eq!(ways.readiness.is_ready(), entry_wait);
+        ingress
+            .relays
+            .refuse(&open, open_refusal::AUTHORIZATION_WINDOW_EXPIRED)
+            .await;
+        until(|| async { runtime.waiting_place_for_a_way().is_none() }).await;
+        let reply = second.await.expect("answer");
+        let elapsed = began.elapsed();
+        assert_refused(&reply, 503, code, "");
+        assert!(
+            (1_900..2_800).contains(&elapsed.as_millis()),
+            "{label}: {elapsed:?}"
+        );
+        assert_eq!(ingress.relays.more_opens(), 0, "{label}");
+        assert!(runtime.waiting_place_for_a_way().is_some());
+        drop(occupied);
+        drop(runtime);
+        drop(first);
         ingress.relays.shutdown().await;
     }
 }
