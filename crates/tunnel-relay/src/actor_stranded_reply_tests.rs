@@ -91,6 +91,49 @@ async fn assert_parked(owner: JoinHandle<mpsc::Receiver<Command>>) {
     );
 }
 
+/// A full actor queue can time out without ever handing off an OPEN.
+/// A queued command with no reply must still be treated as ambiguous.
+#[cfg(feature = "rolling-update")]
+#[tokio::test(start_paused = true)]
+async fn open_retry_counts_only_a_posted_http_admission_as_submitted() {
+    use super::{HttpDispatch, HttpOpening, HttpRoute};
+    let mut handle = spawned_handle();
+    let _ = handle.shutdown().await;
+    handle.actor_completion = ActorCompletion::default();
+    let (cleanup_tx, _cleanups) = mpsc::channel(1);
+    handle.terminal_cleanup = super::TerminalCleanupDispatcher::new(cleanup_tx);
+    for full in [true, false] {
+        let (tx, mut parked) = mpsc::channel(1);
+        handle.tx = tx;
+        if full {
+            assert!(handle.tx.try_send(Command::Tick).is_ok());
+        }
+        let mut progress = HttpDispatch::Preparing;
+        let open = handle.open_http_stream(
+            consumer(),
+            DEVICE,
+            SERVICE,
+            grant(),
+            expires(),
+            HttpRoute::ObservedLocal(HttpOpening::Ordinary, &mut progress),
+            false,
+        );
+        assert!(timeout(Duration::from_millis(500), open).await.is_err());
+        if full {
+            assert_eq!(progress, HttpDispatch::Preparing);
+            assert!(matches!(parked.try_recv(), Ok(Command::Tick)));
+        } else {
+            assert_eq!(progress, HttpDispatch::Submitted);
+            assert!(matches!(
+                parked.try_recv(),
+                Ok(Command::OpenHttpStream { .. })
+            ));
+        }
+        assert!(parked.is_empty());
+        assert_eq!(handle.terminal_cleanup.tx.capacity(), 1);
+    }
+}
+
 #[tokio::test]
 async fn a_stranded_snapshot_returns_shutdown() {
     let (handle, owner) = stranded_handle().await;

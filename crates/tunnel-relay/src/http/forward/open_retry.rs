@@ -218,14 +218,19 @@ pub(super) async fn open_exchange(
         return Err(OpenRefusal::WaitExpired);
     }
     let service_id = prepared.service_id;
+    let mut dispatch = crate::relay_beacon::ROLLING_UPDATE.then_some(HttpDispatch::Preparing);
     let Some((peer, route @ OwnerRoute::Remote { .. })) = route else {
+        let local = match dispatch.as_mut() {
+            Some(progress) => HttpRoute::ObservedLocal(opening, progress),
+            None => HttpRoute::Local(opening),
+        };
         let open = state.handle.open_http_stream(
             validated.consumer.clone(),
             prepared.scope.device_id,
             service_id,
             grant,
             validated.expires_at,
-            HttpRoute::Local(opening),
+            local,
             prepared.export.body_zstd,
         );
         let operation_by = Instant::now() + state.limits.operation_timeout;
@@ -236,6 +241,7 @@ pub(super) async fn open_exchange(
                 opening,
             }),
             Some(Err(error)) => Err(OpenRefusal::Local(error)),
+            None if dispatch == Some(HttpDispatch::Preparing) => Err(OpenRefusal::WaitExpired),
             None => Err(OpenRefusal::LocalTimeout),
         };
     };
@@ -288,12 +294,19 @@ pub(super) async fn open_exchange(
             reopens: opening == HttpOpening::BodylessRead && state.limits.http_open_reservations,
         },
         prepared.ask.operation(),
+        dispatch.as_mut(),
     );
     // Bound dispatch through the peer envelope. Admission and a permitted
     // exchange retain their own deadlines once the envelope has left.
     let exchange = match submit_open(dispatch_by, answer_by, open).await {
         Some(Ok(exchange)) => exchange,
         Some(Err(error)) => return Err(Unanswered::Refused(error).refusal(&state.handle, &fault)),
+        None if dispatch == Some(HttpDispatch::Preparing) => {
+            state
+                .handle
+                .record_peer_fault_tuple(&fault, fault.stage(), PeerFaultCause::Deadline);
+            return Err(OpenRefusal::WaitExpired);
+        }
         None => return Err(Unanswered::Late.refusal(&state.handle, &fault)),
     };
     let body_zstd = BodyZstdAnswer::default();

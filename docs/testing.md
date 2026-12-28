@@ -158,7 +158,12 @@ Check `open_retry::` in both modes. The opt-in retries at 480 ms and
 980 ms cover the 250 ms pauses starting at 175 ms and at a queued slot's
 release at 680 ms, respectively. Hold the permit or authorization beyond
 the original deadline. The peer loopback tests for held grants require
-zero extra OPENs and both permits back.
+zero extra OPENs and both permits back. With `rolling-update`, run
+`open_retry_counts_only_a_posted_http_admission_as_submitted` for the full
+actor queue and the posted command with no reply. The loopback case
+`a_forwarded_slot_deadline_during_peer_checkout_is_not_dispatched` holds
+all peer stream permits and requires exactly one checkout deadline,
+`not_dispatched`, zero owner OPENs and full permit recovery.
 
 Run `even_out_rechecks_the_proven_peer_key_at_publication` for renewal with
 two overlapping signed keys. The case with no tolerance must invalidate the

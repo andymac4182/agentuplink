@@ -652,6 +652,45 @@ async fn a_held_grant_cannot_extend_a_forwarded_slot_wait() {
     ingress.finish(WaitOutcome::ExitNotReady).await;
 }
 
+/// All four requests hold a stream permit on the same pooled connection.
+/// None sends an envelope. Losing the slot deadline during the next
+/// checkout must be a pre-dispatch refusal with no owner OPEN or retry.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn a_forwarded_slot_deadline_during_peer_checkout_is_not_dispatched() {
+    use crate::{peer_fault_diagnostics::PeerFaultCause, peer_runtime::PeerOpenDiagnosticStage};
+
+    let wait = Duration::from_secs(1);
+    let mut ingress = ProxyIngress::start("slot-checkout", wait).await;
+    let mut held = Vec::new();
+    for _ in 0..test_limits().max_streams_per_connection {
+        held.push(open_raw(&ingress.relays.fixture, InternalRoute::ConsumerStreams).await);
+    }
+    let call = ingress.waiting().await;
+    ingress.slots.clear();
+    let reply = timeout(wait * 2, read(call)).await.expect("slot deadline");
+    assert_refused(&reply, 503, "PEER_UNAVAILABLE", "");
+    let faults = ingress
+        .relays
+        .ingress
+        .snapshot()
+        .await
+        .expect("snapshot")
+        .peer_fault_diagnostics
+        .recent;
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert_eq!(
+        faults[0].stage,
+        PeerOpenDiagnosticStage::StreamPermitCheckout
+    );
+    assert_eq!(faults[0].cause, PeerFaultCause::Deadline);
+    assert_eq!(ingress.relays.more_opens(), 0);
+    for mut stream in held {
+        stream.cancel();
+    }
+    ingress.finish(WaitOutcome::ExitNotReady).await;
+}
+
 /// An unchanged owner's 500 ms includes the grant read after backoff.
 /// Exercise the actual peer refusal, route cache and ingress catalog.
 #[cfg(feature = "rolling-update")]

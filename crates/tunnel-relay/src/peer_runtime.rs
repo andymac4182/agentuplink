@@ -63,7 +63,7 @@ use self::peer_readiness::{
     PeerListenerState, PeerProbeState, PeerReadiness, PeerReadinessError, PeerReadinessRevision,
     PeerRouteTarget, ProbeFailure, RETURNED_PEER_PROBE_TIMEOUT, RouteRefusal, WayTo,
 };
-use crate::actor::HttpOpening;
+use crate::actor::{HttpDispatch, HttpOpening};
 use crate::http::exit_load::Told;
 use crate::owner_task::OwnerTask;
 use crate::relay_beacon::{PeerBeaconObservation, RelayLiveness};
@@ -2620,7 +2620,7 @@ impl PeerRuntime {
         route: &OwnerRoute,
         envelope: RequestEnvelope,
     ) -> Result<PeerExchange, PeerRuntimeError> {
-        self.open_inner(route, envelope, None, None, ForwardHints::NONE)
+        self.open_inner(route, envelope, None, None, ForwardHints::NONE, None)
             .await
     }
 
@@ -2643,6 +2643,7 @@ impl PeerRuntime {
             diagnostic,
             Some((barrier, scope, budget)),
             ForwardHints::NONE,
+            None,
         )
         .await
     }
@@ -2663,7 +2664,7 @@ impl PeerRuntime {
             body_zstd,
             ..ForwardHints::NONE
         };
-        self.open_forwarded_http(route, envelope, diagnostic, hints)
+        self.open_forwarded_http(route, envelope, diagnostic, hints, None)
             .await
     }
 
@@ -2675,8 +2676,9 @@ impl PeerRuntime {
         envelope: RequestEnvelope,
         diagnostic: &PeerOpenDiagnostic,
         hints: ForwardHints,
+        dispatch: Option<&mut HttpDispatch>,
     ) -> Result<PeerExchange, PeerRuntimeError> {
-        self.open_inner(route, envelope, Some(diagnostic), None, hints)
+        self.open_inner(route, envelope, Some(diagnostic), None, hints, dispatch)
             .await
     }
 
@@ -2687,6 +2689,7 @@ impl PeerRuntime {
         diagnostic: Option<&PeerOpenDiagnostic>,
         admission_barrier: Option<(&PeerAdmissionBarrier, PeerAdmissionScope, Duration)>,
         hints: ForwardHints,
+        dispatch: Option<&mut HttpDispatch>,
     ) -> Result<PeerExchange, PeerRuntimeError> {
         if let Some(diagnostic) = diagnostic {
             diagnostic.set_runtime_stage(PeerOpenDiagnosticStage::Validation);
@@ -2935,8 +2938,15 @@ impl PeerRuntime {
             liveness: self.liveness.clone(),
             owner_route: (Arc::clone(&self.router), owner.token.clone()),
         }));
-        let exchange =
-            PeerExchange::new(stream, envelope, budget, admission_cancellation, route_hook).await?;
+        let exchange = PeerExchange::new(
+            stream,
+            envelope,
+            budget,
+            admission_cancellation,
+            route_hook,
+            dispatch,
+        )
+        .await?;
         if let Some(diagnostic) = diagnostic {
             diagnostic.set_runtime_stage(PeerOpenDiagnosticStage::Complete);
         }
@@ -2978,7 +2988,7 @@ impl PeerRuntime {
     ) -> Result<Vec<u8>, PeerRuntimeError> {
         let framed_body = frame_consumer_unary_body(body)?;
         let exchange = self
-            .open_inner(route, envelope, diagnostic, None, ForwardHints::NONE)
+            .open_inner(route, envelope, diagnostic, None, ForwardHints::NONE, None)
             .await?;
         let (mut send, mut recv) = exchange.split();
         if let Some(diagnostic) = diagnostic {
@@ -3192,6 +3202,7 @@ impl PeerExchange {
         connection_budget: ConnectionBudget,
         admission_context: Option<PeerAdmissionCancellation>,
         route_hook: Option<Arc<RouteUnreachableHook>>,
+        dispatch: Option<&mut HttpDispatch>,
     ) -> Result<Self, PeerRuntimeError> {
         let (mut send, recv) = stream.split();
         // No room for the envelope is no room for the request: nothing of it
@@ -3228,6 +3239,11 @@ impl PeerExchange {
             }
             encoded => encoded?,
         };
+        // An HTTP/3 request head alone cannot reach the owner callback.
+        // A partial envelope write, on the other hand, is ambiguous.
+        if let Some(progress) = dispatch {
+            *progress = HttpDispatch::Submitted;
+        }
         if let Err(error) =
             send_record(&mut send, &record, deadline, admission_context.as_ref()).await
         {

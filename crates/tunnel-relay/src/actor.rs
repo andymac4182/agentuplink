@@ -151,7 +151,7 @@ use rotation_attempt_state::{AbortEvent, AbortExchange, PeerPhasePins, RotationF
 
 #[path = "actor_http_open.rs"]
 mod reserved_open;
-pub(crate) use reserved_open::{HttpOpening, HttpRoute};
+pub(crate) use reserved_open::{HttpDispatch, HttpOpening, HttpRoute};
 use reserved_open::{ReclaimWindow, RenewedOffer, Reservations, WarmExits};
 
 #[path = "actor_http_stream.rs"]
@@ -7183,12 +7183,13 @@ impl RelayHandle {
         service_id: Uuid,
         mut grant: GrantSnapshot,
         consumer_expires_at: chrono::DateTime<Utc>,
-        route: HttpRoute,
+        route: HttpRoute<'_>,
         allow_body_zstd: bool,
     ) -> Result<HttpStreamRegistration, RelayError> {
-        let (mut request_id, opening) = match route {
-            HttpRoute::Local(kind) => (None, kind),
-            HttpRoute::Forwarded(id, kind) => (Some(id), kind),
+        let (mut request_id, opening, mut dispatch) = match route {
+            HttpRoute::Local(kind) => (None, kind, None),
+            HttpRoute::ObservedLocal(kind, dispatch) => (None, kind, Some(dispatch)),
+            HttpRoute::Forwarded(id, kind) => (Some(id), kind, None),
         };
         let mut expected = None;
         let mut wait_deadline = None;
@@ -7211,6 +7212,11 @@ impl RelayHandle {
                 })
                 .await
                 .map_err(|_| RelayError::Shutdown)?;
+            // No suspension between sending to the actor and marking it.
+            // A cancelled mpsc send waiting for capacity submitted nothing.
+            if let Some(progress) = dispatch.as_deref_mut() {
+                *progress = HttpDispatch::Submitted;
+            }
             let wait = match self.reply(receiver).await.ok_or(RelayError::Shutdown)?? {
                 HttpAdmission::Admitted(mut stream) => {
                     stream.base.place = Some(place);
@@ -7221,6 +7227,9 @@ impl RelayHandle {
                     *wait
                 }
             };
+            if let Some(progress) = dispatch.as_deref_mut() {
+                *progress = HttpDispatch::Preparing;
+            }
             // No OPEN, stream ID or body has been dispatched. Wait off
             // the actor with a single bound even if another caller takes
             // the free slot. Recheck the same session and normal grants.

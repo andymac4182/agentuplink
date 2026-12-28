@@ -15,9 +15,19 @@ use super::{DeviceSession, M2Stream, RelayActor, SessionKey};
 /// exit checks the actual method and body against the OPEN before it runs
 /// anything. That a forwarded call is a CONNECT is never what the ingress said,
 /// but the operation its caller was authorized for here.
-pub(crate) enum HttpRoute {
+pub(crate) enum HttpRoute<'a> {
     Local(HttpOpening),
+    ObservedLocal(HttpOpening, &'a mut HttpDispatch),
     Forwarded(String, HttpOpening),
+}
+
+/// One OPEN attempt, borrowed by its future. A timeout before posting
+/// the actor command or attempting the peer envelope is unambiguous.
+/// Only an explicit no-OPEN reply can return a local attempt to Preparing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HttpDispatch {
+    Preparing,
+    Submitted,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -69,7 +69,9 @@ use super::exit_node_group::{Ask, Choice, GroupRead, Named, Prefetched, Selectio
 use super::exit_wait::{ExitWait, Target, WaitOutcome};
 use super::waiting::WaitRefusal;
 use super::*;
-use crate::actor::{HttpOpening, HttpPeerReset, HttpRead, HttpRoute, HttpStreamRegistration};
+use crate::actor::{
+    HttpDispatch, HttpOpening, HttpPeerReset, HttpRead, HttpRoute, HttpStreamRegistration,
+};
 use crate::body_zstd::{AskBodyZstd, HopOutcome, RefusedCall, exchange_label, log_refused_call};
 use crate::http_forward_diagnostics::{
     HopBytePair, HopLivePair, HttpExchangeRecord, HttpForwardDiagnostics,
@@ -4491,6 +4493,7 @@ async fn open_remote_http_exchange(
     diagnostic: &PeerOpenDiagnostic,
     hints: ForwardHints,
     operation: &str,
+    dispatch: Option<&mut HttpDispatch>,
 ) -> Result<PeerExchange, PeerRuntimeError> {
     let destination = Destination::new(route.owner_token().clone(), service_id);
     let bearer = forwarded_consumer_bearer(bearer_token, route.owner_token().clone())?;
@@ -4509,7 +4512,7 @@ async fn open_remote_http_exchange(
         }),
     );
     let exchange = peer
-        .open_forwarded_http(route, envelope, diagnostic, hints)
+        .open_forwarded_http(route, envelope, diagnostic, hints, dispatch)
         .await?;
     diagnostic.mark(PeerOpenDiagnosticStage::Head);
     Ok(exchange)
