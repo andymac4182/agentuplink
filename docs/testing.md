@@ -1271,6 +1271,46 @@ library check and strict library and all-target client Clippy passed.
 The real Redis fixtures were excluded pending isolation work. No
 workspace build, performance measurement, formal run or hosted CI.
 
+### Redis lease lifetime checks
+
+The [lease schedules](../crates/redis-transport/src/lease/schedules.rs)
+use the production mailbox and pool owner, paused Tokio time and in-memory
+streams. Use a private `CARGO_TARGET_DIR` with the pinned toolchain.
+
+```sh
+export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 RUST_TEST_THREADS=1
+cargo --locked fmt -p redis-transport -- --check
+cargo --locked fmt --all -- --check
+cargo check --offline --locked -j 1 -p redis-transport --lib
+cargo clippy --offline --locked -j 1 -p redis-transport --lib -- -D warnings
+cargo clippy --offline --locked -j 1 -p redis-transport --all-targets -- -D warnings
+cargo test --offline --locked -j 1 -p redis-transport --lib --test lease --no-fail-fast -- lease::schedules:: inbox::tests:: waiting_is_bounded losing_the_lease_owner a_caller_that_leaves
+cargo test --offline --locked -j 1 -p redis-transport --lib --test connect --test lease --test shared --no-fail-fast
+cargo test --offline --locked -j 1 -p redis-transport --doc
+```
+
+**AU-REDIS-DRIVER-09** parks the owner with one waiting slot. At
+`6c128114`, polling and cancelling 1,024 acquisitions left zero live
+waiters and 1,024 queued messages. The bounded mailbox retains one.
+Cancellation releases the caller's place immediately. A replacement
+can wait for mailbox space and a connection under one absolute deadline.
+Excess live callers still get an immediate refusal.
+
+An initial bounded implementation let two replacements publish in reverse
+order when two slots reopened together. Only the head now waits for space.
+The tests reverse the polling order, cancel the head before and after space
+is assigned, and check expiry at equality with or without a free slot.
+Dropping the owner wakes both the head and the next caller independently
+with `Closed / Lease / No`. Zero and maximum waiting limits are covered.
+
+On macOS 27.0 arm64 with Rust 1.100.1, client tree
+`eb3edea6f955a4956436e9d3d84c3576c7f0b7d1` passed 12 focused checks
+and all 98 selected tests (51 unit, 4 connect, 13 lease, 30 shared).
+There were no doctests. Formatting, the library check and strict client
+Clippy passed. These offline checks exclude live and ignored tests,
+workspace builds, performance measurements, formal runs and hosted CI.
+
 ## Frame parsing and transport conformance
 
 Give the frame codec independent tests before introducing real sockets. Test round trips, negotiated versions, unknown frame kinds, malformed lengths, truncated payloads, invalid encoding, duplicate identifiers, sequence violations, binary payloads, and configured maximum sizes. Parsing must reject oversized input before allocating according to an attacker-supplied length.

@@ -8,24 +8,42 @@ use std::{
 };
 
 use tokio::{
-    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    sync::{
+        Semaphore,
+        mpsc::{self, Permit, Receiver, Sender},
+    },
     task::unconstrained,
 };
 
-type Remaining<T> = OnceLock<UnboundedReceiver<T>>;
+type Remaining<T> = OnceLock<Receiver<T>>;
 
 pub(crate) struct Outbox<T> {
-    sender: UnboundedSender<T>,
+    sender: Sender<T>,
     active: Weak<Remaining<T>>,
 }
 
 pub(crate) struct Inbox<T> {
-    receiver: Option<UnboundedReceiver<T>>,
+    receiver: Option<Receiver<T>>,
     active: Arc<Remaining<T>>,
 }
 
-pub(crate) fn channel<T>() -> (Outbox<T>, Inbox<T>) {
-    let (sender, receiver) = unbounded_channel();
+/// A reserved slot and the right to publish into it. If the owner stops
+/// first, the last publisher drops the closed receiver after its send.
+pub(crate) struct Publication<'a, T> {
+    slot: Permit<'a, T>,
+    _active: Arc<Remaining<T>>,
+}
+
+impl<T> Publication<'_, T> {
+    pub(crate) fn send(self, message: T) {
+        self.slot.send(message);
+    }
+}
+
+pub(crate) fn channel<T>(capacity: usize) -> (Outbox<T>, Inbox<T>) {
+    // Tokio requires a nonzero representable capacity. A waiting limit of
+    // zero still refuses every caller before it can reserve a slot.
+    let (sender, receiver) = mpsc::channel(capacity.clamp(1, Semaphore::MAX_PERMITS));
     let active = Arc::new(OnceLock::new());
     let outbox = Outbox {
         sender,
@@ -48,14 +66,20 @@ impl<T> Clone for Outbox<T> {
 }
 
 impl<T> Outbox<T> {
-    pub(crate) fn send(&self, message: T) -> Result<(), T> {
-        if self.sender.is_closed() {
-            return Err(message);
-        }
-        let Some(_publishing) = self.active.upgrade() else {
-            return Err(message);
-        };
-        self.sender.send(message).map_err(|error| error.0)
+    pub(crate) fn try_reserve(&self) -> Option<Publication<'_, T>> {
+        self.protect(self.sender.try_reserve().ok()?)
+    }
+
+    pub(crate) async fn reserve(&self) -> Option<Publication<'_, T>> {
+        // A caller waiting for space must never keep shutdown work alive.
+        self.protect(self.sender.reserve().await.ok()?)
+    }
+
+    fn protect<'a>(&self, slot: Permit<'a, T>) -> Option<Publication<'a, T>> {
+        Some(Publication {
+            slot,
+            _active: self.active.upgrade()?,
+        })
     }
 }
 
@@ -116,12 +140,12 @@ mod tests {
         struct Observe(Weak<Remaining<()>>, AtomicUsize);
         impl Wake for Observe {
             fn wake(self: Arc<Self>) {
-                // Tokio wakes the receiver inside the real unbounded send.
+                // Tokio wakes the receiver inside the real send.
                 self.1.store(self.0.strong_count(), Ordering::Relaxed);
             }
         }
 
-        let (sender, mut inbox) = channel();
+        let (sender, mut inbox) = channel(1);
         let other = sender.clone();
         let guard = Arc::new(Observe(sender.active.clone(), AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&guard));
@@ -130,12 +154,12 @@ mod tests {
                 .poll(&mut Context::from_waker(&waker))
                 .is_pending()
         );
-        other.send(()).unwrap();
+        other.try_reserve().unwrap().send(());
         assert_eq!(guard.1.load(Ordering::Relaxed), 2);
         assert_eq!(guard.0.strong_count(), 1);
         drop(inbox);
         assert_eq!(guard.0.strong_count(), 0);
-        assert!(sender.send(()).is_err());
+        assert!(sender.try_reserve().is_none());
     }
 
     #[test]
@@ -180,13 +204,15 @@ mod tests {
     fn nothing_stays_behind() {
         const SENDERS: usize = 6;
         for round in 0..200 {
-            let (sender, inbox) = channel();
+            let (sender, inbox) = channel(256);
             let (message, gate) = (Arc::new(()), Barrier::new(SENDERS + 1));
             thread::scope(|scope| {
                 for _ in 0..SENDERS {
                     scope.spawn(|| {
                         gate.wait();
-                        while sender.send(Arc::clone(&message)).is_ok() {}
+                        while let Some(slot) = sender.try_reserve() {
+                            slot.send(Arc::clone(&message));
+                        }
                     });
                 }
                 gate.wait();

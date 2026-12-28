@@ -20,6 +20,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{
+        Semaphore,
         mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
         oneshot,
     },
@@ -40,7 +41,8 @@ use crate::{
 pub struct LeaseConfig {
     /// Idle, in use and being made, all together.
     pub connections: usize,
-    /// Callers that wait for one.  The next is refused at once.
+    /// Callers that wait for one. The next is refused at once. Also
+    /// bounds queued acquisition messages, including cancelled requests.
     pub waiting: usize,
     /// How long one stays without use.
     pub idle: Duration,
@@ -60,13 +62,18 @@ impl Default for LeaseConfig {
 
 type Answer<S, I> = Result<Leased<S, I>, Error>;
 
+struct Waiters {
+    count: AtomicUsize,
+    turn: Semaphore,
+}
+
 /// Hands out connections of one [`Factory`], each to one caller at a time.
 ///
 /// When the last clone is gone the idle ones are closed, and those in use
 /// when their callers are done.
 pub struct Leases<S, I> {
     wants: Outbox<oneshot::Sender<Answer<S, I>>>,
-    waiting: Arc<AtomicUsize>,
+    waiters: Arc<Waiters>,
     config: LeaseConfig,
 }
 
@@ -74,7 +81,7 @@ impl<S, I> Clone for Leases<S, I> {
     fn clone(&self) -> Self {
         Self {
             wants: self.wants.clone(),
-            waiting: Arc::clone(&self.waiting),
+            waiters: Arc::clone(&self.waiters),
             config: self.config,
         }
     }
@@ -84,7 +91,7 @@ impl<S, I> std::fmt::Debug for Leases<S, I> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Leases")
-            .field("waiting", &self.waiting)
+            .field("waiting", &self.waiters.count)
             .finish_non_exhaustive()
     }
 }
@@ -102,15 +109,30 @@ where
         V: Verify<Identity = I>,
         D: Dial<Stream = S>,
     {
+        let (leases, owner) = Self::pair(factory, config);
+        tokio::spawn(owner.run());
+        leases
+    }
+
+    fn pair<V, D>(factory: Arc<Factory<V, D>>, config: LeaseConfig) -> (Self, Owner<V, D>)
+    where
+        V: Verify<Identity = I>,
+        D: Dial<Stream = S>,
+    {
         let config = LeaseConfig {
             connections: config.connections.max(1),
             ..config
         };
-        let (wants, incoming) = inbox::channel();
+        let (wants, incoming) = inbox::channel(config.waiting);
         let (back, returned) = unbounded_channel();
+        let waiters = Arc::new(Waiters {
+            count: AtomicUsize::new(0),
+            turn: Semaphore::new(1),
+        });
         let owner = Owner {
             factory,
             config,
+            waiters: Arc::clone(&waiters),
             incoming,
             returned,
             back,
@@ -119,12 +141,12 @@ where
             making: JoinSet::new(),
             in_use: 0,
         };
-        tokio::spawn(owner.run());
-        Self {
+        let leases = Self {
             wants,
-            waiting: Arc::new(AtomicUsize::new(0)),
+            waiters,
             config,
-        }
+        };
+        (leases, owner)
     }
 
     /// A connection of one's own, until it is dropped.  First come, first
@@ -136,20 +158,45 @@ where
                 self.0.fetch_sub(1, Ordering::Relaxed);
             }
         }
-        let before = self.waiting.fetch_add(1, Ordering::Relaxed);
-        let _waits = Waits(&self.waiting);
+        let before = self.waiters.count.fetch_add(1, Ordering::Relaxed);
+        let _waits = Waits(&self.waiters.count);
         let no = |kind| Error::unsent(kind, Stage::Lease);
         if before >= self.config.waiting {
             let why = "too many callers wait for a connection of their own";
             return Err(no(Kind::Refused(why)));
         }
-        let (sender, answer) = oneshot::channel();
-        self.wants.send(sender).map_err(|_| no(Kind::Closed))?;
-        match timeout_at(deadline, answer).await {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => Err(no(Kind::Closed)),
-            Err(_) => Err(no(Kind::TimedOut)),
-        }
+        // Cancellation frees the caller's place immediately. Its message
+        // still occupies a mailbox slot until the owner collects it. Wait
+        // for that space and the connection under the same deadline.
+        let wait = async {
+            let mut turn = None;
+            let slot = if self.waiters.turn.available_permits() > 0
+                && let Some(slot) = self.wants.try_reserve()
+            {
+                slot
+            } else {
+                // Only the head waits for space. If two slots reopen at
+                // once, waking both publishers could reverse their order.
+                turn = Some(
+                    self.waiters
+                        .turn
+                        .acquire()
+                        .await
+                        .map_err(|_| no(Kind::Closed))?,
+                );
+                self.wants.reserve().await.ok_or_else(|| no(Kind::Closed))?
+            };
+            if deadline <= Instant::now() {
+                return Err(no(Kind::TimedOut));
+            }
+            let (sender, answer) = oneshot::channel();
+            slot.send(sender);
+            drop(turn);
+            answer.await.unwrap_or_else(|_| Err(no(Kind::Closed)))
+        };
+        timeout_at(deadline, wait)
+            .await
+            .unwrap_or_else(|_| Err(no(Kind::TimedOut)))
     }
 }
 
@@ -211,6 +258,7 @@ type Made<V, D> = Verified<<D as Dial>::Stream, <V as Verify>::Identity>;
 struct Owner<V: Verify, D: Dial> {
     factory: Arc<Factory<V, D>>,
     config: LeaseConfig,
+    waiters: Arc<Waiters>,
     incoming: Inbox<oneshot::Sender<Answer<D::Stream, V::Identity>>>,
     /// What callers had, or `None` for one that is closed.
     returned: UnboundedReceiver<Option<Made<V, D>>>,
@@ -220,6 +268,13 @@ struct Owner<V: Verify, D: Dial> {
     line: VecDeque<oneshot::Sender<Answer<D::Stream, V::Identity>>>,
     making: JoinSet<Result<Made<V, D>, Error>>,
     in_use: usize,
+}
+
+impl<V: Verify, D: Dial> Drop for Owner<V, D> {
+    fn drop(&mut self) {
+        // The mailbox wakes its head. Wake those behind it independently.
+        self.waiters.turn.close();
+    }
 }
 
 impl<V: Verify, D: Dial> Owner<V, D> {
@@ -305,3 +360,6 @@ impl<V: Verify, D: Dial> Owner<V, D> {
         }
     }
 }
+
+#[cfg(test)]
+mod schedules;
