@@ -45,7 +45,7 @@ Configuration tests must preserve these defaults and reject invalid values:
 
 ### Cloud machine first Open
 
-[T3C-72 and T3C-61-BROWSER](tasks.md) cover [device return](public-services.md#apps-that-are-faster-than-their-device)
+[T3C-72-RETURN and T3C-61-BROWSER](tasks.md) cover [device return](public-services.md#apps-that-are-faster-than-their-device)
 and the [opt-in readiness check](cloud-machines.md#opening-a-machine-during-startup).
 The [paused clock tests](../crates/t3-connect/src/environment.rs) script
 a missing tunnel, an unreachable origin, then a signed health success at
@@ -70,10 +70,9 @@ reuse a trace, so a second Open ID makes the observation ambiguous. Only
 release a live, already blocked connector after the selected POST is in
 flight and a new matching wait event arrives. Exclude other requests and
 old log entries. Do not record request bodies, credentials or account names.
-The browser harness at `2ad931f9` still counts events across the whole
-relay. It checks for a live stream but ignores the trace and Open IDs.
-Its positive release cannot yet establish that the selected POST caused it.
-The relay IDs are available from `d594885c`. Keep them in memory only.
+The observer at `ecf6a988` keeps the IDs in memory, rechecks the selected
+link, stream and trace before release and records the mint evidence at
+the first response headers. Later log entries cannot supply a missing receipt.
 
 Separate tests hold the health reply until the test has transferred the link,
 signed out the account or removed the calling device. Each requires zero
@@ -154,12 +153,14 @@ checks, isolated connections, a held connector and label-scoped disposal
 against a simulated inventory. Synthetic page events exercise the
 [step 6 observer](../scripts/t3-connect/browser-trial.md#reading-step-6),
 including trusted click order, both 504 codes, connect retries and selected
-UI transitions. At `2ad931f9` a passing result can still hide a failed
-ticket request followed by a retry or a second socket. Check machine
-ownership against the signed-in subject, reject stale machine versions and
-changed link generations, and recheck the UI before positive release.
+UI transitions. Check machine ownership against the signed-in subject,
+reject stale machine versions and changed link generations, and recheck
+the UI before positive release. A successful Open requires a single ticket
+request and one selected device socket. A subtree removed before mutation
+delivery can still hide an intermediate error. A clean observation alone
+cannot rule out a flash.
 
-Run the pinned controls on a combined relay after correcting the observer.
+The pinned controls still need to run against the combined relay.
 Point `TRIAL_INPUTS` at the [four staged inputs](../scripts/t3-connect/browser-trial.md#inputs-for-the-execution-pass).
 A hosted web build and connector alone cannot exercise a machine. The guest
 also needs the executable `t3/t3` and its Linux ARM64 runtime. The host
