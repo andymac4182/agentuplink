@@ -1166,6 +1166,32 @@ test ! -e "$CARGO_TARGET_DIR"
 )
 ```
 
+#### Fixture lifetime results
+
+On `1e575559aba289d1e833505b1f2dac9e2447c1aa`, after the driver changes
+through `6c128114`, both formatting checks and strict all-target Clippy
+for the two crates passed on macOS 27.0 arm64 with Rust 1.100.1 and
+Redis 8.10.3.
+
+| Local run | Transport | Twin | Total |
+|---|---:|---:|---:|
+| Default | 95 passed, 15 ignored | 141 passed, 5 ignored | 236 passed, 20 ignored |
+| Including disposable Redis | 110 passed | 146 passed | 256 passed |
+| Each of three focused repeats | 11 passed | 3 passed | 14 passed |
+
+Counts include two Twin doc tests in each full run. Both integration
+binaries compile the same six helper tests. All six original Transport
+cases and both live Twin cases passed. Held listeners saw no connection.
+Loss during dial delivered zero TLS or login bytes to the witness. A
+second Redis failed the child check even before the first run was pinned.
+The replica reported its link up and then down on the same reserved
+bridge while the old primary port changed hands.
+
+Both binaries detected the induced teardown errors and verified cleanup
+after forced owner exit. No fixture directories remained after either
+suite or any repeat. The separate upstream contract suites, workspace
+builds, broader network acceptance and hosted CI remain unverified here.
+
 #### Earlier startup evidence
 
 On macOS 27.0 arm64 with Rust 1.100.1 and Redis 8.10.3, `ad476e40`
