@@ -1015,8 +1015,10 @@ pub async fn run() -> Outcome {
             .as_object()
             .is_some_and(|kinds| kinds.values().any(|kind| kind["well"] != kind["all"]))
         {
-            say("user_outcomes_including_drain", users);
             failures.push("user traffic failed".to_owned());
+        }
+        if options.users > 0 {
+            say("user_outcomes_including_drain", users);
         }
         let ends = marks.iter().skip(1).map(|it| it.out).chain([ended]);
         for (mark, end) in marks.iter().zip(ends) {

@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T11:35:32+10:00
+Last updated: 2026-12-28T11:38:47+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5874,3 +5874,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T11:17:30+10:00 | M7-C261, M7-C262 | final sidecar joined, awaiting tests | codex-heron applied Osprey's isolated `881e1306` directly to `5cce291b` as `cbfee37d`. The membership file matches Osprey's tree. On Unix a volume can acquire a new device number on reattachment. The writer checks the persistent inode and exact temporary name while live path comparisons still check the device and inode. Repeat interrupted publication and both persistence modes. |
 | 2026-12-28T11:17:30+10:00 | M7-C269, LOSS-08 | silent exit cancellation case retained, awaiting tests | A caller dropping after OPENED can return the relay permit immediately while the exit slot remains charged until a terminal reply or the discard bound. The old 60-second ingress deadline plus five seconds of grace exceeded the ten-second fixture check. A separate real socket case uses three seconds plus three of grace and requires early permit return, a charged abandoned call, HTTP_CANCELLED with no progress expiry or replay, then zero scopes and full permit recovery under the unchanged ten-second limit. Run alongside the successful active read on the joined branch. |
 | 2026-12-28T11:35:32+10:00 | M7-C261 through M7-C269 | coordinator results and reopened readiness check | The coordinator reported 200 + 7 + 7 passes on `cbfee37d`. These precede `83aeed6b` and the added assertions that an active read records both exchange directions complete without error. Tern found a catalog loss and recovery that can escape between polls with the same signed route proofs. codex-heron is addressing it. Repeat the focused checks and integrated controls. |
+| 2026-12-28T11:38:47+10:00 | M7-C261 through M7-C269 | coordinator retest and rolling evidence | The coordinator reported 201 + 7 + 7 passes on `83aeed6b`, including the dropped-caller regression. This predates the stricter terminal assertions on `a44fbb72`. Rolling runs with users now emit `user_outcomes_including_drain` for clean and failed trials from the same post-drain summary. The traffic settings and failure checks are unchanged. Confirm the event on the next rolling controls. |

@@ -76,9 +76,10 @@ accept the setting. Every TERM must end in an orderly exit. Check each
 `updated` event for `restart_retries`, `ms_from_term_to_ready`, positive
 `first_group_calls_offered_until_ready` and, with users, positive
 `user_exit_calls_answered_until_ready`. The one-second load-balancer
-withdrawal precedes TERM and cannot supply this coverage. Inspect the
-complete outcomes including drain, an empty `seen_twice` map and nonzero
-service receipts. A dropped socket still fails the strict traffic check.
+withdrawal precedes TERM and cannot supply this coverage. On every rolling
+run with users, inspect `user_outcomes_including_drain` for the per-kind
+`all`, `well` and `wrong` counts from steady state through the end of drain.
+Require an empty `seen_twice` map and nonzero service receipts. A dropped socket still fails the strict traffic check.
 Inspect the close code separately, including 1012 between complete frames.
 Never replay ambiguous operations. The rolling example does not sample
 survivor readiness. Use the graceful-departure gate below.
