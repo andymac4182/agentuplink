@@ -73,11 +73,13 @@ existing images and other checkouts alone.
 Set `RELAY` to the directory containing the approved `tunnel-relay` binary,
 or use `$CARGO_TARGET_DIR/debug` in the integrated checkout. Record the
 binary's revision separately from the harness revision. The combined build
-needs the concrete health future and both `t3_connect::environment` debug
-events, `t3-connect: machine mint prepared` and `t3-connect: machine mint verified`.
-The preflight checks the file, so it cannot certify either event. Missing
-events fail the positive readiness check. Once builds are allowed, reuse
-one fresh target for all Cargo commands in the integrated checkout.
+needs the concrete health future and the tagged `t3_connect::environment`
+debug events from the [integrated relay at d594885c](https://github.com/andymac4182/agentuplink/blob/d594885c/crates/t3-connect/src/environment.rs#L328-L334)
+or a compatible revision. Health waits, mint preparation and mint verification
+must include `trace_id` and `open_id`. The standalone browser branch's
+untagged events cannot establish readiness. Preflight checks only for the
+binary. Once builds are allowed, reuse one fresh target for all Cargo
+commands in the integrated checkout.
 
 ```sh
 # In the integrated checkout with TRIAL_INPUTS set. Skip the build when using RELAY.
@@ -110,14 +112,15 @@ and still be waiting. Require `connector.cause` of `typed_502` and
 this run exit 1. Exit 1 alone does not establish the control.
 
 The second command releases the connector on a fresh `TunnelDown` health
-event. The relay event has no request ID. The observer samples the dedicated
-relay's counters once both a live blocked stream and the selected, unanswered
-POST are present. The count must increase before response headers and before
-any mint. An old event, a partial line at that boundary, a second connect or
-a withdrawn link cannot satisfy the gate. Require `connector.cause` of
-`offline_probe` and `connector.ordered`. The third command uses natural
-startup timing and covers all twelve steps. The harness never sleeps before
-Open, calls status for the app or retries a failed POST.
+event for the selected POST. The gate samples that request's count once a
+live stream is blocked and both its route and request callbacks have arrived.
+The count must increase before any mint or response headers. The gate
+rechecks the selection, stream and trace after reading the UI. An old event,
+a partial line at arming, a second connect or a withdrawn link cannot satisfy
+the gate. Require `connector.cause` of `offline_probe` and `connector.ordered`.
+The third command uses natural startup timing and covers all twelve steps.
+The harness never sleeps before Open, calls status for the app or retries a
+failed POST.
 
 ```sh
 node scripts/t3-connect/browser-trial.mjs --run --focus --hold-connector
@@ -148,10 +151,26 @@ the page handles them. It matches the machine returned by `POST /v1/machines`
 to its running row in the machine list or changes feed. The selected
 `environmentId` and machine ID must occur together in the app's own link
 list before its first matching POST. Full lists replace earlier records.
-Changes feeds update only the machines they name unless they signal a reset.
-The link must stay unique. A withdrawal or reassignment invalidates the
-trial even if it appears again. A pre-click connect, status request, device
-HTTP request or device socket for the selection also invalidates the trial.
+Changes normally update only the rows they name. A reset clears the
+selection until a full list reaches the highest observed cursor before
+Open. A newer machine version alone cannot establish freshness. A reset
+after Open invalidates the trial. The owner, machine version history and
+unique link must agree. Withdrawal, reassignment or a changed `linkedAt`
+invalidates the trial even if the same endpoint returns. A pre-click connect,
+status request, device HTTP request or device socket for the selection also
+invalidates the trial.
+
+Only `--wait-for-ready` adds a fresh W3C `traceparent` per connect POST.
+The [trace reader](trial-trace.mjs) matches the selected request's
+`trace_id` and requires one relay-generated `open_id` throughout. Any health
+waits must precede exactly one prepared mint and one verified reply, in
+order. `machine.atReply` freezes that evidence at the first page response
+event or response promise, whichever arrives first. Later log entries
+cannot supply missing proof. The final trace must still agree. The observer
+counts each Playwright Request once, starting at its first callback.
+`routedRequests` counts routed POSTs. In readiness runs every route must
+pair with its own page request. A nonzero `unmatchedRequests` invalidates
+release and the final verdict, including during route cleanup.
 
 A connect 200 must name the same environment and endpoint and contain a credential.
 The first HTTPS request to that device, excluding CORS preflight, must
@@ -161,37 +180,50 @@ the first such request for the selection must also succeed. The observer
 reports `firstHttp` and `firstStatus` without reading response content.
 A second request cannot substitute for a failed, lost, cancelled or pending
 first one. HTTP success alone says nothing about the reported health.
-The first WebSocket to that device's exact `/ws` address must follow the
-completed response, receive a server frame and stay open through Connected.
-The harness records frame arrival without inspecting content. It checks for
-transient UI errors within the selected machine row even when the message
-disappears in the same frame. Other rows cannot supply the result.
+The selected device must complete one POST to `/oauth/token`, then one
+to `/api/auth/websocket-ticket`, each returning 200. The sole socket to
+that device must use `/ws`, follow the completed ticket response, receive
+a server frame and stay open through the final UI read. The observer
+records frame arrival without inspecting content. Connecting must be
+visible on the selected row. Hidden text and removed labels cannot supply
+that transition. The observer retains transient endpoint errors even when
+the message disappears in the same frame. Connected must follow the first
+frame and remain visible on the original controls.
 
 Times are milliseconds from Start. Compare `postDurationMs` with
 `socketToFrameMs` to separate credential acquisition from socket startup.
-The observer uses browser request timing when available. Otherwise it uses
-Playwright event times and the end of the JSON read for a response.
+`headersMs` marks the earliest observed headers, tightened by browser
+response timing when available. `responseMs` uses browser response end or,
+for a connect without that timing, the end of the JSON read.
 `connectingMs`, `flashedMs` and `connectedMs` mark each first observed DOM
 transition. `firstUi` preserves the order of changes to a single label
 even when the page delivers them together. A premature
 Connected remains a failure even if a later locator check at `observedMs`
-would have succeeded. The first result stays in request order. Observation
-waits up to 25 seconds for that
-result and up to 30 seconds for Connected.
-`retries` counts subsequent POSTs for the same environment through that
-window. `retryResults` shows the first four. A retry cannot turn the
-first failure into a pass. Exceeding 32 records per collection fails the
-trial. An absence of observed retries says nothing about later activity.
+would have succeeded. Observation waits up to 25 seconds for the first
+result in request order and up to 30 seconds for Connected. The observer
+keeps listening through route cleanup. At shutdown it gives already
+observed machine and link responses up to 250 ms to finish decoding.
+An unresolved response leaves `pending_update` and fails selection.
+
+`retries` adds extra selected connect POSTs (`connectRetries`), token and
+ticket attempts (`bootstrap.retries`) and selected sockets (`socketRetries`).
+A successful trial requires zero retries. `retryResults` shows the first
+four connect retries. `bootstrap.token`, `bootstrap.ticket` and `socketResults`
+show up to four attempts each. Status and other HTTP requests are reported
+separately. Exceeding 32 records per collection fails the trial. An absence
+of observed retries says nothing about later activity.
 
 In the held controls, compare `connector.blockedMs`, `armedMs` (positive
 only) and `releasedMs` with the first response, first retry and UI times.
 The observer checks order before rounding. A late event whose request started
 before release invalidates the sequence. `symptomObserved` requires the
 typed first 502 followed by the selected row's endpoint error as its first
-result. `recovered` separately requires an ordered negative release, a later
-matching credential reply before successful first device HTTP, a live first socket
-with a frame and the selected Connected transition. A recovery can occur
-without a visible error. Record both flags and the timings independently.
+result, with no intervening selected retry, status, device HTTP or socket
+attempt (`interveningAttempts`). `recovered` separately requires an ordered
+negative release, a later matching credential reply before successful first
+device HTTP, a live first socket with a frame and the selected Connected
+transition. A recovery can occur without a visible error. Record both flags
+and the timings independently.
 
 `repliesBeforeSocket` counts matching credential replies completed before the
 first selected socket. Exactly one such reply yields a one-based
@@ -206,10 +238,10 @@ Timing alone cannot establish which credential the client used.
 | 504 with `relay_request_deadline_exceeded` | The outer API deadline elapsed |
 | `no_matching_post`, `pending`, `no_response`, `unreadable_response` | The observer could not establish a complete HTTP result. Check selection, ordering and retry counts |
 
-The dedicated relay counts mint preparation and verified replies across the
-run. An unrelated connect makes those counters ambiguous and fails the
-readiness trial. A lost reply leaves issuance unknown. The synthetic host tests count
-issuance directly. Keep only known codes, match flags, timings and counts.
+Unrelated relay traces cannot supply mint evidence. Another browser connect
+makes the readiness trial ambiguous and fails it. A lost reply leaves
+issuance unknown. The synthetic host tests count issuance directly.
+Keep only known codes, match flags, timings and counts.
 Never retain identifiers, URLs, tickets, credentials, frame data, screenshots,
 traces or raw responses with the evidence.
 
