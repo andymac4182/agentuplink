@@ -122,18 +122,57 @@ kept the code and execution state but omitted the message distinguishing
 the two ingress outcomes. The samples support ingress pressure, with the
 exact permit unresolved.
 
-**Short diagnostic controls for a separate slot.** Keep the original gate.
-Capture counter deltas per relay before the failure return, using only
-fixed labels. Compare `tunnel_relay_call_wait_total` on ingress with
-`tunnel_relay_exit_wait_total` outcomes `timed_out`, `relay_full` and queue-full
-counts. On the owner, check `tunnel_relay_streams`, `tunnel_relay_device_sessions`,
-`tunnel_relay_http_open_refusals_total` and both hop counters. A short
-single-seed pass with `exit_wait_ms = 500` can test whether the refusal
-delay follows that deadline. A local caller on relay 1 removes the peer
-hop. Changing the exit count at fixed total load tests per-session pressure.
-Count caller refusals, schedule delay and waiting high-water separately.
-Vary one setting per control and keep diagnostic results out of the paired
-comparison. These controls have not run.
+### Why the one-second delay indicates saturation
+
+The initial burst and steady state differed. The first request that would
+be refused was offered 1.072–1.180 s into the load, with 192–197 requests
+overlapping at the caller when counting starts before ends in the same
+millisecond. The peak in any 100 requests/s run was 38. Of 1,452 warmup
+refusals at 220 requests/s, 999 took less than 100 ms after scheduling.
+In the measured windows, the median refusal took 1,001.392 ms after
+scheduling. Even 4,105 of the 4,237 successes took over a second. This is
+consistent with saturation triggering a fixed wait deadline. The admission
+path bounds simultaneous work and queue length, with no 220 requests/s
+rate rule.
+
+The single tenant has at most 64 places on the exit wait list, twice the
+[default 32 per exit](../../crates/tunnel-relay/src/config.rs). If each delayed
+refusal spent a full second in that list, those waits would have to overlap
+123–138 at their peaks across the eight runs. To reproduce this lower bound,
+take each measured 429's offer and end milliseconds, floored by the sampler.
+A one-second wait between them must cover the interval from end minus
+999 ms through offer plus 1,000 ms. Count simultaneous intervals, processing
+ends before starts within a millisecond. This rules out every refusal
+spending the entire second on that one list. The deadline also covers
+submission to the registry and a second wait for relay capacity after an
+exit slot is assigned. The latter is a strong candidate, but neither
+the response code nor the overlap identifies the exact split.
+
+### Two proposed diagnostic controls
+
+Use the same baseline, harness, seed 5317, ten seconds of load and
+220 requests/s. Keep all admission settings, caller placement, exits,
+compression, timeouts and transport unchanged. Run sequentially.
+
+1. Repeat the 1 MiB case. During the live load, sample the two [relay
+   metrics endpoints](../../crates/tunnel-test-harness/examples/relay_groups/group.rs)
+   every 500 ms, starting at the exits-ready event. Keep counter deltas
+   for each relay separately, including warmup and drain. Only retain
+   aggregate counters and fixed outcome labels.
+2. Repeat with only `--answer-bytes 65536` changed. Fewer refusals at the
+   same offer rate, alongside fewer overlapping calls and shorter queues,
+   would support service saturation. Persistent refusals with empty queues
+   would require tracing a different admission path.
+
+Check `tunnel_relay_call_wait_total` for initial ingress pressure. For
+`tunnel_relay_exit_wait_total`, `timed_out` points to the scoped wait and
+`relay_full` to reacquiring a share or relay permit. Separate immediate
+queue-full outcomes. On the owner, check `tunnel_relay_streams`,
+`tunnel_relay_device_sessions`, `tunnel_relay_http_open_refusals_total` and
+the owner hop count against ingress. Inspect caller status 0, schedule
+delay and client overlap separately. Missing observations at shutdown
+cannot count as zero. Neither control has run. They are diagnostic only
+and cannot replace any failed pair.
 
 ## Timing and reconstruction
 

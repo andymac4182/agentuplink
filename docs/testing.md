@@ -119,7 +119,7 @@ and both manifests outside the target directory.
   export CARGO_TARGET_DIR="$OUT/target" CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1
   export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
   export CARGO_NET_OFFLINE=true
-  mkdir "$CARGO_TARGET_DIR"
+  # Let Cargo create the target and its CACHEDIR.TAG for cargo clean.
   trap 'git switch "$START_BRANCH"' EXIT
   git switch --detach "$JOINED_HEAD"
   cp scripts/compare-joined-reads.py "$OUT/compare.py"
