@@ -181,15 +181,26 @@ Python 3.11 or later. The [relay tests](../crates/tunnel-relay/tests/public/rest
 start a dedicated loopback `redis-server` per test on Unix.
 
 ```sh
-python3 -B scripts/test_relay_fleet_transport.py
+python3 -I -B scripts/test_relay_fleet_transport.py
+cargo --locked fmt --all -- --check
+cargo test --locked -p tunnel-test-harness --features fleet --example relay_fleet
+cargo test --locked -p tunnel-relay --lib redis_transport
 cargo test --locked -p tunnel-relay --bin tunnel-relay
 cargo test --locked -p tunnel-relay --test public redis_transport_switch -- --ignored --test-threads=1
+cargo clippy --locked -p tunnel-relay -p tunnel-test-harness --all-targets --features tunnel-test-harness/fleet -- -D warnings
 ```
 
 The fleet tests use a controlled clock and appended logs. They cover startup
 on a temporary 503 listener, duplicate activations, fresh listener records,
 21 ordered changes, a separate verification after calls finish, delayed warnings
 through shutdown, missing or malformed counters, and reuse of a log on restart.
+They simulate the caller's one-second lead time, a one-second offer of 500
+calls, missing overlap at each switch, old or late replies, stalls, worker
+exit and cleanup. The [native caller](../crates/tunnel-test-harness/examples/relay_fleet/call.rs)
+test uses paused time to exclude failed requests, timeouts and replies at
+the end of the offer. The progress stream exists only for a switch run and
+contains request indices and monotonic times. The driver removes it on exit.
+
 The relay tests check the startup watcher, the real TLS relay process across
 a Redis restart and return to the default, and a partial activation failure.
 A loopback proxy holds a new authorization connection while an existing
@@ -197,6 +208,27 @@ maintenance lane gets an unreadable reply. The successful change and two
 unchanged reloads must each report the fallback. These are focused checks for
 [REDIS-01-FLEET](tasks.md). The [full comparison](redis-transport-switch.md#the-judge)
 requires separate measurements.
+
+For a short live check on Linux with `/proc` and a TLS-capable `redis-server`,
+use the same dedicated target for both binaries. The driver starts its own
+loopback Redis. Run each mode in a fresh fleet.
+
+```sh
+cargo build --locked -p tunnel-relay --bin tunnel-relay
+cargo build --locked -p tunnel-test-harness --features fleet --example relay_fleet
+for mode in maintenance authorization; do
+  timeout -k 5s 60s python3 -I -B scripts/relay-fleet.py \
+    --relay "$CARGO_TARGET_DIR/debug/tunnel-relay" \
+    --program "$CARGO_TARGET_DIR/debug/examples/relay_fleet" \
+    --ws 4 --idle 1 --call-seconds 1 --callers 8 --restart stop --restart-seconds 10 \
+    --settings 'redis_transport = "off"' --faults "redis-transport:$mode" || exit 1
+done
+```
+
+Require a successful process exit, 500 checked answers, no failed calls or
+lost sessions, 21 changes and 21 distinct [overlap records](redis-transport-switch.md#the-judge).
+Check the restarted relay too. A synthetic driver test alone cannot establish
+these live results.
 
 ## Mixed relay ticket checks
 

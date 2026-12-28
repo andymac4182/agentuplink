@@ -1,6 +1,9 @@
+import io
+import json
 import os
 import runpy
 import signal
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -51,22 +54,57 @@ class TransportChanges(unittest.TestCase):
         self.on_sleep = None
         self.finished = False
         self.signals = []
+        self.measured = []
+        self.caller = None
+        self.switch_time = 0.004
+        self.warmup = 1
+        self.progress = lambda index, start, end: f"call {index} {start} {end}\n"
+        self.result = {"asked": 500, "answered": 500}
+        self.status = 0
         self.reply = lambda mode: ack(mode)
         self.before_finish = lambda: None
         self.enterContext(patch.object(os, "sched_getaffinity", create=True, return_value={0}))
         self.enterContext(patch.dict(
             Fleet.start_relay.__globals__, listens=lambda _: True, usage=lambda _: {}, busy=lambda: (),
-            waited=lambda _: 0, TRANSPORT_TIMEOUT=0.2, time=SimpleNamespace(
-                monotonic=lambda: self.now, sleep=self.sleep),
-            subprocess=SimpleNamespace(Popen=lambda *a, **k: SimpleNamespace(communicate=self.finish_calls),
-                                       PIPE=-1)))
+            waited=lambda _: 0, TRANSPORT_TIMEOUT=0.2, switch_time_ns=self.clock_ns,
+            time=SimpleNamespace(monotonic=lambda: self.now, sleep=self.sleep),
+            subprocess=SimpleNamespace(Popen=self.popen, TimeoutExpired=subprocess.TimeoutExpired)))
+
+    def clock_ns(self):
+        return round(self.now * 1_000_000_000)
+
+    def popen(self, command, *, stdout):
+        self.assertEqual(command[1], "call")
+        self.assertEqual(command[command.index("--switch-progress") + 1], "true")
+        self.assertEqual(command[command.index("--rate") + 1], "500")
+        self.output = stdout
+        self.first = self.clock_ns() + round(self.warmup * 1_000_000_000)
+        self.index = 0
+        self.caller = Mock()
+        self.caller.poll.return_value = None
+        self.caller.wait.side_effect = self.finish_calls
+        return self.caller
 
     def sleep(self, duration):
-        self.now += duration
-        self.assertLess(self.now, 3, "fleet wait exceeded the test budget")
+        self.advance(duration)
         if self.on_sleep:
             callback, self.on_sleep = self.on_sleep, None
             callback()
+
+    def advance(self, duration):
+        self.now += duration
+        self.assertLess(self.now, 3, "fleet wait exceeded the test budget")
+        if not self.caller or self.finished:
+            return
+        # As in the Rust caller, 500 requests/s after a one-second warm-up.
+        while self.index < 500:
+            start = self.first + self.index * 2_000_000
+            end = start + 1_000_000
+            if end > self.clock_ns():
+                break
+            self.output.write(self.progress(self.index, start, end).encode())
+            self.index += 1
+        self.output.flush()
 
     def append(self, text):
         with self.log.open("a") as log:
@@ -92,13 +130,25 @@ class TransportChanges(unittest.TestCase):
         mode = self.mode()
         self.signals.append((kind, mode, self.finished))
         if kind == signal.SIGHUP:
+            if self.caller and not self.finished:
+                self.measured.append(self.clock_ns())
+                self.advance(self.switch_time)
             self.append(self.reply(mode))
 
-    def finish_calls(self):
+    def finish_calls(self, *, timeout):
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, 31)
+        if self.caller.kill.called:
+            self.caller.poll.return_value = -signal.SIGKILL
+            return -signal.SIGKILL
         self.assertEqual(len(self.signals), 21)
+        self.advance(max(0, (self.first + 1_000_000_000 - self.clock_ns()) / 1_000_000_000))
         self.before_finish()
         self.finished = True
-        return '{"answered": 1}', None
+        self.output.write((json.dumps(self.result) + "\n").encode())
+        self.output.flush()
+        self.caller.poll.return_value = self.status
+        return self.status
 
     def test_requires_every_confirmation_in_order(self):
         def check(records, requested):
@@ -182,8 +232,146 @@ class TransportChanges(unittest.TestCase):
         requested = ["authorization", "off"] * 10 + ["authorization"]
         self.assertEqual(self.signals, [(signal.SIGHUP, mode, False) for mode in requested]
                          + [(signal.SIGHUP, "authorization", True)])
+        overlap = self.fleet.report.call_args.kwargs["overlap"]
+        self.assertEqual(len({item["call"] for item in overlap}), 21)
+        self.assertGreater(self.measured[0], self.first + 1_000_000)
+        self.assertLess(self.measured[-1], self.first + 1_000_000_000)
+        self.assertEqual([item["signal_ns"] for item in overlap], self.measured)
+        for item in overlap:
+            self.assertEqual(item["start_ns"], self.first + item["call"] * 2_000_000)
+            self.assertLess(item["start_ns"], item["confirmed_ns"])
+            self.assertGreater(item["answer_ns"], item["signal_ns"])
+            self.assertEqual(item["answer_ns"], item["start_ns"] + 1_000_000)
         self.fleet.report.assert_called_once_with("transport", which="authorization", signals=21,
-                                                  changed=21, answered=1, lost=0, ready=1)
+                                                  changed=21, asked=500, answered=500, lost=0, ready=1,
+                                                  overlap=overlap)
+        self.caller.kill.assert_not_called()
+
+    def reject_traffic(self, reason):
+        self.fleet.start_relay()
+        with self.assertRaisesRegex(SystemExit, reason):
+            self.fleet.change_transport("maintenance")
+        self.fleet.report.assert_not_called()
+        self.assertEqual(len(self.signals), len(self.measured), "no verification on incomplete traffic")
+        self.assertIsNotNone(self.caller.poll())
+        self.assertTrue(self.output.closed)
+        self.assertFalse(Path(self.output.name).exists())
+
+    def test_live_process_without_a_checked_answer_cannot_start_switching(self):
+        self.progress = lambda *_: ""
+        self.reject_traffic("fresh successful")
+        self.assertFalse(self.signals)
+        self.caller.kill.assert_called_once()
+        self.assertLessEqual(self.now, 1.2)
+
+    def test_old_caller_summary_is_not_progress(self):
+        self.progress = lambda *_: '{"asked":500,"answered":500}\n'
+        self.reject_traffic("malformed")
+        self.assertFalse(self.signals)
+
+    def test_calls_already_started_before_confirmation_cannot_advance_the_setting(self):
+        self.progress = lambda index, start, end: f"call {index} {self.first} {end}\n"
+        self.reject_traffic("fresh successful")
+        self.assertEqual(len(self.signals), 1)
+
+    def test_active_process_and_calls_before_and_after_do_not_cover_a_gap(self):
+        def gap(index, start, end):
+            if len(self.measured) >= 11:
+                sent = self.measured[10]
+                if start < sent + 4_000_000 and end > sent:
+                    return ""
+            return f"call {index} {start} {end}\n"
+
+        self.progress = gap
+        self.reject_traffic("overlapped Redis switch 11")
+        self.assertEqual(len(self.signals), 21)
+
+    def test_the_last_acknowledgement_also_needs_a_subsequent_new_call(self):
+        def no_more(index, start, end):
+            if len(self.measured) == 21 and start >= self.measured[-1] + 4_000_000:
+                return ""
+            return f"call {index} {start} {end}\n"
+
+        self.progress = no_more
+        self.reject_traffic("fresh successful")
+        self.assertEqual(len(self.signals), 21)
+        self.caller.kill.assert_called_once()
+
+    def test_caller_exit_before_last_confirmation_rejects_even_successful_exit(self):
+        def reply(mode):
+            if len(self.measured) == 21:
+                self.caller.poll.return_value = 0
+            return ack(mode)
+
+        self.reply = reply
+        self.reject_traffic("Calls ended")
+        self.assertEqual(len(self.signals), 21)
+
+    def test_slow_changes_do_not_extend_the_measured_window(self):
+        self.switch_time = 0.09
+        self.reject_traffic("timeout|Timeout")
+        self.assertLess(len(self.signals), 21)
+        self.caller.kill.assert_called_once()
+
+    def test_caller_failure_cannot_be_reported_as_a_success(self):
+        self.status = 1
+        self.reject_traffic("caller failed")
+
+    def test_success_total_must_cover_the_observed_calls(self):
+        self.result["answered"] = 1
+        self.reject_traffic("totals")
+
+    def test_finish_has_a_bounded_wait_and_reaps_the_caller(self):
+        def stuck():
+            raise subprocess.TimeoutExpired("call", 30)
+
+        self.before_finish = stuck
+        self.reject_traffic("Timed out")
+        self.caller.kill.assert_called_once()
+        self.assertEqual(self.caller.wait.call_count, 2)
+
+    def test_incomplete_progress_is_bounded(self):
+        self.progress = lambda index, *_: "call 0 1 2" if index == 0 else ""
+        self.reject_traffic("fresh successful")
+        self.assertFalse(self.signals)
+
+    def test_call_records_need_a_distinct_index_and_real_time_order(self):
+        self.now = 0.01
+        traffic = script["SwitchTraffic"](None, 500)
+        self.now = 0.02
+        traffic.record(b"call 0 10000001 12000000\n")
+        for record in (b"0 13000000 14000000", b"500 14000000 15000000", b"1 9999999 15000000",
+                       b"1 15000000 15000000", b"1 18000000 17000000", b"1 17000000 20000001",
+                       b"-1 15000000 18000000", b"1 11000000", b"1 12000000 14000000 trailing"):
+            with self.subTest(record=record), self.assertRaises(SystemExit):
+                traffic.record(b"call " + record + b"\n")
+
+    def test_every_observed_switch_needs_its_own_overlapping_call(self):
+        windows = [(100 * i, 100 * i + 10) for i in range(1, 22)]
+        # A delayed request can cross multiple signals. It proves only the
+        # first switch. Finishing out of order must not change the verdict.
+        for gap in [None, *range(21)]:
+            self.now = 0
+            lines = [f"call {i} {sent - 1} {confirmed + 1}\n" for i, (sent, confirmed) in enumerate(windows)
+                     if i != gap]
+            if gap != 0:
+                lines.append("call 21 99 2200\n")
+            stream = io.BytesIO(("".join(reversed(lines)) + '{"asked":500,"answered":500}\n').encode())
+            traffic = script["SwitchTraffic"](stream, 500)
+            self.now = 1
+            if gap is None:
+                _, overlap = traffic.finish(windows)
+                self.assertEqual(len({entry["call"] for entry in overlap}), 21)
+            else:
+                with self.subTest(gap=gap), self.assertRaisesRegex(SystemExit, f"switch {gap + 1}$"):
+                    traffic.finish(windows)
+
+    def test_incomplete_or_invalid_caller_summary_cannot_supply_totals(self):
+        for summary in (b"", b'{"asked":500,"answered":500}', b"broken\n", b"{}\n{}\n", b"[]\n",
+                        b'{"asked":500,"answered":true}\n', b'{"asked":500,"answered":501}\n'):
+            traffic = script["SwitchTraffic"](io.BytesIO(summary), 500)
+            with self.subTest(summary=summary), self.assertRaises(SystemExit):
+                traffic.finish([])
 
     def test_fallback_before_the_first_switch_is_not_skipped(self):
         self.fleet.start_relay()

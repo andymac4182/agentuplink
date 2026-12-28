@@ -43,6 +43,8 @@ ROOT = Path(__file__).resolve().parents[1]
 KINDS = ("ws", "h2", "h3", "t3")
 TICK = os.sysconf("SC_CLK_TCK")
 TRANSPORT_TIMEOUT = 10
+SWITCH_RATE = 500
+SWITCH_POLL = 0.005
 # glibc's own threshold grows, and then the large and mostly unused receive
 # buffer of each HTTP/3 exit would be filled with zeros. One exit alone would
 # not notice, and the relay has one such buffer for all.
@@ -175,15 +177,19 @@ class TransportLog:
             raise SystemExit("Redis transport fell back during measurement")
         return match[1].decode()
 
-    def expect(self, requested, relay=None, *, public_address=None):
+    def expect(self, requested, relay=None, *, public_address=None, calls=None, until=None):
         """Wait for complete lines in order. Never count a partial or previous acknowledgement."""
         deadline = time.monotonic() + TRANSPORT_TIMEOUT
+        if until is not None:
+            deadline = min(deadline, until)
         confirmed = 0
         with self.path.open("rb") as log:
             log.seek(self.offset)
             while time.monotonic() < deadline:
                 if relay is not None and relay.poll() is not None:
                     raise SystemExit("Relay exited before Redis transport verification")
+                if calls is not None and calls.poll() is not None:
+                    raise SystemExit("Calls ended before Redis transport confirmation")
                 end = os.fstat(log.fileno()).st_size
                 if end < self.offset:
                     raise SystemExit("Redis transport log was truncated")
@@ -212,7 +218,7 @@ class TransportLog:
                     return confirmed
                 if relay is None:
                     raise SystemExit("Incomplete Redis transport log at relay exit")
-                time.sleep(min(0.05, remaining))
+                time.sleep(min(SWITCH_POLL if calls is not None else 0.05, remaining))
         if public_address is not None and confirmed == len(requested):
             raise SystemExit("Public listener startup timeout after Redis transport activation")
         raise SystemExit(f"Redis transport acknowledgement timeout ({confirmed}/{len(requested)})")
@@ -225,6 +231,80 @@ class TransportLog:
             relay.send_signal(signal.SIGHUP)
             self.expect([self.mode], relay)
             self.verified = True
+
+
+def switch_time_ns():
+    """Same host clock as the call worker, including across process launches."""
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+
+
+class SwitchTraffic:
+    """Whole successful requests, with actual start and answer times in nanoseconds."""
+
+    def __init__(self, stream, total):
+        self.stream = stream
+        self.total = total
+        self.launched = switch_time_ns()
+        self.answers = {}
+
+    def record(self, line):
+        match = re.fullmatch(rb"call ([0-9]+) ([0-9]+) ([0-9]+)\n", line)
+        if not match:
+            raise SystemExit("Missing or malformed switch call evidence")
+        index, start, end = map(int, match.groups())
+        if (index >= self.total or index in self.answers
+                or not self.launched <= start < end <= switch_time_ns()):
+            raise SystemExit("Duplicate or invalid switch call evidence")
+        self.answers[index] = (start, end)
+        return start
+
+    def wait_for_call(self, calls, after, deadline):
+        # An answer from a request already in flight at the last confirmation
+        # cannot demonstrate that a new request ran on the resulting setting.
+        while time.monotonic() < deadline:
+            if calls.poll() is not None:
+                raise SystemExit("Calls ended before fresh switch traffic")
+            line = self.stream.readline(128)
+            if line.endswith(b"\n"):
+                if self.record(line) > after:
+                    return
+            elif len(line) == 128:
+                raise SystemExit("Oversized switch call evidence")
+            else:
+                self.stream.seek(-len(line), os.SEEK_CUR)
+                time.sleep(max(0, min(SWITCH_POLL, deadline - time.monotonic())))
+        raise SystemExit("Timeout waiting for a fresh successful switch call")
+
+    def finish(self, windows):
+        # Workers can finish out of order. Include all completed observations
+        # before checking for a distinct call intersecting each measured switch.
+        while (line := self.stream.readline(128)).startswith(b"call "):
+            self.record(line)
+        self.stream.seek(-len(line), os.SEEK_CUR)
+        summary = self.stream.readline(1 << 20)
+        if not summary.endswith(b"\n") or self.stream.read(1):
+            raise SystemExit("Incomplete or oversized switch call summary")
+        try:
+            result = json.loads(summary)
+        except ValueError:
+            raise SystemExit("Malformed switch call summary") from None
+        if (not isinstance(result, dict) or type(result.get("asked")) is not int
+                or result["asked"] != self.total or type(result.get("answered")) is not int
+                or not len(self.answers) <= result["answered"] <= self.total):
+            raise SystemExit("Switch call totals disagree with progress")
+        overlap = []
+        previous = self.launched
+        for sent, confirmed in windows:
+            for index, (start, end) in self.answers.items():
+                if previous < start < confirmed and sent < end:
+                    overlap.append(dict(call=index, start_ns=start - self.launched,
+                                        signal_ns=sent - self.launched, confirmed_ns=confirmed - self.launched,
+                                        answer_ns=end - self.launched))
+                    break
+            else:
+                raise SystemExit(f"No successful call overlapped Redis switch {len(overlap) + 1}")
+            previous = confirmed
+        return result, overlap
 
 
 class Fleet:
@@ -600,25 +680,58 @@ class Fleet:
         settings = [line.strip() for line in original.splitlines() if line.startswith("redis_transport")]
         if settings != ['redis_transport = "off"'] or not self.transport or self.transport.mode != "off":
             raise SystemExit("redis-transport needs --settings 'redis_transport = \"off\"'")
+        seconds = self.options.call_seconds
+        if seconds < 1 or self.options.callers < 1:
+            raise SystemExit("redis-transport needs positive --call-seconds and --callers")
         self.transport.expect([], self.relay)
         before, counted = self.snapshot(), self.counts()
         words = [word for kind in KINDS for word in (f"--{kind}", counted.get(kind, 0))]
-        calls = subprocess.Popen([str(it) for it in self.program(
-            "call", *words, "--rate", 500, "--up", 256, "--down", 256, "--seconds", self.options.call_seconds,
-            "--callers", self.options.callers)], stdout=subprocess.PIPE, text=True)
+        command = self.program("call", *words, "--rate", SWITCH_RATE, "--up", 256, "--down", 256,
+                               "--seconds", seconds, "--callers", self.options.callers, "--switch-progress", "true")
         requested = [which, "off"] * 10 + [which]
-        for each in requested:
-            time.sleep(self.options.call_seconds / 25)
-            path.write_text(f'redis_transport = "{each}"\n' + "".join(lines))
-            self.relay.send_signal(signal.SIGHUP)
-        result = json.loads(calls.communicate()[0])
-        after, snapshot = self.counts(), self.snapshot()
-        changed = self.transport.expect(requested, self.relay)
+        # A private file keeps a stalled driver from backpressuring the callers.
+        with tempfile.NamedTemporaryFile(dir=self.directory) as output, open(output.name, "rb") as stream:
+            traffic = SwitchTraffic(stream, SWITCH_RATE * seconds)
+            calls = subprocess.Popen([str(it) for it in command], stdout=output)
+            try:
+                windows = self.switch_under_calls(calls, traffic, requested, path, "".join(lines))
+            finally:
+                if calls.poll() is None:
+                    calls.kill()
+                    calls.wait(timeout=TRANSPORT_TIMEOUT)
+            after, snapshot = self.counts(), self.snapshot()
+            result, overlap = traffic.finish(windows)
         self.transport.mode = which
         self.transport.verify(self.relay)
-        self.report("transport", which=which, signals=len(requested), changed=changed, **result,
+        self.report("transport", which=which, signals=len(requested), changed=len(windows), overlap=overlap, **result,
                     lost=after["losses"] - counted["losses"], ready=after["ready"],
                     **self.compare(before, snapshot))
+
+    def switch_under_calls(self, calls, traffic, requested, path, config):
+        # The caller schedules its first request one second after setup.
+        traffic.wait_for_call(calls, traffic.launched, time.monotonic() + 1 + TRANSPORT_TIMEOUT)
+        first = time.monotonic()
+        until = first + self.options.call_seconds
+        windows = []
+        for index, mode in enumerate(requested, 1):
+            due = first + index * self.options.call_seconds / 25
+            time.sleep(max(0, due - time.monotonic()))
+            self.transport.expect([], self.relay, calls=calls, until=until)
+            path.write_text(f'redis_transport = "{mode}"\n' + config)
+            sent = switch_time_ns()
+            self.relay.send_signal(signal.SIGHUP)
+            self.transport.expect([mode], self.relay, calls=calls, until=until)
+            confirmed = switch_time_ns()
+            windows.append((sent, confirmed))
+            traffic.wait_for_call(calls, confirmed, min(until, time.monotonic() + TRANSPORT_TIMEOUT))
+        try:
+            # Permit the last requests to drain under the caller's 30 s timeout.
+            status = calls.wait(timeout=max(0, until - time.monotonic()) + 30)
+        except subprocess.TimeoutExpired:
+            raise SystemExit("Timed out waiting for switch calls to finish") from None
+        if status:
+            raise SystemExit("Switch caller failed")
+        return windows
 
     def devices(self, count, which=""):
         """Connected devices that were not revoked yet: any, or the last to be renewed."""

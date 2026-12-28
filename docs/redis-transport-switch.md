@@ -88,6 +88,21 @@ one more `SIGHUP` without editing the file and waits up to 10 seconds for
 a fresh confirmation. A repaired lane still counts as a fallback. Only the
 21 requested changes appear in `signals` and `changed`.
 
+For the switching run, build the [caller](../crates/tunnel-test-harness/examples/relay_fleet/call.rs)
+and driver together. Only `--faults redis-transport:maintenance` and
+`--faults redis-transport:authorization` request per-call timing. The driver
+waits for the first whole, checked response before pacing the changes. It
+requires a distinct successful call overlapping each interval from sending
+`SIGHUP` to observing its confirmation. A new request must also start and
+succeed after each confirmation, including the last, before proceeding.
+Responses completed after the scheduled load ends cannot supply proof.
+
+The `transport` report's `overlap` entries give the zero-based call index and
+four monotonic times in nanoseconds relative to caller launch. Each entry
+must have `start_ns < confirmed_ns` and `signal_ns < answer_ns`. These times
+bound the driver's observation of a switch. They do not locate the internal
+handoff of an individual Redis lane. The ordinary call summary is unchanged.
+
 Each measured relay must pass before restart or stop. The script also checks
 for fallback warnings through process exit. Discard the run if the script
 exits unsuccessfully, even if it printed earlier measurements. An older
