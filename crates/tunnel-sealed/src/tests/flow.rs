@@ -17,6 +17,7 @@ use tokio_util::io::StreamReader;
 
 use super::*;
 
+mod early;
 mod probe;
 
 const MIB: usize = 1 << 20;
