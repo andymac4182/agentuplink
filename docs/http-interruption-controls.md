@@ -145,15 +145,98 @@ bytes delivered and no authorization failure. Sessions, epochs and
 rotation and recovery counts were unchanged. These are aggregate counts.
 The failure-only traces do not count renewals on every successful stream.
 
-To repeat in an authorized smoke slot, provide a directory with the two
-prebuilt binaries and `manifest.sha256` and the absolute path to Node.
-The driver generates credentials locally and passes the caller configuration
-over stdin. It records child PIDs at launch and removes the temporary stack.
 All 49 children were reaped and a separate PID check found none remaining.
+The original wrapper printed the session comparison and summarized traces
+independently. It did not enforce the joins below. The recorded caller
+flag for each failing wave was `REQUEST_ERRORS`. Applying the load driver's
+receipt rule to the deliberate close adds `RECEIPT_MISMATCH`, since that
+one upload arrived but no reply verified. This is a derived result. The
+table above and the original trace totals remain historical evidence.
+
+## Offline smoke checks
+
+At `4ebb6fbf`, Python 3.14.5 and Node 26.15.1 on macOS 27.0 arm64 passed
+14 [wrapper tests](../scripts/test_http_interruption_smoke.py), three
+socket-free Node tests and 21 existing receipt and planning tests. These
+commands use synthetic records and simulated children only.
+
+```sh
+python3 -I -B scripts/test_http_interruption_smoke.py
+node --check scripts/test-http-interruption-controls.cjs
+node --test --test-isolation=none --test-reporter=spec --test-name-pattern='^offline smoke ' scripts/test-http-interruption-controls.cjs
+python3 -B -m unittest scripts.test_http_load_receipts \
+  scripts.test_http_load.Plans.test_fixed_count_does_not_increase_the_concurrency_limit \
+  scripts.test_http_load.Plans.test_origin_drops_and_unfinished_downloads_leave_different_receipts
+```
+
+Reordering exit lines preserved the correct matches. Swapping a cap stream
+ID with the witness failed both checks. The tests also rejected a mismatched
+request END within one wave, missing or repeated phases, `INCOMPLETE_RUN`,
+a changed session between waves, repeated POSTs and extra HTTP openings.
+Simulated startup and cleanup exceptions still reached all registered
+children. A failed kill and a wait timeout left the other children eligible
+for cleanup within the same deadline. No live stack ran for this revision.
+
+## Next bounded control
+
+**Await an explicit smoke slot.** Use one isolated loopback stack and the
+driver at `4ebb6fbf`. Set `BIN_DIR` to the staged `renewal-smoke-541b`
+directory and `NODE_BINARY` to the absolute Node 26.15.1 executable. A
+read-only check matched both files and `manifest.sha256` with these pins.
+
+| File | Build | SHA-256 |
+|---|---|---|
+| `tunnel-relay` | `541b9080` debug | `0d8686cdb624cdfee319a4f4f74945851b42f13aefdac91bcca66cac91e66de0` |
+| `tunnel-exit-node` | `9dd7940a` | `360ae3f7d4812556ba5b12608d7cec627ec11d2921e0882f5f61edae600f477f` |
 
 ```sh
 python3 -I -B scripts/http-interruption-smoke.py "$BIN_DIR" "$NODE_BINARY"
 ```
+
+The driver checks both pins before and after the run. It creates disposable
+TLS Redis, one relay and two WebSocket exits. Credentials stay local and
+the Node caller reads its configuration from stdin. Keep shared renewals
+off. Run the three rows of the historical table once in order, on exit A,
+with fresh HTTPS, 64 KiB each way plus the receipt, a 1,900 ms origin delay
+and no warm-up. Exit B has an idle origin to catch any stray connection.
+
+* Require one complete result per wave. Check the plan, peak, intervals,
+  path timing counts, verified bodies, fresh connections, ordinary HTTP
+  OPENs, errors and uncertain POSTs. The cap-four comparison pins even
+  the observed three dispatched and one unknown public errors. A different
+  split stops the comparison. Never repeat a POST to obtain a matching run.
+* Check the caller's phase and index before sending. Match complete upload
+  indexes to successful caller indexes and reconcile both origin ledgers.
+  The only exception is the single witness, which closes 1,500 ms after
+  upload and requires one receipt, one close before headers and zero finishes.
+  The exact reconciled flags are `REQUEST_ERRORS` for the cap, none at
+  the default limit and `REQUEST_ERRORS` plus `RECEIPT_MISMATCH` for the witness.
+* Check both session IDs, epochs, rotation and recovery counts before and
+  after each wave. Separate daemon logs by process. Join each failed owner,
+  ingress exchange, pump pair and exit A record once by stream in the same
+  session and wave. With no earlier stream calls, the [pinned actor](../crates/tunnel-relay/src/actor.rs)
+  allocates streams 1–8, 9–16 and 17. The witness requires a request END
+  and at least two confirmations at the exit, including a renewal. Reject
+  missing, duplicate, stale or wrong-exit records and late failures.
+* The public error has no stream ID. Compare the four cap executions by
+  wave and keep the exit's dispatch evidence separate. Stream order cannot
+  identify which caller lacked dispatch detail. Only the one-call witness
+  unambiguously associates its failed stream with a specific receipt.
+
+Each one-wave caller has 50 s for its 30 s request deadline, metrics,
+startup and drain. The work alarm covers 300 s and the synthetic token
+lasts 360 s. Each child PID is registered at spawn. Stack shutdown has
+12 s, then all surviving children share a 5 s fallback budget even if
+shutdown throws. Only this run's temporary directory is removed.
+
+**Keep the 8,000-call comparison on hold.** At width 128 and 1.9 s per
+reply, 63 waves need at least 119.7 s before connection and transfer time.
+The old 65 s caller limit and 90 s token were both too short. This smoke
+driver is fixed at 8 + 8 + 1. For a separately authorized larger run,
+review the [count driver](../scripts/http-load.py) with zero warm-up,
+its 750 s child timeout and a fresh 780 s token per step. Check the
+remaining token lifetime after setup and retain a margin for drain. No
+large run or historical attribution follows from this timing calculation.
 
 ## What remains for a quiet relay run
 
