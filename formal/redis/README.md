@@ -18,6 +18,9 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/redis-formal.XXXXXXXX")
 export CARGO_TARGET_DIR="$work/target" TMPDIR="$work"
 export CARGO_BUILD_JOBS=1
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
+test ! -e "$CARGO_TARGET_DIR"
+cargo check --locked --manifest-path crates/redis-transport/loom/Cargo.toml --lib
+test -f "$CARGO_TARGET_DIR/CACHEDIR.TAG"
 sh formal/redis/install.sh "$work/tools"
 python3 -I -B formal/redis/verify-lean.py "$work/tools" --negative
 python3 -I -B formal/redis/verify-kani.py "$work/tools" --negative \
@@ -25,7 +28,12 @@ python3 -I -B formal/redis/verify-kani.py "$work/tools" --negative \
   --harness transport_reservation --harness transport_withdrawals
 ```
 
-This first Kani command selects four checks and the corresponding byte-limit
+The initial Cargo check builds only the empty Loom library. This lets
+Cargo create and tag the target before a verifier stages files there.
+With Rust 1.100.1, `cargo clean` refused to remove a target first created
+by the runner because it lacked `CACHEDIR.TAG`.
+
+The first Kani command selects four checks and the corresponding byte-limit
 control. Omit all `--harness` arguments for the full inventory. Use
 `--crate redis-transport` or `--crate redis-twin` for one client, including
 the standalone timer checks with Twin. Omit `--negative` for positive checks
@@ -43,7 +51,9 @@ the same shell and then exit that shell.
 ```sh
 test "$CARGO_TARGET_DIR" = "${work:?}/target"
 cargo clean --locked --target-dir "$CARGO_TARGET_DIR"
-rm -rf -- "$work"
+test ! -e "$CARGO_TARGET_DIR"
+unset TMPDIR CARGO_TARGET_DIR
+rm -r -- "$work"
 ```
 
 [install.sh](install.sh) checks the release archive digests for
