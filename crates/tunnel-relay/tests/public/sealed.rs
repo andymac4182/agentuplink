@@ -449,7 +449,13 @@ async fn a_sealed_connection_goes_on_while_the_path_changes() {
 #[ignore = "requires the local sealed clients and disposable loopback Redis (docs/testing.md)"]
 async fn paired_sealed_client() {
     use std::{net::SocketAddr, process::Stdio};
-    use tokio::{io::AsyncWriteExt, process::Command};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        process::{Child, Command},
+        time::timeout,
+    };
+
+    const DEADLINE: Duration = Duration::from_secs(25);
 
     let clients = std::env::var_os("T3_SEALED_CLIENTS").expect("prepared clients");
     let redis = std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("disposable Redis");
@@ -488,35 +494,17 @@ async fn paired_sealed_client() {
             .spawn()
             .expect("start the TypeScript client");
         // Never put an invitation in argv, the environment or diagnostics.
-        let mut input = child.stdin.take().unwrap();
-        let mut hooks = host.hooks.subscribe();
-        let feed = async move {
-            input.write_all(invite.encode().as_bytes()).await.unwrap();
-            input.write_all(b"\n").await.unwrap();
-            if mode == "watch" {
-                // Only move networks once the origin is reading the old
-                // upload. No timer or second request can stand in for this.
-                hooks
-                    .wait_for(|seen| seen.iter().any(|s| s == "promotion began"))
-                    .await
-                    .unwrap();
-                input.write_all(b"upload-started\n").await.unwrap();
-            }
-            drop(input);
-        };
-        let run = async {
-            let output = child.wait_with_output();
-            tokio::pin!(output);
-            tokio::select! {
-                result = &mut output => result,
-                () = feed => output.await,
-            }
-        };
-        let output = tokio::time::timeout(Duration::from_secs(25), run)
+        let input = child.stdin.as_mut().unwrap();
+        input.write_all(invite.encode().as_bytes()).await.unwrap();
+        input.write_all(b"\n").await.unwrap();
+        child
+    };
+    let finish = async |child: Child| {
+        let output = timeout(DEADLINE, child.wait_with_output())
             .await
             .expect("client deadline")
             .expect("client exited");
-        assert!(output.status.success(), "failed client case {mode}");
+        assert!(output.status.success(), "paired client failed");
         std::str::from_utf8(&output.stdout)
             .unwrap()
             .trim()
@@ -542,10 +530,34 @@ async fn paired_sealed_client() {
         is_proxied(&deployment).await,
         !crate::support::by_byte_streams()
     );
-    assert_eq!(client("previous", 0).await, 0);
-    let port = client("ask", 0).await;
+    assert_eq!(finish(client("previous", 0).await).await, 0);
+    let port = finish(client("ask", 0).await).await;
     assert_ne!(port, 0);
-    assert_eq!(client("watch", port).await, 0);
+
+    // Keep this app key in the Node process across the restart. The only
+    // extra messages in the pipes are test synchronization points.
+    let mut watcher = client("watch", port).await;
+    let mut input = watcher.stdin.take().unwrap();
+    let promoted = async {
+        let mut hooks = host.hooks.subscribe();
+        tokio::select! {
+            _ = watcher.wait() => panic!("watcher exited before the upload"),
+            seen = hooks.wait_for(|seen| seen.iter().any(|s| s == "promotion began")) => {
+                seen.unwrap();
+            }
+        }
+        input.write_all(b"upload-started\n").await.unwrap();
+        let mut ready = [0; b"restart\n".len()];
+        watcher
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .await
+            .unwrap();
+        assert!(&ready == b"restart\n", "expected restart signal");
+    };
+    timeout(DEADLINE, promoted).await.expect("watcher deadline");
     assert_eq!(
         host.hooks.borrow().as_slice(),
         ["promotion began", "promotion whole 11"]
@@ -565,7 +577,9 @@ async fn paired_sealed_client() {
     assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
     let running = start(None);
     running.ready().await;
-    assert_eq!(client("default", port).await, 0);
+    input.write_all(b"restarted\n").await.unwrap();
+    drop(input);
+    assert_eq!(finish(watcher).await, 0);
     running.stop().await;
     let off = deployment.connect_sealed(&token, "unsealed", None);
     off.ready().await;

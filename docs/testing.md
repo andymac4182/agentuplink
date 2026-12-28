@@ -99,8 +99,9 @@ network. Two separate, time-bounded gateway runs check the transition.
 
 Check for zero remaining gateway connections, no persisted temporary
 addresses, and a refused connection to the old port immediately after the
-connector stops. The restart with direct disabled uses a new app key. It
-does not check stored approval continuity. The ordinary public suite has no
+connector stops. Keep the watcher client's key in the same Node process.
+After restarting the connector with direct disabled, require a sealed
+relay echo without a new invitation. The ordinary public suite has no
 dependency on the fork. Physical interfaces, OS sleep, the desktop UI and
 hosted infrastructure are outside this test.
 

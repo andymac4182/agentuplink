@@ -256,19 +256,22 @@ async function run() {
   }
   if (mode === "watch") {
     await gatewayTest(options, Number(priorPort));
-    return 0;
-  }
-  if (mode === "default") {
+    phase = "connector restart";
+    console.log("restart");
+    assert.equal((await input.next()).value, "restarted");
+    // Reuse this app key with no invitation after the connector restarts.
     phase = "listener cleanup";
     const probe = net.connect(Number(priorPort), local);
     await assert.rejects(once(probe, "connect"), { code: "ECONNREFUSED" });
     phase = "fallback";
     const way = await openBestWay(options, [local + ":" + priorPort], () => assert.fail());
     assert.equal(way.direct, false);
-    assert.deepEqual((await way.connection.welcomed).direct, []);
+    const restarted = await way.connection.welcomed;
+    assert.deepEqual(restarted.direct, []);
+    assert.ok(!restarted.passing);
     await echo(way.connection);
     await close(way.connection);
-    console.error("default: stopped port refused, sealed relay fallback echo, no direct offer");
+    console.error("default: old port refused, same approved key, relay echo, no direct offer");
     return 0;
   }
   assert.equal(mode, "ask");

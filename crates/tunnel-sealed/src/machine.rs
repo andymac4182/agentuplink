@@ -42,6 +42,8 @@ pub(crate) const ASK: Duration = Duration::from_secs(5);
 const STEP: Duration = Duration::from_secs(15);
 /// The same with no relay between, where it holds one of a few turns.
 const STEP_DIRECTLY: Duration = Duration::from_secs(5);
+/// Allow the direct peer to finish its WebSocket close after HTTP/2 ends.
+const CLOSE_DIRECTLY: Duration = Duration::from_millis(500);
 /// For an app to read why it was refused.
 const LEAVE: Duration = Duration::from_secs(5);
 /// How soon a removed app is out.
@@ -56,6 +58,18 @@ const STREAMS: u32 = 256;
 /// What an app gets with each connection.  It needs one for each time that it
 /// finds no place at the relay.
 const TICKETS: usize = 8;
+
+/// Dropping direct TCP with the app's last writes unread can reset it
+/// before the app sees HTTP/2 close. After TLS shutdown, wait for the
+/// WebSocket close underneath it. Deliver no more bytes to the service.
+async fn close_directly(mut tls: TlsStream<impl Io>) {
+    let close = async {
+        let _ = tls.shutdown().await;
+        let mut remaining = tls.get_mut().0.take(64 * 1024);
+        let _ = tokio::io::copy(&mut remaining, &mut tokio::io::sink()).await;
+    };
+    let _ = timeout(CLOSE_DIRECTLY, close).await;
+}
 
 /// How an app's TLS begins, from the header of its request.
 fn read_first(header: &HeaderValue) -> Option<Vec<u8>> {
@@ -83,7 +97,7 @@ type Turn = (Place, Option<Handshake>);
 struct Admission {
     app: Fingerprint,
     unpacks: bool,
-    _direct: Option<Inside>,
+    direct: Option<Inside>,
 }
 
 /// How a connection ended.
@@ -445,7 +459,7 @@ impl Machine {
             () = guest.has_to_leave() => return Ended::Crowded,
             let_in = self.let_in(io, step, direct.is_none()) => let_in,
         };
-        let (tls, admitted) = match let_in {
+        let (mut tls, admitted) = match let_in {
             Ok(found) => found,
             Err(ended) => return ended,
         };
@@ -470,7 +484,7 @@ impl Machine {
             .keep_alive_timeout(ASK_IF_THERE)
             .enable_connect_protocol();
         let connection = http.serve_connection(
-            TokioIo::new(tls),
+            TokioIo::new(&mut tls),
             service_fn(|request| {
                 let service = service.clone();
                 async move { Ok::<_, std::convert::Infallible>(service.pass_on(request).await) }
@@ -481,7 +495,13 @@ impl Machine {
             () = self.until_removed(app) => Ended::Removed(app),
             () = guest.has_to_leave() => Ended::Crowded,
         };
-        service.end().await;
+        if admitted.direct.is_some() && matches!(ended, Ended::Closed) {
+            // Keep the admission permits while the two ends close.
+            tokio::join!(service.end(), close_directly(tls));
+        } else {
+            drop(tls);
+            service.end().await;
+        }
         ended
     }
 
@@ -563,7 +583,7 @@ impl Machine {
                 Admission {
                     app,
                     unpacks,
-                    _direct: inside,
+                    direct: inside,
                 },
             )),
             Err(why) => {
@@ -631,6 +651,60 @@ impl Machine {
                 Err(_) => Err(Refusal::Unavailable),
             },
             _ => Err(Refusal::Unavailable),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{copy_bidirectional, duplex};
+    use tokio::time::Instant;
+
+    use super::*;
+    use crate::app::{AppKey, connect};
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_close_waits_for_the_carrier_but_only_briefly() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::in_state(directory.path());
+        let origin = LoopbackOrigin::new("127.0.0.1", 3000).unwrap();
+        let machine = Machine::open(store, origin, |_| {}).unwrap();
+        let key = AppKey::generate().unwrap();
+
+        for responds in [true, false] {
+            // Carry the real handshake, then control when the carrier ends.
+            let (app, mut near) = duplex(1 << 16);
+            let (mut far, peer) = duplex(1 << 16);
+            let opening = async {
+                tokio::try_join!(
+                    connect(app, machine.fingerprint(), &key, None, None),
+                    machine.tls.accept(peer),
+                )
+            };
+            let (_app, tls) = tokio::select! {
+                opened = opening => opened.unwrap(),
+                _ = copy_bidirectional(&mut near, &mut far) => panic!("carrier ended early"),
+            };
+            let started = Instant::now();
+            let close = close_directly(tls);
+            tokio::pin!(close);
+            assert!(
+                timeout(Duration::from_millis(10), &mut close)
+                    .await
+                    .is_err()
+            );
+            if responds {
+                far.shutdown().await.unwrap();
+            }
+            timeout(Duration::from_secs(1), close).await.unwrap();
+            let elapsed = started.elapsed();
+            if responds {
+                assert!(elapsed < CLOSE_DIRECTLY);
+            } else {
+                assert!(
+                    (CLOSE_DIRECTLY..=CLOSE_DIRECTLY + Duration::from_millis(1)).contains(&elapsed)
+                );
+            }
         }
     }
 }
