@@ -3,7 +3,7 @@
 //! told by kind, and whether the service behind saw a request twice.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     convert::Infallible,
     net::SocketAddr,
     sync::Arc,
@@ -35,8 +35,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     exits::{Exit, Targets},
-    load::reasons,
+    load::{Sample, reasons},
     run::Outcome,
+    script::Witness,
 };
 
 type Body = UnsyncBoxBody<Bytes, Infallible>;
@@ -83,7 +84,7 @@ fn hex(bytes: &[u8]) -> String {
 
 /// The service behind every exit and machine.  It tells which requests began
 /// there, by their path.
-pub async fn origin(seen: mpsc::UnboundedSender<String>) -> Outcome<u16> {
+pub async fn origin(witness: Witness) -> Outcome<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|error| error.to_string())?;
@@ -98,8 +99,8 @@ pub async fn origin(seen: mpsc::UnboundedSender<String>) -> Outcome<u16> {
                 continue;
             };
             let _ = stream.set_nodelay(true);
-            let seen = seen.clone();
-            let answer = service_fn(move |request| answer(request, seen.clone()));
+            let witness = witness.clone();
+            let answer = service_fn(move |request| answer(request, witness.clone()));
             let connection = server::Builder::new().serve_connection(TokioIo::new(stream), answer);
             tokio::spawn(connection.with_upgrades());
         }
@@ -109,10 +110,10 @@ pub async fn origin(seen: mpsc::UnboundedSender<String>) -> Outcome<u16> {
 
 async fn answer(
     mut request: Request<Incoming>,
-    seen: mpsc::UnboundedSender<String>,
+    witness: Witness,
 ) -> Result<Response<Body>, Infallible> {
     let path = request.uri().path().to_owned();
-    let _ = seen.send(path.clone());
+    witness.served(&path, 0);
     if let Some(key) = request.headers().get(header::SEC_WEBSOCKET_KEY) {
         let accept = derive_accept_key(key.as_bytes());
         let upgrade = hyper::upgrade::on(&mut request);
@@ -254,6 +255,8 @@ impl Front {
 /// One thing done, or a WebSocket that opened, failed to or was cut.
 pub struct Done {
     what: String,
+    /// The handshake has a request path. A later socket cut is not a second request.
+    path: Option<String>,
     began: u64,
     at: u64,
     /// Empty when all was well.
@@ -271,9 +274,10 @@ impl Users {
         u64::try_from(self.start.elapsed().as_millis()).unwrap_or(0)
     }
 
-    fn tell(&self, front: &Front, kind: &str, began: u64, wrong: String) {
+    fn tell(&self, front: &Front, kind: &str, began: u64, path: Option<String>, wrong: String) {
         let _ = self.done.send(Done {
             what: format!("{} {kind}", front.name()),
+            path,
             began,
             at: self.now(),
             wrong,
@@ -290,13 +294,14 @@ impl Users {
     ) {
         while !stop.is_cancelled() {
             let began = self.now();
-            let done = timeout(LIMIT, once(&front, which, kind)).await;
+            let path = format!("/{kind}/{}", uuid::Uuid::new_v4().simple());
+            let done = timeout(LIMIT, once(&front, which, kind, &path)).await;
             let wrong = match done {
                 Ok(Ok(())) => String::new(),
                 Ok(Err(wrong)) => wrong,
                 Err(_) => "no end in 30 s".to_owned(),
             };
-            self.tell(&front, kind, began, wrong);
+            self.tell(&front, kind, began, Some(path), wrong);
             sleep(Duration::from_millis(100)).await;
         }
     }
@@ -306,16 +311,17 @@ impl Users {
     pub async fn socket(self: Arc<Self>, front: Front, which: usize, stop: CancellationToken) {
         while !stop.is_cancelled() {
             let began = self.now();
-            let opened = timeout(Duration::from_secs(10), open(&front, which)).await;
+            let path = format!("/socket/{}", uuid::Uuid::new_v4().simple());
+            let opened = timeout(Duration::from_secs(10), open(&front, which, &path)).await;
             let mut socket = match opened.unwrap_or_else(|_| Err("no answer in 10 s".to_owned())) {
                 Ok(socket) => socket,
                 Err(wrong) => {
-                    self.tell(&front, "socket open", began, wrong);
+                    self.tell(&front, "socket open", began, Some(path), wrong);
                     sleep(Duration::from_millis(250)).await;
                     continue;
                 }
             };
-            self.tell(&front, "socket open", began, String::new());
+            self.tell(&front, "socket open", began, Some(path), String::new());
             let mut number = 0_u64;
             let wrong = loop {
                 if stop.is_cancelled() {
@@ -339,7 +345,7 @@ impl Users {
                 }
                 sleep(Duration::from_millis(200)).await;
             };
-            self.tell(&front, "socket", began, wrong);
+            self.tell(&front, "socket", began, None, wrong);
         }
     }
 }
@@ -352,15 +358,13 @@ async fn refused(answer: Response<Incoming>) -> String {
     format!("{status} {}", reasons(&body).join(" "))
 }
 
-async fn once(front: &Front, which: usize, kind: &str) -> Result<(), String> {
-    let id = uuid::Uuid::new_v4().simple();
-    let path = format!("/{kind}/{id}");
+async fn once(front: &Front, which: usize, kind: &str, path: &str) -> Result<(), String> {
     let mut sender = front.connect(which).await?;
     let (method, body) = match kind {
         "upload" => (Method::POST, slowly(PIECES)),
         _ => (Method::GET, full("")),
     };
-    let request = front.request(which, method, &path).body(body);
+    let request = front.request(which, method, path).body(body);
     let answer = sender.send_request(request.map_err(|error| error.to_string())?);
     let answer = answer.await.map_err(|_| "cut before an answer")?;
     if answer.status() != StatusCode::OK {
@@ -371,7 +375,7 @@ async fn once(front: &Front, which: usize, kind: &str) -> Result<(), String> {
     let right = match kind {
         "upload" => body == sum_of(PIECES),
         "download" => hex(&Sha256::digest(&body)) == sum_of(PIECES),
-        _ => body == path,
+        _ => body.as_ref() == path.as_bytes(),
     };
     if right {
         Ok(())
@@ -385,11 +389,11 @@ async fn once(front: &Front, which: usize, kind: &str) -> Result<(), String> {
 async fn open(
     front: &Front,
     which: usize,
+    path: &str,
 ) -> Result<WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>, String> {
     let mut sender = front.connect(which).await?;
-    let id = uuid::Uuid::new_v4().simple();
     let request = front
-        .request(which, Method::GET, &format!("/socket/{id}"))
+        .request(which, Method::GET, path)
         .header(header::CONNECTION, "Upgrade")
         .header(header::UPGRADE, "websocket")
         .header(header::SEC_WEBSOCKET_VERSION, "13")
@@ -450,17 +454,173 @@ pub fn summary(done: &[Done], from: u64, to: u64) -> serde_json::Value {
         .into()
 }
 
-/// Paths that the service behind saw more than once.
-pub fn twice(seen: &mut mpsc::UnboundedReceiver<String>) -> serde_json::Value {
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    while let Ok(path) = seen.try_recv() {
-        *counts.entry(path).or_default() += 1;
+/// Compare service deliveries with the caller's own verified request paths.
+/// A receipt records arrival at the service. Completion is checked by the caller.
+/// Include successful warmup requests too, so an unrelated path cannot stand
+/// in for a measured call and a duplicate is caught across interval boundaries.
+pub fn service_receipts(
+    counts: HashMap<String, usize>,
+    samples: &[Sample],
+    done: &[Done],
+    rolling: Option<&mut Vec<String>>,
+) -> serde_json::Value {
+    let mut twice = BTreeMap::new();
+    for (path, _) in counts.iter().filter(|(_, n)| **n > 1) {
+        let kind = path.split('/').nth(1).unwrap_or("");
+        let kind = match kind {
+            "call" | "upload" | "download" | "socket" => kind,
+            _ if rolling.is_some() => "forward",
+            _ => kind,
+        };
+        *twice.entry(kind).or_insert(0_usize) += 1;
     }
-    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
-    let all = counts.len();
-    for (path, _) in counts.iter().filter(|(_, count)| **count > 1) {
-        let kind = path.split('/').nth(1).unwrap_or("").to_owned();
-        *kinds.entry(kind).or_default() += 1;
+    let mut report = serde_json::json!({"requests_seen": counts.len(), "seen_twice": twice});
+    let Some(failures) = rolling else {
+        return report;
+    };
+    let forwards = samples
+        .iter()
+        .filter(|it| it.status == 200)
+        .map(|it| it.path.as_str());
+    let users = done
+        .iter()
+        .filter(|it| it.wrong.is_empty())
+        .filter_map(|it| it.path.as_deref());
+    let mut expected = HashSet::new();
+    let mut repeated = 0_usize;
+    for path in forwards.chain(users) {
+        if !expected.insert(path) {
+            repeated += 1;
+        }
     }
-    serde_json::json!({"requests_seen": all, "seen_twice": kinds})
+    let missing = expected
+        .iter()
+        .filter(|path| !counts.contains_key(**path))
+        .count();
+    let unexpected = counts
+        .keys()
+        .filter(|path| !expected.contains(path.as_str()))
+        .count();
+    report["successful_requests"] = (expected.len() + repeated).into();
+    report["repeated_ids"] = repeated.into();
+    report["missing"] = missing.into();
+    report["unexpected"] = unexpected.into();
+    if counts.is_empty() {
+        failures.push("no service receipts".to_owned());
+    }
+    if !twice.is_empty() {
+        failures.push("service received duplicate requests".to_owned());
+    }
+    if repeated > 0 || missing > 0 || unexpected > 0 {
+        failures.push(format!(
+            "service receipt mismatch ({repeated} repeated ids, {missing} missing, {unexpected} unexpected)"
+        ));
+    }
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(path: &str) -> Sample {
+        Sample {
+            group: 0,
+            relay: 0,
+            exit: 1,
+            offered_at: 0,
+            at: 1,
+            micros: 1_000,
+            status: 200,
+            refusal: String::new(),
+            path: path.to_owned(),
+        }
+    }
+
+    fn delivered(paths: &[&str]) -> HashMap<String, usize> {
+        let mut witness = Witness::default();
+        witness.track_service();
+        let origin = witness.clone();
+        for path in paths {
+            origin.served(path, 0);
+        }
+        witness.take_receipts()
+    }
+
+    #[test]
+    fn rolling_forward_receipts_match_every_path_once_without_users() {
+        let a = "/abcd/1/0/1";
+        let b = "/abcd/2/0/1";
+        let calls = [call(a), call(b)];
+        for (paths, missing, unexpected, duplicates) in [
+            (vec![b, a], 0, 0, 0),
+            (vec![a], 1, 0, 0),
+            (vec![a, "/unrelated"], 1, 1, 0),
+            (vec![a, b, b], 0, 0, 1),
+            (vec![], 2, 0, 0),
+        ] {
+            let mut failures = Vec::new();
+            let service = service_receipts(delivered(&paths), &calls, &[], Some(&mut failures));
+            assert_eq!(service["missing"], missing);
+            assert_eq!(service["unexpected"], unexpected);
+            assert_eq!(
+                service["seen_twice"]["forward"].as_u64().unwrap_or(0),
+                duplicates
+            );
+            assert_eq!(failures.is_empty(), missing + unexpected + duplicates == 0);
+        }
+        let mut failures = Vec::new();
+        let service = service_receipts(
+            delivered(&[a]),
+            &[call(a), call(a)],
+            &[],
+            Some(&mut failures),
+        );
+        assert_eq!(service["repeated_ids"], 1);
+        assert!(!failures.is_empty());
+    }
+
+    #[test]
+    fn rolling_users_cannot_substitute_unrelated_receipts_for_successes() {
+        let paths = ["/call/1", "/download/2", "/upload/3", "/socket/4"];
+        let mut done: Vec<_> = paths
+            .iter()
+            .map(|path| Done {
+                what: "exit".to_owned(),
+                path: Some((*path).to_owned()),
+                began: 0,
+                at: 1,
+                wrong: String::new(),
+            })
+            .collect();
+        // The socket close belongs to the original handshake.
+        done.push(Done {
+            what: "exit socket".to_owned(),
+            path: None,
+            began: 1,
+            at: 2,
+            wrong: "cut".to_owned(),
+        });
+        let mut failures = Vec::new();
+        let calls = [call("/abcd/1/0/1")];
+        let report = service_receipts(
+            delivered(&["/call/unrelated"]),
+            &calls,
+            &done,
+            Some(&mut failures),
+        );
+        assert_eq!(report["missing"], 5);
+        assert_eq!(report["unexpected"], 1);
+        assert!(!failures.is_empty());
+        failures.clear();
+        let mut observed = paths.to_vec();
+        observed.push(&calls[0].path);
+        let report = service_receipts(delivered(&observed), &calls, &done, Some(&mut failures));
+        assert_eq!(report["successful_requests"], 5);
+        assert!(failures.is_empty());
+        observed.push(paths[2]);
+        let report = service_receipts(delivered(&observed), &calls, &done, Some(&mut failures));
+        assert_eq!(report["seen_twice"]["upload"], 1);
+        assert!(!failures.is_empty());
+    }
 }

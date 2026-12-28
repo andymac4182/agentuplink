@@ -122,8 +122,14 @@ requests succeeded. Check individual request joins during load and during
 the final drain, including tasks that ended without recording a sample.
 With users, require call, upload and download outcomes in the rolling group
 from steady state through drain. Other groups cannot supply this coverage.
-Require an empty `seen_twice` map and nonzero service receipts. A dropped
-socket still fails the strict traffic check.
+On every rolling run check `service_receipts` for equal, positive
+`requests_seen` and `successful_requests`, an empty `seen_twice` map and
+zero `repeated_ids`, `missing` and `unexpected`. Both origins count each
+request by path before responding. Reconcile successful calls, uploads,
+downloads and WebSocket handshakes from warmup through drain. A later
+socket cut fails the traffic check without adding another handshake.
+Run the `rolling_forward_receipts` and `rolling_users_cannot_substitute`
+example tests for rejected missing, repeated and unrelated paths.
 Inspect the close code separately, including 1012 between complete frames.
 Never replay ambiguous operations. The rolling example does not sample
 survivor readiness. Use the graceful-departure gate below.

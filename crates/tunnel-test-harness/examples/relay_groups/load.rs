@@ -13,7 +13,6 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
-use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -80,7 +79,7 @@ pub async fn origin(served: Arc<AtomicU64>, witness: Witness, name: u64) -> Outc
                     let path = line.split(' ').nth(1).unwrap_or("/").to_owned();
                     head.drain(..end + 4);
                     served.fetch_add(1, Relaxed);
-                    witness.say(|| json!(["served", path, name]));
+                    witness.served(&path, name);
                     let length = path.len();
                     let answer = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {length}\r\n\r\n{path}"

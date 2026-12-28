@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T13:46:54+10:00
+Last updated: 2026-12-28T14:16:34+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5903,3 +5903,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T13:36:03+10:00 | M7-C266 | rolling user coverage, rerun pending | codex-heron now rejects empty call, upload or download evidence for the rolling group when users are enabled. Other groups can keep serving through a failed update. The service must see at least one request and no duplicates. Added a regression for missing outcomes and empty, unique and duplicate service receipts. No traffic or deadline changes. Coordinator reruns pending. |
 | 2026-12-28T13:43:38+10:00 | M7-C266 | actor queue time and final writer cutoff, validation pending | codex-heron found that a delayed command restarted exit pacing while the caller kept its original timer. Both now use the request start. A writer and timer ready on the same poll can no longer report on-time completion at or past the deadline. Added paused-clock cases for a full actor queue and writer completion before, at and after the cutoff. The zero-window default is unchanged. Coordinator reruns pending. |
 | 2026-12-28T13:46:54+10:00 | M7-C266 | raw sample reconciliation | codex-heron checked all rows from the coordinator's three-relay controls. At `83aeed6b` the timed 661/661 upgrade exited successfully but only 733/736 raw calls succeeded. Paced users had 691/694 and zero-window warm had 189/194. In all three runs the last three offers returned 503 DEVICE_OFFLINE not_dispatched. At `6d2b7079` all 735 upgrade and 584 paced-user samples succeeded. These raw totals include warmup. Tern joined the rolling checks at `3a70fb87` and shared leave clock at `cceaf377` in `d974a150`. Rerun both modes and the live controls on the joined code. |
+| 2026-12-28T14:16:34+10:00 | M7-C266 | exact service receipt checks, awaiting coordinator runs | codex-heron reviewed the unmatched receipt cases at `627612ae`. The rolling harness now matches each verified forward and user request, including socket handshakes, to one origin receipt. A missing, repeated or unrelated path fails rolling trials with and without users even if all responses succeeded. Added isolated regressions for receipts without a witness file, duplicates and substituted paths. No builds or live runs in this worktree. |

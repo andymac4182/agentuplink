@@ -276,22 +276,12 @@ fn rolling_forward_outcomes(
     json!({"all": answered + failed, "answered": answered, "failed": failed})
 }
 
-fn rolling_user_coverage(
-    first_group: &serde_json::Value,
-    service: &serde_json::Value,
-    failures: &mut Vec<String>,
-) {
+fn rolling_user_coverage(first_group: &serde_json::Value, failures: &mut Vec<String>) {
     // The other groups can keep serving even when the rolling group is silent.
     for kind in ["exit call", "exit upload", "exit download"] {
         if first_group[kind]["all"].as_u64().unwrap_or(0) == 0 {
             failures.push(format!("missing {kind} outcomes in the rolling group"));
         }
-    }
-    if service["requests_seen"].as_u64().unwrap_or(0) == 0 {
-        failures.push("no service receipts".to_owned());
-    }
-    if service["seen_twice"] != json!({}) {
-        failures.push("service received duplicate requests".to_owned());
     }
 }
 
@@ -659,10 +649,12 @@ pub async fn run() -> Outcome {
     }
 
     let served = Arc::default();
-    let witness = Witness::to(&options.witness)?;
-    let (seen, mut all_seen) = mpsc::unbounded_channel();
+    let mut witness = Witness::to(&options.witness)?;
+    if options.stop == "roll" || options.users > 0 {
+        witness.track_service();
+    }
     let origin = if options.users > 0 {
-        streams::origin(seen).await?
+        streams::origin(witness.clone()).await?
     } else {
         load::origin(served, witness.clone(), 0).await?
     };
@@ -1141,11 +1133,19 @@ pub async fn run() -> Outcome {
             );
         }
     }
+    let service = streams::service_receipts(
+        witness.take_receipts(),
+        &samples,
+        &done,
+        (options.stop == "roll").then_some(&mut failures),
+    );
+    if options.stop == "roll" {
+        say("service_receipts", service.clone());
+    }
     if options.users > 0 {
-        let service = streams::twice(&mut all_seen);
         if options.stop == "roll" {
             let first_group = streams::summary(&done[..first_count], steady, u64::MAX);
-            rolling_user_coverage(&first_group, &service, &mut failures);
+            rolling_user_coverage(&first_group, &mut failures);
         }
         say(
             "users",
@@ -1264,33 +1264,24 @@ mod tests {
     }
 
     #[test]
-    fn rolling_users_need_all_three_exit_kinds_and_unique_service_receipts() {
-        let (seen, mut received) = mpsc::unbounded_channel();
+    fn rolling_users_need_all_three_exit_kinds() {
         let mut failures = Vec::new();
         let calls = json!({"exit call": {"all": 1}});
-        rolling_user_coverage(&calls, &streams::twice(&mut received), &mut failures);
+        rolling_user_coverage(&calls, &mut failures);
         assert_eq!(
             failures,
             [
                 "missing exit upload outcomes in the rolling group",
                 "missing exit download outcomes in the rolling group",
-                "no service receipts",
             ]
         );
-
         failures.clear();
         let complete = json!({
             "exit call": {"all": 1},
             "exit upload": {"all": 1},
             "exit download": {"all": 1},
         });
-        let record = || assert!(seen.send("/call/unique".to_owned()).is_ok());
-        record();
-        rolling_user_coverage(&complete, &streams::twice(&mut received), &mut failures);
+        rolling_user_coverage(&complete, &mut failures);
         assert!(failures.is_empty());
-        record();
-        record();
-        rolling_user_coverage(&complete, &streams::twice(&mut received), &mut failures);
-        assert_eq!(failures, ["service received duplicate requests"]);
     }
 }

@@ -5,7 +5,7 @@
 use std::{
     collections::HashMap,
     io::Write,
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
@@ -31,7 +31,10 @@ const LOOK: Duration = Duration::from_millis(40);
 
 /// Writes lines `[seconds, kind, ...]` to a file, or nothing.
 #[derive(Clone, Default)]
-pub struct Witness(Option<mpsc::Sender<Value>>);
+pub struct Witness {
+    lines: Option<mpsc::Sender<Value>>,
+    receipts: Option<Arc<Mutex<HashMap<String, usize>>>>,
+}
 
 impl Witness {
     pub fn to(path: &str) -> Outcome<Self> {
@@ -45,12 +48,38 @@ impl Witness {
                 let _ = writeln!(file, "{line}");
             }
         });
-        Ok(Self(Some(sender)))
+        Ok(Self {
+            lines: Some(sender),
+            ..Self::default()
+        })
+    }
+
+    /// Count deliveries in memory even when no witness file was requested.
+    pub fn track_service(&mut self) {
+        self.receipts = Some(Arc::default());
+    }
+
+    /// Both origins record the request before answering it. A successful
+    /// response therefore cannot race ahead of its receipt.
+    pub fn served(&self, path: &str, name: u64) {
+        if let Some(receipts) = &self.receipts {
+            let mut counts = receipts.lock().expect("service receipts");
+            *counts.entry(path.to_owned()).or_default() += 1;
+        }
+        self.say(|| json!(["served", path, name]));
+    }
+
+    pub fn take_receipts(&self) -> HashMap<String, usize> {
+        self.receipts
+            .as_ref()
+            .map_or_else(HashMap::new, |receipts| {
+                std::mem::take(&mut *receipts.lock().expect("service receipts"))
+            })
     }
 
     /// Say what `line` answers, with the time in front.
     pub fn say(&self, line: impl FnOnce() -> Value) {
-        if let Some(sender) = &self.0
+        if let Some(sender) = &self.lines
             && let Value::Array(mut line) = line()
         {
             let now = Utc::now().timestamp_micros() as f64 / 1e6;
