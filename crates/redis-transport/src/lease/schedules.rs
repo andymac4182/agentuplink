@@ -15,6 +15,8 @@ use tokio::{
 use super::*;
 use crate::{ConnectConfig, Fresh, Login};
 
+mod deadlines;
+mod fifo;
 mod transactions;
 
 struct Local(UnboundedSender<DuplexStream>);
@@ -125,10 +127,10 @@ async fn replacement_waiters_keep_their_order_when_two_slots_reopen() {
     // A later waiter can be polled first after the owner frees both slots.
     assert!(poll_once(&mut second).is_pending());
     assert!(poll_once(&mut first).is_pending());
-    let Poll::Ready(Some(head)) = poll_once(owner.incoming.recv()) else {
+    let Poll::Ready(Some(mut head)) = poll_once(owner.incoming.recv()) else {
         panic!("missing replacement")
     };
-    head.send(Err(Error::refused("first"))).unwrap();
+    head.send(Err(Error::refused("first")));
     assert!(
         matches!(poll_once(&mut first), Poll::Ready(Err(error)) if error == Error::refused("first"))
     );
@@ -267,7 +269,7 @@ async fn checkout(leases: &Pool, owner: &mut Owner<Check, Local>) -> Leased<Dupl
     owner.line.push_back(want);
     let connection = owner.factory.connect(deadline).await.unwrap();
     owner.rest(Some(connection));
-    owner.serve();
+    assert!(owner.serve().is_none());
     request.await.unwrap()
 }
 

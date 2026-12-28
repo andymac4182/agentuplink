@@ -1398,6 +1398,86 @@ and 107 selected tests (60 unit, 4 connect, 13 lease, 30 shared).
 Formatting, the default library check and strict library and all-target
 client Clippy passed. There were no doctests.
 
+**AU-REDIS-DRIVER-12** checks [acquisition deadlines](../crates/redis-transport/src/lease/schedules/deadlines.rs).
+
+```sh
+cargo test --offline --locked -j 1 -p redis-transport --lib --test lease --no-fail-fast -- lease::schedules::deadlines:: waiting_is_bounded losing_the_lease_owner a_caller_that_leaves a_server_that_is_down
+```
+
+At `988dcc82`, the unpolled head received connection 1 at its deadline
+and one nanosecond later, leaving the next caller blocked. A connection
+assigned in time could also succeed when first observed at the deadline.
+The paused-clock tests keep assignment and receipt separate. One
+nanosecond before expiry the head still wins. From equality onward the
+owner skips it and the next live caller gets the same connection in that
+service pass. A lease already delivered into the reply channel goes back
+through the usual return slot on late receipt or cancellation.
+
+The [lease owner](../crates/redis-transport/src/lease.rs) and caller use
+the same absolute deadline throughout acquisition.
+
+| Decision | Observable effect |
+| --- | --- |
+| `Leases::lease` publishes a `Want` | The entry carries the original deadline. Waiting for mailbox space spends the same budget. |
+| `Owner::serve` after the idle stream check | `Want::waiting` skips closed receivers and answers expired entries with `TimedOut / Lease / No` before charging `in_use`. The idle timestamp survives a skipped entry. |
+| No idle connection | The owner removes closed and expired entries before starting dials. A single timer covers the earliest remaining deadline, even behind the head, or idle eviction when the line is empty. |
+| Caller drops a published acquisition | `Waits::drop` releases logical admission and signals a coalesced sweep. The owner can wake without a return, a new arrival or a factory completion. |
+| `Owner::fail` | Only live waiters consume the connection failure. A previously delivered failure keeps its stage and cause even on a late poll. |
+| Caller receives success | `Leases::lease` samples time again before returning success. A late connection returns once via `Leased::drop` and the caller gets `TimedOut / Lease / No`. |
+
+On macOS 27.0 arm64 with Rust 1.100.1, client tree
+`24113a176e4ac3546479af8957f33df943b49f89` passed 13 focused checks
+and 116 selected offline tests (69 unit, 4 connect, 13 lease, 30 shared).
+Formatting, the default library check and strict library and all-target
+client Clippy passed. There were no doctests. The same offline limits apply.
+
+**AU-REDIS-DRIVER-13** checks [lease publication order](../crates/redis-transport/src/lease/schedules/fifo.rs).
+
+```sh
+cargo test --offline --locked -j 1 -p redis-transport --lib --test lease --no-fail-fast -- lease::schedules::fifo:: replacement_waiters_keep a_cancelled_head_releases owner_loss_wakes a_slot_reopening parked_owner_bounds one_connection_serves losing_the_lease_owner a_caller_that_leaves
+```
+
+The originally proposed serial schedule passed at `86ce8c55` with locked
+Tokio 1.54.2. With two cancelled messages filling the mailbox, A's first
+poll had no cooperative budget. It returned pending with zero turn
+permits available. Freeing one slot and polling B first still left A
+ahead. The same held with a previous head cancelling. The tests constrain
+A's poll explicitly and observe which caller receives each reply.
+
+**Overlapping polls did reverse the order.** A test-only pause models
+preemption between checking the turn and trying to reserve a mailbox slot.
+Both callers observed a free turn, A first. A resumed without budget,
+found the mailbox full and took the turn. After one slot reopened, B
+used its stale observation to publish first. The first reply reached B
+while A remained pending. The same test now observes A then B.
+
+For correspondence with [the production lease path](../crates/redis-transport/src/lease.rs),
+distinguish admission, turn registration, publication and assignment.
+
+1. `Waiters::count` bounds admitted callers. The bounded inbox retains
+   each published message until collected, even if the caller cancels.
+2. FIFO order starts at registration on `Waiters::turn`. Only acquisition
+   of that one permit runs without the cooperative budget. A queued
+   acquisition still yields while another caller holds the permit.
+3. The head alone calls `Outbox::reserve` under the normal budget. It
+   checks its deadline and holds the turn through `Publication::send`.
+   There is no separate publication path for an apparently free mailbox.
+   Cancellation or expiry before publication releases the turn and any
+   reserved space. `Owner::drop` closes the gate independently of the
+   mailbox, so followers can finish while the head remains paused.
+4. `Owner::run` appends collected messages in order. `Owner::serve`
+   assigns the next quiet connection to the first live entry. The caller
+   releases its turn after sending and before awaiting the answer. Reply
+   observation by separately scheduled callers need not be FIFO.
+
+On macOS 27.0 arm64 with Rust 1.100.1, client tree
+`c84599241562fb0e8a7e93ca7a9da4b31fddcd50` passed 13 focused checks
+and 121 selected offline tests (74 unit, 4 connect, 13 lease, 30 shared).
+Client and workspace formatting, the default library check and strict
+library and all-target client Clippy passed. There were no doctests.
+No live or ignored tests, workspace builds, performance measurements,
+formal runs or hosted CI were part of these checks.
+
 ## Frame parsing and transport conformance
 
 Give the frame codec independent tests before introducing real sockets. Test round trips, negotiated versions, unknown frame kinds, malformed lengths, truncated payloads, invalid encoding, duplicate identifiers, sequence violations, binary payloads, and configured maximum sizes. Parsing must reject oversized input before allocating according to an attacker-supplied length.
