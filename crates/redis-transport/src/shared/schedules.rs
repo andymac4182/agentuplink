@@ -1,0 +1,335 @@
+//! Drive the real mailbox and socket one poll at a time. No scheduler or
+//! timer can rescue a missed wake.
+use std::{
+    sync::atomic::AtomicBool,
+    task::{Wake, Waker},
+};
+
+use tokio::io::{AsyncWriteExt, DuplexStream, duplex};
+
+use super::*;
+
+fn fixture(config: SharedConfig) -> (Shared, Driver<DuplexStream>, DuplexStream) {
+    let (stream, peer) = duplex(256);
+    let (mailbox, incoming) = unbounded_channel();
+    let room = Arc::new(Room::new(config));
+    let driver = Driver::new(stream, Inbox(incoming), Arc::clone(&room), config);
+    (
+        Shared {
+            mailbox,
+            room,
+            config,
+        },
+        driver,
+        peer,
+    )
+}
+
+fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+    future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+#[track_caller]
+fn ready_now<F: Future>(future: F) -> F::Output {
+    let Poll::Ready(result) = poll_once(pin!(future)) else {
+        panic!("still pending");
+    };
+    result
+}
+
+struct Woken(AtomicBool);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+const PING: &[u8; 14] = b"*1\r\n$4\r\nPING\r\n";
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_after_mailbox_pending_shares_the_previous_sweep() {
+    let (shared, mut driver, mut peer) = fixture(SharedConfig {
+        batches: 1,
+        far_batches: 1,
+        queue_commands: 2,
+        queue_bytes: 2 * PING.len(),
+        ..SharedConfig::default()
+    });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut head = pin!(shared.run(Request::new("PING"), deadline));
+    assert!(poll_once(head.as_mut()).is_pending());
+    assert!(poll_once(Pin::new(&mut driver)).is_pending());
+    let mut bytes = [0; PING.len()];
+    ready_now(peer.read_exact(&mut bytes)).unwrap();
+    assert_eq!(&bytes, PING);
+
+    // B is already in waiting. Its cancellation sends a sweep notification.
+    let mut b = Box::pin(shared.run(Request::new("PING"), deadline));
+    assert!(poll_once(b.as_mut()).is_pending());
+    assert!(poll_once(Pin::new(&mut driver)).is_pending());
+    assert_eq!(driver.waiting.len(), 1);
+    drop(b);
+
+    // Submit and drop C on another runtime after Pending but before hear().
+    // Only the parcel (no second notification) will reach the next poll.
+    let other = shared.clone();
+    driver.before_sweep = Some(Box::new(move || {
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            let mut c = pin!(other.run(Request::new("TIME"), deadline));
+            assert!(poll_once(c.as_mut()).is_pending());
+        })
+        .join()
+        .unwrap();
+    }));
+    let notified = Arc::new(Woken(AtomicBool::new(false)));
+    let driver_waker = Waker::from(Arc::clone(&notified));
+    assert!(
+        Pin::new(&mut driver)
+            .poll(&mut Context::from_waker(&driver_waker))
+            .is_pending()
+    );
+    assert!(
+        notified.0.load(Ordering::Acquire),
+        "publishing C must wake the driver"
+    );
+    assert!(driver.waiting.is_empty());
+    assert_eq!(driver.mailbox.len(), 1);
+
+    // D needs all the credit. It cannot enter until C has been collected.
+    let mut d = pin!(shared.run(Request::new("PING").and("PING"), deadline));
+    let woken = Arc::new(Woken(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&woken));
+    assert!(
+        d.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    assert_eq!(driver.mailbox.len(), 1);
+    assert!(!woken.0.load(Ordering::Acquire));
+    assert!(poll_once(Pin::new(&mut driver)).is_pending());
+    assert!(
+        woken.0.load(Ordering::Acquire),
+        "C still holds queue credit"
+    );
+    assert!(poll_once(d.as_mut()).is_pending());
+    assert_eq!(driver.mailbox.len(), 1);
+    assert!(driver.waiting.is_empty());
+    assert_eq!(driver.owed.len(), 1);
+
+    // One more request would exceed the bound even after both refunds.
+    {
+        let mut extra = pin!(shared.run(Request::new("PING"), deadline));
+        assert!(poll_once(extra.as_mut()).is_pending());
+        assert_eq!(driver.mailbox.len(), 1);
+    }
+    ready_now(peer.write_all(b":1\r\n")).unwrap();
+    assert!(poll_once(Pin::new(&mut driver)).is_pending());
+    assert!(matches!(
+        ready_now(head).unwrap().value(),
+        Value::Integer(1)
+    ));
+    for _ in 0..2 {
+        ready_now(peer.read_exact(&mut bytes)).unwrap();
+        assert_eq!(&bytes, PING);
+    }
+    ready_now(peer.write_all(b":2\r\n:3\r\n")).unwrap();
+    assert!(poll_once(Pin::new(&mut driver)).is_pending());
+    let reply = ready_now(d).unwrap();
+    assert!(matches!(reply.values().last(), Some(Value::Integer(3))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_a_drain_does_not_withdraw_its_marker() {
+    let (shared, mut driver, _peer) = fixture(SharedConfig::default());
+    {
+        let mut drain = pin!(shared.drain(Instant::now() + Duration::from_secs(1)));
+        assert!(poll_once(drain.as_mut()).is_pending());
+    }
+    ready_now(&mut driver);
+    assert!(shared.is_lost());
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_publication_refunds_the_entire_reservation() {
+    let (shared, mut driver, _peer) = fixture(SharedConfig {
+        queue_commands: 2,
+        queue_bytes: 2 * PING.len(),
+        ..SharedConfig::default()
+    });
+    // Keep admission open but close the receiver, as seen by a caller that
+    // already passed the admission check when the mailbox closed.
+    driver.mailbox.close();
+    for _ in 0..2 {
+        let request = Request::new("PING").and("PING");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let error = ready_now(shared.run(request, deadline)).unwrap_err();
+        assert_eq!(error, Error::unsent(Kind::Closed, Stage::Queue));
+    }
+}
+
+const INCR: &[u8] = b"*2\r\n$4\r\nINCR\r\n$1\r\nk\r\n";
+
+fn expect_wire(peer: &mut DuplexStream, frames: &[&[u8]]) {
+    let mut bytes = [0; 256];
+    let count = ready_now(peer.read(&mut bytes)).unwrap();
+    let expected = frames.concat();
+    assert_eq!(count, expected.len(), "unexpected number of command bytes");
+    assert_eq!(&bytes[..count], expected);
+    assert!(poll_once(pin!(peer.read_u8())).is_pending());
+}
+
+#[test]
+fn dispatch_rechecks_deadlines_within_a_batch() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let step = Duration::from_millis(10);
+    let tick = Duration::from_nanos(1);
+    for elapsed in [step - tick, step, step + tick] {
+        // In the last case the expired group would also exceed the batch
+        // limit. It must not keep the live tail out of this batch.
+        let (shared, mut driver, mut peer) = fixture(SharedConfig {
+            batch_commands: if elapsed > step { 2 } else { 4 },
+            ..SharedConfig::default()
+        });
+        let start = Instant::now();
+        let far = start + Duration::from_secs(60);
+        let mut head = pin!(shared.run(Request::new("PING"), far));
+        let group = Request::new("INCR").arg("k").and("INCR").arg("k");
+        let mut middle = pin!(shared.run(group, start + step));
+        let mut tail = pin!(shared.run(Request::new("PING"), far));
+        assert!(poll_once(head.as_mut()).is_pending());
+        assert!(poll_once(middle.as_mut()).is_pending());
+        assert!(poll_once(tail.as_mut()).is_pending());
+
+        // Advance the paused clock synchronously while gathering the head.
+        driver.before_dispatch = Some(Box::new(move || {
+            tokio::runtime::Handle::current().block_on(tokio::time::advance(elapsed));
+        }));
+        assert!(poll_once(Pin::new(&mut driver)).is_pending());
+        assert_eq!(start.elapsed(), elapsed);
+        if elapsed < step {
+            expect_wire(&mut peer, &[PING, INCR, INCR, PING]);
+            // Once committed the entire group still consumes its replies.
+            runtime.block_on(tokio::time::advance(tick));
+            ready_now(peer.write_all(b":1\r\n:2\r\n:3\r\n:4\r\n")).unwrap();
+            assert!(poll_once(Pin::new(&mut driver)).is_pending());
+            assert_eq!(
+                ready_now(middle).unwrap_err(),
+                Error::unanswered(Kind::TimedOut)
+            );
+        } else {
+            expect_wire(&mut peer, &[PING, PING]);
+            assert_eq!(
+                ready_now(middle).unwrap_err(),
+                Error::unsent(Kind::TimedOut, Stage::Queue)
+            );
+            ready_now(peer.write_all(b":1\r\n:4\r\n")).unwrap();
+            assert!(poll_once(Pin::new(&mut driver)).is_pending());
+        }
+        assert!(matches!(
+            ready_now(head).unwrap().value(),
+            Value::Integer(1)
+        ));
+        assert!(matches!(
+            ready_now(tail).unwrap().value(),
+            Value::Integer(4)
+        ));
+        assert!(driver.owed.is_empty());
+        assert!(poll_once(pin!(peer.read_u8())).is_pending());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatch_and_withdrawal_have_one_winner_before_the_first_write() {
+    for withdraw_first in [false, true] {
+        let (shared, mut driver, mut peer) = fixture(SharedConfig::default());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let other = shared.clone();
+        let mut write =
+            Box::pin(async move { other.run(Request::new("INCR").arg("k"), deadline).await });
+        let mut read = pin!(shared.run(Request::new("PING"), deadline));
+        assert!(poll_once(write.as_mut()).is_pending());
+        assert!(poll_once(read.as_mut()).is_pending());
+        driver.collect(&mut Context::from_waker(Waker::noop()));
+        let sent = Arc::clone(&driver.waiting.front().unwrap().sent);
+        if withdraw_first {
+            // Drop after the old abandonment check, just before sent.set().
+            driver.before_dispatch = Some(Box::new(move || drop(write)));
+            driver.gather();
+        } else {
+            driver.gather();
+            drop(write);
+        }
+        assert!(poll_once(pin!(peer.read_u8())).is_pending());
+        assert!(poll_once(Pin::new(&mut driver)).is_pending());
+        if withdraw_first {
+            expect_wire(&mut peer, &[PING]);
+            ready_now(peer.write_all(b":2\r\n")).unwrap();
+        } else {
+            expect_wire(&mut peer, &[INCR, PING]);
+            ready_now(peer.write_all(b":1\r\n:2\r\n")).unwrap();
+        }
+        assert_eq!(sent.get(), !withdraw_first);
+        assert!(poll_once(Pin::new(&mut driver)).is_pending());
+        assert!(matches!(
+            ready_now(read).unwrap().value(),
+            Value::Integer(2)
+        ));
+        assert!(driver.owed.is_empty());
+        assert!(poll_once(pin!(peer.read_u8())).is_pending());
+    }
+}
+
+#[test]
+fn dispatch_decisions_are_final_until_reuse() {
+    let sent = crate::words::Gone::new();
+    for dispatch in [true, false, true] {
+        assert!(!sent.get());
+        assert!(if dispatch {
+            sent.set()
+        } else {
+            sent.withdraw()
+        });
+        assert!(!sent.withdraw());
+        assert!(!sent.set());
+        assert_eq!(sent.get(), dispatch);
+        sent.reset();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn driver_loss_after_dispatch_before_write_is_ambiguous_only_for_the_claimed_request() {
+    let (shared, mut driver, mut peer) = fixture(SharedConfig {
+        batch_commands: 1,
+        ..SharedConfig::default()
+    });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut claimed = pin!(shared.run(Request::new("INCR").arg("k"), deadline));
+    let mut queued = pin!(shared.run(Request::new("PING"), deadline));
+    assert!(poll_once(claimed.as_mut()).is_pending());
+    assert!(poll_once(queued.as_mut()).is_pending());
+    driver.collect(&mut Context::from_waker(Waker::noop()));
+    driver.gather();
+    assert_eq!(driver.out, INCR);
+    assert_eq!(driver.waiting.len(), 1);
+    drop(driver);
+    assert_eq!(
+        ready_now(claimed).unwrap_err(),
+        Error::unanswered(Kind::Closed)
+    );
+    assert_eq!(
+        ready_now(queued).unwrap_err(),
+        Error::unsent(Kind::Closed, Stage::Queue)
+    );
+    assert_eq!(ready_now(peer.read(&mut [0])).unwrap(), 0);
+}
