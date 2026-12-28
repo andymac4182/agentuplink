@@ -18,7 +18,7 @@ use bytes::Bytes;
 use http::{Request, Response};
 use http_body_util::{BodyExt, combinators::BoxBody};
 use hyper::{body::Body as _, client::conn::http2::SendRequest};
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::{
     DigitallySignedStruct, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -37,7 +37,7 @@ use crate::{
     link::{self, Io},
     packed::{self, Pack, Unpack},
     pass::{PASS, PassKey},
-    provider, to_sign, write_frame,
+    provider, to_sign, upload, write_frame,
 };
 
 pub type Body = BoxBody<Bytes, io::Error>;
@@ -231,22 +231,24 @@ impl Connection {
             Some(Answer::Welcome { zstd: true, .. })
         );
         let (mut head, mut body) = request.into_parts();
-        if unpacks
-            && head.method != http::Method::CONNECT
-            && !body.is_end_stream()
-            && packed::packs_request(head.uri.path(), &head.headers)
-        {
-            // Said now, because it would be gone after.
-            if let Some(length) = body.size_hint().exact() {
-                head.headers
-                    .insert(http::header::CONTENT_LENGTH, length.into());
+        if unpacks && head.method != http::Method::CONNECT && !body.is_end_stream() {
+            // Hyper has not yet supplied Content-Length for a fixed body.
+            let exact = body.size_hint().exact();
+            if packed::packs_request(head.uri.path(), &head.headers, exact) {
+                // Preserve the original length before packing hides it.
+                if let Some(length) = exact {
+                    head.headers
+                        .insert(http::header::CONTENT_LENGTH, length.into());
+                }
+                packed::mark(&mut head.headers);
+                body = Pack::new(body)?.map_err(io::Error::other).boxed();
             }
-            packed::mark(&mut head.headers);
-            body = Pack::new(body)?.map_err(io::Error::other).boxed();
         }
         self.http.ready().await.map_err(io::Error::other)?;
+        let (body, guard) = upload::from_app(body);
         let answer = self.http.send_request(Request::from_parts(head, body));
         let (mut head, body) = answer.await.map_err(io::Error::other)?.into_parts();
+        let body = upload::Reply::new(body, guard);
         let body = if packed::unmark(&mut head.headers)? {
             Unpack::new(body)?.map_err(io::Error::other).boxed()
         } else {
@@ -424,7 +426,7 @@ pub(crate) async fn connect_with<S: Io + 'static>(
         .map_err(io::Error::other)?;
     write_frame(&mut tls, &hello(&exported)?).await?;
     let answered = Arc::new(OnceLock::new());
-    let (http, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+    let (http, connection) = hyper::client::conn::http2::Builder::new(upload::AppExecutor)
         .timer(TokioTimer::new())
         .initial_stream_window_size(8 << 20)
         .initial_connection_window_size(16 << 20)

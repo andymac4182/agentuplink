@@ -1497,6 +1497,271 @@ An in-flight operation limit that is only relay-global is not a tenant-isolation
 
 Measure peak resident memory, queue high-water marks, end-to-end latency, fairness, and bytes transferred. A successful checksum proves content integrity; a successful return code alone does not. Use a streaming generator and sink so the harness does not conceal relay buffering by preloading entire files into memory.
 
+### Sealed HTTP/2 flow control
+
+```sh
+cargo test --locked -p tunnel-sealed --lib tests::flow:: -- --test-threads=1
+cargo test --locked -p tunnel-sealed --lib tests::smaller::
+cargo test --locked -p tunnel-sealed --lib packed::tests::
+cargo test --locked -p tunnel-http-bridge --test body_zstd a_websocket_is_never_compressed_and_never_held_back
+cargo clippy --locked -p tunnel-sealed --all-targets -- -D warnings
+```
+
+Each [loopback session](../crates/tunnel-sealed/src/tests/flow.rs) opens one
+sealed WebSocket over bounded in-memory streams. The real app and machine
+use TLS, HTTP/2 and a TCP service on `127.0.0.1`. A small exchange completes
+at the start of the session. The service normally closes the HTTP/1 socket
+after its reply so a pooled socket cannot hide a leaked permit. The pooling
+cases check exactly which requests use the same socket.
+
+For each direction, the generator produces 18 MiB plus 17 bytes in 32 KiB
+pieces with the offset in every word. Identity encoding keeps these bodies
+out of zstd. With the reader stopped, both producer and carrier must reach
+8 MiB before a small sibling completes. The producer must stay below the
+whole body, with a 16 MiB test ceiling including HTTP/1 and kernel buffers.
+The download carrier gets 512 KiB beyond the stream window for framing and
+the sibling.
+
+Before yielding each upload piece, the producer records the maximum of
+body bytes produced minus outbound carrier bytes since the upload began,
+with a floor of zero. This peak must stay at or below 2 MiB through resume
+or cancellation. Carrier counts include framing and sibling traffic, so
+the difference can understate queued payload bytes. The fixture does not
+measure process memory. The 50 ms quiet interval controls when the reader
+resumes or cancels. It has no role in sampling the peak.
+
+`an_upload_spike_survives_the_carrier_catching_up` drives the same generator
+without timers or sockets. After exactly 2 MiB, it pulls one extra piece,
+advances the carrier by the full backlog, then pulls another piece. The
+final lead is 32 KiB. The recorded peak must still exceed the limit.
+
+On resume, compare every byte and require EOF. On cancellation, require the
+producer to drop early and another request to use the app's only service
+slot on the same sealed connection. The upload reader stays stopped and
+keeps its response sender until the next request succeeds.
+
+`cancelling_a_pooled_upload_leaves_other_uploads_writable` reserves two of
+three service slots for requests whose bodies have yet to arrive. The test
+sends a small POST on the third socket, reuses it for a blocked upload and
+cancels before response headers arrive. A fresh socket must serve the next
+request before either sibling resumes. Both siblings must then deliver
+their bodies and receive their own replies.
+
+Separate tests check the outer upgrade, inner HTTP compression and inner
+WebSocket extension and frame forwarding.
+On a warm connection, a fixed POST without a Content-Length header must
+stay plain at 511 bytes and compress at 512 bytes for repetitive text. In
+both cases the service must receive the original length and bytes.
+The [HTTP bridge test](../crates/tunnel-http-bridge/tests/body_zstd.rs)
+checks the proxy's record kinds separately. These checks need no Redis or
+deployed relay. Track execution in [E2EE-FLOW](tasks.md#end-to-end-encryption).
+
+#### Early final responses during sealed uploads
+
+```sh
+cargo test --locked -p tunnel-sealed --lib tests::flow::early:: -- --test-threads=1
+```
+
+[These tests](../crates/tunnel-sealed/src/tests/flow/early.rs) give the app
+one service slot. A raw loopback service reads just the POST headers. Once
+the app has produced a full HTTP/2 window and that much traffic has crossed
+the carrier, the service returns an empty 413. At the tests-only revision
+`fb45b3e4` (production code from `fb7e061b`), the app received the 413 on
+both fresh and reused HTTP/1 sockets. Both immediate follow-ups got 503.
+
+Keep the old socket open and unread until a new socket has served the next
+small POST on the same sealed connection. Start that request without waiting
+for the old producer to stop. Then check that the producer stopped early and
+drain the old socket to EOF. TCP can still deliver queued bytes. They must
+form a strict, ordered prefix of the one upload. Check the new request's
+method, path and body. At teardown, read any extra sockets. A speculative
+dial can close without sending a request. Fail on any unexpected bytes.
+`an_idle_dial_has_no_request_bytes` checks both an empty connection and
+a queued POST behind one.
+
+A split 413 checks delivery through the last byte of a response eligible for
+packing. Other cases drop the response partway through while the upload is
+blocked on socket writes or waiting for the app to supply data. A healthy
+duplex exchange must still reuse its socket even when the app consumes the
+previous response tail during the next request.
+
+One case bypasses `Connection::send` and holds the empty 413 at the app to
+check that the machine can free the slot independently. A separate HTTP/1
+test gives the writer a single 1 MiB frame and waits for the body to drop
+before sending the 413. The frame still exceeds both socket buffers.
+This catches treating the end of production as a completed flush.
+
+Rerun these cases on Hyper upgrades. [Upload cancellation](../crates/tunnel-sealed/src/upload.rs)
+uses the HTTP/2 task that drives a pending request body and the HTTP/1
+writer's flush before the socket returns to the pool.
+
+The following focused run at `137ecb5cad8a4c4d94089d846a9aa5f6bb147e8d`
+passed 44 tests in 15.41 s, including the eight early response cases and
+the nine earlier flow tests. The optional probe stayed ignored and 47
+tests were filtered out.
+
+```sh
+cargo test --locked -p tunnel-sealed --lib -- --test-threads=1 \
+  tests::flow:: packed::tests:: tests::smaller:: tests::share:: \
+  tests::a_websocket tests::a_service_that_never_answers_is_let_go \
+  tests::an_answer_cut_short_is_an_error \
+  tests::crowd::an_upload_that_was_cut_does_not_look_whole \
+  tests::a_removed_app_is_out_with_all_it_has_open \
+  tests::the_same_machine_takes_tls_that_was_passed_through
+```
+
+This run used Rust 1.100.1 on shared macOS 27.0 arm64 with one build job,
+incremental compilation off and dev and test debug information disabled.
+The one-minute load averages before and after the run were 9.91 and 15.74,
+with 10,207 and 10,151 MiB of swap in use. These are local functional
+checks. The [first crate and timing run](#sealed-loopback-results-on-2026-12-28)
+predates this fix.
+
+#### Sealed upload cancellation and socket reuse
+
+```sh
+cargo test --locked -p tunnel-sealed --lib tests::flow::early::completion:: -- --test-threads=1
+```
+
+The [poll and flush tests](../crates/tunnel-sealed/src/tests/flow/early/completion.rs)
+control when the producer first runs and when the service can read its bytes.
+The two original cases at `1fe3ce8b` failed with sealed production code
+unchanged from `77d3d931`.
+
+* On the app side, poll the wrapper once as the shared HTTP/2 connection
+  does. Drop the response guard before scheduling the upload on
+  `AppExecutor`. The ready source must drop with zero polls. A live guard
+  permits one poll. The old executor polled once after cancellation.
+* On the machine side, use `to_service` directly so HTTP/2 cannot combine or
+  split frames. Read a nonempty 413 through a mutable reference and keep
+  its response guard. After a pending write, supply 16 one-byte frames on
+  the driver's second poll, filling its vectored write queue. The service
+  must receive all 16 bytes in order. The previous writer aborted the
+  next POST with `BodyWrite(ConnectionAborted)`.
+* Exercise both a Content-Length header and an exact size hint. In each
+  case, require the next POST on the same TCP socket. Drop the old guard
+  while the POST is outstanding. Require another POST on that socket
+  after both earlier responses have dropped. Check both paths, each payload
+  and EOF. The fixture never retries a failed POST.
+
+These checks depend on the pinned Hyper driver's polling order. They
+use a single-thread runtime, explicit gates and bounded test timeouts.
+A successful flush only confirms that the local writer drained its buffer.
+
+#### Optional sealed reuse and progress probe
+
+Run the [ignored loopback probe](../crates/tunnel-sealed/src/tests/flow/probe.rs)
+separately when local timing runs are appropriate.
+
+```sh
+cargo test --locked -p tunnel-sealed --lib tests::flow::probe::reuse_and_sibling_progress -- --ignored --exact --nocapture --test-threads=1
+```
+
+After enrollment, each of three pairs measures a small POST through its
+complete reply. `cold_us` includes opening a fresh sealed connection.
+`warm_us` uses that same connection for the second POST. The local HTTP/1
+service closes its socket after every response in both cases.
+
+A separate session keeps an inner WebSocket open during a POST and its
+reply. Each body contains 18 MiB plus 17 bytes. In each direction the probe
+times a small HTTP exchange and a WebSocket ping/pong while the reader is
+paused, then again once production advances after reading resumes. The
+reader waits for both siblings before draining past the first 8 MiB.
+The second sample establishes progress after resumption. The producer can
+pause again before either sibling finishes, so continuous overlap is
+unmeasured. The probe checks byte order and EOF and reports the upload peak.
+
+The whole probe has a 30-second timeout. Use the microsecond observations
+only from a completed, passing run. There is no speed threshold or claim
+about deployed latency.
+
+#### Sealed loopback results on 2026-12-28
+
+The Rust sources at `396519d8a29d6d8fe4b522b89df0330d36dafacc`
+passed all nine regular flow cases in 1.79 s on macOS 27.0 arm64 with Rust
+1.100.1. The serial crate run used
+`cargo test --locked -p tunnel-sealed -- --test-threads=1` and passed 83
+tests in 109.86 s, including the flow, packing and older-peer cases.
+Both runs ignored the optional probe. There were no doctests. Workspace
+formatting and strict all-target Clippy for `tunnel-sealed` passed.
+Cargo used one build job in an isolated target with incremental compilation
+and dev and test debug information disabled.
+
+The probe ran once and passed in 0.85 s. After one enrollment, the app
+opened three sessions and received both replies on each. The first POST
+of each pair includes connection setup in the elapsed time.
+
+| Pair | First POST (µs) | Next POST on the same session (µs) |
+|---|---:|---:|
+| 1 | 2786 | 1012 |
+| 2 | 2447 | 867 |
+| 3 | 2425 | 682 |
+
+On the separate bulk session both siblings completed at each observation.
+The reader verified all 18,874,385 bytes in each direction and EOF. The
+peak upload lead measured against the carrier was 1,146,880 bytes, below
+the 2 MiB limit.
+
+| Direction | Reader | HTTP (µs) | WebSocket ping/pong (µs) |
+|---|---|---:|---:|
+| Upload | Paused | 6373 | 1903 |
+| Upload | After resumption | 21152 | 4915 |
+| Download | Paused | 1918 | 1432 |
+| Download | After resumption | 3496 | 2040 |
+
+This was a shared host with ten logical CPUs and 16 GiB of memory. Its
+one-minute load average was 30.38 at the initial build and 7.50 at both
+ends of the probe. The system reported 10,303.50 MiB of swap in use at
+both probe samples. These unoptimized loopback observations establish
+progress at the two points only. They do not establish continuous overlap,
+a speed advantage or deployed latency.
+
+#### Sealed verification after the upload fixes
+
+On 2026-12-28, `69b2866f0bc195cc4e71e81f683793d3236d9136` included
+`d7223d51` and both [upload corrections](#sealed-upload-cancellation-and-socket-reuse).
+The checks used Rust 1.100.1 on macOS 27.0 arm64, one build job, one test
+thread and one isolated target. Incremental compilation and dev and test
+debug information were disabled.
+
+```sh
+cargo --locked fmt -p tunnel-sealed -- --check
+cargo test --locked -p tunnel-sealed --lib tests::flow:: -- --test-threads=1
+cargo test --locked -p tunnel-sealed -- --test-threads=1
+cargo test --locked -p tunnel-sealed --lib tests::flow::probe::reuse_and_sibling_progress -- --ignored --exact --nocapture --test-threads=1
+cargo clippy --locked -p tunnel-sealed --all-targets -- -D warnings
+```
+
+Formatting and strict all-target Clippy passed. The flow selection passed
+21 cases in 2.92 s. The full crate passed 95 cases in 82.95 s and had no
+doctests. Both runs ignored the optional probe.
+
+The [probe](#optional-sealed-reuse-and-progress-probe) ran separately once
+and passed in 0.76 s. Each pair completed both POSTs on one sealed session.
+The bulk session delivered 18,874,385 bytes in order and EOF in each
+direction. Peak upload lead over the carrier was 1,146,880 bytes, within
+the 2 MiB test ceiling.
+
+| Pair | First POST including connection setup (µs) | Next POST on the same session (µs) |
+|---|---:|---:|
+| 1 | 2430 | 645 |
+| 2 | 2036 | 685 |
+| 3 | 2044 | 739 |
+
+| Direction | Reader | HTTP (µs) | WebSocket ping/pong (µs) |
+|---|---|---:|---:|
+| Upload | Paused | 1323 | 978 |
+| Upload | After resumption | 20892 | 13293 |
+| Download | Paused | 1507 | 1108 |
+| Download | After resumption | 3195 | 1432 |
+
+The shared host had ten logical CPUs and 16 GiB of memory. At the start
+and end of the full crate run the one-minute load averages were 3.90 and
+5.88, with 9,024 and 8,952 MiB of swap in use. Both probe samples showed
+a load average of 5.29 and 8,936 MiB of swap in use. The observations
+establish sibling progress during the pause and after production resumed.
+They leave continuous overlap, relative speed and deployed latency unmeasured.
+
 ### Physical versus logical queue occupancy
 
 A session's logical admission count (`queue_messages`, which is pending

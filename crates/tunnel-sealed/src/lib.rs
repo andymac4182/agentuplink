@@ -28,6 +28,7 @@ mod private;
 mod room;
 mod share;
 mod store;
+mod upload;
 
 use std::fmt;
 
