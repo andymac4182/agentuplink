@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-28T14:34:16+10:00
+Last updated: 2026-12-28T14:41:11+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5861,3 +5861,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T13:55:03+10:00 | T3C-72 | evidence correction | The verified row cited a sibling branch. It now cites `9dd7940a` in the history of main. Git confirmed the contract files have the same blob on both branches. The original verification date and scope are unchanged. |
 | 2026-12-28T14:25:52+10:00 | AU-FLEET-POST-01 | new scope | Plover found that a swapped same-length reply can count as a success. At `309cc571`, the synthetic origin counts upload bytes and the caller checks only HTTP status, that count and reply length. Add independent byte and target checks for opt-in one-relay POST measurements. Keep ordinary runs and restart GETs compatible. |
 | 2026-12-28T14:34:16+10:00 | AU-FLEET-POST-01 | implementation | On the patch after `309cc571`, codex-bittern added opt-in POST byte checks to the Rust fleet example only. Private exits set a fixed device and service Host. Public calls use the connector’s configured authority. Each caller checks status and the full response through EOF before counting a success. The three requested sizes, same-size swaps, malformed streams, concurrent calls and partial totals have test cases. Direct Rust formatting passed on the patch and on the in-memory combination with `d61342a9`. No compilation, test execution or live measurements yet. |
+| 2026-12-28T14:41:11+10:00 | AU-FLEET-POST-01 | static review | Extended the Rust example after `b568e8d1` with request construction cases for both HTTP listeners, unchanged default methods and bodies, and rejection of swapped or unfinished answers before switch progress. Ready empty frames yield to the timeout. Direct rustfmt and the in-memory Rust merge with `d61342a9` passed. The 15 new test cases are unexecuted while builds and runtime checks are on hold. |

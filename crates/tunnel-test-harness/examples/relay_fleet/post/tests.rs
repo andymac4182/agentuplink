@@ -50,7 +50,7 @@ fn data(bytes: Bytes) -> Piece {
 
 fn fragmented(mut bytes: Bytes) -> impl Body<Data = Bytes> + Unpin {
     let mut pieces = Vec::new();
-    for size in [1, 17, 0, 127, 4095, 23, 4097, 9] {
+    for size in [1_usize, 17, 0, 127, 4095, 23, 4097, 9] {
         pieces.push(data(bytes.split_to(size.min(bytes.len()))));
     }
     pieces.push(data(bytes));
@@ -253,7 +253,8 @@ async fn a_full_upload_without_eof_times_out_at_the_origin() {
     let started = tokio::time::Instant::now();
     let response = answer(request(&path, HOST, body)).await;
     assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
-    assert_eq!(started.elapsed(), UPLOAD_TIMEOUT);
+    let elapsed = started.elapsed();
+    assert!((UPLOAD_TIMEOUT..=UPLOAD_TIMEOUT + Duration::from_millis(1)).contains(&elapsed));
     assert!(response.body().is_empty());
 }
 

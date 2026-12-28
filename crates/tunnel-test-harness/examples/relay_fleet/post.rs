@@ -11,9 +11,6 @@ use uuid::Uuid;
 
 use crate::{DOMAIN, Failure};
 
-#[cfg(test)]
-mod tests;
-
 const SIZES: std::ops::RangeInclusive<usize> = 64..=65_536;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -114,10 +111,12 @@ impl Pattern {
         // Check through EOF. A read error, extra byte or trailers after the
         // expected length still invalidates the entire exchange.
         while let Some(frame) = body.frame().await {
+            // Ready empty frames must still give the timeout a turn.
+            tokio::task::consume_budget().await;
             let Some(data) = frame.ok().and_then(|frame| frame.into_data().ok()) else {
                 return false;
             };
-            if !self.matches_data(&data) {
+            if !data.is_empty() && !self.matches_data(&data) {
                 return false;
             }
         }
@@ -152,7 +151,8 @@ fn expected<B>(request: &Request<B>) -> Option<(Pattern, Pattern)> {
     if !SIZES.contains(&up) || !SIZES.contains(&down) || id.is_nil() || run.path(index) != path {
         return None;
     }
-    let mut hosts = request.headers().get_all(header::HOST).iter();
+    let hosts = request.headers().get_all(header::HOST);
+    let mut hosts = hosts.iter();
     let host = hosts.next()?.to_str().ok()?;
     if host.is_empty() || hosts.next().is_some() {
         return None;
@@ -199,3 +199,6 @@ impl FleetSummary for serde_json::Value {
         Ok(self)
     }
 }
+
+#[cfg(test)]
+mod tests;

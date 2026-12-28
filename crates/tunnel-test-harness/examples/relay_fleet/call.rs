@@ -42,6 +42,11 @@ enum Target {
     Public(String),
 }
 
+struct Outgoing {
+    request: Request<Full<Bytes>>,
+    expected: Option<crate::post::Pattern>,
+}
+
 impl Target {
     fn origin_host(&self, public_port: u16) -> String {
         match self {
@@ -51,7 +56,50 @@ impl Target {
             Self::Public(host) => format!("{host}:{public_port}"),
         }
     }
+
+    fn prepare(
+        &self,
+        fleet: &Fleet,
+        up: &Bytes,
+        down: usize,
+        post: Option<(crate::post::Run, u64)>,
+    ) -> Result<Outgoing, Failure> {
+        let (path, upload, expected) = if let Some((run, index)) = post {
+            let host = self.origin_host(fleet.public_port);
+            let (path, upload, expected) = run.request(index, &host);
+            (path, upload, Some(expected))
+        } else {
+            (format!("/{down}"), up.clone(), None)
+        };
+        // A call with nothing to send is a read. Those alone can use an
+        // exit's offers in the standard profile.
+        let request = |uri: String| {
+            if upload.is_empty() {
+                Request::get(uri)
+            } else {
+                Request::post(uri)
+            }
+        };
+        let builder = match self {
+            Self::Own(device, service) => {
+                request(format!("https://localhost:{}{path}", fleet.consumer_port))
+                    .header(EXIT_NODE_ID, device.to_string())
+                    .header(SERVICE_ID, service.to_string())
+                    .header(header::AUTHORIZATION, format!("Bearer {}", fleet.token))
+            }
+            Self::Public(host) => {
+                request(path).header(header::HOST, format!("{host}:{}", fleet.public_port))
+            }
+        };
+        Ok(Outgoing {
+            request: builder.body(Full::new(upload))?,
+            expected,
+        })
+    }
 }
+
+#[cfg(test)]
+mod post_tests;
 
 struct Load {
     fleet: Fleet,
@@ -127,35 +175,10 @@ impl Caller {
     ) -> Result<(), Failure> {
         // Dialling, handshakes and waiting for sender capacity can span a
         // whole switch. Mark dispatch beside send_request in each branch.
-        // A call with nothing to send is a read, as most are. Those alone can
-        // use an exit's offers in the standard profile.
-        let (path, upload, expected) = if let Some((run, index)) = post {
-            let host = target.origin_host(load.fleet.public_port);
-            let (path, upload, expected) = run.request(index, &host);
-            (path, upload, Some(expected))
-        } else {
-            (format!("/{}", load.down), load.up.clone(), None)
-        };
-        let uri = match target {
-            Target::Own(..) => format!("https://localhost:{}{path}", load.fleet.consumer_port),
-            Target::Public(_) => path,
-        };
-        let request = if upload.is_empty() {
-            Request::get(uri)
-        } else {
-            Request::post(uri)
-        };
-        let body = Full::new(upload);
+        let Outgoing { request, expected } =
+            target.prepare(&load.fleet, &load.up, load.down, post)?;
         let response = match target {
-            Target::Own(device, service) => {
-                let request = request
-                    .header(EXIT_NODE_ID, device.to_string())
-                    .header(SERVICE_ID, service.to_string())
-                    .header(
-                        header::AUTHORIZATION,
-                        format!("Bearer {}", load.fleet.token),
-                    )
-                    .body(body)?;
+            Target::Own(..) => {
                 let sender = match &mut self.own {
                     Some(sender) if !sender.is_closed() => sender,
                     own => own.insert(connect_http2(load, self.index).await?),
@@ -164,11 +187,8 @@ impl Caller {
                 dispatched();
                 sender.send_request(request).await?
             }
-            Target::Public(host) => {
+            Target::Public(_) => {
                 let port = load.fleet.public_port;
-                let request = request
-                    .header(header::HOST, format!("{host}:{port}"))
-                    .body(body)?;
                 let sender = match &mut self.public {
                     Some(sender) if !sender.is_closed() => sender,
                     public => {
