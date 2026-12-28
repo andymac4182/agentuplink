@@ -6,6 +6,9 @@
 
 use crate::error::{ErrorLine, Violation};
 
+#[cfg(test)]
+mod budget;
+
 /// Deepest nesting the scanner can follow.
 const DEPTH: usize = 32;
 
@@ -136,7 +139,14 @@ impl Scanner {
         body.saturating_add(rest).min(self.bytes)
     }
 
-    pub(crate) fn scan(&mut self, input: &[u8]) -> Result<Scan, Violation> {
+    /// `owed` counts this reply and the remaining top-level replies of
+    /// the same request. Nested elements and later callers do not count.
+    pub(crate) fn scan(&mut self, input: &[u8], owed: usize) -> Result<Scan, Violation> {
+        debug_assert!(owed > 0);
+        // An invalid byte outside this request's budget must not change
+        // the error just because it arrived in the same read. Bound both
+        // whole_value and the incremental path before either looks ahead.
+        let input = &input[..input.len().min(self.bytes)];
         let mut state = self.state;
         let mut at = 0;
         while let Some(&byte) = input.get(at) {
@@ -148,7 +158,7 @@ impl Scanner {
                     if let Some(end) = whole_value(&input[at..]) {
                         at += end;
                         if self.value_ends() {
-                            return self.whole(at);
+                            return self.whole(at, owed);
                         }
                         continue;
                     }
@@ -234,7 +244,10 @@ impl Scanner {
                         }
                         (Of::Bulk | Of::Array, true, 1) => true,
                         (Of::Bulk, false, _) => {
-                            let left = self.fits(value, 1, at)?;
+                            // A non-null bulk needs a trailing CRLF even
+                            // when empty. Check it before waiting for a body.
+                            let overhead = at.checked_add(2).ok_or(Violation::Limit)?;
+                            let left = self.fits(value, 1, overhead)?;
                             state = if left == 0 {
                                 State::BodyReturn
                             } else {
@@ -260,7 +273,7 @@ impl Scanner {
                     };
                     if ended {
                         if self.value_ends() {
-                            return self.whole(at);
+                            return self.whole(at, owed);
                         }
                         state = State::Marker;
                     }
@@ -304,13 +317,13 @@ impl Scanner {
                     }
                     at += 1;
                     if self.value_ends() {
-                        return self.whole(at);
+                        return self.whole(at, owed);
                     }
                     state = State::Marker;
                 }
             }
         }
-        // A complete value may consume the last byte via whole(). Here at
+        // Only a final reply may consume the last byte via whole(). Here at
         // least one more byte is required, even if the peer stays silent.
         if at >= self.bytes {
             return Err(Violation::Limit);
@@ -320,10 +333,10 @@ impl Scanner {
         Ok(Scan::More)
     }
 
-    /// `count` things of `size` each still fit after `at` bytes of this
-    /// piece, before any of them has come.
-    fn fits(&self, count: u64, size: usize, at: usize) -> Result<usize, Violation> {
-        let left = self.bytes.checked_sub(at).ok_or(Violation::Limit)?;
+    /// Check the declared items against the bytes left after this piece's
+    /// prefix and any mandatory trailer. Charge bytes only as they arrive.
+    fn fits(&self, count: u64, size: usize, overhead: usize) -> Result<usize, Violation> {
+        let left = self.bytes.checked_sub(overhead).ok_or(Violation::Limit)?;
         usize::try_from(count)
             .ok()
             .filter(|count| count.checked_mul(size).is_some_and(|size| size <= left))
@@ -342,9 +355,17 @@ impl Scanner {
         true
     }
 
-    fn whole(&mut self, at: usize) -> Result<Scan, Violation> {
+    fn whole(&mut self, at: usize, owed: usize) -> Result<Scan, Violation> {
         self.state = State::Marker;
         self.bytes = self.bytes.checked_sub(at).ok_or(Violation::Limit)?;
+        // Each later top-level reply needs one slot and at least "+\r\n".
+        // Compare by division so even a large reply count cannot wrap.
+        if owed > 1 {
+            let later = owed - 1;
+            if later > self.bytes / LEAST || later > self.values {
+                return Err(Violation::Limit);
+            }
+        }
         Ok(Scan::Whole(at))
     }
 }
@@ -637,7 +658,7 @@ mod tests {
     }
 
     fn scan_all(input: &[u8], limits: ReplyLimits) -> Result<Scan, Violation> {
-        Scanner::new(limits).scan(input)
+        Scanner::new(limits).scan(input, 1)
     }
 
     #[test]
@@ -658,8 +679,11 @@ mod tests {
             for split in 1..=splits {
                 let mut scanner = Scanner::new(ReplyLimits::default());
                 if split < whole {
-                    assert_eq!(scanner.scan(&wire[..split]), Ok(Scan::More), "{split}");
-                    assert_eq!(scanner.scan(&wire[split..]), Ok(Scan::Whole(whole - split)));
+                    assert_eq!(scanner.scan(&wire[..split], 1), Ok(Scan::More), "{split}");
+                    assert_eq!(
+                        scanner.scan(&wire[split..], 1),
+                        Ok(Scan::Whole(whole - split))
+                    );
                 }
             }
             let mut scanner = Scanner::new(ReplyLimits::default());
@@ -669,7 +693,7 @@ mod tests {
                 } else {
                     Scan::More
                 };
-                assert_eq!(scanner.scan(&[*byte]), Ok(expected));
+                assert_eq!(scanner.scan(&[*byte], 1), Ok(expected));
             }
             let mut values = Values::new(&wire, 2);
             assert_eq!(hold(values.next().unwrap()), value);
@@ -708,7 +732,7 @@ mod tests {
             let slow = wire
                 .iter()
                 .enumerate()
-                .find_map(|(at, byte)| match scanner.scan(&[*byte]) {
+                .find_map(|(at, byte)| match scanner.scan(&[*byte], 1) {
                     Ok(Scan::More) => None,
                     Ok(Scan::Whole(_)) => Some(Ok(Scan::Whole(at + 1))),
                     Err(violation) => Some(Err(violation)),
@@ -737,9 +761,9 @@ mod tests {
         let bytes = wire.as_bytes();
         for split in 0..bytes.len() {
             let mut scanner = Scanner::new(ReplyLimits::default());
-            assert_eq!(scanner.scan(&bytes[..split]), Ok(Scan::More));
+            assert_eq!(scanner.scan(&bytes[..split], 1), Ok(Scan::More));
             assert_eq!(
-                scanner.scan(&bytes[split..]),
+                scanner.scan(&bytes[split..], 1),
                 Ok(Scan::Whole(bytes.len() - split))
             );
         }
@@ -811,7 +835,7 @@ mod tests {
     fn incomplete_value_cannot_wait_after_using_the_last_byte() {
         for prefix in [
             &b":00000000000000000000"[..],
-            b"$3\r\nabc\r",
+            b"$3\r",
             b"*2\r\n:3\r\n:4\r",
             b"+done\r",
         ] {
@@ -820,8 +844,8 @@ mod tests {
                     bytes: prefix.len(),
                     ..ReplyLimits::default()
                 });
-                assert_eq!(scanner.scan(&prefix[..split]), Ok(Scan::More));
-                assert_eq!(scanner.scan(&prefix[split..]), Err(Violation::Limit));
+                assert_eq!(scanner.scan(&prefix[..split], 1), Ok(Scan::More));
+                assert_eq!(scanner.scan(&prefix[split..], 1), Err(Violation::Limit));
             }
         }
     }
@@ -853,12 +877,12 @@ mod tests {
 
         // A pipeline shares one budget, and the next command has a new one.
         let mut scanner = Scanner::new(limits(8, 9, 0, 9));
-        assert_eq!(scanner.scan(b":1\r\n"), Ok(Scan::Whole(4)));
-        assert_eq!(scanner.scan(b":1\r\n"), Ok(Scan::Whole(4)));
+        assert_eq!(scanner.scan(b":1\r\n", 2), Ok(Scan::Whole(4)));
+        assert_eq!(scanner.scan(b":1\r\n", 1), Ok(Scan::Whole(4)));
         scanner.renew();
-        assert_eq!(scanner.scan(b":1\r\n"), Ok(Scan::Whole(4)));
+        assert_eq!(scanner.scan(b":1\r\n", 2), Ok(Scan::Whole(4)));
         assert_eq!(
-            scanner.scan(b":1234"),
+            scanner.scan(b":1234", 1),
             Ok(Scan::More).and(Err(Violation::Limit))
         );
     }

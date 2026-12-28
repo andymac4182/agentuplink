@@ -876,6 +876,66 @@ async fn incomplete_at_cap() {
     assert_eq!(command(&lane, "PING").await, Err(Error::NotDispatched));
 }
 
+#[cfg(feature = "transport")]
+fn pipeline_result(
+    answer: Result<transport::Reply, transport::Error>,
+) -> Result<Vec<Value>, Error> {
+    answer
+        .map(|reply| reply.values().map(adapter::owned).collect())
+        .map_err(|error| {
+            assert_eq!(error.stage(), transport::Stage::Reply);
+            assert_eq!(error.sent(), transport::Sent::Unknown);
+            assert_eq!(
+                error.kind(),
+                &transport::Kind::Protocol(transport::Violation::Limit)
+            );
+            failure(error)
+        })
+}
+
+#[cfg(feature = "transport")]
+async fn leased_at_cap(bytes: &[u8], limit: usize) -> Result<Vec<Value>, Error> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let factory = transport::Factory::new(
+        setup::TestDial(tx),
+        Default::default(),
+        transaction::Ping,
+        Default::default(),
+    );
+    let pool = transport::Leases::new(
+        std::sync::Arc::new(factory),
+        transport::LeaseConfig {
+            connections: 1,
+            reply: transport::ReplyLimits {
+                bytes: limit,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let (lease, mut peer) = timeout(Duration::from_millis(50), async {
+        tokio::join!(pool.lease(end()), async {
+            let mut peer = rx.recv().await.unwrap();
+            receive(&mut peer, PING).await;
+            peer.write_all(b"+PONG\r\n").await.unwrap();
+            peer
+        })
+    })
+    .await
+    .unwrap();
+    let mut lease = lease.unwrap();
+    let query = lease.run(request(&[args("PING"), args("PING")]), end());
+    let result = pipeline_result(at_cap(query, &mut peer, 2, bytes).await);
+    let next = lease.run(transport::Request::new("PING"), end());
+    if result.is_ok() {
+        let reply = at_cap(next, &mut peer, 1, b":7\r\n").await.unwrap();
+        assert_eq!(adapter::owned(reply.value()), Int(7));
+    } else {
+        assert_eq!(failure(next.await.unwrap_err()), Error::NotDispatched);
+    }
+    result
+}
+
 #[tokio::test(start_paused = true)]
 async fn pipeline_at_cap() {
     const LIMIT: usize = 9;
@@ -883,10 +943,13 @@ async fn pipeline_at_cap() {
         (b":2\r\n:30\r\n".as_slice(), true),
         (b":2\r\n:0000", false),
         (b":123456\r\n:", false),
-        // Transport currently needs one byte of the next reply or a
-        // deadline here. See REDIS-RS-07 for the held-open reproducer.
-        #[cfg(not(feature = "transport"))]
+        // A complete first reply consumes the entire budget. Neither
+        // client can fit the second reply, even if the peer stays open.
         (b":123456\r\n", false),
+        (b"+123456\r\n", false),
+        (b"-ERR xx\r\n", false),
+        (b"$3\r\nabc\r\n", false),
+        (b"*1\r\n$-1\r\n", false),
     ] {
         let (io, mut peer) = duplex(128);
         #[cfg(feature = "transport")]
@@ -904,22 +967,12 @@ async fn pipeline_at_cap() {
         .unwrap();
         let pair = [args("PING"), args("PING")];
         #[cfg(feature = "transport")]
-        let query = async {
-            match lane.0.run(request(&pair), end()).await {
-                Ok(reply) => Ok(reply.values().map(adapter::owned).collect::<Vec<_>>()),
-                Err(error) => {
-                    assert_eq!(error.sent(), transport::Sent::Unknown);
-                    assert!(matches!(
-                        error.kind(),
-                        transport::Kind::Protocol(transport::Violation::Limit)
-                    ));
-                    Err(failure(error))
-                }
-            }
-        };
+        let query = async { pipeline_result(lane.0.run(request(&pair), end()).await) };
         #[cfg(not(feature = "transport"))]
         let query = pipeline(&lane, &pair);
         let result = at_cap(query, &mut peer, 2, bytes).await;
+        #[cfg(feature = "transport")]
+        assert_eq!(leased_at_cap(bytes, LIMIT).await, result);
         if complete {
             assert_eq!(result.unwrap(), [Int(2), Int(30)]);
             assert_eq!(frame(&lane, &mut peer, b":7\r\n", &[1]).await, Ok(Int(7)));

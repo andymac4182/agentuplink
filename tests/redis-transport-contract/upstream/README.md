@@ -72,6 +72,48 @@ The two cleanup checks re-enter the test binary using a private directory
 and a held loopback port. The scripted roles launch no Redis and accept no
 traffic. These commands do not supply the raw seeds.
 
+### Pipeline reply budget (REDIS-RS-07)
+
+The local-only [`wire::pipeline_at_cap`](../tests/upstream/wire.rs)
+sends two PINGs with a shared nine-byte reply limit. At `29662714`,
+a peer sending only `:123456\r\n` left both Transport paths waiting
+for a 100 ms virtual deadline. A second marker exposed the limit at once.
+The current test holds the peer open. Twin and Transport must accept
+`:2\r\n:30\r\n` and allow reuse. An unfinished second reply, an extra
+marker after a full first reply, or a complete first reply that spends
+all nine bytes must fail without a timer or EOF. On shared and leased
+Transport the test checks `Stage::Reply`, `Protocol(Limit)` and
+`Sent::Unknown` before the adapter maps the error to `OutcomeUnknown`.
+The next command must be `NotDispatched`. No source row earns credit.
+
+Run the contract filters above and these offline regressions with the
+same private target and environment.
+
+```sh
+cargo test --locked --offline -p redis-transport --lib -- \
+  reply::budget:: shared::tests::in_place_budget_is_for_one_request_even_with_a_neighbour \
+  --test-threads=1
+```
+
+The [driver tests](../../../crates/redis-transport/src/reply/budget.rs)
+cover every positive byte limit through three replies with nested arrays,
+a null, a server error and a bulk. They also check cancellation, expiry,
+one-byte reads and early leased replies under write pressure. The
+[in-place test](../../../crates/redis-transport/src/shared.rs) checks
+that a separate caller gets a fresh budget after an exact final reply.
+
+**Kani handoff for Auk.** Model one request with `owed` in 1–3 including
+the current top-level reply. Drive [`Scanner::scan`](../../../crates/redis-transport/src/reply.rs)
+over split and coalesced frames. A successful `More` leaves a positive
+byte balance and unchanged debt. The caller decrements debt only on
+`Whole(n)`, which spends `n` bytes of this fragment. Using the last
+byte with debt remaining must return `Limit` in the same step, even
+after cancellation. Check that only the final reply permits renewal,
+that an early lease prefix is charged once across flush, and that a
+dispatched failure stays unknown. Replay the boundary cases above
+against the bounded harness and check the unwind assertions. Kani
+verification remains separate.
+
 ## Reproduce the source inventory
 
 From the Agent Uplink root with Python 3.10+ and Git, use a new scratch
@@ -248,17 +290,8 @@ after 21 bytes and verifies immediate failure if a value is unfinished.
 A complete integer of exactly that size succeeds. This limit check adds
 no source credit.
 
-The local-only `wire::pipeline_at_cap` sends two PINGs with a combined
-nine-byte reply budget. Both lanes accept `:2\r\n:30\r\n`, reject the
-unfinished `:2\r\n:0000` immediately and reject `:123456\r\n:`.
-**Open timing gap (REDIS-RS-07).** With only `:123456\r\n` followed by
-silence the first value is complete but no second reply can fit. Twin
-immediately retires the lane. The Transport shared and leased drivers
-at `a2dda806` waited until a 100 ms caller deadline and returned
-`TimedOut` with unknown outcome. Adding the next marker yielded
-`Protocol(Limit)` with zero virtual time elapsed. Only the Twin
-test expects immediate failure between replies. Transport's scanner
-does not know how many replies the driver still expects.
+The [pipeline budget check](#pipeline-reply-budget-redis-rs-07)
+applies the same held-open condition between complete replies.
 
 Null bulks and null arrays remain different values. The [upstream
 parser](https://github.com/redis-rs/redis-rs/blob/beae89b8cf8880bb69520421cdba8a68344efda3/redis/src/parser.rs#L163)
@@ -444,6 +477,29 @@ retries. Likewise a rejected subscription checks lane integrity without
 covering message delivery. The source-specific limitations in the TSV
 apply even when another check on the same row passes.
 
+## Offline verification at 39ba9f39
+
+The [pipeline checks](#pipeline-reply-budget-redis-rs-07) passed.
+Both Transport paths returned `Protocol(Limit)` with unknown outcome at
+zero elapsed virtual time on the held-open nine-byte reproducer. Both
+accepted the complete two-reply control. The three-command test swept
+byte budgets 1 through 38, forcing single-byte reads at 4, 25 and 38.
+The shared in-place path checked the ends of three replies at 4, 9
+and 18 bytes with another caller already dispatched.
+
+The serial run passed 118 Transport tests (library, connect, shared and
+lease), 28 Twin library tests and 28 selected offline contracts per
+client. Both formatting checks, strict Clippy for both crates and both
+contract feature sets, and 16 Python tests passed. The separate test
+listings with seeds registered 211 Transport and 128 Twin tests.
+The seed tests were not run.
+
+Both inventories and mappings matched `ef168563` byte for byte. Of 520
+mapped rows on each pin, this selection observed all linked checks for
+14 rows, some for 23 and none for 483. These counts use only this run.
+The full audits, live and ignored tests remain on hold for the combined
+fixtures. No workspace build, upstream execution or Kani run took place.
+
 ## Offline verification at ef168563
 
 Both pinned inventories matched the historical inventories byte for
@@ -477,7 +533,8 @@ Across clients, 71 of 520 source rows had every linked check observed
 for every client mapped to that row. This is a filtered observation.
 Neither full audit ran. No live Redis, ignored test, upstream executable
 or workspace build ran in this verification. Keep REDIS-RS-01 open for
-the combined fixtures and see REDIS-RS-07 for the separate timing gap.
+the combined fixtures. The [pipeline timing gap](#pipeline-reply-budget-redis-rs-07)
+was still open at this revision.
 
 ## Local verification at 5513f5d9
 
