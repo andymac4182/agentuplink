@@ -1,4 +1,6 @@
 use super::*;
+#[path = "shared_forwarding_tests.rs"]
+mod shared_forwarding_tests;
 use tunnel_cluster::peer_frame::{
     ConnectionBudget, MAX_CONSUMER_CHUNK_BODY, MAX_DEVICE_DATA_BODY, PREFIX_LEN, PeerRecordDecoder,
 };

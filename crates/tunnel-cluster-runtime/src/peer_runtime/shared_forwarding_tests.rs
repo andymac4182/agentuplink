@@ -1,0 +1,469 @@
+//! Owned loopback regression for the production peer-runtime entry points.
+//!
+//! This follows one forwarded request through `PeerRuntime::open_forwarded_http`,
+//! the `tunnel-transport` client/server facade, `PeerRuntimeHandler` and
+//! `PeerRuntime::accept_inbound`, then a synthetic owner callback. It checks
+//! the exact envelope and payload at the far end and the returned payload at
+//! the caller. It does not claim the multi-relay rotation, cancellation,
+//! blackhole, fallback, or performance gates.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
+};
+
+use chrono::{Duration as ChronoDuration, Utc};
+use http::StatusCode;
+use rcgen::{
+    BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
+    KeyPair, KeyUsagePurpose, SanType,
+};
+use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
+use tokio_util::sync::CancellationToken;
+use tunnel_catalog::{Catalog, MemoryCatalog, OwnerClaim, OwnerToken};
+use tunnel_cluster::{
+    envelope::{
+        Destination, HealthRequest, InternalRequest, InternalRoute, PeerIdentity, RequestEnvelope,
+    },
+    membership::{
+        MEMBERSHIP_SCHEMA_VERSION, MembershipCheckpoint, MembershipIssuer, MembershipPolicy,
+        MembershipRecord, MembershipVerifier, PrivateEndpointPolicy, RELAY_PEER_ROLE, RelayKey,
+        TrustedPublisherKey, VerifiedPeerBinding,
+    },
+    peer_frame::PeerRecordKind,
+};
+use tunnel_transport::{
+    ApprovedPeerPins, PeerClient, PeerServer, PeerTransportError, PeerTransportLimits,
+    load_peer_client_config_from_pem, load_peer_server_config_from_pem, spki_sha256_from_der,
+};
+
+use crate::{
+    peer_runtime::{
+        ForwardHints, InboundPeerRequest, PeerBindingFuture, PeerBindingProvider,
+        PeerOpenDiagnostic, PeerRuntime, PeerRuntimeError,
+    },
+    routing::{OwnerRoute, OwnerRouter, RelayIdentity},
+};
+
+const DEPLOYMENT: &str = "shared-forwarding-test";
+const INCARNATION: &str = "shared-forwarding-incarnation";
+const SOURCE_NODE: &str = "shared-forwarding-source";
+const SOURCE_BOOT: &str = "shared-forwarding-source-boot";
+const OWNER_NODE: &str = "shared-forwarding-owner";
+const OWNER_BOOT: &str = "shared-forwarding-owner-boot";
+const SERVER_NAME: &str = "localhost";
+
+struct Leaf {
+    certificate_pem: String,
+    private_key_pem: String,
+    der: Vec<u8>,
+}
+
+struct FixturePki {
+    ca: Certificate,
+    ca_key: KeyPair,
+    ca_pem: String,
+}
+
+impl FixturePki {
+    fn new() -> Self {
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("fixture CA key");
+        let mut params = CertificateParams::default();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "shared forwarding fixture CA");
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca = params.self_signed(&ca_key).expect("fixture CA certificate");
+        Self {
+            ca_pem: ca.pem(),
+            ca,
+            ca_key,
+        }
+    }
+
+    fn issue_peer(&self, node_id: &str) -> Leaf {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("fixture peer key");
+        let mut params =
+            CertificateParams::new(vec![SERVER_NAME.to_owned()]).expect("fixture peer params");
+        params
+            .distinguished_name
+            .push(DnType::CommonName, format!("peer/{node_id}"));
+        params.subject_alt_names.push(SanType::URI(
+            format!("urn:agent-tunnel:peer:{node_id}")
+                .try_into()
+                .expect("fixture peer URI SAN"),
+        ));
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let issuer = rcgen::Issuer::from_ca_cert_der(self.ca.der(), &self.ca_key)
+            .expect("fixture CA issuer");
+        let certificate = params
+            .signed_by(&key, &issuer)
+            .expect("fixture peer certificate");
+        Leaf {
+            certificate_pem: certificate.pem(),
+            private_key_pem: key.serialize_pem(),
+            der: certificate.der().to_vec(),
+        }
+    }
+
+    fn chain(&self, leaf: &Leaf) -> String {
+        format!("{}{}", leaf.certificate_pem, self.ca_pem)
+    }
+}
+
+#[derive(Clone)]
+struct StaticBindings {
+    bindings: Arc<HashMap<(String, String), VerifiedPeerBinding>>,
+}
+
+impl StaticBindings {
+    fn new(bindings: [VerifiedPeerBinding; 2]) -> Self {
+        let values = bindings
+            .into_iter()
+            .map(|binding| {
+                (
+                    (binding.node_id().to_owned(), binding.boot_id().to_owned()),
+                    binding,
+                )
+            })
+            .collect();
+        Self {
+            bindings: Arc::new(values),
+        }
+    }
+}
+
+impl PeerBindingProvider for StaticBindings {
+    fn binding<'a>(
+        &'a self,
+        node_id: &'a str,
+        boot_id: &'a str,
+        _now: chrono::DateTime<Utc>,
+    ) -> PeerBindingFuture<'a> {
+        let binding = self
+            .bindings
+            .get(&(node_id.to_owned(), boot_id.to_owned()))
+            .cloned();
+        Box::pin(async move { binding.ok_or(PeerRuntimeError::PeerIdentityMismatch) })
+    }
+}
+
+fn signed_bindings(
+    source: &Leaf,
+    owner: &Leaf,
+    owner_address: SocketAddr,
+) -> [VerifiedPeerBinding; 2] {
+    let now = Utc::now();
+    let expires_at = now + ChronoDuration::minutes(2);
+    let policy = MembershipPolicy::new(
+        DEPLOYMENT,
+        INCARNATION,
+        PrivateEndpointPolicy::allowlisted(["127.0.0.1"], [SERVER_NAME], [owner_address.port()])
+            .expect("fixture endpoint policy"),
+    )
+    .expect("fixture membership policy");
+    let (issuer, _) = MembershipIssuer::generate("shared-forwarding-publisher")
+        .expect("fixture membership issuer");
+    let trusted = TrustedPublisherKey::new(
+        "shared-forwarding-publisher",
+        issuer.public_key().expect("fixture publisher key"),
+    )
+    .expect("fixture trusted publisher");
+    let mut verifier = MembershipVerifier::new(policy, [trusted]).expect("fixture verifier");
+    let checkpoint = issuer
+        .sign_checkpoint_bytes(MembershipCheckpoint {
+            schema_version: MEMBERSHIP_SCHEMA_VERSION,
+            deployment_id: DEPLOYMENT.to_owned(),
+            deployment_incarnation: INCARNATION.to_owned(),
+            checkpoint_version: 1,
+            nonce: "shared-forwarding-checkpoint".to_owned(),
+            minimum_versions: BTreeMap::from([
+                (SOURCE_NODE.to_owned(), 1),
+                (OWNER_NODE.to_owned(), 1),
+            ]),
+            issued_at: now - ChronoDuration::seconds(1),
+            not_before: now - ChronoDuration::seconds(1),
+            expires_at,
+        })
+        .expect("fixture signed checkpoint");
+    verifier
+        .verify_checkpoint(&checkpoint, "shared-forwarding-checkpoint", now)
+        .expect("fixture checkpoint verification");
+
+    let make_binding = |node_id: &str, boot_id: &str, leaf: &Leaf| {
+        let spki = spki_sha256_from_der(&leaf.der)
+            .expect("fixture peer SPKI")
+            .to_hex();
+        let signed = issuer
+            .sign_membership_bytes(MembershipRecord {
+                schema_version: MEMBERSHIP_SCHEMA_VERSION,
+                deployment_id: DEPLOYMENT.to_owned(),
+                deployment_incarnation: INCARNATION.to_owned(),
+                node_id: node_id.to_owned(),
+                record_version: 1,
+                roles: vec![RELAY_PEER_ROLE.to_owned()],
+                peer_endpoint: owner_address.to_string(),
+                server_name: SERVER_NAME.to_owned(),
+                keys: vec![RelayKey {
+                    key_id: format!("{node_id}-key"),
+                    spki_sha256: spki.clone(),
+                    not_before: now - ChronoDuration::seconds(1),
+                    expires_at,
+                    revoked: false,
+                }],
+                issued_at: now - ChronoDuration::seconds(1),
+                not_before: now - ChronoDuration::seconds(1),
+                expires_at,
+            })
+            .expect("fixture signed membership");
+        verifier
+            .verify_membership(&signed, now)
+            .expect("fixture membership verification")
+            .bind_peer(node_id, boot_id, &spki, now)
+            .expect("fixture peer binding")
+    };
+
+    [
+        make_binding(SOURCE_NODE, SOURCE_BOOT, source),
+        make_binding(OWNER_NODE, OWNER_BOOT, owner),
+    ]
+}
+
+fn owner_router(node_id: &str, boot_id: &str) -> Arc<OwnerRouter<dyn Catalog>> {
+    let catalog: Arc<dyn Catalog> = Arc::new(MemoryCatalog::new());
+    let identity = RelayIdentity::new(INCARNATION, node_id, boot_id).expect("fixture identity");
+    Arc::new(OwnerRouter::new(catalog, identity).expect("fixture owner router"))
+}
+
+struct SeenForward {
+    envelope: RequestEnvelope,
+    path: String,
+    body: Vec<u8>,
+}
+
+#[tokio::test]
+async fn forwarded_http_round_trip_crosses_peer_runtime_and_transport_facades() {
+    let pki = FixturePki::new();
+    let source_leaf = pki.issue_peer(SOURCE_NODE);
+    let owner_leaf = pki.issue_peer(OWNER_NODE);
+    let source_chain = pki.chain(&source_leaf);
+    let owner_chain = pki.chain(&owner_leaf);
+    let limits = PeerTransportLimits {
+        max_streams_per_connection: 4,
+        stream_timeout: Duration::from_secs(2),
+        idle_timeout: Duration::from_secs(2),
+        drain_timeout: Duration::from_secs(1),
+        ..PeerTransportLimits::default()
+    };
+
+    let mut server_config = load_peer_server_config_from_pem(
+        owner_chain.as_bytes(),
+        owner_leaf.private_key_pem.as_bytes(),
+        pki.ca_pem.as_bytes(),
+    )
+    .expect("fixture server mTLS config");
+    limits
+        .apply_to_server_config(&mut server_config)
+        .expect("fixture server limits");
+    let server_endpoint = quinn::Endpoint::server(server_config, ([127, 0, 0, 1], 0).into())
+        .expect("fixture server endpoint");
+    let owner_address = server_endpoint.local_addr().expect("fixture owner address");
+
+    let mut source_endpoint =
+        quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).expect("fixture source endpoint");
+    let mut source_config = load_peer_client_config_from_pem(
+        source_chain.as_bytes(),
+        source_leaf.private_key_pem.as_bytes(),
+        pki.ca_pem.as_bytes(),
+    )
+    .expect("fixture source mTLS config");
+    limits
+        .apply_to_client_config(&mut source_config)
+        .expect("fixture source limits");
+    source_endpoint.set_default_client_config(source_config);
+
+    let mut owner_endpoint =
+        quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).expect("fixture owner client endpoint");
+    let mut owner_config = load_peer_client_config_from_pem(
+        owner_chain.as_bytes(),
+        owner_leaf.private_key_pem.as_bytes(),
+        pki.ca_pem.as_bytes(),
+    )
+    .expect("fixture owner client mTLS config");
+    limits
+        .apply_to_client_config(&mut owner_config)
+        .expect("fixture owner client limits");
+    owner_endpoint.set_default_client_config(owner_config);
+
+    let [source_binding, owner_binding] = signed_bindings(&source_leaf, &owner_leaf, owner_address);
+    let bindings = Arc::new(StaticBindings::new([
+        source_binding.clone(),
+        owner_binding.clone(),
+    ]));
+    let source_client = PeerClient::new(
+        source_endpoint,
+        ApprovedPeerPins::new([spki_sha256_from_der(&owner_leaf.der).expect("fixture owner pin")])
+            .expect("fixture source pins"),
+        limits.clone(),
+    )
+    .expect("fixture source peer client");
+    let owner_client = PeerClient::new(
+        owner_endpoint,
+        ApprovedPeerPins::new(
+            [spki_sha256_from_der(&source_leaf.der).expect("fixture source pin")],
+        )
+        .expect("fixture owner pins"),
+        limits.clone(),
+    )
+    .expect("fixture owner peer client");
+    let source_runtime = Arc::new(PeerRuntime::new(
+        source_client,
+        owner_router(SOURCE_NODE, SOURCE_BOOT),
+        bindings.clone(),
+        SOURCE_NODE,
+        SOURCE_BOOT,
+    ));
+    let owner_runtime = Arc::new(PeerRuntime::new(
+        owner_client,
+        owner_router(OWNER_NODE, OWNER_BOOT),
+        bindings,
+        OWNER_NODE,
+        OWNER_BOOT,
+    ));
+
+    let owner_token = OwnerToken {
+        deployment_incarnation: INCARNATION.to_owned(),
+        tenant_id: uuid::Uuid::from_u128(0x3710_0000_0000_0000_0000_0000_0000_0001),
+        device_id: uuid::Uuid::from_u128(0x3710_0000_0000_0000_0000_0000_0000_0002),
+        node_id: OWNER_NODE.to_owned(),
+        boot_id: OWNER_BOOT.to_owned(),
+        session_id: "shared-forwarding-session".to_owned(),
+        epoch: 7,
+    };
+    let route = OwnerRoute::Remote {
+        owner: OwnerClaim {
+            token: owner_token.clone(),
+            lease_expires_at: Utc::now() + ChronoDuration::seconds(30),
+        },
+        peer: Some(owner_binding),
+    };
+    let envelope = RequestEnvelope::new(
+        InternalRoute::Health,
+        "shared-forwarding-request",
+        PeerIdentity::new(SOURCE_NODE, SOURCE_BOOT),
+        Destination::new(
+            owner_token,
+            uuid::Uuid::from_u128(0x3710_0000_0000_0000_0000_0000_0000_0003),
+        ),
+        2_000,
+        Some(2_000),
+        InternalRequest::Health(HealthRequest {
+            check_id: "shared-forwarding-check".to_owned(),
+        }),
+    );
+    let payload = b"synthetic forwarded body";
+    let (seen_tx, mut seen_rx) = mpsc::channel::<SeenForward>(1);
+    let owner_handler = owner_runtime.server_handler(move |request: InboundPeerRequest| {
+        let seen_tx = seen_tx.clone();
+        async move {
+            let envelope = request.envelope().clone();
+            let path = request.request().uri().path().to_owned();
+            let (mut send, mut recv) = request.split();
+            let record = recv.recv_message().await?.ok_or(PeerRuntimeError::Closed)?;
+            if record.kind() != PeerRecordKind::ConsumerChunk
+                || recv.recv_message().await?.is_some()
+            {
+                return Err(PeerRuntimeError::Closed);
+            }
+            let body = record.body().to_vec();
+            seen_tx
+                .send(SeenForward {
+                    envelope,
+                    path,
+                    body: body.clone(),
+                })
+                .await
+                .map_err(|_| PeerRuntimeError::Closed)?;
+            send.respond(StatusCode::OK).await?;
+            send.send_message(PeerRecordKind::ConsumerChunk, &body)
+                .await?;
+            send.finish().await
+        }
+    });
+    let server = PeerServer::new(
+        server_endpoint,
+        ApprovedPeerPins::new([
+            spki_sha256_from_der(&source_leaf.der).expect("fixture server source pin")
+        ])
+        .expect("fixture server pins"),
+        limits,
+        PeerRuntime::server_policy(),
+        owner_handler,
+    )
+    .expect("fixture peer server");
+    let server_cancel = CancellationToken::new();
+    let server_task: JoinHandle<Result<(), PeerTransportError>> =
+        tokio::spawn(server.serve(server_cancel.clone()));
+
+    let exchange = source_runtime
+        .open_forwarded_http(
+            &route,
+            envelope.clone(),
+            &PeerOpenDiagnostic::new(),
+            ForwardHints::NONE,
+            None,
+        )
+        .await
+        .expect("production forwarded-open entry point");
+    let (mut send, mut recv) = exchange.split();
+    send.send_message(PeerRecordKind::ConsumerChunk, payload)
+        .await
+        .expect("send synthetic request record");
+    send.finish().await.expect("finish synthetic request");
+    let response = timeout(Duration::from_secs(3), recv.accept_response())
+        .await
+        .expect("forwarded response deadline")
+        .expect("forwarded response head");
+    assert_eq!(response.status(), StatusCode::OK);
+    let response_record = recv
+        .recv_message()
+        .await
+        .expect("forwarded response record")
+        .expect("response record present");
+    assert_eq!(response_record.kind(), PeerRecordKind::ConsumerChunk);
+    assert_eq!(response_record.body(), payload);
+    assert!(recv.recv_message().await.expect("response end").is_none());
+
+    let seen = timeout(Duration::from_secs(3), seen_rx.recv())
+        .await
+        .expect("owner observation deadline")
+        .expect("owner callback observation");
+    assert_eq!(seen.envelope, envelope);
+    assert_eq!(seen.path, "/internal/v1/health");
+    assert_eq!(seen.body, payload);
+
+    server_cancel.cancel();
+    let server_result = timeout(Duration::from_secs(3), server_task)
+        .await
+        .expect("peer server shutdown deadline")
+        .expect("peer server join");
+    assert!(
+        server_result.is_ok(),
+        "peer server result: {server_result:?}"
+    );
+    source_runtime
+        .shutdown()
+        .await
+        .expect("source runtime shutdown");
+    owner_runtime
+        .shutdown()
+        .await
+        .expect("owner runtime shutdown");
+}

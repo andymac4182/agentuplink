@@ -481,6 +481,18 @@ Return an actionable non-retryable owner-busy result to the actual CLI.
 
 CLI conflict contribution: run the actual client into a duplicate-owner rejection and assert actionable bounded OWNER_BUSY, non-retryable terminal exit, unchanged owner/sibling and no reconnect loop. Broader heartbeat/shutdown and packaged-client parity require their separate artifact/lifecycle tests.
 
+### M7-I30
+
+Exercise one forwarded HTTP/3 round trip through the peer-runtime transport boundary.
+
+**Edge cases to test:** `EC-017`, `EC-019`.
+
+Boundary contribution: `peer_runtime::shared_forwarding_tests::forwarded_http_round_trip_crosses_peer_runtime_and_transport_facades` uses generated ML-DSA mTLS identities, verified signed membership bindings and approved SPKI pins. It calls `PeerRuntime::open_forwarded_http`, then accepts the live QUIC request through `PeerServer` and `PeerRuntimeHandler`, and checks the exact envelope, `/internal/v1/health` route, one synthetic `ConsumerChunk`, and its byte-exact echo. This proves one normal outbound runtime call and inbound runtime acceptance cross the shared `tunnel-transport` facade. The owner callback is synthetic; this does not exercise relay startup, `peer_ingress_handler`, Redis ownership, the production owner actor, or the separate `mesh-transport/src/http3.rs` adapter. It is only the valid single-identity/single-request subcase of EC-017/019: no untrusted endpoint attempt, pin rotation or withdrawal, body-limit edge, or stale pooled-connection case is asserted.
+
+Residual integration gates: compose or remove the duplicate H3 adapter ownership only after preserving startup-owned mTLS identity and pin snapshots, established limits, certainty and GOAWAY behavior, production policy/liveness, and the existing envelope. Drive the real public/remote forwarding and owner dispatch path, with no dispatch or retry after a possible side effect. Run the multi-relay membership rotation/withdrawal-under-load, cancellation/resource-release, blackhole, and no-fallback/no-replay scenarios. The issue's linked gates #358 (peer identity isolation), #360 (cancellation resource release), and #362 (mixed-version rolling upgrade and rollback) remain required, followed by the full M7 acceptance.
+
+Matched comparison requirement: compare current `origin/main` with the composed candidate on the same dedicated VM and topology, changing only the adapter boundary. Hold relay binaries/configuration, private identity and pin snapshots, payload sizes, concurrency, request count, run duration, fault/rotation schedule, and resource caps constant. Pair and interleave baseline/candidate runs; retain byte-exact response checks and per-owner dispatch/replay counters. Report throughput, p50/p95/p99 end-to-end latency, CPU/RSS, and connection/stream high-water for each matching case. A loopback pass or unmatched benchmark cannot satisfy these integration gates.
+
 ## Traceability history
 
 - 2026-09-10T14:51:55+10:00: Added explicit references for all 53 current M7 tasks,
