@@ -162,6 +162,26 @@ burst fixtures passed with the expected payloads under delay, loss,
 packet size limits and reordering. Eight deterministic detector tests
 passed on the HTTP/2-only Rust 1.95 profile.
 
+## Reuse after TCP peer test edits
+
+The TCP peer unit tests have their own source file. Cargo can reuse the
+production transport library after changes confined to that file.
+
+On macOS arm64 with Rust 1.100.1, the same worktree and warmed target
+compiled the locked `m7_peer_goaway` integration test before and after a
+comment edit inside the unit tests. The build command in both cases was
+`cargo test --locked -p tunnel-transport --test m7_peer_goaway --no-run`.
+Cargo's JSON artifact records showed which units it reused.
+
+| Unit test layout | No change | Test-only edit | Units reused after edit |
+| --- | ---: | ---: | ---: |
+| Inline at `5bd57d27` | 0.77 s | 8.48 s | 185 of 187 |
+| Separate file at `43a257d8` | 0.33 s | 0.42 s | 187 of 187 |
+
+In the inline layout Cargo rebuilt the transport library and its GOAWAY
+integration binary. The separate file allowed it to reuse both. All 118
+transport unit tests passed after the extraction.
+
 ## Buffers and latency
 
 On receive, detach slices from larger buffers and release empty frames
