@@ -18,6 +18,7 @@ from tempfile import TemporaryDirectory, TemporaryFile
 from inventory import HERE, PIN, SOURCE_COLUMNS, SUPPLEMENT, TREES, collect_files, report, require, sources
 
 MANIFEST = HERE.parent / "Cargo.toml"
+AUDIT_GROUP = "REDIS_TEST_AUDIT_GROUP"
 # These local checks have no matching upstream assertion. Require them
 # on each client without attaching them to source rows.
 LOCAL_ONLY = {
@@ -126,18 +127,35 @@ def mapping(cases, directory=HERE / "cases"):
     return rows
 
 
-# Keep a private session leader alive until the caller has the command result.
-# Even if the command exits first, its group is still owned by the waiter.
+# The leader pins the private group ID. The control socket also lets it
+# contain the group if the audit runner itself exits without cleanup.
 COMMAND_OWNER = """
+import os
+import signal
 import socket
 import subprocess
 import sys
+import threading
+
+if os.getpgrp() != os.getpid():
+    raise RuntimeError("audit worker requires its own process group")
+
+def contain_on_parent_loss(control):
+    try:
+        control.recv(1)
+    finally:
+        os.killpg(0, signal.SIGKILL)
 
 with socket.socket(fileno=int(sys.argv[1])) as control:
-    command = subprocess.Popen(sys.argv[2:])
-    code = command.wait()
-    control.sendall(code.to_bytes(4, "big", signed=True))
-    control.recv(1)
+    watchdog = threading.Thread(target=contain_on_parent_loss, args=(control,), daemon=True)
+    watchdog.start()
+    try:
+        command = subprocess.Popen(sys.argv[2:])
+        code = command.wait()
+        control.sendall(code.to_bytes(4, "big", signed=True))
+        watchdog.join()
+    finally:
+        os.killpg(0, signal.SIGKILL)
 """
 
 
@@ -163,15 +181,11 @@ def run_owned_command(invocation, timeout, log):
             stdout=log,
             start_new_session=True,
             pass_fds=(inherited.fileno(),),
+            env={**os.environ, AUDIT_GROUP: "1"},
         )
         inherited.close()
         try:
-            code = read_command_status(control, invocation, timeout)
-            if code == 0:
-                control.sendall(b"\0")
-                if owner.wait(timeout=5) != 0:
-                    raise OSError("command owner did not exit cleanly")
-            return code
+            return read_command_status(control, invocation, timeout)
         finally:
             if owner.returncode is None:
                 # An unreaped child pins the numeric group ID through this call.
@@ -234,7 +248,8 @@ def passed(output, *, exact=None):
 
 
 def clean_target():
-    require("REDIS_TEST_SUPERVISOR_ROLE" not in os.environ, "unexpected inherited fixture role")
+    require("REDIS_TEST_SUPERVISOR_ROLE" not in os.environ and AUDIT_GROUP not in os.environ,
+            "unexpected inherited fixture role or audit group")
     target = Path(os.environ["CARGO_TARGET_DIR"])
     require(target.is_absolute() and target.is_dir() and not target.is_symlink()
             and Path(os.environ["TMPDIR"]) == target,

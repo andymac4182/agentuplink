@@ -364,7 +364,7 @@ export CARGO_TARGET_DIR="$PWD/target" TMPDIR="$PWD/target"
 export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=1
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 unset TEST_REDIS_URL REDIS_URL TUNNEL_CATALOG_REDIS_URL REDIS_TWIN_TEST_ADDRESS
-unset REDIS_TEST_SUPERVISOR_ROLE REDIS_CONTRACT_MODULES REDIS_CONTRACT_SEEDS
+unset REDIS_TEST_SUPERVISOR_ROLE REDIS_TEST_AUDIT_GROUP REDIS_CONTRACT_MODULES REDIS_CONTRACT_SEEDS
 mkdir -m 700 "$CARGO_TARGET_DIR"
 M=tests/redis-transport-contract/Cargo.toml
 U=tests/redis-transport-contract/upstream
@@ -595,6 +595,17 @@ The upstream Git trees, seeded inputs, live and ignored cases, module
 loading, cleanup under live faults and both full audits remain unverified
 on this revision. There was no workspace build or hosted run.
 
+#### POSIX fixture containment
+
+The audited trial starts each command in a private POSIX group and keeps
+its group leader alive while reading the command result. The Redis
+supervisor inherits that group when the audit starts it. The audit cleans
+the entire group after each result or failure. If the runner disappears
+before reading a result, the group leader observes the closed control
+socket and contains the group itself. Existing directory checks still
+fail the trial when cleanup leaves residue. Standalone Rust fixture runs
+keep the supervisor's existing reaping path.
+
 #### Live plan after independent review
 
 **Do not run this section during the hold.** Use the same private target
@@ -612,6 +623,17 @@ no connection from the old factory, and ROLE must report the bridge port.
 ```sh
 fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" live
 ```
+
+Use the maintained Transport-only selection for a current root workspace
+trial after clearance. It runs the 12 Transport contracts, seven Transport
+`real` tests including the RESP2 Pub/Sub case, and two TLS tests.
+
+```sh
+fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" live-transport
+```
+
+The historical two-client command above applies to a workspace with the
+Twin test target.
 
 This short stage selects 35 ignored cases. It covers 12 Transport and
 10 Twin contracts, six Transport `real` tests, two `upstream_tls` tests

@@ -132,14 +132,23 @@ def repeat_offline():
         audit.run_cases(program, repeat)
 
 
-def live():
-    contracts("live")
+def transport_live_suites(extra_real=frozenset()):
     audit.suite(["-p", "redis-transport", "--test", "real", "--test", "upstream_tls"],
                 {"real", "upstream_tls"}, mode="live", selected={
-                    "real": REAL_LIVE,
+                    "real": REAL_LIVE | extra_real,
                     "upstream_tls": {"certificate_user_and_fallback",
                                      "tls_disposable::forced_owner_exit_cleans_up_redis"},
                 })
+
+
+def live_transport():
+    contracts("live", clients=(True,))
+    transport_live_suites({"exclusive_resp2_subscriptions_deliver_binary_messages"})
+
+
+def live():
+    contracts("live")
+    transport_live_suites()
     audit.suite(["-p", "redis-twin", "--test", "redis"], {"redis"},
                 mode="live", selected={"redis": TWIN_LIVE})
 
@@ -166,7 +175,7 @@ def unseeded_live():
 
 if __name__ == "__main__":
     stages = {"doctests": twin_doctests, "offline": offline, "offline-transport": offline_transport,
-              "live": live, "repeat-live": repeat_live,
+              "live": live, "live-transport": live_transport, "repeat-live": repeat_live,
               "unseeded-live": unseeded_live}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=stages)

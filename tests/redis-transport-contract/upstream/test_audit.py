@@ -128,7 +128,7 @@ class AuditProcess(unittest.TestCase):
             self.assertEqual(log.getvalue(), "captured\n")
 
     @unittest.skipUnless(os.name == "posix", "requires process groups and a FIFO")
-    def test_timeout_interruption_and_dead_command_close_descendant(self):
+    def test_each_command_outcome_closes_descendants(self):
         # The grandchild inherits the writer. EOF proves it has gone away,
         # even if the tested command exits before its descendants.
         program = """
@@ -139,9 +139,11 @@ with open(sys.argv[1], "wb", buffering=0) as writer:
     writer.write(b"!")
 if sys.argv[2] == "killed":
     os.kill(os.getpid(), signal.SIGKILL)
+if sys.argv[2] == "success":
+    raise SystemExit(0)
 helper.wait()
 """
-        for mode in ("timeout", "interrupted", "killed"):
+        for mode in ("timeout", "interrupted", "killed", "success", "runner_lost"):
             with self.subTest(mode=mode), TemporaryDirectory() as tmp:
                 fifo = Path(tmp) / "ready"
                 os.mkfifo(fifo)
@@ -160,10 +162,23 @@ helper.wait()
                             with self.assertRaises(SystemExit) as error:
                                 audit.checked_command(args, timeout=2)
                         self.assertEqual(error.exception.code, 128 + signal.SIGTERM)
-                    else:
+                    elif mode == "killed":
                         with self.assertRaises(subprocess.CalledProcessError) as error:
                             audit.checked_command(args, timeout=2)
                         self.assertEqual(error.exception.returncode, -signal.SIGKILL)
+                    elif mode == "success":
+                        self.assertEqual(audit.checked_command(args, timeout=2), "")
+                    else:
+                        launch = ("import sys; sys.path.insert(0, sys.argv[1]); "
+                                  "import audit; audit.checked_command(sys.argv[2:], timeout=5)")
+                        with subprocess.Popen(
+                            [sys.executable, "-I", "-B", "-c", launch, str(audit.HERE), *args]
+                        ) as runner:
+                            try:
+                                self.assertTrue(select.select([ready], [], [], 2)[0])
+                            finally:
+                                runner.kill()
+                                runner.wait(timeout=2)
                     self.assertEqual(ready.read(1), b"!")
                     self.assertTrue(select.select([ready], [], [], 1)[0])
                     self.assertEqual(ready.read(1), b"")
@@ -354,6 +369,17 @@ class CaseIsolation(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "executable changed"):
                 trial.contracts("live")
             self.assertEqual(run.call_count, phase + 1)
+
+    def test_current_live_plan_selects_only_transport_and_its_pubsub_case(self):
+        with patch.object(audit, "suite") as suite:
+            trial.live_transport()
+        contract, supervised = suite.call_args_list
+        self.assertIn("transport", contract.args[0])
+        self.assertEqual(contract.kwargs["mode"], "live")
+        self.assertEqual(set(supervised.args[1]), {"real", "upstream_tls"})
+        cases = supervised.kwargs["selected"]
+        self.assertIn("exclusive_resp2_subscriptions_deliver_binary_messages", cases["real"])
+        self.assertEqual(sum(map(len, cases.values())), 9)
 
     def test_offline_repeats_check_the_new_artifact_before_dispatch(self):
         # The repeat build is selected again after the contract probes.

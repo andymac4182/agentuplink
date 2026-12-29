@@ -522,9 +522,12 @@ fn worker(role: &str) -> Child {
         _ => unreachable!(),
     };
     #[cfg(unix)]
-    if matches!(role, "supervisor" | "scripted-supervisor") {
+    if matches!(role, "supervisor" | "scripted-supervisor")
+        && env::var("REDIS_TEST_AUDIT_GROUP").as_deref() != Ok("1")
+    {
         use std::os::unix::process::CommandExt;
-        // Only the reaper should survive a timeout of the runner's group.
+        // Standalone tests let the supervisor reap Redis after test exit.
+        // The audited trial owns a private group and contains both processes.
         cmd.process_group(0);
     }
     cmd.args(["--exact", "--nocapture", "--test-threads=1"])
