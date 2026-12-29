@@ -3,10 +3,12 @@
 
 import argparse
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
 import subprocess
+import tarfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -97,7 +99,22 @@ def source_inventory(repository, commit):
     )
 
 
-def checked_compatibility(data, commit, manifest_digest, lock_digest):
+def source_digest(repository, commit, path):
+    archive = git(repository, "archive", "--format=tar", commit, path)
+    digest = hashlib.sha256()
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as files:
+        for entry in sorted(files.getmembers(), key=lambda item: item.name):
+            if not entry.isfile() or {"target", "__pycache__"}.intersection(Path(entry.name).parts):
+                continue
+            with files.extractfile(entry) as content:
+                digest.update(entry.name.encode("utf-8"))
+                digest.update(b"\0")
+                digest.update(content.read())
+                digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def checked_compatibility(data, repository, commit, manifest_digest, lock_digest, packages, patches):
     report = json.loads(data)
     if (
         report["schema"] != 1
@@ -111,6 +128,18 @@ def checked_compatibility(data, commit, manifest_digest, lock_digest):
         or report["required_profiles_missing"]
     ):
         raise ValueError("compatibility needs successful locked compilation of the candidate")
+    hashes = report["candidate"]["source_sha256"]
+    paths = {f"crates/{name}" for name in packages}
+    patch_paths = {patch["path"] for patch in patches.values()}
+    required = {
+        f"crates/{name}" for name, package in packages.items()
+        if package["group"] == "libraries" and name != "ninep-wire"
+    } | patch_paths
+    if not required.issubset(hashes) or hashes.keys() - paths - patch_paths:
+        raise ValueError("compatibility evidence does not identify the shared source and patches")
+    for path, tested_digest in hashes.items():
+        if source_digest(repository, commit, path) != tested_digest:
+            raise ValueError(f"compatibility evidence tested different source at {path}")
     profiles = {}
     for profile in report["profiles"]:
         name = profile["name"]
@@ -133,7 +162,8 @@ def checked_compatibility(data, commit, manifest_digest, lock_digest):
 def checked_benchmark(data, commit):
     samples = [json.loads(line) for line in data.splitlines() if line.strip()]
     if not samples or any(
-        sample.get("source_commit") != commit or "failed" in sample or not sample.get("variant")
+        sample.get("source_commit") != commit or sample.get("source_clean") is not True
+        or "failed" in sample or not sample.get("variant")
         for sample in samples
     ):
         raise ValueError("benchmark evidence must contain successful samples of the candidate")
@@ -165,7 +195,9 @@ def manifest_for(args):
     packages, patches, root_digest, lock_digest = source_inventory(args.repository, candidate)
     compatibility_data = args.compatibility.read_bytes()
     benchmark_data = args.benchmark.read_bytes()
-    compatibility = checked_compatibility(compatibility_data, candidate, root_digest, lock_digest)
+    compatibility = checked_compatibility(
+        compatibility_data, args.repository, candidate, root_digest, lock_digest, packages, patches
+    )
     samples = checked_benchmark(benchmark_data, candidate)
     return {
         "schema": 1,

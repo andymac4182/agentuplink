@@ -62,10 +62,21 @@ rust-version = "1.95"
         self.write(self.source, self.notes, "# Synthetic candidate notes\n")
         self.candidate = self.commit()
 
+        sources = {}
+        for relative in ("crates/mesh-cache", "crates/mesh-transport", "crates/redis-transport",
+                         *(f"vendor/{name}" for name in patches)):
+            digest = hashlib.sha256()
+            for source in sorted((self.source / relative).rglob("*")):
+                if source.is_file():
+                    digest.update(source.relative_to(self.source).as_posix().encode("utf-8"))
+                    digest.update(b"\0")
+                    digest.update(source.read_bytes())
+                    digest.update(b"\0")
+            sources[relative] = digest.hexdigest()
         self.compatibility = self.root / "compatibility.json"
         self.report = {
             "schema": 1,
-            "candidate": {"commit": self.candidate},
+            "candidate": {"commit": self.candidate, "source_sha256": sources},
             "workspace_manifest_sha256": hashlib.sha256(cargo.read_bytes()).hexdigest(),
             "workspace_lock_sha256": hashlib.sha256(lock.read_bytes()).hexdigest(),
             "compile": True,
@@ -93,7 +104,7 @@ rust-version = "1.95"
         }
         self.compatibility.write_text(json.dumps(self.report), encoding="utf-8")
         self.benchmark = self.write(self.root, "benchmark.jsonl", json.dumps({
-            "source_commit": self.candidate, "variant": "http3",
+            "source_commit": self.candidate, "source_clean": True, "variant": "http3",
         }))
         self.consumer = self.root / "consumer"
         subprocess.run(["git", "clone", "-q", "--no-local", self.source, self.consumer], check=True)
@@ -143,8 +154,17 @@ rust-version = "1.95"
         self.assertIn("compatibility needs successful locked compilation", self.run_manifest().stderr)
         self.report["candidate"]["commit"] = self.candidate
         self.compatibility.write_text(json.dumps(self.report), encoding="utf-8")
-        self.benchmark.write_text(json.dumps({"source_commit": self.previous, "variant": "http3"}))
+        self.benchmark.write_text(json.dumps({"source_commit": self.previous, "source_clean": True, "variant": "http3"}))
         self.assertIn("benchmark evidence must contain successful samples", self.run_manifest().stderr)
+
+    def test_dirty_compatibility_source_and_benchmark_are_rejected(self):
+        self.benchmark.write_text(json.dumps({
+            "source_commit": self.candidate, "source_clean": False, "variant": "http3",
+        }))
+        self.assertIn("benchmark evidence must contain successful samples", self.run_manifest().stderr)
+        self.report["candidate"]["source_sha256"]["vendor/h3"] = "0" * 64
+        self.compatibility.write_text(json.dumps(self.report), encoding="utf-8")
+        self.assertIn("tested different source at vendor/h3", self.run_manifest().stderr)
 
     def test_branch_and_unresolvable_previous_release_are_rejected(self):
         self.assertIn("expected a full immutable Git commit", self.run_manifest(candidate="HEAD").stderr)
