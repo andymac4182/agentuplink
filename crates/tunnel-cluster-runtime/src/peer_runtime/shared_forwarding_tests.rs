@@ -163,7 +163,7 @@ fn signed_bindings(
     owner_address: SocketAddr,
 ) -> [VerifiedPeerBinding; 2] {
     let now = Utc::now();
-    let expires_at = now + ChronoDuration::minutes(2);
+    let expires_at = now + ChronoDuration::seconds(30);
     let policy = MembershipPolicy::new(
         DEPLOYMENT,
         INCARNATION,
@@ -199,7 +199,7 @@ fn signed_bindings(
         .verify_checkpoint(&checkpoint, "shared-forwarding-checkpoint", now)
         .expect("fixture checkpoint verification");
 
-    let make_binding = |node_id: &str, boot_id: &str, leaf: &Leaf| {
+    let mut make_binding = |node_id: &str, boot_id: &str, leaf: &Leaf| {
         let spki = spki_sha256_from_der(&leaf.der)
             .expect("fixture peer SPKI")
             .to_hex();

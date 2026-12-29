@@ -4358,6 +4358,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "quinn",
  "rcgen",
  "rustls",
  "serde",
