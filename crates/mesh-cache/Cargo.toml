@@ -26,7 +26,7 @@ sha2 = { version = "0.11", optional = true }
 rustix = { version = "1", features = ["fs"], optional = true }
 
 [dev-dependencies]
-mesh-test-support = { path = "../mesh-test-support" }
+mesh-test-support = { path = "../mesh-test-support", version = "0.1.0" }
 tempfile = "3"
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "time", "test-util"] }
 
