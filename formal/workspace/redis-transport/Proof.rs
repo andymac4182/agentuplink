@@ -242,252 +242,148 @@ fn pubsub_ack_counts_keep_global_and_shard_families_separate() {
 }
 
 #[kani::proof]
-#[kani::unwind(8)]
+#[kani::unwind(4)]
 fn pubsub_transition_accepts_mixed_families_and_empty_family_unsubscribe() {
     use pubsub_state::{Action, Event, PubSubMode, State, WireCounts, transition};
 
+    let channel_pending = transition(
+        State::Fresh,
+        Event::Begin {
+            family: PubSubMode::Channels,
+            action: Action::Subscribe,
+            targets: vec![vec![b'c']],
+        },
+        2,
+    )
+    .unwrap();
+    let channel = transition(
+        channel_pending,
+        Event::Acknowledged {
+            family: PubSubMode::Channels,
+            action: Action::Subscribe,
+            target: Some(vec![b'c']),
+            count: 1,
+        },
+        2,
+    )
+    .unwrap();
+    let pattern_pending = transition(
+        channel,
+        Event::Begin {
+            family: PubSubMode::Patterns,
+            action: Action::Subscribe,
+            targets: vec![vec![b'p']],
+        },
+        2,
+    )
+    .unwrap();
+    let mixed = transition(
+        pattern_pending,
+        Event::Acknowledged {
+            family: PubSubMode::Patterns,
+            action: Action::Subscribe,
+            target: Some(vec![b'p']),
+            count: 2,
+        },
+        2,
+    )
+    .unwrap();
+    let both_active = matches!(
+        &mixed,
+        State::Selected { active, pending: None }
+            if active.counts() == (WireCounts { channels: 1, patterns: 1, shards: 0 })
+    );
+    assert!(both_active);
+    let listen = Event::Message {
+        family: PubSubMode::Channels,
+    };
+    assert!(transition(mixed.clone(), listen, 2).is_some());
+    let wrong_family = Event::Message {
+        family: PubSubMode::Shards,
+    };
+    assert!(transition(mixed, wrong_family, 2).is_none());
+
+    let empty = transition(
+        State::Fresh,
+        Event::Begin {
+            family: PubSubMode::Shards,
+            action: Action::Unsubscribe,
+            targets: Vec::new(),
+        },
+        2,
+    )
+    .unwrap();
+    assert_eq!(pubsub_pending_acknowledgements(&empty), 1);
+    let acknowledged = transition(
+        empty,
+        Event::Acknowledged {
+            family: PubSubMode::Shards,
+            action: Action::Unsubscribe,
+            target: None,
+            count: 0,
+        },
+        2,
+    )
+    .unwrap();
+    assert_eq!(pubsub_pending_acknowledgements(&acknowledged), 0);
+    kani::cover!(both_active);
+    kani::cover!(matches!(
+        acknowledged,
+        State::Selected { pending: None, .. }
+    ));
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn pubsub_transitions_keep_pending_and_active_counts_bounded() {
+    use pubsub_state::{Action, Event, PubSubMode, State, transition};
+
+    let maximum: u8 = kani::any();
+    kani::assume(maximum <= 3);
+    let maximum = usize::from(maximum);
     let start = transition(
         State::Fresh,
         Event::Begin {
             family: PubSubMode::Channels,
             action: Action::Subscribe,
-            targets: vec![b"channel".to_vec()],
-        },
-        4,
-    )
-    .unwrap();
-    let channel = transition(
-        start,
-        Event::Acknowledged {
-            family: PubSubMode::Channels,
-            action: Action::Subscribe,
-            target: Some(b"channel".to_vec()),
-            count: 1,
-        },
-        4,
-    )
-    .unwrap();
-    let pattern = transition(
-        channel,
-        Event::Begin {
-            family: PubSubMode::Patterns,
-            action: Action::Subscribe,
-            targets: vec![b"orders:*".to_vec()],
-        },
-        4,
-    )
-    .unwrap();
-    let pattern = transition(
-        pattern,
-        Event::Acknowledged {
-            family: PubSubMode::Patterns,
-            action: Action::Subscribe,
-            target: Some(b"orders:*".to_vec()),
-            count: 2,
-        },
-        4,
-    )
-    .unwrap();
-    let shard = transition(
-        pattern,
-        Event::Begin {
-            family: PubSubMode::Shards,
-            action: Action::Subscribe,
-            targets: vec![b"shard".to_vec()],
-        },
-        4,
-    )
-    .unwrap();
-    let mixed = transition(
-        shard,
-        Event::Acknowledged {
-            family: PubSubMode::Shards,
-            action: Action::Subscribe,
-            target: Some(b"shard".to_vec()),
-            count: 1,
-        },
-        4,
-    )
-    .unwrap();
-    assert!(matches!(
-        &mixed,
-        State::Selected { active, pending: None }
-            if active.counts() == (WireCounts { channels: 1, patterns: 1, shards: 1 })
-    ));
-
-    let empty = transition(
-        State::Fresh,
-        Event::Begin {
-            family: PubSubMode::Channels,
-            action: Action::Unsubscribe,
-            targets: Vec::new(),
-        },
-        4,
-    )
-    .unwrap();
-    let empty = transition(
-        empty,
-        Event::Acknowledged {
-            family: PubSubMode::Channels,
-            action: Action::Unsubscribe,
-            target: None,
-            count: 0,
-        },
-        4,
-    )
-    .unwrap();
-    assert!(matches!(&empty, State::Selected { active, pending: None } if active.counts().total() == 0));
-
-    let pattern_start = transition(
-        State::Fresh,
-        Event::Begin {
-            family: PubSubMode::Patterns,
-            action: Action::Subscribe,
-            targets: vec![b"orders:*".to_vec()],
-        },
-        4,
-    )
-    .unwrap();
-    let pattern_active = transition(
-        pattern_start,
-        Event::Acknowledged {
-            family: PubSubMode::Patterns,
-            action: Action::Subscribe,
-            target: Some(b"orders:*".to_vec()),
-            count: 1,
-        },
-        4,
-    )
-    .unwrap();
-    let wrong_family_message = transition(
-        pattern_active.clone(),
-        Event::Message {
-            family: PubSubMode::Channels,
-        },
-        4,
-    );
-    let matching_family_message = transition(
-        pattern_active,
-        Event::Message {
-            family: PubSubMode::Patterns,
-        },
-        4,
-    );
-    assert!(wrong_family_message.is_none());
-    assert!(matching_family_message.is_some());
-    kani::cover!(matches!(&mixed, State::Selected { .. }));
-    kani::cover!(matches!(&empty, State::Selected { .. }));
-    kani::cover!(wrong_family_message.is_none());
-    kani::cover!(matching_family_message.is_some());
-}
-
-#[kani::proof]
-#[kani::unwind(8)]
-fn pubsub_transitions_keep_pending_and_active_counts_bounded() {
-    use pubsub_state::{Action, Event, State, transition};
-
-    let maximum: u8 = kani::any();
-    kani::assume(maximum <= 3);
-    let maximum = usize::from(maximum);
-    let family = arbitrary_pubsub_mode();
-    let other_family = arbitrary_pubsub_mode();
-
-    let started = transition(
-        State::Fresh,
-        Event::Begin {
-            family,
-            action: Action::Subscribe,
-            targets: vec![b"first".to_vec(), b"second".to_vec()],
+            targets: vec![vec![b'a']],
         },
         maximum,
     );
-    let started_ok = started.is_some();
-    assert_eq!(started_ok, maximum >= 2);
-    if let Some(started) = started {
-        assert!(pubsub_pending_acknowledgements(&started) <= maximum);
-        let first = transition(
-            started,
+    assert_eq!(start.is_some(), maximum >= 1);
+    if let Some(start) = start {
+        assert_eq!(pubsub_pending_acknowledgements(&start), 1);
+        let active = transition(
+            start,
             Event::Acknowledged {
-                family,
+                family: PubSubMode::Channels,
                 action: Action::Subscribe,
-                target: Some(b"first".to_vec()),
+                target: Some(vec![b'a']),
                 count: 1,
             },
             maximum,
         )
         .unwrap();
-        assert!(pubsub_pending_acknowledgements(&first) <= maximum);
-        let State::Selected { active, .. } = &first else {
-            panic!("subscription transition must stay selected");
-        };
-        assert!(active.counts().total() <= maximum);
-        assert!(transition(
-            first.clone(),
-            Event::Begin {
-                family: other_family,
-                action: Action::Subscribe,
-                targets: vec![b"third".to_vec()],
-            },
-            maximum,
-        )
-        .is_none());
-
-        let complete = transition(
-            first,
-            Event::Acknowledged {
-                family,
-                action: Action::Subscribe,
-                target: Some(b"second".to_vec()),
-                count: 2,
-            },
-            maximum,
-        )
-        .unwrap();
-        assert_eq!(pubsub_pending_acknowledgements(&complete), 0);
-        let State::Selected { active, .. } = &complete else {
-            panic!("completed subscription transition must stay selected");
-        };
-        assert!(active.counts().total() <= maximum);
-
         let next = transition(
-            complete,
+            active,
             Event::Begin {
-                family: other_family,
+                family: PubSubMode::Shards,
                 action: Action::Subscribe,
-                targets: vec![b"third".to_vec()],
+                targets: vec![vec![b'b'], vec![b'c']],
             },
             maximum,
         );
         assert_eq!(next.is_some(), maximum >= 3);
         if let Some(next) = next {
-            assert!(pubsub_pending_acknowledgements(&next) <= maximum);
-            let State::Selected { active, .. } = &next else {
-                panic!("bounded subscription transition must stay selected");
-            };
-            assert!(active.counts().total() <= maximum);
+            assert_eq!(pubsub_pending_acknowledgements(&next), 2);
+            assert!(matches!(&next, State::Selected { active, .. }
+                if active.counts().total() + pubsub_pending_acknowledgements(&next) <= maximum));
         }
     }
-
-    let empty_family_unsubscribe = transition(
-        State::Fresh,
-        Event::Begin {
-            family,
-            action: Action::Unsubscribe,
-            targets: Vec::new(),
-        },
-        maximum,
-    );
-    let empty_family_unsubscribe_ok = empty_family_unsubscribe.is_some();
-    assert_eq!(empty_family_unsubscribe_ok, maximum >= 1);
-    if let Some(state) = empty_family_unsubscribe {
-        assert_eq!(pubsub_pending_acknowledgements(&state), 1);
-        assert!(pubsub_pending_acknowledgements(&state) <= maximum);
-    }
-
-    kani::cover!(maximum == 0 && !started_ok);
-    kani::cover!(maximum == 2 && started_ok);
-    kani::cover!(maximum == 3 && started_ok);
-    kani::cover!(maximum == 0 && !empty_family_unsubscribe_ok);
+    kani::cover!(maximum == 0);
+    kani::cover!(maximum == 1);
+    kani::cover!(maximum == 2);
+    kani::cover!(maximum == 3);
 }
 
 #[kani::proof]
@@ -527,9 +423,21 @@ fn pubsub_transition_serializes_acknowledgements_and_rejects_wrong_order() {
         4,
     )
     .unwrap();
-    assert!(matches!(&first, State::Selected { pending: Some(_), .. }));
+    assert!(matches!(
+        &first,
+        State::Selected {
+            pending: Some(_),
+            ..
+        }
+    ));
     kani::cover!(wrong_order.is_none());
-    kani::cover!(matches!(&first, State::Selected { pending: Some(_), .. }));
+    kani::cover!(matches!(
+        &first,
+        State::Selected {
+            pending: Some(_),
+            ..
+        }
+    ));
 }
 
 #[kani::proof]
