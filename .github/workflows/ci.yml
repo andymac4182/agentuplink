@@ -44,6 +44,31 @@ jobs:
           "$RUNNER_TEMP/mcp-license-checker/bin/pip" install --require-hashes --only-binary=:all: -r scripts/m3-test-dependency-gate-requirements.txt
           "$RUNNER_TEMP/mcp-license-checker/bin/python" -m unittest discover -s scripts -p test_m3_test_dependency_gate.py -v
 
+  mesh-qualification:
+    name: Shared mesh qualification smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the helper's minimum Rust toolchain
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Test the shared runner and run the portable smoke suite
+        run: |
+          set -euo pipefail
+          target="$RUNNER_TEMP/mesh-qualification-target"
+          report="$RUNNER_TEMP/mesh-qualification.jsonl"
+          cargo +1.95.0 test --locked --manifest-path crates/mesh-test-support/Cargo.toml --target-dir "$target"
+          python3 -I -B scripts/mesh-qualify.py --smoke --target-dir "$target" --output "$report"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: mesh-qualification-smoke
+          path: ${{ runner.temp }}/mesh-qualification.jsonl
+          if-no-files-found: ignore
+          retention-days: 14
+
   typescript:
     name: TypeScript client and framework adapters
     runs-on: ubuntu-latest
