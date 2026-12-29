@@ -76,7 +76,11 @@ The 30-second idle interval began at 2026-12-29T11:23:17+00:00. Each relay
 reported 20,000 sessions and 20,000 device sockets in all 120 RSS samples.
 The concurrent HTTP window ran from 2026-12-29T11:25:22+00:00 through
 2026-12-29T11:26:22+00:00, with a five-second warmup and drain accounting outside it.
-An initial 25-second phase at 800 calls/s per relay opened all data carriers.
+An initial 25-second phase at 800 offers/s per relay opened the data
+carriers. Each relay began the phase with 20,000 device sockets and
+finished all 20,000 offered calls, including the drain. The lowest full
+seconds completed 636, 698 and 640 calls. The p99 latencies during this
+phase were 293.6, 285.3 and 281.3 ms, respectively.
 Each host then offered 1,250 requests per second directly to the owning relay.
 The client cycled through all 20,000 exits per worker and verified HTTP status,
 the complete 256-byte reply, and the origin receipt for each 256-byte POST.
@@ -124,7 +128,9 @@ strict workspace Clippy passed. The locked suite passed 6,501 tests, with
 The candidate returned to 60-second idle parking and the same three hosts,
 Redis, worker settings and offered load. At idle, each relay held 20,000
 sessions with 20,000 sockets. Median RSS was 386.8, 387.3 and 389.0 MiB.
-The primer verified 20,000 calls on each relay. The next common 60 seconds
+The 25-second primer at 800 offers/s verified all 20,000 calls on each
+relay, including the drain. Its lowest full seconds completed 611, 618 and
+610 calls, and p99 was 1.11, 1.17 and 1.23 seconds, respectively. The next common 60 seconds
 started at 2026-12-29T11:38:00Z. Each relay held all 20,000 live exits
 without a worker loss in the window. Across the 240 samples per relay,
 the device socket count was 40,000–40,025. Median RSS under load ranged
