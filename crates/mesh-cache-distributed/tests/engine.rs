@@ -1,5 +1,7 @@
 use bytes::Bytes;
 use mesh_cache::memory::MemoryError;
+#[cfg(feature = "coordination")]
+use mesh_cache_distributed::engine::{HolderDiscoveryRequest, ReplicaObjectMetadata};
 use mesh_cache_distributed::{
     Hit, MemoryStore, Observation, Store,
     engine::{
@@ -132,12 +134,20 @@ struct PeerState {
     values: BTreeMap<String, Hit>,
     expected_get: Option<Bytes>,
     rejected_gets: AtomicUsize,
+    #[cfg(feature = "coordination")]
+    holder_hints: Vec<String>,
+    #[cfg(feature = "coordination")]
+    stall_discovery: bool,
     stall_get: bool,
     slow_peer: Option<String>,
     delayed_peer: Option<(String, Duration)>,
     stall_put: bool,
     fail_put: bool,
     gets: AtomicUsize,
+    #[cfg(feature = "coordination")]
+    get_mask: AtomicUsize,
+    #[cfg(feature = "coordination")]
+    unauthorized_gets: AtomicUsize,
     get_started: AtomicBool,
     get_cancelled: Arc<AtomicUsize>,
     put_started: AtomicBool,
@@ -145,7 +155,21 @@ struct PeerState {
     expected_put: Option<Bytes>,
     rejected_puts: AtomicUsize,
     put_cancelled: Arc<AtomicUsize>,
+    #[cfg(feature = "coordination")]
+    put_mask: AtomicUsize,
     adverts: AtomicUsize,
+    #[cfg(feature = "coordination")]
+    discovery_calls: AtomicUsize,
+    #[cfg(feature = "coordination")]
+    discovery_approved_count: AtomicUsize,
+    #[cfg(feature = "coordination")]
+    discovery_lookup_limit: AtomicUsize,
+    #[cfg(feature = "coordination")]
+    discovery_candidate_limit: AtomicUsize,
+    #[cfg(feature = "coordination")]
+    discovery_reply_limit: AtomicUsize,
+    #[cfg(feature = "coordination")]
+    candidate_limit: AtomicUsize,
 }
 
 impl PeerState {
@@ -155,12 +179,20 @@ impl PeerState {
             values,
             expected_get: None,
             rejected_gets: AtomicUsize::new(0),
+            #[cfg(feature = "coordination")]
+            holder_hints: Vec::new(),
+            #[cfg(feature = "coordination")]
+            stall_discovery: false,
             stall_get: false,
             slow_peer: None,
             delayed_peer: None,
             stall_put: false,
             fail_put: false,
             gets: AtomicUsize::new(0),
+            #[cfg(feature = "coordination")]
+            get_mask: AtomicUsize::new(0),
+            #[cfg(feature = "coordination")]
+            unauthorized_gets: AtomicUsize::new(0),
             get_started: AtomicBool::new(false),
             get_cancelled: Arc::new(AtomicUsize::new(0)),
             put_started: AtomicBool::new(false),
@@ -168,7 +200,21 @@ impl PeerState {
             expected_put: None,
             rejected_puts: AtomicUsize::new(0),
             put_cancelled: Arc::new(AtomicUsize::new(0)),
+            #[cfg(feature = "coordination")]
+            put_mask: AtomicUsize::new(0),
             adverts: AtomicUsize::new(0),
+            #[cfg(feature = "coordination")]
+            discovery_calls: AtomicUsize::new(0),
+            #[cfg(feature = "coordination")]
+            discovery_approved_count: AtomicUsize::new(0),
+            #[cfg(feature = "coordination")]
+            discovery_lookup_limit: AtomicUsize::new(0),
+            #[cfg(feature = "coordination")]
+            discovery_candidate_limit: AtomicUsize::new(0),
+            #[cfg(feature = "coordination")]
+            discovery_reply_limit: AtomicUsize::new(0),
+            #[cfg(feature = "coordination")]
+            candidate_limit: AtomicUsize::new(0),
         }
     }
 
@@ -196,8 +242,53 @@ impl PeerBackend for TestPeers {
         Ok(self.0.candidates.clone())
     }
 
+    async fn candidates_bounded(
+        &self,
+        _key: &[u8],
+        limit: usize,
+    ) -> Result<Vec<Self::Peer>, Self::Error> {
+        #[cfg(feature = "coordination")]
+        self.0.candidate_limit.store(limit, Ordering::Relaxed);
+        Ok(self.0.candidates.iter().take(limit).cloned().collect())
+    }
+
+    #[cfg(feature = "coordination")]
+    async fn discover_holders(
+        &self,
+        request: HolderDiscoveryRequest<'_, Self::Peer>,
+    ) -> Result<Vec<Self::Peer>, Self::Error> {
+        self.0.discovery_calls.fetch_add(1, Ordering::Relaxed);
+        self.0
+            .discovery_approved_count
+            .store(request.approved_peers.len(), Ordering::Relaxed);
+        self.0
+            .discovery_lookup_limit
+            .store(request.max_lookups, Ordering::Relaxed);
+        self.0
+            .discovery_candidate_limit
+            .store(request.max_candidates, Ordering::Relaxed);
+        self.0
+            .discovery_reply_limit
+            .store(request.max_reply_bytes, Ordering::Relaxed);
+        if self.0.stall_discovery {
+            pending::<()>().await;
+        }
+        Ok(self.0.holder_hints.clone())
+    }
+
     async fn get(&self, peer: Self::Peer, _key: Bytes) -> Result<Option<Hit>, Self::Error> {
         self.0.gets.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "coordination")]
+        if let Some(index) = self
+            .0
+            .candidates
+            .iter()
+            .position(|candidate| candidate == &peer)
+        {
+            self.0.get_mask.fetch_or(1usize << index, Ordering::Release);
+        } else if !self.0.candidates.iter().any(|candidate| candidate == &peer) {
+            self.0.unauthorized_gets.fetch_add(1, Ordering::Relaxed);
+        }
         self.0.get_started.store(true, Ordering::Release);
         let stalled = self.0.stall_get || self.0.slow_peer.as_ref() == Some(&peer);
         let mut guard = CancelOnDrop {
@@ -223,7 +314,16 @@ impl PeerBackend for TestPeers {
     }
 
     async fn put(&self, _peer: &Self::Peer, _key: &[u8], hit: Hit) -> Result<(), Self::Error> {
-        self.0.puts.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "coordination")]
+        if let Some(index) = self
+            .0
+            .candidates
+            .iter()
+            .position(|candidate| candidate == _peer)
+        {
+            self.0.put_mask.fetch_or(1usize << index, Ordering::Relaxed);
+        }
+        self.0.puts.fetch_add(1, Ordering::Release);
         self.0.put_started.store(true, Ordering::Release);
         if let Some(expected) = &self.0.expected_put
             && expected.as_ref() != hit.value.as_ref()
@@ -834,4 +934,270 @@ async fn cancelling_peer_read_aborts_the_pending_transport() {
     lookup.abort();
     let _ = lookup.await;
     assert_eq!(peers.0.get_cancelled.load(Ordering::Relaxed), 1);
+}
+
+#[cfg(feature = "coordination")]
+#[tokio::test]
+async fn live_holder_is_read_before_approved_fallback() {
+    let key = b"object/live-holder";
+    let good = b"verified live holder";
+    let mut state = PeerState::new(
+        vec!["fallback-peer".into(), "holder-peer".into()],
+        BTreeMap::from([
+            ("fallback-peer".into(), hit(good)),
+            ("holder-peer".into(), hit(good)),
+        ]),
+    );
+    state.holder_hints = vec!["holder-peer".into()];
+    let peers = TestPeers(Arc::new(state));
+    let mut engine_config = config();
+    engine_config.scheduler.max_attempts = 1;
+    engine_config.scheduler.max_concurrency = 1;
+    let (engine, _maintenance) =
+        Engine::new(engine_config, memory(), memory(), memory(), peers.clone()).unwrap();
+
+    let found = engine
+        .get_verified_with_metadata(key, ReplicaObjectMetadata::from_value(good), |value| {
+            value == good
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(found.value.as_ref(), good);
+    assert_eq!(peers.0.get_mask.load(Ordering::Acquire), 0b10);
+}
+
+#[cfg(feature = "coordination")]
+#[tokio::test]
+async fn empty_holder_directory_falls_back_to_approved_peer() {
+    let key = b"object/v2";
+    let good = b"immutable bytes";
+    let origin = CountingStore::new(memory());
+    let peers = TestPeers(Arc::new(PeerState::new(
+        vec!["peer-a".into(), "peer-b".into()],
+        BTreeMap::from([("peer-b".into(), hit(good))]),
+    )));
+    let (engine, _maintenance) =
+        Engine::new(config(), memory(), memory(), origin.clone(), peers.clone()).unwrap();
+
+    let found = engine
+        .get_verified_with_metadata(key, ReplicaObjectMetadata::from_value(good), |value| {
+            value == good
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(found.value.as_ref(), good);
+    assert_eq!(origin.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(peers.0.discovery_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(peers.0.discovery_approved_count.load(Ordering::Relaxed), 2);
+}
+
+#[cfg(feature = "coordination")]
+#[tokio::test]
+async fn stale_and_unauthorized_hints_keep_the_approved_fallback() {
+    let key = b"object/v3";
+    let good = b"healthy replica";
+    let origin = CountingStore::new(memory());
+    let mut state = PeerState::new(
+        vec!["stale-peer".into(), "healthy-peer".into()],
+        BTreeMap::from([("healthy-peer".into(), hit(good))]),
+    );
+    state.holder_hints = vec!["outside-approved-set".into(), "stale-peer".into()];
+    let peers = TestPeers(Arc::new(state));
+    let (engine, _maintenance) =
+        Engine::new(config(), memory(), memory(), origin.clone(), peers.clone()).unwrap();
+
+    let found = engine
+        .get_verified_with_metadata(key, ReplicaObjectMetadata::from_value(good), |value| {
+            value == good
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(found.value.as_ref(), good);
+    assert_eq!(peers.0.unauthorized_gets.load(Ordering::Relaxed), 0);
+    assert_eq!(peers.0.gets.load(Ordering::Relaxed), 2);
+    assert_eq!(origin.reads.load(Ordering::Relaxed), 0);
+}
+
+#[cfg(feature = "coordination")]
+#[tokio::test]
+async fn holder_work_candidates_and_reply_bytes_are_independently_bounded() {
+    let key = b"object/v4";
+    let good = b"bounded fallback";
+    let names = vec!["a".into(), "b".into(), "c".into(), "d".into()];
+    let mut state = PeerState::new(
+        names,
+        BTreeMap::from([("a".into(), hit(good)), ("b".into(), hit(good))]),
+    );
+    // The fake backend deliberately returns beyond its request. The first two
+    // observations are approved, so the engine must still enforce its one
+    // holder-candidate and eight-byte reply caps before scheduling peer reads.
+    state.holder_hints = vec!["b".into(), "a".into(), "d".into(), "c".into()];
+    let peers = TestPeers(Arc::new(state));
+    let mut engine_config = config();
+    engine_config.scheduler.max_candidates = 2;
+    engine_config.max_holder_lookups = 2;
+    engine_config.max_holder_candidates = 1;
+    engine_config.max_holder_reply_bytes = 8;
+    let (engine, _maintenance) =
+        Engine::new(engine_config, memory(), memory(), memory(), peers.clone()).unwrap();
+
+    let found = engine
+        .get_verified_with_metadata(key, ReplicaObjectMetadata::from_value(good), |value| {
+            value == good
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(found.value.as_ref(), good);
+    assert_eq!(peers.0.discovery_approved_count.load(Ordering::Relaxed), 2);
+    assert_eq!(peers.0.discovery_lookup_limit.load(Ordering::Relaxed), 2);
+    assert_eq!(peers.0.discovery_candidate_limit.load(Ordering::Relaxed), 1);
+    assert_eq!(peers.0.discovery_reply_limit.load(Ordering::Relaxed), 8);
+    assert_eq!(peers.0.candidate_limit.load(Ordering::Relaxed), 2);
+    assert!(peers.0.gets.load(Ordering::Relaxed) <= 2);
+}
+
+#[cfg(feature = "coordination")]
+#[tokio::test]
+async fn corrupt_preferred_replica_is_rejected_before_healthy_fallback() {
+    let key = b"object/v5";
+    let good = b"exact object contents";
+    let mut state = PeerState::new(
+        vec!["corrupt-peer".into(), "healthy-peer".into()],
+        BTreeMap::from([
+            ("corrupt-peer".into(), hit(b"mutated object contents")),
+            ("healthy-peer".into(), hit(good)),
+        ]),
+    );
+    state.holder_hints = vec!["corrupt-peer".into()];
+    let peers = TestPeers(Arc::new(state));
+    let origin = CountingStore::new(memory());
+    let (engine, _maintenance) =
+        Engine::new(config(), memory(), memory(), origin.clone(), peers.clone()).unwrap();
+
+    let found = engine
+        .get_verified_with_metadata(key, ReplicaObjectMetadata::from_value(good), |value| {
+            value == good
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(found.value.as_ref(), good);
+    assert_eq!(peers.0.gets.load(Ordering::Relaxed), 2);
+    assert_eq!(origin.reads.load(Ordering::Relaxed), 0);
+}
+
+#[cfg(feature = "coordination")]
+#[tokio::test]
+async fn unavailable_holder_discovery_falls_through_with_its_own_budget() {
+    let key = b"object/v6";
+    let good = b"live approved replica";
+    let mut state = PeerState::new(
+        vec!["peer-a".into()],
+        BTreeMap::from([("peer-a".into(), hit(good))]),
+    );
+    state.stall_discovery = true;
+    let peers = TestPeers(Arc::new(state));
+    let mut engine_config = config();
+    engine_config.holder_discovery_timeout = Duration::from_millis(5);
+    engine_config.peer_timeout = Duration::from_millis(100);
+    let (engine, _maintenance) =
+        Engine::new(engine_config, memory(), memory(), memory(), peers.clone()).unwrap();
+
+    let found = tokio::time::timeout(
+        Duration::from_millis(50),
+        engine.get_verified_with_metadata(key, ReplicaObjectMetadata::from_value(good), |value| {
+            value == good
+        }),
+    )
+    .await
+    .expect("holder discovery is independently bounded")
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(found.value.as_ref(), good);
+    assert_eq!(peers.0.gets.load(Ordering::Relaxed), 1);
+}
+
+#[cfg(feature = "coordination")]
+#[tokio::test]
+async fn holder_hints_do_not_change_deterministic_write_placement_or_count() {
+    async fn placements(holder_hints: Vec<String>) -> (usize, usize) {
+        let key = b"object/write-placement";
+        let good = b"placement source";
+        let origin = memory();
+        origin
+            .put(key, good, Duration::from_secs(10))
+            .await
+            .unwrap();
+        let names = vec![
+            "peer-a".to_owned(),
+            "peer-b".to_owned(),
+            "peer-c".to_owned(),
+            "peer-d".to_owned(),
+        ];
+        let mut state = PeerState::new(names, BTreeMap::new());
+        state.holder_hints = holder_hints;
+        let peers = TestPeers(Arc::new(state));
+        let mut engine_config = config();
+        engine_config.replication_factor = 2;
+        engine_config.scheduler.max_candidates = 4;
+        let (engine, maintenance) =
+            Engine::new(engine_config, memory(), memory(), origin, peers.clone()).unwrap();
+        let worker = tokio::spawn(maintenance.run());
+        assert!(
+            engine
+                .get_verified_with_metadata(key, ReplicaObjectMetadata::from_value(good), |value| {
+                    value == good
+                },)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        tokio::time::timeout(Duration::from_millis(100), async {
+            while peers.0.puts.load(Ordering::Acquire) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let result = (
+            peers.0.put_mask.load(Ordering::Acquire),
+            peers.0.puts.load(Ordering::Acquire),
+        );
+        drop(engine);
+        worker.await.unwrap();
+        result
+    }
+
+    let no_hints = placements(Vec::new()).await;
+    let hints = placements(vec!["peer-d".into(), "peer-b".into()]).await;
+    let names = vec![
+        "peer-a".to_owned(),
+        "peer-b".to_owned(),
+        "peer-c".to_owned(),
+        "peer-d".to_owned(),
+    ];
+    let expected_peers = Placement::new(2, config().placement_seed)
+        .unwrap()
+        .select_count(b"object/write-placement", names.clone(), 4);
+    let expected_mask = expected_peers.iter().take(2).fold(0usize, |mask, peer| {
+        let index = names
+            .iter()
+            .position(|candidate| candidate == peer)
+            .unwrap();
+        mask | (1usize << index)
+    });
+
+    assert_eq!(no_hints, hints);
+    assert_eq!(no_hints.0, expected_mask);
+    assert_eq!(no_hints.1, 2);
 }

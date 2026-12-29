@@ -117,6 +117,35 @@ impl Placement {
     }
 }
 
+/// Put discovered holders first while keeping every read candidate inside the
+/// caller-approved list. The approved prefix and result are both bounded by
+/// `limit`; observations can only reorder peers from that prefix.
+pub fn prefer_discovered_peers<P: Clone + Eq>(
+    approved: &[P],
+    observations: &[P],
+    limit: usize,
+) -> Vec<P> {
+    let approved_len = approved.len().min(limit);
+    let approved = &approved[..approved_len];
+    let mut ordered = Vec::with_capacity(approved_len);
+
+    for observed in observations.iter().take(limit) {
+        if let Some(peer) = approved.iter().find(|peer| *peer == observed)
+            && !ordered.contains(peer)
+        {
+            ordered.push(peer.clone());
+        }
+    }
+
+    for peer in approved {
+        if !ordered.contains(peer) {
+            ordered.push(peer.clone());
+        }
+    }
+
+    ordered
+}
+
 fn placement_score(seed: u64, key: &[u8], peer: &[u8]) -> u64 {
     let mut state = seed ^ 0x6a09_e667_f3bc_c909;
     hash_bytes(&mut state, key);
@@ -357,9 +386,53 @@ impl PeerScheduler {
         &self,
         peers: I,
         deadline: Instant,
+        fetch: F,
+        verify: impl FnMut(&V) -> bool,
+        on_error: impl FnMut(&P, ReadError<E>),
+    ) -> Result<Option<V>, ReadTimeout>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<[u8]> + Clone + Send + 'static,
+        F: FnMut(P) -> Fut,
+        Fut: Future<Output = Result<Option<V>, E>> + Send + 'static,
+        V: Send + 'static,
+        E: Send + 'static,
+    {
+        self.read_with_rotation(peers, deadline, fetch, verify, on_error, None)
+            .await
+    }
+
+    /// Prefer discovered holders, then rotate holders and approved fallbacks
+    /// within their groups so repeated reads keep the existing load spread.
+    pub async fn read_prioritized<I, P, F, Fut, V, E>(
+        &self,
+        peers: I,
+        preferred: &[P],
+        deadline: Instant,
+        fetch: F,
+        verify: impl FnMut(&V) -> bool,
+        on_error: impl FnMut(&P, ReadError<E>),
+    ) -> Result<Option<V>, ReadTimeout>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<[u8]> + Clone + Send + 'static,
+        F: FnMut(P) -> Fut,
+        Fut: Future<Output = Result<Option<V>, E>> + Send + 'static,
+        V: Send + 'static,
+        E: Send + 'static,
+    {
+        self.read_with_rotation(peers, deadline, fetch, verify, on_error, Some(preferred))
+            .await
+    }
+
+    async fn read_with_rotation<I, P, F, Fut, V, E>(
+        &self,
+        peers: I,
+        deadline: Instant,
         mut fetch: F,
         mut verify: impl FnMut(&V) -> bool,
         mut on_error: impl FnMut(&P, ReadError<E>),
+        preferred: Option<&[P]>,
     ) -> Result<Option<V>, ReadTimeout>
     where
         I: IntoIterator<Item = P>,
@@ -389,11 +462,39 @@ impl PeerScheduler {
         if candidates.is_empty() {
             return Ok(None);
         }
-        let candidate_count = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
-        let offset =
-            usize::try_from(self.rotation.fetch_add(1, Ordering::Relaxed) % candidate_count)
-                .unwrap_or_default();
-        candidates.rotate_left(offset);
+        if let Some(preferred) = preferred {
+            let mut preferred_candidates = Vec::with_capacity(candidates.len());
+            let mut fallback_candidates = Vec::with_capacity(candidates.len());
+            for peer in candidates {
+                if preferred
+                    .iter()
+                    .any(|holder| holder.as_ref() == peer.as_ref())
+                {
+                    preferred_candidates.push(peer);
+                } else {
+                    fallback_candidates.push(peer);
+                }
+            }
+            let offset = self.rotation.fetch_add(1, Ordering::Relaxed);
+            if !preferred_candidates.is_empty() {
+                let count = u64::try_from(preferred_candidates.len()).unwrap_or(u64::MAX);
+                let offset = usize::try_from(offset % count).unwrap_or_default();
+                preferred_candidates.rotate_left(offset);
+            }
+            if !fallback_candidates.is_empty() {
+                let count = u64::try_from(fallback_candidates.len()).unwrap_or(u64::MAX);
+                let offset = usize::try_from(offset % count).unwrap_or_default();
+                fallback_candidates.rotate_left(offset);
+            }
+            preferred_candidates.extend(fallback_candidates);
+            candidates = preferred_candidates;
+        } else {
+            let candidate_count = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
+            let offset =
+                usize::try_from(self.rotation.fetch_add(1, Ordering::Relaxed) % candidate_count)
+                    .unwrap_or_default();
+            candidates.rotate_left(offset);
+        }
         candidates.truncate(self.config.max_attempts);
         let hedge_after = self.hedge_after();
         let mut next_candidate = 0;

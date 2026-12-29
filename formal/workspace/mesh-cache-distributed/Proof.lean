@@ -46,4 +46,22 @@ theorem equal_scores_break_ties_by_peer_id
   simp [rank]
   omega
 
+def preferDiscovered (approved observed : List Nat) (limit : Nat) : List Nat :=
+  let eligible := (approved.take limit).eraseDups
+  let holders := ((observed.take limit).filter (fun peer => peer ∈ eligible)).eraseDups
+  holders ++ eligible.filter (fun peer => peer ∉ holders)
+
+theorem preferred_candidates_are_approved
+    (approved observed : List Nat) (limit : Nat) :
+    ∀ peer ∈ preferDiscovered approved observed limit, peer ∈ approved.take limit := by
+  intro peer hpeer
+  simp only [preferDiscovered, List.mem_append, List.mem_filter] at hpeer
+  rcases hpeer with hholder | ⟨hallowed, _⟩
+  · have hfiltered :
+        peer ∈ (observed.take limit).filter
+          (fun candidate => candidate ∈ (approved.take limit).eraseDups) :=
+      List.mem_eraseDups.mp hholder
+    exact List.mem_eraseDups.mp (List.mem_filter.mp hfiltered).2
+  · exact List.mem_eraseDups.mp hallowed
+
 end MeshCacheDistributed

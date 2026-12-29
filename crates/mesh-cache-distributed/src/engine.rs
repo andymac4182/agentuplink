@@ -10,6 +10,8 @@ use crate::{
     peers::{PeerScheduler, Placement, SchedulerConfig},
 };
 use bytes::Bytes;
+#[cfg(feature = "coordination")]
+use sha2::{Digest, Sha256};
 use std::{error::Error, fmt, future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
@@ -27,6 +29,9 @@ const MAX_ADVERTISEMENT_CONCURRENCY: usize = 4096;
 const MAX_REPLICATION_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PREFETCH_KEYS: usize = 4096;
 const MAX_FOLLOWER_ROUNDS: usize = 65_536;
+const MAX_HOLDER_LOOKUPS: usize = 256;
+const MAX_HOLDER_CANDIDATES: usize = 256;
+const MAX_HOLDER_REPLY_BYTES: usize = 1024 * 1024;
 
 /// Whether an operation is known to have had no effect or may have committed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -243,6 +248,44 @@ pub trait PeerBackend: Send + Sync + 'static {
         key: &[u8],
     ) -> impl Future<Output = Result<Vec<Self::Peer>, Self::Error>> + Send;
 
+    /// Return at most `limit` currently approved peers.
+    ///
+    /// Implementations backed by an enumerable remote directory should apply
+    /// the limit there, before decoding or allocating the reply. This default
+    /// keeps existing custom peer implementations source compatible.
+    fn candidates_bounded<'a>(
+        &'a self,
+        key: &'a [u8],
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<Self::Peer>, Self::Error>> + Send + 'a {
+        async move {
+            Ok(self
+                .candidates(key)
+                .await?
+                .into_iter()
+                .take(limit)
+                .collect())
+        }
+    }
+
+    /// Discover exact-object holder hints among a bounded approved peer set.
+    ///
+    /// Implementations must stop after `max_lookups`, return at most
+    /// `max_candidates` identities, and reject a response before materializing
+    /// more than `max_reply_bytes`. These hints are untrusted ordering input;
+    /// the engine intersects every returned identity with `approved_peers`.
+    /// The default keeps existing peer backends on their approved fallback.
+    #[cfg(feature = "coordination")]
+    fn discover_holders<'a>(
+        &'a self,
+        request: HolderDiscoveryRequest<'a, Self::Peer>,
+    ) -> impl Future<Output = Result<Vec<Self::Peer>, Self::Error>> + Send + 'a {
+        async move {
+            let _ = request;
+            Ok(Vec::new())
+        }
+    }
+
     /// Read a value from one peer.
     fn get(
         &self,
@@ -282,6 +325,68 @@ pub trait PeerBackend: Send + Sync + 'static {
             self.advertise(peer, key, hit.expires_at).await?;
             Ok(AdvertisementRegistration::BackendCallback)
         }
+    }
+}
+
+/// Bounded exact-object holder discovery inputs.
+#[cfg(feature = "coordination")]
+pub struct HolderDiscoveryRequest<'a, P> {
+    /// Immutable cache key requested by the caller.
+    pub key: &'a [u8],
+    /// Exact committed content length and SHA-256 digest.
+    pub metadata: ReplicaObjectMetadata,
+    /// Peers the caller currently approves for this read.
+    pub approved_peers: &'a [P],
+    /// Maximum peer-specific holder checks the adapter may perform.
+    pub max_lookups: usize,
+    /// Maximum holder identities the adapter may return.
+    pub max_candidates: usize,
+    /// Maximum encoded reply bytes the adapter may materialize.
+    pub max_reply_bytes: usize,
+    /// Absolute deadline for holder discovery.
+    pub deadline: Instant,
+}
+
+/// Immutable metadata used to address one committed replica advertisement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReplicaObjectMetadata {
+    content_len: u64,
+    sha256: [u8; 32],
+}
+
+impl ReplicaObjectMetadata {
+    /// Construct metadata from a trusted immutable-object manifest.
+    pub const fn new(content_len: u64, sha256: [u8; 32]) -> Self {
+        Self {
+            content_len,
+            sha256,
+        }
+    }
+
+    /// Derive exact metadata from bytes already trusted by the caller.
+    #[cfg(feature = "coordination")]
+    pub fn from_value(value: &[u8]) -> Self {
+        Self {
+            content_len: u64::try_from(value.len()).unwrap_or(u64::MAX),
+            sha256: Sha256::digest(value).into(),
+        }
+    }
+
+    /// The immutable object's exact byte length.
+    pub const fn content_len(self) -> u64 {
+        self.content_len
+    }
+
+    /// The immutable object's exact SHA-256 digest.
+    pub const fn sha256(self) -> [u8; 32] {
+        self.sha256
+    }
+
+    /// Check a returned peer or origin value against this exact metadata.
+    #[cfg(feature = "coordination")]
+    pub fn matches(self, value: &[u8]) -> bool {
+        let digest: [u8; 32] = Sha256::digest(value).into();
+        u64::try_from(value.len()).ok() == Some(self.content_len) && digest == self.sha256
     }
 }
 
@@ -333,6 +438,14 @@ pub struct EngineConfig {
     pub read_timeout: Duration,
     /// Maximum time spent discovering and reading peers before using origin.
     pub peer_timeout: Duration,
+    /// Independent time budget for optional holder hint discovery.
+    pub holder_discovery_timeout: Duration,
+    /// Maximum peer-specific holder checks for one read.
+    pub max_holder_lookups: usize,
+    /// Maximum holder identities returned for one read.
+    pub max_holder_candidates: usize,
+    /// Maximum encoded holder reply size.
+    pub max_holder_reply_bytes: usize,
     /// Maximum key length admitted by the engine.
     pub max_key_bytes: usize,
     /// Maximum byte length of one peer identity.
@@ -370,6 +483,10 @@ impl Default for EngineConfig {
         Self {
             read_timeout: Duration::from_secs(2),
             peer_timeout: Duration::from_millis(250),
+            holder_discovery_timeout: Duration::from_millis(20),
+            max_holder_lookups: 32,
+            max_holder_candidates: 16,
+            max_holder_reply_bytes: 16 * 1024,
             max_key_bytes: 4096,
             max_peer_id_bytes: 512,
             replication_factor: 2,
@@ -705,6 +822,13 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend> Engine<M, D, O, P, NoCoordina
             || config.max_peer_id_bytes > MAX_PEER_ID_BYTES
             || config.read_timeout.is_zero()
             || config.peer_timeout.is_zero()
+            || config.holder_discovery_timeout.is_zero()
+            || config.max_holder_lookups == 0
+            || config.max_holder_lookups > MAX_HOLDER_LOOKUPS
+            || config.max_holder_candidates == 0
+            || config.max_holder_candidates > MAX_HOLDER_CANDIDATES
+            || config.max_holder_reply_bytes == 0
+            || config.max_holder_reply_bytes > MAX_HOLDER_REPLY_BYTES
             || config.lease_ttl.is_zero()
             || config.renew_every.is_zero()
             || config.renew_every >= config.lease_ttl
@@ -876,7 +1000,13 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
         key: &[u8],
         deadline: Instant,
     ) -> Result<Vec<P::Peer>, EngineError> {
-        let candidates = match time::timeout_at(deadline, self.peers.candidates(key)).await {
+        let candidates = match time::timeout_at(
+            deadline,
+            self.peers
+                .candidates_bounded(key, self.config.scheduler.max_candidates),
+        )
+        .await
+        {
             Ok(Ok(candidates)) => candidates,
             Ok(Err(_)) => return Ok(Vec::new()),
             Err(_) => {
@@ -896,10 +1026,78 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
         ))
     }
 
+    #[cfg(feature = "coordination")]
+    async fn read_candidates(
+        &self,
+        key: &[u8],
+        metadata: ReplicaObjectMetadata,
+        approved: &[P::Peer],
+        peer_deadline: Instant,
+    ) -> (Vec<P::Peer>, Vec<P::Peer>) {
+        let discovery_deadline = Instant::now()
+            .checked_add(self.config.holder_discovery_timeout)
+            .unwrap_or(peer_deadline)
+            .min(peer_deadline);
+        if discovery_deadline <= Instant::now() {
+            return (approved.to_vec(), Vec::new());
+        }
+
+        let request = HolderDiscoveryRequest {
+            key,
+            metadata,
+            approved_peers: approved,
+            max_lookups: self.config.max_holder_lookups.min(approved.len()),
+            max_candidates: self.config.max_holder_candidates.min(approved.len()),
+            max_reply_bytes: self.config.max_holder_reply_bytes,
+            deadline: discovery_deadline,
+        };
+        let Ok(Ok(observations)) =
+            time::timeout_at(discovery_deadline, self.peers.discover_holders(request)).await
+        else {
+            return (approved.to_vec(), Vec::new());
+        };
+
+        let mut holders = Vec::with_capacity(self.config.max_holder_candidates.min(approved.len()));
+        let mut reply_bytes = 0usize;
+        for peer in observations
+            .into_iter()
+            .take(self.config.max_holder_lookups)
+        {
+            let peer_id = peer.as_ref();
+            if peer_id.len() > self.config.max_peer_id_bytes
+                || !approved
+                    .iter()
+                    .any(|candidate| candidate.as_ref() == peer_id)
+                || holders
+                    .iter()
+                    .any(|candidate: &P::Peer| candidate.as_ref() == peer_id)
+            {
+                continue;
+            }
+            if holders.len() >= self.config.max_holder_candidates {
+                break;
+            }
+            let encoded_peer_bytes = peer_id.len().saturating_add(4);
+            if reply_bytes.saturating_add(encoded_peer_bytes) > self.config.max_holder_reply_bytes {
+                break;
+            }
+            reply_bytes += encoded_peer_bytes;
+            holders.push(peer);
+        }
+
+        let ordered = crate::peers::prefer_discovered_peers(
+            approved,
+            &holders,
+            self.config.scheduler.max_candidates,
+        );
+        (ordered, holders)
+    }
+
     async fn peer_read<V: FnMut(&[u8]) -> bool>(
         &self,
         key: &[u8],
         deadline: Instant,
+        metadata: Option<&ReplicaObjectMetadata>,
         verify: &mut V,
     ) -> Result<(Option<Hit>, Vec<P::Peer>), EngineError> {
         let peer_deadline = Instant::now()
@@ -915,20 +1113,45 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
             return Ok((None, peers));
         }
         let replication_peers = peers.clone();
+        #[cfg(feature = "coordination")]
+        let (peers, preferred) = match metadata {
+            Some(metadata) => {
+                self.read_candidates(key, *metadata, &peers, peer_deadline)
+                    .await
+            }
+            None => (peers, Vec::new()),
+        };
+        #[cfg(not(feature = "coordination"))]
+        let (peers, preferred) = {
+            let _ = metadata;
+            (peers, Vec::new())
+        };
         let backend = Arc::clone(&self.peers);
         let key_bytes = Bytes::copy_from_slice(key);
-        let result = self.scheduler.read(
-            peers,
-            peer_deadline,
-            move |peer| {
-                let backend = Arc::clone(&backend);
-                let key = key_bytes.clone();
-                async move { backend.get(peer, key).await }
-            },
-            |hit: &Hit| hit.expires_at > Instant::now() && verify(&hit.value),
-            |_peer, _error| {},
-        );
-        let hit = match result.await {
+        let fetch = move |peer| {
+            let backend = Arc::clone(&backend);
+            let key = key_bytes.clone();
+            async move { backend.get(peer, key).await }
+        };
+        let verify_hit = |hit: &Hit| hit.expires_at > Instant::now() && verify(&hit.value);
+        let on_error = |_peer, _error| {};
+        let result = if metadata.is_some() {
+            self.scheduler
+                .read_prioritized(
+                    peers,
+                    &preferred,
+                    peer_deadline,
+                    fetch,
+                    verify_hit,
+                    on_error,
+                )
+                .await
+        } else {
+            self.scheduler
+                .read(peers, peer_deadline, fetch, verify_hit, on_error)
+                .await
+        };
+        let hit = match result {
             Ok(hit) => hit,
             Err(_) if Instant::now() < deadline => return Ok((None, replication_peers)),
             Err(_) => return Err(timeout(EngineStage::PeerRead, FailureCertainty::NotApplied)),
@@ -940,12 +1163,13 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
         &self,
         key: &[u8],
         deadline: Instant,
+        metadata: Option<&ReplicaObjectMetadata>,
         verify: &mut V,
     ) -> Result<Option<Hit>, EngineError> {
         if let Some(hit) = self.cached(key, deadline, verify).await? {
             return Ok(Some(hit));
         }
-        let (hit, _) = self.peer_read(key, deadline, verify).await?;
+        let (hit, _) = self.peer_read(key, deadline, metadata, verify).await?;
         if let Some(hit) = hit {
             let _ = self.promote(key, &hit, deadline).await;
             return Ok(Some(hit));
@@ -1072,6 +1296,32 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
     pub async fn get_verified<V: FnMut(&[u8]) -> bool>(
         &self,
         key: &[u8],
+        verify: V,
+    ) -> Result<Option<Hit>, EngineError> {
+        self.get_verified_inner(key, None, verify).await
+    }
+
+    /// Look up a key using exact immutable metadata for holder discovery and
+    /// content verification. Holder hints only reorder currently approved
+    /// peers; misses and unavailable hints continue through the approved peers
+    /// and then the origin.
+    #[cfg(feature = "coordination")]
+    pub async fn get_verified_with_metadata<V: FnMut(&[u8]) -> bool>(
+        &self,
+        key: &[u8],
+        metadata: ReplicaObjectMetadata,
+        mut verify: V,
+    ) -> Result<Option<Hit>, EngineError> {
+        self.get_verified_inner(key, Some(metadata), move |value| {
+            metadata.matches(value) && verify(value)
+        })
+        .await
+    }
+
+    async fn get_verified_inner<V: FnMut(&[u8]) -> bool>(
+        &self,
+        key: &[u8],
+        metadata: Option<ReplicaObjectMetadata>,
         mut verify: V,
     ) -> Result<Option<Hit>, EngineError> {
         self.key_check(key)?;
@@ -1080,7 +1330,9 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
             return Ok(Some(hit));
         }
 
-        let (peer_hit, replication_peers) = self.peer_read(key, deadline, &mut verify).await?;
+        let (peer_hit, replication_peers) = self
+            .peer_read(key, deadline, metadata.as_ref(), &mut verify)
+            .await?;
         if let Some(hit) = peer_hit {
             let _ = self.promote(key, &hit, deadline).await;
             return Ok(Some(hit));
@@ -1127,7 +1379,10 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
                     }
                 }
                 Acquire::Follower => {
-                    if let Some(hit) = self.recheck(key, deadline, &mut verify).await? {
+                    if let Some(hit) = self
+                        .recheck(key, deadline, metadata.as_ref(), &mut verify)
+                        .await?
+                    {
                         return Ok(Some(hit));
                     }
                     let published = time::timeout_at(deadline, coordinator.wait(key, deadline))

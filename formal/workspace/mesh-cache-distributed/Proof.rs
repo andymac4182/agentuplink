@@ -23,6 +23,34 @@ pub fn preferred_pair<'a, P: Ord + ?Sized, S: Ord>(
 }
 // END SOURCE: preferred_pair
 
+// BEGIN SOURCE: prefer_discovered_peers
+pub fn prefer_discovered_peers<P: Clone + Eq>(
+    approved: &[P],
+    observations: &[P],
+    limit: usize,
+) -> Vec<P> {
+    let approved_len = approved.len().min(limit);
+    let approved = &approved[..approved_len];
+    let mut ordered = Vec::with_capacity(approved_len);
+
+    for observed in observations.iter().take(limit) {
+        if let Some(peer) = approved.iter().find(|peer| *peer == observed)
+            && !ordered.contains(peer)
+        {
+            ordered.push(peer.clone());
+        }
+    }
+
+    for peer in approved {
+        if !ordered.contains(peer) {
+            ordered.push(peer.clone());
+        }
+    }
+
+    ordered
+}
+// END SOURCE: prefer_discovered_peers
+
 #[kani::proof]
 #[kani::unwind(8)]
 fn preferred_pair_returns_distinct_lowest_ranked_peers() {
@@ -65,4 +93,42 @@ fn preferred_pair_returns_distinct_lowest_ranked_peers() {
     kani::cover!(scores[first as usize] == scores[second as usize]);
     kani::cover!(first != peers[0]);
     kani::cover!(scores[0] != scores[1]);
+}
+
+#[kani::proof]
+#[kani::unwind(16)]
+fn prefer_discovered_peers_only_reorders_bounded_approved_peers() {
+    let approved = [0u8, 1, 2, 3];
+    let observations = kani::any::<[u8; 6]>();
+    for peer in &observations {
+        kani::assume(*peer <= 4);
+    }
+    let limit = kani::any::<u8>();
+    kani::assume(limit <= 4);
+    let limit = limit as usize;
+    let ordered = prefer_discovered_peers(&approved, &observations, limit);
+
+    let allowed = &approved[..limit];
+    assert!(ordered.len() <= limit);
+    assert_eq!(ordered.len(), allowed.len());
+    for (index, peer) in ordered.iter().enumerate() {
+        assert!(allowed.contains(peer));
+        assert!(!ordered[..index].contains(peer));
+    }
+
+    let mut expected_holders = Vec::new();
+    for observed in observations.iter().take(limit) {
+        if allowed.contains(observed) && !expected_holders.contains(observed) {
+            expected_holders.push(*observed);
+        }
+    }
+    assert_eq!(
+        &ordered[..expected_holders.len()],
+        expected_holders.as_slice()
+    );
+
+    kani::cover!(observations.iter().any(|peer| !approved.contains(peer)));
+    kani::cover!(ordered.first().is_some_and(|peer| observations[..limit].contains(peer)));
+    kani::cover!(limit < approved.len());
+    kani::cover!(observations[0] == observations[1] && allowed.contains(&observations[0]));
 }

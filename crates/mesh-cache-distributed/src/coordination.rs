@@ -13,7 +13,7 @@ use crate::{
     engine::{
         Acquire, AdvertisementError, AdvertisementLeaseState, AdvertisementRegistration,
         CoordinatorError, FailureCertainty, FillCoordinator, LeaseStatus, PeerAdvertisementLease,
-        PublishStatus,
+        PublishStatus, ReplicaObjectMetadata,
     },
 };
 use mesh_coordination::{
@@ -169,7 +169,7 @@ impl<B: LeaseBackend + 'static> ReplicaAdvertisementCoordinator<B> {
         let namespace = namespace.into();
         // Validate the namespace once; all generated object names are fixed-
         // width ASCII digests under this namespace.
-        LeaseKey::new(&namespace, "replica-v1/probe")?;
+        LeaseKey::new(&namespace, "replica-v2/probe")?;
         Ok(Self {
             advertisements: Arc::new(HolderAdvertisements::new(backend)),
             namespace,
@@ -177,15 +177,23 @@ impl<B: LeaseBackend + 'static> ReplicaAdvertisementCoordinator<B> {
     }
 
     fn object_key(&self, key: &[u8], value: &[u8]) -> Result<LeaseKey, BackendError> {
+        self.object_key_for_metadata(key, ReplicaObjectMetadata::from_value(value))
+    }
+
+    fn object_key_for_metadata(
+        &self,
+        key: &[u8],
+        metadata: ReplicaObjectMetadata,
+    ) -> Result<LeaseKey, BackendError> {
         let mut digest = Sha256::new();
-        digest.update(b"mesh-cache-replica-v1\0");
+        digest.update(b"mesh-cache-replica-v2\0");
         digest.update((key.len() as u64).to_be_bytes());
         digest.update(key);
-        digest.update((value.len() as u64).to_be_bytes());
-        digest.update(value);
+        digest.update(metadata.content_len().to_be_bytes());
+        digest.update(metadata.sha256());
 
         let mut name = String::with_capacity(75);
-        name.push_str("replica-v1/");
+        name.push_str("replica-v2/");
         for byte in digest.finalize() {
             write!(&mut name, "{byte:02x}").expect("writing to String cannot fail");
         }
@@ -239,6 +247,17 @@ impl<B: LeaseBackend + 'static> ReplicaAdvertisementCoordinator<B> {
         holder: LeaseToken,
     ) -> Result<Option<HolderAdvertisement>, BackendError> {
         let object = self.object_key(key, value)?;
+        self.advertisements.read(&object, holder).await
+    }
+
+    /// Read one exact immutable object advertisement from a known holder.
+    pub async fn read_metadata(
+        &self,
+        key: &[u8],
+        metadata: ReplicaObjectMetadata,
+        holder: LeaseToken,
+    ) -> Result<Option<HolderAdvertisement>, BackendError> {
+        let object = self.object_key_for_metadata(key, metadata)?;
         self.advertisements.read(&object, holder).await
     }
 }

@@ -6,7 +6,8 @@ use mesh_cache_distributed::{
     coordination::{CacheCoordinator, ReplicaAdvertisementCoordinator},
     engine::{
         Acquire, AdvertisementLeaseState, AdvertisementRegistration, CoordinatorError, Engine,
-        EngineConfig, EngineError, FillCoordinator, LeaseStatus, PeerBackend, PublishStatus,
+        EngineConfig, EngineError, FillCoordinator, HolderDiscoveryRequest, LeaseStatus,
+        PeerBackend, PublishStatus, ReplicaObjectMetadata,
     },
 };
 use mesh_coordination::{
@@ -252,10 +253,130 @@ async fn replica_advertisement_renewal_is_fenced_and_capped_by_object_expiry() {
     );
 }
 
+#[tokio::test]
+async fn replica_advertisement_lookup_is_scoped_to_exact_object_metadata() {
+    let backend = Arc::new(InMemoryBackend::new(32).unwrap());
+    let advertisements =
+        ReplicaAdvertisementCoordinator::new(backend, "tenant-exact-read").unwrap();
+    let holder = LeaseToken::new();
+    let expected = Hit {
+        value: Bytes::from_static(b"immutable bytes v2"),
+        expires_at: Instant::now() + Duration::from_secs(20),
+    };
+    advertisements
+        .advertise(b"asset/v2", &expected, holder)
+        .await
+        .unwrap();
+
+    let metadata = ReplicaObjectMetadata::from_value(&expected.value);
+    assert!(
+        advertisements
+            .read_metadata(b"asset/v2", metadata, holder)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        advertisements
+            .read_metadata(b"asset/v3", metadata, holder)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        advertisements
+            .read_metadata(
+                b"asset/v2",
+                ReplicaObjectMetadata::from_value(b"mutated bytes v2"),
+                holder,
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn engine_uses_exact_holder_metadata_before_reading_a_replica() {
+    let backend = Arc::new(InMemoryBackend::new(32).unwrap());
+    let advertisements =
+        ReplicaAdvertisementCoordinator::new(backend, "tenant-engine-holder-read").unwrap();
+    let holder = LeaseToken::new();
+    let expected = hit();
+    advertisements
+        .advertise(KEY, &expected, holder)
+        .await
+        .unwrap();
+    let peers = AdvertisementPeers {
+        advertisements,
+        holder,
+        replica: Some(expected.clone()),
+        discovery_seen: Arc::new(AtomicBool::new(false)),
+        failed_puts: None,
+    };
+    let (engine, _maintenance) = Engine::new(
+        EngineConfig::default(),
+        MemoryStore::new(8, 8, 16 * 1024).unwrap(),
+        MemoryStore::new(8, 8, 16 * 1024).unwrap(),
+        MemoryStore::new(8, 8, 16 * 1024).unwrap(),
+        peers.clone(),
+    )
+    .unwrap();
+
+    let found = engine
+        .get_verified_with_metadata(KEY, ReplicaObjectMetadata::from_value(&VALUE), |value| {
+            value == VALUE
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(found.value, expected.value);
+    assert!(peers.discovery_seen.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn holder_adapter_caps_work_candidates_and_reply_bytes_before_returning_ids() {
+    let backend = Arc::new(InMemoryBackend::new(32).unwrap());
+    let advertisements =
+        ReplicaAdvertisementCoordinator::new(backend, "tenant-holder-reply-bounds").unwrap();
+    let holder = LeaseToken::new();
+    let expected = hit();
+    advertisements
+        .advertise(KEY, &expected, holder)
+        .await
+        .unwrap();
+    let peers = AdvertisementPeers {
+        advertisements,
+        holder,
+        replica: Some(expected.clone()),
+        discovery_seen: Arc::new(AtomicBool::new(false)),
+        failed_puts: None,
+    };
+    let approved = vec![Bytes::from_static(b"peer-a"), Bytes::from_static(b"peer-b")];
+    let response = peers
+        .discover_holders(HolderDiscoveryRequest {
+            key: KEY,
+            metadata: ReplicaObjectMetadata::from_value(&expected.value),
+            approved_peers: &approved,
+            max_lookups: 2,
+            max_candidates: 2,
+            max_reply_bytes: 10,
+            deadline: Instant::now() + Duration::from_secs(1),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(response, vec![Bytes::from_static(b"peer-a")]);
+}
+
+#[derive(Clone)]
 struct AdvertisementPeers<B: LeaseBackend> {
     advertisements: ReplicaAdvertisementCoordinator<B>,
     holder: LeaseToken,
     failed_puts: Option<Arc<AtomicUsize>>,
+    replica: Option<Hit>,
+    discovery_seen: Arc<AtomicBool>,
 }
 
 impl<B: LeaseBackend + 'static> PeerBackend for AdvertisementPeers<B> {
@@ -266,8 +387,44 @@ impl<B: LeaseBackend + 'static> PeerBackend for AdvertisementPeers<B> {
         Ok(vec![Bytes::from_static(b"peer-a")])
     }
 
-    async fn get(&self, _: Self::Peer, _: Bytes) -> Result<Option<Hit>, Self::Error> {
-        Ok(None)
+    async fn discover_holders(
+        &self,
+        request: HolderDiscoveryRequest<'_, Self::Peer>,
+    ) -> Result<Vec<Self::Peer>, Self::Error> {
+        let mut holders = Vec::with_capacity(request.max_candidates.min(request.max_lookups));
+        let mut reply_bytes = 0usize;
+        for peer in request.approved_peers.iter().take(request.max_lookups) {
+            let found = self
+                .advertisements
+                .read_metadata(request.key, request.metadata, self.holder)
+                .await
+                .map_err(io::Error::other)?
+                .is_some();
+            let encoded = peer.as_ref().len().saturating_add(4);
+            if found
+                && holders.len() < request.max_candidates
+                && reply_bytes.saturating_add(encoded) <= request.max_reply_bytes
+            {
+                holders.push(peer.clone());
+                reply_bytes += encoded;
+                self.discovery_seen.store(true, Ordering::Release);
+            }
+        }
+        Ok(holders)
+    }
+
+    async fn get(&self, _: Self::Peer, key: Bytes) -> Result<Option<Hit>, Self::Error> {
+        let Some(replica) = &self.replica else {
+            return Ok(None);
+        };
+        let advertised = self
+            .advertisements
+            .read(&key, &replica.value, self.holder)
+            .await
+            .map_err(io::Error::other)?;
+        Ok(advertised
+            .filter(|_| self.discovery_seen.load(Ordering::Acquire))
+            .map(|_| replica.clone()))
     }
 
     async fn put(&self, _: &Self::Peer, _: &[u8], _: Hit) -> Result<(), Self::Error> {
@@ -373,6 +530,8 @@ async fn assert_maintenance_shutdown_withdraws_exact_advertisement<B: LeaseBacke
         advertisements: advertisements.clone(),
         holder,
         failed_puts: None,
+        replica: None,
+        discovery_seen: Arc::new(AtomicBool::new(false)),
     };
     let (engine, maintenance) = Engine::new(
         EngineConfig::default(),
@@ -422,6 +581,8 @@ async fn stalled_advertisement_backend_does_not_hold_reads_or_worker_shutdown() 
         advertisements,
         holder: LeaseToken::new(),
         failed_puts: None,
+        replica: None,
+        discovery_seen: Arc::new(AtomicBool::new(false)),
     };
     let config = EngineConfig {
         operation_timeout: Duration::from_millis(5),
@@ -528,6 +689,8 @@ async fn assert_failed_write_does_not_advertise<B: LeaseBackend + 'static>(backe
         advertisements: advertisements.clone(),
         holder,
         failed_puts: Some(Arc::clone(&failed_puts)),
+        replica: None,
+        discovery_seen: Arc::new(AtomicBool::new(false)),
     };
     let (engine, maintenance) = Engine::new(
         EngineConfig::default(),
@@ -642,6 +805,8 @@ async fn paused_redis_advertisement_does_not_block_reads_or_worker_shutdown() {
         advertisements,
         holder: LeaseToken::new(),
         failed_puts: None,
+        replica: None,
+        discovery_seen: Arc::new(AtomicBool::new(false)),
     };
     let config = EngineConfig {
         operation_timeout: Duration::from_millis(100),

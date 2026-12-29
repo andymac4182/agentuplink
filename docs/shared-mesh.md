@@ -46,7 +46,14 @@ never grant access or prove that a write succeeded.
 * Use `mesh-cache-distributed` for read-through, peer selection and bounded
   placement. Give the maintenance worker its own execution time. Cache hits
   do not have to wait for a remote refresh. The `coordination` feature adds
-  a fill adapter. Enable `redis` as well to use a shared Redis backend.
+  a fill adapter and exact immutable-object holder discovery. When the caller
+  has trusted content length and SHA-256 metadata, use
+  `get_verified_with_metadata`: holder hints only reorder the currently
+  approved read peers, under their own time, work and reply-size budgets.
+  Missing, stale or unavailable hints fall through to verified approved peers
+  and then the origin. Replica placement and replication count remain based
+  on rendezvous selection, independent of advertisements. Enable `redis` as
+  well to use a shared Redis backend.
 * For small objects the fill owner publishes verified bytes under its
   current token and generation. Followers read them with the remaining
   lifetime. A timed-out publication can have succeeded. Reconcile against

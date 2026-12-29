@@ -48,6 +48,19 @@ Reads use one EVAL round trip for the remaining expiry and a bounded range in th
 
 `read::preferred_pair` returns two borrowed, distinct IDs in score order. Keep scoring and eligibility consistent across servers. `read::get_from_peers` enforces one absolute deadline plus an attempt limit. A delayed hedge permits at most two simultaneous reads. Set the deadline before discovery, choose the hedge from observed cross-zone latency and verify the bytes before use. The error callback distinguishes rejected values and failed requests from clean misses. Losing tasks are aborted at their next yield. Do not put side effects in speculative reads.
 
+When a caller has trusted immutable content metadata, use
+`Engine::get_verified_with_metadata`. The engine gives `PeerBackend::discover_holders`
+only its currently approved peer set, the exact key plus content length and
+SHA-256, a separately configured discovery deadline clipped by the peer
+deadline, a lookup-work limit, a candidate limit and an encoded reply limit.
+Returned IDs are intersected with the approved set
+before they can affect read order. A stale or unavailable hint falls through
+to the same approved peers and origin, and every returned value is checked
+against both the metadata and the caller's verifier. Existing custom peer
+backends keep working through the default empty discovery method. `get` and
+`get_verified` retain their existing fallback path when the caller has no
+immutable metadata.
+
 `maintenance::run` consumes bounded queues owned by the application. It drains ready hints in FIFO batches without waiting to fill a batch. Placement concurrency is capped. A separate heartbeat can proceed while placements or advertisements wait. Place a byte reservation in the work item to bound memory until the transfer ends. A handler should advertise a replica only after its own write succeeds.
 
 ## Read-through engine
@@ -64,8 +77,11 @@ The peer scheduler rotates eligible readers, backs off failed peers and
 uses observed latencies to decide when to hedge. It may read beyond the
 preferred replicas. Writes target at most the configured replication factor
 in stable rendezvous order. Discovery must return a bounded list of
-authorized peers with stable IDs. A separate peer deadline leaves time for
-the origin.
+authorized peers with stable IDs. `holder_discovery_timeout`,
+`max_holder_lookups`, `max_holder_candidates`, and
+`max_holder_reply_bytes` bound the optional hint path with its own configured
+limits; the discovery timeout is clipped by the active peer deadline. A
+separate peer deadline leaves time for the origin.
 
 Start the returned maintenance worker on the Tokio runtime. It writes a
 replica before advertising it and refreshes the hint until expiry. Queue
@@ -82,12 +98,13 @@ key-aware verifier.
 `coordination::ReplicaAdvertisementCoordinator` adapts
 `mesh_coordination::HolderAdvertisements` for this path. Give it one namespace
 per trust boundary, a stable holder token per peer, and an immutable,
-versioned cache key. It hashes the key and committed bytes into the object
-identity, caps each lease renewal at the committed hit's original expiry, and
-retains the exact fencing token and generation. A duplicate current
-advertisement is left to its existing lease owner; a stale renewal or
-withdrawal cannot change its replacement. Lost holder processes recover by
-advertisement expiry.
+versioned cache key. It binds the key, content length and content digest into
+the object identity, so `read_metadata` checks the exact immutable object
+without needing the bytes in the directory lookup. It caps each lease renewal
+at the committed hit's original expiry and retains the exact fencing token and
+generation. A duplicate current advertisement is left to its existing lease
+owner; a stale renewal or withdrawal cannot change its replacement. Lost
+holder processes recover by advertisement expiry.
 
 ### Coordinated fills
 
