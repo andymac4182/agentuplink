@@ -487,6 +487,11 @@ impl ClientStream {
     pub async fn recv_chunk(&mut self) -> Result<Option<Bytes>, Error> {
         self.recv.recv_chunk().await
     }
+
+    /// Receive one response body chunk using the caller's absolute deadline.
+    pub async fn recv_chunk_until(&mut self, deadline: Instant) -> Result<Option<Bytes>, Error> {
+        self.recv.recv_chunk_until(deadline).await
+    }
 }
 
 /// A client request body sender. Calling [`Self::cancel`] sends one
