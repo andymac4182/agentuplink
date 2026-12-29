@@ -65,11 +65,11 @@ impl Header {
         let mut uri = Uri::builder();
 
         if let Some(path) = self.pseudo.path {
-            uri = uri.path_and_query(path.as_str().as_bytes());
+            uri = uri.path_and_query(path);
         }
 
         if let Some(scheme) = self.pseudo.scheme {
-            uri = uri.scheme(scheme.as_str().as_bytes());
+            uri = uri.scheme(scheme);
         }
 
         //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
@@ -85,14 +85,14 @@ impl Header {
         //# :authority pseudo-header or Host header fields.
         match (self.pseudo.authority, single_host(&self.fields)?) {
             (None, None) => return Err(HeaderError::MissingAuthority),
-            (Some(a), None) => uri = uri.authority(a.as_str().as_bytes()),
+            (Some(a), None) => uri = uri.authority(a),
             (None, Some(h)) => uri = uri.authority(h.as_bytes()),
             //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
             //# If both fields are present, they MUST contain the same value.
             (Some(a), Some(h)) if a.as_str() != h => {
                 return Err(HeaderError::ContradictedAuthority)
             }
-            (Some(_), Some(h)) => uri = uri.authority(h.as_bytes()),
+            (Some(a), Some(_)) => uri = uri.authority(a),
         }
 
         Ok((
@@ -234,7 +234,10 @@ impl Iterator for HeaderIter {
 impl TryFrom<Vec<HeaderField>> for Header {
     type Error = HeaderError;
     fn try_from(headers: Vec<HeaderField>) -> Result<Self, Self::Error> {
-        let mut fields = HeaderMap::try_with_capacity(headers.len())
+        // A status-only response needs no regular header storage. A single
+        // regular field can still allocate through try_append below.
+        let capacity = if headers.len() == 1 { 0 } else { headers.len() };
+        let mut fields = HeaderMap::try_with_capacity(capacity)
             .map_err(|_| HeaderError::HeaderMapCapacityExceeded)?;
         let mut pseudo = Pseudo::default();
         let mut regular_field_seen = false;
@@ -576,6 +579,14 @@ impl fmt::Display for HeaderError {
 mod tests {
     use super::*;
     use assert_matches::assert_matches;
+
+    #[test]
+    fn status_only_response_keeps_the_header_map_empty() {
+        let headers = Header::try_from(vec![(b":status", b"200").into()]).unwrap();
+        let (status, fields) = headers.into_response_parts().unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fields.capacity(), 0);
+    }
 
     #[test]
     fn rejects_too_many_header_fields() {

@@ -2,7 +2,10 @@
 
 use std::{
     borrow::Cow,
-    sync::{atomic::AtomicBool, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize},
+        Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -17,6 +20,8 @@ pub struct SharedState {
     pub(crate) settings: OnceLock<Settings>,
     /// The connection error
     connection_error: OnceLock<ErrorOrigin>,
+    /// Count client senders separately from streams and the driver.
+    pub(crate) sender_count: AtomicUsize,
     /// The connection is closing
     closing: AtomicBool,
     /// Waker for the connection
@@ -29,6 +34,7 @@ impl Default for SharedState {
         Self {
             settings: OnceLock::new(),
             connection_error: OnceLock::new(),
+            sender_count: AtomicUsize::new(1),
             closing: AtomicBool::new(false),
             waker: AtomicWaker::new(),
             ignored_frames: Mutex::new(None),

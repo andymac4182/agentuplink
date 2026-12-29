@@ -5,17 +5,73 @@ use bytes::{Buf, Bytes};
 
 #[derive(Debug)]
 pub(crate) struct BufList<T> {
-    bufs: VecDeque<T>,
+    bufs: Chunks<T>,
     /// Cached sum of the inner buffers' remaining bytes. This relies on the
     /// `Buf` guarantee that `remaining()` stays stable between calls that
     /// advance the buffer.
     remaining: usize,
 }
 
+// Most request streams consume one contiguous chunk before the next read.
+// Keep it inline. Once a frame spans chunks, reuse its queue for later reads.
+#[derive(Debug)]
+enum Chunks<T> {
+    Inline(Option<T>),
+    Queue(VecDeque<T>),
+}
+
+impl<T> Chunks<T> {
+    fn push_back(&mut self, buf: T) {
+        match self {
+            Self::Inline(slot) => {
+                if let Some(first) = slot.take() {
+                    let mut queue = VecDeque::new();
+                    queue.push_back(first);
+                    queue.push_back(buf);
+                    *self = Self::Queue(queue);
+                } else {
+                    *slot = Some(buf);
+                }
+            }
+            Self::Queue(queue) => queue.push_back(buf),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&T> {
+        match self {
+            Self::Inline(slot) if index == 0 => slot.as_ref(),
+            Self::Inline(_) => None,
+            Self::Queue(queue) => queue.get(index),
+        }
+    }
+
+    fn front_mut(&mut self) -> Option<&mut T> {
+        match self {
+            Self::Inline(slot) => slot.as_mut(),
+            Self::Queue(queue) => queue.front_mut(),
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<T> {
+        match self {
+            Self::Inline(slot) => slot.take(),
+            Self::Queue(queue) => queue.pop_front(),
+        }
+    }
+
+    fn slices(&self) -> (&[T], &[T]) {
+        match self {
+            Self::Inline(Some(first)) => (std::slice::from_ref(first), &[]),
+            Self::Inline(None) => (&[], &[]),
+            Self::Queue(queue) => queue.as_slices(),
+        }
+    }
+}
+
 impl<T: Buf> BufList<T> {
     pub(crate) fn new() -> BufList<T> {
         BufList {
-            bufs: VecDeque::new(),
+            bufs: Chunks::Inline(None),
             remaining: 0,
         }
     }
@@ -79,14 +135,14 @@ impl<T: Buf> Buf for BufList<T> {
 
     #[inline]
     fn chunk(&self) -> &[u8] {
-        self.bufs.front().map(Buf::chunk).unwrap_or_default()
+        self.bufs.get(0).map(Buf::chunk).unwrap_or_default()
     }
 
     #[inline]
     fn advance(&mut self, mut cnt: usize) {
         assert!(cnt <= self.remaining);
         while cnt > 0 {
-            let front = &mut self.bufs[0];
+            let front = self.bufs.front_mut().expect("remaining bytes");
             let rem = front.remaining();
             let consumed = cnt.min(rem);
             front.advance(consumed);
@@ -104,7 +160,8 @@ impl<T: Buf> Buf for BufList<T> {
             return 0;
         }
         let mut vecs = 0;
-        for buf in &self.bufs {
+        let (head, tail) = self.bufs.slices();
+        for buf in head.iter().chain(tail) {
             vecs += buf.chunks_vectored(&mut dst[vecs..]);
             if vecs == dst.len() {
                 break;
@@ -135,7 +192,11 @@ impl<'a, B: Buf> Buf for Cursor<'a, B> {
 
     #[inline]
     fn chunk(&self) -> &[u8] {
-        &self.buf.bufs[self.index].chunk()[self.pos_front..]
+        self.buf
+            .bufs
+            .get(self.index)
+            .map(|front| &front.chunk()[self.pos_front..])
+            .unwrap_or_default()
     }
 
     #[inline]
@@ -143,7 +204,7 @@ impl<'a, B: Buf> Buf for Cursor<'a, B> {
         assert!(cnt <= self.buf.remaining() - self.pos_total);
         while cnt > 0 {
             {
-                let front = &self.buf.bufs[self.index];
+                let front = self.buf.bufs.get(self.index).expect("remaining bytes");
                 let rem = front.remaining() - self.pos_front;
                 if rem > cnt {
                     self.pos_total += cnt;
@@ -169,6 +230,34 @@ impl<'a, B: Buf> Buf for Cursor<'a, B> {
 mod tests {
     use super::*;
     use bytes::Bytes;
+
+    #[test]
+    fn sequential_reads_stay_inline_and_fragmented_reads_preserve_order() {
+        let mut list = BufList::new();
+        for _ in 0..4 {
+            list.push(Bytes::from_static(b"abc"));
+            assert!(matches!(list.bufs, Chunks::Inline(Some(_))));
+            assert_eq!(list.take_chunk(1).unwrap().as_ref(), b"a");
+            assert_eq!(list.take_first_chunk().unwrap().as_ref(), b"bc");
+        }
+        list.push(Bytes::from_static(b"ab"));
+        list.advance(1);
+        list.push(Bytes::from_static(b"cd"));
+        list.push(Bytes::from_static(b"ef"));
+        assert!(matches!(list.bufs, Chunks::Queue(_)));
+        let mut slices = [IoSlice::new(&[]); 3];
+        assert_eq!(list.chunks_vectored(&mut slices), 3);
+        assert_eq!(&*slices[0], b"b");
+        assert_eq!(&*slices[1], b"cd");
+        assert_eq!(&*slices[2], b"ef");
+        let mut cursor = list.cursor();
+        assert_eq!(cursor.copy_to_bytes(5).as_ref(), b"bcdef");
+        assert!(cursor.chunk().is_empty());
+        assert_eq!(list.remaining(), 5);
+        list.advance(4);
+        assert_eq!(list.take_first_chunk().unwrap().as_ref(), b"f");
+        assert_eq!(list.remaining(), 0);
+    }
 
     #[test]
     fn remaining_tracks_chunk_mutations() {

@@ -44,3 +44,12 @@ Keep only the buffered receive halves for the two QPACK streams. Release
 the temporary stream classification vector once all three critical streams
 are present and no partial headers remain. The setup regression sends a
 split type alongside the critical streams before completing it.
+
+Receive buffers hold the first chunk inline and allocate a queue only when
+two chunks overlap. The client sender count lives in the existing shared
+state allocation. Only senders change it, so dropping the last sender still
+closes the connection even if streams or the driver retain that state.
+Run the buffer and frame tests and `client_close_only_on_last_sender_drop`.
+
+Reuse parsed URI components when reconstructing requests. A status-only
+response skips the allocation for regular headers. Run the header tests.

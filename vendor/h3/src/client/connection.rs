@@ -2,7 +2,7 @@
 
 use std::{
     marker::PhantomData,
-    sync::{atomic::AtomicUsize, Arc},
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -114,8 +114,6 @@ where
     pub(super) open: T,
     pub(super) conn_state: Arc<SharedState>,
     pub(super) max_field_section_size: u64, // maximum size for a header we receive
-    // counts instances of SendRequest to close the connection when the last is dropped.
-    pub(super) sender_count: Arc<AtomicUsize>,
     pub(super) _buf: PhantomData<fn(B)>,
     pub(super) send_grease_frame: bool,
 }
@@ -234,14 +232,14 @@ where
     B: Buf,
 {
     fn clone(&self) -> Self {
-        self.sender_count
+        self.conn_state
+            .sender_count
             .fetch_add(1, std::sync::atomic::Ordering::Release);
 
         Self {
             conn_state: self.conn_state.clone(),
             open: self.open.clone(),
             max_field_section_size: self.max_field_section_size,
-            sender_count: self.sender_count.clone(),
             _buf: PhantomData,
             send_grease_frame: self.send_grease_frame,
         }
@@ -255,6 +253,7 @@ where
 {
     fn drop(&mut self) {
         if self
+            .conn_state
             .sender_count
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
             == 1

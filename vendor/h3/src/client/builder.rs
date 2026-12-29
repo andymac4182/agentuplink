@@ -1,9 +1,6 @@
 //! HTTP/3 client builder
 
-use std::{
-    marker::PhantomData,
-    sync::{atomic::AtomicUsize, Arc},
-};
+use std::{marker::PhantomData, sync::Arc};
 
 use bytes::{Buf, Bytes};
 
@@ -146,7 +143,6 @@ impl Builder {
             open,
             conn_state,
             max_field_section_size: self.config.settings.max_field_section_size,
-            sender_count: Arc::new(AtomicUsize::new(1)),
             send_grease_frame: self.config.send_grease,
             _buf: PhantomData,
         };
