@@ -41,6 +41,67 @@ connection-tracking allowance errors. Further tests are required to establish
 where the 503s and connection losses originate. The measurements are for the
 temporary qualification environment. The live demonstration stack is smaller.
 
+### Follow-up controls
+
+A second 60-second run held all 20,000 exits per relay with 1,100 offers/s
+but returned 5,591 HTTP 503s. The generators had roughly 61,000 established
+and TIME_WAIT sockets per device endpoint against a 64,512-port source range.
+An isolated worker-only TCP port reuse change removed request failures in the
+next 1,250 offers/s run. All 243,750 calls verified including warmup and
+drain. The relays kept their full live populations, although the 60-second
+throughput gate still missed. Median completed calls per common second were
+912, 919 and 910 per relay, with many completions arriving in drain.
+
+A 60-second idle park configuration on the same release fit 20,000 parked
+exits in 386–388 MiB relay RSS on each host. Priming each exit before the
+loaded run brought every relay to roughly 1,250 verified calls/s for the
+first 40 seconds. Active data sockets then decreased from around 40,000
+to under 33,000 on relay A even though the workload continued. There were
+no failed calls and all three relays retained 20,000 sessions. The minimum
+completed rates were 558, 549 and 566 calls/s. The idle deadline for short
+requests is under investigation.
+
+## December 29, 2026 AWS steady-state qualification
+
+Agent Uplink build `8a1dcbc88d0a` ran on three `c7g.2xlarge`
+relay hosts in three Northern Virginia availability zones. A separate authority
+published membership. The relays used one `m7g.2xlarge` Redis primary with TLS
+and durable AOF. Three separate `c7g.4xlarge` workers held the synthetic exits.
+The device profile was WebSocket with opt-in lazy data sockets, a
+120-second idle park window and quiet TLS. Startup connection retries were
+recorded separately before the stable 20,000-exit baseline. The test workers allowed TCP
+TIME_WAIT reuse with timestamps and the standard one-second reuse delay.
+
+The 30-second idle interval began at 2026-12-29T11:23:17+00:00. Each relay
+reported 20,000 sessions and 20,000 device sockets in all 120 RSS samples.
+The concurrent HTTP window ran from 2026-12-29T11:25:22+00:00 through
+2026-12-29T11:26:22+00:00, with a five-second warmup and drain accounting outside it.
+An initial 25-second phase at 800 calls/s per relay opened all data carriers.
+Each host then offered 1,250 requests per second directly to the owning relay.
+The client cycled through all 20,000 exits per worker and verified HTTP status,
+the complete 256-byte reply, and the origin receipt for each 256-byte POST.
+The relay metrics used four samples per second. Independent worker records
+reported zero losses and errors throughout the window.
+
+| Relay | Zone | Minimum live exits | Lowest verified calls/s | Verified calls in window | p99 including warmup | Median idle RSS | Peak idle RSS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| relay-a | us-east-1a | 20,000 | 1,155 | 74,950 | 95.0 ms | 388.8 MiB | 388.9 MiB |
+| relay-b | us-east-1b | 20,000 | 1,181 | 74,971 | 98.0 ms | 385.8 MiB | 386.6 MiB |
+| relay-c | us-east-1c | 20,000 | 1,158 | 74,958 | 88.4 ms | 388.7 MiB | 388.7 MiB |
+
+The shared window verified 224,879 calls. Its lowest combined second
+was 3,529 calls. All 243,750 scheduled calls across warmup,
+the measured window and drain succeeded. The workload sent each HTTP
+request once. Separate tests
+verified 600 calls through peer relay forwarding and 600 through the
+load balancer. All three relays were healthy in each target group.
+
+The pinned release remains deployed on the existing demonstration stack.
+These capacity results cover the temporary three-host profile and synthetic
+WebSocket HTTP traffic. The 200 MB memory investigation, cold attach throughput, sustained recovery
+under load and standard T3 Connect feature parity have separate acceptance
+requirements.
+
 ## Check a saved trial offline
 
 Use one opt-in `relay_groups` stdout JSONL file or `-` for stdin. Pin the duration,
