@@ -49,6 +49,8 @@ const QUALIFICATION_CHECKS: u64 = 11;
 const OWNER_WAITING: usize = 2;
 const SAFE_READ_RETRIES: usize = 1;
 const SAFE_READ_BUDGET: Duration = Duration::from_millis(600);
+const REFUSED_BUDGET: Duration = Duration::from_millis(150);
+const TIMER_SLACK: Duration = Duration::from_millis(50);
 const SILENCE: Duration = Duration::from_millis(180);
 const SHARED_SILENCE: Duration = Duration::from_millis(60);
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
@@ -382,20 +384,30 @@ async fn next_command(
     }
 }
 
+#[derive(Default)]
+struct DialCounts {
+    attempts: AtomicUsize,
+    refused: AtomicUsize,
+}
+
 #[derive(Clone)]
 struct TcpDialer {
     address: SocketAddr,
-    attempts: Arc<AtomicUsize>,
+    counts: Arc<DialCounts>,
 }
 
 impl Dial for TcpDialer {
     type Stream = TcpStream;
 
     async fn dial(&self, deadline: Instant) -> Result<Self::Stream, RedisError> {
-        self.attempts.fetch_add(1, Ordering::SeqCst);
-        match tokio::time::timeout_at(deadline, TcpStream::connect(self.address)).await {
+        self.counts.attempts.fetch_add(1, Ordering::SeqCst);
+        match timeout_at(deadline, TcpStream::connect(self.address)).await {
             Ok(Ok(stream)) => Ok(stream),
-            Ok(Err(_)) => Err(RedisError::refused("loopback connect refused")),
+            Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                self.counts.refused.fetch_add(1, Ordering::SeqCst);
+                Err(RedisError::refused("loopback connect refused"))
+            }
+            Ok(Err(_)) => Err(RedisError::refused("loopback connect failed")),
             Err(_) => Err(RedisError::refused("loopback connect timed out")),
         }
     }
@@ -414,18 +426,18 @@ impl Verify for PingVerify {
     }
 }
 
-fn make_owner(address: SocketAddr, config: OwnerConfig) -> (Owner, Arc<AtomicUsize>) {
-    let attempts = Arc::new(AtomicUsize::new(0));
+fn make_owner(address: SocketAddr, config: OwnerConfig) -> (Owner, Arc<DialCounts>) {
+    let counts = Arc::new(DialCounts::default());
     let factory = Arc::new(Factory::new(
         TcpDialer {
             address,
-            attempts: Arc::clone(&attempts),
+            counts: Arc::clone(&counts),
         },
         Login::default(),
         PingVerify,
         ConnectConfig::default(),
     ));
-    (Owner::new(factory, config), attempts)
+    (Owner::new(factory, config), counts)
 }
 
 fn owner_config(waiting: usize, backoff: Duration) -> OwnerConfig {
@@ -454,6 +466,7 @@ fn owner_config(waiting: usize, backoff: Duration) -> OwnerConfig {
 struct OutageEvidence {
     refused_seen: bool,
     refused_sent_no: bool,
+    refused_deadline_expired: bool,
     refused_attempts: usize,
     refused_elapsed_ms: u64,
     offered: usize,
@@ -550,8 +563,9 @@ impl Scenario for RedisOutageScenario {
         let checks = [
             evidence.refused_seen
                 && evidence.refused_sent_no
+                && evidence.refused_deadline_expired
                 && evidence.refused_attempts == 1
-                && evidence.refused_elapsed_ms <= 150,
+                && evidence.refused_elapsed_ms <= (REFUSED_BUDGET + TIMER_SLACK).as_millis() as u64,
             evidence.joined == evidence.offered
                 && evidence.queue_refused > 0
                 && evidence.succeeded > 0,
@@ -624,11 +638,14 @@ impl Scenario for RedisOutageScenario {
             (
                 "refusal".to_owned(),
                 format!(
-                    "seen={},sent_no={},dials={},elapsed_ms={}/150",
+                    "seen={},sent_no={},caller_deadline_expired={},dials={},elapsed_ms={},budget_ms={},timer_slack_ms={}",
                     evidence.refused_seen,
                     evidence.refused_sent_no,
+                    evidence.refused_deadline_expired,
                     evidence.refused_attempts,
-                    evidence.refused_elapsed_ms
+                    evidence.refused_elapsed_ms,
+                    REFUSED_BUDGET.as_millis(),
+                    TIMER_SLACK.as_millis()
                 ),
             ),
             (
@@ -737,15 +754,20 @@ async fn run_owner_faults(deadline: Instant) -> Result<OutageEvidence, String> {
     let (refused_owner, refused_attempts) =
         make_owner(refused_address, owner_config(1, Duration::from_secs(1)));
     let refused_started = Instant::now();
-    let refused_deadline = refused_started + Duration::from_millis(150);
-    let refused = refused_owner
-        .run(Request::new("PING"), refused_deadline)
-        .await
-        .unwrap_err();
-    evidence.refused_seen = matches!(refused.kind(), Kind::Refused(_));
+    let refused_deadline = refused_started + REFUSED_BUDGET;
+    let refused = timeout_at(
+        refused_deadline + TIMER_SLACK,
+        refused_owner.run(Request::new("PING"), refused_deadline),
+    )
+    .await
+    .map_err(|_| "owner did not return after the refused dial's deadline".to_owned())?
+    .err()
+    .ok_or("request succeeded through a refused connection")?;
+    evidence.refused_seen = refused_attempts.refused.load(Ordering::SeqCst) == 1;
+    evidence.refused_deadline_expired = refused.timed_out();
     evidence.refused_sent_no = refused.sent() == Sent::No;
     evidence.refused_elapsed_ms = refused_started.elapsed().as_millis() as u64;
-    evidence.refused_attempts = refused_attempts.load(Ordering::SeqCst);
+    evidence.refused_attempts = refused_attempts.attempts.load(Ordering::SeqCst);
     let refused_shutdown =
         refused_owner.shutdown(deadline).await.is_ok() && refused_owner.is_shutdown();
 
@@ -821,7 +843,7 @@ async fn run_owner_faults(deadline: Instant) -> Result<OutageEvidence, String> {
     evidence.reads_within_deadline = all_within_deadline && Instant::now() <= read_deadline;
     evidence.safe_read_attempts = state.counts.outage_reads.load(Ordering::SeqCst);
     evidence.safe_read_attempt_limit = (READERS - queue_refused) * (SAFE_READ_RETRIES + 1);
-    evidence.transport_dials = dial_attempts.load(Ordering::SeqCst);
+    evidence.transport_dials = dial_attempts.attempts.load(Ordering::SeqCst);
     evidence.transport_dial_limit = 3;
     evidence.safe_read_elapsed_ms = read_started.elapsed().as_millis() as u64;
     evidence.server_connections = state.counts.accepted.load(Ordering::SeqCst);
