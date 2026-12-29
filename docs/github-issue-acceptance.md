@@ -110,6 +110,12 @@ The repository task tracker records local follow-ups and proof coverage.
   optional real-socket case passed locally. The deliberate failure, timeout
   and unavailable-fixture controls recorded their expected verdict and cleanup.
 
+- [#353](https://github.com/andymac4182/agentuplink/issues/353#issuecomment-8186354591)
+  passed both Rust 1.95 qualification cases at `53e027e4`. Each backend
+  verified 100 cold reads with one origin fill, 99 followers and zero
+  remaining owners. The warm, uncoordinated and identity controls passed.
+  The tested package sources and lockfile match published `6ca90039`.
+
 ## Work in progress
 
 - [#3](https://github.com/andymac4182/agentuplink/issues/3) passed the five
@@ -131,8 +137,11 @@ The repository task tracker records local follow-ups and proof coverage.
   diagnostic run. The real TLS adapter demo now verifies Bash copy, Mastra
   advisory read-edit-read and stale refusal, and FilesV4 uploads visible
   through Files SDK and delete. Its host-tampering control failed the byte
-  checks as expected. Native Bash rename still needs a descriptor that
-  advertises it when the export enables it.
+  checks as expected. At `a5891b0b` the explicit catalog opt-in and
+  the local export setting enabled native Bash rename in the real TLS demo.
+  The host and the consumer agreed on the renamed bytes and the absence of
+  the old name. The tampering control failed the copy and rename byte checks.
+  The earlier intermittent real-path failure remains open.
 
 - [#8](https://github.com/andymac4182/agentuplink/issues/8) passed the
   local ACP real-path and three-relay rotation scenarios at `28e191d9`.
