@@ -499,9 +499,9 @@ authenticated H2 and H3 loopback adapters with
 `mesh_cache_distributed::stream::verify_to_stage`,
 `mesh_cache_distributed::read::get_from_peers`, and `mesh_http::BodyBudget`.
 Each carrier runs three fixed repetitions. The case observes a second open
-pending against a one-stream connection, transfers half of a declared upload
+waiting for the shared `LinkUsage` stream permit, transfers half of a declared upload
 and download into private on-disk stages, resets both streams after an actual
-4 KiB stage write, and checks the typed remote reset. A same-connection
+4 KiB stage write has been flushed, and checks the typed remote reset. A same-connection
 sibling request queues while the download is active and must finish after its
 reset. The retained final response buffer keeps its byte charge until the last
 clone is dropped. A two-peer cache race leaves the slow peer's private stage
@@ -521,9 +521,11 @@ HTTP/2 stream window is 16 KiB and the HTTP/3 stream window is 32 KiB; the
 completed bytes must reach within one chunk of that window before the send
 blocks. The H2 sender buffer and both carriers' transport connection windows
 stay above their per-stream limits; the H3 connection body budget is 64 KiB.
-The client then drains and drops received chunks, the pending write must
-resume, and the complete response must match. The schedule records the
-blocked send, the start of draining, and the resumed send.
+The first case cancels the pending send without reading response DATA and
+requires a typed reset with every measured resource back at baseline. A
+second call on the same connection repeats the saturation, drains and drops
+received chunks, and verifies that the pending write resumes and the
+complete response matches.
 
 `mesh_test_support::cancellation::{ResourceLedger, CancellationEvidence}`
 keeps the event trace and bounded named snapshots together. The record reports
@@ -533,24 +535,27 @@ barriers reuse #347's replayable ordered schedule. Socket, transport and hedge
 deadlines remain real bounded Tokio deadlines because these adapter APIs do
 not accept the support crate's simulated clock.
 
-Run both carriers with the pinned Rust toolchain:
+Run both carriers with Rust 1.95.0.
 
 ```sh
-cargo test --locked -p mesh-transport \
+cargo +1.95.0 test --locked -p mesh-transport \
   --features cache-cancellation-qualification \
   --test cache_cancellation_qualification -- --nocapture
 ```
 
-The test prints one compact `cancellation-evidence` map and one flow-control
-byte count per carrier repetition.
-This source is based on `0bfff278b66d32baa58415478e16095841a6365f`, which
-contains `d4e28ea88b040402d369c397ff32225f3ab7de77` and
-`d319229e58c85ae7c268b3f79257b36e1c5c6ff6`. It observes clean GET request EOF
-before sending responses, matching the later #343 H3 buffer-reclamation
-fixture correction. Source formatting, whitespace, locked manifest metadata,
-and default versus opt-in dependency graph checks passed. No Cargo build,
-test, or Clippy command ran. The opt-in test command and required workspace
-checks `cargo fmt --all -- --check`,
-`cargo clippy --workspace --all-targets --locked -- -D warnings`, and
-`cargo test --workspace --locked` remain pending with the root owner. No
-production transport API was widened for the saturation witness.
+The test prints one `cancellation-evidence` map and the completed byte count
+before blocking for each trial. On macOS arm64 at the test and proof revision
+`21b530aa`, Rust 1.95.0 passed strict all-feature all-target Clippy and 145
+tests across `mesh-transport` and `mesh-test-support`. Five additional
+runs exercised 30 carrier repetitions. HTTP/2 completed 16,384 bytes
+before blocking and HTTP/3 completed 28,672 bytes. Every cancelled send
+reported a typed reset, every drain matched the sent response, and every
+repetition ended with zero measured resources and stage files. The
+shared fixture proof suite checked four Lean theorems and three Kani
+harnesses with five reached covers. Dependency inspection confirmed that
+default `mesh-transport` excludes the two optional mesh dependencies.
+
+The saturated HTTP/2 run revealed that the `h2` DATA-capacity poll can end
+before exposing the reset reason. The shared adapter now checks for an
+already-observed cancellation when DATA capacity ends. The application
+workspace and release qualification are recorded separately.
