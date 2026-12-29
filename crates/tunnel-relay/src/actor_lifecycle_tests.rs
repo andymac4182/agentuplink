@@ -1736,6 +1736,62 @@ async fn interrupt_owner_cleanup(held_for: Duration, expected: usize) {
     );
 }
 
+/// Seven completed calls must survive cancellation of the entire drain
+/// while the eighth still owns its slot. Only that last owner needs retry.
+#[tokio::test(start_paused = true)]
+async fn aborted_supervisor_preserves_partial_owner_outcomes() {
+    for supervisor_draining in [true, false] {
+        let mut catalog = HeldCatalog::new();
+        let stalled = CancellationToken::new();
+        catalog.stall_release = Some((8, stalled.clone()));
+        let (tenant, devices, backlog, mut supervisor) = committed_owner_backlog(&catalog, 8).await;
+        let shared: tunnel_catalog::SharedCatalog = Arc::new(catalog.clone());
+        let mut drain = Box::pin(async {
+            if supervisor_draining {
+                supervisor.release().await;
+            } else {
+                let backlog = &mut supervisor.state.as_mut().expect("inherited state").backlog;
+                let deadline = backlog.release_deadline();
+                super::release_backlog_until(&shared, backlog, deadline, false).await;
+            }
+        });
+        let settled = async {
+            stalled.cancelled().await;
+            while backlog.len() > 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            () = &mut drain => panic!("last call is held"),
+            result = timeout(Duration::from_secs(1), settled) => result.expect("seven retired slots"),
+        }
+        assert_eq!(still_claimed(&catalog, tenant, &devices).await, 1);
+        drop(drain);
+        let counters = backlog.counters();
+        let before = counters.stranded_released.load(Ordering::Acquire);
+        drop(supervisor);
+        timeout(Duration::from_secs(1), async {
+            while counters.stranded_released.load(Ordering::Acquire) == before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("runtime fallback counted the eighth release");
+        assert_eq!(still_claimed(&catalog, tenant, &devices).await, 0);
+        assert_eq!(catalog.release_attempts.load(Ordering::Acquire), 9);
+        assert_eq!(counters.aborted_owners.load(Ordering::Acquire), 1);
+        let earlier = counters.shutdown_attempted.load(Ordering::Acquire);
+        let inherited = counters.stranded_released.load(Ordering::Acquire);
+        assert_eq!(
+            (earlier, inherited),
+            if supervisor_draining { (0, 8) } else { (7, 1) },
+            "all eight releases counted once"
+        );
+        assert_eq!(counters.stranded_abandoned.load(Ordering::Acquire), 0);
+        assert_eq!(counters.shutdown_abandoned.load(Ordering::Acquire), 0);
+    }
+}
+
 /// Cancel a full wave, then drain it through the supervisor. This also
 /// checks that one still-queued token is neither forgotten nor duplicated.
 #[tokio::test(start_paused = true)]
