@@ -90,7 +90,7 @@ the exclusive API. The four exact harnesses are
 `script_debug_uncertainty_keeps_mode_and_exchange_phase` (3 covers). They
 cover explicit YES/SYNC/NO persistence mappings, refusal to start EVAL before
 an acknowledged setting, the end marker's required separate final reply, one
-command at a time, explicit NO after a completed session, and terminal
+command at a time, refusal of a mode change after completion, and terminal
 uncertainty that retains YES versus SYNC.
 
 Lean's exact inventory is

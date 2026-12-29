@@ -350,8 +350,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I> ScriptDebugSession<'_, S, I> {
                 self.exclusive.script_debug =
                     transition(self.exclusive.script_debug, Event::FinalReplyRead)
                         .expect("one complete reply follows the end marker");
-                line.restore_limit();
-                self.exclusive.line = Some(line);
+                // Redis closes the socket after both forked and synchronous
+                // debugger sessions. Return the confirmed reply and retire it.
                 Ok(ScriptDebugEvent::Finished {
                     mode: self.mode,
                     terminal: ScriptDebugFrame { wire: frame },
@@ -502,7 +502,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I> Exclusive<S, I> {
     ) -> Result<(), Error> {
         if !matches!(
             self.script_debug,
-            State::Disabled | State::Enabled(_) | State::Complete(_) | State::Rejected(_)
+            State::Disabled | State::Enabled(_) | State::Rejected(_)
         ) {
             return Err(Error::unsent(
                 Kind::Refused("the Lua debugger session is already terminal"),

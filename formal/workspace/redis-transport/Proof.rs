@@ -889,10 +889,7 @@ fn script_debug_end_marker_requires_a_distinct_final_reply() {
     );
     assert_eq!(
         transition(State::Complete(mode), Event::Set(Mode::No)),
-        Some(State::Setting {
-            mode: Mode::No,
-            previous: Some(mode),
-        })
+        None
     );
     kani::cover!(mode == Mode::Yes);
     kani::cover!(mode == Mode::Sync);

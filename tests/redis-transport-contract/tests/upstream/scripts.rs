@@ -213,22 +213,31 @@ async fn lua_debug_yes_sync_and_no_use_bounded_owned_sessions() {
         assert!(matches!(terminal.messages().last(), Some(Resp::Status(b"<endsession>"))));
         assert!(matches!(reply.value(), Resp::Integer(3)));
         drop(session);
-        connection
-            .script_debug(ScriptDebugMode::No, end())
-            .await
-            .unwrap();
-        assert!(matches!(
-            connection
-                .run(
-                    Request::new("EVAL").arg("return 1 + 2").arg("0"),
-                    end(),
-                )
-                .await
-                .unwrap()
-                .value(),
-            Resp::Integer(3)
-        ));
+        assert_eq!(
+            connection.script_debug_status(),
+            transport::ScriptDebugStatus::Complete(mode)
+        );
+        assert_eq!(
+            connection.script_debug(ScriptDebugMode::No, end()).await.unwrap_err().sent(),
+            transport::Sent::No
+        );
     }
+    let factory = server.factory(transport::Login::default());
+    let mut connection = factory.connect_exclusive(end()).await.unwrap();
+    connection.script_debug(ScriptDebugMode::Yes, end()).await.unwrap();
+    connection.script_debug(ScriptDebugMode::No, end()).await.unwrap();
+    assert!(matches!(
+        connection
+            .run(
+                Request::new("EVAL").arg("return 1 + 2").arg("0"),
+                end(),
+            )
+            .await
+            .unwrap()
+            .value(),
+        Resp::Integer(3)
+    ));
+    drop(connection);
     server.close().unwrap();
 }
 

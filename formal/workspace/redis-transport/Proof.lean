@@ -629,7 +629,6 @@ inductive Event where
 def transition : State → Event → Option State
   | .disabled, .set mode => some (.setting mode none)
   | .enabled previous, .set mode => some (.setting mode (some previous))
-  | .complete previous, .set mode => some (.setting mode (some previous))
   | .rejected previous, .set mode => some (.setting mode (some previous))
   | .setting .yes _, .setAcknowledged => some (.enabled .yes)
   | .setting .sync _, .setAcknowledged => some (.enabled .sync)
@@ -676,7 +675,7 @@ theorem end_marker_requires_a_separate_final_reply :
 theorem final_reply_keeps_the_selected_mode :
     transition (.readingFinalReply .yes) .finalReplyRead = some (.complete .yes) ∧
     transition (.readingFinalReply .sync) .finalReplyRead = some (.complete .sync) ∧
-    transition (.complete .sync) (.set .no) = some (.setting .no (some .sync)) := by
+    transition (.complete .sync) (.set .no) = none := by
   exact ⟨rfl, rfl, rfl⟩
 
 theorem one_debugger_command_returns_to_output_phase :

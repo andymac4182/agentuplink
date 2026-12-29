@@ -582,12 +582,6 @@ async fn lua_debug_yes_and_sync_read_the_marker_then_the_separate_eval_reply() {
             peer.write_all(b"*2\r\n+synthetic final log\r\n+<endsession>\r\n:3\r\n")
                 .await
                 .unwrap();
-            expect(
-                &mut peer,
-                b"*3\r\n$6\r\nSCRIPT\r\n$5\r\nDEBUG\r\n$2\r\nNO\r\n",
-            )
-            .await;
-            peer.write_all(b"+OK\r\n").await.unwrap();
             let mut byte = [0; 1];
             assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
         }
@@ -681,13 +675,14 @@ async fn lua_debug_yes_and_sync_read_the_marker_then_the_separate_eval_reply() {
         );
         assert_eq!(session.status(), ScriptDebugStatus::Complete(mode));
         drop(session);
-        connection
+        let refused = connection
             .script_debug(ScriptDebugMode::No, deadline())
             .await
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(refused.sent(), Sent::No);
         assert_eq!(
             connection.script_debug_status(),
-            ScriptDebugStatus::Disabled
+            ScriptDebugStatus::Complete(mode)
         );
     }
     server.await.unwrap();

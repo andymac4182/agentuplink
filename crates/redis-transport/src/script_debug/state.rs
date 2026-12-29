@@ -127,12 +127,10 @@ pub(crate) fn transition(state: State, event: Event) -> Option<State> {
             mode,
             previous: Some(previous),
         }),
-        (State::Complete(previous) | State::Rejected(previous), Event::Set(mode)) => {
-            Some(State::Setting {
-                mode,
-                previous: Some(previous),
-            })
-        }
+        (State::Rejected(previous), Event::Set(mode)) => Some(State::Setting {
+            mode,
+            previous: Some(previous),
+        }),
         (State::Setting { mode, .. }, Event::SetAcknowledged) => match mode {
             ScriptDebugMode::Yes | ScriptDebugMode::Sync => Some(State::Enabled(mode)),
             ScriptDebugMode::No => Some(State::Disabled),
