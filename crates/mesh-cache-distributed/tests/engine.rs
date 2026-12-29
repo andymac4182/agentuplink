@@ -130,6 +130,7 @@ struct PeerState {
     slow_peer: Option<String>,
     delayed_peer: Option<(String, Duration)>,
     stall_put: bool,
+    fail_put: bool,
     gets: AtomicUsize,
     get_started: AtomicBool,
     get_cancelled: Arc<AtomicUsize>,
@@ -148,6 +149,7 @@ impl PeerState {
             slow_peer: None,
             delayed_peer: None,
             stall_put: false,
+            fail_put: false,
             gets: AtomicUsize::new(0),
             get_started: AtomicBool::new(false),
             get_cancelled: Arc::new(AtomicUsize::new(0)),
@@ -201,7 +203,11 @@ impl PeerBackend for TestPeers {
             pending::<()>().await;
         }
         guard.armed = false;
-        Ok(())
+        if self.0.fail_put {
+            Err(io::Error::other("replica write rejected"))
+        } else {
+            Ok(())
+        }
     }
 
     async fn advertise(
@@ -630,6 +636,34 @@ async fn stalled_maintenance_does_not_block_reads_and_cancellation_releases_put(
     task.abort();
     let _ = task.await;
     assert_eq!(peers.0.put_cancelled.load(Ordering::Relaxed), 1);
+    assert_eq!(peers.0.adverts.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_replica_write_never_advertises() {
+    let origin = memory();
+    origin
+        .put(b"key", b"source bytes", Duration::from_secs(5))
+        .await
+        .unwrap();
+    let mut state = PeerState::new(vec!["peer-a".to_owned()], BTreeMap::new());
+    state.fail_put = true;
+    let peers = TestPeers(Arc::new(state));
+    let (engine, maintenance) =
+        Engine::new(config(), memory(), memory(), origin, peers.clone()).unwrap();
+    let task = tokio::spawn(maintenance.run());
+
+    assert!(engine.get(b"key").await.unwrap().is_some());
+    tokio::time::timeout(Duration::from_millis(100), async {
+        while peers.0.puts.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(engine);
+    task.await.unwrap();
+    assert_eq!(peers.0.adverts.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

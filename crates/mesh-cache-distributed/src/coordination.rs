@@ -11,17 +11,22 @@
 use crate::{
     Hit,
     engine::{
-        Acquire, CoordinatorError, FailureCertainty, FillCoordinator, LeaseStatus, PublishStatus,
+        Acquire, AdvertisementError, AdvertisementLeaseState, AdvertisementRegistration,
+        CoordinatorError, FailureCertainty, FillCoordinator, LeaseStatus, PeerAdvertisementLease,
+        PublishStatus,
     },
 };
 use mesh_coordination::{
-    AcquireOutcome, BackendFuture, Lease, LeaseBackend, LeaseKey, LeaseToken, MAX_TTL, MIN_TTL,
-    MutationOutcome, OperationCertainty, PublishedOutcome,
+    AcquireOutcome, AdvertisementAcquireOutcome, BackendError, BackendErrorKind, BackendFuture,
+    BackendOperation, HolderAdvertisement, HolderAdvertisements, Lease, LeaseBackend, LeaseKey,
+    LeaseToken, MAX_TTL, MIN_TTL, MutationOutcome, OperationCertainty, PublishedOutcome,
 };
 use sha2::{Digest, Sha256};
 use std::{
     fmt::Write,
+    future::Future,
     io,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -132,6 +137,146 @@ impl<B: LeaseBackend> CacheCoordinator<B> {
             PublishedOutcome::Success(value) => Ok(Some(Hit { value, expires_at })),
             PublishedOutcome::Failure(_) => Err(rejected("previous fill failed")),
         }
+    }
+}
+
+/// Adapter from a cache replica commit to a renewable holder advertisement.
+///
+/// The namespace is the trust boundary. The coordination object is derived
+/// from both the cache key and committed bytes, so a changed version cannot
+/// renew an older version's advertisement. The caller supplies a stable holder
+/// token for the peer identity and the original object expiry from the commit.
+pub struct ReplicaAdvertisementCoordinator<B: LeaseBackend> {
+    advertisements: Arc<HolderAdvertisements<B>>,
+    namespace: String,
+}
+
+impl<B: LeaseBackend> Clone for ReplicaAdvertisementCoordinator<B> {
+    fn clone(&self) -> Self {
+        Self {
+            advertisements: Arc::clone(&self.advertisements),
+            namespace: self.namespace.clone(),
+        }
+    }
+}
+
+impl<B: LeaseBackend + 'static> ReplicaAdvertisementCoordinator<B> {
+    /// Validate the trust-boundary namespace and bind a backend.
+    pub fn new(
+        backend: Arc<B>,
+        namespace: impl Into<String>,
+    ) -> Result<Self, mesh_coordination::LeaseKeyError> {
+        let namespace = namespace.into();
+        // Validate the namespace once; all generated object names are fixed-
+        // width ASCII digests under this namespace.
+        LeaseKey::new(&namespace, "replica-v1/probe")?;
+        Ok(Self {
+            advertisements: Arc::new(HolderAdvertisements::new(backend)),
+            namespace,
+        })
+    }
+
+    fn object_key(&self, key: &[u8], value: &[u8]) -> Result<LeaseKey, BackendError> {
+        let mut digest = Sha256::new();
+        digest.update(b"mesh-cache-replica-v1\0");
+        digest.update((key.len() as u64).to_be_bytes());
+        digest.update(key);
+        digest.update((value.len() as u64).to_be_bytes());
+        digest.update(value);
+
+        let mut name = String::with_capacity(75);
+        name.push_str("replica-v1/");
+        for byte in digest.finalize() {
+            write!(&mut name, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        LeaseKey::new(&self.namespace, name).map_err(|_| {
+            BackendError::new(
+                BackendOperation::Acquire,
+                OperationCertainty::NotApplied,
+                BackendErrorKind::InvalidKey,
+            )
+        })
+    }
+
+    /// Advertise a replica after its peer write has committed.
+    ///
+    /// `ExpiryOnly` means an existing owner holds this object-holder pair, or
+    /// the object has too little lifetime remaining to advertise. The method
+    /// never adopts or renews another operation's lease.
+    pub async fn advertise(
+        &self,
+        key: &[u8],
+        hit: &Hit,
+        holder: LeaseToken,
+    ) -> Result<AdvertisementRegistration, BackendError> {
+        let ttl = hit
+            .expires_at
+            .saturating_duration_since(Instant::now())
+            .min(MAX_TTL);
+        if ttl < MIN_TTL {
+            return Ok(AdvertisementRegistration::ExpiryOnly);
+        }
+        let object = self.object_key(key, &hit.value)?;
+        match self.advertisements.advertise(&object, holder, ttl).await? {
+            AdvertisementAcquireOutcome::Created(lease) => Ok(
+                AdvertisementRegistration::ExactLease(Arc::new(ReplicaAdvertisementLease {
+                    advertisements: Arc::clone(&self.advertisements),
+                    lease,
+                    expires_at: hit.expires_at,
+                })),
+            ),
+            AdvertisementAcquireOutcome::AlreadyActive(_) => {
+                Ok(AdvertisementRegistration::ExpiryOnly)
+            }
+        }
+    }
+
+    /// Read one exact object-version and holder advertisement.
+    pub async fn read(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        holder: LeaseToken,
+    ) -> Result<Option<HolderAdvertisement>, BackendError> {
+        let object = self.object_key(key, value)?;
+        self.advertisements.read(&object, holder).await
+    }
+}
+
+struct ReplicaAdvertisementLease<B: LeaseBackend> {
+    advertisements: Arc<HolderAdvertisements<B>>,
+    lease: Lease,
+    expires_at: Instant,
+}
+
+impl<B: LeaseBackend + 'static> PeerAdvertisementLease for ReplicaAdvertisementLease<B> {
+    fn renew(
+        &self,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<AdvertisementLeaseState, AdvertisementError>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            let ttl = self
+                .expires_at
+                .saturating_duration_since(Instant::now())
+                .min(MAX_TTL);
+            if ttl < MIN_TTL {
+                return Ok(AdvertisementLeaseState::Lost);
+            }
+            Ok(match self.advertisements.renew(&self.lease, ttl).await? {
+                MutationOutcome::Applied => AdvertisementLeaseState::Current,
+                MutationOutcome::NotOwner => AdvertisementLeaseState::Lost,
+            })
+        })
+    }
+
+    fn withdraw(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AdvertisementError>> + Send + '_>> {
+        Box::pin(async move {
+            let _ = self.advertisements.withdraw(&self.lease).await?;
+            Ok(())
+        })
     }
 }
 

@@ -70,8 +70,24 @@ the origin.
 Start the returned maintenance worker on the Tokio runtime. It writes a
 replica before advertising it and refreshes the hint until expiry. Queue
 capacity, per-value bytes, placement concurrency and renewals are bounded.
-A full queue drops best-effort work. `prefetch_verified` reads at most
-`prefetch_limit` keys sequentially with a key-aware verifier.
+A full queue drops best-effort work. A successful `PeerBackend::put` is the
+commit point; failed or cancelled writes are never advertised. Legacy
+backends keep their existing `advertise` callback. Backends using fenced
+holder advertisements can override `advertise_committed` and return its exact
+renewable lease, which the worker renews and conditionally withdraws on
+shutdown. A cancelled worker may leave the hint until its bounded TTL expires.
+`prefetch_verified` reads at most `prefetch_limit` keys sequentially with a
+key-aware verifier.
+
+`coordination::ReplicaAdvertisementCoordinator` adapts
+`mesh_coordination::HolderAdvertisements` for this path. Give it one namespace
+per trust boundary, a stable holder token per peer, and an immutable,
+versioned cache key. It hashes the key and committed bytes into the object
+identity, caps each lease renewal at the committed hit's original expiry, and
+retains the exact fencing token and generation. A duplicate current
+advertisement is left to its existing lease owner; a stale renewal or
+withdrawal cannot change its replacement. Lost holder processes recover by
+advertisement expiry.
 
 ### Coordinated fills
 

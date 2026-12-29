@@ -10,9 +10,9 @@ use crate::{
     peers::{PeerScheduler, Placement, SchedulerConfig},
 };
 use bytes::Bytes;
-use std::{error::Error, fmt, future::Future, sync::Arc, time::Duration};
+use std::{error::Error, fmt, future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
     task::JoinSet,
     time::{self, Instant},
 };
@@ -250,7 +250,8 @@ pub trait PeerBackend: Send + Sync + 'static {
         key: Bytes,
     ) -> impl Future<Output = Result<Option<Hit>, Self::Error>> + Send;
 
-    /// Insert an already committed value on a peer.
+    /// Insert the immutable value on a peer and return only after the value
+    /// and its expiry have committed.
     fn put(
         &self,
         peer: &Self::Peer,
@@ -265,6 +266,64 @@ pub trait PeerBackend: Send + Sync + 'static {
         key: &[u8],
         expires_at: Instant,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Advertise the exact value after `put` succeeds.
+    ///
+    /// Backends that can retain a fenced advertisement lease should override
+    /// this method and return it. The default preserves the existing callback
+    /// behavior for backends that manage expiry themselves.
+    fn advertise_committed(
+        &self,
+        peer: &Self::Peer,
+        key: &[u8],
+        hit: &Hit,
+    ) -> impl Future<Output = Result<AdvertisementRegistration, Self::Error>> + Send {
+        async move {
+            self.advertise(peer, key, hit.expires_at).await?;
+            Ok(AdvertisementRegistration::BackendCallback)
+        }
+    }
+}
+
+/// Whether an exact replica advertisement lease still owns its record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdvertisementLeaseState {
+    /// The same token and generation still own the advertisement.
+    Current,
+    /// The advertisement expired or a replacement fenced it out.
+    Lost,
+}
+
+/// Renewal behavior for a successfully committed replica advertisement.
+#[derive(Clone)]
+pub enum AdvertisementRegistration {
+    /// Keep using the existing `PeerBackend::advertise` callback for renewal.
+    BackendCallback,
+    /// Retain this exact fenced lease for renewal and conditional withdrawal.
+    ExactLease(Arc<dyn PeerAdvertisementLease>),
+    /// An advertisement is already owned elsewhere, or the object is too
+    /// close to expiry for useful renewal. Let its current TTL expire.
+    ExpiryOnly,
+}
+
+/// Error returned by an exact advertisement lease operation.
+pub type AdvertisementError = Box<dyn Error + Send + Sync + 'static>;
+
+/// A renewable, conditionally withdrawable advertisement for one committed
+/// replica. Implementations must retain and use the exact token and generation
+/// returned by the initial advertisement.
+pub trait PeerAdvertisementLease: Send + Sync + 'static {
+    /// Renew the exact lease without extending beyond its object expiry.
+    fn renew(
+        &self,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<AdvertisementLeaseState, AdvertisementError>> + Send + '_>,
+    >;
+
+    /// Withdraw only the exact lease. A stale lease must leave a replacement
+    /// untouched.
+    fn withdraw(&self)
+    -> Pin<Box<dyn Future<Output = Result<(), AdvertisementError>> + Send + '_>>;
 }
 
 /// Limits for the engine and its bounded maintenance queue.
@@ -449,6 +508,7 @@ struct AdvertisementWork<P> {
     peer: P,
     key: Bytes,
     expires_at: Instant,
+    registration: AdvertisementRegistration,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -469,6 +529,7 @@ impl<P: PeerBackend> Maintenance<P> {
         let mut placements = JoinSet::new();
         let mut renewals = JoinSet::new();
         let renewal_slots = Arc::new(Semaphore::new(self.config.advertisement_concurrency));
+        let (stop_tx, stop_rx) = watch::channel(false);
         let (renew_tx, mut renew_rx) =
             mpsc::channel::<AdvertisementWork<P::Peer>>(self.config.advertisement_concurrency);
 
@@ -482,6 +543,7 @@ impl<P: PeerBackend> Maintenance<P> {
                         let peers = Arc::clone(&self.peers);
                         let period = self.config.advertisement_period;
                         let operation_timeout = self.config.operation_timeout;
+                        let mut stop = stop_rx.clone();
                         renewals.spawn(async move {
                             let _permit = work._permit;
                             loop {
@@ -489,17 +551,43 @@ impl<P: PeerBackend> Maintenance<P> {
                                     .checked_add(period)
                                     .unwrap_or(work.expires_at)
                                     .min(work.expires_at);
-                                time::sleep_until(next).await;
+                                let stopped = tokio::select! {
+                                    _ = time::sleep_until(next) => false,
+                                    changed = stop.changed() => changed.is_err() || *stop.borrow(),
+                                };
+                                if stopped {
+                                    break;
+                                }
                                 if Instant::now() >= work.expires_at {
-                                    return;
+                                    break;
                                 }
-                                let result = time::timeout(
-                                    operation_timeout,
-                                    peers.advertise(&work.peer, &work.key, work.expires_at),
-                                ).await;
-                                if !matches!(result, Ok(Ok(()))) {
-                                    return;
+                                let renewed = match &work.registration {
+                                    AdvertisementRegistration::ExactLease(lease) => matches!(
+                                        time::timeout(operation_timeout, lease.renew()).await,
+                                        Ok(Ok(AdvertisementLeaseState::Current))
+                                    ),
+                                    AdvertisementRegistration::BackendCallback => matches!(
+                                        time::timeout(
+                                            operation_timeout,
+                                            peers.advertise(
+                                                &work.peer,
+                                                &work.key,
+                                                work.expires_at,
+                                            ),
+                                        )
+                                        .await,
+                                        Ok(Ok(()))
+                                    ),
+                                    AdvertisementRegistration::ExpiryOnly => false,
+                                };
+                                if !renewed {
+                                    break;
                                 }
+                            }
+                            if let AdvertisementRegistration::ExactLease(lease) =
+                                work.registration
+                            {
+                                let _ = time::timeout(operation_timeout, lease.withdraw()).await;
                             }
                         });
                     }
@@ -518,36 +606,73 @@ impl<P: PeerBackend> Maintenance<P> {
                         {
                             return;
                         }
-                        let put = time::timeout(config.operation_timeout, peers.put(&peer, &key, hit)).await;
+                        let advertisement_hit = hit.clone();
+                        let put = time::timeout(
+                            config.operation_timeout,
+                            peers.put(&peer, &key, hit),
+                        )
+                        .await;
                         if !matches!(put, Ok(Ok(()))) || Instant::now() >= expires_at {
                             return;
                         }
+                        let needs_renewal =
+                            expires_at.saturating_duration_since(Instant::now())
+                                > config.advertisement_period;
+                        let permit = if needs_renewal {
+                            match slots.try_acquire_owned() {
+                                Ok(permit) => Some(permit),
+                                Err(_) => return,
+                            }
+                        } else {
+                            None
+                        };
                         let advertise = time::timeout(
                             config.operation_timeout,
-                            peers.advertise(&peer, &key, expires_at),
+                            peers.advertise_committed(&peer, &key, &advertisement_hit),
                         ).await;
-                        if !matches!(advertise, Ok(Ok(()))) {
+                        let Ok(Ok(registration)) = advertise else { return };
+                        if matches!(
+                            &registration,
+                            AdvertisementRegistration::ExpiryOnly
+                        ) {
                             return;
                         }
-                        let Ok(permit) = slots.try_acquire_owned() else { return };
-                        if expires_at.saturating_duration_since(Instant::now()) <= config.advertisement_period {
-                            drop(permit);
-                            return;
-                        }
+                        let Some(permit) = permit else { return };
                         let renewal = AdvertisementWork {
                             peer,
                             key,
                             expires_at,
+                            registration,
                             _permit: permit,
                         };
-                        let _ = renew_tx.try_send(renewal);
+                        if let Err(error) = renew_tx.try_send(renewal) {
+                            let work = error.into_inner();
+                            if let AdvertisementRegistration::ExactLease(lease) =
+                                work.registration
+                            {
+                                let _ = time::timeout(
+                                    config.operation_timeout,
+                                    lease.withdraw(),
+                                )
+                                .await;
+                            }
+                        }
                     });
                 }
             }
         }
 
         placements.shutdown().await;
-        renewals.shutdown().await;
+        stop_tx.send_replace(true);
+        while let Ok(work) = renew_rx.try_recv() {
+            if let AdvertisementRegistration::ExactLease(lease) = work.registration {
+                let operation_timeout = self.config.operation_timeout;
+                renewals.spawn(async move {
+                    let _ = time::timeout(operation_timeout, lease.withdraw()).await;
+                });
+            }
+        }
+        while renewals.join_next().await.is_some() {}
     }
 }
 

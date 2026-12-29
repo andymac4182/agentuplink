@@ -3,13 +3,16 @@
 use bytes::Bytes;
 use mesh_cache_distributed::{
     Hit, MemoryStore, Store,
-    coordination::CacheCoordinator,
+    coordination::{CacheCoordinator, ReplicaAdvertisementCoordinator},
     engine::{
-        Acquire, CoordinatorError, Engine, EngineConfig, EngineError, FillCoordinator, LeaseStatus,
-        PeerBackend, PublishStatus,
+        Acquire, AdvertisementLeaseState, AdvertisementRegistration, CoordinatorError, Engine,
+        EngineConfig, EngineError, FillCoordinator, LeaseStatus, PeerBackend, PublishStatus,
     },
 };
-use mesh_coordination::{InMemoryBackend, LeaseBackend, LeaseKey, LeaseToken};
+use mesh_coordination::{
+    AcquireOutcome, BackendError, BackendFuture, HolderAdvertisement, InMemoryBackend, Lease,
+    LeaseBackend, LeaseKey, LeaseToken, MAX_TTL, MutationOutcome, PublishedOutcome, PublishedValue,
+};
 use mesh_test_support::qualification::{
     Counts, FixtureState, Load, RunMetadata, Scenario, ScenarioContext, ScenarioDescriptor,
     ScenarioRecord, Verdict, run_scenario,
@@ -21,6 +24,7 @@ use std::{
     collections::BTreeMap,
     convert::Infallible,
     fmt::Write as _,
+    io,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -30,7 +34,7 @@ use std::{
 use tokio::{
     sync::Barrier,
     task::JoinSet,
-    time::{Instant, sleep},
+    time::{Instant, advance, sleep},
 };
 
 const KEY: &[u8] = b"object/v1\0\xff";
@@ -98,6 +102,395 @@ async fn expired_owner_cannot_publish_or_clear_newer_work() {
     };
     assert_eq!(observed.value, VALUE);
     assert!(observed.expires_at <= expiry);
+}
+
+#[tokio::test(start_paused = true)]
+async fn replica_advertisements_are_scoped_to_boundary_version_and_holder() {
+    let backend = Arc::new(InMemoryBackend::new(64).unwrap());
+    let left = ReplicaAdvertisementCoordinator::new(backend.clone(), "tenant-left").unwrap();
+    let right = ReplicaAdvertisementCoordinator::new(backend, "tenant-right").unwrap();
+    let holder = LeaseToken::new();
+    let other_holder = LeaseToken::new();
+    let expiry = Instant::now() + Duration::from_secs(5);
+    let version_one = Hit {
+        value: Bytes::from_static(b"replica v1"),
+        expires_at: expiry,
+    };
+    let version_two = Hit {
+        value: Bytes::from_static(b"replica v2"),
+        expires_at: expiry,
+    };
+
+    assert!(matches!(
+        left.advertise(b"asset/v1", &version_one, holder)
+            .await
+            .unwrap(),
+        AdvertisementRegistration::ExactLease(_)
+    ));
+    assert!(matches!(
+        left.advertise(b"asset/v1", &version_one, holder)
+            .await
+            .unwrap(),
+        AdvertisementRegistration::ExpiryOnly
+    ));
+    assert!(
+        left.read(b"asset/v1", &version_one.value, holder)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    assert!(matches!(
+        left.advertise(b"asset/v1", &version_two, holder)
+            .await
+            .unwrap(),
+        AdvertisementRegistration::ExactLease(_)
+    ));
+    assert!(
+        left.read(b"asset/v1", &version_two.value, holder)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(matches!(
+        left.advertise(b"asset/v1", &version_one, other_holder)
+            .await
+            .unwrap(),
+        AdvertisementRegistration::ExactLease(_)
+    ));
+    assert!(
+        left.read(b"asset/v1", &version_one.value, other_holder)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(matches!(
+        right
+            .advertise(b"asset/v1", &version_one, holder)
+            .await
+            .unwrap(),
+        AdvertisementRegistration::ExactLease(_)
+    ));
+    assert!(
+        right
+            .read(b"asset/v1", &version_one.value, holder)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        left.read(b"asset/v1", &version_one.value, holder)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn replica_advertisement_renewal_is_fenced_and_capped_by_object_expiry() {
+    let backend = Arc::new(InMemoryBackend::new(32).unwrap());
+    let advertisements = ReplicaAdvertisementCoordinator::new(backend, "tenant-a").unwrap();
+    let holder = LeaseToken::new();
+    let expires_at = Instant::now() + Duration::from_secs(45);
+    let hit = Hit {
+        value: Bytes::from_static(b"immutable bytes"),
+        expires_at,
+    };
+    let first = match advertisements
+        .advertise(b"object/v7", &hit, holder)
+        .await
+        .unwrap()
+    {
+        AdvertisementRegistration::ExactLease(lease) => lease,
+        _ => panic!("first advertisement should own a lease"),
+    };
+    assert!(
+        advertisements
+            .read(b"object/v7", &hit.value, holder)
+            .await
+            .unwrap()
+            .unwrap()
+            .expires_in
+            <= MAX_TTL
+    );
+
+    // The initial lease is capped at MAX_TTL. Its replacement can only use
+    // the object's original remaining lifetime, not a fresh MAX_TTL window.
+    advance(Duration::from_secs(31)).await;
+    let replacement = match advertisements
+        .advertise(b"object/v7", &hit, holder)
+        .await
+        .unwrap()
+    {
+        AdvertisementRegistration::ExactLease(lease) => lease,
+        _ => panic!("expired advertisement should be replaced"),
+    };
+    assert_eq!(first.renew().await.unwrap(), AdvertisementLeaseState::Lost);
+    first.withdraw().await.unwrap();
+    let current = advertisements
+        .read(b"object/v7", &hit.value, holder)
+        .await
+        .unwrap()
+        .expect("stale cleanup leaves the replacement intact");
+    assert!(current.expires_in <= expires_at.saturating_duration_since(Instant::now()));
+    assert_eq!(
+        replacement.renew().await.unwrap(),
+        AdvertisementLeaseState::Current
+    );
+
+    advance(Duration::from_secs(15)).await;
+    assert_eq!(
+        replacement.renew().await.unwrap(),
+        AdvertisementLeaseState::Lost
+    );
+    assert!(
+        advertisements
+            .read(b"object/v7", &hit.value, holder)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+struct AdvertisementPeers<B: LeaseBackend> {
+    advertisements: ReplicaAdvertisementCoordinator<B>,
+    holder: LeaseToken,
+}
+
+impl<B: LeaseBackend + 'static> PeerBackend for AdvertisementPeers<B> {
+    type Peer = Bytes;
+    type Error = io::Error;
+
+    async fn candidates(&self, _: &[u8]) -> Result<Vec<Self::Peer>, Self::Error> {
+        Ok(vec![Bytes::from_static(b"peer-a")])
+    }
+
+    async fn get(&self, _: Self::Peer, _: Bytes) -> Result<Option<Hit>, Self::Error> {
+        Ok(None)
+    }
+
+    async fn put(&self, _: &Self::Peer, _: &[u8], _: Hit) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    async fn advertise(&self, _: &Self::Peer, _: &[u8], _: Instant) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    async fn advertise_committed(
+        &self,
+        _: &Self::Peer,
+        key: &[u8],
+        hit: &Hit,
+    ) -> Result<AdvertisementRegistration, Self::Error> {
+        self.advertisements
+            .advertise(key, hit, self.holder)
+            .await
+            .map_err(io::Error::other)
+    }
+}
+
+struct StalledAcquireBackend {
+    inner: Arc<InMemoryBackend>,
+    acquires: Arc<AtomicUsize>,
+}
+
+impl LeaseBackend for StalledAcquireBackend {
+    fn acquire<'a>(
+        &'a self,
+        _: &'a LeaseKey,
+        _: LeaseToken,
+        _: Duration,
+    ) -> BackendFuture<'a, AcquireOutcome> {
+        self.acquires.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    }
+
+    fn renew<'a>(&'a self, lease: &'a Lease, ttl: Duration) -> BackendFuture<'a, MutationOutcome> {
+        self.inner.renew(lease, ttl)
+    }
+
+    fn publish<'a>(
+        &'a self,
+        lease: &'a Lease,
+        outcome: PublishedOutcome,
+        ttl: Duration,
+    ) -> BackendFuture<'a, MutationOutcome> {
+        self.inner.publish(lease, outcome, ttl)
+    }
+
+    fn complete<'a>(
+        &'a self,
+        lease: &'a Lease,
+        outcome: PublishedOutcome,
+        ttl: Duration,
+    ) -> BackendFuture<'a, MutationOutcome> {
+        self.inner.complete(lease, outcome, ttl)
+    }
+
+    fn holder_advertisement<'a>(
+        &'a self,
+        key: &'a LeaseKey,
+    ) -> BackendFuture<'a, Option<HolderAdvertisement>> {
+        self.inner.holder_advertisement(key)
+    }
+
+    fn read_published<'a>(
+        &'a self,
+        key: &'a LeaseKey,
+    ) -> BackendFuture<'a, Option<PublishedValue>> {
+        self.inner.read_published(key)
+    }
+
+    fn release<'a>(&'a self, lease: &'a Lease) -> BackendFuture<'a, MutationOutcome> {
+        self.inner.release(lease)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn maintenance_shutdown_conditionally_withdraws_its_exact_advertisement() {
+    let backend = Arc::new(InMemoryBackend::new(32).unwrap());
+    let advertisements =
+        ReplicaAdvertisementCoordinator::new(backend, "tenant-maintenance").unwrap();
+    let holder = LeaseToken::new();
+    let origin = MemoryStore::new(8, 8, 16 * 1024).unwrap();
+    origin.put(KEY, VALUE, TTL).await.unwrap();
+    let peers = AdvertisementPeers {
+        advertisements: advertisements.clone(),
+        holder,
+    };
+    let (engine, maintenance) = Engine::new(
+        EngineConfig::default(),
+        MemoryStore::new(8, 8, 16 * 1024).unwrap(),
+        MemoryStore::new(8, 8, 16 * 1024).unwrap(),
+        origin,
+        peers,
+    )
+    .unwrap();
+    let worker = tokio::spawn(maintenance.run());
+    assert!(engine.get_verified(KEY, |_| true).await.unwrap().is_some());
+    tokio::time::timeout(Duration::from_millis(200), async {
+        while advertisements
+            .read(KEY, VALUE, holder)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    drop(engine);
+    worker.await.unwrap();
+    assert!(
+        advertisements
+            .read(KEY, VALUE, holder)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_advertisement_backend_does_not_hold_reads_or_worker_shutdown() {
+    let acquires = Arc::new(AtomicUsize::new(0));
+    let backend = Arc::new(StalledAcquireBackend {
+        inner: Arc::new(InMemoryBackend::new(32).unwrap()),
+        acquires: Arc::clone(&acquires),
+    });
+    let advertisements = ReplicaAdvertisementCoordinator::new(backend, "tenant-stalled").unwrap();
+    let origin = MemoryStore::new(8, 8, 16 * 1024).unwrap();
+    origin.put(KEY, VALUE, TTL).await.unwrap();
+    let peers = AdvertisementPeers {
+        advertisements,
+        holder: LeaseToken::new(),
+    };
+    let mut config = EngineConfig::default();
+    config.operation_timeout = Duration::from_millis(5);
+    let (engine, maintenance) = Engine::new(
+        config,
+        MemoryStore::new(8, 8, 16 * 1024).unwrap(),
+        MemoryStore::new(8, 8, 16 * 1024).unwrap(),
+        origin,
+        peers,
+    )
+    .unwrap();
+    let worker = tokio::spawn(maintenance.run());
+    assert!(engine.get_verified(KEY, |_| true).await.unwrap().is_some());
+    tokio::time::timeout(Duration::from_millis(100), async {
+        while acquires.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the maintenance task reached the stalled backend");
+    sleep(Duration::from_millis(10)).await;
+    drop(engine);
+    tokio::time::timeout(Duration::from_millis(100), worker)
+        .await
+        .expect("stalled coordination is bounded by the operation timeout")
+        .unwrap();
+}
+
+#[cfg(feature = "redis")]
+#[tokio::test]
+#[ignore = "requires a local redis-server binary"]
+async fn redis_replica_advertisements_fence_stale_renewal_and_cleanup() {
+    use mesh_coordination::redis::RedisBackend;
+    use mesh_test_support::redis_process::RedisProcess;
+    use redis_transport::{SharedConfig, share_verified};
+
+    let redis = RedisProcess::start_ephemeral().expect("start disposable loopback Redis");
+    let stream = tokio::net::TcpStream::connect(redis.address())
+        .await
+        .expect("connect to disposable Redis");
+    let backend = Arc::new(RedisBackend::new(share_verified(
+        stream,
+        SharedConfig::default(),
+    )));
+    let advertisements =
+        ReplicaAdvertisementCoordinator::new(backend, "tenant-redis-advertisement").unwrap();
+    let holder = LeaseToken::new();
+    let first_hit = Hit {
+        value: Bytes::from_static(b"redis replica v1"),
+        expires_at: Instant::now() + Duration::from_millis(120),
+    };
+    let first = match advertisements
+        .advertise(b"object/v1", &first_hit, holder)
+        .await
+        .unwrap()
+    {
+        AdvertisementRegistration::ExactLease(lease) => lease,
+        _ => panic!("first Redis advertisement should own a lease"),
+    };
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let replacement_hit = Hit {
+        value: first_hit.value.clone(),
+        expires_at: Instant::now() + Duration::from_millis(500),
+    };
+    let replacement = match advertisements
+        .advertise(b"object/v1", &replacement_hit, holder)
+        .await
+        .unwrap()
+    {
+        AdvertisementRegistration::ExactLease(lease) => lease,
+        _ => panic!("expired Redis advertisement should be replaced"),
+    };
+    assert_eq!(first.renew().await.unwrap(), AdvertisementLeaseState::Lost);
+    first.withdraw().await.unwrap();
+    let current = advertisements
+        .read(b"object/v1", &replacement_hit.value, holder)
+        .await
+        .unwrap()
+        .expect("stale Redis cleanup leaves the replacement intact");
+    assert!(current.expires_in <= Duration::from_millis(500));
+    assert_eq!(
+        replacement.renew().await.unwrap(),
+        AdvertisementLeaseState::Current
+    );
 }
 
 #[derive(Default)]

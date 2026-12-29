@@ -168,8 +168,22 @@ async fn holder_advertisements_expire_per_holder_and_old_withdrawal_is_safe() {
         mesh_coordination::BackendErrorKind::InvalidKey
     );
     assert_eq!(
+        advertisements
+            .renew(&first, Duration::from_millis(20))
+            .await
+            .unwrap(),
+        MutationOutcome::NotOwner
+    );
+    assert_eq!(
         advertisements.withdraw(&first).await.unwrap(),
         MutationOutcome::NotOwner
+    );
+    assert_eq!(
+        advertisements
+            .renew(&replacement, Duration::from_millis(20))
+            .await
+            .unwrap(),
+        MutationOutcome::Applied
     );
     assert_eq!(
         advertisements

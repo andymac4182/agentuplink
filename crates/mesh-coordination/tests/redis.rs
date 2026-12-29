@@ -370,6 +370,72 @@ async fn long_scoped_holder_advertisements_expire_and_withdraw_conditionally() {
 
 #[tokio::test]
 #[ignore = "requires a local redis-server binary"]
+async fn stale_holder_renewal_and_withdrawal_leave_redis_replacement_intact() {
+    let redis = RedisProcess::start_ephemeral().expect("start disposable loopback Redis");
+    let backend = Arc::new(backend(redis.address()).await);
+    let advertisements = HolderAdvertisements::new(backend);
+    let object = key("stale-holder-replacement");
+    let holder = LeaseToken::new();
+
+    let stale = match advertisements
+        .advertise(&object, holder, Duration::from_millis(80))
+        .await
+        .unwrap()
+    {
+        mesh_coordination::AdvertisementAcquireOutcome::Created(lease) => lease,
+        mesh_coordination::AdvertisementAcquireOutcome::AlreadyActive(_) => {
+            panic!("first Redis holder advertisement should be created")
+        }
+    };
+    sleep(Duration::from_millis(110)).await;
+    let replacement = match advertisements
+        .advertise(&object, holder, Duration::from_millis(500))
+        .await
+        .unwrap()
+    {
+        mesh_coordination::AdvertisementAcquireOutcome::Created(lease) => lease,
+        mesh_coordination::AdvertisementAcquireOutcome::AlreadyActive(_) => {
+            panic!("expired Redis holder should be replaced")
+        }
+    };
+    assert!(replacement.generation > stale.generation);
+    assert_eq!(
+        advertisements
+            .renew(&stale, Duration::from_millis(500))
+            .await
+            .unwrap(),
+        MutationOutcome::NotOwner
+    );
+    assert_eq!(
+        advertisements.withdraw(&stale).await.unwrap(),
+        MutationOutcome::NotOwner
+    );
+    let current = advertisements
+        .read(&object, holder)
+        .await
+        .unwrap()
+        .expect("replacement remains current");
+    assert_eq!(current.generation, replacement.generation);
+    assert_eq!(
+        advertisements
+            .renew(&replacement, Duration::from_millis(500))
+            .await
+            .unwrap(),
+        MutationOutcome::Applied
+    );
+    assert!(
+        advertisements
+            .read(&object, holder)
+            .await
+            .unwrap()
+            .expect("current owner remains advertised")
+            .expires_in
+            <= Duration::from_millis(500)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a local redis-server binary"]
 async fn namespace_generation_counter_stays_durable_and_exact_above_two_to_the_53() {
     let redis = RedisProcess::start_ephemeral().expect("start disposable loopback Redis");
     let namespace = b"redis-coordination-test";
