@@ -128,7 +128,7 @@ const MEMBERSHIP_RECORD_LIFETIME: Duration = Duration::from_secs(60);
 /// allows its child 1 s after `notifications/cancelled`).
 const PROCESS_EXIT_BOUND: Duration = Duration::from_secs(15);
 /// What this gate does not exercise; recorded in the evidence and docs.
-pub const NOT_COVERED: [&str; 6] = [
+pub const NOT_COVERED: &[&str] = &[
     "elicitation/create, 2026-07-28 MRTR input requests and subscriptions/listen (M3-13)",
     "resources and prompts (M3-13)",
     "Last-Event-ID resume across the cluster: by decision the stdio export offers none, and the Streamable HTTP export forwards the header to its backend; both are pinned by tunnel-mcp-fixture tests, not by this gate (M3-10)",
