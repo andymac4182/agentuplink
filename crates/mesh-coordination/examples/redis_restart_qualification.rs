@@ -1,20 +1,20 @@
 use std::{
     collections::BTreeMap,
     fs,
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener},
     path::PathBuf,
     time::{Duration, Instant},
 };
 
 use bytes::Bytes;
 use mesh_coordination::{
-    AcquireOutcome, AdvertisementAcquireOutcome, HolderAdvertisements, LeaseBackend, LeaseKey,
-    LeaseToken, MutationOutcome, PublishedOutcome, PublishedValue, redis::RedisBackend,
+    AcquireOutcome, AdvertisementAcquireOutcome, HolderAdvertisements, Lease, LeaseBackend,
+    LeaseKey, LeaseToken, MutationOutcome, PublishedOutcome, PublishedValue, redis::RedisBackend,
 };
 use mesh_test_support::{
     qualification::{
         Counts, FixtureState, Load, RunMetadata, Scenario, ScenarioContext, ScenarioDescriptor,
-        ScenarioRecord, Verdict, run_scenario,
+        Verdict, run_scenario,
     },
     redis_process::RedisProcess,
     resp::parse_command,
