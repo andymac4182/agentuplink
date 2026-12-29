@@ -30,10 +30,8 @@ pub(crate) fn parse_soak_receipt_marker(marker: &str) -> Option<SoakReceipt> {
         (0, sequence)
     } else if let Some(sequence) = marker.strip_prefix("probe-m0-") {
         (1, sequence)
-    } else if let Some(sequence) = marker.strip_prefix("probe-m1-") {
-        (2, sequence)
     } else {
-        return None;
+        (2, marker.strip_prefix("probe-m1-")?)
     };
     if sequence_text.is_empty()
         || (sequence_text.len() > 1 && sequence_text.starts_with('0'))

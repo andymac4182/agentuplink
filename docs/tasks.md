@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-29T23:08:57+10:00
+Last updated: 2026-12-29T23:15:43+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -6407,3 +6407,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-29T23:08:57+10:00 | T3C-58 | deployed upload acceptance (row stays open) | On AWS demo `8a1dcbc8` with wide windows, a single Chrome 159 session received HTTP 204 for 50 MiB in 17.9 seconds and HTTP 413 with the limit message for 60 MiB in 2.2 seconds. Guest smoke, relay readiness and temporary tenant removal passed. The Windows and M7 jobs passed on `c418172f`; the macOS M1 job was cancelled before it obtained a runner. |
 | 2026-12-29T23:10:51+10:00 | PERF-PEER-COST-01 | test stabilization | [Replaced timing assumptions](peer-connection-cost.md#stabilizing-the-follow-up-tests) in the full-connection, cancellation and idle welcome checks. All four passed six additional runs each. No production deadline changes. |
 | 2026-12-29T23:11:17+10:00 | M6-C136, CRATE-14 | first completion | Retained recovery was held and witnessed on both sides before SIGTERM. Both recovering cases and both seven-phase matrices passed the full three-test process gate at `a5891b0b`. Closed GitHub #348 after the replay and expected-failure qualifications passed locally on Rust 1.95. |
+| 2026-12-29T23:15:43+10:00 | CRATE-13 | hosted fixture lint fix | [macOS Clippy](https://github.com/andymac4182/agentuplink/actions/runs/52526618468/job/162509443827) rejected the MCP soak receipt parser's final optional prefix branch. Replaced it with the equivalent question-mark form. Pinned strict Clippy on the exact parser and two focused tests covering valid prefixes and malformed receipt markers passed. Hosted CI remains pending. |
