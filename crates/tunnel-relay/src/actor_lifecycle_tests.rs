@@ -961,6 +961,18 @@ async fn park_committed_claims(
     catalog: &HeldCatalog,
     count: usize,
 ) -> (Uuid, Vec<Uuid>, super::CleanupWorker) {
+    let spare = super::CleanupWorker::spawn(Arc::new(catalog.inner.clone()));
+    let (tenant, devices) =
+        park_claims_with_dispatcher(handle, catalog, count, spare.dispatcher()).await;
+    (tenant, devices, spare)
+}
+
+async fn park_claims_with_dispatcher(
+    handle: &RelayHandle,
+    catalog: &HeldCatalog,
+    count: usize,
+    dispatcher: super::CleanupDispatcher,
+) -> (Uuid, Vec<Uuid>) {
     let tenant_id = Uuid::from_u128(0xC179_0001);
     let user_id = Uuid::from_u128(0xC179_0002);
     let device_ids: Vec<Uuid> = (0..count)
@@ -1000,7 +1012,6 @@ async fn park_committed_claims(
         .seed_fixture(&fixture)
         .await
         .expect("seed C179 catalog fixture");
-    let spare = super::CleanupWorker::spawn(Arc::new(catalog.inner.clone()));
     for &device_id in &device_ids {
         let claim = catalog
             .inner
@@ -1015,13 +1026,106 @@ async fn park_committed_claims(
             })
             .await
             .expect("commit a synthetic owner claim");
-        let mut guard = super::OwnerClaimCleanup::new(spare.dispatcher());
+        let mut guard = super::OwnerClaimCleanup::new(dispatcher.clone());
         guard.arm_token(claim.token);
         // Dropping a handoff whose guard is parked leaves the guard parked.
         drop(handle.deposit_claim_for_test(guard).await);
     }
     assert_eq!(handle.parked_claims_for_test(), count);
-    (tenant_id, device_ids, spare)
+    (tenant_id, device_ids)
+}
+
+/// Use the production dispatcher for both live owners and the parked
+/// registration. A retained sender would consume the live overflow's
+/// deadline before a single direct owner release could start.
+#[tokio::test(start_paused = true)]
+async fn close_all_releases_live_overflow_with_a_parked_worker_sender() {
+    const LIVE: usize = super::CLEANUP_QUEUE_CAPACITY * 2 + 5;
+    let catalog = HeldCatalog::new();
+    let handle = test_handle_with_catalog(
+        CancellationToken::new(),
+        Arc::new(catalog.clone()),
+        Duration::from_secs(30),
+    );
+    let (tenant, devices, _registrations) = register_live_sessions(&handle, &catalog, LIVE).await;
+    let dispatcher = handle
+        .mutate_for_test(|actor| actor.owner_cleanup_dispatcher().expect("live owner worker"))
+        .await;
+    let (parked_tenant, parked_devices) =
+        park_claims_with_dispatcher(&handle, &catalog, 1, dispatcher).await;
+    assert_eq!(still_claimed(&catalog, tenant, &devices).await, LIVE);
+    assert_eq!(
+        still_claimed(&catalog, parked_tenant, &parked_devices).await,
+        1
+    );
+
+    let began = tokio::time::Instant::now();
+    let result = timeout(super::CLEANUP_SHUTDOWN_TIMEOUT * 2, handle.shutdown())
+        .await
+        .expect("shutdown is bounded");
+    assert!(
+        matches!(result, Ok(()) | Err(RelayError::Shutdown)),
+        "{result:?}"
+    );
+    assert!(
+        began.elapsed() < super::CLEANUP_SHUTDOWN_TIMEOUT,
+        "the parked sender prevented worker shutdown"
+    );
+    assert_eq!(still_claimed(&catalog, tenant, &devices).await, 0);
+    assert_eq!(
+        still_claimed(&catalog, parked_tenant, &parked_devices).await,
+        0
+    );
+    assert_eq!(catalog.release_attempts.load(Ordering::Acquire), LIVE + 1);
+    assert!(handle.owner_backlog.is_empty());
+    assert!(
+        handle
+            .owner_backlog
+            .counters()
+            .shutdown_attempted
+            .load(Ordering::Acquire)
+            >= 5,
+        "direct release must drain the live overflow"
+    );
+    assert_eq!(handle.parked_claims_for_test(), 0);
+    assert!(handle.owner_release_complete());
+}
+
+/// When the queue fills on this single-thread runtime, one parked guard
+/// retains a clone of the very sender the actor must close before joining
+/// the worker. The healthy catalog must release all 65 exact tokens.
+#[tokio::test(start_paused = true)]
+async fn close_all_releases_parked_claims_on_the_actors_own_full_queue() {
+    let catalog = HeldCatalog::new();
+    let handle = test_handle_with_catalog(
+        CancellationToken::new(),
+        Arc::new(catalog.clone()),
+        Duration::from_secs(30),
+    );
+    let dispatcher = handle
+        .mutate_for_test(|actor| actor.owner_cleanup_dispatcher().expect("live owner worker"))
+        .await;
+    let count = super::CLEANUP_QUEUE_CAPACITY + 1;
+    let (tenant, devices) = park_claims_with_dispatcher(&handle, &catalog, count, dispatcher).await;
+    assert_eq!(still_claimed(&catalog, tenant, &devices).await, count);
+    let began = tokio::time::Instant::now();
+    let result = timeout(super::CLEANUP_SHUTDOWN_TIMEOUT * 2, handle.shutdown())
+        .await
+        .expect("stop is bounded");
+    assert!(
+        began.elapsed() < super::CLEANUP_SHUTDOWN_TIMEOUT,
+        "worker waited for a parked sender"
+    );
+    assert!(
+        matches!(result, Ok(()) | Err(RelayError::Shutdown)),
+        "{result:?}"
+    );
+    assert_eq!(handle.parked_claims_for_test(), 0);
+    assert_eq!(still_claimed(&catalog, tenant, &devices).await, 0);
+    assert!(
+        handle.owner_release_complete(),
+        "safe to announce departure"
+    );
 }
 
 async fn still_claimed(catalog: &HeldCatalog, tenant_id: Uuid, device_ids: &[Uuid]) -> usize {
