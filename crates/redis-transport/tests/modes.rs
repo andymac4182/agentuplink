@@ -582,7 +582,7 @@ async fn lua_debug_yes_and_sync_read_the_marker_then_the_separate_eval_reply() {
                 .unwrap();
             expect(&mut peer, b"*1\r\n$8\r\ncontinue\r\n").await;
             // The end marker is one debugger array; the integer is the distinct EVAL reply.
-            peer.write_all(b"*1\r\n+<endsession>\r\n:3\r\n")
+            peer.write_all(b"*2\r\n+synthetic final log\r\n+<endsession>\r\n:3\r\n")
                 .await
                 .unwrap();
             expect(
@@ -624,7 +624,7 @@ async fn lua_debug_yes_and_sync_read_the_marker_then_the_separate_eval_reply() {
         let mut config = ScriptDebugConfig::default();
         config.max_command_bytes = 64;
         config.max_reply_bytes = b"*1\r\n+-> 1 return 1 + 2\r\n".len()
-            + b"*1\r\n+<endsession>\r\n".len()
+            + b"*2\r\n+synthetic final log\r\n+<endsession>\r\n".len()
             + b":3\r\n".len();
         let mut session = connection
             .eval_debug(
@@ -654,12 +654,17 @@ async fn lua_debug_yes_and_sync_read_the_marker_then_the_separate_eval_reply() {
             .unwrap();
         let ScriptDebugEvent::Finished {
             mode: finished_mode,
+            terminal,
             reply,
         } = session.next(deadline()).await.unwrap()
         else {
             panic!("expected final EVAL reply");
         };
         assert_eq!(finished_mode, mode);
+        let mut messages = terminal.messages();
+        assert_eq!(messages.next(), Some(Value::Status(b"synthetic final log")));
+        assert_eq!(messages.next(), Some(Value::Status(b"<endsession>")));
+        assert_eq!(messages.next(), None);
         assert_eq!(reply.value(), Value::Integer(3));
         assert_eq!(
             mode.persistence(),

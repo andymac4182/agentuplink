@@ -203,12 +203,14 @@ async fn lua_debug_yes_sync_and_no_use_bounded_owned_sessions() {
             .unwrap();
         let ScriptDebugEvent::Finished {
             mode: finished_mode,
+            terminal,
             reply,
         } = session.next(end()).await.unwrap()
         else {
             panic!("Lua debugger did not return its final EVAL reply");
         };
         assert_eq!(finished_mode, mode);
+        assert_eq!(terminal.messages().last(), Some(Resp::Status(b"<endsession>")));
         assert_eq!(reply.value(), Resp::Integer(3));
         drop(session);
         connection

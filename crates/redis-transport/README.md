@@ -119,7 +119,7 @@ After an explicit YES or SYNC acknowledgement, `Exclusive::eval_debug` writes
 one EVAL/EVALSHA on the same verified socket and returns a pull-based session.
 Each `next` accepts one bounded RESP2 array of simple-string debugger messages.
 The exact `<endsession>` message ends that stream; Redis then sends the
-separate final EVAL/EVALSHA reply. The session reads and returns that reply
+separate final EVAL/EVALSHA reply. The session returns the terminal array and the reply
 while keeping the exclusive handle available for an explicit mode change.
 A direct Redis error before the first debugger array is returned as a rejected
 session and leaves the aligned socket available. After a completed or rejected

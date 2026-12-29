@@ -210,6 +210,8 @@ pub enum ScriptDebugEvent {
     /// `<endsession>` was followed by the separate complete EVAL/EVALSHA reply.
     Finished {
         mode: ScriptDebugMode,
+        /// The final debugger array, including any messages before the marker.
+        terminal: ScriptDebugFrame,
         reply: ScriptDebugReply,
     },
     /// Redis rejected EVAL before an interactive session could start.
@@ -352,6 +354,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I> ScriptDebugSession<'_, S, I> {
                 self.exclusive.line = Some(line);
                 Ok(ScriptDebugEvent::Finished {
                     mode: self.mode,
+                    terminal: ScriptDebugFrame { wire: frame },
                     reply: ScriptDebugReply { wire: reply },
                 })
             }

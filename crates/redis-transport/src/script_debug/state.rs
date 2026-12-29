@@ -117,7 +117,7 @@ impl State {
 /// Advance only through Redis's one-session ordering. Failure preserves the
 /// selected YES/SYNC mode and the exchange phase in the terminal state.
 #[must_use]
-pub(crate) const fn transition(state: State, event: Event) -> Option<State> {
+pub(crate) fn transition(state: State, event: Event) -> Option<State> {
     match (state, event) {
         (State::Disabled, Event::Set(mode)) => Some(State::Setting {
             mode,
@@ -161,7 +161,18 @@ pub(crate) const fn transition(state: State, event: Event) -> Option<State> {
         (active, Event::Failed) => active
             .mode()
             .and_then(|mode| active_phase(active).map(|phase| State::Uncertain { mode, phase })),
-        (active, Event::Abandoned) => active.mode().map(|mode| State::Uncertain {
+        (
+            State::Setting { mode, .. }
+            | State::Enabled(mode)
+            | State::WritingEval(mode)
+            | State::AwaitingOutput(mode)
+            | State::ReadingOutput(mode)
+            | State::AwaitingCommand(mode)
+            | State::WritingCommand(mode)
+            | State::AwaitingFinalReply(mode)
+            | State::ReadingFinalReply(mode),
+            Event::Abandoned,
+        ) => Some(State::Uncertain {
             mode,
             phase: ScriptDebugPhase::Abandoned,
         }),
