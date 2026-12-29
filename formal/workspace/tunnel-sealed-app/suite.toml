@@ -1,0 +1,8 @@
+theorems = [
+    "AppBinding.an_ambiguous_attempt_retains_the_binding",
+    "AppBinding.retention_is_permanent",
+    "AppBinding.a_definite_unsent_attempt_only_releases_its_own_opening",
+]
+
+[harnesses]
+a_binding_is_retained_after_any_possible_send = 3

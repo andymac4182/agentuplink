@@ -4,6 +4,10 @@
 //! goes in and out is what its desktop app has for the same
 //! (`apps/desktop/src/sealed/SealedMachines.ts` there).
 
+mod binding;
+
+use binding::{Attempt, Binding};
+
 use std::{
     collections::{HashMap, hash_map::Entry},
     io,
@@ -166,30 +170,6 @@ struct Opening {
 struct LinkKey {
     app_key: Arc<Zeroizing<String>>,
     binding: Binding,
-}
-
-/// Different machine addresses can use one invitation. Callers sharing an
-/// opening count once. A single uncertain or accepted attempt keeps the key.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Binding {
-    Provisional(usize),
-    Retained,
-}
-
-enum Attempt {
-    Started,
-    NotSent,
-    PossiblySent,
-}
-
-impl Binding {
-    fn after(self, attempt: Attempt) -> Self {
-        match (self, attempt) {
-            (Self::Provisional(n), Attempt::Started) => Self::Provisional(n + 1),
-            (Self::Provisional(n), Attempt::NotSent) => Self::Provisional(n - 1),
-            (Self::Retained, _) | (_, Attempt::PossiblySent) => Self::Retained,
-        }
-    }
 }
 
 /// Each clone is the same app.  All of it ends with the last one.
