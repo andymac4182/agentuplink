@@ -200,18 +200,21 @@ async fn until_ended<F: Future<Output = Result<bool, AccessError>>>(
     streams: &tokio_util::sync::CancellationToken,
     check: impl Fn() -> F,
 ) -> &'static str {
-    let mut answered = Instant::now();
+    let mut deadline = Instant::now() + WITHOUT_ANSWER;
     loop {
-        tokio::select! {
+        let next = async {
+            tokio::time::sleep(ASK_AGAIN).await;
+            check().await
+        };
+        let answer = tokio::select! {
+            biased;
             () = streams.cancelled() => return "the relay closed it",
-            () = tokio::time::sleep(ASK_AGAIN) => {}
-        }
-        match check().await {
-            Ok(true) => answered = Instant::now(),
+            () = tokio::time::sleep_until(deadline) => return "access could not be checked",
+            answer = next => answer,
+        };
+        match answer {
+            Ok(true) => deadline = Instant::now() + WITHOUT_ANSWER,
             Ok(false) => return "access ended",
-            Err(_) if answered.elapsed() > WITHOUT_ANSWER => {
-                return "access could not be checked";
-            }
             Err(_) => {}
         }
     }

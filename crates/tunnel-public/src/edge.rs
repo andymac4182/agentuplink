@@ -452,10 +452,17 @@ fn may_go_again(lost: Option<Lost>, request: &http::request::Parts) -> bool {
 /// client that ignores the end keeps nobody else out.
 async fn carry<C: AsyncRead + AsyncWrite, S: AsyncRead + AsyncWrite>(
     opening: impl Future<Output = Option<(C, S)>>,
-    _streams: CancellationToken,
+    streams: CancellationToken,
     held: Held,
 ) {
-    let ready = opening.await;
+    // Either socket can still be waiting for its upgrade when the place
+    // is taken back or the tenant closes its streams.
+    let ready = tokio::select! {
+        biased;
+        () = streams.cancelled() => return,
+        () = held.has_to_leave() => return,
+        ready = opening => ready,
+    };
     let Some((client, service)) = ready else {
         return;
     };
@@ -471,8 +478,8 @@ async fn carry<C: AsyncRead + AsyncWrite, S: AsyncRead + AsyncWrite>(
             to_client.shutdown().await
         };
         let (mut up, mut down) = (std::pin::pin!(up), std::pin::pin!(down));
-        // A client can finish sending while its answer is blocked. Keep
-        // watching for eviction until the download finishes too.
+        // A client can finish sending while its answer is blocked. A full
+        // copy buffer prevents another read from noticing tenant shutdown.
         let transfer = async {
             tokio::select! {
                 ended = &mut down => ended,
@@ -484,6 +491,7 @@ async fn carry<C: AsyncRead + AsyncWrite, S: AsyncRead + AsyncWrite>(
         };
         let ended = tokio::select! {
             biased;
+            () = streams.cancelled() => return,
             () = held.has_to_leave() => return,
             ended = transfer => ended,
         };

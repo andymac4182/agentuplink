@@ -472,11 +472,11 @@ async fn may_start() -> bool {
     HANDSHAKES.may_start(came, HANDSHAKE_PATIENCE).await
 }
 
-/// Nothing has been admitted while the listener waits for a handshake.
+/// A pending handshake has no application request to drain on shutdown.
 async fn accept_tls<S: AsyncRead + AsyncWrite + Unpin>(
     socket: S,
     tls: Arc<rustls::ServerConfig>,
-    _stop: &CancellationToken,
+    stop: &CancellationToken,
 ) -> Option<TlsStream<S>> {
     let open = async {
         if !may_start().await {
@@ -488,7 +488,11 @@ async fn accept_tls<S: AsyncRead + AsyncWrite + Unpin>(
             .ok()?
             .ok()
     };
-    open.await
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => None,
+        opened = open => opened,
+    }
 }
 
 /// A connection to the listener that is for CONNECT alone.
@@ -729,7 +733,7 @@ async fn serve_http<F: Future<Output = Response> + Send + 'static>(
         _ = connection.as_mut() => {}
         () = stop.cancelled() => {
             connection.as_mut().graceful_shutdown();
-            let _ = connection.await;
+            let _ = tokio::time::timeout(DRAIN, connection).await;
         }
     }
 }
