@@ -1,0 +1,84 @@
+# GitHub issue acceptance
+
+Open issue inventory from 2026-12-29 at `c4d5e38b`. Each GitHub issue
+owns its acceptance criteria. Record the verified revision, command or
+hosted run, and any remaining criteria on the issue before closing it.
+The repository task tracker records local follow-ups and proof coverage.
+
+## Product milestones
+
+- [#1 M1: Axum multi-user tunnel with CLI mTLS](https://github.com/andymac4182/agentuplink/issues/1)
+- [#2 M2: Ordered streams and drain-before-handover rotation](https://github.com/andymac4182/agentuplink/issues/2)
+- [#3 M3: MCP stdio and Streamable HTTP adapters](https://github.com/andymac4182/agentuplink/issues/3)
+- [#4 M4: Shared filesystem API with Files SDK, Mastra, AI SDK and just-bash](https://github.com/andymac4182/agentuplink/issues/4)
+- [#5 M5: CUA computer-use adapter](https://github.com/andymac4182/agentuplink/issues/5)
+- [#6 M6: Clustered private alpha reliability and release artifacts](https://github.com/andymac4182/agentuplink/issues/6)
+- [#7 M7: HTTP/3 mTLS relay cluster and Redis public-key distribution](https://github.com/andymac4182/agentuplink/issues/7)
+- [#8 M8: ACP over HTTP to CLI-supervised desktop agents](https://github.com/andymac4182/agentuplink/issues/8)
+- [#9 CLI operations, lifecycle supervision and diagnostics](https://github.com/andymac4182/agentuplink/issues/9)
+
+## Peer transport
+
+- [#336 Accept caller-configured TLS providers for peer connections](https://github.com/andymac4182/agentuplink/issues/336)
+- [#337 Expose an HTTP/2 peer adapter over authenticated TCP](https://github.com/andymac4182/agentuplink/issues/337)
+- [#338 Expose an HTTP/3 peer adapter over QUIC](https://github.com/andymac4182/agentuplink/issues/338)
+- [#339 Apply live certificate pin changes to pooled and in-flight peer connections](https://github.com/andymac4182/agentuplink/issues/339)
+- [#340 Enforce per-peer and global admission budgets together](https://github.com/andymac4182/agentuplink/issues/340)
+- [#341 Extract bounded silent-peer detection for HTTP/2 and HTTP/3](https://github.com/andymac4182/agentuplink/issues/341)
+- [#342 Drain and replace peer connections without losing admitted work](https://github.com/andymac4182/agentuplink/issues/342)
+- [#343 Cancel individual peer streams and reclaim their resources](https://github.com/andymac4182/agentuplink/issues/343)
+- [#344 Isolate short RPCs from bulk cache transfers under load](https://github.com/andymac4182/agentuplink/issues/344)
+- [#345 Allow transport fallback only when dispatch is known to be safe](https://github.com/andymac4182/agentuplink/issues/345)
+
+## Qualification and benchmarks
+
+- [#346 Provide a shared runner and result format for mesh qualification](https://github.com/andymac4182/agentuplink/issues/346)
+- [#347 Make concurrent fault schedules deterministic and replayable](https://github.com/andymac4182/agentuplink/issues/347)
+- [#348 Property-test coordination state transitions against a reference model](https://github.com/andymac4182/agentuplink/issues/348)
+- [#349 Measure end-to-end latency distributions under reproducible load](https://github.com/andymac4182/agentuplink/issues/349)
+- [#350 Measure verified throughput and saturation across mesh workloads](https://github.com/andymac4182/agentuplink/issues/350)
+- [#351 Extend allocation regression measurements to shared mesh workloads](https://github.com/andymac4182/agentuplink/issues/351)
+- [#352 Add reproducible CPU cost measurements for shared mesh workloads](https://github.com/andymac4182/agentuplink/issues/352)
+- [#353 Measure origin amplification during simultaneous cold reads](https://github.com/andymac4182/agentuplink/issues/353)
+- [#354 Quantify hedge latency and wasted bytes with a slow primary replica](https://github.com/andymac4182/agentuplink/issues/354)
+- [#355 Verify bounded cache and coordination behavior during a Redis outage](https://github.com/andymac4182/agentuplink/issues/355)
+- [#356 Verify lease fencing and owner recovery across a Redis restart](https://github.com/andymac4182/agentuplink/issues/356)
+- [#357 Verify recovery after an abrupt peer process crash](https://github.com/andymac4182/agentuplink/issues/357)
+- [#358 Verify peer identity isolation throughout certificate rotation](https://github.com/andymac4182/agentuplink/issues/358)
+- [#359 Exercise asymmetric network partitions and safe recovery](https://github.com/andymac4182/agentuplink/issues/359)
+- [#360 Prove cancelled transfers release resources and preserve sibling RPCs](https://github.com/andymac4182/agentuplink/issues/360)
+- [#361 Measure small-RPC p99 alongside sustained and stalled bulk transfers](https://github.com/andymac4182/agentuplink/issues/361)
+- [#362 Check wire compatibility during rolling upgrades and rollback](https://github.com/andymac4182/agentuplink/issues/362)
+- [#363 Verify corruption rejection, fallback and repair across cache tiers](https://github.com/andymac4182/agentuplink/issues/363)
+- [#364 Verify hard memory and disk limits under concurrent cache pressure](https://github.com/andymac4182/agentuplink/issues/364)
+
+## Cross-component integration
+
+- [#365 Use the managed Redis connection owner in the cache store](https://github.com/andymac4182/agentuplink/issues/365)
+- [#366 Connect Redis lease operations to managed connection recovery](https://github.com/andymac4182/agentuplink/issues/366)
+- [#367 Bind replica advertisements to the exact lease and object lifetime](https://github.com/andymac4182/agentuplink/issues/367)
+- [#368 Use bounded holder discovery without changing replica placement](https://github.com/andymac4182/agentuplink/issues/368)
+- [#369 Connect verified large-object staging to coordinated cache fills](https://github.com/andymac4182/agentuplink/issues/369)
+- [#370 Exercise the complete cache stack across independent instances](https://github.com/andymac4182/agentuplink/issues/370)
+- [#371 Run relay forwarding over the shared peer transport](https://github.com/andymac4182/agentuplink/issues/371)
+- [#372 Integrate managed Redis execution with the relay catalog lanes](https://github.com/andymac4182/agentuplink/issues/372)
+- [#373 Gate integration candidates on cross-component correctness and wire compatibility](https://github.com/andymac4182/agentuplink/issues/373)
+- [#374 Gate integrated releases on measured performance regressions](https://github.com/andymac4182/agentuplink/issues/374)
+
+## Distribution and adoption
+
+- [#375 Version the shared crates independently with SemVer](https://github.com/andymac4182/agentuplink/issues/375)
+- [#376 Continuously verify standalone Rust 1.95 consumers](https://github.com/andymac4182/agentuplink/issues/376)
+- [#377 Check public Rust APIs and features against the previous supported release](https://github.com/andymac4182/agentuplink/issues/377)
+- [#378 Ship runnable examples for the supported mesh configurations](https://github.com/andymac4182/agentuplink/issues/378)
+- [#379 Publish versioned API documentation and migration guidance](https://github.com/andymac4182/agentuplink/issues/379)
+- [#380 Generate a machine-readable manifest for each shared library release](https://github.com/andymac4182/agentuplink/issues/380)
+- [#381 Release an immutable shared library set after qualification](https://github.com/andymac4182/agentuplink/issues/381)
+- [#382 Provide and rehearse a rollback path for shared library releases](https://github.com/andymac4182/agentuplink/issues/382)
+- [#383 Automate opt-in dependency upgrade pull requests for consumers](https://github.com/andymac4182/agentuplink/issues/383)
+- [#384 Update all mount-rs dependency pins and lockfiles as one release](https://github.com/andymac4182/agentuplink/issues/384)
+- [#385 Qualify the supported Redis client for mount-rs cache discovery](https://github.com/andymac4182/agentuplink/issues/385)
+- [#386 Adopt coordinated cache fills in mount-rs behind the blob cache interface](https://github.com/andymac4182/agentuplink/issues/386)
+- [#387 Replace the mount-rs transport fork after proving shared transport parity](https://github.com/andymac4182/agentuplink/issues/387)
+- [#388 Adopt the released cache behind an independent gateway storage interface](https://github.com/andymac4182/agentuplink/issues/388)
+- [#389 Qualify shared peer transport in an HTTP/2-only gateway](https://github.com/andymac4182/agentuplink/issues/389)

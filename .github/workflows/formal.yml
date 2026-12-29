@@ -1,0 +1,35 @@
+name: Formal verification
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  workspace-proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the pinned solver pair
+        run: |
+          set -eu
+          pin=541dd60d651e31a79238f4a0b97217e0e3cbc25f
+          git fetch --no-tags https://github.com/andymac4182/agentuplink.git "$pin"
+          git show "$pin:formal/redis/install.sh" > "$RUNNER_TEMP/install-proof-tools.sh"
+          printf '%s  %s\n' bcc5ce27e3ac0ea388335430fb42169f86d33a1815f2d616dc58b815b2a44e92 \
+            "$RUNNER_TEMP/install-proof-tools.sh" | shasum -a 256 -c -
+          sh "$RUNNER_TEMP/install-proof-tools.sh" "$RUNNER_TEMP/proof-tools"
+      - name: Inventory and verify workspace suites
+        run: |
+          python3 -I -B formal/workspace/verify.py --inventory
+          python3 -I -B formal/workspace/verify.py --tools "$RUNNER_TEMP/proof-tools"

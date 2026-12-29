@@ -1,0 +1,9 @@
+theorems = [
+    "TcpStart.waiting_iff_both_budgets_remain",
+    "TcpStart.retry_ready_iff_deadline_passed",
+    "TcpStart.retry_ready_persists",
+]
+
+[harnesses]
+no_rtt_fallback_uses_either_budget = 3
+failed_handover_retries_only_after_delay = 3
