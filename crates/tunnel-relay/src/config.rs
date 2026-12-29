@@ -5,6 +5,8 @@ use std::{
     time::Duration,
 };
 
+mod descriptors;
+
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tunnel_catalog::validate_redis_namespace;
@@ -1267,15 +1269,20 @@ impl ServeConfig {
 
     pub fn listener_descriptor_demand(&self) -> u64 {
         let own = if self.has_own_listeners() {
-            let limit = self.listener_max_connections as u64;
-            2 * (limit + self.listener_refusal_margin as u64)
-                + 2 * self.waiting_descriptor_demand()
-                + u64::from(self.device_masque)
+            descriptors::own_listeners(
+                self.listener_max_connections as u64,
+                self.listener_refusal_margin as u64,
+                self.waiting_descriptor_demand(),
+                self.device_masque,
+            )
         } else {
             0
         };
-        own.saturating_add(self.public_descriptor_demand())
-            .saturating_add(self.upgraded_device_descriptor_demand())
+        descriptors::total(
+            own,
+            self.public_descriptor_demand(),
+            self.upgraded_device_descriptor_demand(),
+        )
     }
 
     /// Connections that wait for a place on one full listener.

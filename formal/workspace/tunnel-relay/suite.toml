@@ -1,0 +1,8 @@
+theorems = [
+    "RelayDescriptors.each_tcp_listener_has_a_full_allowance",
+    "RelayDescriptors.masque_adds_one_socket",
+    "RelayDescriptors.descriptor_floor_is_exact_when_it_fits",
+]
+
+[harnesses]
+descriptor_floor_accounts_for_all_pools_without_wrapping = 4
