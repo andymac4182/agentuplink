@@ -26,6 +26,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpSocket, TcpStream},
     sync::{Notify, OwnedSemaphorePermit, Semaphore, watch},
+    time::Instant,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -122,11 +123,43 @@ pub struct Shared {
     pub machines: Option<Machines>,
 }
 
+/// The listener and every connection use the same shutdown deadline,
+/// even if a busy task does not see the signal until much later.
+#[derive(Default)]
+struct ListenerStop {
+    signal: CancellationToken,
+    deadline: OnceLock<Instant>,
+}
+
+impl ListenerStop {
+    fn cancel(&self) {
+        self.deadline.get_or_init(|| Instant::now() + DRAIN);
+        self.signal.cancel();
+    }
+
+    async fn drain(&self, work: impl Future) {
+        // An idle HTTP/2 connection can also drain while the listener runs.
+        let deadline = self
+            .deadline
+            .get()
+            .copied()
+            .unwrap_or_else(|| Instant::now() + DRAIN);
+        if Instant::now() >= deadline {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => {}
+            _ = work => {}
+        }
+    }
+}
+
 /// The public listener while it runs.
 pub struct Service {
     address: SocketAddr,
     left_out: Vec<String>,
-    stop: CancellationToken,
+    stop: Arc<ListenerStop>,
     tasks: TaskTracker,
 }
 
@@ -246,6 +279,10 @@ impl Service {
             devices,
         };
         let front = Arc::new(front);
+        let stop = Arc::new(ListenerStop {
+            signal: stop,
+            deadline: OnceLock::new(),
+        });
         if let Some((listener, tls)) = direct {
             tasks.spawn(accept(
                 listener,
@@ -289,7 +326,7 @@ impl Service {
     pub async fn shutdown(self) {
         self.stop.cancel();
         self.tasks.close();
-        let _ = tokio::time::timeout(DRAIN, self.tasks.wait()).await;
+        self.stop.drain(self.tasks.wait()).await;
     }
 }
 
@@ -402,19 +439,19 @@ async fn accept(
     listens: Listens,
     front: Arc<Front>,
     tasks: TaskTracker,
-    stop: CancellationToken,
+    stop: Arc<ListenerStop>,
 ) {
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         // Waiting for a permit first leaves excess connections in the
         // kernel's queue instead of accepting what cannot be served.
         let permit = tokio::select! {
-            () = stop.cancelled() => return,
+            () = stop.signal.cancelled() => return,
             permit = connections.clone().acquire_owned() => permit,
         };
         let Ok(permit) = permit else { return };
         let accepted = tokio::select! {
-            () = stop.cancelled() => return,
+            () = stop.signal.cancelled() => return,
             accepted = listener.accept() => accepted,
         };
         let (socket, peer) = match accepted {
@@ -443,7 +480,7 @@ async fn accept(
                 None
             } else {
                 let place = tokio::select! {
-                    () = stop.cancelled() => return,
+                    () = stop.signal.cancelled() => return,
                     place = front.service.shares.connection(peer.ip()) => place,
                 };
                 let Some(place) = place else { return };
@@ -502,9 +539,9 @@ async fn to_connect(
     tls: Arc<rustls::ServerConfig>,
     front: Arc<Front>,
     places: Arc<Places>,
-    stop: CancellationToken,
+    stop: Arc<ListenerStop>,
 ) {
-    let Some(stream) = accept_tls(socket, tls, &stop).await else {
+    let Some(stream) = accept_tls(socket, tls, &stop.signal).await else {
         return;
     };
     let Some(AskedName(name)) = asked_name(&stream) else {
@@ -541,12 +578,12 @@ async fn connection(
     tls: Option<Arc<rustls::ServerConfig>>,
     front: Arc<Front>,
     places: Arc<Places>,
-    stop: CancellationToken,
+    stop: Arc<ListenerStop>,
 ) {
     let Some(tls) = tls else {
         return http(socket, peer, None, front, places, stop).await;
     };
-    let Some(stream) = accept_tls(socket, tls, &stop).await else {
+    let Some(stream) = accept_tls(socket, tls, &stop.signal).await else {
         return;
     };
     if let Some(cloudfront) = &front.service.config.cloudfront {
@@ -584,7 +621,7 @@ async fn http(
     name: Option<AskedName>,
     front: Arc<Front>,
     places: Arc<Places>,
-    stop: CancellationToken,
+    stop: Arc<ListenerStop>,
 ) {
     let held = places.clone();
     let service = move |mut request: Request<Incoming>| {
@@ -716,7 +753,7 @@ impl<S: AsyncWrite + Unpin, G: Unpin> AsyncWrite for Guarded<S, G> {
 async fn serve_http<F: Future<Output = Response> + Send + 'static>(
     stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
     service: impl Fn(Request<Incoming>) -> F + Send + 'static,
-    stop: CancellationToken,
+    stop: Arc<ListenerStop>,
 ) {
     let service = service_fn(move |request| {
         let response = service(request);
@@ -729,12 +766,13 @@ async fn serve_http<F: Future<Output = Response> + Send + 'static>(
         .with_upgrades();
     tokio::pin!(connection);
     tokio::select! {
+        biased;
+        () = stop.signal.cancelled() => {
+            connection.as_mut().graceful_shutdown();
+            stop.drain(connection).await;
+        }
         // A client that goes away mid-request is not worth a line.
         _ = connection.as_mut() => {}
-        () = stop.cancelled() => {
-            connection.as_mut().graceful_shutdown();
-            let _ = tokio::time::timeout(DRAIN, connection).await;
-        }
     }
 }
 
@@ -751,7 +789,7 @@ const HTTP2_IDLE: Duration = Duration::from_secs(30);
 async fn serve_http2<F: Future<Output = Response> + Send + 'static>(
     stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
     service: impl Fn(Request<Incoming>) -> F + Clone + Send + 'static,
-    stop: CancellationToken,
+    stop: Arc<ListenerStop>,
 ) {
     let open = connect::Streams::default();
     let streams = open.clone();
@@ -772,12 +810,13 @@ async fn serve_http2<F: Future<Output = Response> + Send + 'static>(
         .serve_connection(TokioIo::new(stream), service);
     tokio::pin!(connection);
     tokio::select! {
+        biased;
+        () = stop.signal.cancelled() => {}
         _ = connection.as_mut() => return,
-        () = stop.cancelled() => {}
         () = open.unused(HTTP2_IDLE) => {}
     }
     connection.as_mut().graceful_shutdown();
-    let _ = tokio::time::timeout(DRAIN, connection).await;
+    stop.drain(connection).await;
 }
 
 /// Decides by host name whose request it is.  Nothing in the request can
@@ -1213,7 +1252,7 @@ mod tests {
                 StatusCode::OK.into_response()
             }
         };
-        let stop = CancellationToken::new();
+        let stop = Arc::new(ListenerStop::default());
         let serving = tokio::spawn(serve_http(guarded, handler, stop.clone()));
         client
             .write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n")
@@ -1254,7 +1293,7 @@ mod tests {
         const REPLY: &[u8] = b"0123456789abcdefghijklmnopqrstuv";
         let (mut client, server) = tokio::io::duplex(ROOM);
         let handler = |_: Request<Incoming>| async { Response::new(Body::from(REPLY)) };
-        let stop = CancellationToken::new();
+        let stop = Arc::new(ListenerStop::default());
         let serving = tokio::spawn(serve_http(server, handler, stop.clone()));
 
         let exchange = async {
@@ -1471,7 +1510,7 @@ mod tests {
                 },
             )
         };
-        let serving = tokio::spawn(serve_http(guarded, accept, CancellationToken::new()));
+        let serving = tokio::spawn(serve_http(guarded, accept, Default::default()));
         let mut request = concat!(
             "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n",
             "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n",
@@ -1586,7 +1625,7 @@ mod tests {
                 (StatusCode::SWITCHING_PROTOCOLS, headers).into_response()
             }
         };
-        let serving = tokio::spawn(serve_http(guarded, upgrade, CancellationToken::new()));
+        let serving = tokio::spawn(serve_http(guarded, upgrade, Default::default()));
         let request = b"GET / HTTP/1.1\r\nhost: x\r\nconnection: upgrade\r\nupgrade: test\r\n\r\n";
         client.write_all(request).await.unwrap();
         let mut answer = [0; 12];
@@ -1611,7 +1650,7 @@ mod tests {
             drop(lingering(request));
             async { (StatusCode::PAYLOAD_TOO_LARGE, "too large").into_response() }
         };
-        tokio::spawn(serve_http(server, refuse, CancellationToken::new()));
+        tokio::spawn(serve_http(server, refuse, Default::default()));
         // Far more than the sockets hold, and read only at the end.
         let size = 32 * 1024 * 1024;
         let head = format!("PUT / HTTP/1.1\r\nhost: x\r\ncontent-length: {size}\r\n\r\n");

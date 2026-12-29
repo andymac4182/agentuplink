@@ -213,7 +213,14 @@ async fn until_ended<F: Future<Output = Result<bool, AccessError>>>(
             answer = next => answer,
         };
         match answer {
-            Ok(true) => deadline = Instant::now() + WITHOUT_ANSWER,
+            Ok(true) => {
+                // The final poll of the lookup can itself cross the deadline.
+                let answered = Instant::now();
+                if answered >= deadline {
+                    return "access could not be checked";
+                }
+                deadline = answered + WITHOUT_ANSWER;
+            }
             Ok(false) => return "access ended",
             Err(_) => {}
         }
@@ -221,21 +228,39 @@ async fn until_ended<F: Future<Output = Result<bool, AccessError>>>(
 }
 
 /// The upgrade can finish after the HTTP response has been handed off.
-fn handoff(_active: &tokio_util::sync::CancellationToken, stream: TunnelIo) -> Option<TunnelIo> {
+fn handoff(active: &tokio_util::sync::CancellationToken, stream: TunnelIo) -> Option<TunnelIo> {
+    if active.is_cancelled() {
+        stream.abort();
+        return None;
+    }
     Some(stream)
 }
 
 /// Only a successful permission check can start the device opening.
 async fn open_for_tenant<P, S, F>(
-    _active: &tokio_util::sync::CancellationToken,
+    active: &tokio_util::sync::CancellationToken,
     permission: impl Future<Output = Result<P, Refusal>>,
     connect: impl FnOnce(P) -> F,
 ) -> Result<(S, TunnelIo), Refusal>
 where
     F: Future<Output = Result<(S, TunnelIo), Refusal>>,
 {
-    let permit = permission.await?;
-    connect(permit).await
+    // A closed tenant gives the same refusal as one already closed
+    // when the request arrived. Either wait can finish as it closes.
+    let opening = async {
+        let permit = permission.await?;
+        if active.is_cancelled() {
+            return Err(Refusal::SignIn);
+        }
+        let (state, stream) = connect(permit).await?;
+        let stream = handoff(active, stream).ok_or(Refusal::SignIn)?;
+        Ok((state, stream))
+    };
+    tokio::select! {
+        biased;
+        () = active.cancelled() => Err(Refusal::SignIn),
+        opened = opening => opened,
+    }
 }
 
 /// Serve one request to connect through the device called `name`.
