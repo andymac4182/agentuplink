@@ -252,6 +252,31 @@ python3.11 -P scripts/check-crate-boundaries.py --mesh-msrv --compile \
   --require-profile mesh-transport-http2-http3-consumer
 ```
 
+### HTTP/2 adapter qualification
+
+At `85df3cdd5f1ed62a0c1d5e82d26b5435224618b2` on macOS arm64,
+Rust 1.95.0 passed the 80 library tests and five authenticated loopback
+tests with only the `http2` feature enabled. The same profile passed
+strict all-target Clippy. The loopback tests exercised independent
+caller TLS configurations, a missing client certificate, wrong trust
+root, wrong server name and incompatible ALPN. They also verified
+concurrent streams, a backpressured sibling, refusal and GOAWAY, and
+cancellation before and after request END_STREAM.
+
+The relay passed 43 carrier checks, 12 stream stall checks, 16 liveness
+checks and 16 GOAWAY checks with Rust 1.100.1. The two regressions from
+the initial integration now pass. A TLS ALPN alert stays a carrier
+negotiation failure, so the combined failure can list the attempted
+carriers. The standalone adapter exposes typed HTTP/2 cancellation.
+The relay still reports ambiguous stream interruption through its
+existing peer stream error.
+
+The Rust 1.95.0 external matrix passed all 14 locked profiles. Its HTTP/2
+fixture executed with 42 normal package IDs, h2 0.4.21, rustls 0.23.49 and
+Tokio 1.55.1. The normal graph excludes QUIC and HTTP/3. An injected Redis
+dependency violated the minimal-cache graph check, and a locked
+dependency requiring Rust 1.96 was rejected by the 1.95 compiler.
+
 The shared scenario contract, report fields, required-fixture behavior and
 repeatable local commands are in the
 [mesh qualification guide](mesh-qualification.md). Its smoke check is a
