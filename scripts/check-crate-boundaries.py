@@ -1012,12 +1012,13 @@ def check_fixture(
         if vendored != expected:
             raise GateError(f"{fixture.name}: patched crates {sorted(vendored)}, expected {sorted(expected)}")
 
+        run_smoke = compile_fixture and fixture.name == "mesh-transport-http2-consumer" and target is None
         if compile_fixture:
             args = ["check", "--locked", "--offline", "--manifest-path", str(root / "Cargo.toml")]
             if target:
                 args += ["--target", target]
             run(cargo, args, root, env)
-            if fixture.name == "mesh-transport-http2-consumer" and not target:
+            if run_smoke:
                 run(cargo, ["run", "--quiet", "--locked", "--offline"], root, env)
 
         tree_lines = {
@@ -1051,6 +1052,7 @@ def check_fixture(
             },
             "target": target,
             "compile": compile_fixture,
+            "smoke_executed": run_smoke,
             "lock_policy": "seeded from workspace Cargo.lock; normalized offline; tree and check use --locked --offline",
             "path_requirements": {
                 package: crate_version(package) for package in fixture.dependencies
