@@ -29,6 +29,13 @@ registration and data attachment handlers, and two live writer channels.
 It drains DATA_READY. The default relay has no cluster fence exchange and
 does not select idle parking. There is no network I/O.
 
+Before measuring, the fixture queues a snapshot on a separate actor ahead
+of each catalog completion (AU-IDLE-STATE-02). The first snapshot must see
+no session and the second must see only the control socket attached. The
+fixture processes commands until the requested reply arrives. Each wait
+has a single two-second deadline. The probe drops that actor before sampling
+any bytes.
+
 Each case starts with a separate session. Measure before any call, after a
 one-byte unary echo with the last ACK delayed, after one HTTP GET, and after
 16 HTTP streams opened together and finished in order. Require a FORGET per

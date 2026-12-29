@@ -4,20 +4,37 @@
 
 use super::*;
 use crate::actor::{
-    DeviceScope, DeviceSession, DispatchRequest, EchoOutcome, IssuedMap, M2Stream, PendingEcho,
-    RotationRuntime, UnaryTombstone, UserSessionScope, stream_identity_tests,
+    Command, DeviceScope, DeviceSession, DispatchRequest, EchoOutcome, IssuedMap, M2Stream,
+    PendingEcho, RelaySnapshot, RotationRuntime, UnaryTombstone, UserSessionScope,
+    stream_identity_tests,
 };
 use std::{collections::HashMap, hint::black_box, mem::size_of_val};
 
-async fn resolve(actor: &mut RelayActor) {
-    let command = tokio::time::timeout(StdDuration::from_secs(2), actor.rx.recv())
-        .await
-        .expect("catalog completion timeout")
-        .expect("actor mailbox");
-    actor.handle(command).await;
+// This fixture owns the actor loop. Keep driving it until the actual reply,
+// with one deadline even when unrelated commands keep arriving.
+async fn drive_until<T>(actor: &mut RelayActor, reply: impl Future<Output = T>, phase: &str) -> T {
+    tokio::time::timeout(StdDuration::from_secs(2), async {
+        tokio::pin!(reply);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut reply => return result,
+                command = actor.rx.recv() => actor.handle(command.expect("actor mailbox")).await,
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("idle fixture timed out waiting for {phase}"))
 }
 
-async fn ready() -> HttpFixture {
+fn queue_snapshot(actor: &RelayActor) -> oneshot::Receiver<RelaySnapshot> {
+    let (response, rx) = oneshot::channel();
+    let command = Command::Snapshot { response };
+    assert!(actor.command_tx.try_send(command).is_ok());
+    rx
+}
+
+async fn ready(with_backlog: bool) -> HttpFixture {
     let (mut seed, device_id, tenant_id, _, spki, _) =
         stream_identity_tests::shared_device_fixture();
     // Give the echo device the same HTTP service as HttpFixture::grant.
@@ -70,10 +87,16 @@ async fn ready() -> HttpFixture {
     ] {
         hello.features.push(feature.to_owned());
     }
+    let prior = with_backlog.then(|| queue_snapshot(&actor));
     let (tx, rx) = oneshot::channel();
     actor.begin_register_forwarded_control(device, spki.clone(), hello, tx);
-    resolve(&mut actor).await;
-    let control = rx.await.unwrap().unwrap();
+    let control = drive_until(&mut actor, rx, "control registration")
+        .await
+        .unwrap()
+        .unwrap();
+    if let Some(mut prior) = prior {
+        assert!(prior.try_recv().unwrap().sessions.is_empty());
+    }
     let ControlMessage::Welcome(welcome) = wire::parse_control(control.welcome.as_bytes()).unwrap()
     else {
         panic!("expected WELCOME");
@@ -84,14 +107,22 @@ async fn ready() -> HttpFixture {
         .await
         .unwrap()
         .unwrap();
+    let prior = with_backlog.then(|| queue_snapshot(&actor));
     let (tx, rx) = oneshot::channel();
     assert!(
         actor
             .begin_attach_forwarded_data(device, spki, welcome.attachment_ticket, tx)
             .is_none()
     );
-    resolve(&mut actor).await;
-    let data = rx.await.unwrap().unwrap();
+    let data = drive_until(&mut actor, rx, "data attachment")
+        .await
+        .unwrap()
+        .unwrap();
+    if let Some(mut prior) = prior {
+        let snapshot = prior.try_recv().unwrap();
+        assert_eq!(snapshot.sessions.len(), 1);
+        assert_eq!(snapshot.sessions[0].attached_sockets, 1);
+    }
     let mut fixture = HttpFixture {
         actor,
         key: control.key,
@@ -154,11 +185,15 @@ async fn echo(f: &mut HttpFixture) {
             ControlMessage::AuthorizationChallenge(challenge),
         )
         .await;
-    resolve(&mut f.actor).await;
+    let reply = drive_until(&mut f.actor, f.control_rx.recv(), "echo authorization").await;
+    let Some(ControlOutbound::Text(mut text)) = reply else {
+        panic!("expected an echo authorization reply");
+    };
     assert!(matches!(
-        f.recv_control().await,
-        ControlMessage::AuthorizationConfirmed(_)
+        wire::parse_control(text.as_bytes()),
+        Ok(ControlMessage::AuthorizationConfirmed(_))
     ));
+    text.release();
     assert!(matches!(f.drain_data().as_slice(), [data, fin]
         if data.kind == FrameKind::Data && fin.kind == FrameKind::Fin && fin.sequence == 2));
     // A delayed ACK makes the completed-echo tombstone observable before FORGET.
@@ -416,17 +451,20 @@ fn measure(mut f: HttpFixture, case: &str, calls: u64) -> Option<u64> {
 #[tokio::test]
 #[ignore = "run tests/measure-idle-session.sh for isolated retained-byte accounting"]
 async fn retained_session() {
+    // AU-IDLE-STATE-02. Exercise both queued snapshots on a separate actor
+    // before measuring anything. No snapshot enters the measured cases.
+    drop(ready(true).await);
     if let Some(meter) = Meter::linked() {
         meter.controls();
     }
-    let cold = measure(ready().await, "fresh", 0);
-    let mut unary = ready().await;
+    let cold = measure(ready(false).await, "fresh", 0);
+    let mut unary = ready(false).await;
     echo(&mut unary).await;
     let _ = measure(unary, "echo", 1);
     for count in [1, 16] {
-        let mut f = ready().await;
+        let mut f = ready(false).await;
         http(&mut f, count).await;
         let _ = measure(f, if count == 1 { "http" } else { "http16" }, count as u64);
     }
-    assert_eq!(cold, measure(ready().await, "fresh_repeat", 0));
+    assert_eq!(cold, measure(ready(false).await, "fresh_repeat", 0));
 }
