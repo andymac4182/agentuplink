@@ -1,0 +1,9 @@
+theorems = [
+    "BackendFraming.declared_length_requires_identity_and_equality",
+    "BackendFraming.chunk_end_includes_both_separator_bytes",
+    "BackendFraming.a_chunk_with_one_separator_byte_is_incomplete",
+]
+
+[harnesses]
+declared_length_requires_the_entire_identity_body = 4
+chunk_end_is_bounded_and_accounts_for_the_separator = 3

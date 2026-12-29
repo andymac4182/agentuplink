@@ -51,6 +51,8 @@ use tunnel_cua::schema::Request;
 use crate::CMD_PATH;
 use crate::registries::{CaptureRecord, PlanRequest, Registries};
 
+mod framing;
+
 /// Everything the dispatcher needs that is not the request.
 pub struct Dispatcher {
     endpoint: BackendEndpoint,
@@ -428,7 +430,7 @@ fn parse_response(bytes: &[u8]) -> Option<(u16, Vec<u8>)> {
     }
     let body = &bytes[separator + 4..];
     // An intact event prefix is not evidence that the entire answer arrived.
-    if length.is_some_and(|expected| chunked || expected != body.len()) {
+    if !framing::body_length_matches(length, chunked, body.len()) {
         return None;
     }
     if chunked {
@@ -450,8 +452,8 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
         if size == 0 {
             return (body == b"\r\n").then_some(out);
         }
-        let end = size.checked_add(2)?;
-        if body.get(size..end)? != b"\r\n" {
+        let end = framing::chunk_end(size, body.len())?;
+        if &body[size..end] != b"\r\n" {
             return None;
         }
         out.extend_from_slice(&body[..size]);
