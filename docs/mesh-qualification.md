@@ -356,7 +356,8 @@ each measurement window; `matched_comparisons` appears on the final phase row.
 `tunnel-transport`'s `peer_compat_fixture` example. It never builds a binary.
 Build the example independently from the baseline and candidate source trees,
 embedding the full revision, toolchain string and enabled crate features at
-compile time. Give each build its own target directory:
+compile time. Keep each resulting executable. A single worktree can build both
+pins in sequence with its existing target directory.
 
 ```sh
 MESH_COMPAT_BUILD_REVISION="$(git rev-parse HEAD)" \
@@ -413,8 +414,8 @@ This is wire-fixture evidence. It does not enable mixed-version relay
 deployments or certify owner routing. The following combinations remain
 uncovered and must be reported as such:
 
-- HTTP/1.1 plain and carrier pairs beyond the explicit common and one-sided
-  cases above.
+- Multi-carrier negotiation across the rolling pair. Each call pins one
+  carrier so the report can attribute the observed outcome.
 - Redis membership, owner fencing, authorization refresh, protocol-feature
   negotiation, rotation markers, public HTTP/9P streams, or recovery of
   application-side effects across relay replacement.
@@ -424,3 +425,30 @@ uncovered and must be reported as such:
 - Historical baseline source trees that predate `peer_compat_fixture`. They
   fail closed until a fixture-compatible build or an audited measurement-only
   overlay exists.
+
+### Local mixed-build result
+
+On macOS arm64 with Rust 1.100.1, independently compiled
+`peer-compat-fixture` builds passed all 25 checks for seed 741. Both mixed
+directions passed byte-exact 96 KiB echoes over HTTP/3, HTTP/2 with inner
+TLS, and HTTP/1.1 WebSocket with inner TLS. The same-version controls
+exercised TLS HTTP/1.1 and TLS HTTP/2. The one-sided TLS HTTP/2 attempt
+was refused before the baseline mutation counter advanced.
+
+| Endpoint | Fixture build revision | Executable SHA-256 |
+| --- | --- | --- |
+| Baseline | `fb03b38948a7d1ca0aefcca7847110eed0b7d936` | `016d9d073db123110cb23321f88ff4fd5e82174ffbcf3137e24f58e2f66f2db6` |
+| Candidate | `4b326b256731e73c4c98dbc843ade717e239d3f0` | `ad8b5cb48df2c907015f4df9454484a9dd5318ddabfdae9896e99b53af93eff4` |
+
+The baseline applies the fixture-only overlay to production revision
+`0bfff278`; the candidate uses the rebased carrier stack at `06102ea5`.
+Both compiled the same fixture source. The planned replacement and rollback
+drained a held read and a held mutation. The original process recorded one
+mutation. Both successors reported zero. All eight process launches were
+reaped, both loopback protocols released their ports, and the fixture
+directory was removed.
+
+The Python supervisor is reusable independently of the relay. This pair
+exercises application `tunnel-transport` pinned to Rust 1.100.1. A Rust 1.95
+standalone peer fixture and the deployed ownership scenarios remain separate
+qualification targets.

@@ -25,6 +25,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE_PROTOCOL = 1
 SCENARIO = "peer-wire-compatibility"
 COMMON_CARRIER = "http2-plain"
+OTHER_COMMON_CARRIERS = ("http3", "http1-plain")
 BASELINE_ONLY_CARRIER = "http1"
 CANDIDATE_ONLY_CARRIER = "http2"
 CHUNK_BYTES = 96 * 1024
@@ -194,10 +195,9 @@ def base_record(args, started):
             "cases": [],
             "resource_evidence": {},
             "uncovered_combinations": [
-                {"combination": "http1-plain", "reason": "not selected by this matrix"},
                 {
                     "combination": "all other carrier pairs and feature combinations",
-                    "reason": "the scenario runs two common carriers and one TCP carrier unique to each endpoint configuration",
+                    "reason": "the fixture selects one carrier per call and exercises both TLS TCP carrier choices as one-sided controls",
                 },
             ],
             "application_scope": "authenticated peer transport only",
@@ -512,8 +512,10 @@ def append_call(cases, name, client_identity, server_identity, carrier, limits, 
 def run_matrix(args, baseline, candidate, record):
     cases = record["compatibility"]["cases"]
     # Every fixture server binds HTTP/3 alongside its selected TCP carriers.
-    baseline["enabled_carriers"] = ["http3", COMMON_CARRIER, BASELINE_ONLY_CARRIER]
-    candidate["enabled_carriers"] = ["http3", COMMON_CARRIER, CANDIDATE_ONLY_CARRIER]
+    baseline_tcp = [COMMON_CARRIER, "http1-plain", BASELINE_ONLY_CARRIER]
+    candidate_tcp = [COMMON_CARRIER, "http1-plain", CANDIDATE_ONLY_CARRIER]
+    baseline["enabled_carriers"] = ["http3", *baseline_tcp]
+    candidate["enabled_carriers"] = ["http3", *candidate_tcp]
     fixture_temp = tempfile.TemporaryDirectory(prefix="mesh-compat-")
     temp_root = pathlib.Path(fixture_temp.name)
     cleanup = record["cleanup"]["checks"]
@@ -576,20 +578,21 @@ def run_matrix(args, baseline, candidate, record):
                 expected_ok=True, expected_exact=True,
             )
 
+        def echo_profiles(name, client, endpoint, server_identity, primary, limits):
+            echo_case(name, client, endpoint, server_identity, primary, limits)
+            for carrier in OTHER_COMMON_CARRIERS:
+                echo_case(f"{name}-{carrier}", client, endpoint, server_identity, carrier, limits)
+
         baseline_limits = make_limits(1024, 4096, 5000, 7000)
         baseline_server = add_server(
             baseline,
-            [COMMON_CARRIER, BASELINE_ONLY_CARRIER],
+            baseline_tcp,
             baseline_limits["server_config"],
         )
         common_limits = make_limits(2048, 4096, 5000, 7000)
-        echo_case(
+        echo_profiles(
             "candidate-client-to-baseline-server", candidate, baseline_server, baseline,
             COMMON_CARRIER, common_limits,
-        )
-        echo_case(
-            "candidate-client-to-baseline-server-http3", candidate, baseline_server, baseline,
-            "http3", common_limits,
         )
 
         refusal_limits = make_limits(1024, 4096, 5000, 7000)
@@ -664,13 +667,9 @@ def run_matrix(args, baseline, candidate, record):
             refusal_case["verdict"] = "failed"
             refusal_case["failure"] = "no-common-carrier refusal did not preserve the mutation count"
 
-        echo_case(
+        echo_profiles(
             "baseline-same-version-control", baseline, baseline_server, baseline,
             BASELINE_ONLY_CARRIER, baseline_limits,
-        )
-        echo_case(
-            "baseline-same-version-control-http3", baseline, baseline_server, baseline,
-            "http3", baseline_limits,
         )
         baseline_mutation = call(
             baseline,
@@ -719,25 +718,17 @@ def run_matrix(args, baseline, candidate, record):
         candidate_limits = make_limits(2048, 8192, 8000, 4000)
         candidate_server = add_server(
             candidate,
-            [COMMON_CARRIER, CANDIDATE_ONLY_CARRIER],
+            candidate_tcp,
             candidate_limits["server_config"],
         )
         forward_limits = make_limits(1024, 8192, 5000, 4000)
-        echo_case(
+        echo_profiles(
             "baseline-client-to-candidate-server", baseline, candidate_server, candidate,
             COMMON_CARRIER, forward_limits,
         )
-        echo_case(
-            "baseline-client-to-candidate-server-http3", baseline, candidate_server, candidate,
-            "http3", forward_limits,
-        )
-        echo_case(
+        echo_profiles(
             "candidate-same-version-control", candidate, candidate_server, candidate,
             CANDIDATE_ONLY_CARRIER, candidate_limits,
-        )
-        echo_case(
-            "candidate-same-version-control-http3", candidate, candidate_server, candidate,
-            "http3", candidate_limits,
         )
         candidate_mutation = call(
             candidate,
@@ -788,7 +779,7 @@ def run_matrix(args, baseline, candidate, record):
         def rolling_case(*, counted_mutation):
             rolling_old = add_server(
                 baseline,
-                [COMMON_CARRIER, BASELINE_ONLY_CARRIER],
+                baseline_tcp,
                 rolling_limits["server_config"],
                 stop_after_first_ms=20,
                 hold_ms=160,
@@ -837,13 +828,13 @@ def run_matrix(args, baseline, candidate, record):
                 cases[-1]["failure"] = "planned drain did not preserve the admitted operation count"
 
             successors = [
-                (candidate, baseline, CANDIDATE_ONLY_CARRIER, "candidate", "replacement"),
-                (baseline, candidate, BASELINE_ONLY_CARRIER, "baseline", "rollback"),
+                (candidate, baseline, candidate_tcp, "candidate", "replacement"),
+                (baseline, candidate, baseline_tcp, "baseline", "rollback"),
             ]
-            for owner, caller, tcp_carrier, label, phase in successors:
+            for owner, caller, tcp_carriers, label, phase in successors:
                 endpoint = add_server(
                     owner,
-                    [COMMON_CARRIER, tcp_carrier],
+                    tcp_carriers,
                     rolling_limits["server_config"],
                     port=rolling_old.port,
                 )
