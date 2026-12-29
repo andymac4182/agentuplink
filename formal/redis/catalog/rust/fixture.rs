@@ -228,6 +228,7 @@ macro_rules! proof_vec {
         result
     }};
 }
+#[cfg(kani)]
 macro_rules! proof_vec_std {
     ($($item:expr),* $(,)?) => {
         std::vec![$($item),*]
