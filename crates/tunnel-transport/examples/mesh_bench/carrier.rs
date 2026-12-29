@@ -27,13 +27,13 @@ use tokio_util::sync::CancellationToken;
 use tunnel_transport::{
     ApprovedPeerPins, PeerCarrier, PeerClient, PeerClientRecv, PeerClientSend, PeerCongestion,
     PeerDestination, PeerServer, PeerServerRecv, PeerServerSend, PeerServerStream, PeerTcpListener,
-    PeerTransportLimits, RotatingPeerIdentity, SharedPeerPins, TlsIdentity,
+    PeerTransportError, PeerTransportLimits, RotatingPeerIdentity, SharedPeerPins, TlsIdentity,
     load_peer_client_config_from_pem, load_peer_server_config_from_pem, spki_sha256_from_der,
 };
 
 use crate::{Error, Options, load};
 
-const OPERATION: Duration = Duration::from_secs(60);
+pub(super) const OPERATION: Duration = Duration::from_secs(60);
 const RECORD: usize = 64 * 1024;
 
 pub trait Io: AsyncRead + AsyncWrite + Unpin + std::marker::Send {}
@@ -176,17 +176,18 @@ impl Tuning {
         Ok(())
     }
 
-    fn server_config(
-        &self,
-        pem: &Pem,
-        limits: &PeerTransportLimits,
-    ) -> Result<quinn::ServerConfig, Error> {
+    fn server_config(&self, pem: &Pem) -> Result<quinn::ServerConfig, Error> {
         let mut config = load_peer_server_config_from_pem(&pem.chain, &pem.key, &pem.ca)?;
-        limits.apply_to_server_config(&mut config)?;
+        self.apply_quic_policy(&mut config)?;
+        Ok(config)
+    }
+
+    fn apply_quic_policy(&self, config: &mut quinn::ServerConfig) -> Result<(), Error> {
+        self.limits().apply_to_server_config(config)?;
         if self.quic_overrides() {
             self.tune_quic(Arc::get_mut(&mut config.transport).ok_or("shared benchmark config")?)?;
         }
-        Ok(config)
+        Ok(())
     }
 
     fn client_config(
@@ -199,7 +200,7 @@ impl Tuning {
             // Quinn exposes only the server's transport field. The fixtures
             // are dual-use. Build the identical transport during setup and
             // carry over just that field, leaving the client TLS untouched.
-            config.transport_config(self.server_config(pem, limits)?.transport);
+            config.transport_config(self.server_config(pem)?.transport);
         } else {
             limits.apply_to_client_config(&mut config)?;
         }
@@ -617,7 +618,8 @@ struct StandaloneClient {
     endpoint: quinn::Endpoint,
     address: SocketAddr,
     tls: standalone_h3::ClientTls,
-    transport: quinn::TransportConfig,
+    transport_template: quinn::ServerConfig,
+    tuning: Tuning,
     limits: standalone_h3::Limits,
     approved_pins: Vec<tunnel_transport::SpkiSha256>,
     connection: OnceCell<Arc<standalone_h3::PeerClient>>,
@@ -628,13 +630,16 @@ impl StandaloneClient {
         let peer = self
             .connection
             .get_or_try_init(|| async {
-                let deadline = Instant::now()
-                    + tunnel_transport::PeerTransportLimits::default().handshake_timeout;
+                let deadline = Instant::now() + self.tuning.limits().handshake_timeout;
+                let mut config = self.transport_template.clone();
+                self.tuning.apply_quic_policy(&mut config)?;
+                let transport =
+                    Arc::try_unwrap(config.transport).map_err(|_| "shared benchmark transport")?;
                 let peer = standalone_h3::PeerClient::connect(
                     &self.endpoint,
                     self.address,
                     self.tls.clone(),
-                    self.transport.clone(),
+                    transport,
                     self.limits,
                     deadline,
                 )
@@ -710,15 +715,12 @@ impl Client {
                 Arc::new(client_config),
                 rustls::pki_types::ServerName::try_from("localhost".to_owned())?,
             );
-            let mut transport = quinn::TransportConfig::default();
-            if tuning.quic_overrides() {
-                tuning.tune_quic(&mut transport)?;
-            }
             Pool::Standalone(Arc::new(StandaloneClient {
                 endpoint: endpoint(None, ([0, 0, 0, 0], 0).into(), &tuning)?,
                 address: peer,
                 tls,
-                transport,
+                transport_template: tuning.server_config(&pem)?,
+                tuning: tuning.clone(),
                 limits: tuning.standalone_limits(),
                 approved_pins: pem.pins.clone(),
                 connection: OnceCell::new(),
@@ -869,8 +871,14 @@ impl Client {
                 }
             }
         }
-        if let Pool::Standalone(client) = &self.pool {
-            client.ready().await?;
+        match &self.pool {
+            Pool::Standalone(client) => {
+                client.ready().await?;
+            }
+            Pool::H3(client, destination) => {
+                client.connect(destination.clone()).await?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -881,11 +889,10 @@ impl Client {
             .header("content-type", "application/octet-stream");
         match &self.pool {
             Pool::H3(client, destination) => {
+                let request = request.uri(format!("https://localhost{path}")).body(())?;
                 let stream = timeout(OPERATION, async {
                     let connection = client.connect(destination.clone()).await?;
-                    connection
-                        .open(request.uri(format!("https://localhost{path}")).body(())?)
-                        .await
+                    connection.open(request).await
                 })
                 .await??;
                 let (send, receive) = stream.split();
@@ -898,7 +905,7 @@ impl Client {
             Pool::Standalone(client) => {
                 let peer = client.ready().await?;
                 let deadline = Instant::now() + OPERATION;
-                let stream = timeout_at(
+                let (send, receive) = timeout_at(
                     deadline,
                     peer.open_request(
                         request.uri(format!("https://localhost{path}")).body(())?,
@@ -906,7 +913,6 @@ impl Client {
                     ),
                 )
                 .await??;
-                let (send, receive) = stream.split();
                 Ok(Exchange {
                     send: Send::StandaloneClient(send),
                     receive: Receive::StandaloneClient(receive),
@@ -1024,7 +1030,7 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
     let carrier = tuning.carrier();
     if tuning.mode == "h3" || carrier.is_some() {
         let limits = tuning.limits();
-        let config = tuning.server_config(&pem, &limits)?;
+        let config = tuning.server_config(&pem)?;
         let server = PeerServer::new_with_pin_provider(
             endpoint(Some(config), listen, &tuning)?,
             pem.pins()?,
@@ -1033,7 +1039,12 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
             |_: TlsIdentity, request: Request<()>, stream: PeerServerStream| async move {
                 let uri = request.into_parts().0.uri;
                 let (send, receive) = stream.split();
-                serve_h3_request(uri, Send::H3Server(send), Receive::H3Server(receive)).await
+                serve_h3_request(uri, Send::H3Server(send), Receive::H3Server(receive))
+                    .await
+                    .map_err(|error| match error.downcast::<PeerTransportError>() {
+                        Ok(error) => *error,
+                        Err(error) => PeerTransportError::H3(error.to_string()),
+                    })
             },
         )?;
         let server = match carrier {
@@ -1116,15 +1127,9 @@ async fn serve_h3_request(
 async fn serve_standalone(tuning: &Tuning, pem: &Pem, listen: SocketAddr) -> Result<(), Error> {
     let limits = tuning.standalone_limits();
     let (server_config, _) = pem.tls(b"h3")?;
-    let mut transport = quinn::TransportConfig::default();
-    if tuning.quic_overrides() {
-        tuning.tune_quic(&mut transport)?;
-    }
-    let mut config =
-        standalone_h3::ServerTls::new(Arc::new(server_config)).server_config(transport, limits)?;
-    if tuning.quic_overrides() {
-        tuning.tune_quic(Arc::get_mut(&mut config.transport).ok_or("shared benchmark config")?)?;
-    }
+    let mut config = standalone_h3::ServerTls::new(Arc::new(server_config))
+        .server_config(quinn::TransportConfig::default(), limits)?;
+    tuning.apply_quic_policy(&mut config)?;
     let endpoint = endpoint(Some(config), listen, tuning)?;
     let connection_slots = Arc::new(Semaphore::new(tuning.connections));
     let approved_pins = pem.pins.clone();

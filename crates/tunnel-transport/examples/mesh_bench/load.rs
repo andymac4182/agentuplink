@@ -26,7 +26,7 @@ use tokio::{
 
 use crate::{
     Error, Options,
-    carrier::{Client, Receive, Send, record_bytes},
+    carrier::{Client, OPERATION, Receive, Send, record_bytes},
 };
 
 /// A forwarded request starts with one record naming who asks and for what:
