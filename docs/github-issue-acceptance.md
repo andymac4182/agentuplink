@@ -5,7 +5,7 @@ owns its acceptance criteria. Record the verified revision, command or
 hosted run, and any remaining criteria on the issue before closing it.
 The repository task tracker records local follow-ups and proof coverage.
 
-A GitHub query on 2026-12-30 found 49 open issues before #365 closed. The links
+The 2026-12-30 GitHub inventory has 47 open issues after #365 and #366 closed. The links
 below preserve the original baseline and its completed issues. Follow the
 recorded closure receipts and [the current GitHub issue list](https://github.com/andymac4182/agentuplink/issues?q=is%3Aissue%20is%3Aopen)
 for the live backlog.
@@ -106,6 +106,12 @@ for the live backlog.
 - [#389 Qualify shared peer transport in an HTTP/2-only gateway](https://github.com/andymac4182/agentuplink/issues/389)
 
 ## Verified closures
+
+- [#366](https://github.com/andymac4182/agentuplink/issues/366#issuecomment-8190894566)
+  The managed coordination Owner preserved authority checks, original
+  deadlines and mutation certainty. All 23 AOF restart checks passed against
+  Redis 8.10.3, including stale-owner fencing and a held old reply arriving
+  after successor publication. The opt-in path is on main at `fbe1d0cc`.
 
 - [#365](https://github.com/andymac4182/agentuplink/issues/365#issuecomment-8189810525)
   Shared and managed cache paths passed the same Store contract with
