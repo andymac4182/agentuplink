@@ -468,7 +468,7 @@ impl MeasurementCollector {
         let in_flight_capacity = self.plan.load.capacity();
         Ok(MeasurementSummary {
             elapsed_ns,
-            run_wall_time_ns: duration_ns(measurement_elapsed),
+            run_wall_time_ns: duration_ns(run_elapsed),
             deadline_met: run_elapsed <= self.plan.timeout,
             offered_operations: self.operations.len() as u64,
             attempted_operations,
@@ -522,15 +522,15 @@ impl MeasurementRecord {
         if summary.offered_operations > plan.max_operations {
             return Err("summary exceeded max_operations".to_owned());
         }
-        if summary.elapsed_ns != summary.run_wall_time_ns.min(duration_ns(plan.duration)) {
+        let measurement_elapsed = summary
+            .run_wall_time_ns
+            .saturating_sub(duration_ns(plan.warmup));
+        if summary.elapsed_ns != measurement_elapsed.min(duration_ns(plan.duration)) {
             return Err(
                 "summary elapsed time is inconsistent with the measurement window".to_owned(),
             );
         }
-        let within_deadline = summary
-            .run_wall_time_ns
-            .checked_add(duration_ns(plan.warmup))
-            .is_some_and(|run_ns| run_ns <= duration_ns(plan.timeout));
+        let within_deadline = summary.run_wall_time_ns <= duration_ns(plan.timeout);
         if summary.deadline_met != within_deadline {
             return Err("summary deadline status is inconsistent with its wall time".to_owned());
         }
@@ -1343,7 +1343,7 @@ mod tests {
             .finish_at(start + Duration::from_millis(10))
             .unwrap();
         assert_eq!(summary.elapsed_ns, 9_000_000);
-        assert_eq!(summary.run_wall_time_ns, 9_000_000);
+        assert_eq!(summary.run_wall_time_ns, 10_000_000);
         assert!(summary.deadline_met);
     }
 
@@ -1593,10 +1593,12 @@ mod tests {
                 .contains("candidate records do not share")
         );
 
-        let mut changed = record("candidate", 1, 6);
-        changed.plan.payload_bytes += 1;
+        let mut changed = candidate;
+        for record in &mut changed {
+            record.plan.payload_bytes += 1;
+        }
         assert!(
-            compare_matched(&baseline, &[candidate[0].clone(), changed])
+            compare_matched(&baseline, &changed)
                 .unwrap_err()
                 .contains("matched conditions")
         );
