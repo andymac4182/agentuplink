@@ -16,6 +16,7 @@ pub mod body;
 pub mod child;
 pub mod config;
 pub mod http_backend;
+mod resource_limits;
 pub mod stdio;
 
 use std::sync::Arc;

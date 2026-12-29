@@ -1,0 +1,8 @@
+theorems = [
+    "McpLimits.accepts_iff_valid",
+    "McpLimits.accepted_json_response_does_not_exceed_sse",
+    "McpLimits.zero_request_limit_is_invalid",
+]
+
+[harnesses]
+limits_enforce_nonzero_ceiling_and_order = 7

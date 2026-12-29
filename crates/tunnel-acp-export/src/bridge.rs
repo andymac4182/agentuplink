@@ -65,6 +65,7 @@ use tunnel_acp::{AcpLimits, AcpProfile};
 use tunnel_http_bridge::body::collect_limited;
 use tunnel_http_bridge::{ChannelBody, Profile};
 
+pub use crate::capacity::{MAX_CONNECTIONS_PER_BINDING, MAX_TRACKED_CONNECTIONS, admits};
 use crate::config::{AcpConfigError, AcpExportConfig, ValidatedAcp};
 use crate::sse::{
     self, ChannelResponseBody, ExportBody, StreamFailure, StreamSender, json_response, no_body,
@@ -93,31 +94,6 @@ const CONNECTION_COMMAND_QUEUE: usize = 32;
 /// it answers.
 const REGISTRY_QUEUE: usize = 32;
 
-/// ACP transport connections this export tracks at once.
-///
-/// **Copied from `tunnel_mcp_export::http_backend`'s session table (M3-04),
-/// design and all, rather than re-derived.**  Two caps, and the refusal is at
-/// the door:
-///
-/// * a global cap, so one export cannot grow without bound; and
-/// * a per-principal cap of an eighth of it, so one authorized principal
-///   cannot fill the table.
-///
-/// **Nothing is ever evicted to make room.**  An evict-oldest table of this
-/// shape is a cross-principal denial channel: eviction picks by age, not by
-/// owner, so any single authorized principal could open `MAX + 1` connections
-/// and evict every other principal's live ones — turning a legitimate
-/// capability into a denial capability against unrelated tenants.  Refusing the
-/// newcomer is what closes that, and the per-principal cap is what stops one
-/// principal from starving the global cap for everybody.
-///
-/// An ACP connection owns a child process, so the refusal is taken **before
-/// the child is spawned**: the export never starts an agent it could not track.
-pub const MAX_TRACKED_CONNECTIONS: usize = 256;
-
-/// Connections one principal may hold at once.
-pub const MAX_CONNECTIONS_PER_BINDING: usize = MAX_TRACKED_CONNECTIONS / 8;
-
 /// How long one message may wait for room on a stream's queue before the
 /// connection is ended.
 ///
@@ -127,24 +103,6 @@ pub const MAX_CONNECTIONS_PER_BINDING: usize = MAX_TRACKED_CONNECTIONS / 8;
 /// leave a silent hole in a stream that has no `Last-Event-ID` replay to fill
 /// it, and the consumer would have no way to know.  So the stall is terminal.
 pub const OUTPUT_STALL_DEADLINE: Duration = Duration::from_secs(30);
-
-/// Whether an export holding `live` connections, of which `held` belong to the
-/// principal asking, may open one more.
-///
-/// **Both caps, and the newcomer is the one refused.**  The global cap bounds
-/// the export; the per-principal cap is what makes the global one safe, because
-/// without it one authorized principal reaches `MAX_TRACKED_CONNECTIONS` alone
-/// and every other principal is refused from then on.  Neither cap ever evicts:
-/// see [`MAX_TRACKED_CONNECTIONS`] for why evict-oldest is a cross-principal
-/// denial channel rather than a capacity policy.
-///
-/// It is a free function so the rule can be tested as arithmetic.  Proving the
-/// denial property against real connections would mean spawning 257 child
-/// processes to establish a property that is entirely about two comparisons.
-#[must_use]
-pub const fn admits(live: usize, held: usize) -> bool {
-    live < MAX_TRACKED_CONNECTIONS && held < MAX_CONNECTIONS_PER_BINDING
-}
 
 /// An exchange the export interrupts instead of answering.  It carries no
 /// message: the peer learns only the bridge's sanitized code.

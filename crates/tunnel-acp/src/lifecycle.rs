@@ -19,6 +19,12 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+mod child_lifecycle;
+mod lifecycle_types;
+
+pub use child_lifecycle::{ChildLifecycle, LifecycleEvent};
+pub use lifecycle_types::{LifecycleRejection, LifecycleRule};
+
 /// Sessions per ACP connection (`docs/acp.md`, "Initial bounds").
 pub const MAX_SESSIONS_PER_CONNECTION: usize = 8;
 /// Pending host requests, and separately agent callbacks, per connection.
@@ -103,181 +109,6 @@ impl IdScope {
         };
         other
     }
-}
-
-/// The rule that refused an operation.
-///
-/// A test asserts the rule, not the fact that an error occurred: "refused"
-/// means refused *for the stated reason*.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum LifecycleRule {
-    /// A ninth session on one connection.
-    SessionLimit,
-    /// A seventeenth outstanding request in one direction.
-    PendingLimit,
-    /// The same id is already outstanding in this scope. Raised **before
-    /// dispatch**, so nothing was sent twice.
-    DuplicatePendingId,
-    /// No such outstanding request: never registered, or already resolved.
-    /// A duplicate or late response lands here.
-    UnknownRequestId,
-    /// An answer to a permission request that was cancelled before the answer
-    /// came. ACP tells a client to answer every request that is outstanding
-    /// when it sends `session/cancel`, so this one is not a mistake: it is
-    /// taken and changes nothing. Only the first such answer lands here.
-    PermissionAlreadyCancelled,
-    /// A response whose shape does not match what was outstanding (a
-    /// permission answer to a prompt, say).
-    CallbackKindMismatch,
-    /// A permission response naming an `optionId` the agent did not offer.
-    ///
-    /// `docs/acp.md`: "Validate the response against the outstanding callback,
-    /// principal, session, direction, and **offered option**."  A host that
-    /// answers with an option nobody offered has not answered the question
-    /// that was asked, and letting it through would let a host invent
-    /// decisions the agent has no branch for.
-    OptionNotOffered,
-    /// A second session with an identifier already in use.
-    DuplicateSession,
-    /// No such session on this connection.
-    UnknownSession,
-    /// A prompt while one is already active on that session.
-    PromptAlreadyActive,
-    /// A prompt before the session's subscriber is ready, or after it closed.
-    SessionNotReady,
-    /// An operation that the child lifecycle's current state forbids.
-    LifecycleTransition,
-    /// The connection is not `Ready`: admission has stopped.
-    ConnectionNotReady,
-}
-
-impl LifecycleRule {
-    /// A stable, payload-free code for diagnostics and for tests to assert.
-    #[must_use]
-    pub const fn code(self) -> &'static str {
-        match self {
-            Self::SessionLimit => "ACP_SESSION_LIMIT",
-            Self::PendingLimit => "ACP_PENDING_LIMIT",
-            Self::DuplicatePendingId => "ACP_DUPLICATE_PENDING_ID",
-            Self::UnknownRequestId => "ACP_UNKNOWN_REQUEST_ID",
-            Self::PermissionAlreadyCancelled => "ACP_PERMISSION_ALREADY_CANCELLED",
-            Self::CallbackKindMismatch => "ACP_CALLBACK_KIND_MISMATCH",
-            Self::OptionNotOffered => "ACP_OPTION_NOT_OFFERED",
-            Self::DuplicateSession => "ACP_DUPLICATE_SESSION",
-            Self::UnknownSession => "ACP_UNKNOWN_SESSION",
-            Self::PromptAlreadyActive => "ACP_PROMPT_ALREADY_ACTIVE",
-            Self::SessionNotReady => "ACP_SESSION_NOT_READY",
-            Self::LifecycleTransition => "ACP_LIFECYCLE_TRANSITION",
-            Self::ConnectionNotReady => "ACP_CONNECTION_NOT_READY",
-        }
-    }
-}
-
-/// A refusal. Carries the rule and a fixed explanation — never a payload, an
-/// identifier value or a credential.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LifecycleRejection {
-    pub rule: LifecycleRule,
-    pub detail: &'static str,
-}
-
-impl LifecycleRejection {
-    #[must_use]
-    pub const fn new(rule: LifecycleRule, detail: &'static str) -> Self {
-        Self { rule, detail }
-    }
-
-    #[must_use]
-    pub const fn code(&self) -> &'static str {
-        self.rule.code()
-    }
-}
-
-impl core::fmt::Display for LifecycleRejection {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(formatter, "{}: {}", self.rule.code(), self.detail)
-    }
-}
-
-impl std::error::Error for LifecycleRejection {}
-
-// ------------------------------------------------------------ child lifecycle
-
-/// The supervised child's lifecycle, as `docs/acp.md` names it.
-///
-/// This is a *transition table*, not a label a supervisor sets by hand: a
-/// test that drives `advance` is driving the state machine's own decision.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum ChildLifecycle {
-    /// Spawned; `initialize` has not completed.
-    Starting,
-    /// Initialized; admission is open.
-    Ready,
-    /// Admission has stopped; outstanding work is being resolved.
-    Draining,
-    /// Admission had already stopped when the process was reaped.
-    ///
-    /// This records **who ended the child** — the supervisor, deliberately,
-    /// having drained first — not *how the process died*. There is no graceful
-    /// stdin close or grace period behind it; `docs/acp.md`'s bounded grace
-    /// period is not implemented. Do not read `Stopped` as "exited cleanly".
-    Stopped,
-    /// The process is gone after startup failure, a protocol violation or a
-    /// crash.
-    Failed,
-}
-
-impl ChildLifecycle {
-    /// Whether this state admits new work.
-    #[must_use]
-    pub const fn admits(self) -> bool {
-        matches!(self, Self::Ready)
-    }
-
-    /// Whether the process is gone for good.
-    #[must_use]
-    pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Stopped | Self::Failed)
-    }
-
-    /// Apply one lifecycle event.
-    ///
-    /// # Errors
-    /// [`LifecycleRule::LifecycleTransition`] when the event is not legal in
-    /// this state. In particular no event leaves a terminal state, and
-    /// `Stopped` is reachable only through `Draining`: a process that vanished
-    /// while it was still admitting work `Failed`.
-    pub const fn advance(self, event: LifecycleEvent) -> Result<Self, LifecycleRejection> {
-        let refused = LifecycleRejection::new(
-            LifecycleRule::LifecycleTransition,
-            "the lifecycle does not allow this event in this state",
-        );
-        match (self, event) {
-            (Self::Starting, LifecycleEvent::Initialized) => Ok(Self::Ready),
-            (Self::Starting | Self::Ready, LifecycleEvent::DrainRequested) => Ok(Self::Draining),
-            (Self::Draining, LifecycleEvent::Reaped) => Ok(Self::Stopped),
-            (Self::Starting | Self::Ready | Self::Draining, LifecycleEvent::Failed) => {
-                Ok(Self::Failed)
-            }
-            // A child that disappeared while still admitting work did not stop
-            // in an orderly way, whatever the exit status said.
-            (Self::Starting | Self::Ready, LifecycleEvent::Reaped) => Ok(Self::Failed),
-            _ => Err(refused),
-        }
-    }
-}
-
-/// What happened to the child.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum LifecycleEvent {
-    /// `initialize` completed and was accepted.
-    Initialized,
-    /// Shutdown, revocation, deadline expiry or subscriber loss.
-    DrainRequested,
-    /// The process was waited on.
-    Reaped,
-    /// Startup failure, a protocol violation on stdout, or a crash.
-    Failed,
 }
 
 // ------------------------------------------------------------ callback table

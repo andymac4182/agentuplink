@@ -48,6 +48,7 @@
 //! caller-supplied observations and never reads `Instant`.
 
 pub mod bridge;
+mod capacity;
 pub mod child;
 pub mod config;
 pub mod sse;

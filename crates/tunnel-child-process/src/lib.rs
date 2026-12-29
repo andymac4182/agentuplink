@@ -36,6 +36,7 @@
 //! group and escapes both the supervisor and the sentinel).
 
 pub mod phase;
+mod phase_state;
 pub mod process;
 pub mod stdio;
 

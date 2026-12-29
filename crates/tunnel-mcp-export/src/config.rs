@@ -34,8 +34,13 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+use super::resource_limits::{max_children_ok, session_idle_seconds_ok};
 use serde::{Deserialize, Serialize};
 use tunnel_mcp::{McpLimits, McpProfile};
+
+pub use super::resource_limits::{
+    DEFAULT_MAX_CHILDREN, DEFAULT_SESSION_IDLE_SECONDS, MAX_CHILDREN, MAX_SESSION_IDLE_SECONDS,
+};
 
 /// The most arguments a stdio command may have.
 pub const MAX_ARGS: usize = 64;
@@ -43,10 +48,6 @@ pub const MAX_ARGS: usize = 64;
 pub const MAX_ARG_LEN: usize = 4096;
 /// The most explicit plus inherited environment variables.
 pub const MAX_ENV: usize = 64;
-/// The default and maximum concurrent child processes of one stdio export.
-pub const DEFAULT_MAX_CHILDREN: usize = 8;
-pub const MAX_CHILDREN: usize = 64;
-
 /// One MCP export.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,11 +138,6 @@ impl std::fmt::Debug for McpBackendConfig {
         }
     }
 }
-
-/// The default legacy session idle deadline (10 minutes).
-pub const DEFAULT_SESSION_IDLE_SECONDS: u64 = 600;
-/// The ceiling on the legacy session idle deadline (24 hours).
-pub const MAX_SESSION_IDLE_SECONDS: u64 = 86_400;
 
 const fn default_session_idle_seconds() -> u64 {
     DEFAULT_SESSION_IDLE_SECONDS
@@ -307,12 +303,12 @@ impl McpExportConfig {
                         "mcp.backend environment names must be distinct uppercase identifiers (at most 64) with values without NUL",
                     ));
                 }
-                if *session_idle_seconds == 0 || *session_idle_seconds > MAX_SESSION_IDLE_SECONDS {
+                if !session_idle_seconds_ok(*session_idle_seconds) {
                     return Err(McpConfigError(
                         "mcp.backend.session_idle_seconds must be between 1 and 86400",
                     ));
                 }
-                if *max_children == 0 || *max_children > MAX_CHILDREN {
+                if !max_children_ok(*max_children) {
                     return Err(McpConfigError(
                         "mcp.backend.max_children must be between 1 and 64",
                     ));
@@ -340,7 +336,7 @@ impl McpExportConfig {
                         "mcp.backend.bearer_token_file must be an absolute path",
                     ));
                 }
-                if *session_idle_seconds == 0 || *session_idle_seconds > MAX_SESSION_IDLE_SECONDS {
+                if !session_idle_seconds_ok(*session_idle_seconds) {
                     return Err(McpConfigError(
                         "mcp.backend.session_idle_seconds must be between 1 and 86400",
                     ));

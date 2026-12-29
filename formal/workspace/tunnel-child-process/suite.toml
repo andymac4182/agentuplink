@@ -1,0 +1,9 @@
+theorems = [
+    "ChildProcess.kill_before_reap_is_remembered",
+    "ChildProcess.kill_after_natural_reap_is_remembered",
+    "ChildProcess.repeated_kill_is_refused",
+    "ChildProcess.second_reap_is_refused",
+]
+
+[harnesses]
+phase_transition_table_and_flags_are_consistent = 5

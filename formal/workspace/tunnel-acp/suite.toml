@@ -1,0 +1,9 @@
+theorems = [
+    "AcpLifecycle.terminal_states_do_not_admit",
+    "AcpLifecycle.stopped_only_follows_draining",
+    "AcpLifecycle.reaped_before_drain_fails",
+    "AcpLifecycle.draining_reap_stops",
+]
+
+[harnesses]
+child_lifecycle_transition_table_is_closed = 5

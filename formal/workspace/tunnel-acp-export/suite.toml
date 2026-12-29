@@ -1,0 +1,10 @@
+theorems = [
+    "AcpExportCapacity.admission_requires_both_caps",
+    "AcpExportCapacity.principal_cap_is_one_eighth",
+    "AcpExportCapacity.principal_cap_is_below_global_cap",
+    "AcpExportCapacity.full_global_table_refuses",
+    "AcpExportCapacity.full_principal_table_refuses",
+]
+
+[harnesses]
+connection_admission_enforces_global_and_principal_caps = 4
