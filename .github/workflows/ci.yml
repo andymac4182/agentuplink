@@ -270,14 +270,28 @@ jobs:
       - name: Install standalone mesh MSRV
         if: runner.os == 'Linux'
         run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Restore standalone mesh compiler cache
+        if: runner.os == 'Linux'
+        id: mesh-msrv-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/mesh-consumer-msrv-target
+          key: mesh-msrv-1.95.0-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml', '.github/workflows/ci.yml', 'scripts/check-crate-boundaries.py', 'crates/**/Cargo.toml', 'vendor/**/Cargo.toml') }}
       - name: Qualify standalone mesh consumers on Rust 1.95.0
         if: runner.os == 'Linux'
         run: >-
           python3 -P scripts/check-crate-boundaries.py --mesh-msrv --compile
           --target-dir "$RUNNER_TEMP/mesh-consumer-msrv-target"
+          --report-build-states
           --evidence-json "$RUNNER_TEMP/mesh-consumer-msrv.json"
           --require-profile mesh-transport-http2-consumer
           --require-profile mesh-transport-http2-http3-consumer
+      - name: Save standalone mesh compiler cache
+        if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.mesh-msrv-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/mesh-consumer-msrv-target
+          key: ${{ steps.mesh-msrv-cache.outputs.cache-primary-key }}
       - name: Upload standalone mesh qualification evidence
         if: always() && runner.os == 'Linux'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

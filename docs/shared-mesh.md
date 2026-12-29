@@ -241,6 +241,19 @@ The timing covers the Cargo commands in the report. The two target
 writer and context controls passed, and Rust 1.100.1 passed the 14
 graph-only boundary profiles.
 
+Linux CI restores a dedicated Rust 1.95.0 consumer target keyed by runner
+architecture, the lockfile, manifests and build configuration. Every run
+still executes the locked checks. Only a successful main push saves the
+compiled target. The qualification logs report reused and rebuilt Cargo
+units for both cache hits and misses.
+
+At `9ff60d93`, the 15 Cargo commands for 14 standalone profiles took
+39.26 s on a local macOS arm64 target following an all-feature test build.
+An immediate repeat took 3.72 s, reused 543 reported units, and rebuilt
+only the temporary smoke executable. Both runs produced identical locked
+evidence. These times cover local Cargo commands. Hosted end-to-end
+savings still need a restore hit and its measured download time.
+
 ## Buffers and latency
 
 On receive, detach slices from larger buffers and release empty frames
