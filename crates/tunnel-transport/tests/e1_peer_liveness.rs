@@ -1075,10 +1075,24 @@ async fn a_vanished_peer_costs_a_new_request_about_a_second() -> TestResult {
     let pki = FixturePki::new();
     let client_leaf = pki.issue_peer("silence-client");
     let server_leaf = pki.issue_peer("silence-server");
+    let healthy_leaf = pki.issue_peer("healthy-peer");
     let limits = silence_limits();
     let server = Server::start(&pki, &server_leaf, &client_leaf, &limits);
     let path = Path::start(server.address).await?;
-    let client = client(&pki, &client_leaf, &server_leaf, &limits);
+    let healthy = Server::start(&pki, &healthy_leaf, &client_leaf, &limits);
+    let pins = [
+        spki_sha256_from_der(&server_leaf.der)?,
+        spki_sha256_from_der(&healthy_leaf.der)?,
+    ];
+    let client = client_of(&pki, &client_leaf, &pins, &limits);
+    let healthy_connection = client
+        .connect(PeerDestination::new(healthy.address, SERVER_NAME))
+        .await?;
+    timeout(
+        SETUP_TIMEOUT,
+        echo("before loss", healthy_connection.clone()),
+    )
+    .await??;
     let destination = PeerDestination::new(path.address, SERVER_NAME);
 
     let connection = client.connect(destination.clone()).await?;
@@ -1107,6 +1121,12 @@ async fn a_vanished_peer_costs_a_new_request_about_a_second() -> TestResult {
     assert!(matches!(error, PeerTransportError::Silent), "{error}");
     assert!(asked.elapsed() < Duration::from_millis(200));
 
+    timeout(
+        SETUP_TIMEOUT,
+        echo("during loss", healthy_connection.clone()),
+    )
+    .await??;
+
     let error = open.recv_chunk().await.expect_err("the connection ends");
     let closed = cut_at.elapsed();
     assert!(matches!(error, PeerTransportError::Silent), "{error}");
@@ -1132,6 +1152,7 @@ async fn a_vanished_peer_costs_a_new_request_about_a_second() -> TestResult {
     );
     // Nothing reached the peer after it was gone, and nothing was repeated.
     assert_eq!(server.handlers_completed.load(Ordering::Acquire), 1);
+    timeout(SETUP_TIMEOUT, echo("after closure", healthy_connection)).await??;
     let _ = client.shutdown().await;
     Ok(())
 }

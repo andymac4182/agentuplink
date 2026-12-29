@@ -120,6 +120,17 @@ fn pack_window(started_ms: u64, admitted: u64) -> u64 {
     (started_ms << ADMITTED_BITS) | (admitted & ADMITTED_MASK)
 }
 
+/// One update to the packed per-key window. Suppression leaves the word intact.
+pub(crate) fn admit_window(state: u64, now_ms: u64, window_ms: u64, burst: u32) -> Option<u64> {
+    let started_ms = state >> ADMITTED_BITS;
+    let (start, admitted) = if now_ms.saturating_sub(started_ms) >= window_ms {
+        (now_ms, 0)
+    } else {
+        (started_ms, state & ADMITTED_MASK)
+    };
+    (admitted < u64::from(burst)).then(|| pack_window(start, admitted + 1))
+}
+
 impl RefusalLogLimiter {
     /// A limiter admitting `burst` lines per `window` for each key.
     #[must_use]
@@ -155,18 +166,10 @@ impl RefusalLogLimiter {
             state: AtomicU64::new(pack_window(now_ms, 0)),
             suppressed: AtomicU64::new(0),
         });
-        let burst = u64::from(self.burst);
         let admitted = entry
             .state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                let mut started_ms = state >> ADMITTED_BITS;
-                let mut admitted = state & ADMITTED_MASK;
-                if now_ms.saturating_sub(started_ms) >= self.window_ms {
-                    started_ms = now_ms;
-                    admitted = 0;
-                }
-                // `None` leaves the word as it is: the line is suppressed.
-                (admitted < burst).then(|| pack_window(started_ms, admitted + 1))
+                admit_window(state, now_ms, self.window_ms, self.burst)
             })
             .is_ok();
         if admitted {
