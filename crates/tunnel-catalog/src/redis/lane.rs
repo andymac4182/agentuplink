@@ -2778,8 +2778,27 @@ mod tests {
         run_id: &str,
         group: &Arc<LaneGroup>,
     ) -> AuthorityLane {
+        let connection = open_with_outer_deadline_only(connector, run_id).await;
+        AuthorityLane::new(
+            connector.clone(),
+            connection,
+            run_id.to_owned(),
+            Arc::clone(group),
+        )
+    }
+
+    async fn open_with_outer_deadline_only(
+        connector: &Connector,
+        run_id: &str,
+    ) -> BatchedConnection {
         let Connector::RedisRs(with) = connector else {
-            return verified_lane(connector, run_id, group).await;
+            let (connection, observed_run_id) =
+                tokio::time::timeout(TEST_DEADLINE, connector.open())
+                    .await
+                    .expect("bounded startup connection")
+                    .expect("verified startup connection");
+            assert_eq!(observed_run_id, run_id);
+            return connection;
         };
         let config = redis::AsyncConnectionConfig::new().set_response_timeout(None);
         let connection = tokio::time::timeout(
@@ -2790,12 +2809,7 @@ mod tests {
         .await
         .expect("bounded startup connection")
         .expect("startup connection without a response timeout");
-        AuthorityLane::new(
-            connector.clone(),
-            BatchedConnection::new(connection),
-            run_id.to_owned(),
-            Arc::clone(group),
-        )
+        BatchedConnection::new(connection)
     }
 
     /// Queue [`QUEUED_CALLERS`] pings behind a reply that takes
@@ -3673,6 +3687,22 @@ mod tests {
         lookups: Arc<AtomicUsize>,
     }
 
+    impl GatedResolver {
+        fn connector(self, over: Over) -> Connector {
+            match over {
+                Over::RedisRs => Connector::redis_rs(
+                    redis::Client::open(format!(
+                        "redis://gated-reconnect.invalid:{}/",
+                        self.address.port()
+                    ))
+                    .expect("gated resolver URL"),
+                    connection_config(REDIS_CONNECT_TIMEOUT).set_dns_resolver(self),
+                ),
+                Over::Transport => Connector::over(self),
+            }
+        }
+    }
+
     impl redis::io::AsyncDNSResolver for GatedResolver {
         fn resolve<'a, 'b: 'a>(
             &'a self,
@@ -3753,14 +3783,7 @@ mod tests {
             address: std::net::SocketAddr::from(([127, 0, 0, 1], server.port)),
             lookups: Arc::clone(&lookups),
         };
-        let slow = match over {
-            Over::RedisRs => Connector::redis_rs(
-                redis::Client::open(format!("redis://m6c74-cold-dns.invalid:{}/", server.port))
-                    .expect("slow-resolver URL"),
-                connection_config(REDIS_CONNECT_TIMEOUT).set_dns_resolver(resolver),
-            ),
-            Over::Transport => Connector::over(resolver),
-        };
+        let slow = resolver.connector(over);
         let lane = Arc::new(AuthorityLane::new(
             slow,
             connection,
@@ -3884,7 +3907,20 @@ mod tests {
         let server = FakeAuthority::start("lane-run-a").await;
         let connector = over.connector(&server.url());
         let group = Arc::new(LaneGroup::default());
-        let lane = Arc::new(lane_with_outer_deadline_only(&connector, "lane-run-a", &group).await);
+        let connection = open_with_outer_deadline_only(&connector, "lane-run-a").await;
+        let (release_reconnect, release) = watch::channel(false);
+        let reconnect = GatedResolver {
+            release,
+            address: std::net::SocketAddr::from(([127, 0, 0, 1], server.port)),
+            lookups: Arc::new(AtomicUsize::new(0)),
+        }
+        .connector(over);
+        let lane = Arc::new(AuthorityLane::new(
+            reconnect,
+            connection,
+            "lane-run-a".to_owned(),
+            Arc::clone(&group),
+        ));
         assert_eq!(ping(&lane).await.expect("healthy lane"), "PONG");
 
         // A sibling lane observed a loss: this lane must probe first.
@@ -3911,7 +3947,10 @@ mod tests {
             }
         }
 
+        // A caller may have started reconnecting before its deadline. Let
+        // that attempt reach the authority only after the delay is cleared.
         server.set_reply_delay(Duration::ZERO);
+        release_reconnect.send_replace(true);
         assert_eq!(ping(&lane).await.expect("the lane serves"), "PONG");
         assert_eq!(server.accepted(), 2, "one new connection");
         assert_eq!(
