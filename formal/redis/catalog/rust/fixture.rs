@@ -3,12 +3,92 @@ use std::{
     future::{Future, poll_fn},
     pin::Pin,
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
-    },
+    sync::atomic::{AtomicU8, Ordering},
     task::{Context, Poll, Waker},
 };
+
+// The proof crate is single-threaded. Keep the shared-ticket aliasing but
+// avoid asking CBMC to model Arc's reference-count atomics; the ticket word
+// itself remains the production AtomicU8.
+#[cfg(kani)]
+type Arc<T> = Rc<T>;
+#[cfg(test)]
+use std::sync::Arc;
+
+// Kani's FIFO projection needs at most three gathered items from its
+// two-entry queue. Keep that finite batch inline so allocator and pointer
+// machinery do not dominate the selection proof. Each FIFO harness asserts
+// that the tracked overflow flag stays clear.
+#[cfg(kani)]
+struct FixedBatch<T> {
+    first: Option<T>,
+    second: Option<T>,
+    third: Option<T>,
+    fourth: Option<T>,
+    len: u8,
+    overflow: bool,
+}
+#[cfg(kani)]
+impl<T> FixedBatch<T> {
+    fn new() -> Self {
+        Self {
+            first: None,
+            second: None,
+            third: None,
+            fourth: None,
+            len: 0,
+            overflow: false,
+        }
+    }
+
+    fn push(&mut self, item: T) {
+        match self.len {
+            0 => {
+                self.first = Some(item);
+                self.len = 1;
+            }
+            1 => {
+                self.second = Some(item);
+                self.len = 2;
+            }
+            2 => {
+                self.third = Some(item);
+                self.len = 3;
+            }
+            3 => {
+                self.fourth = Some(item);
+                self.len = 4;
+            }
+            _ => self.overflow = true,
+        }
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn within_capacity(&self) -> bool {
+        !self.overflow
+    }
+
+    fn first(&self) -> Option<&T> {
+        self.get(0)
+    }
+
+    fn get(&self, index: usize) -> Option<&T> {
+        match index {
+            0 if self.len >= 1 => self.first.as_ref(),
+            1 if self.len >= 2 => self.second.as_ref(),
+            2 if self.len >= 3 => self.third.as_ref(),
+            3 if self.len >= 4 => self.fourth.as_ref(),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RedisError {
@@ -69,6 +149,19 @@ impl Instant {
     }
 }
 
+// Selection observes only whether a due time is before, at, or after the
+// fixed Kani sample. Quotient the full byte domain by that exact predicate;
+// the harness still quantifies over every original due byte and checks the
+// representative preserves the sampled comparison.
+#[cfg(kani)]
+fn sampled_deadline(due: u8) -> Instant {
+    let now = Instant::now();
+    let live = now < Instant(due);
+    let representative = Instant(if live { now.0 + 1 } else { now.0 });
+    assert!((now < representative) == live, "deadline class changed");
+    representative
+}
+
 mod redis {
     #[allow(dead_code)]
     pub enum ErrorKind {
@@ -112,7 +205,10 @@ mod mpsc {
             #[cfg(test)]
             let next = self.0.next();
             #[cfg(kani)]
-            let next = self.0.take().or_else(|| self.1.take());
+            let next = match self.0.take() {
+                Some(next) => Some(next),
+                None => self.1.take(),
+            };
             next.ok_or(())
         }
         pub async fn recv(&mut self) -> Option<T> {

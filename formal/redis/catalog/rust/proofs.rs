@@ -43,6 +43,7 @@ fn admission() {
     }
     let mut left = None;
     let group = gather(w, &mut left, &mut mpsc::Receiver(None, None));
+    assert!(group.within_capacity());
     let expected = !closed && !cancelled && !matches!(due, Some(0 | 1));
     assert!(left.is_none());
     let state = if expected {
@@ -330,36 +331,4 @@ fn reply_three() {
         "cancelled middle of three"
     );
     kani::cover!(exact && !closed && x < y && y < z, "three live receivers");
-}
-
-// A cancelled second single must not consume a slot in the outbound group.
-#[kani::proof]
-#[kani::unwind(3)]
-fn follower() {
-    let cancelled: bool = kani::any();
-    let mut b = one(2);
-    let caller = connection(&b.ticket);
-    let answer = b.reply.observe();
-    let due: u8 = kani::any();
-    b.deadline = Some(Instant(due));
-    if cancelled {
-        assert!(!caller.has_sent());
-    }
-    let mut q = mpsc::Receiver(Some(b), None);
-    let mut left = None;
-    let group = gather(one(1), &mut left, &mut q);
-    let sent = !cancelled && due > 1;
-    assert!(left.is_none() && ready(next(&mut left, &mut q)).is_none());
-    let classified = caller.has_sent();
-    assert!(
-        group.len() == 1 + usize::from(sent)
-            && group.first().map(tag) == Some(1)
-            && group.get(1).map(tag) == sent.then_some(2)
-            && classified == sent
-            && answer.take() == (!sent).then_some(Err(RedisError::Timeout)),
-        "wrong second admission"
-    );
-    kani::cover!(sent, "both accepted");
-    kani::cover!(!cancelled && due == 1, "second at deadline");
-    kani::cover!(cancelled && due > 1, "cancelled follower");
 }

@@ -43,7 +43,7 @@ HARNESSES = {
     "atomic_pipeline": 2,
     "ordinary_pipeline": 2,
     "coalesced": 2,
-    "follower": 3,
+    "fifo::follower": 3,
     "fifo::live_pipeline": 2,
     "fifo::refused_pipeline": 2,
 }
@@ -84,7 +84,7 @@ MUTATIONS = [
     ("first_poll", "Poll::Ready(future.as_mut().poll(context))",
      "let _ = future.as_mut().poll(context); Poll::Ready(future.as_mut().poll(context))",
      "repolled the handoff"),
-    ("follower", "if leaves(&next) {", "if next.ticket.settle(Ticket::SENT) {",
+    ("fifo::follower", "if leaves(&next) {", "if next.ticket.settle(Ticket::SENT) {",
      "wrong second admission"),
     ("fifo::live_pipeline", "let mut bytes = first.work.size();", "let mut bytes = Some(0);",
      "pipeline went with successor"),
@@ -177,6 +177,19 @@ def excerpts(src, item, checks_counts, bounded_scan):
                     "                 results: RedisResult<Vec<G>>) -> bool {",
                     span("    match results {", "/// The values of each piece of work.")]
 
+    queue_next = item(src, "async fn next(")
+    queue_gather = item(src, "fn gather(")
+    if queue_gather.count("Ticket::SENT") != 1:
+        raise SystemExit("Ambiguous ticket settlement in gather")
+    # Let the FIFO submodule instantiate the exact gather body over its
+    # single-writer ticket and finite-batch abstractions. Rust tests retain
+    # the original Vec and production ticket.
+    queue_gather = queue_gather.replace("Ticket::SENT", "<$ticket>::SENT")
+    if queue_gather.count(") -> Vec<Waiting> {") != 1 or queue_gather.count("let mut batch = Vec::new();") != 1:
+        raise SystemExit("Ambiguous gather batch construction")
+    queue_gather = queue_gather.replace(") -> Vec<Waiting> {", ") -> $batch {")
+    queue_gather = queue_gather.replace("let mut batch = Vec::new();", "let mut batch = <$batch>::new();")
+
     return "\n".join([
         "#[cfg(test)]",
         f"const CHECKS_COUNTS: bool = {str(checks_counts).lower()};",
@@ -191,11 +204,14 @@ def excerpts(src, item, checks_counts, bounded_scan):
         item(src, "impl Batches {"),
         item(src, "impl ConnectionLike for BatchedConnection {"),
         # Instantiate the same two bodies for shared and inline tickets.
-        "macro_rules! queue_methods { () => {",
-        item(src, "async fn next("),
-        item(src, "fn gather("),
+        "macro_rules! queue_methods { ($ticket:ty, $batch:ty) => {",
+        queue_next,
+        queue_gather,
         "} }",
-        "queue_methods!();",
+        "#[cfg(test)]",
+        "queue_methods!(Ticket, Vec<Waiting>);",
+        "#[cfg(kani)]",
+        "queue_methods!(Ticket, FixedBatch<Waiting>);",
         span("async fn poll_once<", "async fn next("),
         # Factor send at the external select. Keep its original work/reply
         # split, request and delivery branch, including reverse pop order.
@@ -321,6 +337,7 @@ def kani(work, crate, runner, original, selected, negative):
     runner.ROOT = crate
     driver = work / "tools/kani-0.69.0/bin/kani-driver"
     env = dict(os.environ, RUSTUP_TOOLCHAIN="beta-2026-12-22",
+               CARGO_PROFILE_DEV_OPT_LEVEL="2",
                PATH=str(driver.parent) + os.pathsep + os.environ["PATH"])
     args = [driver, "kani", "--manifest-path", crate / "Cargo.toml", "--lib", "-j", "1"]
     names = {f"batch::proofs::{k}": v for k, v in HARNESSES.items()

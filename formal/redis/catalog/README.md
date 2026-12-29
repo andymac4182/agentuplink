@@ -136,10 +136,16 @@ use a successful reservation and a permanently pending answer. They check
 the first poll, shared ticket and queued fields. The request harnesses use
 an independent expected sink call and symbolic answers. Only the executable
 Rust tests compose the adapter, selection, request, delivery and sentinel.
-The bounded queue holds two items behind the first. The three
-[FIFO checks](rust/fifo.rs) instantiate the same `next` and `gather` with
-inline atomic tickets and always-open recipients. The other selection checks
-and Rust regressions keep `Waiting` and real `Arc<Ticket>` sharing.
+The bounded queue holds two items behind the first. The four
+[FIFO checks](rust/fifo.rs) instantiate the same `next` and `gather` bodies.
+Kani uses a four-slot inline batch, enough for the first item plus both queue
+slots, and each FIFO proof checks that its overflow flag stays clear. The
+boundary and pipeline checks use single-writer ticket cells. The follower
+check keeps a shared `AtomicU8` ticket and observes timeout delivery. The
+separate `ticket` and `admission` checks also exercise the production ticket
+word. Kani aliases `Arc` to `Rc` in the single-threaded fixture to avoid
+reference-count atomics; the executable Rust tests use `std::sync::Arc` and
+the original `Vec` batch.
 
 The Kani inventory has 15 harnesses, 43 cover sites and 20 mutations.
 
@@ -148,7 +154,7 @@ The Kani inventory has 15 harnesses, 43 cover sites and 20 mutations.
 | `ticket` | Four independent dispatch or cancellation choices on one word | 5 | 4 |
 | `reset` | Prior sent or waiting, arbitrary new deadline | 4 | 2 |
 | `admission` | Open/closed, cancellation, optional byte deadline at tick 1 | 3 | 6 |
-| `follower` | Accepted single then independently cancelled or timed single | 3 | 3 |
+| `fifo::follower` | Accepted single then independently cancelled or timed single | 3 | 3 |
 | `fifo::boundary` | A, deferred pipeline with arbitrary `usize` offset and count, B. Includes both real shapes. | 2 | 3 |
 | `fifo::live_pipeline` | Transaction due after tick 1, then B | 2 | 2 |
 | `fifo::refused_pipeline` | Ordinary pipeline due at 0 or 1, timeout observed, then B | 2 | 2 |
@@ -200,19 +206,24 @@ using a budget of 256 for the integrated driver and the available queue
 length for the two older snapshots. The verifier checks the axiom reports
 for both comparisons. The small Kani queues cannot reach this limit.
 
-The correspondence outside the finite comparison is manual. Kani checks
-sequential atomics. The arguments assume a linearization order for the
-strong CAS operations, ordinary integer arithmetic without overflow,
-successful allocation, a single gathering owner, and FIFO input. They
-exclude concurrent memory-model verification, Tokio scheduling, queue
-fairness and wakeups, encoding, transport, silence and reconnect behavior,
-Redis execution, replay above this wrapper and application side effects.
+The correspondence outside the finite comparison is manual. Kani checks the
+shared ticket's sequential atomic behavior, while FIFO-only single-writer
+cells model the same transitions without shared access. The arguments assume
+a linearization order for strong CAS operations, ordinary integer arithmetic
+without overflow, successful allocation, a single gathering owner, and FIFO
+input. They exclude concurrent memory-model verification, Tokio scheduling,
+queue fairness and wakeups, encoding, transport, silence and reconnect
+behavior, Redis execution, replay above this wrapper and application side
+effects.
 
 ## Report checks
 
 [reports.py](reports.py) wraps the private copy of the pinned reader in
-memory. A positive result requires zero unreachable checks, including
-helper and closure assertions, and every distinct cover. Both modes check
+memory. A positive result rejects every unreachable assertion and every
+unclassified unreachable check, including helper and closure properties. An
+unreachable `.panic.N` endpoint is accepted because it records that the
+corresponding panic path cannot occur; it remains counted and identified in
+the report. Every distinct cover must still be satisfied. Both modes check
 warnings, proof and unwind settings, unsupported-operation guards, unresolved
 statuses, IDs, counts and the run summary. A successful unsupported-operation
 guard alone cannot establish a proof. The audit also checks the expected
@@ -322,14 +333,14 @@ rm -r -- "$work"
 
 ## Development limits
 
-A three-item check with shared tickets initially hit 20 seconds. With
-smaller payload tags the shared-ticket boundary passed, including its
-control. Additional trials with the pipeline at the head, shared tickets
-and allocated payloads hit 30 seconds, both together and separately. Those
-trials are inconclusive. The listed FIFO harnesses instead keep each word
-inline and split the two deadline domains. The Rust table covers those
-cases with shared tickets. No workspace build, live Redis, hosted CI or
-deployment is part of this check.
+The fixed Kani batch and ticket fixture remove allocator and reference-count
+work from the bounded FIFO search. `fifo::follower` still proves the shared
+ticket and timeout outcome, while separate `ticket` and `admission` proofs
+cover the production `AtomicU8` transition behavior. Deadline representatives
+preserve the exact `Instant::now() < deadline` predicate for every input byte.
+The finite queue has at most two queued entries plus the initial item; it
+does not establish behavior for a larger Kani queue. No workspace build,
+live Redis, hosted CI or deployment is part of this check.
 
 ## Local evidence
 
@@ -358,8 +369,48 @@ also showed that recording only winners could conceal the difference
 between consuming 256 then 1 and consuming 255 then 2 on a closed head.
 The four traces above now check consumption as well as winners.
 
-The combined rerun awaits the shared build slot. The earlier runs below
-cover different production and proof sources.
+The 2026-12-29 FIFO Kani follow-up is below. An unfiltered
+`verify.py --negative` attempt passed its Rust and Lean checks but did not
+clear all Kani harnesses. This follow-up records the four FIFO harnesses and
+does not claim all 15. The earlier runs below cover different production and
+proof sources.
+
+### FIFO solver follow-up
+
+On `c4d5e38b` with the pinned macOS Kani 0.69.0 and CBMC 6.11.0 tools, this
+selected negative run completed all four FIFO proofs and their mutations:
+
+```sh
+python3 -I -B formal/redis/catalog/verify.py "$work" --only kani \
+    --harness fifo::boundary \
+    --harness fifo::live_pipeline \
+    --harness fifo::refused_pipeline \
+    --harness fifo::follower --negative
+```
+
+| Kani harness | Reached covers | Solver seconds |
+| --- | ---: | ---: |
+| `fifo::boundary` | 3 / 3 | 3.952 |
+| `fifo::live_pipeline` | 2 / 2 | 1.040 |
+| `fifo::refused_pipeline` | 2 / 2 | 0.782 |
+| `fifo::follower` | 3 / 3 | 2.923 |
+
+All four mutations failed on their named diagnostics. The positive reports
+had only classified unreachable panic endpoints: 4 for boundary, 5 for live
+pipeline, 1 for refused pipeline and 1 for follower. The report check still
+rejects every unreachable assertion and every unclassified check.
+
+The Kani batch has four inline slots for the initial item and the two queued
+items in these models. Each proof checks the overflow flag. `sampled_deadline`
+maps each arbitrary byte deadline to a representative with the same sampled
+`now < due` result. The follower's shared ticket and timeout are observed
+through static atomic words. These proofs do not model concurrent memory
+ordering, a full 256-entry queue or live Redis.
+
+The unfiltered Kani run did not complete in this follow-up: `coalesced`
+reached its 30-second harness timeout, and other root harnesses had separate
+cover, unwind or report issues. The focused results above do not clear those
+remaining harnesses.
 
 ### Review follow-up
 

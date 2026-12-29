@@ -48,9 +48,18 @@ def check_harness(h, required, negative):
             and [p["id"] for p in failed] == check["failure"], f"Missing or collateral failure in {name}")
 
     if negative is None:
-        # IDs do not establish irrelevance. This includes helpers and closures,
-        # even if their names have no harness (or batch module) prefix.
-        require(not check["unreachable"], f"Unreachable check in {name}: {check['unreachable']}")
+        # A dead assertion could hide a vacuous proof. A dead panic endpoint
+        # instead records that the corresponding panic path is impossible.
+        # Classify every property, including helpers and closures, without
+        # relying on its name or module prefix.
+        dead_assertions = [i for i in check["unreachable"]
+                           if re.search(r"(?:^|\.)assertion\.\d+$", i)]
+        other_dead = [i for i in check["unreachable"]
+                      if not re.search(r"(?:^|\.)panic\.\d+$", i)]
+        require(not dead_assertions, f"Unreachable assertion in {name}: {dead_assertions}")
+        require(not other_dead, f"Unclassified dead diagnostic in {name}: {other_dead}")
+        require(not any(i.startswith(name + ".") for i in check["unreachable"]),
+                f"Unreachable harness property in {name}")
         require(h["failure_kind"] == "NONE" and check["success"] > len(guards)
                 and len(cover["satisfied"]) == required, f"Incomplete positive evidence in {name}")
         return
@@ -158,10 +167,16 @@ def self_test(validate):
     trial()
     trial(named)
     trial(prop("assertion", reason))
-    trial(named, dead=(helper + ".panic.2",))
-    for owner in (name, helper, "batch::proofs::submission", "helper"):
-        for kind in ("assertion", "panic"):
-            trial(dead=(f"{owner}.{kind}.7",), reject="Unreachable check")
+    # An unreachable panic endpoint proves that panic path cannot occur. It
+    # stays in the property inventory and is allowed in positive results.
+    trial(dead=(helper + ".panic.2",))
+    trial(dead=(name + ".assertion.7",), reject="Unreachable assertion")
+    trial(dead=(name + ".panic.7",), reject="Unreachable harness property")
+    trial(dead=(name + ".unwind.7",), reject="Unclassified dead diagnostic")
+    for owner in (helper, "batch::proofs::submission", "helper"):
+        trial(dead=(f"{owner}.assertion.7",), reject="Unreachable assertion")
+        trial(dead=(f"{owner}.panic.7",))
+        trial(dead=(f"{owner}.unwind.7",), reject="Unclassified dead diagnostic")
     for kind in ("unwind", "recursion", "unsupported_construct", "missing_definition"):
         trial(named, prop(kind, "additional failure"), reject="collateral failure")
         trial(prop(kind, reason), reject="Wrong counterexample")
