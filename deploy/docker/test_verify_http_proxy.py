@@ -11,8 +11,11 @@ from __future__ import annotations
 from contextlib import contextmanager
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -171,6 +174,58 @@ class VerifyHttpProxyTests(unittest.TestCase):
         self.assertIn("log_message(self, *_args)", GATE.UPSTREAM_SCRIPT)
         self.assertIn("os.chown(path, 65532, 65532)", GATE.STAGE_SCRIPT)
         self.assertIn('os.chmod(path, 0o600)', GATE.STAGE_SCRIPT)
+
+
+class PinnedImagePullTests(unittest.TestCase):
+    digest = "sha256:" + "a" * 64
+    script = SCRIPT.resolve().parents[2] / "scripts/ci/pull-pinned-library-image.sh"
+
+    def pull(self, image, registry, *platform):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, source in {
+                "timeout": 'shift; exec "$@"',
+                "sleep": 'printf "sleep %s\\n" "$*" >>"$TRACE"',
+                "docker": (
+                    'printf "%s\\n" "$*" >>"$TRACE"\n'
+                    'for last do :; done\n'
+                    'case "$last" in "$GOOD/"*) exit 0 ;; *) exit 1 ;; esac'
+                ),
+            }.items():
+                stub = root / name
+                stub.write_text("#!/bin/sh\n" + source + "\n")
+                stub.chmod(0o700)
+            trace = root / "trace"
+            trace.touch()
+            result = subprocess.run(
+                ["bash", self.script, image, *platform],
+                env=dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
+                         TRACE=str(trace), GOOD=registry),
+                capture_output=True, text=True, timeout=10,
+            )
+            return result, trace.read_text().splitlines()
+
+    def test_fallback_preserves_image_digest_and_platform(self):
+        image = f"redis:8.4.0-alpine@{self.digest}"
+        result, trace = self.pull(image, "mirror.gcr.io", "linux/amd64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), f"mirror.gcr.io/library/{image}")
+        self.assertEqual(trace, [
+            f"pull --quiet --platform linux/amd64 docker.io/library/{image}",
+            f"pull --quiet --platform linux/amd64 mirror.gcr.io/library/{image}",
+        ])
+
+    def test_mirrors_exhaust_a_bounded_number_of_attempts(self):
+        result, trace = self.pull(f"python@{self.digest}", "none")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(sum(line.startswith("pull --quiet ") for line in trace), 9)
+        self.assertEqual([line for line in trace if line.startswith("sleep")], ["sleep 10", "sleep 20"])
+
+    def test_mutable_image_never_reaches_docker(self):
+        result, trace = self.pull("redis:latest", "docker.io")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(trace, [])
 
 
 if __name__ == "__main__":

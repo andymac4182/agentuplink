@@ -82,3 +82,12 @@ The repository task tracker records local follow-ups and proof coverage.
 - [#387 Replace the mount-rs transport fork after proving shared transport parity](https://github.com/andymac4182/agentuplink/issues/387)
 - [#388 Adopt the released cache behind an independent gateway storage interface](https://github.com/andymac4182/agentuplink/issues/388)
 - [#389 Qualify shared peer transport in an HTTP/2-only gateway](https://github.com/andymac4182/agentuplink/issues/389)
+
+## Verified closures
+
+- [#1](https://github.com/andymac4182/agentuplink/issues/1#issuecomment-8182416874)
+  Merged in #10. The Linux and macOS M1 real-socket Redis jobs passed
+  at `8a1dcbc8`, including the Linux AOF restart.
+- [#2](https://github.com/andymac4182/agentuplink/issues/2#issuecomment-8182417359)
+  The hosted M2 job at `8a1dcbc8` passed the fault suite and three
+  rotations in each of the accelerated and actual default modes.

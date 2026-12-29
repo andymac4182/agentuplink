@@ -305,8 +305,8 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
           TARGET: ${{ matrix.target }}
-          REDIS: public.ecr.aws/docker/library/redis@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
-          FIXTURE: public.ecr.aws/docker/library/python@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90
+          REDIS: redis@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
+          FIXTURE: python@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90
         run: |
           set -euo pipefail
           args=()
@@ -319,10 +319,10 @@ jobs:
               --release-binary "expected/$TARGET/bin/tunnel-$component"
             args+=("--${component%-node}-image" "$image")
           done
-          docker pull --platform "linux/$ARCH" "$REDIS"
-          docker pull --platform "linux/$ARCH" "$FIXTURE"
+          redis=$(bash scripts/ci/pull-pinned-library-image.sh "$REDIS" "linux/$ARCH")
+          fixture=$(bash scripts/ci/pull-pinned-library-image.sh "$FIXTURE" "linux/$ARCH")
           python3 -IB deploy/docker/verify-http-proxy.py "${args[@]}" \
-            --redis-image "$REDIS" --fixture-image "$FIXTURE"
+            --redis-image "$redis" --fixture-image "$fixture"
 
   publish-manifests:
     needs: [prepare, verify-http]
