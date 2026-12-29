@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-29T23:59:16+10:00
+Last updated: 2026-12-30T00:12:42+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -6432,3 +6432,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T00:01:04+10:00 | CRATE-BUILD-01 | measured build reuse | Matched Rust 1.100.1 incremental rebuild checks changed only a TCP peer unit-test comment. Both affected compile units rebuilt in the inline layout. All 187 units stayed fresh in the split layout. All 118 transport library tests passed after extraction. Broader build composition work remains open. |
 | 2026-12-29T23:57:32+10:00 | MESH-ALLOC-01 | new scope | Starting from latest observed `origin/main` `5bd57d27e6afc616f296a0a31b5f585a3874093a`, add standalone warm-cache, peer-body-handoff and coordination allocation scenarios with the #346 JSONL qualification record. Verification and matched release measurements are pending the shared Cargo slot. |
 | 2026-12-30T00:12:33+10:00 | MESH-ALLOC-01 | first completion | Compared unchanged baseline production source and the candidate in locked Rust 1.95 release builds. Each row validated 49,152 operations. The extra-allocation control and existing cache-meter release tests passed their expected outcomes. |
+| 2026-12-30T00:12:42+10:00 | T3C-74 | managed and activity-only discovery (row stays open) | AWS demo exposed a working managed host as `t3_relay` to the pinned fork. An activity-only host exposed a manual loopback endpoint on its own account and ran no managed connector. Stock v0.1.18 accepts `t3_relay` in the contract but its managed-tunnel setting helper returns false. Preserve this as a stock-client parity gap and verify activity delivery separately. |
