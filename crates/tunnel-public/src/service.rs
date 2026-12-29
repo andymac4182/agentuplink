@@ -1065,51 +1065,104 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn http1_allows_the_drain_period_then_releases_the_connection() {
-        for slow in [false, true] {
-            let (mut client, server) = tokio::io::duplex(1024);
-            let held = Arc::new(());
-            let guarded = Guarded {
-                stream: server,
-                _guard: held.clone(),
-            };
-            let started = Arc::new(Notify::new());
-            let waiting = started.clone();
-            let handler = move |_: Request<Incoming>| {
-                started.notify_one();
-                async move {
-                    if slow {
-                        std::future::pending::<()>().await;
-                    }
-                    tokio::time::sleep(DRAIN / 2).await;
-                    StatusCode::OK.into_response()
-                }
-            };
-            let stop = CancellationToken::new();
-            let serving = tokio::spawn(serve_http(guarded, handler, stop.clone()));
-            client
-                .write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n")
+    async fn a_live_tls_handshake_can_finish_just_before_its_timeout() {
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let stop = CancellationToken::new();
+        let (peer, socket) = tokio::io::duplex(32 * 1024);
+        let serve = async {
+            let mut stream = accept_tls(socket, Arc::new(server), &stop).await.unwrap();
+            stream.write_all(b"x").await.unwrap();
+            stream.flush().await.unwrap();
+        };
+        let dial = async {
+            tokio::time::sleep(HANDSHAKE_TIMEOUT - Duration::from_millis(100)).await;
+            let mut stream = tokio_rustls::TlsConnector::from(Arc::new(client))
+                .connect("localhost".try_into().unwrap(), peer)
                 .await
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(1), waiting.notified())
-                .await
-                .unwrap();
-            let began = tokio::time::Instant::now();
-            stop.cancel();
-            tokio::time::timeout(DRAIN + Duration::from_secs(1), serving)
-                .await
-                .expect("an unresponsive request must release its connection at shutdown")
-                .unwrap();
-            assert_eq!(Arc::strong_count(&held), 1);
-            let mut answer = Vec::new();
-            client.read_to_end(&mut answer).await.unwrap();
-            if slow {
-                assert!(began.elapsed() >= DRAIN);
-                assert!(answer.is_empty());
-            } else {
-                assert!(answer.starts_with(b"HTTP/1.1 200"));
+            assert_eq!(stream.read_u8().await.unwrap(), b'x');
+        };
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, async { tokio::join!(serve, dial) })
+            .await
+            .expect("the listener should still accept a timely handshake");
+    }
+
+    async fn drain_http1(answer_after: Option<Duration>) -> (Duration, Vec<u8>) {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let held = Arc::new(());
+        let guarded = Guarded {
+            stream: server,
+            _guard: held.clone(),
+        };
+        let started = Arc::new(Notify::new());
+        let waiting = started.clone();
+        let handler = move |_: Request<Incoming>| {
+            started.notify_one();
+            async move {
+                let Some(delay) = answer_after else {
+                    return std::future::pending().await;
+                };
+                tokio::time::sleep(delay).await;
+                StatusCode::OK.into_response()
             }
-        }
+        };
+        let stop = CancellationToken::new();
+        let serving = tokio::spawn(serve_http(guarded, handler, stop.clone()));
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), waiting.notified())
+            .await
+            .unwrap();
+        let began = tokio::time::Instant::now();
+        stop.cancel();
+        tokio::time::timeout(DRAIN + Duration::from_secs(1), serving)
+            .await
+            .expect("an unresponsive request must release its connection at shutdown")
+            .unwrap();
+        assert_eq!(Arc::strong_count(&held), 1);
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        (began.elapsed(), answer)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http1_allows_the_drain_period_then_releases_the_connection() {
+        let (elapsed, answer) = drain_http1(None).await;
+        assert!((DRAIN..DRAIN + Duration::from_millis(10)).contains(&elapsed));
+        assert!(answer.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http1_delivers_a_reply_just_before_the_drain_deadline() {
+        let delay = DRAIN - Duration::from_millis(100);
+        let (elapsed, answer) = drain_http1(Some(delay)).await;
+        assert!((delay..DRAIN).contains(&elapsed));
+        assert!(answer.starts_with(b"HTTP/1.1 200"));
     }
 
     async fn check_failed_device_upgrade(cancel: bool) {

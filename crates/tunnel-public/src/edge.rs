@@ -847,34 +847,47 @@ mod tests {
         assert!(place().is_some());
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn an_upgrade_can_end_before_both_sockets_arrive() {
+    async fn check_pending_upgrade(evicted: bool) {
         use crate::exchange::Why;
         use futures_util::FutureExt as _;
         use tokio::io::DuplexStream;
 
-        for evicted in [true, false] {
-            let shares = crate::share::Shares::new(1, 1);
-            let id = Uuid::from_u128(1);
-            let place = || shares.stream([192, 0, 2, 1].into(), id, "ann", id);
-            let mut held = place().unwrap();
-            let exchange = held.exchange(&mut Request::new(Body::empty()));
-            let streams = CancellationToken::new();
-            let opening = std::future::pending::<Option<(DuplexStream, DuplexStream)>>();
-            let mut carrying = std::pin::pin!(carry(opening, streams.clone(), held));
-            assert!(carrying.as_mut().now_or_never().is_none());
-            assert!(place().is_none());
+        let shares = crate::share::Shares::new(1, 1);
+        let id = Uuid::from_u128(1);
+        let place = || shares.stream([192, 0, 2, 1].into(), id, "ann", id);
+        let mut held = place().unwrap();
+        let exchange = held.exchange(&mut Request::new(Body::empty()));
+        let streams = CancellationToken::new();
+        let (mut peer, first) = tokio::io::duplex(1);
+        let opening = async move {
+            let second = std::future::pending::<DuplexStream>().await;
+            Some((first, second))
+        };
+        let mut carrying = std::pin::pin!(carry(opening, streams.clone(), held));
+        assert!(carrying.as_mut().now_or_never().is_none());
+        assert!(place().is_none());
+        assert!(peer.read(&mut [0]).now_or_never().is_none());
 
-            if evicted {
-                exchange.end(Why::TakenBack);
-            } else {
-                streams.cancel();
-            }
-            tokio::time::timeout(Duration::from_secs(1), carrying)
-                .await
-                .expect("a pending upgrade must give its place back");
-            assert!(place().is_some());
+        if evicted {
+            exchange.end(Why::TakenBack);
+        } else {
+            streams.cancel();
         }
+        tokio::time::timeout(Duration::from_secs(1), carrying)
+            .await
+            .expect("a pending upgrade must give its place back");
+        assert!(place().is_some());
+        assert_eq!(peer.read(&mut [0]).now_or_never().unwrap().unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upgrade_can_end_before_both_sockets_arrive() {
+        check_pending_upgrade(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tenant_shutdown_interrupts_an_upgrade_still_opening() {
+        check_pending_upgrade(false).await;
     }
 
     #[tokio::test(start_paused = true)]

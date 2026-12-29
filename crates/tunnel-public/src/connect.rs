@@ -320,24 +320,55 @@ mod tests {
         assert_eq!(why, "the relay closed it");
     }
 
+    async fn check_expires<F: Future<Output = Result<bool, AccessError>>>(
+        deadline: Instant,
+        check: impl Fn() -> F,
+    ) {
+        let streams = tokio_util::sync::CancellationToken::new();
+        let ends = until_ended(&streams, check);
+        let why = tokio::time::timeout_at(deadline + ASK_AGAIN, ends)
+            .await
+            .expect("an unanswered check must not extend the deadline");
+        assert_eq!(why, "access could not be checked");
+        // Leave room only for timer rounding under the paused clock.
+        assert!((deadline..deadline + Duration::from_millis(10)).contains(&Instant::now()));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn connect_without_an_answer_stops_at_the_deadline() {
-        for stalled in [false, true] {
-            let streams = tokio_util::sync::CancellationToken::new();
-            let began = Instant::now();
-            let ends = until_ended(&streams, || async {
-                if stalled {
-                    std::future::pending::<()>().await;
-                }
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                Err(AccessError::Store)
-            });
-            let why = tokio::time::timeout(WITHOUT_ANSWER + ASK_AGAIN, ends)
-                .await
-                .expect("an unanswered check must not extend the deadline");
-            assert_eq!(why, "access could not be checked");
-            assert_eq!(began.elapsed().as_secs(), WITHOUT_ANSWER.as_secs());
-        }
+        check_expires(Instant::now() + WITHOUT_ANSWER, || async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Err(AccessError::Store)
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_connect_check_expires_at_the_deadline() {
+        check_expires(Instant::now() + WITHOUT_ANSWER, std::future::pending).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_check_at_expiry_cannot_extend_the_deadline() {
+        let deadline = Instant::now() + WITHOUT_ANSWER;
+        check_expires(deadline, || async {
+            tokio::time::sleep_until(deadline).await;
+            Ok(true)
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_check_just_before_expiry_renews_the_full_minute() {
+        let answered = Instant::now() + WITHOUT_ANSWER - Duration::from_millis(100);
+        check_expires(answered + WITHOUT_ANSWER, || async {
+            if Instant::now() >= answered {
+                return std::future::pending().await;
+            }
+            tokio::time::sleep_until(answered).await;
+            Ok(true)
+        })
+        .await;
     }
 
     #[tokio::test(start_paused = true)]
