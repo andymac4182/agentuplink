@@ -1,0 +1,9 @@
+theorems = [
+    "RefusalDrain.admission_requires_length_and_no_expectation",
+    "RefusalDrain.accounting_is_exact_and_bounded",
+    "RefusalDrain.no_allowance_means_no_growth",
+]
+
+[harnesses]
+only_known_bounded_bodies_without_expect_are_drained = 4
+body_accounting_never_exceeds_drain_allowance_or_wraps = 3
