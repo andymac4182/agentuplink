@@ -4710,6 +4710,54 @@ async fn a_dead_carrier_under_another_reason_publishes_no_cause() {
 const UNARY_BODY: &[u8] = b"unary-echo-body";
 const UNARY_REPLY: &[u8] = b"canary-unary-echo-body";
 
+#[tokio::test]
+async fn short_unary_echo_between_samples_restarts_idle_park_window() {
+    let mut fixture = FreezeFixture::new("unary-idle-park", false);
+    let key = fixture.key.clone();
+    super::stream_identity_tests::enable_active_rotation(&mut fixture.actor, &key);
+    fixture.actor.options.idle_data_park_seconds = 60;
+    let session = fixture.actor.session_mut(&key).unwrap();
+    session.streams.clear();
+    session.idle_park = super::idle_park::SessionPark::selected(true);
+
+    let idle_start = Instant::now();
+    let park_after = StdDuration::from_secs(60);
+    let old_deadline = idle_start + park_after;
+    fixture.actor.maintain_idle_park(&key, idle_start);
+    fixture
+        .actor
+        .maintain_idle_park(&key, old_deadline - StdDuration::from_millis(500));
+    assert!(fixture.drain_control().is_empty());
+
+    let (stream_id, _, _, mut receiver) = fixture.admit_unary_echo(UNARY_BODY).await;
+    fixture.authorize_unary_echo(stream_id);
+    let generation = fixture.old_carrier.generation;
+    let _ = drain_data(&mut fixture.old_rx);
+    fixture
+        .connector_echo_response(stream_id, UNARY_REPLY, 1)
+        .await;
+    assert!(matches!(receiver.try_recv(), Ok(EchoOutcome::Success(body)) if body == UNARY_REPLY));
+    fixture
+        .connector_frame(Frame::ack(key.epoch, generation, stream_id, 2))
+        .await;
+    assert_eq!(
+        FreezeFixture::stream_forgets(&fixture.drain_control()).len(),
+        1
+    );
+    assert!(fixture.session().pending.is_empty());
+    assert!(fixture.session().unary_tombstones.is_empty());
+
+    fixture.actor.maintain_idle_park(&key, old_deadline);
+    assert!(fixture.drain_control().is_empty(), "old idle deadline");
+    fixture
+        .actor
+        .maintain_idle_park(&key, old_deadline + park_after);
+    assert!(matches!(
+        fixture.drain_control().as_slice(),
+        [ControlMessage::DataPark(park)] if park.generation == generation
+    ));
+}
+
 /// M7-C92: a completed unary echo is released at the connector only by the
 /// owner's STREAM_FORGET, and the owner may assert its terminal only once
 /// the connector has acknowledged the relay's FIN.  Before M7-C92 no FORGET

@@ -295,12 +295,11 @@ impl RelayActor {
         super::freeze_hold::Admission::Held
     }
 
-    pub(super) fn maintain_idle_park(&mut self, key: &SessionKey) {
+    pub(super) fn maintain_idle_park(&mut self, key: &SessionKey, now: Instant) {
         let park_after = Duration::from_secs(self.options.idle_data_park_seconds);
         if park_after.is_zero() {
             return;
         }
-        let now = Instant::now();
         let action = {
             let Some(session) = self.session_for(key) else {
                 return;

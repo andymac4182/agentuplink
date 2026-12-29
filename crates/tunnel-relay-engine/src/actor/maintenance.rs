@@ -346,7 +346,7 @@ impl RelayActor {
             .map(|session| session.key.clone())
             .collect();
         for key in park_keys {
-            self.maintain_idle_park(&key);
+            self.maintain_idle_park(&key, Instant::now());
         }
         let mut maintenance_epoch = Vec::with_capacity(self.sessions.len());
         let mut oldest_confirmed_lease_age = Duration::ZERO;
