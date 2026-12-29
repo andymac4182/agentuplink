@@ -32,6 +32,7 @@ use crate::{
 /// A forwarded request starts with one record naming who asks and for what:
 /// about this many bytes of JSON for a consumer stream.
 pub(super) const ENVELOPE: usize = 1_200;
+const REPLY_BYTE: u8 = 0x5a;
 const MAX_MEASURED_CALLERS: u64 = 4_096;
 const MAX_MEASURED_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const MEASURED_CALL_DRAIN_GRACE: Duration = Duration::from_secs(5);
@@ -92,7 +93,7 @@ pub async fn answer(
     let query = uri.query().unwrap_or_default();
     // All responses use the same immutable fixture. Uploads and echoes
     // must not allocate or fill a 64 KiB download record.
-    let record = Bytes::from_static(&[0x5a_u8; record_bytes()]);
+    let record = Bytes::from_static(&[REPLY_BYTE; record_bytes()]);
     match route {
         // Read the whole request, then answer with `out` bytes.
         "/call" | "/seen" | "/done" => {
@@ -649,7 +650,7 @@ fn call_path(
     }
 }
 
-async fn call(
+async fn call<const VERIFY_PAYLOAD: bool>(
     client: &Client,
     bodies: &Bodies,
     path: &str,
@@ -674,34 +675,35 @@ async fn call(
     }
     let mut received = 0;
     while let Some(part) = exchange.receive.receive().await? {
+        if VERIFY_PAYLOAD {
+            verify_reply_chunk(&part)?;
+        }
         received += part.len() as u64;
     }
     payload_bytes(input, output, received)
 }
 
-#[derive(Debug)]
-struct ReplyLengthMismatch {
-    expected: u64,
-    received: u64,
+#[derive(Debug, thiserror::Error)]
+enum ReplyMismatch {
+    #[error("expected {expected} reply bytes, received {received}")]
+    Length { expected: u64, received: u64 },
+    #[error("reply payload differs from the synthetic fixture")]
+    Contents,
 }
 
-impl std::fmt::Display for ReplyLengthMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "expected {} reply bytes, received {}",
-            self.expected, self.received
-        )
+fn verify_reply_chunk(chunk: &[u8]) -> Result<(), ReplyMismatch> {
+    if chunk.iter().all(|byte| *byte == REPLY_BYTE) {
+        Ok(())
+    } else {
+        Err(ReplyMismatch::Contents)
     }
 }
-
-impl std::error::Error for ReplyLengthMismatch {}
 
 // Count application payload only. The envelope and protocol headers are
 // separate from the explicit input/output sizes in the requested workload.
 fn payload_bytes(input: usize, output: u64, received: u64) -> Result<u64, Error> {
     if received != output {
-        return Err(Box::new(ReplyLengthMismatch {
+        return Err(Box::new(ReplyMismatch::Length {
             expected: output,
             received,
         }));
@@ -734,7 +736,7 @@ async fn calls(
                 let mut outcome = Outcome::default();
                 while Instant::now() < window.end {
                     let began = Instant::now();
-                    match call(&client, &bodies, &path, input, output, wait).await {
+                    match call::<false>(&client, &bodies, &path, input, output, wait).await {
                         Ok(bytes) => {
                             outcome.call_finished(window, began, Instant::now(), bytes);
                         }
@@ -766,7 +768,7 @@ async fn calls(
                 let (client, bodies, path) = (client.clone(), bodies.clone(), path.clone());
                 tasks.spawn(async move {
                     let mut outcome = Outcome::default();
-                    match call(&client, &bodies, &path, input, output, wait).await {
+                    match call::<false>(&client, &bodies, &path, input, output, wait).await {
                         Ok(bytes) => {
                             outcome.call_finished(window, due, Instant::now(), bytes);
                         }
@@ -824,17 +826,12 @@ async fn calls_measured(
                 };
                 let (response, failed_outcome, corrupt_responses) = match timeout(
                     MAX_MEASURED_CALL_TIMEOUT,
-                    call(&client, &bodies, &path, input, output, wait),
+                    call::<true>(&client, &bodies, &path, input, output, wait),
                 )
                 .await
                 {
                     Ok(Ok(useful_bytes)) => (Ok(useful_bytes), OperationOutcome::Error, 0),
-                    Ok(Err(error))
-                        if error
-                            .as_ref()
-                            .downcast_ref::<ReplyLengthMismatch>()
-                            .is_some() =>
-                    {
+                    Ok(Err(error)) if error.as_ref().downcast_ref::<ReplyMismatch>().is_some() => {
                         (Err(error), OperationOutcome::CorruptResponse, 1)
                     }
                     Ok(Err(error)) => (Err(error), OperationOutcome::Error, 0),
@@ -1041,7 +1038,7 @@ async fn transfer(
     for index in 0..number(&options, "n", 3) {
         pause_between(index, pause).await;
         let began = Instant::now();
-        match call(&client, &bodies, &path, input as usize, output, wait).await {
+        match call::<false>(&client, &bodies, &path, input as usize, output, wait).await {
             Ok(moved) => {
                 outcome.delays.push(began.elapsed().as_micros() as u32);
                 outcome.bytes += moved;
@@ -1067,7 +1064,7 @@ async fn setup(
     for _ in 0..number(phase, "n", 20) {
         let client = Client::new(options, options.text("peer", "").parse()?)?;
         let began = Instant::now();
-        match call(&client, bodies, "/call?out=1024", 256, 1024, false).await {
+        match call::<false>(&client, bodies, "/call?out=1024", 256, 1024, false).await {
             Ok(moved) => {
                 outcome.delays.push(began.elapsed().as_micros() as u32);
                 outcome.bytes += moved;
@@ -1103,7 +1100,7 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
     }
     for client in &clients {
         client.warm().await?;
-        call(client, &bodies, "/call?out=1024", 256, 1024, true).await?;
+        call::<false>(client, &bodies, "/call?out=1024", 256, 1024, true).await?;
     }
     let mut matched_records = Vec::new();
     for (phase_index, phase) in phases.iter().enumerate() {
@@ -1301,13 +1298,17 @@ mod tests {
     #[test]
     fn reply_length_mismatch_is_a_corrupt_response() {
         let error = payload_bytes(64, 128, 127).unwrap_err();
-        assert!(
-            error
-                .as_ref()
-                .downcast_ref::<ReplyLengthMismatch>()
-                .is_some()
-        );
+        assert!(error.as_ref().downcast_ref::<ReplyMismatch>().is_some());
         assert_eq!(error.to_string(), "expected 128 reply bytes, received 127");
+    }
+
+    #[test]
+    fn same_length_corrupt_reply_is_rejected_across_chunks() {
+        verify_reply_chunk(&[REPLY_BYTE; 4]).unwrap();
+        assert!(matches!(
+            verify_reply_chunk(&[REPLY_BYTE, REPLY_BYTE, 0, REPLY_BYTE]),
+            Err(ReplyMismatch::Contents)
+        ));
     }
 
     #[tokio::test(start_paused = true)]
