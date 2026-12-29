@@ -116,6 +116,12 @@ The repository task tracker records local follow-ups and proof coverage.
   remaining owners. The warm, uncoordinated and identity controls passed.
   The tested package sources and lockfile match published `6ca90039`.
 
+- [#348](https://github.com/andymac4182/agentuplink/issues/348#issuecomment-8186489507)
+  passed all three default tests and all four Redis-enabled tests on Rust
+  1.95 at `9002e380`. The normal replay verified 77 operations. The
+  expected-failure run retained its four-operation witness and passed
+  cleanup, omitting the later planned action.
+
 ## Work in progress
 
 - [#3](https://github.com/andymac4182/agentuplink/issues/3) passed the five
@@ -149,6 +155,12 @@ The repository task tracker records local follow-ups and proof coverage.
   baseline. Platform process-tree
   cleanup evidence and the joined rerun on the current revision remain
   pending.
+- [#9](https://github.com/andymac4182/agentuplink/issues/9) now has a
+  retained-recovery SIGTERM case on each side. At `a5891b0b` both witnesses
+  and all 14 other rotation-phase cases passed against disposable Redis.
+  The client and relay exited in 10 ms and 7 ms respectively. The process
+  gate verified an explicit in-flight outcome and re-admission in both cases.
+
 - [#341](https://github.com/andymac4182/agentuplink/issues/341) shares the
   silence transitions across carriers at `f0429f5b`. The production
   transition tests and both solvers passed. The two carrier loopback
@@ -157,13 +169,6 @@ The repository task tracker records local follow-ups and proof coverage.
   TCP modes. Connections closed after 5.25 s and 5.44–5.46 s respectively.
   A second peer kept serving before, during and after the outage. The
   one-way interruption matrix also passed with 59 cases and three opt-in cases ignored.
-- [#348](https://github.com/andymac4182/agentuplink/issues/348) passed 16
-  memory seed traces and two opt-in Redis replays with expiry observations.
-  The Rust 1.95 suite replays a 14-step schedule and reports a minimal
-  four-operation stale-release failure witness. The rebased source matches
-  the tested revision `3671eba5`. The standalone memory tests now run in
-  shared qualification CI. The first hosted result is pending.
-
 - [#349](https://github.com/andymac4182/agentuplink/issues/349) and
   [#350](https://github.com/andymac4182/agentuplink/issues/350) have a shared
   measurement collector for matched load and raw latency samples. At
