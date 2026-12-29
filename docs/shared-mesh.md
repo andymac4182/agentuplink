@@ -192,6 +192,17 @@ shuts down first, a dial that succeeds late is closed and joined and its
 caller gets `Cancelled`. The dialer must observe the deadline it is given and
 the pool's cancellation token.
 
+When `Pool::prefer` installs a better carrier, the old link enters this same
+bounded drain set before the replacement becomes visible. `LinkUsage` marks
+the old link retired without closing its stream semaphore: a stream permit
+that won admission before retirement remains valid, while a new or queued open
+gets a wakeup and must return its permit with a pre-dispatch refusal. The drain
+closes the predecessor when its stream permits return or at the original
+`PoolLimits::drain_timeout`. Live identity refusal still closes a link
+immediately. Implementations that open streams through a retained handle use
+`LinkUsage::try_admit_open` after acquiring a stream permit and wait on
+`LinkUsage::wait_retired` while queued.
+
 Membership, owner routing and authorization stay with the caller.
 
 ## Peer silence detection

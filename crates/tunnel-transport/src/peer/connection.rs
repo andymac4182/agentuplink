@@ -653,6 +653,9 @@ impl ClientConnection {
         if self.cancel.is_cancelled() {
             return Err(PeerTransportError::Cancelled);
         }
+        if self.usage.is_retired() {
+            return Err(PeerTransportError::GoAway);
+        }
         let mut queued = false;
         let result = mesh_transport::flow::acquire_stream_before(
             self.usage.streams(),
@@ -675,6 +678,7 @@ impl ClientConnection {
                         biased;
                         () = self.cancel.cancelled() => PeerTransportError::Cancelled,
                         () = remote_goaway_observed(&self.phase) => PeerTransportError::GoAway,
+                        () = self.usage.wait_retired() => PeerTransportError::GoAway,
                         _ = self.connection.closed() => {
                             // Local shutdown can race the first branch.
                             if self.cancel.is_cancelled() {
@@ -691,15 +695,22 @@ impl ClientConnection {
             || PeerTransportError::Capacity,
         )
         .await;
-        if queued {
-            return after_stream_wait(
+        let permit = if queued {
+            after_stream_wait(
                 self.phase(),
                 &self.cancel,
                 || self.connection.is_closed(),
                 result,
-            );
+            )?
+        } else {
+            result?
+        };
+        // This RMW is the admission point against pool retirement. A permit
+        // that arrived after retirement is returned before any sender is
+        // touched; one admitted before it remains covered by the drain.
+        if !self.usage.try_admit_open() {
+            return Err(PeerTransportError::GoAway);
         }
-        let permit = result?;
         // The initial token check already ran in this poll. Recheck only
         // the phase for a shutdown or GOAWAY racing the immediate grant.
         match self.phase() {
@@ -742,6 +753,9 @@ impl ClientConnection {
             .snapshot()
             .verify(&self.identity)
             .map_err(map_probe_error)?;
+        if self.usage.is_retired() {
+            return Err(PeerTransportError::GoAway);
+        }
         // Counted before anything else can wait: idle eviction claims the
         // connection only if no open has been counted since it was last
         // seen unused.

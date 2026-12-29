@@ -397,11 +397,6 @@ pub(super) struct PoolTask<A: PoolAdapter> {
     draining: Vec<DrainingLink<A>>,
     /// Where `draining` is published for synchronous readers.
     draining_view: watch::Sender<Vec<Weak<A::Link>>>,
-    /// Links that new requests left for a better carrier. Nothing is wrong
-    /// with them, and their requests may be long, so nothing ends them: each
-    /// closes when its last handle and stream let go of it. They are known
-    /// here only to be closed when their epoch is retired.
-    left: Vec<(A::Policy, Weak<A::Link>)>,
     /// The permits of all links.
     permits: Arc<Semaphore>,
     /// The transport's own memory.
@@ -424,7 +419,6 @@ impl<A: PoolAdapter> PoolTask<A> {
             active_dials: 0,
             draining: Vec::new(),
             draining_view,
-            left: Vec::new(),
             permits,
             adapter,
         }
@@ -954,8 +948,8 @@ impl<A: PoolAdapter> PoolTask<A> {
     }
 
     /// Take a link that was made beside the pooled one, over a better
-    /// carrier. What the pooled one carries ends there, and so does what the
-    /// handles given out for it still open.
+    /// carrier. The old link stops accepting new opens and drains its
+    /// admitted streams within the configured budget.
     fn prefer(&mut self, key: AdapterKey<A>, link: Arc<A::Link>) -> bool {
         let idle = matches!(self.dials.get(&key), Some(DialSlot::Idle));
         let better = self
@@ -965,12 +959,14 @@ impl<A: PoolAdapter> PoolTask<A> {
         if !idle || !better || !self.can_install(&link) {
             return false;
         }
-        self.adapter.connected(&key, &link);
-        let policy = key.policy.clone();
-        if let Some(pooled) = self.links.insert(key, link) {
-            self.left.retain(|(_, left)| left.strong_count() > 0);
-            self.left.push((policy, Arc::downgrade(&pooled)));
+        let Some(previous) = self.links.get(&key).cloned() else {
+            return false;
+        };
+        if !self.begin_drain(&key, &previous, false) {
+            return false;
         }
+        self.adapter.connected(&key, &link);
+        self.links.insert(key, link);
         true
     }
 
@@ -1000,6 +996,7 @@ impl<A: PoolAdapter> PoolTask<A> {
             self.publish_draining();
             return false;
         }
+        link.usage().retire();
         self.draining.push(DrainingLink {
             key: key.clone(),
             link: Arc::downgrade(link),
@@ -1010,13 +1007,13 @@ impl<A: PoolAdapter> PoolTask<A> {
         let weak = Arc::downgrade(link);
         let streams = Arc::clone(link.usage().streams());
         let all_streams = u32::try_from(link.usage().max_streams()).unwrap_or(u32::MAX);
-        let budget = (!silent).then_some(self.limits.drain_timeout);
+        let deadline = (!silent).then(|| Instant::now() + self.limits.drain_timeout);
         let cancel = self.cancel.clone();
         let ended = link.cancelled().clone();
         tokio::spawn(async move {
             let budget = async {
-                match budget {
-                    Some(budget) => tokio::time::sleep(budget).await,
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
                     None => std::future::pending().await,
                 }
             };
@@ -1044,13 +1041,6 @@ impl<A: PoolAdapter> PoolTask<A> {
             }
         });
         self.publish_draining();
-        self.left.retain(|(of, link)| match link.upgrade() {
-            Some(link) if of == policy && link.epoch() < epoch => {
-                retired.push(link);
-                false
-            }
-            link => link.is_some(),
-        });
         retired.extend(self.take_links(|key, link| key.policy == *policy && link.epoch() < epoch));
         retired
     }

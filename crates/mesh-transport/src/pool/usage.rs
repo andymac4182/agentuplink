@@ -4,12 +4,15 @@
 use std::{
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
-use tokio::{sync::Semaphore, time::Instant};
+use tokio::{
+    sync::{Semaphore, watch},
+    time::Instant,
+};
 
 /// The value of a link's use counter once its idle eviction has claimed it.
 /// No checkout or open is admitted after that.
@@ -23,6 +26,22 @@ struct Counters {
     handles: AtomicUsize,
 }
 
+#[derive(Debug)]
+struct Retirement {
+    retired: AtomicBool,
+    changed: watch::Sender<bool>,
+}
+
+impl Retirement {
+    fn new() -> Self {
+        let (changed, _) = watch::channel(false);
+        Self {
+            retired: AtomicBool::new(false),
+            changed,
+        }
+    }
+}
+
 /// The stream places and counters of one link.
 ///
 /// Clones share them. The link itself, the pool and the link's idle eviction
@@ -32,6 +51,7 @@ pub struct LinkUsage {
     streams: Arc<Semaphore>,
     max_streams: usize,
     counters: Arc<Counters>,
+    retirement: Arc<Retirement>,
 }
 
 impl LinkUsage {
@@ -42,6 +62,7 @@ impl LinkUsage {
             streams: Arc::new(Semaphore::new(max_streams)),
             max_streams,
             counters: Arc::default(),
+            retirement: Arc::new(Retirement::new()),
         }
     }
 
@@ -50,6 +71,44 @@ impl LinkUsage {
     #[must_use]
     pub fn streams(&self) -> &Arc<Semaphore> {
         &self.streams
+    }
+
+    /// Stop admitting streams on this link. Existing stream permits remain
+    /// valid, and waiters can observe the retirement without closing the
+    /// semaphore that drains use to wait for those permits to return.
+    pub fn retire(&self) {
+        if !self.retirement.retired.swap(true, Ordering::AcqRel) {
+            self.retirement.changed.send_replace(true);
+        }
+    }
+
+    /// Whether this link has stopped admitting streams.
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        self.retirement.retired.load(Ordering::Acquire)
+    }
+
+    /// Linearize admission after a stream permit has been acquired.
+    ///
+    /// The successful atomic operation orders this open before or after
+    /// [`Self::retire`]. If it succeeds, the caller must keep its stream
+    /// permit through dispatch and the stream's lifetime. If it fails, the
+    /// request has not been dispatched and the permit should be returned.
+    #[must_use]
+    pub fn try_admit_open(&self) -> bool {
+        self.retirement
+            .retired
+            .compare_exchange(false, false, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Wait until this link stops admitting streams.
+    pub async fn wait_retired(&self) {
+        let mut changed = self.retirement.changed.subscribe();
+        if self.is_retired() {
+            return;
+        }
+        let _ = changed.wait_for(|retired| *retired).await;
     }
 
     /// The number of requests the link has places for.

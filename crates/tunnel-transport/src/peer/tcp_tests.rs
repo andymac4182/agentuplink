@@ -119,6 +119,74 @@ async fn queued_h2_appears_before_or_after_a_pending_goaway() {
         .expect("pending H2 GOAWAY did not complete");
 }
 
+#[tokio::test]
+async fn preferred_pool_retirement_wakes_queued_open_as_pre_dispatch_goaway() {
+    use super::super::{ClientConnection, PeerLink, RequestSender};
+    use tokio::sync::Semaphore;
+
+    let (identity, pin_provider) = peer();
+    let (near, _far) = tokio::io::duplex(8192);
+    let (sender, _driver) = h2::client::handshake(near).await.unwrap();
+    let connection_permits = Arc::new(Semaphore::new(1));
+    let connection = Arc::new(ClientConnection {
+        incarnation: 1,
+        destination: PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test"),
+        identity,
+        pin_provider,
+        connection: PeerLink::Tcp(TcpLink::new(Heard::new())),
+        sender: RequestSender::Http2 {
+            sender,
+            largest: 16384,
+        },
+        tasks: Default::default(),
+        usage: mesh_transport::pool::LinkUsage::new(1),
+        connection_bytes: Arc::default(),
+        limits: PeerTransportLimits {
+            max_streams_per_connection: 1,
+            ..PeerTransportLimits::default()
+        },
+        cancel: CancellationToken::new(),
+        phase: Arc::default(),
+        last_look: LastLook::default(),
+        local_generation: 0,
+        carrier: 0,
+        runs_over: PeerCarrier::Http2,
+        _connection_permit: connection_permits.try_acquire_owned().unwrap(),
+    });
+    let held = connection
+        .usage
+        .streams()
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    assert!(connection.usage.try_admit_open());
+    let waiting_connection = Arc::clone(&connection);
+    let waiting = tokio::spawn(async move {
+        waiting_connection
+            .acquire_stream_permit_until(Instant::now() + Duration::from_secs(60))
+            .await
+    });
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished(), "the stream waiter was not queued");
+
+    connection.usage.retire();
+    assert!(matches!(
+        waiting.await.unwrap(),
+        Err(PeerTransportError::GoAway)
+    ));
+    assert!(!connection.cancel.is_cancelled());
+    assert_eq!(connection.usage.streams().available_permits(), 0);
+    drop(held);
+    assert_eq!(connection.usage.streams().available_permits(), 1);
+    assert!(matches!(
+        connection
+            .acquire_stream_permit_until(Instant::now() + Duration::from_secs(60))
+            .await,
+        Err(PeerTransportError::GoAway)
+    ));
+    assert_eq!(connection.usage.streams().available_permits(), 1);
+}
+
 async fn check_queued_h2_goaway() {
     use super::super::{ClientConnection, PeerLink, RequestSender, observe_h2_goaway};
     use std::task::{Wake, Waker};

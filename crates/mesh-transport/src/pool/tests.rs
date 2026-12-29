@@ -90,7 +90,16 @@ pub(super) struct FakeLink {
 impl FakeLink {
     /// A link whose task runs until it is cancelled or unused for [`IDLE`].
     fn new(dial: Dial<FakeAdapter>, cancel: CancellationToken, rank: usize) -> Arc<Self> {
-        let usage = LinkUsage::new(limits().max_streams_per_link);
+        Self::with_streams(dial, cancel, rank, limits().max_streams_per_link)
+    }
+
+    fn with_streams(
+        dial: Dial<FakeAdapter>,
+        cancel: CancellationToken,
+        rank: usize,
+        max_streams: usize,
+    ) -> Arc<Self> {
+        let usage = LinkUsage::new(max_streams);
         let closed = Arc::new(AtomicBool::new(false));
         let (end, ended) = watch::channel(false);
         let unused = IdleEviction::new(usage.clone(), IDLE).claimed();
@@ -304,6 +313,34 @@ fn small() -> PoolLimits {
 async fn settle() {
     for _ in 0..64 {
         tokio::task::yield_now().await;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FakeOpenError {
+    Capacity,
+    Retired,
+}
+
+/// Follow the production open ordering: wait for one stream place, then
+/// linearize admission before any dispatch can happen.
+async fn fake_open(handle: Handle<FakeLink>) -> Result<OwnedSemaphorePermit, FakeOpenError> {
+    let usage = handle.link().usage().clone();
+    let waiting_usage = usage.clone();
+    let permit = crate::flow::acquire_stream_before(
+        usage.streams(),
+        Instant::now() + DIAL,
+        || async move {
+            waiting_usage.wait_retired().await;
+            FakeOpenError::Retired
+        },
+        || FakeOpenError::Capacity,
+    )
+    .await?;
+    if usage.try_admit_open() {
+        Ok(permit)
+    } else {
+        Err(FakeOpenError::Retired)
     }
 }
 
@@ -949,10 +986,107 @@ async fn a_better_carrier_takes_new_requests_and_leaves_the_old_ones_alone() {
     let next = net.pool.checkout(request(false), dial).await.unwrap();
     assert!(Arc::ptr_eq(next.handle.link(), &better));
     settle().await;
-    assert!(!worse.handle.link().is_closed());
-    // It is still known, to be closed with its identity.
+    assert!(worse.handle.link().is_closed());
+    // A completed drain remains known until the caller retires its epoch.
     assert_eq!(net.pool.take_epochs_before(0, 1).await.len(), 2);
     drop((worse, again, better, next));
+    net.pool.shutdown().await.unwrap();
+    net.assert_reclaimed().await;
+}
+
+/// A preferred successor retires stale handles, wakes queued opens with a
+/// pre-dispatch refusal, and lets one admitted stream drain without exceeding
+/// the pool's replacement overlap bound.
+#[tokio::test(start_paused = true)]
+async fn preferred_carrier_retires_old_handles_and_drains_admitted_streams() {
+    let net = Net::new(PoolLimits {
+        max_streams_per_link: 1,
+        max_draining: 1,
+        ..small()
+    });
+    let to = key(1, "peer.test");
+    let request = || Request {
+        key: to.clone(),
+        any_link: false,
+        admission: Fake::default(),
+        deadline: Instant::now() + DIAL,
+    };
+    let old = net
+        .pool
+        .checkout(request(), |dial| {
+            let old = FakeLink::with_streams(dial, net.cancel.child_token(), 2, 1);
+            async move { Ok::<_, PoolError>(old) }
+        })
+        .await
+        .unwrap()
+        .handle;
+    let old_link = Arc::clone(old.link());
+
+    // This open won admission before retirement and holds the only stream
+    // permit while representing a slow in-flight request.
+    let slow = fake_open(old.clone()).await.unwrap();
+    let retained_open = tokio::spawn(fake_open(old.clone()));
+    let queued_open = tokio::spawn(fake_open(old.clone()));
+    settle().await;
+    assert!(!retained_open.is_finished());
+    assert!(!queued_open.is_finished());
+
+    let make = |rank| {
+        let dial = Dial {
+            key: to.clone(),
+            epoch: 0,
+            begin_with: 0,
+            peer_closes: false,
+            deadline: Instant::now() + DIAL,
+            permit: net.pool.spare_permit().unwrap(),
+        };
+        FakeLink::with_streams(dial, net.cancel.child_token(), rank, 1)
+    };
+    let successor = make(1);
+    let drain_deadline = Instant::now() + DRAIN;
+    assert!(net.pool.prefer(to.clone(), Arc::clone(&successor)).await);
+    assert!(old_link.usage().is_retired());
+    assert_eq!(net.pool.draining(), 1);
+    assert!(
+        !old_link.is_closed(),
+        "the admitted slow stream was cut off"
+    );
+    assert!(matches!(
+        retained_open.await.unwrap(),
+        Err(FakeOpenError::Retired)
+    ));
+    assert!(matches!(
+        queued_open.await.unwrap(),
+        Err(FakeOpenError::Retired)
+    ));
+
+    // The drain slot is occupied until the predecessor ends. A still better
+    // offer is closed, and the installed successor remains available.
+    let refused = make(0);
+    assert!(!net.pool.prefer(to.clone(), Arc::clone(&refused)).await);
+    assert!(refused.is_closed());
+    let next = net
+        .pool
+        .checkout(request(), |_| async {
+            Err::<Arc<FakeLink>, _>(PoolError::Timeout)
+        })
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(next.handle.link(), &successor));
+
+    let until_deadline = drain_deadline.duration_since(Instant::now());
+    assert!(until_deadline > Duration::from_millis(1));
+    tokio::time::advance(until_deadline - Duration::from_millis(1)).await;
+    settle().await;
+    assert!(!old_link.is_closed(), "the admitted stream ended early");
+    tokio::time::advance(Duration::from_millis(1)).await;
+    settle().await;
+    assert!(
+        old_link.is_closed(),
+        "the stalled predecessor outlived its deadline"
+    );
+    drop(slow);
+    drop((old, old_link, next, successor, refused));
     net.pool.shutdown().await.unwrap();
     net.assert_reclaimed().await;
 }
