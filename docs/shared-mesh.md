@@ -133,8 +133,11 @@ All 93 tests and strict all-target Clippy passed on macOS arm64 on Rust
 1.95.0. The 14 locked independent consumer profiles also passed. The
 HTTP/2-only profile resolved 42 normal package IDs and excluded Quinn
 and HTTP/3. The HTTP/3-only and combined profiles resolved 56 and 63 IDs
-respectively. The matched comparison against the relay's HTTP/3 adapter
-remains open.
+respectively. With host normal, build and dev edges included, the HTTP/3-only
+test owner resolves 68 distinct packages on Rust 1.100.1. Running the
+same fixture from `tunnel-transport` would select its 163-package test
+graph. The matched resource and transfer comparison against the relay's
+HTTP/3 adapter remains open.
 
 ## Peer connection pool
 

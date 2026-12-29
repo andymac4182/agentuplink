@@ -5,7 +5,7 @@ owns its acceptance criteria. Record the verified revision, command or
 hosted run, and any remaining criteria on the issue before closing it.
 The repository task tracker records local follow-ups and proof coverage.
 
-A GitHub query on 2026-12-30 found 50 open issues before #376 closed. The links
+A GitHub query on 2026-12-30 found 49 open issues before #365 closed. The links
 below preserve the original baseline and its completed issues. Follow the
 recorded closure receipts and [the current GitHub issue list](https://github.com/andymac4182/agentuplink/issues?q=is%3Aissue%20is%3Aopen)
 for the live backlog.
@@ -107,6 +107,12 @@ for the live backlog.
 
 ## Verified closures
 
+- [#365](https://github.com/andymac4182/agentuplink/issues/365#issuecomment-8189810525)
+  Shared and managed cache paths passed the same Store contract with
+  both script modes against Redis 8.10.3. Scripted faults verified
+  bounded replacement, cancellation, original deadlines and uncertain
+  SET and DEL outcomes. The opt-in path is on main at `87386b66`.
+
 - [#376](https://github.com/andymac4182/agentuplink/issues/376#issuecomment-8189440767)
   Hosted Rust 1.95 Linux qualification passed all 14 isolated profiles and
   uploaded the [compiler and dependency graph evidence](https://github.com/andymac4182/agentuplink/actions/runs/52535635731/artifacts/18150449811).
@@ -179,10 +185,12 @@ for the live backlog.
   pinned Rust MCP client passed both profiles and both export types across
   20 rotations with zero leftover processes. The independent isolation gate
   ran two principals, refused all seven cross-tenant probes, and completed
-  one call across three rotations with one invocation. The separate SDK
-  conformance and process-residue gates remain to be rerun. Server-initiated
-  request correlation and the additional profile cases listed by the
-  harness still need evidence.
+  one call across three rotations with one invocation. The [hosted Linux
+  run at `5bd57d27`](https://github.com/andymac4182/agentuplink/actions/runs/52535635731/job/162540969865)
+  passed the real-path harness, process-residue tests, pinned TypeScript
+  and Python SDKs, and the conformance gate. Server-initiated request
+  correlation and the additional profile cases listed by the harness
+  still need evidence.
 
 - [#4](https://github.com/andymac4182/agentuplink/issues/4) passed the actual
   four-framework rotation at `28e191d9`, including eight held exchanges.
@@ -195,7 +203,10 @@ for the live backlog.
   the local export setting enabled native Bash rename in the real TLS demo.
   The host and the consumer agreed on the renamed bytes and the absence of
   the old name. The tampering control failed the copy and rename byte checks.
-  The earlier intermittent real-path failure remains open.
+  The [hosted Linux job at `5bd57d27`](https://github.com/andymac4182/agentuplink/actions/runs/52535635731/job/162540969108)
+  subsequently passed the full filesystem harness, Linux mount-point
+  refusal, and the framework demo. The earlier intermittent real-path
+  failure remains open.
 
 - [#8](https://github.com/andymac4182/agentuplink/issues/8) passed the
   local ACP real-path and three-relay rotation scenarios at `28e191d9`.
