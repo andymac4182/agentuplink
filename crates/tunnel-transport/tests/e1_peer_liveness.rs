@@ -137,6 +137,7 @@ impl FixturePki {
 struct Path {
     address: SocketAddr,
     cut: Arc<AtomicBool>,
+    replies_cut: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
 
@@ -148,6 +149,8 @@ impl Path {
         let address = front.local_addr()?;
         let cut = Arc::new(AtomicBool::new(false));
         let task_cut = cut.clone();
+        let replies_cut = Arc::new(AtomicBool::new(false));
+        let task_replies_cut = replies_cut.clone();
         let task = tokio::spawn(async move {
             let mut client = None;
             let mut inbound = vec![0_u8; 65_536];
@@ -165,6 +168,7 @@ impl Path {
                         let Ok(length) = received else { break };
                         if let Some(client) = client
                             && !task_cut.load(Ordering::Acquire)
+                            && !task_replies_cut.load(Ordering::Acquire)
                         {
                             let _ = front.send_to(&outbound[..length], client).await;
                         }
@@ -172,7 +176,12 @@ impl Path {
                 }
             }
         });
-        Ok(Self { address, cut, task })
+        Ok(Self {
+            address,
+            cut,
+            replies_cut,
+            task,
+        })
     }
 
     fn cut(&self) {
@@ -181,6 +190,7 @@ impl Path {
 
     fn mend(&self) {
         self.cut.store(false, Ordering::Release);
+        self.replies_cut.store(false, Ordering::Release);
     }
 }
 
@@ -1274,7 +1284,11 @@ async fn a_link_that_was_cut_off_for_less_than_four_seconds_is_kept() -> TestRes
             echo("before the cut", connection.clone()).await?;
             let mut open = connection.open(request(ECHO_PATH)).await?;
             sleep(phase).await;
-            path.cut();
+            if cut == Duration::from_secs(2) {
+                path.replies_cut.store(true, Ordering::Release);
+            } else {
+                path.cut();
+            }
             // What starts the silence.  Nothing else is asked until the mend.
             let asked = connection.open(request(ECHO_PATH)).await?;
             sleep(cut).await;

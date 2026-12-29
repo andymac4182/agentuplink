@@ -20,6 +20,10 @@ use http::HeaderValue;
 
 use crate::PeerRouteTarget;
 
+mod budget;
+
+pub use budget::release_count;
+
 /// The header of the health answer between relays that carries a [`RelayLoad`].
 pub const LOAD_HEADER: &str = "x-agent-tunnel-relay-load";
 
@@ -82,13 +86,6 @@ pub fn usable((load, at): LoadSample, now: Instant) -> bool {
 
 /// The actor calls this immediately before releasing each idle exit.
 pub type ReleaseCheck = Box<dyn Fn() -> bool + Send + Sync>;
-
-/// Limit a queued decision using the actor's live count, including exits
-/// that have disconnected on their own since the last poll.
-#[must_use]
-pub fn release_count(held: usize, most: usize, keep: usize) -> usize {
-    most.min(held.saturating_sub(keep))
-}
 
 /// Each count belongs to one route in this exact signed target set.
 #[derive(Default)]
@@ -273,10 +270,7 @@ impl EvenOut {
         let gone = u32::try_from(gone).unwrap_or(u32::MAX);
         let keep = self.held.saturating_sub(self.budget);
         self.held = u32::try_from(held).unwrap_or(u32::MAX);
-        self.budget = self
-            .budget
-            .saturating_sub(gone)
-            .min(self.held.saturating_sub(keep));
+        self.budget = budget::after_departures(self.budget, gone, self.held, keep);
         if let Some(round) = &mut self.round {
             round.gone = round.gone.saturating_add(gone);
         }
