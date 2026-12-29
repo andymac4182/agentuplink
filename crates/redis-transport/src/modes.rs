@@ -15,7 +15,7 @@ use crate::{
     },
     reply::Value,
     request::{Place, Reply, Request},
-    script_debug::{ScriptDebugMode, state::State as ScriptDebugState},
+    script_debug::state::State as ScriptDebugState,
 };
 
 /// A checked Redis connection that has one owner and is never shared or

@@ -377,7 +377,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I> ScriptDebugSession<'_, S, I> {
     /// interpret or replay it.
     pub async fn command(
         &mut self,
-        request: Request,
+        mut request: Request,
         deadline: Instant,
     ) -> Result<(), ScriptDebugError> {
         if !matches!(self.exclusive.script_debug, State::AwaitingCommand(mode) if mode == self.mode)
@@ -577,7 +577,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I> Exclusive<S, I> {
     /// mode is preserved in errors even if the terminal reply is lost.
     pub async fn eval_debug(
         &mut self,
-        request: Request,
+        mut request: Request,
         config: ScriptDebugConfig,
         deadline: Instant,
     ) -> Result<ScriptDebugSession<'_, S, I>, ScriptDebugError> {

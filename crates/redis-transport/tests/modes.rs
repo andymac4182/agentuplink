@@ -560,10 +560,7 @@ async fn client_mode_reply_wait_uses_the_original_deadline() {
 async fn lua_debug_yes_and_sync_read_the_marker_then_the_separate_eval_reply() {
     let (factory, mut peers) = factory();
     let server = tokio::spawn(async move {
-        for (mode, word) in [
-            (ScriptDebugMode::Yes, "YES"),
-            (ScriptDebugMode::Sync, "SYNC"),
-        ] {
+        for word in ["YES", "SYNC"] {
             let mut peer = peers.recv().await.unwrap();
             checked(&mut peer).await;
             let mode_command = format!(
@@ -621,11 +618,13 @@ async fn lua_debug_yes_and_sync_read_the_marker_then_the_separate_eval_reply() {
         assert_eq!(refused.mode(), Some(mode));
         assert_eq!(refused.error().sent(), Sent::No);
 
-        let mut config = ScriptDebugConfig::default();
-        config.max_command_bytes = 64;
-        config.max_reply_bytes = b"*1\r\n+-> 1 return 1 + 2\r\n".len()
-            + b"*2\r\n+synthetic final log\r\n+<endsession>\r\n".len()
-            + b":3\r\n".len();
+        let config = ScriptDebugConfig {
+            max_command_bytes: 64,
+            max_reply_bytes: b"*1\r\n+-> 1 return 1 + 2\r\n".len()
+                + b"*2\r\n+synthetic final log\r\n+<endsession>\r\n".len()
+                + b":3\r\n".len(),
+            ..ScriptDebugConfig::default()
+        };
         let mut session = connection
             .eval_debug(
                 Request::new("EVAL").arg("return 1 + 2").arg("0"),
@@ -662,10 +661,16 @@ async fn lua_debug_yes_and_sync_read_the_marker_then_the_separate_eval_reply() {
         };
         assert_eq!(finished_mode, mode);
         let mut messages = terminal.messages();
-        assert_eq!(messages.next(), Some(Value::Status(b"synthetic final log")));
-        assert_eq!(messages.next(), Some(Value::Status(b"<endsession>")));
-        assert_eq!(messages.next(), None);
-        assert_eq!(reply.value(), Value::Integer(3));
+        assert!(matches!(
+            messages.next(),
+            Some(Value::Status(b"synthetic final log"))
+        ));
+        assert!(matches!(
+            messages.next(),
+            Some(Value::Status(b"<endsession>"))
+        ));
+        assert!(messages.next().is_none());
+        assert!(matches!(reply.value(), Value::Integer(3)));
         assert_eq!(
             mode.persistence(),
             Some(match mode {
@@ -719,7 +724,7 @@ async fn lua_debug_no_is_explicit_and_restores_generic_exclusive_use() {
         connection.script_debug_status(),
         ScriptDebugStatus::Disabled
     );
-    assert_eq!(
+    assert!(matches!(
         connection
             .run(
                 Request::new("EVAL").arg("return 1 + 2").arg("0"),
@@ -729,15 +734,15 @@ async fn lua_debug_no_is_explicit_and_restores_generic_exclusive_use() {
             .unwrap()
             .value(),
         Value::Integer(3)
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         connection
             .run(Request::new("PING"), deadline())
             .await
             .unwrap()
             .value(),
         Value::Status(b"PONG")
-    );
+    ));
     server.await.unwrap();
 }
 

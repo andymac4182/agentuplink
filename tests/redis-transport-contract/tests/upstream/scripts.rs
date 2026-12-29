@@ -211,13 +211,13 @@ async fn lua_debug_yes_sync_and_no_use_bounded_owned_sessions() {
         };
         assert_eq!(finished_mode, mode);
         assert_eq!(terminal.messages().last(), Some(Resp::Status(b"<endsession>")));
-        assert_eq!(reply.value(), Resp::Integer(3));
+        assert!(matches!(reply.value(), Resp::Integer(3)));
         drop(session);
         connection
             .script_debug(ScriptDebugMode::No, end())
             .await
             .unwrap();
-        assert_eq!(
+        assert!(matches!(
             connection
                 .run(
                     Request::new("EVAL").arg("return 1 + 2").arg("0"),
@@ -227,7 +227,7 @@ async fn lua_debug_yes_sync_and_no_use_bounded_owned_sessions() {
                 .unwrap()
                 .value(),
             Resp::Integer(3)
-        );
+        ));
     }
     server.close().unwrap();
 }
