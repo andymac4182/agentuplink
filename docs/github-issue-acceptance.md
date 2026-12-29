@@ -112,6 +112,18 @@ The repository task tracker records local follow-ups and proof coverage.
 
 ## Work in progress
 
+- [#3](https://github.com/andymac4182/agentuplink/issues/3) passed the five
+  local harness scenarios using the `28e191d9` binaries and disposable Redis.
+  The non-owner HTTP/3 path served a 16 MiB upload and echo with matching
+  digests, and the live rotation scenario completed nine rotations. The
+  pinned Rust MCP client passed both profiles and both export types across
+  20 rotations with zero leftover processes. The independent isolation gate
+  ran two principals, refused all seven cross-tenant probes, and completed
+  one call across three rotations with one invocation. The separate SDK
+  conformance and process-residue gates remain to be rerun. Server-initiated
+  request correlation and the additional profile cases listed by the
+  harness still need evidence.
+
 - [#4](https://github.com/andymac4182/agentuplink/issues/4) passed the actual
   four-framework rotation at `28e191d9`, including eight held exchanges.
   Fifteen of sixteen filesystem gates passed in that sweep. The real-path
@@ -136,6 +148,13 @@ The repository task tracker records local follow-ups and proof coverage.
   TCP modes. Connections closed after 5.25 s and 5.44–5.46 s respectively.
   A second peer kept serving before, during and after the outage. The
   one-way interruption matrix also passed with 59 cases and three opt-in cases ignored.
+- [#348](https://github.com/andymac4182/agentuplink/issues/348) passed 16
+  memory seed traces and two opt-in Redis replays with expiry observations.
+  The Rust 1.95 suite replays a 14-step schedule and reports a minimal
+  four-operation stale-release failure witness. The rebased source matches
+  the tested revision `3671eba5`. The standalone memory tests now run in
+  shared qualification CI. The first hosted result is pending.
+
 - [#380](https://github.com/andymac4182/agentuplink/issues/380) has a
   deterministic generator and verifier. Five synthetic clean-checkout
   controls passed, including changed patch trees, missing crates, dirty
