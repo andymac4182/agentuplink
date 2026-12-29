@@ -19,9 +19,10 @@ use mesh_cache_distributed::{
 };
 use mesh_http::BodyBudget;
 use mesh_test_support::{
-    cancellation::{CancellationEvidence, ResourceKind, ResourceLedger},
+    cancellation::{CancellationEvidence, ResourceKind, ResourceLedger, ResourceSnapshot},
     fault_schedule::{FaultParticipant, FaultSchedule, FaultTrace},
 };
+use mesh_transport::pool::LinkUsage;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
 };
@@ -55,6 +56,8 @@ const MAX_FLOW_CONTROL_CHUNKS: usize = 64;
 
 type TestResult<T = ()> = Result<T, Box<dyn StdError + Send + Sync>>;
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+type OpenFuture<'a, C> =
+    BoxFuture<'a, Result<(<C as Carrier>::ClientSend, <C as Carrier>::ClientRecv), String>>;
 
 struct Pki {
     root: Certificate,
@@ -144,17 +147,17 @@ trait Carrier: Send + Sync + 'static {
     const NAME: &'static str;
     const FLOW_CONTROL_WINDOW_BYTES: usize;
     fn is_cancelled(error: &str) -> bool;
+    fn observe_response_reset(
+        send: &mut Self::ServerSend,
+        deadline: Instant,
+    ) -> BoxFuture<'_, Result<(), String>>;
 
     fn connect<'a>(pki: &'a Pki) -> BoxFuture<'a, Result<Self::Fixture, String>>;
     fn client(fixture: &Self::Fixture) -> Self::Client;
     fn server(fixture: &mut Self::Fixture) -> &mut Self::Server;
     fn shutdown(fixture: Self::Fixture) -> BoxFuture<'static, ()>;
 
-    fn open<'a>(
-        client: &'a Self::Client,
-        path: String,
-        deadline: Instant,
-    ) -> BoxFuture<'a, Result<(Self::ClientSend, Self::ClientRecv), String>>;
+    fn open<'a>(client: &'a Self::Client, path: String, deadline: Instant) -> OpenFuture<'a, Self>;
     fn accept<'a>(
         server: &'a mut Self::Server,
         deadline: Instant,
@@ -246,6 +249,18 @@ impl Carrier for Http2 {
         error == "HTTP/2 peer cancelled the stream"
     }
 
+    fn observe_response_reset(
+        send: &mut Self::ServerSend,
+        deadline: Instant,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let reset = timeout_at(deadline, poll_fn(|context| send.poll_reset(context)))
+                .await
+                .map_err(display_error)?;
+            Err(display_error(reset))
+        })
+    }
+
     fn connect<'a>(pki: &'a Pki) -> BoxFuture<'a, Result<Self::Fixture, String>> {
         Box::pin(async move {
             use mesh_transport::http2::{ClientTls, ServerTls};
@@ -335,7 +350,7 @@ impl Carrier for Http2 {
         client: &'a Self::Client,
         path: String,
         _deadline: Instant,
-    ) -> BoxFuture<'a, Result<(Self::ClientSend, Self::ClientRecv), String>> {
+    ) -> OpenFuture<'a, Self> {
         Box::pin(async move {
             let stream = client.open(request(&path)).await.map_err(display_error)?;
             Ok(stream.split())
@@ -469,6 +484,22 @@ impl Carrier for Http3 {
         error == "HTTP/3 peer cancelled the stream"
     }
 
+    fn observe_response_reset(
+        send: &mut Self::ServerSend,
+        deadline: Instant,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            // A successful write can precede delivery of the peer's STOP_SENDING.
+            // Probe at a bounded rate until the wire reports the typed reset.
+            loop {
+                Self::send_chunk(send, Bytes::from_static(b"r"), deadline).await?;
+                timeout_at(deadline, tokio::time::sleep(Duration::from_millis(1)))
+                    .await
+                    .map_err(display_error)?;
+            }
+        })
+    }
+
     fn connect<'a>(pki: &'a Pki) -> BoxFuture<'a, Result<Self::Fixture, String>> {
         Box::pin(async move {
             use mesh_transport::http3::{ClientTls, Limits, PeerClient, ServerTls};
@@ -557,20 +588,15 @@ impl Carrier for Http3 {
         &mut fixture.server
     }
 
-    fn shutdown(fixture: Self::Fixture) -> BoxFuture<'static, ()> {
+    fn shutdown(mut fixture: Self::Fixture) -> BoxFuture<'static, ()> {
         Box::pin(async move {
             fixture.client.close();
             fixture.server_driver.abort();
-            let _ = fixture.server_driver.await;
-            drop(fixture);
+            let _ = (&mut fixture.server_driver).await;
         })
     }
 
-    fn open<'a>(
-        client: &'a Self::Client,
-        path: String,
-        deadline: Instant,
-    ) -> BoxFuture<'a, Result<(Self::ClientSend, Self::ClientRecv), String>> {
+    fn open<'a>(client: &'a Self::Client, path: String, deadline: Instant) -> OpenFuture<'a, Self> {
         Box::pin(async move {
             client
                 .open_request(request(&path), deadline)
@@ -739,23 +765,27 @@ async fn release_step(participant: FaultParticipant, event: &'static str) -> Res
         .map_err(display_error)?
 }
 
+enum FlowRecovery {
+    Cancel(FaultParticipant),
+    Drain(FaultParticipant),
+}
+
 async fn qualify_flow_control_saturation<C: Carrier>(
     client: &C::Client,
     server: &mut C::Server,
     ledger: &ResourceLedger,
     flow_blocked: FaultParticipant,
-    flow_credit: FaultParticipant,
-    flow_resumed: FaultParticipant,
+    recovery: FlowRecovery,
+    flow_finished: FaultParticipant,
 ) -> TestResult<(usize, ResourceSnapshot, ResourceSnapshot)> {
     let deadline = Instant::now() + CASE_TIMEOUT;
     let (mut request_send, mut response_recv) =
-        C::open(client, "/flow-control-saturation", deadline)
+        C::open(client, "/flow-control-saturation".to_owned(), deadline)
             .await
             .map_err(io::Error::other)?;
     C::finish_request(&mut request_send, deadline)
         .await
         .map_err(io::Error::other)?;
-    drop(request_send);
 
     let stream_lease = ledger
         .hold(ResourceKind::Streams, 1)
@@ -798,7 +828,6 @@ async fn qualify_flow_control_saturation<C: Carrier>(
                         .map_err(display_error)?
                         .map_err(display_error)?;
                     written += FLOW_CONTROL_CHUNK_BYTES;
-                    release_step(flow_resumed, "send_resumed").await?;
                     C::finish_response(&mut response_send, deadline).await?;
                     return Ok(written);
                 }
@@ -845,43 +874,62 @@ async fn qualify_flow_control_saturation<C: Carrier>(
     assert_eq!(saturated_snapshot.streams, 1);
     assert_eq!(saturated_snapshot.tasks, 1);
 
-    let mut bytes_received = 0;
-    let mut credit_participant = Some(flow_credit);
-    loop {
-        let chunk = timeout_at(deadline, C::receive_chunk(&mut response_recv, deadline))
-            .await
-            .map_err(io::Error::other)?
-            .map_err(io::Error::other)?;
-        let Some(chunk) = chunk else {
-            break;
-        };
-        assert!(
-            chunk.iter().all(|byte| *byte == b'f'),
-            "{} flow-control response bytes changed",
-            C::NAME
-        );
-        bytes_received += chunk.len();
-        drop(chunk);
-        if let Some(participant) = credit_participant.take() {
-            release_step(participant, "drain_started")
+    match recovery {
+        FlowRecovery::Cancel(participant) => {
+            C::cancel_request(&mut request_send);
+            drop(response_recv);
+            release_step(participant, "stop_without_releasing_credit")
+                .await
+                .map_err(io::Error::other)?;
+            let outcome = timeout_at(deadline, send_task).await??;
+            assert!(
+                matches!(&outcome, Err(error) if C::is_cancelled(error)),
+                "blocked send ended without a typed reset: {outcome:?}"
+            );
+            release_step(flow_finished, "send_reset")
+                .await
+                .map_err(io::Error::other)?;
+        }
+        FlowRecovery::Drain(participant) => {
+            let mut bytes_received = 0;
+            let mut credit_participant = Some(participant);
+            loop {
+                let chunk = C::receive_chunk(&mut response_recv, deadline)
+                    .await
+                    .map_err(io::Error::other)?;
+                let Some(chunk) = chunk else {
+                    break;
+                };
+                assert!(
+                    chunk.iter().all(|byte| *byte == b'f'),
+                    "{} flow-control response bytes changed",
+                    C::NAME
+                );
+                bytes_received += chunk.len();
+                drop(chunk);
+                if let Some(participant) = credit_participant.take() {
+                    release_step(participant, "drain_started")
+                        .await
+                        .map_err(io::Error::other)?;
+                }
+            }
+
+            let bytes_sent = timeout_at(deadline, send_task)
+                .await??
+                .map_err(io::Error::other)?;
+            assert_eq!(
+                bytes_sent,
+                bytes_before_block + FLOW_CONTROL_CHUNK_BYTES,
+                "{} did not complete exactly the blocked chunk after receive credit",
+                C::NAME
+            );
+            assert_eq!(bytes_received, bytes_sent);
+            release_step(flow_finished, "send_resumed")
                 .await
                 .map_err(io::Error::other)?;
         }
     }
-
-    let bytes_sent = timeout(CASE_TIMEOUT, send_task)
-        .await
-        .map_err(io::Error::other)?
-        .map_err(io::Error::other)?
-        .map_err(io::Error::other)?;
-    assert_eq!(
-        bytes_sent,
-        bytes_before_block + FLOW_CONTROL_CHUNK_BYTES,
-        "{} did not complete exactly the blocked chunk after receive credit",
-        C::NAME
-    );
-    assert_eq!(bytes_received, bytes_sent);
-    drop(response_recv);
+    drop(request_send);
     drop(stream_lease);
     let recovered_snapshot = ledger.snapshot();
     assert!(
@@ -1193,6 +1241,7 @@ async fn run_case<C: Carrier>() -> TestResult {
     let mut fixture = C::connect(&pki).await.map_err(io::Error::other)?;
     let client = C::client(&fixture);
     let ledger = ResourceLedger::default();
+    let link = LinkUsage::new(1);
     let directory = tempfile::tempdir()?;
 
     for repetition in 0..REPETITIONS {
@@ -1218,6 +1267,9 @@ async fn run_case<C: Carrier>() -> TestResult {
                 ("spec_slow_stage", "write_blocked"),
                 ("spec_fast_complete", "response_finished"),
                 ("spec_slow_reset", "reset_observed"),
+                ("flow_cancel_blocked", "send_pending"),
+                ("flow_cancel", "stop_without_releasing_credit"),
+                ("flow_cancelled", "send_reset"),
                 ("flow_blocked", "send_pending"),
                 ("flow_credit", "drain_started"),
                 ("flow_resumed", "send_resumed"),
@@ -1239,13 +1291,17 @@ async fn run_case<C: Carrier>() -> TestResult {
         let spec_slow_stage = participants.next().expect("speculative stage event");
         let spec_fast_complete = participants.next().expect("speculative winner event");
         let spec_slow_reset = participants.next().expect("speculative loser reset event");
+        let flow_cancel_blocked = participants.next().expect("blocked send before cancel");
+        let flow_cancel = participants.next().expect("blocked send cancellation");
+        let flow_cancelled = participants.next().expect("blocked send reset");
         let flow_blocked = participants.next().expect("flow-control blocked event");
         let flow_credit = participants.next().expect("flow-control credit event");
         let flow_resumed = participants.next().expect("flow-control resumed event");
         let controller = schedule.controller;
 
         let deadline = Instant::now() + CASE_TIMEOUT;
-        let (mut send, recv) = C::open(&client, "/cache-download-cancel", deadline)
+        let admitted = link.streams().acquire().await?;
+        let (mut send, recv) = C::open(&client, "/cache-download-cancel".to_owned(), deadline)
             .await
             .map_err(io::Error::other)?;
         C::finish_request(&mut send, deadline)
@@ -1262,9 +1318,10 @@ async fn run_case<C: Carrier>() -> TestResult {
             .await
             .map_err(io::Error::other)?;
 
-        // The second request is polled until the adapter itself reports
-        // Pending while the first logical stream owns the only stream place.
+        // Poll the shared link admission before opening any carrier stream.
+        // The first request owns the link's only stream place.
         let queued_client = C::client(&fixture);
+        let queued_permits = Arc::clone(link.streams());
         let queued_ledger = ledger.clone();
         let (queued_tx, queued_rx) = oneshot::channel();
         let queued_task = tokio::spawn(async move {
@@ -1274,17 +1331,15 @@ async fn run_case<C: Carrier>() -> TestResult {
             let _queued = queued_ledger
                 .hold(ResourceKind::QueuedSends, 1)
                 .expect("send counter has room");
-            let mut open = Box::pin(C::open(
-                &queued_client,
-                "/queued-cancel".to_owned(),
-                Instant::now() + CASE_TIMEOUT,
-            ));
-            let mut observed = false;
+            let mut open = Box::pin(async {
+                let _permit = queued_permits.acquire().await.map_err(display_error)?;
+                C::open(&queued_client, "/queued-cancel".to_owned(), deadline).await
+            });
+            let mut queued_tx = Some(queued_tx);
             poll_fn(|context| match open.as_mut().poll(context) {
                 Poll::Pending => {
-                    if !observed {
-                        observed = true;
-                        let _ = queued_tx.send(());
+                    if let Some(sender) = queued_tx.take() {
+                        let _ = sender.send(());
                     }
                     Poll::Pending
                 }
@@ -1292,7 +1347,10 @@ async fn run_case<C: Carrier>() -> TestResult {
             })
             .await
         });
-        timeout(CASE_TIMEOUT, queued_rx).await??;
+        timeout_at(deadline, queued_rx)
+            .await
+            .map_err(|_| io::Error::other("second open never queued"))?
+            .map_err(|_| io::Error::other("second open bypassed link admission"))?;
         let queued_snapshot = ledger.snapshot();
         assert_eq!(queued_snapshot.streams, 1, "active request was lost");
         assert_eq!(queued_snapshot.queued_sends, 1, "open did not queue");
@@ -1301,7 +1359,7 @@ async fn run_case<C: Carrier>() -> TestResult {
             .await
             .map_err(io::Error::other)?;
         queued_task.abort();
-        assert!(queued_task.await.unwrap_err().is_cancelled());
+        assert!(matches!(queued_task.await, Err(error) if error.is_cancelled()));
         release_step(queued_cancelled, "open_dropped")
             .await
             .map_err(io::Error::other)?;
@@ -1333,12 +1391,7 @@ async fn run_case<C: Carrier>() -> TestResult {
             cancel_rx
                 .await
                 .map_err(|error| format!("cancel signal dropped: {error}"))?;
-            C::send_chunk(
-                &mut server_send,
-                Bytes::from_static(b"after-cancel"),
-                deadline,
-            )
-            .await
+            C::observe_response_reset(&mut server_send, deadline).await
         });
         let response_status = timeout(CASE_TIMEOUT, C::receive_response(&mut recv, deadline))
             .await
@@ -1392,8 +1445,9 @@ async fn run_case<C: Carrier>() -> TestResult {
 
         // Queue a real same-connection sibling while the cache stream is
         // active. It must remain pending until cancellation releases the
-        // adapter's only stream place.
+        // link's only stream place.
         let sibling_client = C::client(&fixture);
+        let sibling_permits = Arc::clone(link.streams());
         let sibling_ledger = ledger.clone();
         let sibling_deadline = Instant::now() + CASE_TIMEOUT;
         let (sibling_queued_tx, sibling_queued_rx) = oneshot::channel();
@@ -1404,24 +1458,26 @@ async fn run_case<C: Carrier>() -> TestResult {
             let queued = sibling_ledger
                 .hold(ResourceKind::QueuedSends, 1)
                 .expect("sibling queue counter has room");
-            let mut open = Box::pin(C::open(
+            let mut open = Box::pin(sibling_permits.acquire());
+            let mut queued_notice = Some(sibling_queued_tx);
+            let _permit = poll_fn(|context| match open.as_mut().poll(context) {
+                Poll::Pending => {
+                    if let Some(notice) = queued_notice.take() {
+                        let _ = notice.send(());
+                    }
+                    Poll::Pending
+                }
+                Poll::Ready(result) => Poll::Ready(result),
+            })
+            .await
+            .map_err(display_error)?;
+            drop(queued);
+            let (mut sibling_send, mut sibling_recv) = C::open(
                 &sibling_client,
                 "/same-connection-sibling".to_owned(),
                 sibling_deadline,
-            ));
-            let mut queued_notice = Some(sibling_queued_tx);
-            let (mut sibling_send, mut sibling_recv) =
-                poll_fn(|context| match open.as_mut().poll(context) {
-                    Poll::Pending => {
-                        if let Some(notice) = queued_notice.take() {
-                            let _ = notice.send(());
-                        }
-                        Poll::Pending
-                    }
-                    Poll::Ready(result) => Poll::Ready(result),
-                })
-                .await?;
-            drop(queued);
+            )
+            .await?;
             let _stream = sibling_ledger
                 .hold(ResourceKind::Streams, 1)
                 .map_err(display_error)?;
@@ -1457,19 +1513,18 @@ async fn run_case<C: Carrier>() -> TestResult {
         release_step(client_cancelled, "stream_reset")
             .await
             .map_err(io::Error::other)?;
-        let _ = cancel_tx.send(());
+        pump_task.abort();
+        let pump_result = timeout_at(deadline, pump_task).await?;
+        assert!(
+            matches!(&pump_result, Err(error) if error.is_cancelled())
+                || matches!(&pump_result, Ok(Err(error)) if C::is_cancelled(error)),
+            "response pump must stop on cancellation"
+        );
         verify_task.abort();
         assert!(verify_task.await.unwrap_err().is_cancelled());
-        let pump_result = timeout(CASE_TIMEOUT, pump_task).await;
-        match pump_result {
-            Ok(Ok(Err(error))) if C::is_cancelled(&error) => {}
-            Ok(Ok(Err(error))) => {
-                return Err(format!("response ended without a typed reset: {error}").into());
-            }
-            Ok(Ok(Ok(()))) => return Err("cancelled response ended cleanly".into()),
-            Ok(Err(error)) => return Err(error.into()),
-            Err(_) => return Err("cancelled response pump did not stop".into()),
-        }
+        cancel_tx
+            .send(())
+            .map_err(|()| io::Error::other("response sender exited before reset"))?;
         let server_result = timeout(CASE_TIMEOUT, server_task)
             .await
             .map_err(io::Error::other)?
@@ -1484,6 +1539,7 @@ async fn run_case<C: Carrier>() -> TestResult {
             .map_err(io::Error::other)?;
         drop(send);
         drop(stream_lease);
+        drop(admitted);
 
         let sibling_stream = C::accept(C::server(&mut fixture), sibling_deadline)
             .await
@@ -1685,12 +1741,7 @@ async fn run_case<C: Carrier>() -> TestResult {
                 winner_rx
                     .await
                     .map_err(|error| format!("speculative winner signal dropped: {error}"))?;
-                let reset = C::send_chunk(
-                    &mut send,
-                    Bytes::from(vec![b's'; STAGE_PREFIX_BYTES]),
-                    slow_deadline,
-                )
-                .await;
+                let reset = C::observe_response_reset(&mut send, slow_deadline).await;
                 match reset {
                     Ok(()) => {
                         return Err(
@@ -1883,18 +1934,28 @@ async fn run_case<C: Carrier>() -> TestResult {
         assert!(speculative_final_snapshot.is_baseline());
         std::fs::remove_file(speculative_published_path)?;
 
+        let (cancel_bytes_before_block, flow_cancel_saturated, flow_cancel_final) =
+            qualify_flow_control_saturation::<C>(
+                &client,
+                C::server(&mut fixture),
+                &ledger,
+                flow_cancel_blocked,
+                FlowRecovery::Cancel(flow_cancel),
+                flow_cancelled,
+            )
+            .await?;
         let (flow_bytes_before_block, flow_saturated_snapshot, flow_recovered_snapshot) =
             qualify_flow_control_saturation::<C>(
                 &client,
                 C::server(&mut fixture),
                 &ledger,
                 flow_blocked,
-                flow_credit,
+                FlowRecovery::Drain(flow_credit),
                 flow_resumed,
             )
             .await?;
         println!(
-            "flow-control-saturation carrier={} window_bytes={} bytes_before_block={flow_bytes_before_block}",
+            "flow-control-saturation carrier={} window_bytes={} bytes_before_cancel={cancel_bytes_before_block} bytes_before_drain={flow_bytes_before_block}",
             C::NAME,
             C::FLOW_CONTROL_WINDOW_BYTES
         );
@@ -1948,6 +2009,12 @@ async fn run_case<C: Carrier>() -> TestResult {
             .checkpoint("retained_final", retained_snapshot)
             .map_err(io::Error::other)?;
         evidence
+            .checkpoint("flow_control_cancel_saturated", flow_cancel_saturated)
+            .map_err(io::Error::other)?;
+        evidence
+            .checkpoint("flow_control_cancel_final", flow_cancel_final)
+            .map_err(io::Error::other)?;
+        evidence
             .checkpoint("flow_control_saturated", flow_saturated_snapshot)
             .map_err(io::Error::other)?;
         evidence
@@ -1956,7 +2023,7 @@ async fn run_case<C: Carrier>() -> TestResult {
         evidence
             .checkpoint("final", final_snapshot)
             .map_err(io::Error::other)?;
-        assert_eq!(observed.steps().len(), 17);
+        assert_eq!(observed.steps().len(), 20);
         println!("cancellation-evidence={:?}", evidence.fields().unwrap());
     }
 

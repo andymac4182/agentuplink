@@ -988,23 +988,32 @@ async fn send_h2_chunk(
     while !chunk.is_empty() {
         let length = chunk.len();
         stream.reserve_capacity(length);
-        let available = timeout_at(
+        let capacity = timeout_at(
             deadline,
-            std::future::poll_fn(|context| stream.poll_capacity(context)),
+            std::future::poll_fn(|context| {
+                stream
+                    .poll_capacity(context)
+                    .map(|available| match available {
+                        Some(result) => result.map_err(|error| classify_h2_error(&error)),
+                        // h2 closes the DATA window before exposing the reset reason.
+                        None if matches!(
+                            stream.poll_reset(context),
+                            Poll::Ready(Ok(h2::Reason::CANCEL))
+                        ) =>
+                        {
+                            Err(Error::Cancelled)
+                        }
+                        None => Err(Error::StreamEnded),
+                    })
+            }),
         )
         .await
-        .map_err(|_| Error::Timeout)?;
-        match available {
-            Some(Ok(capacity)) => {
-                let part = chunk.split_to(capacity.min(chunk.len()));
-                if !part.is_empty() {
-                    stream
-                        .send_data(part, false)
-                        .map_err(|error| classify_h2_error(&error))?;
-                }
-            }
-            Some(Err(error)) => return Err(classify_h2_error(&error)),
-            None => return Err(Error::StreamEnded),
+        .map_err(|_| Error::Timeout)??;
+        let part = chunk.split_to(capacity.min(chunk.len()));
+        if !part.is_empty() {
+            stream
+                .send_data(part, false)
+                .map_err(|error| classify_h2_error(&error))?;
         }
     }
     Ok(())
