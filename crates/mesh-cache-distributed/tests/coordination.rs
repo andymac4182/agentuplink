@@ -449,18 +449,10 @@ async fn stalled_advertisement_backend_does_not_hold_reads_or_worker_shutdown() 
 #[tokio::test]
 #[ignore = "requires a local redis-server binary"]
 async fn redis_replica_advertisements_fence_stale_renewal_and_cleanup() {
-    use mesh_coordination::redis::RedisBackend;
-    use mesh_test_support::redis_process::RedisProcess;
-    use redis_transport::{SharedConfig, share_verified};
-
-    let redis = RedisProcess::start_ephemeral().expect("start disposable loopback Redis");
-    let stream = tokio::net::TcpStream::connect(redis.address())
-        .await
-        .expect("connect to disposable Redis");
-    let backend = Arc::new(RedisBackend::new(share_verified(
-        stream,
-        SharedConfig::default(),
-    )));
+    let (_redis, owner, _) = start_managed_advertisement_redis().await;
+    let backend = Arc::new(mesh_coordination::redis::RedisBackend::with_managed_owner(
+        owner.clone(),
+    ));
     let advertisements =
         ReplicaAdvertisementCoordinator::new(Arc::clone(&backend), "tenant-redis-advertisement")
             .unwrap();
@@ -509,6 +501,141 @@ async fn redis_replica_advertisements_fence_stale_renewal_and_cleanup() {
         "tenant-redis-maintenance",
     )
     .await;
+    assert_eq!(owner.stats().connections, 1);
+    owner
+        .shutdown(tokio::time::Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "redis")]
+async fn start_managed_advertisement_redis() -> (
+    mesh_test_support::redis_process::RedisProcess,
+    redis_transport::Owner,
+    redis_transport::Shared,
+) {
+    use mesh_test_support::redis_process::RedisProcess;
+    use redis_transport::{
+        ConnectConfig, Endpoint, Error, Factory, Fresh, Login, Owner, OwnerConfig, Request,
+        SharedConfig, Value, Verify, share_verified,
+    };
+
+    struct AuthorityMarker(String);
+
+    impl Verify for AuthorityMarker {
+        type Identity = ();
+
+        async fn verify(&self, connection: &mut Fresh<'_>) -> Result<(), Error> {
+            let reply = connection
+                .run(Request::new("GET").arg("test-authority"))
+                .await?;
+            match reply.value() {
+                Value::Bulk(marker) if marker == self.0.as_bytes() => Ok(()),
+                _ => Err(Error::refused("disposable Redis authority marker changed")),
+            }
+        }
+    }
+
+    let redis = RedisProcess::start_ephemeral().expect("start disposable loopback Redis");
+    let address = redis.address();
+    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let control = share_verified(stream, SharedConfig::default());
+    let marker = LeaseToken::new().as_uuid().to_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let reply = control
+        .run(
+            Request::new("SET").arg("test-authority").arg(&marker),
+            deadline,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(reply.value(), Value::Status(b"OK")));
+    let factory = Arc::new(Factory::new(
+        Endpoint::new("127.0.0.1", address.port(), None).unwrap(),
+        Login::default(),
+        AuthorityMarker(marker),
+        ConnectConfig::default(),
+    ));
+    (redis, Owner::new(factory, OwnerConfig::default()), control)
+}
+
+#[cfg(feature = "redis")]
+#[tokio::test]
+#[ignore = "requires a local redis-server binary"]
+async fn paused_redis_advertisement_does_not_block_reads_or_worker_shutdown() {
+    use mesh_coordination::redis::RedisBackend;
+    use redis_transport::{Request, Value};
+
+    let (_redis, owner, control) = start_managed_advertisement_redis().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    owner.run(Request::new("PING"), deadline).await.unwrap();
+    let paused = control
+        .run(
+            Request::new("CLIENT").arg("PAUSE").arg("1500").arg("WRITE"),
+            deadline,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(paused.value(), Value::Status(b"OK")));
+
+    let backend = Arc::new(RedisBackend::with_managed_owner(owner.clone()));
+    let advertisements =
+        ReplicaAdvertisementCoordinator::new(backend, "tenant-redis-paused").unwrap();
+    let origin = MemoryStore::new(8, 8, 16 * 1024).unwrap();
+    origin.put(KEY, VALUE, TTL).await.unwrap();
+    let peers = AdvertisementPeers {
+        advertisements,
+        holder: LeaseToken::new(),
+    };
+    let config = EngineConfig {
+        operation_timeout: Duration::from_millis(100),
+        ..EngineConfig::default()
+    };
+    let (engine, maintenance) = Engine::new(
+        config,
+        MemoryStore::new(8, 8, 16 * 1024).unwrap(),
+        MemoryStore::new(8, 8, 16 * 1024).unwrap(),
+        origin,
+        peers,
+    )
+    .unwrap();
+    let worker = tokio::spawn(maintenance.run());
+    let diagnostics = owner.diagnostics();
+    assert_eq!(
+        engine
+            .get_verified(KEY, |_| true)
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        VALUE
+    );
+    tokio::time::timeout(Duration::from_millis(250), async {
+        while diagnostics.snapshot().in_flight_batches.current == 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the advertisement reached Redis while writes were paused");
+
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            engine.get_verified(KEY, |_| true)
+        )
+        .await
+        .expect("paused Redis writes left foreground reads available")
+        .unwrap()
+        .unwrap()
+        .value,
+        VALUE
+    );
+    drop(engine);
+    tokio::time::timeout(Duration::from_millis(300), worker)
+        .await
+        .expect("the worker exits before the Redis pause ends")
+        .unwrap();
+    owner.shutdown(deadline).await.unwrap();
 }
 
 #[derive(Default)]
