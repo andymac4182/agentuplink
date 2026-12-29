@@ -9,20 +9,26 @@ tuples must already occur in the repository lock. The default is graph-only;
 cache and transport matrix on Rust 1.95.0. ``--evidence-json`` emits the exact
 normal trees, requested features, candidate digests, toolchain, and deny rules.
 Nothing is written to the checkout unless a caller explicitly chooses a path
-inside it for evidence or ``--target-dir``.
+inside it for evidence or ``--target-dir``. A persistent target is serialized
+between invocations and records the compiler context used to create it. Use
+``--report-build-states`` on matched cold and warm runs to record elapsed time
+and Cargo's Fresh, Checking, and Compiling units.
 """
 
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,6 +44,8 @@ PATCHES = {"h3": "0.0.9", "h3-quinn": "0.0.12", "quinn-proto": "0.11.19"}
 # A relay's WebSocket. `tokio-tungstenite` 0.30 brings its own beside it.
 WEBSOCKET_PATCH = {"tungstenite": "0.29.0"}
 TREE_LINE = re.compile(r"^(\d+)([A-Za-z0-9_-]+) v\S+")
+TARGET_CONTEXT = ".check-crate-boundaries-context.json"
+TARGET_LOCK = ".check-crate-boundaries.lock"
 
 
 class GateError(RuntimeError):
@@ -773,12 +781,44 @@ FIXTURES = (
 )
 
 
-def run(cargo: str, args: list[str], cwd: Path, env: dict[str, str]) -> str:
+def run(
+    cargo: str,
+    args: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    *,
+    timing: dict[str, object] | None = None,
+) -> str:
     command = [cargo, *args]
+    started = time.perf_counter()
     result = subprocess.run(command, cwd=cwd, env=env, text=True, capture_output=True)
+    elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
     if result.returncode:
         output = (result.stdout + result.stderr).strip().splitlines()
         raise GateError(f"Cargo failed ({result.returncode}): {' '.join(command)}\n" + "\n".join(output[-30:]))
+    if timing is not None:
+        states = {"Fresh": [], "Checking": [], "Compiling": []}
+        # Cargo writes verbose artifact states to stderr. Ignore stdout so a
+        # smoke executable cannot be mistaken for a Cargo build event.
+        for line in result.stderr.splitlines():
+            parts = line.strip().split(maxsplit=1)
+            if len(parts) == 2 and parts[0] in states:
+                states[parts[0]].append(parts[1])
+        if not any(states.values()):
+            raise GateError(f"Cargo --verbose reported no artifact states for {timing['fixture']}")
+        timing.update(
+            {
+                "elapsed_ms": elapsed_ms,
+                "fresh": states["Fresh"],
+                "checking": states["Checking"],
+                "compiling": states["Compiling"],
+            }
+        )
+        print(
+            "CARGO_BUILD_TIMING "
+            + json.dumps(timing, sort_keys=True, separators=(",", ":")),
+            flush=True,
+        )
     return result.stdout
 
 
@@ -938,6 +978,7 @@ def check_fixture(
     compile_fixture: bool,
     target_dir: Path,
     toolchain: str,
+    report_build_states: bool,
 ) -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix=fixture.name + "-") as directory:
         root = Path(directory)
@@ -949,6 +990,8 @@ def check_fixture(
         # ignore the workspace pin and silently pick the host default.
         env = root_environment(toolchain)
         env["CARGO_TARGET_DIR"] = str(target_dir)
+        if report_build_states:
+            env["CARGO_TERM_COLOR"] = "never"
 
         document = metadata(cargo, root, env)
         resolved = lock_records(root / "Cargo.lock")
@@ -1015,11 +1058,36 @@ def check_fixture(
         run_smoke = compile_fixture and fixture.name == "mesh-transport-http2-consumer" and target is None
         if compile_fixture:
             args = ["check", "--locked", "--offline", "--manifest-path", str(root / "Cargo.toml")]
+            timing: dict[str, object] | None = None
+            if report_build_states:
+                args.append("--verbose")
+                timing = {
+                    "fixture": fixture.name,
+                    "command": "check",
+                    "target_dir": str(target_dir),
+                    "target": target or "host",
+                    "toolchain": toolchain,
+                    "profile": "dev",
+                }
             if target:
                 args += ["--target", target]
-            run(cargo, args, root, env)
+            run(cargo, args, root, env, timing=timing)
             if run_smoke:
-                run(cargo, ["run", "--quiet", "--locked", "--offline"], root, env)
+                smoke_args = ["run", "--locked", "--offline"]
+                smoke_timing: dict[str, object] | None = None
+                if report_build_states:
+                    smoke_args.append("--verbose")
+                    smoke_timing = {
+                        "fixture": fixture.name,
+                        "command": "run",
+                        "target_dir": str(target_dir),
+                        "target": "host",
+                        "toolchain": toolchain,
+                        "profile": "dev",
+                    }
+                else:
+                    smoke_args.append("--quiet")
+                run(cargo, smoke_args, root, env, timing=smoke_timing)
 
         tree_lines = {
             package: graph[package][2]
@@ -1090,6 +1158,109 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def persistent_target_context(target: str | None, cargo: str, toolchain: str) -> dict[str, object]:
+    """Return compiler inputs that cannot safely share one Cargo target."""
+    env = root_environment(toolchain)
+    compile_environment = {
+        name: value
+        for name, value in sorted(env.items())
+        if name.startswith(("CARGO_PROFILE_DEV_", "CARGO_PROFILE_DEV_BUILD_OVERRIDE_"))
+        or (name.startswith("CARGO_TARGET_") and name != "CARGO_TARGET_DIR")
+        or name.startswith("PKG_CONFIG")
+        or name in {
+            "CARGO_BUILD_TARGET",
+            "CARGO_INCREMENTAL",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "RUSTFLAGS",
+            "RUSTC",
+            "RUSTC_BOOTSTRAP",
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CC",
+            "CFLAGS",
+            "CXX",
+            "CXXFLAGS",
+            "AR",
+            "RANLIB",
+            "PKG_CONFIG_PATH",
+        }
+    }
+    # Hash values so build flags or paths that may contain private data are not
+    # copied into the target directory's marker.
+    compile_environment_sha256 = {
+        name: hashlib.sha256(value.encode("utf-8")).hexdigest()
+        for name, value in compile_environment.items()
+    }
+    cargo_path = shutil.which(cargo)
+    return {
+        "schema": 1,
+        "toolchain": toolchain,
+        "cargo": str(Path(cargo_path or cargo).expanduser().resolve()),
+        "cargo_version": run(cargo, ["--version"], ROOT, env).strip(),
+        "rustc_version": run(env.get("RUSTC", "rustc"), ["-vV"], ROOT, env).strip(),
+        "target": target or env.get("CARGO_BUILD_TARGET") or "host",
+        "host": {"system": platform.system(), "machine": platform.machine()},
+        "profile": "dev",
+        "commands": ["check", "run"],
+        "compile_environment_sha256": compile_environment_sha256,
+    }
+
+
+@contextmanager
+def persistent_target(path: Path, context: dict[str, object]):
+    """Lock a caller-selected target and validate/adopt its build context."""
+    path = path.expanduser().resolve()
+    path.mkdir(parents=True, exist_ok=True)
+    lock_path = path / TARGET_LOCK
+
+    with lock_path.open("a+b") as lock_file:
+        locked = False
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                lock_file.seek(0, os.SEEK_END)
+                if lock_file.tell() == 0:
+                    lock_file.write(b"\0")
+                    lock_file.flush()
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except (ImportError, OSError) as error:
+            raise GateError(f"Cargo target has another active writer: {path}") from error
+
+        try:
+            marker_path = path / TARGET_CONTEXT
+            recorded: object | None = None
+            try:
+                recorded = json.loads(marker_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                pass
+            except (OSError, json.JSONDecodeError):
+                # A missing or damaged marker does not make an existing Cargo
+                # target unusable. Cargo still validates every artifact.
+                pass
+            if recorded is not None and recorded != context:
+                raise GateError(
+                    f"Cargo target context differs for {path}; use a separate target for another toolchain, target, or build profile"
+                )
+            temporary_marker = marker_path.with_name(f"{marker_path.name}.tmp-{os.getpid()}")
+            temporary_marker.write_text(json.dumps(context, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(temporary_marker, marker_path)
+            yield path
+        finally:
+            if locked:
+                if os.name == "nt":
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def workspace_mesh_inventory() -> dict[str, list[str]]:
     try:
         workspace = tomllib.loads(WORKSPACE_MANIFEST.read_text(encoding="utf-8"))["workspace"]
@@ -1130,7 +1301,16 @@ def main(argv: list[str]) -> int:
         help="check only isolated mesh consumer profiles, defaulting to Rust 1.95.0",
     )
     parser.add_argument("--toolchain", help="override the Rust toolchain selected for all Cargo commands")
-    parser.add_argument("--target-dir", type=Path, help="reuse this dedicated Cargo target directory")
+    parser.add_argument(
+        "--target-dir",
+        type=Path,
+        help="reuse a dedicated Cargo target directory (one compiler context and writer at a time)",
+    )
+    parser.add_argument(
+        "--report-build-states",
+        action="store_true",
+        help="with --compile, emit per-command elapsed time and Cargo Fresh/Checking/Compiling units",
+    )
     parser.add_argument("--evidence-json", type=Path, help="write deterministic profile and graph evidence here")
     parser.add_argument(
         "--require-profile",
@@ -1140,6 +1320,8 @@ def main(argv: list[str]) -> int:
         help="fail unless this profile ran; use for features supplied by a parallel adapter change",
     )
     args = parser.parse_args(argv)
+    if args.report_build_states and not args.compile:
+        raise GateError("--report-build-states requires --compile")
     if not LOCK.is_file():
         raise GateError(f"missing repository lockfile: {LOCK}")
     seed = lock_records(LOCK)
@@ -1189,6 +1371,7 @@ def main(argv: list[str]) -> int:
                 args.compile,
                 target_dir,
                 toolchain,
+                args.report_build_states,
             )
             profiles.append(profile)
             print_profile(profile, toolchain)
@@ -1197,8 +1380,13 @@ def main(argv: list[str]) -> int:
     # MSRV lane accepts an owned target so it can reuse a warm local build.
     if args.target_dir:
         target_dir = args.target_dir.expanduser().resolve()
-        target_dir.mkdir(parents=True, exist_ok=True)
-        run_selected(target_dir)
+        if args.compile:
+            context = persistent_target_context(args.target, args.cargo, toolchain)
+            with persistent_target(target_dir, context) as target_dir:
+                run_selected(target_dir)
+        else:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            run_selected(target_dir)
     else:
         with tempfile.TemporaryDirectory(prefix="m0-20-cargo-target-") as temporary_target:
             run_selected(Path(temporary_target))
