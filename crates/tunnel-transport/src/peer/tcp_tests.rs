@@ -126,7 +126,18 @@ async fn preferred_pool_retirement_wakes_queued_open_as_pre_dispatch_goaway() {
 
     let (identity, pin_provider) = peer();
     let (near, _far) = tokio::io::duplex(8192);
-    let (sender, _driver) = h2::client::handshake(near).await.unwrap();
+    let limits = PeerTransportLimits {
+        max_streams_per_connection: 1,
+        ..PeerTransportLimits::default()
+    };
+    let handshake = shared_h2::client_handshake(
+        near,
+        test_peer_identity(),
+        shared_http2_limits(&limits),
+        Instant::now() + Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
     let connection_permits = Arc::new(Semaphore::new(1));
     let connection = Arc::new(ClientConnection {
         incarnation: 1,
@@ -135,16 +146,12 @@ async fn preferred_pool_retirement_wakes_queued_open_as_pre_dispatch_goaway() {
         pin_provider,
         connection: PeerLink::Tcp(TcpLink::new(Heard::new())),
         sender: RequestSender::Http2 {
-            sender,
-            largest: 16384,
+            sender: handshake.client,
         },
         tasks: Default::default(),
         usage: mesh_transport::pool::LinkUsage::new(1),
         connection_bytes: Arc::default(),
-        limits: PeerTransportLimits {
-            max_streams_per_connection: 1,
-            ..PeerTransportLimits::default()
-        },
+        limits,
         cancel: CancellationToken::new(),
         phase: Arc::default(),
         last_look: LastLook::default(),

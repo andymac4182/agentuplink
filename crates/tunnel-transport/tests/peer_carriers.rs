@@ -2259,10 +2259,9 @@ async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> Te
     server.stop().await
 }
 
-/// A caller can hold a connection it has not opened a request on yet while
-/// new requests move away from it. It still opens, and it still goes on.
+/// A preferred replacement retires retained handles while admitted streams drain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_held_connection_outlives_the_return_to_a_better_transport() -> TestResult {
+async fn a_preferred_replacement_drains_admitted_streams_and_refuses_fresh_opens() -> TestResult {
     let pki = Pki::new();
     let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
     for (most, returns) in [(1, false), (2, false), (3, true), (16, true)] {
@@ -2281,6 +2280,9 @@ async fn a_held_connection_outlives_the_return_to_a_better_transport() -> TestRe
         let ports = (wire.address, server.udp, server.tcp);
         assert_eq!(held.carrier(), PeerCarrier::Http2, "{most}: {ports:?}");
 
+        let mut admitted = held.open(post("/echo")).await?;
+        timeout(PATIENCE, admitted.recv_response()).await??;
+
         let _datagrams = Datagrams::on(wire.address, server.udp).await?;
         let until = Instant::now() + Duration::from_secs(if returns { 5 } else { 1 });
         while in_use(&client).await != PeerCarrier::Http3 && Instant::now() < until {
@@ -2290,24 +2292,25 @@ async fn a_held_connection_outlives_the_return_to_a_better_transport() -> TestRe
         let used = in_use(&client).await;
         assert_eq!(used == PeerCarrier::Http3, returns, "{most}: {used}");
 
-        // Long after every stream on it has ended.
-        sleep(Duration::from_millis(300)).await;
-        let mut late = held.open(post("/echo")).await?;
-        timeout(PATIENCE, late.recv_response()).await??;
-        drop(held);
-        echoes(&mut late, b"still over HTTP/2").await?;
+        if returns {
+            assert!(matches!(
+                held.open(post("/echo")).await,
+                Err(PeerTransportError::GoAway)
+            ));
+        }
+        echoes(&mut admitted, b"still over HTTP/2").await?;
         if returns {
             assert_eq!(server.stats.snapshot().connections.len(), 2, "{most}");
             if most == 3 {
                 // Retiring this relay's key ends both.
                 assert_eq!(client.retire_local_generations_before(u64::MAX).await, 2);
-                let ended = timeout(PATIENCE, late.recv_chunk()).await?;
+                let ended = timeout(PATIENCE, admitted.recv_chunk()).await?;
                 assert!(ended.is_err(), "{ended:?}");
                 server.stop().await?;
                 continue;
             }
             // Nothing else holds the old one, so it closes with its last call.
-            drop(late);
+            drop(admitted);
             timeout(PATIENCE, async {
                 while server.stats.snapshot().connections.len() > 1 {
                     sleep(Duration::from_millis(10)).await;
