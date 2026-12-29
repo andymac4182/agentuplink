@@ -2287,6 +2287,12 @@ async fn a_silent_peer_costs_a_call_a_second_over_tcp_too() -> TestResult {
         slow.finish().await?;
         timeout(PATIENCE, slow.recv_response()).await??;
 
+        // A started request remains active when the path goes away. Its
+        // handler count must stay at one after the client reconnects.
+        let mut admitted = client.open(to.clone(), post("/count")).await?;
+        timeout(PATIENCE, admitted.recv_response()).await??;
+        assert_eq!(server.counted.load(Ordering::Acquire), 1, "{carrier}");
+
         wire.cut.store(true, Ordering::Release);
         let began = Instant::now();
         let mut lost = client.open(to.clone(), post("/echo")).await?;
@@ -2313,6 +2319,23 @@ async fn a_silent_peer_costs_a_call_a_second_over_tcp_too() -> TestResult {
             "{carrier}: silence noticed after {took:?}, closed by {:?}",
             began.elapsed()
         );
+        let close_budget = Duration::from_secs(7).saturating_sub(began.elapsed());
+        assert!(
+            timeout(close_budget, admitted.recv_chunk()).await?.is_err(),
+            "{carrier}: an active request on the closed peer must fail"
+        );
+        drop((lost, admitted));
+        wire.cut.store(false, Ordering::Release);
+        assert_eq!(
+            timeout(
+                PATIENCE,
+                exchange(&client, wire.address, "/echo", b"reconnected")
+            )
+            .await??,
+            b"reconnected",
+            "{carrier}"
+        );
+        assert_eq!(server.counted.load(Ordering::Acquire), 1, "{carrier}");
         echoes(&mut healthy_stream, b"after closure").await?;
         healthy_stream.finish().await?;
         healthy.stop().await?;

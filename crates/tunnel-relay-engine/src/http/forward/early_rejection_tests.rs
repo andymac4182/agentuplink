@@ -10,7 +10,7 @@ use tokio::{
     time::timeout,
 };
 
-use super::{EARLY_413_DRAIN_MAX_BYTES, finish_early_413_response};
+use super::{early_rejection::MAX_DRAIN_BYTES, finish_early_413_response};
 
 fn early_413() -> Response<Body> {
     (
@@ -99,7 +99,7 @@ async fn an_early_413_does_not_drain_over_budget_or_expect_continue_bodies() {
         &mut too_large,
         early_413(),
         http::Version::HTTP_11,
-        Some(EARLY_413_DRAIN_MAX_BYTES + 1),
+        Some(MAX_DRAIN_BYTES + 1),
         false,
     )
     .await;

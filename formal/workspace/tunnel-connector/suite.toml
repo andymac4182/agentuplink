@@ -1,0 +1,7 @@
+theorems = [
+    "CapsuleInteger.width_counts_payload_bits",
+    "CapsuleInteger.marker_leaves_payload_unchanged",
+]
+
+[harnesses]
+wire_integer_width_round_trip_and_truncation = 5

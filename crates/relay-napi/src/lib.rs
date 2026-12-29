@@ -62,6 +62,8 @@ use tunnel_relay::{
     startup,
 };
 
+mod request_version;
+
 /// Bytes the relay may write toward the host before its writes wait for the
 /// host to take them.  Room for three full tunnel frames: at one frame's
 /// worth every frame was split over two deliveries.
@@ -503,10 +505,10 @@ pub struct RequestHead {
 
 /// The version of a plain request, from what the host's server reported.
 fn request_version(reported: Option<&str>) -> http::Version {
-    match reported {
-        Some("2.0") => http::Version::HTTP_2,
-        Some("1.0") => http::Version::HTTP_10,
-        _ => http::Version::HTTP_11,
+    match request_version::from_node(reported) {
+        request_version::RequestVersion::Http10 => http::Version::HTTP_10,
+        request_version::RequestVersion::Http11 => http::Version::HTTP_11,
+        request_version::RequestVersion::Http2 => http::Version::HTTP_2,
     }
 }
 

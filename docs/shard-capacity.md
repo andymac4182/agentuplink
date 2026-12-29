@@ -132,6 +132,14 @@ and drain. The physical candidate result covers the timer fix on the pinned
 baseline. The main release needs its own published artifact and deployment
 verification.
 
+The private candidate also verified 600 calls across peer relays and 600
+through the load balancer. Rollback to the attested baseline restored TLS
+readiness on all three relays and healthy targets in both load balancer
+groups. The temporary workers, relay and network stacks, transfer bucket,
+and five state volume snapshots were deleted. The existing demo continued
+to report the pinned version and passed the hosted guest smoke, including
+both hosted exits, token exchange, both Envoys and sign-out.
+
 ## Check a saved trial offline
 
 Use one opt-in `relay_groups` stdout JSONL file or `-` for stdin. Pin the duration,

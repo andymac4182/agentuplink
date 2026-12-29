@@ -1,0 +1,10 @@
+theorems = [
+    "TunnelCaller.service_path_prefix_is_fixed",
+    "TunnelCaller.mcp_path_has_http_mcp_suffix",
+    "TunnelCaller.acp_path_has_http_acp_suffix",
+    "TunnelCaller.files_path_has_fs_suffix",
+    "TunnelCaller.computer_path_has_http_computer_suffix",
+]
+
+[harnesses]
+service_route_selects_exact_suffix_tag = 4

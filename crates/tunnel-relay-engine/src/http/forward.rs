@@ -83,6 +83,7 @@ mod actor_carrier;
 mod aggregate;
 pub(crate) mod authorization;
 mod connect;
+mod early_rejection;
 #[cfg(test)]
 mod early_rejection_tests;
 mod exports;
@@ -418,7 +419,6 @@ fn ingress_head_rejection(
 /// `http-proxy-v1` upload can read the response without the server closing on
 /// unread request bytes. A slow, larger, or `Expect: 100-continue` request is
 /// answered without waiting for the body and gets an explicit close instead.
-const EARLY_413_DRAIN_MAX_BYTES: u64 = (1 << 20) + (64 << 10);
 const EARLY_413_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
 
 async fn finish_early_413_response(
@@ -432,9 +432,7 @@ async fn finish_early_413_response(
         return response;
     }
 
-    let drained = if !expect_continue
-        && declared_length.is_some_and(|length| length <= EARLY_413_DRAIN_MAX_BYTES)
-    {
+    let drained = if early_rejection::can_drain(declared_length, expect_continue) {
         tokio::time::timeout(EARLY_413_DRAIN_TIMEOUT, drain_rejected_body(body))
             .await
             .unwrap_or(false)
@@ -459,12 +457,9 @@ async fn drain_rejected_body(body: &mut axum::body::Body) -> bool {
             Some(Ok(frame)) => {
                 if let Some(data) = frame.data_ref() {
                     let length = u64::try_from(data.len()).unwrap_or(u64::MAX);
-                    let Some(next) = consumed.checked_add(length) else {
+                    let Some(next) = early_rejection::count_frame(consumed, length) else {
                         return false;
                     };
-                    if next > EARLY_413_DRAIN_MAX_BYTES {
-                        return false;
-                    }
                     consumed = next;
                 }
             }

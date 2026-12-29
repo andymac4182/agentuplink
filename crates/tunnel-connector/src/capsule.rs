@@ -42,37 +42,23 @@ pub enum Piece {
     Datagram(Bytes),
 }
 
+mod integers;
+
 /// The next QUIC variable-length integer, if it is all there.
 fn varint(input: &mut BytesMut) -> Option<u64> {
-    let length = 1 << (*input.first()? >> 6);
-    if input.len() < length {
-        return None;
-    }
-    let first = u64::from(input.get_u8() & 0x3f);
-    Some((1..length).fold(first, |value, _| value << 8 | u64::from(input.get_u8())))
-}
-
-fn varint_len(value: u64) -> usize {
-    match value {
-        0..=0x3f => 1,
-        0x40..=0x3fff => 2,
-        0x4000..=0x3fff_ffff => 4,
-        _ => 8,
-    }
+    let (value, width) = integers::decode(input)?;
+    input.advance(width);
+    Some(value)
 }
 
 fn put_varint(output: &mut BytesMut, value: u64) {
-    match varint_len(value) {
-        1 => output.put_u8(value as u8),
-        2 => output.put_u16(value as u16 | 0x4000),
-        4 => output.put_u32(value as u32 | 0x8000_0000),
-        _ => output.put_u64(value | 0xc000_0000_0000_0000),
-    }
+    let (word, width) = integers::encode(value);
+    output.put_uint(word, width);
 }
 
 fn capsule_header(kind: u64, value_len: usize) -> BytesMut {
     // With an exact fit, freezing a unique buffer needs no shared metadata.
-    let capacity = varint_len(kind) + varint_len(value_len as u64) + value_len;
+    let capacity = integers::width(kind) + integers::width(value_len as u64) + value_len;
     let mut capsule = BytesMut::with_capacity(capacity);
     put_varint(&mut capsule, kind);
     put_varint(&mut capsule, value_len as u64);

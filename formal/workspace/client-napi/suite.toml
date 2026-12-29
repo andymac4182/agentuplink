@@ -1,0 +1,10 @@
+theorems = [
+    "ClientNapi.queue_capacity_is_128",
+    "ClientNapi.below_capacity_appends",
+    "ClientNapi.full_with_status_replaces_that_status",
+    "ClientNapi.full_without_status_drops_incoming_status",
+    "ClientNapi.full_without_status_replaces_oldest_transition",
+]
+
+[harnesses]
+backlog_action_respects_capacity_and_status_priority = 4

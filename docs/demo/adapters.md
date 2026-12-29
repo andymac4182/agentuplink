@@ -14,9 +14,9 @@ packages/client/demo/adapters-demo.ts (node)
 | Adapter | Framework, exact pin | What the demo does through the framework's own API |
 | --- | --- | --- |
 | Files SDK | `files-sdk` 3.2.2 | `new Files({ adapter: createFilesAdapter(...) })`: paginated `list`, `head`, `download` (hashed), `upload`, `exists`, `upload` then `delete` |
-| just-bash | `just-bash` 3.6.4 | `new Bash({ fs: new TunnelJustBashFilesystem(...) })`: `ls`, `find` piped to `xargs md5sum`, `cat` piped to `wc -l`, `grep -c`, and an `echo >` redirect that writes on the device |
-| Mastra | `@mastra/core` 1.89.0 | an `Agent` whose `Workspace` is `TunnelMastraFilesystem`; a scripted model calls the workspace's own `mastra_workspace_list_files`, `mastra_workspace_read_file` and `mastra_workspace_write_file` tools |
-| AI SDK | `ai` 7.1.7, `@ai-sdk/provider` 4.0.41 | the real `generateText` tool loop over `createFilesystemTools` (`list_directory`, a bounded and truncated `read_file`, `stat`, `write_file` twice — the second refused as `EEXIST`); then `FilesV4` through the real `ai.uploadFile`, with `getFileMetadata` and `downloadFile` |
+| just-bash | `just-bash` 3.6.4 | `new Bash({ fs: new TunnelJustBashFilesystem(...) })`: `ls`, `find` piped to `xargs md5sum`, `cat` piped to `wc -l`, `grep -c`, an `echo >` redirect, and a `cp` verified against the host bytes |
+| Mastra | `@mastra/core` 1.89.0 | an `Agent` whose `Workspace` is `TunnelMastraFilesystem`; a scripted model calls the workspace's own `mastra_workspace_list_files`, `mastra_workspace_read_file` and `mastra_workspace_write_file` tools, followed by advisory timestamp read-edit-read and a stale-write refusal |
+| AI SDK | `ai` 7.1.7, `@ai-sdk/provider` 4.0.41 | the real `generateText` tool loop over `createFilesystemTools` (`list_directory`, a bounded and truncated `read_file`, `stat`, `write_file` twice — the second refused as `EEXIST`); then `FilesV4` through the real `ai.uploadFile`, with metadata, download, and delete. Files SDK reads the first managed upload and confirms it remains after deleting the second. |
 
 **No LLM and no API key.** Both agents use `MockLanguageModelV4` from `ai/test`
 driven by a script (`packages/client/demo/scripted-model.ts`): the script

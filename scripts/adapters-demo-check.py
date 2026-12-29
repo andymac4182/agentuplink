@@ -95,6 +95,12 @@ def main() -> int:
         "just-bash redirect wrote the file on the device's disk",
         redirect["exitCode"] == 0 and host("/outbox/just-bash.txt") == b"written by just-bash\n",
     )
+    copied = b["cp /docs/notes.txt /outbox/copied-notes.txt && cat /outbox/copied-notes.txt"]
+    check(
+        "just-bash copies the file and preserves its bytes",
+        copied["exitCode"] == 0
+        and host("/outbox/copied-notes.txt") == host("/docs/notes.txt") == copied["stdout"].encode(),
+    )
     check("just-bash recorded no ambiguous remote mutation", result["justBash"]["operationFailures"] == 0)
 
     # -- Mastra --------------------------------------------------------------
@@ -110,7 +116,12 @@ def main() -> int:
     read = m["calls"][1]["result"] if len(m["calls"]) > 1 else ""
     notes_lines = (host("/docs/notes.txt") or b"").decode().splitlines()
     check("Mastra read_file output carries the host file's lines", all(line in read for line in notes_lines) and bool(notes_lines))
-    check("Mastra write_file landed on the device's disk", host("/outbox/mastra.txt") == m["writtenText"].encode())
+    check("Mastra reads the agent's write", m["readBefore"] == m["writtenText"])
+    check(
+        "Mastra advisory read-edit-read preserves the accepted edit and rejects stale mtime",
+        m["staleRejected"] is True and m["readAfter"] == m["editedText"]
+        and host("/outbox/mastra.txt") == m["editedText"].encode(),
+    )
     check("Mastra Agent finished with the scripted model's final text", m["text"] == "Saw 3 tool results.")
 
     # -- AI SDK --------------------------------------------------------------
@@ -159,8 +170,13 @@ def main() -> int:
     check(
         "FilesV4 upload is one file on the device's disk whose SHA-256 equals the download's",
         len(uploads) == 1
-        and sha256(host("/uploads/" + uploads[0]) or b"") == fv["uploadSha256"] == fv["downloadSha256"],
+        and sha256(host("/uploads/" + uploads[0]) or b"") == fv["uploadSha256"] == fv["downloadSha256"] == fv["siblingViewSha256"],
         f"{len(uploads)} file(s) in /uploads",
+    )
+
+    check(
+        "FilesV4 delete leaves the original upload visible through Files SDK",
+        fv["deleted"] is True and fv["retainedOnlyOriginal"] is True,
     )
 
     # -- Nothing else changed ---------------------------------------------------
@@ -171,7 +187,7 @@ def main() -> int:
     )
     expected = sorted(
         seed
-        + ["/outbox/files-sdk.txt", "/outbox/just-bash.txt", "/outbox/mastra.txt", "/outbox/ai-sdk.txt"]
+        + ["/outbox/files-sdk.txt", "/outbox/just-bash.txt", "/outbox/copied-notes.txt", "/outbox/mastra.txt", "/outbox/ai-sdk.txt"]
         + ["/uploads/" + n for n in uploads]
     )
     check("the export holds exactly the seed files plus the demo's writes", now == expected, f"{len(now)} files")
