@@ -305,6 +305,44 @@ What this does not show:
 - **Whole relays at these loads.** The harness runs three real relays on each
   version and checks that they work, not how fast.
 
+## Verified call measurement
+
+For a small closed-loop measurement, build `mesh_bench`, generate two
+synthetic peer identities and start the server on a free loopback UDP
+port. Pass the same certificate directory to the client. For example,
+with `endpoint` set to the server address and `certs` the private
+fixture directory:
+
+```sh
+cargo build --locked -p tunnel-transport --example mesh_bench
+target/debug/examples/mesh_bench gen "$certs" 2
+target/debug/examples/mesh_bench server --mode h3 --listen "$endpoint" --certs "$certs" --node 1
+```
+
+While the server runs, use a second shell to collect one JSON record per
+phase:
+
+```sh
+target/debug/examples/mesh_bench client --mode h3 --peer "$endpoint" \
+  --certs "$certs" --node 0 --measure 1 \
+  --revision "$(git rev-parse HEAD)" --toolchain "$(rustc --version)" \
+  --phase 'call,c=8,dur=1,warm=200,in=256,out=1024,min-samples=50'
+```
+
+Measured calls check both the reply length and every byte of the
+synthetic response. The report includes latency quantiles, sample
+adequacy, incomplete outcomes, useful bytes and peak in-flight work.
+Each operation gets one recorded attempt. Wire-byte accounting is
+unavailable for this fixture.
+
+On Rust 1.100.1 with macOS arm64, the debug smoke at `68161a90` passed
+17 example tests and strict Clippy. Six local phases at concurrency 1, 8
+and 32 verified 30,945 operations and 39,609,600 useful bytes with zero
+failed operations or corrupt responses. An ABBA sequence with two labels
+on the same executable checked the paired-report path at concurrency 8.
+These runs exercise the workload and report. Comparative measurements
+use a matched baseline and candidate under the same limits.
+
 ## Comparing the relay carriers
 
 Use `http1`, `http2` and `http3` for relay comparisons. Each client warms a
