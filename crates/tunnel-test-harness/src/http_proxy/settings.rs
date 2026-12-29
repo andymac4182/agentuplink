@@ -360,7 +360,7 @@ impl Consumer<'_> {
         .map(drop)
     }
 
-    /// What comes back on a connection up to `end`, which has to arrive.
+    /// What comes back on a connection until `end` has arrived.
     async fn answer(
         &self,
         service_id: Uuid,
@@ -380,7 +380,7 @@ impl Consumer<'_> {
             .await
             .map_err(HarnessError::Io)?;
         let mut answer = Vec::new();
-        while !answer.ends_with(end) {
+        while !answer.windows(end.len()).any(|part| part == end) {
             let read = timeout(IO_TIMEOUT, tls.read_buf(&mut answer))
                 .await
                 .map_err(|_| HarnessError::Timeout(format!("the answer to {request}")))?
@@ -420,11 +420,17 @@ impl Consumer<'_> {
             "a service without settings let more through than before",
         )?;
         self.leaves_an_upload_unfinished(service_id).await?;
-        let body = vec![0; BODY_BYTES];
+        // The relay refuses on the declared length and closes. A caller still
+        // sending then may get a broken pipe before it reads the answer, so
+        // declare the larger body and send none of it.
+        let large = format!("content-length: {BODY_BYTES}\r\n\r\n");
         let large = self
-            .send_with(service_id, Method::POST, "/echo", &body, &[])
+            .answer(service_id, "POST /echo", &large, b"\r\n\r\n")
             .await?;
-        expect_status(large.status, StatusCode::PAYLOAD_TOO_LARGE, "a larger body")?;
+        expect(
+            large.starts_with(b"HTTP/1.1 413 "),
+            "a larger body was not refused as too large",
+        )?;
         let opened = self.open(service_id, "/socket").await?;
         expect(
             opened.is_err_and(|status| status == StatusCode::BAD_REQUEST),
