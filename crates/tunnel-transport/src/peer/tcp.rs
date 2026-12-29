@@ -1720,7 +1720,7 @@ mod tests {
             };
             let probe = sender.clone();
             let phase = c.phase.clone();
-            let mut driver = Box::pin(driver);
+            let mut driver = Box::pin(handshake.driver);
             let mut driver = Box::pin(std::future::poll_fn(move |cx| {
                 let result = driver.as_mut().poll(cx);
                 if result.is_pending() && phase.waiting_h2.load(Ordering::Relaxed) != 0 {
