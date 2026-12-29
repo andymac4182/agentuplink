@@ -2095,10 +2095,10 @@ where
 struct OwnerBacklog {
     tx: mpsc::UnboundedSender<OwnerCleanupItem>,
     bound: Arc<OwnerBacklogBound>,
-    counters: Arc<OwnerCleanupCounters>,
 }
 
 struct OwnerBacklogBound {
+    counters: Arc<OwnerCleanupCounters>,
     /// Items kept and not yet drained, including a place reserved for an
     /// item about to be sent.
     kept: AtomicUsize,
@@ -2161,6 +2161,7 @@ impl OwnerBacklog {
     fn new(cap: usize) -> (Self, OwnerBacklogDrain) {
         let (tx, rx) = mpsc::unbounded_channel();
         let bound = Arc::new(OwnerBacklogBound {
+            counters: Arc::default(),
             kept: AtomicUsize::new(0),
             cap: AtomicUsize::new(cap),
             uncapped: AtomicBool::new(false),
@@ -2169,7 +2170,6 @@ impl OwnerBacklog {
             Self {
                 tx,
                 bound: bound.clone(),
-                counters: Arc::default(),
             },
             OwnerBacklogDrain {
                 rx,
@@ -2216,8 +2216,8 @@ impl OwnerBacklog {
         self.tx.is_closed()
     }
 
-    fn counters(&self) -> &OwnerCleanupCounters {
-        &self.counters
+    fn counters(&self) -> &Arc<OwnerCleanupCounters> {
+        &self.bound.counters
     }
 
     /// Lift the running bound for `close_all`, where the live sessions bound
@@ -2423,6 +2423,15 @@ async fn release_backlog_until(
             return counts;
         }
     }
+    // Only the supervisor seals the backlog. Publish each outcome in
+    // the same poll that retires its slot. Cancellation cannot replay
+    // that slot, so publishing totals only on return would lose it.
+    let counters = backlog.bound.counters.clone();
+    let (released, unsettled) = if seal {
+        (&counters.stranded_released, &counters.stranded_abandoned)
+    } else {
+        (&counters.shutdown_attempted, &counters.shutdown_abandoned)
+    };
     let _ = tokio::time::timeout_at(deadline, async {
         if Instant::now() >= deadline {
             return;
@@ -2436,12 +2445,14 @@ async fn release_backlog_until(
         };
         let mut retire = |slot: &mut Option<OwnerCleanupItem>, settled: bool| {
             *slot = None;
-            backlog.bound.kept.fetch_sub(1, Ordering::AcqRel);
             if settled {
                 counts.settled = counts.settled.saturating_add(1);
+                released.fetch_add(1, Ordering::AcqRel);
             } else {
                 counts.failed = counts.failed.saturating_add(1);
+                unsettled.fetch_add(1, Ordering::AcqRel);
             }
+            backlog.bound.kept.fetch_sub(1, Ordering::AcqRel);
         };
 
         let mut releases = FuturesUnordered::new();
@@ -2488,25 +2499,25 @@ async fn release_backlog_until(
     // A normal deadline ends this attempt. Unlike an abort it must not
     // grant a second release budget to the supervisor.
     if Instant::now() >= deadline {
-        while backlog.pop_front().is_some() {
+        let mut abandon = || {
             counts.abandoned = counts.abandoned.saturating_add(1);
+            unsettled.fetch_add(1, Ordering::AcqRel);
+        };
+        while backlog.pop_front().is_some() {
+            abandon();
         }
         if seal {
-            counts.abandoned = counts
-                .abandoned
-                .saturating_add(abandon_after_seal(backlog).await);
+            abandon_after_seal(backlog, abandon).await;
         }
     }
     counts
 }
 
 /// Count, without releasing, the items delivered after a seal.
-async fn abandon_after_seal(backlog: &mut OwnerBacklogDrain) -> usize {
-    let mut abandoned = 0_usize;
+async fn abandon_after_seal(backlog: &mut OwnerBacklogDrain, mut abandon: impl FnMut()) {
     while backlog.next_after_seal().await.is_some() {
-        abandoned = abandoned.saturating_add(1);
+        abandon();
     }
-    abandoned
 }
 
 /// Held by the actor task's supervisor: once the actor has ended, release
@@ -2537,7 +2548,7 @@ impl StrandedClaimRelease {
         Self {
             bequest,
             state: None,
-            counters: backlog.counters.clone(),
+            counters: backlog.counters().clone(),
             catalog,
         }
     }
@@ -2549,7 +2560,7 @@ impl StrandedClaimRelease {
         Self {
             bequest,
             state: Some(state),
-            counters: backlog.counters.clone(),
+            counters: backlog.counters().clone(),
             catalog,
         }
     }
@@ -2585,7 +2596,9 @@ impl StrandedClaimRelease {
         let abandoned = claims
             .unsettled_count()
             .saturating_add(owners.unsettled_count());
-        self.counters.record_stranded(released, abandoned);
+        // The backlog already recorded each owner as its slot retired.
+        self.counters
+            .record_stranded(claims.settled, claims.unsettled_count());
         (released, abandoned)
     }
 }
@@ -2675,10 +2688,10 @@ impl Drop for StrandedClaimRelease {
                 let mut released = 0_usize;
                 let mut total = items.len();
                 let mut late = late;
-                let mut found = |count| {
-                    total = total.saturating_add(count);
-                    counters.aborted_found.fetch_add(count, Ordering::AcqRel);
-                    counters.aborted_owners.fetch_add(count, Ordering::AcqRel);
+                let mut found = || {
+                    total = total.saturating_add(1);
+                    counters.aborted_found.fetch_add(1, Ordering::AcqRel);
+                    counters.aborted_owners.fetch_add(1, Ordering::AcqRel);
                 };
                 let _ = tokio::time::timeout_at(deadline, async {
                     // A producer already sending at the seal can still
@@ -2689,7 +2702,7 @@ impl Drop for StrandedClaimRelease {
                         let item = remaining.next_after_seal().await?;
                         Some((item, Some(remaining)))
                     })
-                    .inspect(|_| found(1));
+                    .inspect(|_| found());
                     let catalog = &catalog;
                     let releases = stream::iter(items)
                         .chain(arrivals)
@@ -2709,7 +2722,7 @@ impl Drop for StrandedClaimRelease {
                 // deadline. Count sends that finished behind it without
                 // starting any more catalog calls.
                 if let Some(mut late) = late {
-                    found(abandon_after_seal(&mut late).await);
+                    abandon_after_seal(&mut late, found).await;
                 }
                 let abandoned = total.saturating_sub(released);
                 counters.record_stranded(released, abandoned);
@@ -24760,13 +24773,6 @@ impl RelayActor {
         let owners =
             release_backlog_until(catalog, &mut cleanup_state.backlog, deadline, false).await;
         let owners_unsettled = owners.unsettled_count();
-        let counters = self.owner_backlog.counters();
-        counters
-            .shutdown_attempted
-            .fetch_add(owners.settled, Ordering::AcqRel);
-        counters
-            .shutdown_abandoned
-            .fetch_add(owners_unsettled, Ordering::AcqRel);
         if owners_unsettled > 0 {
             tracing::error!(
                 attempted = owners.settled,
