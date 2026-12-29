@@ -7,6 +7,233 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+// The projected methods use Vec-shaped interfaces. Kani's harness domains
+// contain at most four items, so checked inline variants avoid allocator and
+// pointer arithmetic while preserving slice, FIFO and LIFO operations. Rust
+// tests retain the production Vec representation.
+#[cfg(kani)]
+enum VecSlots<T> {
+    Empty,
+    One([T; 1]),
+    Two([T; 2]),
+    Three([T; 3]),
+    Four([T; 4]),
+}
+#[cfg(kani)]
+impl<T> VecSlots<T> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Two(_) => 2,
+            Self::Three(_) => 3,
+            Self::Four(_) => 4,
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<T> {
+        match std::mem::replace(self, Self::Empty) {
+            Self::Empty => None,
+            Self::One([first]) => Some(first),
+            Self::Two([first, second]) => {
+                *self = Self::One([second]);
+                Some(first)
+            }
+            Self::Three([first, second, third]) => {
+                *self = Self::Two([second, third]);
+                Some(first)
+            }
+            Self::Four([first, second, third, fourth]) => {
+                *self = Self::Three([second, third, fourth]);
+                Some(first)
+            }
+        }
+    }
+
+    fn pop_back(&mut self) -> Option<T> {
+        match std::mem::replace(self, Self::Empty) {
+            Self::Empty => None,
+            Self::One([last]) => Some(last),
+            Self::Two([first, last]) => {
+                *self = Self::One([first]);
+                Some(last)
+            }
+            Self::Three([first, second, last]) => {
+                *self = Self::Two([first, second]);
+                Some(last)
+            }
+            Self::Four([first, second, third, last]) => {
+                *self = Self::Three([first, second, third]);
+                Some(last)
+            }
+        }
+    }
+}
+#[cfg(kani)]
+struct Vec<T> {
+    slots: VecSlots<T>,
+}
+#[cfg(kani)]
+impl<T> Vec<T> {
+    fn new() -> Self {
+        Self {
+            slots: VecSlots::Empty,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn push(&mut self, item: T) {
+        self.slots = match std::mem::replace(&mut self.slots, VecSlots::Empty) {
+            VecSlots::Empty => VecSlots::One([item]),
+            VecSlots::One([first]) => VecSlots::Two([first, item]),
+            VecSlots::Two([first, second]) => VecSlots::Three([first, second, item]),
+            VecSlots::Three([first, second, third]) => VecSlots::Four([first, second, third, item]),
+            slots @ VecSlots::Four(_) => {
+                self.slots = slots;
+                panic!("proof vector capacity")
+            }
+        };
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        self.slots.pop_back()
+    }
+
+    #[allow(dead_code)] // Exercised by the ordinary pipeline mutation.
+    fn reverse(&mut self) {
+        match &mut self.slots {
+            VecSlots::Empty | VecSlots::One(_) => {}
+            VecSlots::Two(items) => items.reverse(),
+            VecSlots::Three(items) => items.reverse(),
+            VecSlots::Four(items) => items.reverse(),
+        }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        match &self.slots {
+            VecSlots::Empty => &[],
+            VecSlots::One(items) => items,
+            VecSlots::Two(items) => items,
+            VecSlots::Three(items) => items,
+            VecSlots::Four(items) => items,
+        }
+    }
+}
+#[cfg(kani)]
+impl<T> Default for Vec<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+#[cfg(kani)]
+impl<T> std::ops::Deref for Vec<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+#[cfg(kani)]
+impl<T: PartialEq> PartialEq for Vec<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+#[cfg(kani)]
+impl<T: Eq> Eq for Vec<T> {}
+#[cfg(kani)]
+struct VecIntoIter<T> {
+    slots: VecSlots<T>,
+}
+#[cfg(kani)]
+impl<T> Iterator for VecIntoIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.slots.pop_front()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.slots.len();
+        (len, Some(len))
+    }
+}
+#[cfg(kani)]
+impl<T> DoubleEndedIterator for VecIntoIter<T> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.slots.pop_back()
+    }
+}
+#[cfg(kani)]
+impl<T> ExactSizeIterator for VecIntoIter<T> {
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+}
+#[cfg(kani)]
+impl<T> IntoIterator for Vec<T> {
+    type Item = T;
+    type IntoIter = VecIntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        VecIntoIter { slots: self.slots }
+    }
+}
+#[cfg(kani)]
+impl<T> std::iter::FromIterator<T> for Vec<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
+        let mut result = Self::new();
+        for item in items {
+            result.push(item);
+        }
+        result
+    }
+}
+#[cfg(kani)]
+macro_rules! proof_vec {
+    () => {
+        Vec {
+            slots: VecSlots::Empty,
+        }
+    };
+    ($one:expr $(,)?) => {
+        Vec {
+            slots: VecSlots::One([$one]),
+        }
+    };
+    ($one:expr, $two:expr $(,)?) => {
+        Vec {
+            slots: VecSlots::Two([$one, $two]),
+        }
+    };
+    ($one:expr, $two:expr, $three:expr $(,)?) => {
+        Vec {
+            slots: VecSlots::Three([$one, $two, $three]),
+        }
+    };
+    ($one:expr, $two:expr, $three:expr, $four:expr $(,)?) => {
+        Vec {
+            slots: VecSlots::Four([$one, $two, $three, $four]),
+        }
+    };
+}
+#[cfg(not(kani))]
+macro_rules! proof_vec {
+    ($($item:expr),* $(,)?) => {{
+        let mut result = Vec::new();
+        $(result.push($item);)*
+        result
+    }};
+}
+macro_rules! proof_vec_std {
+    ($($item:expr),* $(,)?) => {
+        std::vec![$($item),*]
+    };
+}
+
 // The proof crate is single-threaded. Keep the shared-ticket aliasing but
 // avoid asking CBMC to model Arc's reference-count atomics; the ticket word
 // itself remains the production AtomicU8.

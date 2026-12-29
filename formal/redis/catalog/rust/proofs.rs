@@ -20,10 +20,14 @@ fn ticket() {
     }
     exact &= caller.has_sent() == (sends == 1);
     assert!(exact, "ticket trace diverged");
-    kani::cover!(attempts[0] && !attempts[1], "driver then cancellation");
-    kani::cover!(!attempts[0] && attempts[1], "cancellation then driver");
-    kani::cover!(attempts[0] && attempts[1], "two dispatch attempts");
-    kani::cover!(!attempts[0] && !attempts[1], "repeated classification");
+    let cover_driver_then_cancel = attempts[0] && !attempts[1];
+    let cover_cancellation_then_driver = !attempts[0] && attempts[1];
+    let cover_two_dispatch_attempts = attempts[0] && attempts[1];
+    let cover_repeated_classification = !attempts[0] && !attempts[1];
+    kani::cover!(cover_driver_then_cancel, "driver then cancellation");
+    kani::cover!(cover_cancellation_then_driver, "cancellation then driver");
+    kani::cover!(cover_two_dispatch_attempts, "two dispatch attempts");
+    kani::cover!(cover_repeated_classification, "repeated classification");
 }
 
 #[kani::proof]
@@ -63,12 +67,18 @@ fn admission() {
             && answer.take() == timeout,
         "wrong admission"
     );
-    kani::cover!(expected && due.is_none(), "unbounded");
-    kani::cover!(expected && due == Some(2), "before");
-    kani::cover!(!closed && !cancelled && due == Some(1), "equal");
-    kani::cover!(!closed && !cancelled && due == Some(0), "after");
-    kani::cover!(!closed && cancelled && due.is_none(), "cancelled");
-    kani::cover!(closed && !cancelled && due.is_none(), "closed");
+    let cover_unbounded = expected && due.is_none();
+    let cover_before = expected && due == Some(2);
+    let cover_equal = !closed && !cancelled && due == Some(1);
+    let cover_after = !closed && !cancelled && due == Some(0);
+    let cover_cancelled = !closed && cancelled && due.is_none();
+    let cover_closed = closed && !cancelled && due.is_none();
+    kani::cover!(cover_unbounded, "unbounded");
+    kani::cover!(cover_before, "before");
+    kani::cover!(cover_equal, "equal");
+    kani::cover!(cover_after, "after");
+    kani::cover!(cover_cancelled, "cancelled");
+    kani::cover!(cover_closed, "closed");
 }
 
 // One byte identifies a whole answer group. A failed send still consumes it.
@@ -81,7 +91,7 @@ fn reply_pair() {
     let b = Rc::default();
     let x: u8 = kani::any();
     let y: u8 = kani::any();
-    let replies = vec![
+    let replies = proof_vec_std![
         oneshot::Sender {
             closed: gone_a,
             slot: Some(Rc::clone(&a)),
@@ -91,15 +101,19 @@ fn reply_pair() {
             slot: Some(Rc::clone(&b)),
         },
     ];
-    assert!(distribute(replies, Ok(vec![x, y])));
+    assert!(distribute(replies, Ok(proof_vec_std![x, y])));
     assert!(
         a.take() == (!gone_a).then_some(Ok(x)) && b.take() == (!gone_b).then_some(Ok(y)),
         "reply moved to another owner"
     );
-    kani::cover!(!gone_a && !gone_b && x != y, "distinct answers");
-    kani::cover!(gone_a && !gone_b && x != y, "first gone");
-    kani::cover!(!gone_a && gone_b && x != y, "last gone");
-    kani::cover!(gone_a && gone_b, "both gone");
+    let cover_distinct_answers = !gone_a && !gone_b && x != y;
+    let cover_first_gone = gone_a && !gone_b && x != y;
+    let cover_last_gone = !gone_a && gone_b && x != y;
+    let cover_both_gone = gone_a && gone_b;
+    kani::cover!(cover_distinct_answers, "distinct answers");
+    kani::cover!(cover_first_gone, "first gone");
+    kani::cover!(cover_last_gone, "last gone");
+    kani::cover!(cover_both_gone, "both gone");
 }
 
 #[kani::proof]
@@ -220,10 +234,14 @@ fn adapter_pipeline() {
         matches!(&w.work, Work::Pipeline { pipeline, offset: 3, count: 1 } if pipeline.atomic);
     let ordinary =
         matches!(&w.work, Work::Pipeline { pipeline, offset: 0, count: 4 } if !pipeline.atomic);
-    kani::cover!(atomic && w.deadline == Some(Instant(1)), "atomic at cutoff");
-    kani::cover!(ordinary && w.deadline == Some(Instant(2)), "live ordinary");
-    kani::cover!(atomic && w.deadline.is_none(), "unbounded atomic");
-    kani::cover!(ordinary && w.deadline.is_none(), "unbounded ordinary");
+    let cover_atomic_at_cutoff = atomic && w.deadline == Some(Instant(1));
+    let cover_live_ordinary = ordinary && w.deadline == Some(Instant(2));
+    let cover_unbounded_atomic = atomic && w.deadline.is_none();
+    let cover_unbounded_ordinary = ordinary && w.deadline.is_none();
+    kani::cover!(cover_atomic_at_cutoff, "atomic at cutoff");
+    kani::cover!(cover_live_ordinary, "live ordinary");
+    kani::cover!(cover_unbounded_atomic, "unbounded atomic");
+    kani::cover!(cover_unbounded_ordinary, "unbounded ordinary");
 }
 
 #[kani::proof]
@@ -239,14 +257,16 @@ fn atomic_pipeline() {
         expected: Pipeline::atomic(),
         offset: 3,
         count: 1,
-        answers: vec![Value::Exec(exec)],
+        answers: proof_vec![Value::Exec(exec)],
     };
-    let groups = ready(request(mux, vec![work]));
+    let groups = ready(request(mux, proof_vec![work]));
     let exact =
         matches!(groups.as_deref(), Ok([values]) if values.as_slice() == [Value::Exec(exec)]);
     assert!(exact, "atomic pipeline result");
-    kani::cover!(exact && exec[0] != exec[1], "two distinct EXEC members");
-    kani::cover!(exact && exec[0] == exec[1], "two identical EXEC members");
+    let cover_distinct_exec = exact && exec[0] != exec[1];
+    let cover_identical_exec = exact && exec[0] == exec[1];
+    kani::cover!(cover_distinct_exec, "two distinct EXEC members");
+    kani::cover!(cover_identical_exec, "two identical EXEC members");
 }
 
 #[kani::proof]
@@ -263,13 +283,15 @@ fn ordinary_pipeline() {
         expected: Pipeline::ordinary(),
         offset: 0,
         count: 4,
-        answers: vec![Tag(a), Tag(b), Tag(c), Tag(d)],
+        answers: proof_vec![Tag(a), Tag(b), Tag(c), Tag(d)],
     };
-    let groups = ready(request(mux, vec![work]));
+    let groups = ready(request(mux, proof_vec![work]));
     let exact = matches!(groups.as_deref(), Ok([values]) if values.as_slice() == [Tag(a), Tag(b), Tag(c), Tag(d)]);
     assert!(exact, "ordinary pipeline result");
-    kani::cover!(exact && a < b && b < c && c < d, "four distinct values");
-    kani::cover!(exact && a == b && b == c && c == d, "four identical values");
+    let cover_four_distinct_values = exact && a < b && b < c && c < d;
+    let cover_four_identical_values = exact && a == b && b == c && c == d;
+    kani::cover!(cover_four_distinct_values, "four distinct values");
+    kani::cover!(cover_four_identical_values, "four identical values");
 }
 
 #[kani::proof]
@@ -277,7 +299,7 @@ fn ordinary_pipeline() {
 fn coalesced() {
     let a: u8 = kani::any();
     let b: u8 = kani::any();
-    let work = vec![Work::One(Cmd(a, 0)), Work::One(Cmd(b, 0))];
+    let work = proof_vec![Work::One(Cmd(a, 0)), Work::One(Cmd(b, 0))];
     let mux = MultiplexedConnection {
         expected: Pipeline {
             cmds: [a, b, 0, 0],
@@ -287,7 +309,7 @@ fn coalesced() {
         },
         offset: 0,
         count: 2,
-        answers: vec![Value::Tag(a), Value::Tag(b)],
+        answers: proof_vec![Value::Tag(a), Value::Tag(b)],
     };
     let groups = ready(request(mux, work)).unwrap();
     assert!(groups.len() == 2 && groups[0].len() == 1 && groups[1].len() == 1);
@@ -307,7 +329,7 @@ fn reply_three() {
     let [x, y, z]: [u8; 3] = kani::any();
     let closed: bool = kani::any();
     let [a, b, c] = [Rc::default(), Rc::default(), Rc::default()];
-    let replies = vec![
+    let replies = proof_vec_std![
         oneshot::Sender {
             closed: false,
             slot: Some(Rc::clone(&a)),
@@ -321,14 +343,13 @@ fn reply_three() {
             slot: Some(Rc::clone(&c)),
         },
     ];
-    assert!(distribute(replies, Ok(vec![x, y, z])));
+    assert!(distribute(replies, Ok(proof_vec_std![x, y, z])));
     let exact = a.take() == Some(Ok(x))
         && b.take() == (!closed).then_some(Ok(y))
         && c.take() == Some(Ok(z));
     assert!(exact, "middle receiver shifted replies");
-    kani::cover!(
-        exact && closed && x < y && y < z,
-        "cancelled middle of three"
-    );
-    kani::cover!(exact && !closed && x < y && y < z, "three live receivers");
+    let cover_cancelled_middle = exact && closed && x < y && y < z;
+    let cover_three_live_receivers = exact && !closed && x < y && y < z;
+    kani::cover!(cover_cancelled_middle, "cancelled middle of three");
+    kani::cover!(cover_three_live_receivers, "three live receivers");
 }
