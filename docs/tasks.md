@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-29T23:22:38+10:00
+Last updated: 2026-12-29T23:27:14+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -6410,3 +6410,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-29T23:15:43+10:00 | CRATE-13 | hosted fixture lint fix | [macOS Clippy](https://github.com/andymac4182/agentuplink/actions/runs/52526618468/job/162509443827) rejected the MCP soak receipt parser's final optional prefix branch. Replaced it with the equivalent question-mark form. Pinned strict Clippy on the exact parser and two focused tests covering valid prefixes and malformed receipt markers passed. Hosted CI remains pending. |
 | 2026-12-29T23:17:59+10:00 | CRATE-13 | joined workspace proofs | The strict inventory and unfiltered workspace verifier passed at `ce16796a`. All 53 standard suites passed with 199 Lean theorems, 87 Kani harnesses and 324 reached covers. The separate catalog source audit also passed. The MCP receipt proof rerun passed after its Clippy follow-up. |
 | 2026-12-29T23:22:38+10:00 | T3C-57 | signing environment prepared (row stays open) | Gatekeeper rejected the attested demo release connectors for Apple silicon and Intel. Verified a single main branch policy on the GitHub release-signing environment. The signing team variable is absent. A Developer ID and Apple notary credentials are still required for a signed release and browser-download test. |
+| 2026-12-29T23:27:14+10:00 | T3C-74 | hosted fork integration (row stays open) | [T3 Code CI](https://github.com/andymac4182/agentuplink/actions/runs/52528617371) passed at `31752ea0` against fork `061f64d7`. Direct and CloudFront-stand-in fixtures passed the real host sign-in, link, pair, reconnect and unlink checks. The stand-in matched 45 operations in the pinned fork contract. Standard T3 Connect settings and deployed workflow parity remain open. |

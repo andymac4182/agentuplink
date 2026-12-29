@@ -239,6 +239,17 @@ size-limit message in 2.2 seconds. The session used a temporary tenant,
 which returned 421 after removal. The older Node 26.0.0 fetch harness had
 reported stream closure on the oversized request.
 
+### December 29 hosted T3 Code integration
+
+The [hosted T3 Code job](https://github.com/andymac4182/agentuplink/actions/runs/52528617371)
+passed at Agent Uplink `31752ea0` against the pinned T3 Code fork
+`061f64d7`. It exercised a real T3 Code host with Redis in both the direct
+fixture and the CloudFront stand-in. Browser sign-in, machine linking,
+WebSocket calls, pairing, reconnect after relay restart, keeping a machine's
+address across a host restart, and unlinking passed in both fixtures. The
+CloudFront stand-in also matched 45 operations in the pinned fork's contract.
+[Standard T3 Connect parity](#standard-t3-connect-parity) remains open.
+
 ## The released files on a Mac
 
 On 26 December 2026 the connector of `v0.1.0-main.51887027534.fd4de2bdaca8` for
