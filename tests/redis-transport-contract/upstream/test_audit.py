@@ -128,9 +128,9 @@ class AuditProcess(unittest.TestCase):
             self.assertEqual(log.getvalue(), "captured\n")
 
     @unittest.skipUnless(os.name == "posix", "requires process groups and a FIFO")
-    def test_timeout_interruption_and_dead_leader_close_descendant(self):
+    def test_timeout_interruption_and_dead_command_close_descendant(self):
         # The grandchild inherits the writer. EOF proves it has gone away,
-        # even if the group leader was killed before the audit could reap it.
+        # even if the tested command exits before its descendants.
         program = """
 import os, signal, subprocess, sys
 with open(sys.argv[1], "wb", buffering=0) as writer:
@@ -152,18 +152,11 @@ helper.wait()
                         with self.assertRaises(subprocess.TimeoutExpired):
                             audit.checked_command(args, timeout=0.5)
                     elif mode == "interrupted":
-                        wait = subprocess.Popen.wait
-                        first_wait = True
+                        def interrupt_before_status(control, invocation, timeout):
+                            self.assertTrue(select.select([ready], [], [], 1)[0])
+                            audit.interrupted(signal.SIGTERM, None)
 
-                        def interrupt_once(child, timeout):
-                            nonlocal first_wait
-                            if first_wait:
-                                first_wait = False
-                                self.assertTrue(select.select([ready], [], [], 1)[0])
-                                audit.interrupted(signal.SIGTERM, None)
-                            return wait(child, timeout=timeout)
-
-                        with patch.object(subprocess.Popen, "wait", interrupt_once):
+                        with patch.object(audit, "read_command_status", interrupt_before_status):
                             with self.assertRaises(SystemExit) as error:
                                 audit.checked_command(args, timeout=2)
                         self.assertEqual(error.exception.code, 128 + signal.SIGTERM)

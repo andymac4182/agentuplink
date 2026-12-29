@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -125,27 +126,82 @@ def mapping(cases, directory=HERE / "cases"):
     return rows
 
 
-def checked_command(invocation, timeout=180, *, echo=True):
-    # A crashed test can leave a child holding stdout. A regular file lets
-    # us wait for Cargo alone and read its log without waiting for pipe EOF.
-    grouped = os.name == "posix"
-    with TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log:
-        child = subprocess.Popen(invocation, cwd=HERE.parents[2], stdout=log,
-                                 start_new_session=grouped)
+# Keep a private session leader alive until the caller has the command result.
+# Even if the command exits first, its group is still owned by the waiter.
+COMMAND_OWNER = """
+import socket
+import subprocess
+import sys
+
+with socket.socket(fileno=int(sys.argv[1])) as control:
+    command = subprocess.Popen(sys.argv[2:])
+    code = command.wait()
+    control.sendall(code.to_bytes(4, "big", signed=True))
+    control.recv(1)
+"""
+
+
+def read_command_status(control, invocation, timeout):
+    control.settimeout(timeout)
+    try:
+        with control.makefile("rb") as status:
+            value = status.read(4)
+    except TimeoutError as error:
+        raise subprocess.TimeoutExpired(invocation, timeout) from error
+    if len(value) != 4:
+        raise OSError("command owner closed before reporting its child's status")
+    return int.from_bytes(value, "big", signed=True)
+
+
+def run_owned_command(invocation, timeout, log):
+    control, inherited = socket.socketpair()
+    with control, inherited:
+        owner = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", COMMAND_OWNER,
+             str(inherited.fileno()), *invocation],
+            cwd=HERE.parents[2],
+            stdout=log,
+            start_new_session=True,
+            pass_fds=(inherited.fileno(),),
+        )
+        inherited.close()
         try:
-            code = child.wait(timeout=timeout)
+            code = read_command_status(control, invocation, timeout)
+            if code == 0:
+                control.sendall(b"\0")
+                if owner.wait(timeout=5) != 0:
+                    raise OSError("command owner did not exit cleanly")
+            return code
         finally:
-            if child.returncode != 0:
-                # Include descendants even if the group leader already died.
+            if owner.returncode is None:
+                # An unreaped child pins the numeric group ID through this call.
+                # Only this scope is allowed to wait for it.
                 with suppress(ProcessLookupError):
-                    if grouped:
-                        os.killpg(child.pid, signal.SIGKILL)
-                    else:
-                        child.kill()
-                child.wait(timeout=5)
+                    os.killpg(owner.pid, signal.SIGKILL)
+                owner.wait(timeout=5)
+
+
+def checked_command(invocation, timeout=180, *, echo=True):
+    # A crashed test can leave a child holding stdout. Use a regular log file
+    # so descendants do not keep the caller waiting for pipe EOF.
+    with TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log:
+        code = None
+        try:
+            if os.name == "posix":
+                code = run_owned_command(invocation, timeout, log)
+            else:
+                child = subprocess.Popen(invocation, cwd=HERE.parents[2], stdout=log)
+                try:
+                    code = child.wait(timeout=timeout)
+                finally:
+                    if child.returncode is None:
+                        with suppress(ProcessLookupError):
+                            child.kill()
+                        child.wait(timeout=5)
+        finally:
             log.seek(0)
             output = log.read()
-            if echo or child.returncode != 0:
+            if echo or code != 0:
                 print(output, file=sys.stderr, end="")
         if code:
             raise subprocess.CalledProcessError(code, invocation, output)
