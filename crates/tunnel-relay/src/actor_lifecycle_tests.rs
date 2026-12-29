@@ -366,6 +366,17 @@ impl Catalog for HeldCatalog {
     }
 
     async fn release_owner(&self, token: &OwnerToken) -> Result<bool, CatalogError> {
+        // A test may drop the catalog future while this attempt is held.
+        struct InFlight<'a>(&'a AtomicUsize);
+        impl Drop for InFlight<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let active = self.releases_in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+        let _attempt = InFlight(&self.releases_in_flight);
+        self.max_releases_in_flight
+            .fetch_max(active, Ordering::AcqRel);
         let attempt = self.release_attempts.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some((hold, entered)) = &self.stall_release
             && attempt == *hold
@@ -375,16 +386,11 @@ impl Catalog for HeldCatalog {
             entered.cancel();
             std::future::pending::<()>().await;
         }
-        let in_flight = self.releases_in_flight.fetch_add(1, Ordering::AcqRel) + 1;
-        self.max_releases_in_flight
-            .fetch_max(in_flight, Ordering::AcqRel);
         let delay = self.release_delay_ms.load(Ordering::Acquire);
         if delay > 0 {
             tokio::time::sleep(Duration::from_millis(delay)).await;
         }
-        let released = self.inner.release_owner(token).await;
-        self.releases_in_flight.fetch_sub(1, Ordering::AcqRel);
-        released
+        self.inner.release_owner(token).await
     }
 
     async fn current_owner(
@@ -1617,6 +1623,116 @@ async fn aborted_supervisor_counts_only_settled_owner_releases() {
         ),
         (1, 1),
         "the first operation timed out and must not be reported as released"
+    );
+}
+
+/// Seed distinct, long-lived owners so that an empty catalog after the
+/// test means every exact token was handled. No relay maintenance runs.
+async fn committed_owner_backlog(
+    catalog: &HeldCatalog,
+    count: usize,
+) -> (
+    Uuid,
+    Vec<Uuid>,
+    super::OwnerBacklog,
+    super::StrandedClaimRelease,
+) {
+    let (mut fixture, tenant, _) = lifecycle_fixture();
+    let first = fixture.devices[0].clone();
+    let devices: Vec<_> = (0..count)
+        .map(|index| Uuid::from_u128(0xc187_2000 + index as u128))
+        .collect();
+    fixture
+        .devices
+        .extend(devices.iter().map(|&device_id| FixtureDevice {
+            device_id,
+            ..first.clone()
+        }));
+    catalog
+        .seed_fixture(&fixture)
+        .await
+        .expect("distinct devices");
+    let (backlog, drain) = super::OwnerBacklog::new(count);
+    for &device_id in &devices {
+        let token = catalog
+            .inner
+            .claim_owner(&OwnerClaimRequest {
+                deployment_incarnation: "owner-abort".into(),
+                tenant_id: tenant,
+                device_id,
+                node_id: "owner".into(),
+                boot_id: "test".into(),
+                session_id: device_id.to_string(),
+                lease_expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await
+            .expect("commit owner")
+            .token;
+        backlog.push(super::OwnerCleanupItem::Token(token));
+    }
+    let supervisor = super::StrandedClaimRelease::holding(
+        super::ActorCleanupState {
+            claims: super::ClaimHandoffs::default(),
+            backlog: drain,
+        },
+        &backlog,
+        Arc::new(catalog.clone()),
+    );
+    assert_eq!(still_claimed(catalog, tenant, &devices).await, count);
+    (tenant, devices, backlog, supervisor)
+}
+
+#[tokio::test(start_paused = true)]
+async fn aborted_supervisor_drains_nine_owners_in_two_bounded_waves() {
+    interrupt_owner_cleanup(Duration::ZERO, 9).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn aborted_supervisor_cannot_restart_the_cleanup_deadline() {
+    interrupt_owner_cleanup(
+        super::CLEANUP_SHUTDOWN_TIMEOUT - Duration::from_millis(350),
+        0,
+    )
+    .await;
+}
+
+async fn interrupt_owner_cleanup(held_for: Duration, expected: usize) {
+    const OWNERS: usize = 9;
+    let catalog = HeldCatalog::new();
+    let (tenant, devices, backlog, mut supervisor) =
+        committed_owner_backlog(&catalog, OWNERS).await;
+    catalog.release_delay_ms.store(750, Ordering::Release);
+    let began = tokio::time::Instant::now();
+    let mut release = Box::pin(supervisor.release());
+    assert!(futures_util::poll!(release.as_mut()).is_pending());
+    assert_eq!(catalog.releases_in_flight.load(Ordering::Acquire), 8);
+    // Deliberately leave the original future unpolled. Even if the
+    // catalog timer is ready, its mutation has not taken place.
+    tokio::time::advance(held_for).await;
+    drop(release);
+    assert_eq!(catalog.releases_in_flight.load(Ordering::Acquire), 0);
+    assert_eq!(backlog.len(), OWNERS);
+    drop(supervisor);
+    let counters = backlog.counters();
+    assert_eq!(counters.aborted_owners.load(Ordering::Acquire), OWNERS);
+    tokio::time::sleep_until(began + super::CLEANUP_SHUTDOWN_TIMEOUT + Duration::from_millis(10))
+        .await;
+    assert_eq!(
+        (
+            counters.stranded_released.load(Ordering::Acquire),
+            counters.stranded_abandoned.load(Ordering::Acquire)
+        ),
+        (expected, OWNERS - expected),
+    );
+    assert_eq!(
+        still_claimed(&catalog, tenant, &devices).await,
+        OWNERS - expected
+    );
+    assert_eq!(catalog.max_releases_in_flight.load(Ordering::Acquire), 8);
+    assert_eq!(catalog.releases_in_flight.load(Ordering::Acquire), 0);
+    assert_eq!(
+        catalog.release_attempts.load(Ordering::Acquire),
+        if expected == 0 { 16 } else { 17 }
     );
 }
 
