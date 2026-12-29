@@ -1,7 +1,7 @@
 use super::*;
 
 use serde_json::json;
-use tunnel_cua::outcome::UnknownReason;
+use tunnel_cua::outcome::{FailureCode, NotDispatched, UnknownReason};
 use tunnel_cua::schema::validate_request;
 
 const LIMIT: u64 = 64 << 10;
