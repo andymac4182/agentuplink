@@ -102,6 +102,12 @@ The repository task tracker records local follow-ups and proof coverage.
 
 ## Verified closures
 
+- [#351](https://github.com/andymac4182/agentuplink/issues/351#issuecomment-8188316746)
+  Matched release measurements covered cache hits, peer body handoff and
+  coordination reads. The deliberate extra allocation failed its budget.
+- [#356](https://github.com/andymac4182/agentuplink/issues/356#issuecomment-8188803755)
+  An actual Redis AOF restart preserved generation history. The separate
+  lost-history control stopped before mutation and all fixtures were reaped.
 - [#355](https://github.com/andymac4182/agentuplink/issues/355#issuecomment-8187848881)
   Verified bounded Redis outage recovery and a committed mutation with a
   dropped reply. The rebased candidate passed the cache and Redis
