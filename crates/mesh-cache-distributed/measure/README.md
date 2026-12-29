@@ -152,3 +152,26 @@ counter. Requested-byte values are reported on all allocation targets.
 Host-specific requested-byte ceilings for the new shared rows still need
 calibration from matched release runs before they can be checked in a target
 limits file.
+
+### Matched allocation results
+
+On macOS arm64, Rust 1.95.0 release builds compared
+`5bd57d27e6afc616f296a0a31b5f585a3874093a` with the measurement overlay
+`3899f406012f6768c9e32cdfb30defa3e3944cff` against candidate
+`e7c54c004129a538a74f0f952800c012084374ad`. Every row completed three repeats of
+16,384 validated operations. Both revisions reported the same allocation
+counts, requested bytes, peak live bytes and retained data. Every row
+reported zero reallocations and zero net live-byte change.
+
+| Operation | Allocations per operation | Requested bytes per operation | Peak extra live bytes | Retained bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Warm cache hit, 64 bytes | 0 | 0 | 0 | 64 |
+| Warm cache hit, 16 KiB | 0 | 0 | 0 | 16,384 |
+| Peer body handoff, 64 bytes | 2 | 96 | 96 | 64 |
+| Peer body handoff, 16 KiB | 2 | 16,416 | 16,416 | 16,384 |
+| In-memory coordination publication read | 2 | 712 | 712 | 64 |
+
+The one-allocation control failed the 64-byte cache-hit allocation
+budget and reported peak extra live bytes of 64 on its first repeat.
+The other four rows passed. The default cache meter's four release
+tests and all three shared qualification tests passed.
