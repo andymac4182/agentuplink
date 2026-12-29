@@ -109,6 +109,9 @@ the attested `8a1dcbc8` baseline. The fix records successful unary and stream
 admissions immediately. A short operation can otherwise complete between
 the samples that update the idle deadline. The same runtime change and both
 regressions are on main at `18678bdb`.
+On the local fix tree `93a71e06` with Rust 1.100.1, formatting and locked
+strict workspace Clippy passed. The locked suite passed 6,501 tests, with
+415 ignored and zero failures. All 11 focused idle-park tests passed.
 
 The candidate returned to 60-second idle parking and the same three hosts,
 Redis, worker settings and offered load. At idle, each relay held 20,000

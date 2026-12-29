@@ -18,20 +18,20 @@ http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["http1", "server"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 rustls.workspace = true
-tokio = { version = "1.54.2", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.55.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls.workspace = true
 toml.workspace = true
 tunnel-cluster = { path = "../tunnel-cluster" }
 tunnel-identity = { path = "../tunnel-identity" }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "std"] }
+rustix = { version = "1.1.7", default-features = false, features = ["fs", "process", "std"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
-tokio = { version = "1.54.2", features = ["macros", "process", "rt-multi-thread", "test-util", "time"] }
+tokio = { version = "1.55.1", features = ["macros", "process", "rt-multi-thread", "test-util", "time"] }
 tunnel-relay = { path = "../tunnel-relay" }
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid = { version = "1.30.0", features = ["v4"] }
 
 [lints.rust]
 unsafe_code = "forbid"

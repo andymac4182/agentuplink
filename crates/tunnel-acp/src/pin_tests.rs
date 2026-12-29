@@ -47,11 +47,16 @@ fn mcp_over_acp_is_not_enabled_in_this_build() {
 #[test]
 fn no_unstable_method_surface_is_enabled_in_this_build() {
     let agent = enabled_agent_method_keys();
+    let client = enabled_client_method_keys();
     for key in [
         "providers_list",
         "providers_set",
         "providers_disable",
         "session_fork",
+        "session_archive",
+        "session_unarchive",
+        "session_status",
+        "quota_status",
         "nes_start",
         "nes_suggest",
         "nes_accept",
@@ -60,6 +65,16 @@ fn no_unstable_method_surface_is_enabled_in_this_build() {
     ] {
         assert!(!agent.contains(&key.to_owned()), "agent table has {key}");
     }
+    assert!(
+        !client.contains(&"quota_status_update".to_owned()),
+        "client table has quota_status_update"
+    );
+    // Schema 1.26.1 promoted session/options to stable; the profile's method
+    // set test separately asserts that it remains outside the fixed allowlist.
+    assert!(
+        agent.contains(&"session_options".to_owned()),
+        "schema 1.26.1 has no stable session_options method"
+    );
 }
 
 /// `unstable_protocol_v2` is off.
@@ -84,18 +99,34 @@ fn the_latest_stable_protocol_version_is_v1() {
 }
 
 #[test]
-fn the_recorded_pin_names_the_two_published_crates_and_their_commits() {
+fn the_recorded_pin_names_the_published_crates_and_their_source_metadata() {
     assert_eq!(CORE_CRATE, "agent-client-protocol");
+    assert_eq!(DERIVE_CRATE, "agent-client-protocol-derive");
     assert_eq!(HTTP_CRATE, "agent-client-protocol-http");
     assert_eq!(SCHEMA_CRATE, "agent-client-protocol-schema");
-    assert_eq!(CORE_VERSION, "5.9.0");
-    assert_eq!(HTTP_VERSION, "5.9.0");
-    assert_eq!(SCHEMA_VERSION, "1.25.0");
-    // Both 5.9.0 crates were published from one commit of one repository.
+    assert_eq!(CORE_VERSION, "5.10.0");
+    assert_eq!(DERIVE_VERSION, "5.10.0");
+    assert_eq!(HTTP_VERSION, "5.10.0");
+    assert_eq!(SCHEMA_VERSION, "1.26.1");
+    // The core, derive and HTTP crates were published from one SDK commit.
+    assert_eq!(SDK_VCS_COMMIT, "151bff6f3ff60d19efc940103cf9bfbe5445b0b6");
+    assert_eq!(
+        SCHEMA_VCS_COMMIT,
+        "5ae7a2a51d74f0856c2d4264db21bd23ef3c93fd"
+    );
+    assert_eq!(CORE_VCS_PATH, "src/agent-client-protocol");
+    assert_eq!(DERIVE_VCS_PATH, "src/agent-client-protocol-derive");
+    assert_eq!(HTTP_VCS_PATH, "src/agent-client-protocol-http");
+    assert_eq!(SCHEMA_VCS_PATH, "agent-client-protocol-schema");
     assert_eq!(SDK_VCS_COMMIT.len(), 40);
     assert_eq!(SCHEMA_VCS_COMMIT.len(), 40);
     assert_ne!(SDK_VCS_COMMIT, SCHEMA_VCS_COMMIT);
-    for checksum in [CORE_CHECKSUM, HTTP_CHECKSUM, SCHEMA_CHECKSUM] {
+    for checksum in [
+        CORE_CHECKSUM,
+        DERIVE_CHECKSUM,
+        HTTP_CHECKSUM,
+        SCHEMA_CHECKSUM,
+    ] {
         assert_eq!(checksum.len(), 64);
         assert!(
             checksum

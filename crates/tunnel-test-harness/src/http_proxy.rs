@@ -88,7 +88,7 @@ pub async fn verify() -> Result<()> {
         (Ok(()), Ok(())) => {
             crate::production_cluster::verify_http_proxy_settings().await?;
             println!(
-                "HTTP proxy acceptance passed: fixed_upstreams=true two_devices=true authorization=true identity_isolation=true request_shape=true header_stripping=true no_redirects=true unavailable_upstream=true cloudfront_origin=true group_routing=true service_settings=true connect=true"
+                "HTTP proxy acceptance passed: fixed_upstreams=true two_devices=true authorization=true identity_isolation=true request_shape=true header_stripping=true oversized_body_413=true no_redirects=true unavailable_upstream=true cloudfront_origin=true group_routing=true service_settings=true connect=true"
             );
             Ok(())
         }
@@ -436,6 +436,48 @@ async fn exercise_proxy(
         assert_observed(&observed_a, "proxy-a", "POST", target, body)?;
     }
     drop(large);
+
+    // A real HTTP/1 caller can finish a body just one byte past the default
+    // profile limit and still read the early 413. The relay must refuse this
+    // before an owner/tunnel stream or backend request is opened.
+    let request_limit = usize::try_from(tunnel_http_forward::proxy::DEFAULT_REQUEST_BYTES)
+        .expect("default HTTP proxy request limit fits usize");
+    let oversized = vec![0x5a; request_limit + 1];
+    let refused = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest {
+            selector: ProxySelector::Device(devices[0].id),
+            service_id: Some(services.a),
+            method: Method::POST,
+            target: "/status",
+            body: &oversized,
+            extra_headers: &[],
+        },
+    )
+    .await?;
+    require_status(
+        &refused,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "one-byte-over-limit HTTP proxy upload",
+    )?;
+    let detail = serde_json::from_slice::<serde_json::Value>(&refused.body)
+        .map_err(|_| HarnessError::Http("missing oversized-body refusal detail".to_owned()))?;
+    if detail["error"]["code"] != "HTTP_BODY_LIMIT"
+        || detail["error"]["execution"] != "not_dispatched"
+    {
+        return Err(HarnessError::Http(
+            "oversized HTTP proxy upload did not report an early body-limit refusal".to_owned(),
+        ));
+    }
+    require_backend_quiet(
+        resources
+            .backend_a
+            .as_mut()
+            .ok_or_else(|| HarnessError::Process("backend A disappeared".to_owned()))?,
+        "oversized HTTP proxy upload",
+    )?;
 
     // Workload credential forwarding is a dual opt-in. The catalog capability
     // and this device's export both have to enable it. The backend sees only

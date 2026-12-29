@@ -1,0 +1,9 @@
+theorems = [
+    "RelayReleaseBudget.release_respects_budget_and_floor",
+    "RelayReleaseBudget.departed_exits_cannot_restore_allowance",
+    "RelayReleaseBudget.exhausted_or_below_floor_cannot_release",
+]
+
+[harnesses]
+live_count_and_poll_budget_bound_each_release = 3
+departures_only_reduce_the_previous_allowance = 3

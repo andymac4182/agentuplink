@@ -11,8 +11,8 @@ publish.workspace = true
 # Opt-in process allocators for the relay binary. Off unless a feature is
 # selected. The crates implement `GlobalAlloc`; this package only names the
 # static. See `src/main.rs`.
-mimalloc = { version = "0.1.48", optional = true, default-features = false }
-tikv-jemallocator = { version = "0.6.0", optional = true }
+mimalloc = { version = "3.7.3", optional = true, default-features = false }
+tikv-jemallocator = { version = "0.8.0", optional = true }
 aws-lc-rs = "1.20.0"
 webpki-roots = "1.0.12"
 url = "2.5.9"
@@ -30,12 +30,12 @@ quinn.workspace = true
 rustls.workspace = true
 serde_json = "1.0.157"
 sha2 = "0.11.3"
-tokio = { version = "1.54.2", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.55.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls.workspace = true
 tokio-util = { version = "0.7.20", features = ["rt"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
-uuid = { version = "1.29.3", features = ["v4", "serde"] }
+uuid = { version = "1.30.0", features = ["v4", "serde"] }
 tunnel-core.workspace = true
 # The session actor, the routes and the embedded ingress.
 tunnel-relay-engine = { path = "../tunnel-relay-engine" }
@@ -91,7 +91,7 @@ short-limits = ["t3-connect", "t3-connect/short-limits"]
 # `same-file`. See `src/file_identity.rs` and task row M6-C80.
 [target.'cfg(unix)'.dependencies]
 # M6-C155: read the soft open-file limit at startup; no unsafe code.
-rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
+rustix = { version = "1.1.7", default-features = false, features = ["process", "std"] }
 # The socket-activated demo issuer validates the CSR for its configured
 # certificate profile. There is no HTTP enrollment route in serve.
 rcgen.workspace = true
@@ -102,7 +102,7 @@ x509-parser = { version = "0.18.1", features = ["verify-aws"] }
 winapi-util = "0.1.11"
 
 [dev-dependencies]
-async-trait = "0.1.92"
+async-trait = "0.1.95"
 axum = { version = "0.8.9", features = ["ws"] }
 http-body = "1.1.0"
 tower = "0.5.3"
@@ -118,7 +118,7 @@ http-body-util = "0.1.5"
 # every target, including targets without the Unix enrollment command.
 rcgen.workspace = true
 time = "0.3.55"
-tokio = { version = "1.54.2", features = ["test-util"] }
+tokio = { version = "1.55.1", features = ["test-util"] }
 # M6-C57: the provisioning gate's filesystem consumer opens the relay's 9P
 # WebSocket, as tunnel-test-harness's does, with the version already locked.
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "__rustls-tls"] }

@@ -1550,14 +1550,30 @@ impl DataSocketTask {
                             handle.complete_writer_barrier(carrier, done);
                         }
                         Some(crate::actor::DataOutbound::Close) | None => {
-                            let close = send_device_socket(socket, Message::Close(None));
-                            if warm.as_ref().is_some_and(|warm| warm.limits_writes()) {
-                                *write_abandoned = !warm::within_limit(close).await;
-                            } else {
+                            if draining.is_cancelled() {
+                                // The peer may have sent input while reads were
+                                // paused for the planned drain. Finish the
+                                // WebSocket close handshake after the queued
+                                // output, consuming that input before dropping
+                                // the TCP socket.
+                                let close = close_device_socket_after_drain(socket);
                                 tokio::select! {
                                     biased;
-                                    _ = close => {}
+                                    closed = warm::within_limit(close) => {
+                                        *write_abandoned = !closed;
+                                    }
                                     () = ended.cancelled() => *write_abandoned = true,
+                                }
+                            } else {
+                                let close = send_device_socket(socket, Message::Close(None));
+                                if warm.as_ref().is_some_and(|warm| warm.limits_writes()) {
+                                    *write_abandoned = !warm::within_limit(close).await;
+                                } else {
+                                    tokio::select! {
+                                        biased;
+                                        _ = close => {}
+                                        () = ended.cancelled() => *write_abandoned = true,
+                                    }
                                 }
                             }
                             return Some(TaskClosureCause::ServerClose);
@@ -1691,6 +1707,20 @@ pub(super) async fn send_device_socket(
     message: Message,
 ) -> bool {
     socket.send(message).await
+}
+
+/// Close after an admitted data queue has drained, consuming any peer frames
+/// that were buffered while reads were paused for the planned stop.
+async fn close_device_socket_after_drain(socket: &mut masque::DeviceSocket) -> bool {
+    if !send_device_socket(socket, Message::Close(None)).await {
+        return false;
+    }
+    loop {
+        match socket.next().await {
+            Some(Ok(Message::Close(_))) | None | Some(Err(())) => return true,
+            Some(Ok(_)) => {}
+        }
+    }
 }
 
 pub(super) async fn send_socket_until(

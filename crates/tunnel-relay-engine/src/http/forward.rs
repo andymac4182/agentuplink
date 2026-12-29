@@ -42,10 +42,11 @@ use std::borrow::Cow;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::{FutureExt as _, future::Either};
+use http_body_util::BodyExt as _;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -82,6 +83,8 @@ mod actor_carrier;
 mod aggregate;
 pub(crate) mod authorization;
 mod connect;
+#[cfg(test)]
+mod early_rejection_tests;
 mod exports;
 mod hold;
 mod open_retry;
@@ -407,6 +410,66 @@ fn ingress_head_rejection(
         http::HeaderValue::from_static("no-store"),
     );
     response
+}
+
+/// A declared over-limit body is refused before an owner or tunnel stream is
+/// opened. For HTTP/1.1, consume only a small, already bounded amount of that
+/// body before sending the 413 so a caller that has finished a typical
+/// `http-proxy-v1` upload can read the response without the server closing on
+/// unread request bytes. A slow, larger, or `Expect: 100-continue` request is
+/// answered without waiting for the body and gets an explicit close instead.
+const EARLY_413_DRAIN_MAX_BYTES: u64 = (1 << 20) + (64 << 10);
+const EARLY_413_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
+
+async fn finish_early_413_response(
+    body: &mut axum::body::Body,
+    mut response: Response,
+    version: http::Version,
+    declared_length: Option<u64>,
+    expect_continue: bool,
+) -> Response {
+    if response.status() != StatusCode::PAYLOAD_TOO_LARGE || version != http::Version::HTTP_11 {
+        return response;
+    }
+
+    let drained = if !expect_continue
+        && declared_length.is_some_and(|length| length <= EARLY_413_DRAIN_MAX_BYTES)
+    {
+        tokio::time::timeout(EARLY_413_DRAIN_TIMEOUT, drain_rejected_body(body))
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if !drained {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, http::HeaderValue::from_static("close"));
+    }
+    response
+}
+
+/// Discard request frames without collecting or forwarding their bytes.
+async fn drain_rejected_body(body: &mut axum::body::Body) -> bool {
+    let mut consumed = 0_u64;
+    loop {
+        match body.frame().await {
+            None => return true,
+            Some(Err(_)) => return false,
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    let length = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                    let Some(next) = consumed.checked_add(length) else {
+                        return false;
+                    };
+                    if next > EARLY_413_DRAIN_MAX_BYTES {
+                        return false;
+                    }
+                    consumed = next;
+                }
+            }
+        }
+    }
 }
 
 /// The typed name of the relay-only principal binding header.  The literal
@@ -1042,6 +1105,13 @@ async fn forward_known_call(
         return response;
     }
     let (mut parts, mut body) = request.into_parts();
+    let request_version = parts.version;
+    let declared_body_length = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    let expect_continue = parts.headers.contains_key(header::EXPECT);
     let is_http_proxy = proxy_path.is_some();
     let mut retry = Retry::new(first_wait);
     let mut known_route = None;
@@ -1074,7 +1144,14 @@ async fn forward_known_call(
                     if let Some(wait) = &mut wait {
                         wait.head_refused(response.status());
                     }
-                    return response;
+                    return finish_early_413_response(
+                        &mut body,
+                        response,
+                        request_version,
+                        declared_body_length,
+                        expect_continue,
+                    )
+                    .await;
                 }
             };
         let dispatch_by = retry

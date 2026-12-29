@@ -397,6 +397,7 @@ struct Wire {
     address: SocketAddr,
     seen: watch::Receiver<Vec<u8>>,
     cut: Arc<AtomicBool>,
+    replies_cut: Arc<AtomicBool>,
 }
 
 impl Wire {
@@ -408,6 +409,8 @@ impl Wire {
         let (record, seen) = watch::channel(Vec::new());
         let cut = Arc::new(AtomicBool::new(false));
         let silent = cut.clone();
+        let replies_cut = Arc::new(AtomicBool::new(false));
+        let quiet_replies = replies_cut.clone();
         tokio::spawn(async move {
             while let Ok((near, _)) = listener.accept().await {
                 let Ok(far) = TcpStream::connect(server).await else {
@@ -415,14 +418,19 @@ impl Wire {
                 };
                 let (near_read, near_write) = near.into_split();
                 let (far_read, far_write) = far.into_split();
-                for (mut from, mut to) in [(near_read, far_write), (far_read, near_write)] {
+                for (mut from, mut to, reply) in
+                    [(near_read, far_write, false), (far_read, near_write, true)]
+                {
                     let record = record.clone();
                     let silent = silent.clone();
+                    let quiet_replies = quiet_replies.clone();
                     tokio::spawn(async move {
                         let mut buffer = vec![0_u8; 64 * 1024];
                         while let Ok(length @ 1..) = from.read(&mut buffer).await {
                             // Kept and not lost, as TCP does while a path is cut.
-                            while silent.load(Ordering::Acquire) {
+                            while silent.load(Ordering::Acquire)
+                                || reply && quiet_replies.load(Ordering::Acquire)
+                            {
                                 sleep(Duration::from_millis(5)).await;
                             }
                             record.send_modify(|seen| seen.extend_from_slice(&buffer[..length]));
@@ -434,7 +442,12 @@ impl Wire {
                 }
             }
         });
-        Ok(Self { address, seen, cut })
+        Ok(Self {
+            address,
+            seen,
+            cut,
+            replies_cut,
+        })
     }
 }
 
@@ -2264,10 +2277,11 @@ async fn a_silent_peer_costs_a_call_a_second_over_tcp_too() -> TestResult {
         let waited = timeout(Duration::from_secs(5), slow.recv_response()).await;
         assert!(waited.is_err(), "{carrier}: {waited:?}");
 
-        // Held up for two seconds: the open call goes on.
-        wire.cut.store(true, Ordering::Release);
+        // Hold replies for two seconds while requests still reach the peer.
+        // The original request continues when the reply path returns.
+        wire.replies_cut.store(true, Ordering::Release);
         sleep(Duration::from_secs(2)).await;
-        wire.cut.store(false, Ordering::Release);
+        wire.replies_cut.store(false, Ordering::Release);
         sleep(Duration::from_millis(600)).await;
         server.release.send_replace(true);
         slow.finish().await?;

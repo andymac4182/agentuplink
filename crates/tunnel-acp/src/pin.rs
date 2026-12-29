@@ -2,8 +2,8 @@
 //! and the assertions that keep that true.
 //!
 //! **This module proves that the pin is the pin. It proves nothing about
-//! interoperability.** No ACP client has been run against anything in this
-//! repository; compiling against a crate is not running against it.
+//! interoperability.** The separate official-client exercise is in
+//! `tunnel-acp-fixture`; compiling against a crate is not running against it.
 //!
 //! Three things are asserted rather than asserted-in-a-comment:
 //!
@@ -32,32 +32,42 @@ use agent_client_protocol_http as _;
 
 /// The pinned core SDK crate.
 pub const CORE_CRATE: &str = "agent-client-protocol";
-/// Exact version; the manifest requires `=5.9.0`.
-pub const CORE_VERSION: &str = "5.9.0";
+/// Exact version; the manifest requires `=5.10.0`.
+pub const CORE_VERSION: &str = "5.10.0";
 /// `Cargo.lock` checksum, equal to the crates.io index `cksum` and to the
 /// SHA-256 of the downloaded `.crate` archive.
-pub const CORE_CHECKSUM: &str = "850c00c4b4b8c11da040463d1ccffa079e2714e19179c3d859a4fdb9c662e186";
+pub const CORE_CHECKSUM: &str = "66ced73f124af0757e04b871b75ab9496d1f14a7e49e6c56cab77eeb5283daa2";
+
+/// The derive crate required by the pinned core SDK crate.
+pub const DERIVE_CRATE: &str = "agent-client-protocol-derive";
+pub const DERIVE_VERSION: &str = "5.10.0";
+pub const DERIVE_CHECKSUM: &str =
+    "c1162a949199ec1707ef3ffcb394dbf18fded196f6f8c5d47ed6add589bbff02";
 
 /// The pinned HTTP/WebSocket transport crate.
 pub const HTTP_CRATE: &str = "agent-client-protocol-http";
-pub const HTTP_VERSION: &str = "5.9.0";
-pub const HTTP_CHECKSUM: &str = "2373310e827a581576a24f84db268ca22896368acf3d02f7665ef804a837f12c";
+pub const HTTP_VERSION: &str = "5.10.0";
+pub const HTTP_CHECKSUM: &str = "d7e3657406ea1706725aa0ae3bd7ecabe0655e1a83b4ed1cd87cefb155d79f5b";
 
 /// The wire-format schema crate.  It is not named in this crate's manifest:
-/// the core SDK requires it as `=1.25.0`, and it is the crate the normative v1
+/// the core SDK requires it as `=1.26.1`, and it is the crate the normative v1
 /// method names and the `StopReason` vocabulary actually live in, so it is
 /// pinned here too and checked in the lockfile.
 pub const SCHEMA_CRATE: &str = "agent-client-protocol-schema";
-pub const SCHEMA_VERSION: &str = "1.25.0";
+pub const SCHEMA_VERSION: &str = "1.26.1";
 pub const SCHEMA_CHECKSUM: &str =
-    "8da5b5b7c498fc876f75aa003443fb4b54874685079833a92917e99815ffafb7";
+    "b4bc17cc5ef7b062a8c228d97758de7564a1e0c9695e40c1afeee5c71ca1223a";
 
-/// The upstream commit both 5.9.0 crates were published from, read from the
-/// `.cargo_vcs_info.json` inside each published `.crate` archive.
-pub const SDK_VCS_COMMIT: &str = "ba6ead7e57b622fa7bc8ceb07c9c7a93dec3ddd0";
-/// The upstream commit `agent-client-protocol-schema` 1.25.0 was published
-/// from, from its own `.cargo_vcs_info.json`.
-pub const SCHEMA_VCS_COMMIT: &str = "2326d480c710350a8fc88c6b73e759befccec3f2";
+/// The upstream commit the core, derive and HTTP 5.10.0 crates were published
+/// from, read from each `.cargo_vcs_info.json` in the published archives.
+pub const SDK_VCS_COMMIT: &str = "151bff6f3ff60d19efc940103cf9bfbe5445b0b6";
+pub const CORE_VCS_PATH: &str = "src/agent-client-protocol";
+pub const DERIVE_VCS_PATH: &str = "src/agent-client-protocol-derive";
+pub const HTTP_VCS_PATH: &str = "src/agent-client-protocol-http";
+/// The upstream commit and source path from the schema 1.26.1 archive's own
+/// `.cargo_vcs_info.json`.
+pub const SCHEMA_VCS_COMMIT: &str = "5ae7a2a51d74f0856c2d4264db21bd23ef3c93fd";
+pub const SCHEMA_VCS_PATH: &str = "agent-client-protocol-schema";
 
 /// The immutable commit of the upstream transport RFD this profile's HTTP
 /// shape was taken from, in `agentclientprotocol/agent-client-protocol`, path

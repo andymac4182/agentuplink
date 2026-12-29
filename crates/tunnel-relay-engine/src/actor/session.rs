@@ -464,8 +464,8 @@ pub(crate) struct DataRegistration {
     /// Cancelled when the session ends. What is still queued then must not
     /// be written any more.
     pub(crate) ended: CancellationToken,
-    /// Cancelled first when the relay stops as planned: what is queued is
-    /// still written, and nothing is read any more.
+    /// Cancelled first when the relay stops as planned: queued output is still
+    /// written, and peer input is not forwarded after the stop begins.
     pub(crate) draining: CancellationToken,
     /// For the guard of this socket.
     pub(crate) place: Option<CleanupPlace>,

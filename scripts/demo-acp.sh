@@ -11,7 +11,7 @@
 # commands), `tunnel-exit-node connect` (the device, holding the ACP export), the
 # agent `tunnel-acp-fixture agent` (started by the device, never by the
 # relay), and `acp-demo-client` (the consumer, built from
-# agent-client-protocol-http =2.1.0).  The bring-up is the M6-C57 gate's,
+# agent-client-protocol-http =5.10.0).  The bring-up is the M6-C57 gate's,
 # driven by crates/tunnel-relay/tests/m6_provisioning_process.rs.
 #
 # Needs: a disposable plaintext Redis (TEST_REDIS_URL; the test puts a local

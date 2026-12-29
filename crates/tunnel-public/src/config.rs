@@ -12,15 +12,13 @@ use serde::Deserialize;
 
 use crate::share::DEFAULT_STREAMS;
 
-/// The name connectors open their sessions at, for every tenant: a device
-/// proves its key to a name the relay knows from its configuration.
-const RELAY_LABEL: &str = "relay";
-/// What a distribution in front calls the relay itself (deploy/aws).
-const ORIGIN_LABEL: &str = "t3-origin";
-/// Between an address's name and its tenant's label in one DNS label.
-const SEPARATOR: &str = "--";
-/// Leaves room for the longest name of an address in the same DNS label.
-const MAX_TENANT_LABEL: usize = 63 - SEPARATOR.len() - tunnel_catalog::MAX_ADDRESS_NAME;
+mod labels;
+
+#[cfg(test)]
+use labels::MAX_TENANT_LABEL;
+use labels::{RELAY_LABEL, SEPARATOR};
+pub use labels::{is_label, is_tenant_label};
+
 const HTTPS: u16 = 443;
 const MAX_STREAMS: usize = 65_536;
 
@@ -225,25 +223,6 @@ fn default_bind() -> SocketAddr {
 
 const fn default_public_port() -> u16 {
     HTTPS
-}
-
-/// Lower-case letters, digits and inner hyphens.
-pub fn is_label(label: &str) -> bool {
-    !label.is_empty()
-        && label.len() <= 63
-        && !label.starts_with('-')
-        && !label.ends_with('-')
-        && label
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-/// Whether a tenant may have this label.
-pub fn is_tenant_label(label: &str) -> bool {
-    is_label(label)
-        && !matches!(label, RELAY_LABEL | ORIGIN_LABEL)
-        && label.len() <= MAX_TENANT_LABEL
-        && !label.contains(SEPARATOR)
 }
 
 /// Whose a host name is.

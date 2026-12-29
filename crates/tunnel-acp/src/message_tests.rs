@@ -517,6 +517,9 @@ fn initialize_opens_a_connection_and_every_other_post_names_one() {
     let initialize =
         br#"{"jsonrpc":"2.0","id":"init-1","method":"initialize","params":{"protocolVersion":1}}"#;
     assert!(validate_post(&json_post(), initialize).is_ok());
+    // HTTP SDK 5.10.0 routes a repeated initialize with this header through
+    // its existing connection. The export retains the RFD profile rule that
+    // initialize opens a connection and cannot carry its connection ID.
     let error = validate_post(&json_post_on("connection-demo"), initialize).unwrap_err();
     assert_eq!(error.rule, AcpRule::ConnectionHeaderForbidden);
 
@@ -568,6 +571,8 @@ fn a_session_scoped_post_needs_both_headers_and_a_body_that_agrees() {
 #[test]
 fn an_unaccepted_method_is_refused_before_anything_is_dispatched() {
     for method in [
+        // Stable in schema 1.26.1, but outside this export's fixed method set.
+        "session/options",
         "session/fork",
         "session/list",
         "authenticate",

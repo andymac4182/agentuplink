@@ -12,10 +12,10 @@ atomic-waker = "1.1.2"
 bytes = "1.10"
 crossbeam-queue = "0.3"
 mesh-redis = { path = "../mesh-redis", features = ["io"] }
-tokio = { version = "1.53.3", features = ["rt", "sync", "io-util", "time", "macros"] }
+tokio = { version = "1.55.1", features = ["rt", "sync", "io-util", "time", "macros"] }
 
 [dev-dependencies]
-tokio = { version = "1.53.3", features = ["rt-multi-thread", "test-util", "net"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "test-util", "net"] }
 
 [lints]
 workspace = true

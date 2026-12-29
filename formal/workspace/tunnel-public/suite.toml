@@ -1,0 +1,10 @@
+source_check = true
+theorems = [
+    "PublicTenantLabel.accepted_lengths_fit_one_dns_label",
+    "PublicTenantLabel.reserved_name_refused",
+    "PublicTenantLabel.accepted_label_has_no_separator",
+]
+
+[harnesses]
+short_labels_respect_the_alphabet_and_separator = 3
+public_names_and_address_length_keep_their_namespace = 2

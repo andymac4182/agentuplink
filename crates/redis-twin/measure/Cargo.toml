@@ -22,5 +22,5 @@ uplink = ["dep:redis"]
 [dependencies]
 bytes = "=1.12.2"
 redis-twin = { path = ".." }
-tokio = { version = "=1.54.2", features = ["io-util", "macros", "rt", "sync", "time"] }
-redis = { version = "=1.8.5", optional = true, default-features = false, features = ["tokio-comp"] }
+tokio = { version = "=1.55.1", features = ["io-util", "macros", "rt", "sync", "time"] }
+redis = { version = "=1.8.6", optional = true, default-features = false, features = ["tokio-comp"] }

@@ -18,7 +18,7 @@ http-body = "1.1.0"
 http-body-util = "0.1.5"
 serde = { workspace = true }
 serde_json = "1.0.157"
-tokio = { version = "1.54.2", features = ["macros", "rt", "sync", "time"] }
+tokio = { version = "1.55.1", features = ["macros", "rt", "sync", "time"] }
 tokio-util = { version = "0.7.20", default-features = false }
 tunnel-acp = { path = "../tunnel-acp" }
 tunnel-child-process = { path = "../tunnel-child-process" }
@@ -32,7 +32,7 @@ tunnel-http-forward = { path = "../tunnel-http-forward" }
 [dev-dependencies]
 tempfile = "3.27.0"
 toml = { workspace = true }
-tokio = { version = "1.54.2", features = [
+tokio = { version = "1.55.1", features = [
     "macros",
     "rt",
     "rt-multi-thread",
@@ -43,7 +43,7 @@ tunnel-deadman = { path = "../tunnel-deadman" }
 
 [target.'cfg(unix)'.dev-dependencies]
 # Process-table probes in `child::group_kill_halves_tests`.
-rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
+rustix = { version = "1.1.7", default-features = false, features = ["process", "std"] }
 
 [lints]
 workspace = true

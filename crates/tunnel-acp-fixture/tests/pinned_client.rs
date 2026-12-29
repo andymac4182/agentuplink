@@ -3,7 +3,7 @@
 //! through the gate-2 `forward`/`serve` bridge (M8 chunk 3).
 //!
 //! The client is `agent-client-protocol` / `agent-client-protocol-http`
-//! `=5.9.0` — the same artifacts `tunnel-acp` pins for the profile tables, so
+//! `=5.10.0` — the same artifacts `tunnel-acp` pins for the profile tables, so
 //! this is the first thing in this repository that is interoperability
 //! evidence rather than a table asserting itself.  It speaks cleartext HTTP/2
 //! with prior knowledge to a loopback gateway, because the pinned profile

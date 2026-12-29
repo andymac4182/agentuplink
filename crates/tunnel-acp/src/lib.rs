@@ -107,7 +107,7 @@ const REQUEST_HEADERS: HeaderRules = &[
 /// The RFD returns a new session's identifier in the `session/new`
 /// **response body**, and names only `Acp-Connection-Id` on responses, so
 /// this allowlist follows the RFD. The pinned server does **not** agree:
-/// `agent-client-protocol-http` 5.9.0 `http_server.rs` (`handle_get`)
+/// `agent-client-protocol-http` 5.10.0 `http_server.rs` (`handle_get`)
 /// inserts `HEADER_SESSION_ID` on every session-scoped SSE response it
 /// serves. An earlier draft of this comment asserted the opposite as fact,
 /// and review caught it against the published source.
