@@ -10,10 +10,10 @@ acceptance result.
 
 Wait for review and an approved quiet window. Use a local macOS host with
 Python 3.11+, Git, a TLS-capable Redis server and a matched release build.
-The Rust `relay_fleet` example must support `prepare --step private-catalog`
-from `988de660` or a compatible later revision. The example on the wrapper's
-`1da52f95` base lacks this step. Supply a prebuilt idle-lab generator or build
-from a checkout containing the fixture change after authorization.
+The Rust `relay_fleet` example must support `prepare --step private-catalog`.
+The device-only fixture and required relay maintenance counters are both
+present at `79d507dc`. The older wrapper checkout at `8cbc709c` lacks the
+Rust fixture step and the additional readiness and deadline checks below.
 Keep the exact generator executable for every relay comparison. Record the
 source revisions, features, allocator, Rust version and host alongside the
 result. The JSON includes the checkout HEAD, executable SHA-256 digests,
@@ -42,7 +42,7 @@ run="$(mktemp -d /private/tmp/idle-rss.XXXXXXXX)"
 printf '%s\n' "$run/trial.jsonl"
 python3 -IB scripts/idle-relay-rss.py --run --transport ws --levels 64,256 \
   --relay "$bin/tunnel-relay" --program "$bin/examples/relay_fleet" \
-  --authority "$bin/tunnel-authority" --redis-server "$redis" >"$run/trial.jsonl"
+  --redis-server "$redis" >"$run/trial.jsonl"
 tail -n 1 "$run/trial.jsonl"
 ```
 
@@ -85,12 +85,21 @@ a control. The only larger pair is `--levels 128,512`.
   use the same budget. Reject any reported Redis authority or TLS refusal.
   The TLS family is optional and reports only nonzero failures. Missing
   required series invalidate the run.
+* A session can keep both sockets during an [identity hold](cluster.md#idle-identity-confirmation).
+  A later confirmation clears the hold. On every scrape require zero for
+  six [lifetime counters](production-monitoring.md#fleet-maintenance) under
+  `tunnel_relay_actor_maintenance_` — `identity_lookup_errors_total`,
+  `identity_timeouts_total`, `renew_errors_total`, `unknown_owner_writes_total`,
+  `unknown_owner_readbacks_total` and `authority_session_closures_total`.
+  Even a successful readback signals an earlier uncertain renewal. Ordinary
+  checks, renewals and work in flight are allowed.
+* If the relay reports `tunnel_relay_shard_admission_ready_sessions`, require
+  exactly N. This [extra gauge](../crates/tunnel-relay/src/actor_shard_samples.rs)
+  needs test hooks and explicit shard sampling. The wrapper enables neither.
+  The six counters and optional gauge are checked without adding JSON fields.
 * The first generator stays alive as a second starts the remaining exits
   at 100 per second. Each process must reach its own ready and connection
   count. Losses, ended exits and reported retries invalidate the trial.
-  The generator at `988de660` has no separate retry counter. Pipit's
-  generator changes add `attempts`, `failed`, `waited` and `answered`.
-  When present, these must all be zero and appear in the result.
   Both readers require advancing 500 ms reports and a heartbeat produced
   strictly after each RSS read, including the last one. The lower bound
   uses monotonic time before launch plus the producer's elapsed time.
@@ -101,10 +110,10 @@ a control. The only larger pair is `--levels 128,512`.
   the read. It rejects gaps over two seconds, lost partial bytes and
   unfinished lines at the deadline. Polls never add samples or extend a
   window.
-* `start.reader` identifies the reader. With Pipit's `265ea6eb` joined,
-  `IdleGenerator` also checks the preceding complete record against
-  truncation and regrowth and caps individual report size.
-  Earlier drivers use `LocalProgress`. The wrapper owns the macOS sampler,
+* `start.reader` identifies the reader. The driver at `79d507dc` uses
+  `LocalProgress`. A driver providing `IdleGenerator` as at `265ea6eb` also
+  checks the preceding complete record against truncation and regrowth and
+  caps individual report size. The wrapper owns the macOS sampler,
   per-second relay checks, timing and arithmetic on both paths. No sibling
   checkout is loaded at runtime.
 * Each preparation command must finish before 60 seconds from launch.
@@ -123,6 +132,24 @@ a control. The only larger pair is `--levels 128,512`.
   stays under `/private/tmp/` with the name in `start.fixture_id`. Confirm
   ownership and termination before removing that fixture. Never publish
   its contents. An interrupted run is invalid.
+
+## Limits of the evidence
+
+At `79d507dc` the [generator](../crates/tunnel-test-harness/examples/relay_fleet/exits.rs)
+reports only `seconds`, `ready`, `connects`, `losses` and `ended` per process.
+It counts transitions to ready and reported disconnects, including failed
+joins that emit a disconnect. It supplies no independent retry count, time
+spent waiting or failing, or count of answered calls. Extended generators
+can supply `attempts`, `waited`, `failed` and `answered`. The wrapper checks
+each supplied field for zero and leaves missing fields out of the JSON.
+
+Idle means the wrapper starts no caller. It checks for zero application
+dispatches and zero streams at each scrape. **This cannot prove traffic
+absence.** Control messages, Redis probes and scrapes still occur. The
+generator supplies no packet or byte counts, per-exit reply evidence or
+independent confirmation of negotiated transport. A clean run cannot
+establish that every exit could accept a request at every instant or would
+answer after idle. Verify first use in a [separate run](idle-exit-measurements.md#collect-comparable-samples).
 
 ## Reading the result
 
@@ -151,7 +178,10 @@ and the work of scraping the relay.
 
 ## Checks and builds
 
-The following test uses an in-memory filesystem, clocks and child handles.
+The [offline tests](../scripts/test_idle_relay_rss.py) simulate the filesystem,
+clocks, process handles, signals, RSS reads, generator reports and scrapes.
+They do not exercise real suspension, scheduling, process cleanup, Redis,
+network traffic or memory use.
 
 ```sh
 python3 -IB -W error scripts/test_idle_relay_rss.py

@@ -17,6 +17,14 @@ main = script["main"]
 Trial = script["Trial"]
 InvalidTrial = script["InvalidTrial"]
 CANARY = "synthetic-private-marker"
+MAINTENANCE = {
+    "actor_maintenance_identity_lookup_errors_total": 0,
+    "actor_maintenance_identity_timeouts_total": 0,
+    "actor_maintenance_renew_errors_total": 0,
+    "actor_maintenance_unknown_owner_writes_total": 0,
+    "actor_maintenance_unknown_owner_readbacks_total": 0,
+    "actor_maintenance_authority_session_closures_total": 0,
+}
 
 
 class MemoryPath(PurePosixPath):
@@ -112,13 +120,13 @@ class Inputs(unittest.TestCase):
                 script["rss_kib"](71, 41)
 
     def test_every_gauge_is_required_unique_and_exact(self):
-        good = gauges(64)
+        good = gauges(64) | MAINTENANCE
         with patch("http.client.HTTPConnection") as connect:
             reply = connect.return_value.getresponse.return_value
             reply.status = 200
             reply.getheader.side_effect = lambda _: str(len(reply.read.return_value))
             reply.read.return_value = response(good)
-            self.assertEqual(script["metrics"](3210, 64), good | {"tls_refusal_diagnostics": False})
+            self.assertEqual(script["metrics"](3210, 64), gauges(64) | {"tls_refusal_diagnostics": False})
             connect.assert_called_once_with("127.0.0.1", 3210, timeout=2)
             connect.return_value.request.assert_called_once_with("GET", "/metrics", headers={"Connection": "close"})
             for key in good:
@@ -138,6 +146,7 @@ class Inputs(unittest.TestCase):
             reply.read.return_value = enabled
             self.assertIs(script["metrics"](3210, 64)["tls_refusal_diagnostics"], True)
             for bad in (response(good)[:-1], response(good) + b'tunnel_relay_ready{x="a"} 1\n',
+                        response(good) + b'tunnel_relay_actor_maintenance_identity_lookup_errors_total{x="a"} 0\n',
                         response(good) + b'tunnel_relay_rotation_freeze_parts_total{part="other"} 0\n',
                         response(good) + b'tunnel_relay_authority_check_failures_total{class="timeout"} 1\n',
                         enabled + b'tunnel_relay_tls_handshakes_refused_total{listener="device",reason="x"} 1\n'):
@@ -148,6 +157,29 @@ class Inputs(unittest.TestCase):
             reply.getheader.side_effect = lambda _: "999999"
             with self.assertRaises(InvalidTrial):
                 script["metrics"](3210, 64)
+
+    def test_optional_admission_count_checks_readiness_without_changing_output(self):
+        key = "shard_admission_ready_sessions"
+        header = b"# TYPE tunnel_relay_shard_admission_ready_sessions gauge\n"
+        with patch("http.client.HTTPConnection") as connect:
+            reply = connect.return_value.getresponse.return_value
+            reply.status = 200
+            reply.getheader.side_effect = lambda _: str(len(reply.read.return_value))
+            for n in (0, 128, 512):
+                body = response(gauges(n) | MAINTENANCE | {
+                    "actor_maintenance_due_dispatches_total": n * 2,
+                    "actor_maintenance_identity_rechecks_total": n,
+                    "actor_maintenance_in_flight": min(n, 10),
+                })
+                ready = response({key: n})
+                for extra in (b"", ready, header + ready):
+                    reply.read.return_value = body + extra
+                    self.assertEqual(script["metrics"](3210, n), gauges(n) | {"tls_refusal_diagnostics": False})
+                for bad in (header, ready * 2, response({key: n + 1}), response({key: "NaN"}),
+                            response({key + '{x="a"}': n})):
+                    reply.read.return_value = body + bad
+                    with self.subTest(n=n, bad=bad), self.assertRaises(InvalidTrial):
+                        script["metrics"](3210, n)
 
     def test_preflight_observes_limits_and_never_changes_them(self):
         namespace = main.__globals__
@@ -188,6 +220,7 @@ class LocalTrial(unittest.TestCase):
         self.now = 0
         self.suspended = 0
         self.wait_suspensions = {}
+        self.extra_counters = {}
         self.slow_reads = set()
         self.next_report = {}
         self.children = {}
@@ -402,8 +435,6 @@ class LocalTrial(unittest.TestCase):
                     continue
                 if self.fault == "partial" and self.ps_calls == 90 and self.now > 184:
                     continue
-                # Older generators omit these. A successful join can take nonzero time.
-                activity = dict(attempts=0, waited=0, failed=0, answered=0, joined=8) if self.kind == "h2" else {}
                 extra = {}
                 if self.fault == "poll loss" and self.ps_calls == 90 and i == 0 and self.now > 184:
                     extra["losses"] = 1
@@ -413,7 +444,7 @@ class LocalTrial(unittest.TestCase):
                 while self.next_report[path] <= elapsed:
                     produced = self.next_report[path]
                     self.next_report[path] += 0.5
-                    stream.write(heartbeat(produced, min(count, int(100 * produced)), **(activity | extra)))
+                    stream.write(heartbeat(produced, min(count, int(100 * produced)), **(self.extra_counters | extra)))
                     extra = {}
                 if self.fault in ("partial", "truncated partial") and self.ps_calls == 90 and i == 0:
                     stream.write(b'{"ready":')
@@ -426,7 +457,16 @@ class LocalTrial(unittest.TestCase):
             self.now += 1
         if self.fault == "final scrape" and self.ps_calls == 30 and not self.population:
             self.now += 1
-        values = gauges(self.population)
+        values = gauges(self.population) | MAINTENANCE
+        # The stock relay can hold an attached session without an unknown
+        # owner write. A confirmation does not erase the original error.
+        if self.fault == "identity hold" and self.population:
+            values["actor_maintenance_identity_lookup_errors_total"] = 1
+        if self.fault == "recovered renewal" and self.ps_calls == 90:
+            values["actor_maintenance_unknown_owner_writes_total"] = 1
+            values["actor_maintenance_unknown_owner_readbacks_total"] = 1
+        if self.fault == "admission blocked":
+            values["shard_admission_ready_sessions"] = self.population - int(self.ps_calls == 90)
         if self.fault != "frozen authority":
             values["authority_checks_total"] = 1 + int(self.now)
         if self.fault == "authority reset" and self.ps_calls == 89:
@@ -522,6 +562,9 @@ class LocalTrial(unittest.TestCase):
             self.assertEqual(tuple(plateau), ("step", "ready", "median_rss_kib", "rss_kib", "final_check"))
             self.assertEqual(plateau["ready"], level)
             self.assertEqual(plateau["rss_kib"], [row["rss_kib"] for row in samples])
+            relay_keys = set(gauges(level)) | {"tls_refusal_diagnostics"}
+            for record in [*samples, plateau["final_check"]]:
+                self.assertEqual(set(record["relay"]), relay_keys)
             origins = set()
             for tick, (row, following) in enumerate(zip(samples, samples[1:] + [plateau["final_check"]]), 30):
                 self.assertEqual(tuple(row), ("step", "ready", "elapsed_s", "after_ps_ns", "rss_kib",
@@ -617,7 +660,8 @@ class LocalTrial(unittest.TestCase):
         samples = [row for row in rows if row["step"] == "sample"]
         self.assertEqual(samples[88]["relay"]["queue_bytes"], 96)
         self.assertEqual([len(row["generators"]) for row in samples], [0] * 30 + [1] * 30 + [2] * 30)
-        self.assertNotIn("attempts", samples[-1]["generators"][0])
+        self.assertEqual(set(samples[-1]["generators"][0]),
+                         {"pid", "earliest_ns", "ready", "connects", "losses", "ended"})
         self.assertEqual(len({r["generators"][0]["pid"] for r in samples[30:]}), 1)
         baselines = [row for row in rows if row["step"] == "plateau"]
         self.assertEqual([row["median_rss_kib"] for row in baselines], [1000.5, 1192.5, 1768.5])
@@ -632,6 +676,8 @@ class LocalTrial(unittest.TestCase):
     def test_explicit_false_h2_and_larger_bounded_pair(self):
         self.kind, self.high = "h2", 512
         self.args[2] = "h2"
+        # Exercise an extended producer explicitly. Stock H2 omits these too.
+        self.extra_counters = dict(attempts=0, waited=0, failed=0, answered=0, joined=8)
         rows = self.simulate("--device-quiet-tls", "false", "--levels", "128,512")
         self.assertIs(rows[0]["device_quiet_tls"], False)
         self.assertTrue(self.config.startswith("device_quiet_tls = false\n"))
@@ -690,6 +736,9 @@ for failure, why in {
     "launch deadline": "360 second", "launch signal": "interrupted", "interrupt cleanup": "interrupted",
     "group failed": "cleanup", "changed group": "process group", "exited before stop": "cleanup",
     "overlap": "device_ingress_permits_high_water",
+    "identity hold": "actor_maintenance_identity_lookup_errors_total",
+    "recovered renewal": "actor_maintenance_unknown_owner_writes_total",
+    "admission blocked": "shard_admission_ready_sessions",
     "wrong plan": "unexpected fleet endpoint", "frozen authority": "stale Redis authority",
     "authority reset": "stale Redis authority",
     "buffered": "heartbeat produced after RSS", "partial": "incomplete final", "relay ended": "PID .* exited",

@@ -715,6 +715,22 @@ through HTTP/2 over TCP. The last gate requires three real five-minute
 rotations on each of the two MASQUE carriers while checking echo responses
 and socket counts. Run the WebSocket M2 suite separately.
 
+### macOS idle relay RSS wrapper
+
+Run the [offline Python suite](../scripts/test_idle_relay_rss.py) from the
+repository root with Python 3.11 or later.
+
+```sh
+python3 -IB -W error scripts/test_idle_relay_rss.py
+```
+
+The tests simulate sleep across both preparation waits and final reporting,
+an identity hold with both sockets attached, a recovered owner renewal and a
+shortfall in the optional admission-ready count. A successful transcript
+must retain 30 samples at each of three levels. See the [runbook](idle-relay-rss.md)
+for the separate macOS check and the [generator limits](idle-relay-rss.md#limits-of-the-evidence).
+These tests provide no live readiness, traffic or RSS evidence.
+
 ### Opt-in idle TLS on device TCP sockets (AU-IDLE-01)
 
 The top-level relay setting `device_quiet_tls = true` selects rustls's

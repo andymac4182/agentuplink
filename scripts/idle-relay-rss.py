@@ -122,6 +122,19 @@ def metrics(port, target):
         expected[f'rotation_freeze_unfinished_total{{outcome="{outcome}"}}'] = 0
     for listener in ("consumer", "device"):
         expected[f'listener_capacity_refusals_total{{listener="{listener}"}}'] = 0
+    # An idle session can keep both sockets through an identity hold. A
+    # recovered renewal can also leave the current unknown-write gauge at 0.
+    # Check the lifetime counters without adding fields to the sample JSON.
+    reported = set(expected)
+    expected.update(
+        actor_maintenance_identity_lookup_errors_total=0,
+        actor_maintenance_identity_timeouts_total=0,
+        actor_maintenance_renew_errors_total=0,
+        actor_maintenance_unknown_owner_writes_total=0,
+        actor_maintenance_unknown_owner_readbacks_total=0,
+        actor_maintenance_authority_session_closures_total=0,
+    )
+    admission = "shard_admission_ready_sessions"
     connection = http.client.HTTPConnection(LOOPBACK, port, timeout=2)
     try:
         connection.request("GET", "/metrics", headers={"Connection": "close"})
@@ -133,13 +146,13 @@ def metrics(port, target):
     finally:
         connection.close()
     observed = {}
-    families = {key.partition("{")[0] for key in expected}
+    families = {key.partition("{")[0] for key in expected} | {admission}
     for line in body.decode().splitlines():
         parts = line.split()
         if not parts or not parts[0].startswith("tunnel_relay_"):
             continue
         key = parts[0].removeprefix("tunnel_relay_")
-        if key in expected:
+        if key in expected or key == admission:
             require(key not in observed and len(parts) == 2 and re.fullmatch("[0-9]{1,20}", parts[1])
                     and int(parts[1]) < 1 << 64,
                     f"invalid metric {key}")
@@ -151,12 +164,16 @@ def metrics(port, target):
             raise InvalidTrial("TLS refusal during idle trial")
         elif key.partition("{")[0] == "authority_check_failures_total":
             raise InvalidTrial("Redis authority failure during idle trial")
+    # Shard sampling is optional. A declared gauge still needs its sample.
+    if admission in observed or b"# TYPE tunnel_relay_shard_admission_ready_sessions " in body:
+        expected[admission] = target
     for key, wanted in expected.items():
         require(key in observed, f"missing metric {key}")
         require(wanted is None or observed[key] == wanted, f"{key} expected {wanted}, saw {observed[key]}")
     require(observed["authority_checks_total"] > 0, "no Redis authority checks")
-    observed["tls_refusal_diagnostics"] = b"# TYPE tunnel_relay_tls_handshakes_refused_total counter\n" in body
-    return observed
+    result = {key: value for key, value in observed.items() if key in reported}
+    result["tls_refusal_diagnostics"] = b"# TYPE tunnel_relay_tls_handshakes_refused_total counter\n" in body
+    return result
 
 
 def clock_ns():
