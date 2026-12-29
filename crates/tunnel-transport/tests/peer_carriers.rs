@@ -15,6 +15,7 @@ use std::{
 
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
+use mesh_test_support::peer_delay::{self, Direction, PeerDelay, Profile, RunStats};
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose, SanType,
@@ -520,8 +521,56 @@ impl HeldQuicHandshake {
 struct Wire {
     address: SocketAddr,
     seen: watch::Receiver<Vec<u8>>,
+    /// Hold both TCP directions, as the older liveness tests require.
     cut: Arc<AtomicBool>,
+    /// Hold only client-to-server bytes.
+    requests_cut: Arc<AtomicBool>,
+    /// Hold only server-to-client bytes.
     replies_cut: Arc<AtomicBool>,
+    counters: Arc<WireCounters>,
+}
+
+#[derive(Default)]
+struct WireCounters {
+    request_forwarded_bytes: AtomicUsize,
+    request_blocked_bytes: AtomicUsize,
+    request_buffered_bytes: AtomicUsize,
+    request_dropped_bytes: AtomicUsize,
+    reply_forwarded_bytes: AtomicUsize,
+    reply_blocked_bytes: AtomicUsize,
+    reply_buffered_bytes: AtomicUsize,
+    reply_dropped_bytes: AtomicUsize,
+    active_workers: AtomicUsize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WireStats {
+    request_forwarded_bytes: usize,
+    request_blocked_bytes: usize,
+    request_buffered_bytes: usize,
+    request_dropped_bytes: usize,
+    reply_forwarded_bytes: usize,
+    reply_blocked_bytes: usize,
+    reply_buffered_bytes: usize,
+    reply_dropped_bytes: usize,
+    active_workers: usize,
+}
+
+impl Wire {
+    fn stats(&self) -> WireStats {
+        let load = |counter: &AtomicUsize| counter.load(Ordering::Acquire);
+        WireStats {
+            request_forwarded_bytes: load(&self.counters.request_forwarded_bytes),
+            request_blocked_bytes: load(&self.counters.request_blocked_bytes),
+            request_buffered_bytes: load(&self.counters.request_buffered_bytes),
+            request_dropped_bytes: load(&self.counters.request_dropped_bytes),
+            reply_forwarded_bytes: load(&self.counters.reply_forwarded_bytes),
+            reply_blocked_bytes: load(&self.counters.reply_blocked_bytes),
+            reply_buffered_bytes: load(&self.counters.reply_buffered_bytes),
+            reply_dropped_bytes: load(&self.counters.reply_dropped_bytes),
+            active_workers: load(&self.counters.active_workers),
+        }
+    }
 }
 
 impl Wire {
@@ -533,8 +582,12 @@ impl Wire {
         let (record, seen) = watch::channel(Vec::new());
         let cut = Arc::new(AtomicBool::new(false));
         let silent = cut.clone();
+        let requests_cut = Arc::new(AtomicBool::new(false));
+        let blocked_requests = requests_cut.clone();
         let replies_cut = Arc::new(AtomicBool::new(false));
         let quiet_replies = replies_cut.clone();
+        let counters = Arc::new(WireCounters::default());
+        let worker_counters = counters.clone();
         tokio::spawn(async move {
             while let Ok((near, _)) = listener.accept().await {
                 let Ok(far) = TcpStream::connect(server).await else {
@@ -547,21 +600,70 @@ impl Wire {
                 {
                     let record = record.clone();
                     let silent = silent.clone();
+                    let blocked_requests = blocked_requests.clone();
                     let quiet_replies = quiet_replies.clone();
+                    let counters = worker_counters.clone();
+                    counters.active_workers.fetch_add(1, Ordering::AcqRel);
                     tokio::spawn(async move {
                         let mut buffer = vec![0_u8; 64 * 1024];
                         while let Ok(length @ 1..) = from.read(&mut buffer).await {
                             // Kept and not lost, as TCP does while a path is cut.
-                            while silent.load(Ordering::Acquire)
-                                || reply && quiet_replies.load(Ordering::Acquire)
+                            let (directional_cut, blocked, buffered, forwarded, dropped) = if reply
+                            {
+                                (
+                                    &quiet_replies,
+                                    &counters.reply_blocked_bytes,
+                                    &counters.reply_buffered_bytes,
+                                    &counters.reply_forwarded_bytes,
+                                    &counters.reply_dropped_bytes,
+                                )
+                            } else {
+                                (
+                                    &blocked_requests,
+                                    &counters.request_blocked_bytes,
+                                    &counters.request_buffered_bytes,
+                                    &counters.request_forwarded_bytes,
+                                    &counters.request_dropped_bytes,
+                                )
+                            };
+                            let held = silent.load(Ordering::Acquire)
+                                || directional_cut.load(Ordering::Acquire);
+                            if held {
+                                blocked.fetch_add(length, Ordering::AcqRel);
+                                buffered.fetch_add(length, Ordering::AcqRel);
+                            }
+                            while held
+                                && (silent.load(Ordering::Acquire)
+                                    || directional_cut.load(Ordering::Acquire))
                             {
                                 sleep(Duration::from_millis(5)).await;
                             }
+                            if held {
+                                buffered.fetch_sub(length, Ordering::AcqRel);
+                            }
                             record.send_modify(|seen| seen.extend_from_slice(&buffer[..length]));
-                            if to.write_all(&buffer[..length]).await.is_err() {
+                            let mut written = 0;
+                            while written < length {
+                                match to.write(&buffer[written..length]).await {
+                                    Ok(0) => {
+                                        dropped.fetch_add(length - written, Ordering::AcqRel);
+                                        break;
+                                    }
+                                    Ok(count) => {
+                                        forwarded.fetch_add(count, Ordering::AcqRel);
+                                        written += count;
+                                    }
+                                    Err(_) => {
+                                        dropped.fetch_add(length - written, Ordering::AcqRel);
+                                        break;
+                                    }
+                                }
+                            }
+                            if written != length {
                                 break;
                             }
                         }
+                        counters.active_workers.fetch_sub(1, Ordering::AcqRel);
                     });
                 }
             }
@@ -570,7 +672,9 @@ impl Wire {
             address,
             seen,
             cut,
+            requests_cut,
             replies_cut,
+            counters,
         })
     }
 }
@@ -610,39 +714,27 @@ async fn halting(server: SocketAddr, until: usize, pause: Duration) -> TestResul
     Ok(address)
 }
 
-/// The UDP side of a [`Wire`], for one client. It can go silent as well.
+/// The UDP side of a [`Wire`], for one client. Each direction can be blocked
+/// independently, and the shared fixture returns packet and cleanup counts.
 struct Datagrams {
-    cut: Arc<AtomicBool>,
+    path: PeerDelay,
 }
 
 impl Datagrams {
     async fn on(address: SocketAddr, server: SocketAddr) -> TestResult<Self> {
-        let near = Arc::new(UdpSocket::bind(address).await?);
-        let cut = Arc::new(AtomicBool::new(false));
-        let silent = cut.clone();
-        let far = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
-        far.connect(server).await?;
-        let (heard, client) = watch::channel(None);
-        let (near_back, far_back, silent_back) = (near.clone(), far.clone(), cut.clone());
-        tokio::spawn(async move {
-            let mut buffer = vec![0_u8; 64 * 1024];
-            while let Ok((length, from)) = near.recv_from(&mut buffer).await {
-                if !silent.load(Ordering::Acquire) {
-                    heard.send_replace(Some(from));
-                    let _ = far.send(&buffer[..length]).await;
-                }
-            }
-        });
-        tokio::spawn(async move {
-            let mut buffer = vec![0_u8; 64 * 1024];
-            while let Ok(length) = far_back.recv(&mut buffer).await {
-                let client = *client.borrow();
-                if let (false, Some(client)) = (silent_back.load(Ordering::Acquire), client) {
-                    let _ = near_back.send_to(&buffer[..length], client).await;
-                }
-            }
-        });
-        Ok(Self { cut })
+        let socket = UdpSocket::bind(address).await?.into_std()?;
+        let ingress = SocketAddr::new(address.ip(), 0);
+        Ok(Self {
+            path: peer_delay::start_on(ingress, server, socket, Profile::Delay(0)),
+        })
+    }
+
+    fn set_blocked(&self, direction: Direction, blocked: bool) {
+        self.path.set_blocked(direction, blocked);
+    }
+
+    fn stop(self) -> RunStats {
+        self.path.stop()
     }
 }
 
@@ -2214,13 +2306,17 @@ async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> Te
     };
     let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
     let wire = Wire::before(server.tcp).await?;
+    let datagrams = Datagrams::on(wire.address, server.udp).await?;
+    datagrams.set_blocked(Direction::IngressToOwner, true);
     let list = [PeerCarrier::Http3, PeerCarrier::Http2];
     let (client, _) = client_of_list(&pki, &a, pins(&[&b]), limits, &list)?;
     let destination = PeerDestination::new(wire.address, SERVER_NAME);
 
-    // Nothing answers on UDP yet, as behind a firewall.
+    // One-way loss before setup prevents the QUIC handshake from reaching the
+    // owner; the approved TCP carrier completes setup without dispatching the
+    // request on the failed candidate.
     let began = Instant::now();
-    let mut first = client.open(destination.clone(), post("/echo")).await?;
+    let mut first = timeout(PATIENCE, client.open(destination.clone(), post("/echo"))).await??;
     timeout(PATIENCE, first.recv_response()).await??;
     let took = began.elapsed();
     assert!(took < Duration::from_secs(2), "{took:?}");
@@ -2236,7 +2332,7 @@ async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> Te
     assert_eq!(in_use(&client).await, PeerCarrier::Http2);
 
     // It comes back: new calls go there, and the open one is not cut.
-    let datagrams = Datagrams::on(wire.address, server.udp).await?;
+    datagrams.set_blocked(Direction::IngressToOwner, false);
     timeout(PATIENCE, async {
         while in_use(&client).await != PeerCarrier::Http3 {
             assert_eq!(exchange(&client, wire.address, "/echo", b"x").await?, b"x");
@@ -2255,48 +2351,307 @@ async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> Te
 
     // It goes away again. A call on it fails, once, and the next one is
     // carried by what is left.
-    datagrams.cut.store(true, Ordering::Release);
+    datagrams.set_blocked(Direction::IngressToOwner, true);
+    datagrams.set_blocked(Direction::OwnerToIngress, true);
     let ended = timeout(PATIENCE, second.recv_chunk()).await?;
     assert!(ended.is_err(), "{ended:?}");
     let call = exchange(&client, wire.address, "/echo", b"next");
     assert_eq!(timeout(Duration::from_secs(2), call).await??, b"next");
     assert_eq!(in_use(&client).await, PeerCarrier::Http2);
     echoes(&mut first, b"still over HTTP/2").await?;
-    server.stop().await
+    client.shutdown().await?;
+    server.stop().await?;
+    let stats = datagrams.stop();
+    assert!(stats.ingress_to_owner.dropped_packets > 0);
+    assert!(stats.owner_to_ingress.dropped_packets > 0);
+    assert!(stats.ingress_to_owner.forwarded_packets > 0);
+    assert!(stats.owner_to_ingress.forwarded_packets > 0);
+    assert_eq!(stats.buffered_packets_after_cleanup, 0);
+    assert_eq!(stats.buffered_bytes_after_cleanup, 0);
+    assert_eq!(stats.active_workers_after_cleanup, 0);
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cut_after_dispatch_is_not_replayed_on_another_carrier() -> TestResult {
     let pki = Pki::new();
-    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let (a, b, c) = (
+        pki.relay("relay-a"),
+        pki.relay("relay-b"),
+        pki.relay("relay-c"),
+    );
     let limits = PeerTransportLimits {
+        stream_timeout: Duration::from_secs(2),
         liveness_timeout: Duration::from_millis(1_500),
         keep_alive_interval: Duration::from_millis(500),
         ..PeerTransportLimits::default()
     };
     let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+    let healthy = Server::start(&pki, &c, pins(&[&a]), limits.clone(), &TCP).await?;
     let wire = Wire::before(server.tcp).await?;
+    let datagrams = Datagrams::on(wire.address, server.udp).await?;
     let carriers = [PeerCarrier::Http3, PeerCarrier::Http2];
-    let (client, _) = client_of_list(&pki, &a, pins(&[&b]), limits, &carriers)?;
+    let approved = pins(&[&b, &c]);
+    let (client, identity) = client_of_list(&pki, &a, approved.clone(), limits.clone(), &carriers)?;
     let destination = PeerDestination::new(wire.address, SERVER_NAME);
 
-    // UDP gives no answer, so setup reaches HTTP/2. The handler records the
-    // side effect before holding its response across the cut.
-    let mut dispatched = client.open(destination, post("/count-held")).await?;
+    // Block request traffic only after the server has counted the mutation.
+    // Its response head still gets through the unblocked reverse direction.
+    let mut request_partition = timeout(
+        PATIENCE,
+        client.open(destination.clone(), post("/count-held")),
+    )
+    .await??;
     timeout(PATIENCE, server.held.notified()).await?;
-    assert_eq!(in_use(&client).await, PeerCarrier::Http2);
+    assert_eq!(in_use(&client).await, PeerCarrier::Http3);
     assert_eq!(server.counted.load(Ordering::SeqCst), 1);
 
-    wire.cut.store(true, Ordering::Release);
+    datagrams.set_blocked(Direction::IngressToOwner, true);
+    server.release.send_replace(true);
+    assert_eq!(
+        timeout(PATIENCE, request_partition.recv_response())
+            .await??
+            .status(),
+        StatusCode::OK,
+        "the reverse path must carry a response while requests are blocked"
+    );
+    datagrams.set_blocked(Direction::IngressToOwner, false);
+    request_partition.finish().await?;
+    while request_partition.recv_chunk().await?.is_some() {}
+    assert_eq!(server.counted.load(Ordering::SeqCst), 1);
+
+    server.release.send_replace(false);
+    // Count a second mutation, then lose only its reply. HTTP/2 remains an
+    // approved and reachable alternative, but this dispatched request must
+    // not move there or run twice.
+    let mut dispatched = timeout(PATIENCE, client.open(destination, post("/count-held"))).await??;
+    timeout(PATIENCE, server.held.notified()).await?;
+    assert_eq!(server.counted.load(Ordering::SeqCst), 2);
+    datagrams.set_blocked(Direction::OwnerToIngress, true);
+    server.release.send_replace(true);
     let outcome = timeout(PATIENCE, dispatched.recv_response()).await?;
     assert!(
-        outcome.is_err(),
-        "a cut response looked complete: {outcome:?}"
+        matches!(
+            &outcome,
+            Err(PeerTransportError::H3(_)
+                | PeerTransportError::Quic(_)
+                | PeerTransportError::Timeout
+                | PeerTransportError::Silent)
+        ),
+        "a post-dispatch loss must remain an unknown outcome: {outcome:?}"
     );
-    assert_eq!(server.counted.load(Ordering::SeqCst), 1);
+    assert_eq!(server.counted.load(Ordering::SeqCst), 2);
 
+    let healthy_client = client.clone().with_carriers(
+        &[PeerCarrier::Http3],
+        identity.tcp_client_config(pki.ca.pem().as_bytes())?,
+    )?;
+    assert_eq!(
+        timeout(
+            PATIENCE,
+            exchange(&healthy_client, healthy.udp, "/echo", b"healthy peer")
+        )
+        .await??,
+        b"healthy peer"
+    );
+
+    datagrams.set_blocked(Direction::OwnerToIngress, false);
+    let recovered_at = Instant::now();
+    assert_eq!(
+        timeout(
+            PATIENCE,
+            exchange(&client, wire.address, "/echo", b"recovered")
+        )
+        .await??,
+        b"recovered"
+    );
+    let recovery_time = recovered_at.elapsed();
+    let active_connections = server.stats.snapshot().connections.len();
+    assert!(
+        active_connections > 0,
+        "healed peer has no active connection"
+    );
+    assert_eq!(server.counted.load(Ordering::SeqCst), 2);
+
+    // A retired relay identity is refused after the client drops its old pin.
+    let replacement = pki.relay("relay-b");
+    let replacement_addresses = [server.udp, server.tcp];
+    server.stop().await?;
+    approved.replace([replacement.pin, c.pin])?;
+    let replacement_server = Server::start_on(
+        replacement_addresses,
+        &pki,
+        &replacement,
+        pins(&[&a]),
+        limits.clone(),
+        &TCP,
+    )
+    .await?;
+    let (recovered_client, _) = client_of_list(&pki, &a, approved.clone(), limits, &carriers)?;
+    let replacement_recovery = Instant::now();
+    assert_eq!(
+        timeout(
+            PATIENCE,
+            exchange(&recovered_client, wire.address, "/echo", b"new identity")
+        )
+        .await??,
+        b"new identity"
+    );
+    println!(
+        "MESH_IDENTITY_RECOVERY recovery_ms={:.2} active_connections={}",
+        replacement_recovery.elapsed().as_secs_f64() * 1e3,
+        replacement_server.stats.snapshot().connections.len(),
+    );
+
+    let retired_server =
+        Server::start(&pki, &b, pins(&[&a]), PeerTransportLimits::default(), &TCP).await?;
+    let (retired_client, _) = client_of_list(
+        &pki,
+        &a,
+        approved.clone(),
+        PeerTransportLimits::default(),
+        &[PeerCarrier::Http2],
+    )?;
+    let retired = timeout(
+        PATIENCE,
+        exchange(&retired_client, retired_server.tcp, "/count", b"retired"),
+    )
+    .await?;
+    assert!(
+        matches!(&retired, Err(PeerTransportError::Authentication(_))),
+        "retired identity was accepted: {retired:?}"
+    );
+    assert_eq!(retired_server.counted.load(Ordering::SeqCst), 0);
+
+    healthy_client.shutdown().await?;
+    client.shutdown().await?;
+    recovered_client.shutdown().await?;
+    retired_client.shutdown().await?;
+    retired_server.stop().await?;
+    replacement_server.stop().await?;
+    healthy.stop().await?;
+
+    let stats = datagrams.stop();
+    println!(
+        "MESH_ASYMMETRIC_RECOVERY recovery_ms={:.2} active_connections={} ingress_to_owner_forwarded={} ingress_to_owner_dropped={} owner_to_ingress_forwarded={} owner_to_ingress_dropped={} buffered_after_cleanup={} active_workers_after_cleanup={}",
+        recovery_time.as_secs_f64() * 1e3,
+        active_connections,
+        stats.ingress_to_owner.forwarded_packets,
+        stats.ingress_to_owner.dropped_packets,
+        stats.owner_to_ingress.forwarded_packets,
+        stats.owner_to_ingress.dropped_packets,
+        stats.buffered_packets_after_cleanup,
+        stats.active_workers_after_cleanup,
+    );
+    assert!(stats.ingress_to_owner.dropped_packets > 0);
+    assert!(stats.owner_to_ingress.dropped_packets > 0);
+    assert!(stats.ingress_to_owner.forwarded_packets > 0);
+    assert!(stats.owner_to_ingress.forwarded_packets > 0);
+    assert_eq!(stats.buffered_packets_after_cleanup, 0);
+    assert_eq!(stats.buffered_bytes_after_cleanup, 0);
+    assert_eq!(stats.active_workers_after_cleanup, 0);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asymmetric_tcp_directions_hold_independently_and_heal() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+    let wire = Wire::before(server.tcp).await?;
+    let (client, _) = client(&pki, &a, pins(&[&b]), limits, PeerCarrier::Http2)?;
+    let destination = PeerDestination::new(wire.address, SERVER_NAME);
+
+    // A request already admitted by B completes over B-to-A while new A-to-B
+    // bytes are held in the TCP fixture.
+    let mut in_flight = timeout(
+        PATIENCE,
+        client.open(destination.clone(), post("/count-held")),
+    )
+    .await??;
+    timeout(PATIENCE, server.held.notified()).await?;
+    assert_eq!(server.counted.load(Ordering::SeqCst), 1);
+    wire.requests_cut.store(true, Ordering::Release);
     server.release.send_replace(true);
-    server.stop().await
+    assert_eq!(
+        timeout(PATIENCE, in_flight.recv_response())
+            .await??
+            .status(),
+        StatusCode::OK
+    );
+    in_flight.finish().await?;
+    while in_flight.recv_chunk().await?.is_some() {}
+
+    // A new request cannot reach the handler while A-to-B is held. Healing
+    // that direction forwards the buffered stream exactly once.
+    server.release.send_replace(false);
+    let mut held_request =
+        timeout(PATIENCE, client.open(destination.clone(), post("/count"))).await??;
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(server.counted.load(Ordering::SeqCst), 1);
+    assert!(wire.stats().request_buffered_bytes > 0);
+    wire.requests_cut.store(false, Ordering::Release);
+    assert_eq!(
+        timeout(PATIENCE, held_request.recv_response())
+            .await??
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(server.counted.load(Ordering::SeqCst), 2);
+
+    // Reverse the partition after another counted mutation. B-to-A bytes stay
+    // buffered until healing, then the original response completes.
+    server.release.send_replace(false);
+    let mut held_reply = timeout(PATIENCE, client.open(destination, post("/count-held"))).await??;
+    timeout(PATIENCE, server.held.notified()).await?;
+    assert_eq!(server.counted.load(Ordering::SeqCst), 3);
+    wire.replies_cut.store(true, Ordering::Release);
+    server.release.send_replace(true);
+    sleep(Duration::from_millis(100)).await;
+    let held_stats = wire.stats();
+    assert!(held_stats.reply_blocked_bytes > 0);
+    assert!(held_stats.reply_buffered_bytes > 0);
+    wire.replies_cut.store(false, Ordering::Release);
+    assert_eq!(
+        timeout(PATIENCE, held_reply.recv_response())
+            .await??
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(server.counted.load(Ordering::SeqCst), 3);
+
+    client.shutdown().await?;
+    server.stop().await?;
+    timeout(Duration::from_secs(1), async {
+        while wire.stats().active_workers != 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    let stats = wire.stats();
+    println!(
+        "MESH_ASYMMETRIC_TCP request_forwarded_bytes={} request_blocked_bytes={} request_dropped_bytes={} reply_forwarded_bytes={} reply_blocked_bytes={} reply_dropped_bytes={} buffered_after_cleanup={} active_workers_after_cleanup={}",
+        stats.request_forwarded_bytes,
+        stats.request_blocked_bytes,
+        stats.request_dropped_bytes,
+        stats.reply_forwarded_bytes,
+        stats.reply_blocked_bytes,
+        stats.reply_dropped_bytes,
+        stats.request_buffered_bytes + stats.reply_buffered_bytes,
+        stats.active_workers,
+    );
+    assert!(stats.request_forwarded_bytes > 0);
+    assert!(stats.request_blocked_bytes > 0);
+    assert!(stats.reply_forwarded_bytes > 0);
+    assert!(stats.reply_blocked_bytes > 0);
+    assert_eq!(stats.request_dropped_bytes, 0);
+    assert_eq!(stats.reply_dropped_bytes, 0);
+    assert_eq!(stats.request_buffered_bytes, 0);
+    assert_eq!(stats.reply_buffered_bytes, 0);
+    assert_eq!(stats.active_workers, 0);
+    Ok(())
 }
 
 /// A preferred replacement retires retained handles while admitted streams drain.

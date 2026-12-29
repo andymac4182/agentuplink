@@ -1,6 +1,7 @@
-//! A test-only loopback path between two known UDP endpoints.
+//! A test-only loopback path between one client endpoint and one owner.
 //! A dedicated worker keeps sub-ms delays independent of the application
-//! runtime. Only datagrams from the two endpoints count toward a profile.
+//! runtime. Only datagrams from the owner and current ingress count toward a
+//! profile.
 #![forbid(unsafe_code)]
 
 use std::{
@@ -9,7 +10,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -17,6 +18,73 @@ use std::{
 
 /// What the system may hold of the packets that come together.
 const BUFFER: usize = 2 * 1024 * 1024;
+
+/// The direction in which a datagram travels through the fixture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Direction {
+    /// From the client-side ingress socket to the owner.
+    IngressToOwner,
+    /// From the owner back to the client-side ingress socket.
+    OwnerToIngress,
+}
+
+impl Direction {
+    const fn bit(self) -> u8 {
+        match self {
+            Self::IngressToOwner => 1,
+            Self::OwnerToIngress => 2,
+        }
+    }
+}
+
+/// Traffic observed in one direction while the fixture was running.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DirectionStats {
+    /// Datagrams sent to the destination socket.
+    pub forwarded_packets: u64,
+    /// Datagrams intentionally discarded by a profile, a directional block,
+    /// or fixture shutdown.
+    pub dropped_packets: u64,
+    /// Bytes sent to the destination socket.
+    pub forwarded_bytes: u64,
+    /// Bytes intentionally discarded.
+    pub dropped_bytes: u64,
+}
+
+/// Final counters and cleanup evidence from a stopped fixture.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RunStats {
+    /// Client-to-owner traffic.
+    pub ingress_to_owner: DirectionStats,
+    /// Owner-to-client traffic.
+    pub owner_to_ingress: DirectionStats,
+    /// Packets discarded by the selected loss profile, excluding dynamic
+    /// directional blocks and queue cleanup.
+    pub profile_drops: DirectionStats,
+    /// Adjacent packet pairs transmitted in reverse order.
+    pub reordered_pairs: u64,
+    /// Total time spent waiting in the fixture's delay queue.
+    pub queued_for: Duration,
+    /// Work still buffered when stop was requested.
+    pub buffered_packets_at_stop: usize,
+    /// Bytes still buffered when stop was requested.
+    pub buffered_bytes_at_stop: usize,
+    /// Buffered packets after the worker joined and cleared its queue.
+    pub buffered_packets_after_cleanup: usize,
+    /// Buffered bytes after the worker joined and cleared its queue.
+    pub buffered_bytes_after_cleanup: usize,
+    /// Fixture workers still running after `stop` joined them.
+    pub active_workers_after_cleanup: usize,
+}
+
+impl RunStats {
+    fn direction_mut(&mut self, direction: Direction) -> &mut DirectionStats {
+        match direction {
+            Direction::IngressToOwner => &mut self.ingress_to_owner,
+            Direction::OwnerToIngress => &mut self.owner_to_ingress,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Profile {
@@ -47,17 +115,10 @@ impl Profile {
     }
 }
 
-#[derive(Default)]
-struct Stats {
-    sent: u64,
-    dropped: u64,
-    reordered_pairs: u64,
-    wait: Duration,
-}
-
 struct Packet {
     arrival: Instant,
     target: SocketAddr,
+    direction: Direction,
     data: Vec<u8>,
     completes_swap: bool,
 }
@@ -66,38 +127,70 @@ pub struct PeerDelay {
     pub address: SocketAddr,
     profile: Profile,
     stopped: Arc<AtomicBool>,
-    worker: Option<JoinHandle<Stats>>,
+    blocked: Arc<AtomicU8>,
+    worker: Option<JoinHandle<RunStats>>,
 }
 
 impl PeerDelay {
-    fn join(&mut self) -> thread::Result<Stats> {
+    fn join(&mut self) -> thread::Result<RunStats> {
         self.stopped.store(true, Ordering::Release);
-        self.worker.take().unwrap().join()
+        self.worker.take().unwrap().join().map(|mut stats| {
+            stats.active_workers_after_cleanup = 0;
+            stats
+        })
     }
 
-    /// Join the worker and verify the chosen impairment affected real traffic.
-    pub fn stop(mut self) {
-        let Stats {
-            sent,
-            dropped,
-            reordered_pairs,
-            wait,
-        } = self.join().expect("peer delay worker failed");
-        assert!(sent > 0, "no datagrams crossed the delay fixture");
+    /// Start or clear a one-way blackhole without changing the reverse path.
+    pub fn set_blocked(&self, direction: Direction, blocked: bool) {
+        let bit = direction.bit();
+        if blocked {
+            self.blocked.fetch_or(bit, Ordering::AcqRel);
+        } else {
+            self.blocked.fetch_and(!bit, Ordering::AcqRel);
+        }
+    }
+
+    /// Join the worker and return per-direction traffic and cleanup evidence.
+    pub fn stop(mut self) -> RunStats {
+        let stats = self.join().expect("peer delay worker failed");
+        let forwarded =
+            stats.ingress_to_owner.forwarded_packets + stats.owner_to_ingress.forwarded_packets;
+        assert!(forwarded > 0, "no datagrams crossed the delay fixture");
         println!(
-            "MESH_DELAY target_rtt_ms={} packets={sent} mean_queue_us={:.1} profile={:?} dropped={dropped} reordered_pairs={reordered_pairs}",
+            "MESH_DELAY target_rtt_ms={} ingress_to_owner_forwarded={} ingress_to_owner_dropped={} owner_to_ingress_forwarded={} owner_to_ingress_dropped={} mean_queue_us={:.1} profile={:?} reordered_pairs={} buffered_at_stop={} buffered_bytes_at_stop={} buffered_after_cleanup={} buffered_bytes_after_cleanup={} active_workers_after_cleanup={}",
             self.profile.rtt_ms(),
-            wait.as_secs_f64() * 1e6 / sent as f64,
-            self.profile
+            stats.ingress_to_owner.forwarded_packets,
+            stats.ingress_to_owner.dropped_packets,
+            stats.owner_to_ingress.forwarded_packets,
+            stats.owner_to_ingress.dropped_packets,
+            stats.queued_for.as_secs_f64() * 1e6 / forwarded.max(1) as f64,
+            self.profile,
+            stats.reordered_pairs,
+            stats.buffered_packets_at_stop,
+            stats.buffered_bytes_at_stop,
+            stats.buffered_packets_after_cleanup,
+            stats.buffered_bytes_after_cleanup,
+            stats.active_workers_after_cleanup,
         );
         match self.profile {
             Profile::PeriodicLoss | Profile::SizeLimit => {
-                assert!(dropped > 0, "loss profile dropped no packets")
+                assert!(
+                    stats.profile_drops.ingress_to_owner.dropped_packets
+                        + stats.profile_drops.owner_to_ingress.dropped_packets
+                        > 0,
+                    "loss profile dropped no packets"
+                )
             }
-            Profile::BurstLoss => assert_eq!(dropped, 3),
-            Profile::Reorder => assert!(reordered_pairs > 0, "no reordered pair was sent"),
-            Profile::Delay(_) => assert_eq!(dropped, 0),
+            Profile::BurstLoss => {
+                assert_eq!(stats.profile_drops.owner_to_ingress.dropped_packets, 3)
+            }
+            Profile::Reorder => assert!(stats.reordered_pairs > 0, "no reordered pair was sent"),
+            Profile::Delay(_) => {}
         }
+        assert_eq!(stats.buffered_packets_after_cleanup, 0);
+        assert_eq!(stats.buffered_bytes_after_cleanup, 0);
+        assert_eq!(stats.active_workers_after_cleanup, 0);
+        stats
     }
 }
 
@@ -119,15 +212,40 @@ pub fn start(ingress: SocketAddr, owner: SocketAddr, rtt_ms: u64) -> PeerDelay {
 pub fn start_profile(ingress: SocketAddr, owner: SocketAddr, profile: Profile) -> PeerDelay {
     assert!(ingress.ip().is_loopback() && ingress.ip() == owner.ip() && ingress != owner);
     let socket = UdpSocket::bind(SocketAddr::new(owner.ip(), 0)).unwrap();
+    start_on(ingress, owner, socket, profile)
+}
+
+/// Use a caller-bound loopback UDP socket as the fixture's address.
+///
+/// This lets a test pair the UDP forwarder with a TCP listener on the same
+/// local port, as a real relay commonly does. A zero ingress port accepts
+/// loopback source ports and routes owner replies to the last ingress seen;
+/// this mode is for one-client fixtures. Otherwise only the named ingress
+/// endpoint is routed.
+pub fn start_on(
+    ingress: SocketAddr,
+    owner: SocketAddr,
+    socket: UdpSocket,
+    profile: Profile,
+) -> PeerDelay {
+    assert!(ingress.ip().is_loopback() && ingress.ip() == owner.ip());
+    let address = socket.local_addr().expect("bound peer delay socket");
+    assert_eq!(
+        address.ip(),
+        owner.ip(),
+        "fixture socket must share loopback IP"
+    );
+    assert_ne!(address, owner, "fixture and owner sockets must differ");
     // A burst that finds no room here is lost, and no profile asked for that.
     // Windows gives a socket 64 KiB.
     let options = socket2::SockRef::from(&socket);
     options.set_recv_buffer_size(BUFFER).unwrap();
     options.set_send_buffer_size(BUFFER).unwrap();
     socket.set_nonblocking(true).unwrap();
-    let address = socket.local_addr().unwrap();
     let stopped = Arc::new(AtomicBool::new(false));
     let stop = stopped.clone();
+    let blocked = Arc::new(AtomicU8::new(0));
+    let worker_blocked = blocked.clone();
     let worker = thread::spawn(move || {
         let one_way = Duration::from_millis(profile.rtt_ms()) / 2;
         let mut buffer = vec![0; 65536];
@@ -138,19 +256,32 @@ pub fn start_profile(ingress: SocketAddr, owner: SocketAddr, profile: Profile) -
         let mut queued = VecDeque::<Packet>::new();
         let mut queued_bytes = 0usize;
         let mut recycled = Vec::<Vec<u8>>::new();
-        let mut stats = Stats::default();
+        let mut stats = RunStats::default();
         let mut total = 0u64;
         let mut from_owner = 0u64;
+        let mut last_ingress = (ingress.port() != 0).then_some(ingress);
         while !stop.load(Ordering::Acquire) {
             if let Some(packet) = queued.pop_front_if(|p| p.arrival.elapsed() >= one_way) {
-                stats.wait += packet.arrival.elapsed();
-                socket.send_to(&packet.data, packet.target).unwrap();
+                stats.queued_for += packet.arrival.elapsed();
                 queued_bytes -= packet.data.len();
+                let forwarded =
+                    worker_blocked.load(Ordering::Acquire) & packet.direction.bit() == 0;
+                if !forwarded {
+                    let direction_stats = stats.direction_mut(packet.direction);
+                    direction_stats.dropped_packets += 1;
+                    direction_stats.dropped_bytes += packet.data.len() as u64;
+                } else {
+                    socket.send_to(&packet.data, packet.target).unwrap();
+                    let direction_stats = stats.direction_mut(packet.direction);
+                    direction_stats.forwarded_packets += 1;
+                    direction_stats.forwarded_bytes += packet.data.len() as u64;
+                }
                 if packet.data.capacity() <= 2048 {
                     recycled.push(packet.data);
                 }
-                stats.sent += 1;
-                stats.reordered_pairs += u64::from(packet.completes_swap);
+                if forwarded {
+                    stats.reordered_pairs += u64::from(packet.completes_swap);
+                }
                 continue;
             }
             let (len, from) = match socket.recv_from(&mut buffer) {
@@ -161,26 +292,39 @@ pub fn start_profile(ingress: SocketAddr, owner: SocketAddr, profile: Profile) -
                 }
                 Err(error) => panic!("loopback receive failed: {error}"),
             };
-            let target = if from == ingress {
-                owner
-            } else if from == owner {
+            let (direction, target) = if from == owner {
                 from_owner += 1;
-                ingress
+                (Direction::OwnerToIngress, last_ingress.unwrap_or(ingress))
+            } else if from.ip() == ingress.ip() && (ingress.port() == 0 || from == ingress) {
+                last_ingress = Some(from);
+                (Direction::IngressToOwner, owner)
             } else {
                 continue;
             };
             total += 1;
-            let drop_packet = match profile {
+            let blocked_now = worker_blocked.load(Ordering::Acquire) & direction.bit() != 0;
+            let profile_drop = match profile {
                 Profile::PeriodicLoss => total.is_multiple_of(200),
-                Profile::BurstLoss => from == owner && (512..=514).contains(&from_owner),
+                Profile::BurstLoss => {
+                    direction == Direction::OwnerToIngress && (512..=514).contains(&from_owner)
+                }
                 Profile::SizeLimit => len > 1200,
                 _ => false,
             };
-            if drop_packet {
-                stats.dropped += 1;
+            if blocked_now || profile_drop {
+                let direction_stats = stats.direction_mut(direction);
+                direction_stats.dropped_packets += 1;
+                direction_stats.dropped_bytes += len as u64;
+                if profile_drop {
+                    let profile_stats = stats.profile_drops.direction_mut(direction);
+                    profile_stats.dropped_packets += 1;
+                    profile_stats.dropped_bytes += len as u64;
+                }
             } else if one_way.is_zero() {
                 socket.send_to(&buffer[..len], target).unwrap();
-                stats.sent += 1;
+                let direction_stats = stats.direction_mut(direction);
+                direction_stats.forwarded_packets += 1;
+                direction_stats.forwarded_bytes += len as u64;
             } else {
                 let n = queued.len();
                 assert!(
@@ -194,6 +338,7 @@ pub fn start_profile(ingress: SocketAddr, owner: SocketAddr, profile: Profile) -
                 queued.push_back(Packet {
                     arrival: Instant::now(),
                     target,
+                    direction,
                     data,
                     completes_swap: false,
                 });
@@ -208,12 +353,23 @@ pub fn start_profile(ingress: SocketAddr, owner: SocketAddr, profile: Profile) -
                 }
             }
         }
+        stats.buffered_packets_at_stop = queued.len();
+        stats.buffered_bytes_at_stop = queued_bytes;
+        for packet in queued.drain(..) {
+            let direction_stats = stats.direction_mut(packet.direction);
+            direction_stats.dropped_packets += 1;
+            direction_stats.dropped_bytes += packet.data.len() as u64;
+        }
+        queued_bytes = 0;
+        stats.buffered_packets_after_cleanup = queued.len();
+        stats.buffered_bytes_after_cleanup = queued_bytes;
         stats
     });
     PeerDelay {
         address,
         profile,
         stopped,
+        blocked,
         worker: Some(worker),
     }
 }
