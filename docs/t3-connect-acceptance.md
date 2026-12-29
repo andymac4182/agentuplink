@@ -86,6 +86,21 @@ host-request listing all returned 401. This records current availability
 and authorization behavior. Authenticated settings and workflow parity
 still need separate verification.
 
+### Deployed host settings check
+
+On 29 December, a temporary tenant on the AWS demo (`8a1dcbc8`) linked a
+clean T3 Code fork snapshot at `9c005d9c4c` using the release's macOS
+connector. An authorized client read and wrote settings through the host's
+WebSocket RPC. Approval started off, previews started on, and the
+environment name was empty. The host trimmed a valid name and rejected a
+65-character name while preserving the saved values.
+
+After a restart the synthetic host kept the same environment ID, the changed
+name, and the disabled preview setting. The client then enabled and read
+back the device approval setting and restored the three original values.
+Device approval enforcement, preview forwarding, and the remaining settings
+and clients in the parity matrix still need their own checks.
+
 ## Self-service passkey signup
 
 T3C-75 is open. On the public trial, a first-time tester can create an account
