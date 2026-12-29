@@ -1,7 +1,7 @@
 //! Consumer and device-host plumbing for the M3-03 gate.
 //!
 //! * [`Sidecar`]: a local Unix-socket front for the official rmcp Streamable
-//!   HTTP client.  rmcp 3.4.0 ships a Unix-socket HTTP client (for sidecar
+//!   HTTP client.  rmcp 3.17.1 ships a Unix-socket HTTP client (for sidecar
 //!   proxies) but no TLS client without reqwest, which the workspace does not
 //!   pin.  The sidecar only adds TLS: it copies each accepted connection's
 //!   bytes, unchanged and in both directions, to one fresh TLS connection to
@@ -11,8 +11,8 @@
 //! * [`CountingHttpClient`]: rmcp's [`UnixSocketHttpClient`] decorated with
 //!   a payload-free [`WireLedger`].  Every call is delegated unchanged; the
 //!   ledger only counts POSTs by JSON-RPC method, responses by call, legacy
-//!   session headers, standalone streams and where log notifications
-//!   arrived.  The one departure from rmcp's own behaviour: a POST response
+//!   session headers, standalone streams, notification placement, and
+//!   server request and response IDs. The one departure from rmcp's own behaviour: a POST response
 //!   stream that has already carried its final response is read to its end
 //!   after rmcp releases it, rather than closed 50 ms after that response
 //!   (M3-23, [`DrainAfterResponse`]).
@@ -32,7 +32,9 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use http::{HeaderName, HeaderValue};
-use rmcp::model::{ClientJsonRpcMessage, ProgressNotificationParam, ProtocolVersion};
+use rmcp::model::{
+    ClientCapabilities, ClientJsonRpcMessage, ProgressNotificationParam, ProtocolVersion,
+};
 use rmcp::service::NotificationContext;
 use rmcp::transport::UnixSocketHttpClient;
 use rmcp::transport::streamable_http_client::{
@@ -385,6 +387,13 @@ pub struct WireCounts {
     pub logs_on_request_streams: u64,
     /// `notifications/message` events on standalone GET streams.
     pub logs_on_standalone_streams: u64,
+    /// `sampling/createMessage` requests from the server, by transport stream.
+    pub server_requests_on_request_streams: u64,
+    pub server_requests_on_standalone_streams: u64,
+    /// JSON-RPC IDs of server-initiated sampling requests seen on the wire.
+    pub server_request_ids: Vec<String>,
+    /// JSON-RPC IDs in client responses to server-initiated requests.
+    pub client_response_ids: Vec<String>,
     /// Legacy session DELETEs.
     pub deletes: u64,
     /// Progress notification values in wire arrival order, across every
@@ -457,6 +466,10 @@ enum WireEvent {
     Progress { value: u64, message: Option<String> },
     /// A `notifications/message` log without an ID.
     Log { seq: Option<u64>, standalone: bool },
+    /// A sampling request from the server, with its transport placement.
+    ServerRequest { id: String, standalone: bool },
+    /// A client response to a server-initiated request.
+    ClientResponse { id: String },
     /// A JSON-RPC result or error, by the call it answers.
     Answer { key: String, error: bool },
     /// A POST stream read on after its final response, by that call.
@@ -605,6 +618,17 @@ impl WireLedger {
                         counts.logs_on_request_streams += 1;
                     }
                 }
+                WireEvent::ServerRequest { id, standalone } => {
+                    counts.server_request_ids.push(id.clone());
+                    if *standalone {
+                        counts.server_requests_on_standalone_streams += 1;
+                    } else {
+                        counts.server_requests_on_request_streams += 1;
+                    }
+                }
+                WireEvent::ClientResponse { id } => {
+                    counts.client_response_ids.push(id.clone());
+                }
                 WireEvent::Answer { key, error } => {
                     let by_call = if *error {
                         &mut counts.errors
@@ -631,6 +655,11 @@ impl WireLedger {
             return;
         };
         let key = call_key(&value).unwrap_or_else(|| "response".to_owned());
+        if value.get("method").is_none()
+            && let Some(id) = value.get("id")
+        {
+            self.record(WireEvent::ClientResponse { id: id.to_string() });
+        }
         // The request is registered before it is counted and long before it
         // is sent, so its answer always finds it.
         if let Some(id) = value.get("id")
@@ -675,6 +704,14 @@ impl WireLedger {
             if value.get("id").is_none() && method == "notifications/message" {
                 self.record(WireEvent::Log {
                     seq: value["params"]["data"]["seq"].as_u64(),
+                    standalone,
+                });
+            }
+            if method == "sampling/createMessage"
+                && let Some(id) = value.get("id")
+            {
+                self.record(WireEvent::ServerRequest {
+                    id: id.to_string(),
                     standalone,
                 });
             }
@@ -737,7 +774,7 @@ pub(super) const POST_RESPONSE_DRAIN: Duration = Duration::from_secs(30);
 
 /// A POST response stream that is read to its end even after rmcp lets go.
 ///
-/// rmcp 3.4.0's client, once a POST's SSE stream has carried the final
+/// rmcp 3.17.1's client, once a POST's SSE stream has carried the final
 /// response, drains the rest for at most 50 ms and then drops it
 /// (`execute_sse_stream`, `close_on_response`).  The response body ends
 /// with the device's END and FIN, which cross the owner, the peer hop and
@@ -1070,6 +1107,7 @@ impl StreamableHttpClient for CountingHttpClient {
 struct HandlerState {
     progress: AppendLog<(f64, Option<String>)>,
     logs: AppendLog<serde_json::Value>,
+    server_request_ids: AppendLog<String>,
     changed: Notify,
 }
 
@@ -1102,6 +1140,10 @@ impl GateClient {
         self.state.logs.snapshot()
     }
 
+    pub fn server_request_ids(&self) -> Vec<String> {
+        self.state.server_request_ids.snapshot()
+    }
+
     /// Wait, bounded, until `ready` holds for the recorded notifications.
     pub async fn wait_for(&self, bound: Duration, ready: impl Fn(&Self) -> bool) -> bool {
         timeout(bound, async {
@@ -1126,7 +1168,35 @@ impl ClientHandler for GateClient {
         if let Some(protocol) = &self.protocol {
             info = info.with_protocol_version(protocol.clone());
         }
+        if self.protocol.as_ref() == Some(&ProtocolVersion::V_2025_11_25) {
+            #[allow(deprecated)]
+            {
+                let mut capabilities = ClientCapabilities::default();
+                capabilities.sampling = Some(Default::default());
+                info.capabilities = capabilities;
+            }
+        }
         info
+    }
+
+    #[allow(deprecated)]
+    async fn create_message(
+        &self,
+        params: rmcp::model::CreateMessageRequestParams,
+        context: rmcp::service::RequestContext<RoleClient>,
+    ) -> std::result::Result<rmcp::model::CreateMessageResult, rmcp::ErrorData> {
+        let request_id = serde_json::to_string(&context.id).unwrap_or_default();
+        let label = params
+            .system_prompt
+            .as_deref()
+            .and_then(|prompt| prompt.strip_prefix("synthetic:"))
+            .unwrap_or("missing");
+        self.state.server_request_ids.push(request_id);
+        self.state.changed.notify_waiters();
+        Ok(rmcp::model::CreateMessageResult::new(
+            rmcp::model::SamplingMessage::assistant_text(format!("answer:{label}")),
+            format!("synthetic-model:{label}"),
+        ))
     }
 
     async fn on_progress(

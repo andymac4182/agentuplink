@@ -21,6 +21,9 @@
 //! * `big` — returns a text block of `bytes` synthetic bytes;
 //! * `log` — sends `count` `notifications/message` log notifications whose
 //!   data is [`log_data`], then returns `logged-<count>`;
+//! * `server_request` — sends a synthetic `sampling/createMessage` request
+//!   and returns the client-selected model, or reports the 2026 profile's
+//!   required request refusal;
 //! * `stream` — sends `events` progress notifications whose messages are
 //!   [`stream_event_message`], pausing after each index listed in `gates`
 //!   until the test releases it, then returns [`stream_result`];
@@ -58,7 +61,9 @@ use rmcp::model::{
     ResourceContents, ResourceUpdatedNotificationParam, Role, ServerCapabilities, ServerConfig,
     SubscribeRequestParams, SubscriptionFilter, Tool, UnsubscribeRequestParams,
 };
-use rmcp::service::{RequestContext, SubscriptionContext};
+#[allow(deprecated)]
+use rmcp::model::{CreateMessageRequestParams, SamplingMessage};
+use rmcp::service::{RequestContext, ServiceError, SubscriptionContext};
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -872,6 +877,11 @@ fn tools() -> Vec<Tool> {
             })),
         ),
         Tool::new(
+            "server_request",
+            "Issue a profile-aware synthetic sampling request",
+            schema(serde_json::json!({"label": {"type": "string"}})),
+        ),
+        Tool::new(
             "stream",
             "Stream gated progress events",
             schema(serde_json::json!({
@@ -987,7 +997,7 @@ impl ServerHandler for FixtureServer {
         Ok(ListToolsResult::with_all_items(tools()))
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(deprecated, clippy::too_many_lines)]
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -1137,6 +1147,30 @@ impl ServerHandler for FixtureServer {
                     CallToolResult::success(vec![ContentBlock::text(format!("logged-{count}"))])
                         .into(),
                 )
+            }
+            "server_request" => {
+                let label = argument_label(&request).unwrap_or_else(|| "default".to_owned());
+                let params = CreateMessageRequestParams::new(
+                    vec![SamplingMessage::user_text(format!(
+                        "synthetic-request:{label}"
+                    ))],
+                    32,
+                )
+                .with_system_prompt(format!("synthetic:{label}"));
+                let response = context.peer.create_message(params).await;
+                let text = match response {
+                    Ok(result) => format!("accepted:{label}:{}", result.model),
+                    Err(ServiceError::McpError(error))
+                        if error.code == rmcp::model::ErrorCode::INVALID_REQUEST
+                            && error.message.starts_with(
+                                "server-to-client requests are not allowed on protocol 2026-07-28",
+                            ) =>
+                    {
+                        format!("rejected:{label}:2026-profile")
+                    }
+                    Err(_) => format!("unexpected:{label}"),
+                };
+                Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into())
             }
             "stream" => {
                 let label = argument_label(&request).unwrap_or_else(|| "default".to_owned());
