@@ -132,3 +132,23 @@ The control with the memory changes ranged from 3,813 to 28,386 echoes/s
 on this busy host. Its fastest run beat five of the six new runs. The
 paired results justify keeping the changes for this workload, but the
 size of any throughput gain needs confirmation on a dedicated host.
+
+### Follow-up verification
+
+The standalone H3 library suite passed 273 tests with the lockfile at
+`e03a7b3d`. Formatting and strict locked workspace Clippy passed at
+`1d2474d8`. The first workspace test run timed out in the full-connection
+carrier test. The same executable passed that test in isolation.
+
+After integrating the dependency refresh, `cargo test --workspace --locked
+--no-fail-fast` with three test threads at `219b42ef` passed 6,526 tests
+including the full-connection case, ignored 416 and failed one sealed app
+welcome check. The complete sealed library test executable passed all 78
+tests on a serial rerun with unchanged timeouts. These results cover
+local macOS tests. The full suite did not pass in one uninterrupted run.
+
+At `4b85e642` the peer liveness suite passed 16 with three ignored.
+The carrier suite passed 42 of 43 with two test threads. The HTTP/1 case
+of `a_request_given_up_while_it_waits_never_runs` saw one handler invocation
+instead of zero. The same binary passed all 43 serially. The cause of the
+intermittent cancellation failure remains open. No deadlines changed.
