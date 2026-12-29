@@ -349,6 +349,12 @@ async fn held_received_bytes_are_reclaimed_after_the_last_buffer_drops() -> Test
     let (_, second_stream) = pending.admit();
     let (mut second_server_send, mut second_server_recv) = second_stream.split();
     second_send.finish_until(second_deadline).await?;
+    assert!(
+        second_server_recv
+            .recv_chunk_until(second_deadline)
+            .await?
+            .is_none()
+    );
     second_server_send
         .send_response_until(Response::new(()), second_deadline)
         .await?;
@@ -367,14 +373,7 @@ async fn held_received_bytes_are_reclaimed_after_the_last_buffer_drops() -> Test
         second_recv.recv_owned_chunk_until(second_deadline).await,
         Err(Error::Body(_))
     ));
-    second_send.cancel();
     second_recv.cancel();
-    assert!(
-        second_server_recv
-            .recv_chunk_until(second_deadline)
-            .await?
-            .is_none()
-    );
 
     drop(held);
     let third_deadline = Instant::now() + CASE_TIMEOUT;
