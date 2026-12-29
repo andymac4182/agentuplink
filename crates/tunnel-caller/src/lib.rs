@@ -45,8 +45,10 @@ use tunnel_http_forward::{MAX_HEADER_VALUE_LEN, MAX_PATH_LEN, MAX_QUERY_LEN, val
 use uuid::Uuid;
 
 mod http2;
+mod service_route;
 
 pub use http2::{HTTP2_MAX_IN_FLIGHT, HTTP2_MAX_IN_FLIGHT_CEILING, Http2CallError, Http2Caller};
+pub use service_route::ServiceRoute;
 
 /// The largest request body accepted by the caller configuration.
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
@@ -310,30 +312,6 @@ pub enum Target {
     Group(Uuid),
 }
 
-/// The fixed service URL families exposed by the relay.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum ServiceRoute {
-    /// MCP over `http-forward`.
-    Mcp,
-    /// ACP over `http-forward`.
-    Acp,
-    /// The filesystem descriptor/upgrade route.
-    Files,
-    /// Computer-use over `http-forward`.
-    Computer,
-}
-
-impl ServiceRoute {
-    fn suffix(self) -> &'static str {
-        match self {
-            Self::Mcp => "http/mcp",
-            Self::Acp => "http/acp",
-            Self::Files => "fs",
-            Self::Computer => "http/computer",
-        }
-    }
-}
-
 /// A bounded request to a granted service.
 pub struct CallRequest {
     method: Method,
@@ -541,10 +519,7 @@ impl Caller {
         if device_id.is_nil() || service_id.is_nil() {
             return Err(CallerError::InvalidRequest);
         }
-        let path = format!(
-            "/v1/devices/{device_id}/services/{service_id}/{}",
-            route.suffix()
-        );
+        let path = service_route::service_path(device_id, service_id, route);
         self.origin.url(&path)
     }
 

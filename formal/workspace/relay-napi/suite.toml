@@ -1,0 +1,11 @@
+theorems = [
+    "RelayNapi.node_http2_is_preserved",
+    "RelayNapi.node_http10_is_preserved",
+    "RelayNapi.node_http11_is_defaulted",
+    "RelayNapi.absent_or_other_version_uses_http11",
+]
+
+[harnesses]
+node_version_categories_select_expected_protocol_version = 5
+known_node_http_version_spellings_are_classified = 3
+absent_and_representative_other_versions_default_to_http11 = 4

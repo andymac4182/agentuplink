@@ -27,6 +27,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+mod event_queue;
+use event_queue::{BACKLOG_EVENTS, JS_QUEUE_EVENTS, OverflowAction, backlog_action};
+
 use napi::{
     Status,
     bindgen_prelude::{Error, Result, spawn},
@@ -134,16 +137,6 @@ pub struct Client {
     events_dropped: Arc<AtomicU64>,
 }
 
-/// Events the supervisor has reported that the delivery task has not taken
-/// yet.  That task never waits on JavaScript, so this fills only if it is
-/// starved of a thread.
-const INBOX_EVENTS: usize = 32;
-/// Events the delivery task holds while JavaScript's queue is full.
-const BACKLOG_EVENTS: usize = 64;
-/// Events queued to the JavaScript thread: the threadsafe function's own
-/// queue, which Node bounds.
-const JS_QUEUE_EVENTS: usize = 32;
-
 /// The most supervisor events held in native memory for a JavaScript thread
 /// that is not taking them.  Past it, events are dropped and counted
 /// (`events_dropped` in the status snapshot): `status` events first, then
@@ -151,7 +144,7 @@ const JS_QUEUE_EVENTS: usize = 32;
 /// ones delivered when the thread is free again.  The final `stopped` event
 /// is not among them: it has a slot of its own and is never dropped.
 #[napi]
-pub const EVENT_QUEUE_CAPACITY: u32 = (INBOX_EVENTS + BACKLOG_EVENTS + JS_QUEUE_EVENTS) as u32;
+pub const EVENT_QUEUE_CAPACITY: u32 = event_queue::EVENT_QUEUE_CAPACITY;
 
 /// The version this library was built as: the Cargo package version.  The
 /// package's `index.js` refuses a library whose version is not its own
@@ -188,16 +181,24 @@ struct Queued {
 /// failing that, drop the oldest event.  The newest state transition is
 /// therefore never the one dropped.
 fn hold(backlog: &mut VecDeque<Queued>, event: Queued, dropped: &AtomicU64) {
-    if backlog.len() >= BACKLOG_EVENTS {
-        dropped.fetch_add(1, Ordering::Relaxed);
-        match backlog.iter().position(|held| held.rate) {
-            Some(oldest_status) => {
-                backlog.remove(oldest_status);
-            }
-            None if event.rate => return,
-            None => {
-                backlog.pop_front();
-            }
+    let oldest_status = if backlog.len() >= BACKLOG_EVENTS {
+        backlog.iter().position(|held| held.rate)
+    } else {
+        None
+    };
+    match backlog_action(backlog.len(), BACKLOG_EVENTS, oldest_status, event.rate) {
+        OverflowAction::Enqueue => {}
+        OverflowAction::ReplaceStatus(oldest_status) => {
+            dropped.fetch_add(1, Ordering::Relaxed);
+            backlog.remove(oldest_status);
+        }
+        OverflowAction::DropIncoming => {
+            dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        OverflowAction::ReplaceOldest => {
+            dropped.fetch_add(1, Ordering::Relaxed);
+            backlog.pop_front();
         }
     }
     backlog.push_back(event);
