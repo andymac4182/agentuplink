@@ -62,7 +62,7 @@ theorem next_wait_does_not_shrink (current initial : Nat) (current_large : initi
   unfold nextWait cap
   have current_bound : initial ≤ current * 2 := by omega
   have cap_bound : initial ≤ initial * 20 := by omega
-  exact le_min current_bound cap_bound
+  omega
 
 theorem long_recovery_resets (current initial activeFor : Nat)
     (long_enough : cap initial < activeFor) :
