@@ -2082,12 +2082,7 @@ where
             // A later cancellation can only recover guards still in
             // the registry. Preserve each supervisor result at retirement.
             if let Some(counters) = supervisor {
-                let counter = if settled {
-                    &counters.stranded_released
-                } else {
-                    &counters.stranded_abandoned
-                };
-                counter.fetch_add(1, Ordering::AcqRel);
+                counters.record_stranded(settled);
             }
             handoffs.retire_after_end(id);
             if settled {
@@ -2199,10 +2194,13 @@ struct OwnerCleanupCounters {
 }
 
 impl OwnerCleanupCounters {
-    fn record_stranded(&self, released: usize, abandoned: usize) {
-        self.stranded_released.fetch_add(released, Ordering::AcqRel);
-        self.stranded_abandoned
-            .fetch_add(abandoned, Ordering::AcqRel);
+    fn record_stranded(&self, settled: bool) {
+        let outcome = if settled {
+            &self.stranded_released
+        } else {
+            &self.stranded_abandoned
+        };
+        outcome.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -2691,6 +2689,29 @@ async fn settled_before_deadline(
         && tokio::time::Instant::now() < deadline
 }
 
+/// Terminal fallback has no further supervisor. Account for all known
+/// items even if the runtime never polls the task or stops it mid-wave.
+/// Dropping this guard never waits for the catalog or starts more work.
+struct FallbackReleaseAccounting {
+    counters: Arc<OwnerCleanupCounters>,
+    known: usize,
+    settled: usize,
+    failed: usize,
+}
+
+impl Drop for FallbackReleaseAccounting {
+    fn drop(&mut self) {
+        let unsettled = self.known.saturating_sub(self.settled);
+        let unfinished = unsettled.saturating_sub(self.failed);
+        if unfinished > 0 {
+            self.counters
+                .stranded_abandoned
+                .fetch_add(unfinished, Ordering::AcqRel);
+        }
+        log_stranded_release(self.settled, unsettled);
+    }
+}
+
 impl Drop for StrandedClaimRelease {
     fn drop(&mut self) {
         // Reached with parked guards only when the supervisor was aborted
@@ -2729,16 +2750,26 @@ impl Drop for StrandedClaimRelease {
                 "owner claims stranded behind an aborted relay actor; releasing on the runtime, lease expiry is the fencing fallback"
             );
         }
+        // Construct before the runtime lookup, not in the spawned body.
+        let mut progress = FallbackReleaseAccounting {
+            counters: self.counters.clone(),
+            known: items.len(),
+            settled: 0,
+            failed: 0,
+        };
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let catalog = self.catalog.clone();
-            let counters = self.counters.clone();
             runtime.spawn(async move {
                 use futures_util::{StreamExt as _, stream};
-                let mut released = 0_usize;
-                let mut total = items.len();
+                let FallbackReleaseAccounting {
+                    counters,
+                    known,
+                    settled,
+                    failed,
+                } = &mut progress;
                 let mut late = late;
                 let mut found = || {
-                    total = total.saturating_add(1);
+                    *known = known.saturating_add(1);
                     counters.aborted_found.fetch_add(1, Ordering::AcqRel);
                     counters.aborted_owners.fetch_add(1, Ordering::AcqRel);
                 };
@@ -2763,9 +2794,12 @@ impl Drop for StrandedClaimRelease {
                         })
                         .buffer_unordered(OWNER_RELEASE_CONCURRENCY);
                     let mut releases = std::pin::pin!(releases);
-                    while let Some(settled) = releases.next().await {
-                        if settled {
-                            released = released.saturating_add(1);
+                    while let Some(ok) = releases.next().await {
+                        counters.record_stranded(ok);
+                        if ok {
+                            *settled = settled.saturating_add(1);
+                        } else {
+                            *failed = failed.saturating_add(1);
                         }
                     }
                 })
@@ -2776,9 +2810,6 @@ impl Drop for StrandedClaimRelease {
                 if let Some(mut late) = late {
                     abandon_after_seal(&mut late, found).await;
                 }
-                let abandoned = total.saturating_sub(released);
-                counters.record_stranded(released, abandoned);
-                log_stranded_release(released, abandoned);
             });
         }
     }
