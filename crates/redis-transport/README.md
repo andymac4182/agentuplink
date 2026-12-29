@@ -1,6 +1,6 @@
 # redis-transport
 
-One bounded RESP2 transport for Redis and Valkey: connections that many callers share in batches, and connections that one caller has alone. Nothing in production uses it yet.
+One bounded RESP2 transport for Redis and Valkey: connections that many callers share in batches, connections leased to one caller, and separately verified exclusive connections for connection-scoped modes. Production adoption remains opt-in.
 
 ```rust
 let (endpoint, login) = Endpoint::from_url(&url, Some(tls))?; // rediss://…
@@ -23,9 +23,15 @@ let leases = Leases::new(factory, LeaseConfig::default());
 let mut mine = leases.lease(deadline).await?;
 let request = Request::new("MULTI").and("INCR").arg(key).and("EXEC");
 let reply = mine.run(request, deadline).await?;
+
+// Redis Cluster's per-connection modes need a dedicated checked socket.
+let mut cluster = factory.connect_exclusive(deadline).await?;
+let reply = cluster.asking(Request::new("GET").arg(key), deadline).await?;
+cluster.read_only(deadline).await?;
+cluster.read_write(deadline).await?;
 ```
 
-- **Checked first.** `my_check` implements `Verify`: it asks the new connection what it is and says yes or no. Only a connection that passed gets shared or leased, and it is the same connection. The caller brings the TLS configuration with its provider. A URL with anything that is not known is refused, and no error or `Debug` shows a host, a login or an argument.
+- **Checked first.** `my_check` implements `Verify`: it asks the new connection what it is and says yes or no. Only a connection that passed gets shared, leased or exclusive use, and it is the same connection. The caller brings the TLS configuration with its provider. A URL with anything that is not known is refused, and no error or `Debug` shows a host, a login or an argument.
 - **Sent or not.** One task owns the socket and every deadline. An error says `Sent::No`, `Sent::Unknown` or `Sent::Answered`, decided in the step that hands the bytes over. Nothing is sent twice, except a script's source once after Redis said that it does not know its name.
 - **Prepared scripts.** `Script::prepare` pairs source with its SHA-1. `Shared::script` sends `EVALSHA` first. Only a complete top-level `NOSCRIPT` permits one `EVAL` on the same connection, keys, arguments and deadline. Eligible scripts reserve that top-level error for Redis. Nested errors, other server errors, partial replies and unknown outcomes never fall back. If the larger `EVAL` cannot be admitted, the error is `Sent::No`.
 - **Diagnostics.** `Shared::diagnostics` returns a lock-free observer. Snapshots report queued commands and bytes, active requests, in-flight batches and retained reply slots against their limits, plus oversized, capacity, admission-timeout, cancellation, stall, reconnect and uncertain counts, and separate admission-wait and Redis-wait summaries. Snapshots contain no credentials, endpoints, keys, scripts, payloads or per-request labels.
@@ -33,6 +39,7 @@ let reply = mine.run(request, deadline).await?;
 - **Distance.** Two batches may be on their way at once. When batches only travel, and do not wait for each other at Redis, the connection finds that out and lets more go, 32 at most.
 - **Silence.** The connection ends when Redis has owed an answer and completed none for two seconds. A slow Redis keeps it, a part of an answer does not. A connection that closes while idle is not used once more. Nor is one on which something came that nobody asked for: before a request leaves a connection that owes nothing, it looks for that, or a stale answer would be taken for the new one's. If the runtime that has its task is stopped, every caller hears of it at once.
 - **Leased connections** go to the next caller only with every answer read and no transaction open. Any other one is closed and a new one takes its place. One that ended while idle is not handed out.
+- **Connection modes** are available only on `Factory::connect_exclusive`, which logs in and verifies a fresh socket before returning it. `READONLY` and `READWRITE` return their Redis replies. `ASKING` waits for `+OK`, then sends exactly one validated command on the same socket under the original deadline; the reply exposed to the caller is the target command's reply. A canceled or uncertain exchange retires the exclusive socket without replay. Generic shared and leased requests continue to refuse all three mode commands.
 - **No locks** in the crate, and none on the path of a shared command that finds room in the queue. Tokio has some inside: its timer, which each request on a leased connection sets and a shared connection sets about every two seconds, and its semaphore, for callers that find the queue full.
 
 ## RESP2 compatibility inventory
@@ -41,7 +48,8 @@ The transport writes generic RESP arrays of bulk-string command words. It
 does not need a typed implementation for each Redis command. `Request`
 accepts binary arguments, and ordinary commands that produce one RESP2 reply
 can use the shared lane. The classifier moves connection-affine operations
-to a lease or refuses modes that can send extra replies.
+to a lease and refuses connection modes; the separately verified exclusive
+API explicitly exposes ASKING, READONLY and READWRITE.
 
 | Surface | Supported path | Boundary |
 |---|---|---|
@@ -49,7 +57,7 @@ to a lease or refuses modes that can send extra replies.
 | Shared command families | String and key/expiry operations; hashes, lists, sets, sorted sets, bit and geospatial operations; non-blocking stream reads; scripts and one-reply server, ACL, publish, and installed module commands (JSON, Bloom, Search and vector families). | The command is still the server's responsibility. Module availability, authorization and server version determine which verbs succeed. One top-level reply per command is required. |
 | Leased command families | `WATCH`/`MULTI`/`EXEC`, blocking list and sorted-set reads, `XREAD`/`XREADGROUP` with `BLOCK`, plus `WAIT` and `WAITAOF`. Several commands in a request stay ordered on that caller's connection. | A connection returns to the pool only after every reply is read and no transaction remains open. Cancellation or an unsolicited reply discards it. |
 | Connection setup | `AUTH`, `SELECT`, `CLIENT SETNAME`/`SETINFO`, and `HELLO 2` are available before sharing through `Fresh::setup`; `Login` performs its configured authentication and database selection first. | Setup commands are refused after sharing or leasing. `HELLO 3` remains refused. |
-| Extra-response or connection modes | `PUBLISH` stays on the shared lane because it returns one count. Separately verified `PubSub` connections support channel, pattern and shard subscriptions. Separately verified `Monitor` and `ReplyControl` connections support Redis MONITOR and `CLIENT REPLY` respectively. These APIs are bounded and pull-based or one-shot. | One subscription family per Pub/Sub socket; an explicit non-empty subject list is required for unsubscribe. MONITOR requires exact `+OK` startup and yields one bounded status record per `next(deadline)`. `ReplyControl` accepts `CLIENT REPLY ON` only with exact `+OK`; `OFF` has no reply, and `SKIP` and its immediately following command both have no reply. Replyless outcomes are typed as unconfirmed. A suppressed or skipped command retires its exclusive socket after the write. These APIs have no internal queue, reconnect or replay; Pub/Sub also has no resubscribe path. MONITOR, Pub/Sub modes and `CLIENT REPLY` remain refused on generic shared and leased requests. `Verified::reset` and `Verified::quit` each consume an exclusive socket after one exact acknowledgement. `SYNC`/`PSYNC`, `ASKING`, and `READONLY`/`READWRITE` remain refused. |
+| Extra-response or connection modes | `PUBLISH` stays on the shared lane because it returns one count. Separately verified `PubSub` connections support channel, pattern and shard subscriptions. Separately verified `Monitor` and `ReplyControl` connections support Redis MONITOR and `CLIENT REPLY` respectively. These APIs are bounded and pull-based or one-shot. | One subscription family per Pub/Sub socket; an explicit non-empty subject list is required for unsubscribe. MONITOR requires exact `+OK` startup and yields one bounded status record per `next(deadline)`. `ReplyControl` accepts `CLIENT REPLY ON` only with exact `+OK`; `OFF` has no reply, and `SKIP` and its immediately following command both have no reply. Replyless outcomes are typed as unconfirmed. A suppressed or skipped command retires its exclusive socket after the write. These APIs have no internal queue, reconnect or replay; Pub/Sub also has no resubscribe path. MONITOR, Pub/Sub modes and `CLIENT REPLY` remain refused on generic shared and leased requests. `Verified::reset` and `Verified::quit` each consume an exclusive socket after one exact acknowledgement. `ASKING`, `READONLY` and `READWRITE` are available only through `Factory::connect_exclusive`: ASKING requires exact `+OK` then one validated command on the same socket and deadline, and the mode changes return their exact replies. Shared and leased requests continue to refuse them. Cancellation or uncertainty retires the exclusive socket without replay. `SYNC`/`PSYNC` remain refused. |
 | Topology and retries | A caller can use one selected Redis endpoint. Each error says whether dispatch was absent, unknown or answered; automatic retry is opt-in for safe reads, with a single same-connection `NOSCRIPT` fallback for prepared scripts. | No cluster/Sentinel discovery or redirect routing. An unknown write outcome is never replayed automatically. |
 
 The Pub/Sub qualification passed 238 enabled Redis Transport tests and

@@ -79,7 +79,7 @@
 145 1574 | crate/only_the_right_certificates_get_a_connection | - | Valid client certificate and rejection of wrong hostname or missing client certificate. Twin consumes a connected stream.
 161 | - | = | No builder accepting invalid hostnames.
 178 190 | setup::acl_login | = | Successful named-user login, data access and failed password on a standalone child.
-200 605 628 941 994 | - | = | No replica reads, READONLY negotiation or replica strategy.
+200 605 628 941 994 | - | = | No replica selection or strategy. Explicit READONLY and READWRITE are available only on a separately verified exclusive redis-transport connection (REDIS-RESP2-01).
 228 280 | scripts::two_keys | = | Multi-key EVAL and prepared script with ordered return values on the same node.
 249 | - wire::refuses_resp3 | = | RESP3 hash map representation unavailable.
 265 | - strings::ordered_keys group::direct_slots | = | No multi-shard split or merge. Guard MGET order and explicit cross-slot refusal on the single node.
@@ -118,13 +118,13 @@
 522 4939 | crate/only_the_right_certificates_get_a_connection | - | Test mTLS, name mismatch and absent identity on transport. No Twin dialer.
 539 558 | - | = | No insecure cluster TLS switch or node remapping.
 814 838 3653 | - | = | No node host inference or partial slot map creation.
-867 896 1890 1950 | - | = | No READONLY negotiation or replica rotation.
-933 965 1035 1069 1127 1382 1433 1488 1538 1668 1747 1785 1836 | - wire::error_codes_are_answers | = | No ASKING, redirect chain, slot refresh, retry budget or rerouting after an error.
+867 896 1890 1950 | - | = | No automatic READONLY negotiation or replica rotation. Explicit exclusive READONLY and READWRITE mode changes are covered by REDIS-RESP2-01.
+933 965 1035 1069 1127 1382 1433 1488 1538 1668 1747 1785 1836 | - wire::error_codes_are_answers | = | One explicit ASKING can precede one validated command on a separately verified exclusive line (REDIS-RESP2-01); no redirect chain, slot refresh, retry budget or rerouting after an error.
 1269 1342 | - | = | No registry of known and unknown node addresses for targeted reconnect.
 1581 2023 2096 2199 2275 2370 2444 2525 | - | = | No background slot refresh, seed preservation, connection locks or reconnect races.
 1700 2635 2645 2655 2676 | - | = | No fan-out to distinct nodes alongside unrelated slow operations.
 2771 2801 2841 2875 2902 2934 2975 3001 3171 3200 3260 | - | = | No cross-node numeric, logical, success, nil, map or array response aggregation.
-3034 3069 3113 3291 3324 | - | = | No multi-shard subrequests, partial retry, ASKING or ordered reassembly.
+3034 3069 3113 3291 3324 | - | = | No automatic multi-shard subrequests, partial retry or ordered reassembly. Single-command ASKING is covered by the dedicated REDIS-RESP2-01 path.
 3367 | setup::acl_login | = | Named user authentication and SET/GET with the default user disabled on one server.
 3392 3430 3717 3750 3778 3847 | - | = | Neither transport automatically repairs or redirects an IO failure or retains replacement nodes.
 3623 | wire::completed_error_once | = | Count a single GET after an ordinary server rejection, observe silence, then a PING and no extra bytes through EOF. No cluster retry strategy.

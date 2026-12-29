@@ -446,3 +446,81 @@ fn reply_mode_transitions_require_ack_or_retire_after_replyless_writes() {
     kani::cover!(state == State::BusySkip && event == Event::Failed);
     kani::cover!(state == State::Off && event == Event::Begin(Operation::Skip));
 }
+
+#[path = "../../../crates/redis-transport/src/mode_contract.rs"]
+mod asking_mode_contract;
+
+use asking_mode_contract::{AskingEvent, AskingPhase, advance_asking, asking_target_is_single};
+
+#[kani::proof]
+fn asking_requires_exactly_one_target_command() {
+    let commands: usize = kani::any();
+    let valid = asking_target_is_single(commands);
+    let started = advance_asking(
+        AskingPhase::ReadyForTarget,
+        AskingEvent::StartTarget { commands },
+    );
+
+    assert_eq!(valid, commands == 1);
+    assert_eq!(started, valid.then_some(AskingPhase::TargetInFlight));
+    kani::cover!(commands == 0);
+    kani::cover!(commands == 1);
+    kani::cover!(commands > 1);
+}
+
+#[kani::proof]
+fn asking_target_requires_the_ack_and_cannot_be_started_twice() {
+    assert_eq!(
+        advance_asking(AskingPhase::Ready, AskingEvent::StartTarget { commands: 1 }),
+        None
+    );
+    assert_eq!(
+        advance_asking(
+            AskingPhase::WaitingForReply,
+            AskingEvent::StartTarget { commands: 1 }
+        ),
+        None
+    );
+    assert_eq!(
+        advance_asking(
+            AskingPhase::TargetInFlight,
+            AskingEvent::StartTarget { commands: 1 }
+        ),
+        None
+    );
+    assert_eq!(
+        advance_asking(
+            AskingPhase::Complete,
+            AskingEvent::StartTarget { commands: 1 }
+        ),
+        None
+    );
+    assert_eq!(
+        advance_asking(
+            AskingPhase::Retired,
+            AskingEvent::StartTarget { commands: 1 }
+        ),
+        None
+    );
+
+    let waiting = advance_asking(AskingPhase::Ready, AskingEvent::SentAsking);
+    let following = advance_asking(AskingPhase::WaitingForReply, AskingEvent::AskingAccepted);
+    let in_flight = advance_asking(
+        AskingPhase::ReadyForTarget,
+        AskingEvent::StartTarget { commands: 1 },
+    );
+    assert_eq!(waiting, Some(AskingPhase::WaitingForReply));
+    assert_eq!(following, Some(AskingPhase::ReadyForTarget));
+    assert_eq!(in_flight, Some(AskingPhase::TargetInFlight));
+    assert_eq!(
+        advance_asking(AskingPhase::TargetInFlight, AskingEvent::TargetAnswered),
+        Some(AskingPhase::Complete)
+    );
+    assert_eq!(
+        advance_asking(AskingPhase::TargetInFlight, AskingEvent::Abort),
+        Some(AskingPhase::Retired)
+    );
+    kani::cover!(waiting == Some(AskingPhase::WaitingForReply));
+    kani::cover!(following == Some(AskingPhase::ReadyForTarget));
+    kani::cover!(in_flight == Some(AskingPhase::TargetInFlight));
+}

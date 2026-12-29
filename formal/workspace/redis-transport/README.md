@@ -52,4 +52,12 @@ and a skipped or suppressed command closes its socket. Lean records the same
 transitions. Synthetic duplex cases cover the
 exact `ON` acknowledgement, replyless `OFF`/`SKIP` commands, one bounded
 suppressed request, generic shared refusal, and cancellation retirement.
-Source was added at this checkpoint; Cargo, Lean and Kani have not been run.
+The reply-control qualification checked 26 Lean theorems, 16 Kani harnesses and 60 reached covers.
+
+The ASKING mode slice imports the production `mode_contract.rs` into Kani.
+It checks that the target has exactly one command, requires the accepted
+ASKING reply, and cannot start a second target. Lean states the one-command
+predicate. Synthetic duplex cases cover same-line ordering, exact replies,
+the original deadline, refusal before wire writes, and retirement on
+cancellation or uncertainty. An ignored owned one-node Redis Cluster witness
+is provided separately; it has not been run in this implementation task.

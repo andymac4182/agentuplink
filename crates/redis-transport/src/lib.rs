@@ -17,6 +17,8 @@ mod inbox;
 mod lease;
 mod line;
 mod mget_snapshot;
+mod mode_contract;
+mod modes;
 mod monitor;
 mod owner;
 mod pipeline;
@@ -42,6 +44,7 @@ pub use mget_snapshot::{
     Isolation, Member, Plan, Projected, SnapshotError, SnapshotLimits, SnapshotRead, encode_shared,
     execute_snapshot, plan, project, shared_cost, unshared_cost,
 };
+pub use modes::Exclusive;
 pub use monitor::{Monitor, MonitorConfig, MonitorRecord};
 pub use owner::{Owner, OwnerConfig, OwnerStats, RetryPolicy};
 pub use pipeline::{

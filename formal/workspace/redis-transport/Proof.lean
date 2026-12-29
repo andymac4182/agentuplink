@@ -295,3 +295,13 @@ theorem cancellation_or_failure_closes_the_socket (state : State) :
   cases state <;> rfl
 
 end RedisReplyControl
+
+namespace RedisModes
+
+def oneCommand (commands : Nat) : Bool := commands == 1
+
+theorem asking_target_iff_one (commands : Nat) :
+    oneCommand commands = true ↔ commands = 1 := by
+  simp [oneCommand]
+
+end RedisModes

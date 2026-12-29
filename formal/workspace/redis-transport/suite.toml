@@ -25,6 +25,7 @@ theorems = [
     "RedisReplyControl.suppressed_command_retires_its_socket",
     "RedisReplyControl.skip_requires_on_mode",
     "RedisReplyControl.cancellation_or_failure_closes_the_socket",
+    "RedisModes.asking_target_iff_one",
 ]
 
 [harnesses]
@@ -44,3 +45,5 @@ pubsub_command_names_follow_the_selected_family_and_action = 6
 measuring_again_does_not_add_array_header_bytes = 4
 monitor_state_requires_one_owned_operation_at_a_time = 6
 reply_mode_transitions_require_ack_or_retire_after_replyless_writes = 12
+asking_requires_exactly_one_target_command = 3
+asking_target_requires_the_ack_and_cannot_be_started_twice = 3
