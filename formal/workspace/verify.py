@@ -107,7 +107,9 @@ def verify_report(report, expected):
                 f"{name}: missing or unreachable cover")
 
 
-def verify_kani(tools, suite, target, expected):
+def verify_kani(tools, suite, target, expected, harness_timeout):
+    require(type(harness_timeout) is int and harness_timeout > 0,
+            f"{suite.name}: harness timeout must be a positive integer")
     driver = tools / f"kani-{KANI}" / "bin" / "kani-driver"
     env = dict(os.environ, RUSTUP_HOME=str(tools / "rustup"), CARGO_HOME=str(tools / "cargo"),
                RUSTFLAGS="--edition=2024",
@@ -116,8 +118,8 @@ def verify_kani(tools, suite, target, expected):
     subprocess.run(
         [driver, "-j", "1", "--target-dir", target, "--output-format", "terse",
          "-Z", "export-json", "--export-json", report, "-Z", "unstable-options",
-         "--harness-timeout", "60s", suite / "Proof.rs"],
-        env=env, check=True, timeout=60 * (len(expected) + 1),
+         "--harness-timeout", f"{harness_timeout}s", suite / "Proof.rs"],
+        env=env, check=True, timeout=120 + harness_timeout * len(expected),
     )
     verify_report(json.loads(report.read_text()), expected)
     print(f"{suite.name}: Kani verified {len(expected)} harnesses, "
@@ -164,7 +166,8 @@ def main():
                 subprocess.run([sys.executable, "-I", "-B", suite / "source.py"],
                                cwd=suite, check=True, timeout=60)
             verify_lean(lean, suite, manifest["theorems"])
-            verify_kani(tools, suite, target, manifest["harnesses"])
+            verify_kani(tools, suite, target, manifest["harnesses"],
+                        manifest.get("harness_timeout_seconds", 60))
 
 
 if __name__ == "__main__":

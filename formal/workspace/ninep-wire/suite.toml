@@ -1,0 +1,8 @@
+theorems = [
+  "NinepWire.raw_success_is_bounded",
+  "NinepWire.raw_failure_keeps_cursor",
+]
+
+[harnesses]
+raw_read_keeps_cursor_in_bounds_or_unchanged = 1
+u32_writer_and_reader_round_trip_all_values = 1
