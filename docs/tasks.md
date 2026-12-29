@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-29T12:00:00+10:00
+Last updated: 2026-12-29T13:35:52+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1824,6 +1824,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | CRATE-06 | Stop the `m6-release-checks.py` self-test writing into the caller's repository, and follow the moved `recovery.rs`. | verified local | unassigned | With `GIT_DIR` and `GIT_WORK_TREE` naming a throwaway repository, the old script added `core.worktree` and a test identity to its config; the fixed script left it unchanged and passed 23 of 23 controls. | 2026-12-29T12:00:00+10:00 |
 | CRATE-07 | Review the `url-inline-password` history findings in `tests/redis-transport-contract/tests/upstream/setup.rs`, then rotate or record an exact exception. | open | unassigned | `m6-release-checks.py --check secrets` reports four history findings from `717b4816`; the current file has none. | — |
 | CRATE-08 | Fix the `[mesh-redis]` defects in `redis-transport` ([#390](https://github.com/andymac4182/agentuplink/issues/390) to [#402](https://github.com/andymac4182/agentuplink/issues/402)). | implemented awaiting verification | unassigned | `56319b76` added 25 regression tests; they and live Redis checks passed locally. Hosted CI has not run. | — |
+| CRATE-09 | Fix the hosted CI failures seen on `146614c2`. | implemented awaiting verification | unassigned | Unused items on Linux and Windows, broken source links, engine tests not skipped on Windows, and `mesh_redis_acceptance` needing `redis-server`. A Linux container passed clippy, and its test failures were the Redis tests (now ignored), root and offline artifacts, and one lane test that passes alone. Hosted rerun pending; the secret check stays red under CRATE-07. | — |
 
 ## Shared mesh and performance
 
@@ -6321,3 +6322,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-29T03:30:44+10:00 | REDIS-326 | matched live Redis race | Refreshed standalone `tests/redis-transport-contract/race/Cargo.lock` and built `--locked`. Matched GET race against disposable loopback `redis-server` 8.10.3 exited 0 with 30 rows and zero errors, timeouts and worker failures. Recorded per-backend median `ops_s` and `p99_ns` for owned and view at concurrency 64 and 256. Status remains implemented awaiting verification; workspace acceptance and hosted CI remain open. |
 | 2026-12-29T12:00:00+10:00 | CRATE-01 to CRATE-08 | new scope | Recorded the crate factoring, its remaining work and the defects found. At `dbcc48aa` on macOS arm64: fmt, workspace clippy `-D warnings`, workspace tests (6,508 passed, 0 failed, 406 ignored), 13 crate-boundary consumers, guard anchors, and the M1, M2 (accelerated, faults, default with three 300-second rotations), M3 and M7 harnesses passed. |
 | 2026-12-29T12:00:00+10:00 | CRATE-06 | first completion | Self-test leaves a named caller repository unchanged and passes 23 of 23 controls. |
+| 2026-12-29T13:35:52+10:00 | CRATE-09 | new scope | Recorded the hosted CI failures on `146614c2` and their fixes. |
