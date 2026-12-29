@@ -1766,6 +1766,7 @@ async fn run_case<C: Carrier>() -> TestResult {
         let fast_client = C::client(&fast_fixture);
         let (winner_tx, winner_rx) = oneshot::channel();
         let (fast_done_tx, fast_done_rx) = oneshot::channel();
+        let (release_fast, wait_for_stages) = oneshot::channel();
         let slow_deadline = Instant::now() + CASE_TIMEOUT;
         let slow_server = tokio::spawn(async move {
             let result = async {
@@ -1815,6 +1816,10 @@ async fn run_case<C: Carrier>() -> TestResult {
                 let stream = C::accept(C::server(&mut fast_fixture), fast_deadline).await?;
                 let (mut send, mut recv) = C::split_server(stream);
                 require_empty_request::<C>(&mut recv, fast_deadline).await?;
+                timeout_at(fast_deadline, wait_for_stages)
+                    .await
+                    .map_err(display_error)?
+                    .map_err(display_error)?;
                 C::send_response(&mut send, fast_deadline).await?;
                 for _ in 0..OBJECT_BYTES / STAGE_PREFIX_BYTES {
                     C::send_chunk(
@@ -1894,11 +1899,30 @@ async fn run_case<C: Carrier>() -> TestResult {
             .await
         });
 
-        timeout(CASE_TIMEOUT, stage_notify_rx).await??;
+        // The hedge timer can fire before the first filesystem flush. Hold the
+        // second response until both reservations and the slow prefix are visible.
+        timeout_at(lookup_deadline, stage_notify_rx).await??;
+        let slow_stage_path = timeout_at(lookup_deadline, stage_paths_rx.recv())
+            .await
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("slow stage path was not reported"))?;
+        let fast_stage_path = timeout_at(lookup_deadline, stage_paths_rx.recv())
+            .await
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("fast stage path was not reported"))?;
+        assert_ne!(slow_stage_path, fast_stage_path);
+        assert_eq!(
+            tokio::fs::metadata(&slow_stage_path).await?.len(),
+            STAGE_PREFIX_BYTES as u64
+        );
+        assert_eq!(tokio::fs::metadata(&fast_stage_path).await?.len(), 0);
         let speculative_stage_snapshot = ledger.snapshot();
-        assert_eq!(speculative_stage_snapshot.staging_files, 1);
-        assert_eq!(speculative_stage_snapshot.body_bytes, OBJECT_BYTES);
-        assert_eq!(speculative_stage_snapshot.reservations, 1);
+        assert_eq!(speculative_stage_snapshot.staging_files, 2);
+        assert_eq!(speculative_stage_snapshot.body_bytes, 2 * OBJECT_BYTES);
+        assert_eq!(speculative_stage_snapshot.reservations, 2);
+        release_fast
+            .send(())
+            .expect("fast peer is awaiting both stages");
         let winner = timeout(CASE_TIMEOUT, lookup)
             .await
             .map_err(io::Error::other)?
@@ -1918,14 +1942,6 @@ async fn run_case<C: Carrier>() -> TestResult {
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;
         fast_result.map_err(io::Error::other)?;
-        let slow_stage_path = timeout(CASE_TIMEOUT, stage_paths_rx.recv())
-            .await
-            .map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::other("slow stage path was not reported"))?;
-        let fast_stage_path = timeout(CASE_TIMEOUT, stage_paths_rx.recv())
-            .await
-            .map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::other("fast stage path was not reported"))?;
         let speculative_winner_snapshot = timeout(CASE_TIMEOUT, async {
             loop {
                 let snapshot = ledger.snapshot();
