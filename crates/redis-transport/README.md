@@ -102,9 +102,13 @@ It cannot be shared or leased afterward. PSYNC sends one `REPLCONF capa eof
 capa psync2` request, then one PSYNC request; SYNC sends no REPLCONF and
 does not retry as PSYNC. The initial result is explicitly `Full` or `Partial`.
 Full responses accept a fixed `$<length>` RDB frame or the diskless
-`$EOF:<40-byte marker>` frame. Snapshot and later replication bytes stay
-opaque; `ReplicationSession::pull` returns bounded chunks and never decodes
-Redis commands or sends ACKs. Cancelling or failing a pull closes the socket.
+`$EOF:<40-byte marker>` frame. Snapshot and replication bytes stay opaque. `ReplicationSession::pull` returns
+bounded chunks. After a caller applies a PSYNC snapshot or stream bytes,
+`acknowledge_applied` sends the verified applied offset under the caller’s
+deadline. The write is unconfirmed because Redis sends no acknowledgement
+response. For partial resumption the cursor names the first requested byte;
+the initial applied offset is one byte earlier. Cancellation or failure
+closes the socket.
 
 The default snapshot cap is 512 MiB, the hard configurable cap is 64 GiB, one
 pull is at most 64 KiB, and a control/header line is at most 1 KiB (256 bytes
@@ -113,9 +117,8 @@ in a small bounded internal buffer so the next stream pull starts exactly
 after the RDB. There is no reconnect or replay.
 
 This first slice does not implement RDB-channel response variants (including
-`+RDBCHANNELSYNC`), slot snapshots, compression negotiation, replica
-ACK/heartbeat writes, or decoding/application of the replication command
-stream. SYNC is the legacy fixed-length request path;
+`+RDBCHANNELSYNC`), slot snapshots, compression negotiation, autonomous heartbeat or ACK scheduling, or
+decoding/application of the replication command stream. SYNC is the legacy fixed-length request path;
 diskless capability negotiation is sent for PSYNC. The PSYNC path needs a
 server that accepts REPLCONF capabilities; Redis 2.8-only PSYNC without
 REPLCONF is unsupported. No version fallback is attempted if REPLCONF or

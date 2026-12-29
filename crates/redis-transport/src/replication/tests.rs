@@ -581,16 +581,16 @@ async fn acknowledgements_cannot_advance_past_delivered_bytes_or_regress() {
         "*3\r\n$5\r\nPSYNC\r\n$40\r\n{}\r\n$2\r\n10\r\n",
         std::str::from_utf8(ID).unwrap()
     );
-    let ack_12 = ack_wire(12);
-    let ack_14 = ack_wire(14);
+    let ack_11 = ack_wire(11);
+    let ack_13 = ack_wire(13);
     let transfer = tokio::spawn(async move {
         expect_wire(&mut peer, REPLCONF).await;
         peer.write_all(b"+OK\r\n").await.unwrap();
         expect_wire(&mut peer, resume.as_bytes()).await;
         peer.write_all(b"+CONTINUE\r\n").await.unwrap();
         peer.write_all(b"abcd").await.unwrap();
-        expect_wire(&mut peer, &ack_12).await;
-        expect_wire(&mut peer, &ack_14).await;
+        expect_wire(&mut peer, &ack_11).await;
+        expect_wire(&mut peer, &ack_13).await;
     });
 
     let mut session = verified
@@ -613,16 +613,16 @@ async fn acknowledgements_cannot_advance_past_delivered_bytes_or_regress() {
         b"ab"
     );
     let ahead = session
-        .acknowledge_applied(13, Instant::now() + Duration::from_secs(2))
+        .acknowledge_applied(12, Instant::now() + Duration::from_secs(2))
         .await
         .unwrap_err();
     assert_eq!(ahead.sent(), Sent::No);
     assert_eq!(
         session
-            .acknowledge_applied(12, Instant::now() + Duration::from_secs(2))
+            .acknowledge_applied(11, Instant::now() + Duration::from_secs(2))
             .await
             .unwrap(),
-        ReplicationAck::SentUnconfirmed { offset: 12 }
+        ReplicationAck::SentUnconfirmed { offset: 11 }
     );
     assert_eq!(
         session
@@ -633,16 +633,16 @@ async fn acknowledgements_cannot_advance_past_delivered_bytes_or_regress() {
         b"cd"
     );
     let regression = session
-        .acknowledge_applied(11, Instant::now() + Duration::from_secs(2))
+        .acknowledge_applied(10, Instant::now() + Duration::from_secs(2))
         .await
         .unwrap_err();
     assert_eq!(regression.sent(), Sent::No);
     assert_eq!(
         session
-            .acknowledge_applied(14, Instant::now() + Duration::from_secs(2))
+            .acknowledge_applied(13, Instant::now() + Duration::from_secs(2))
             .await
             .unwrap(),
-        ReplicationAck::SentUnconfirmed { offset: 14 }
+        ReplicationAck::SentUnconfirmed { offset: 13 }
     );
     transfer.await.unwrap();
 }
@@ -681,7 +681,7 @@ async fn cancelling_partial_ack_write_closes_connection() {
     let mut peer = transfer.await.unwrap();
     let mut ack = tokio::spawn(async move {
         session
-            .acknowledge_applied(10, Instant::now() + Duration::from_secs(30))
+            .acknowledge_applied(9, Instant::now() + Duration::from_secs(30))
             .await
     });
     assert!(timeout(Duration::from_millis(10), &mut ack).await.is_err());

@@ -408,9 +408,8 @@ theorem accepted_delivery_stays_within_signed_limit
     (limit base delivered additional next : Nat)
     (h : deliveredAfter limit base delivered additional = some next) :
     next = delivered + additional ∧ base + next ≤ limit := by
-  unfold deliveredAfter at h
-  split at h
-  · simp_all
-  · simp_all
+  change (if base + (delivered + additional) ≤ limit then
+    some (delivered + additional) else none) = some next at h
+  split at h <;> simp_all
 
 end RedisReplication

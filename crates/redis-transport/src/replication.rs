@@ -68,7 +68,7 @@ pub enum PsyncCursor {
     Resume {
         /// History identifier accepted by the caller.
         replication_id: ReplicationId,
-        /// Last applied offset; values above `i64::MAX` are refused.
+        /// First byte requested from the backlog, one past the last applied offset.
         offset: u64,
     },
 }

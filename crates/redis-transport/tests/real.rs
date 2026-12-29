@@ -533,8 +533,24 @@ async fn only_the_right_certificates_get_a_connection() {
                 matches!(error.stage(), Stage::Tls | Stage::Setup),
                 "{error}"
             );
-            assert_eq!(error.kind(), &Kind::Tls(TlsFailure::Alert), "{error}");
+            // Redis can close the TLS 1.3 socket during client
+            // authentication before any setup bytes leave the factory.
+            let closed_during_setup = std::ptr::eq(version, &TLS13)
+                && error.kind() == &Kind::Closed
+                && error.stage() == Stage::Setup
+                && error.sent() == Sent::No;
+            assert!(
+                error.kind() == &Kind::Tls(TlsFailure::Alert) || closed_during_setup,
+                "{error}"
+            );
         }
+
+        // Check the same listener and TLS version after the negative cases.
+        server
+            .encrypted(authority.client(Some(&mine), version))
+            .connect(soon())
+            .await
+            .unwrap();
     }
     // A server that does not speak TLS.
     let plain = Redis::launch(&[], None).await;
@@ -1207,12 +1223,27 @@ async fn exclusive_resp2_replication_reads_fixed_and_diskless_snapshots() {
         if diskless {
             let boundary = offset.expect("PSYNC full sync offset");
             let deadline = soon();
+            // Redis reports the replica online when the background snapshot
+            // work has ended. Observe that boundary on the producer socket
+            // before acknowledging the verified snapshot.
+            loop {
+                let info = writer
+                    .run(Request::new("INFO").arg("replication"), deadline)
+                    .await
+                    .unwrap();
+                if matches!(info.value(), Value::Bulk(bytes)
+                    if bytes.windows(b"state=online".len()).any(|field| field == b"state=online"))
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
             assert_eq!(
                 session
                     .acknowledge_applied(boundary, deadline)
                     .await
                     .unwrap(),
-                ReplicationAck::SentUnconfirmed
+                ReplicationAck::SentUnconfirmed { offset: boundary }
             );
             let replicated_key = b"rdb:post-sync";
             writer
@@ -1246,13 +1277,21 @@ async fn exclusive_resp2_replication_reads_fixed_and_diskless_snapshots() {
                 .await
                 .unwrap_err();
             assert_eq!(too_early.sent(), Sent::No);
-            for source in [&mut session, &mut resumed] {
+            for (phase, source) in [
+                ("diskless continuation", &mut session),
+                ("partial resume", &mut resumed),
+            ] {
                 let mut stream = Vec::new();
                 while !stream
                     .windows(replicated_key.len())
                     .any(|field| field == replicated_key)
                 {
-                    let chunk = source.pull(deadline).await.unwrap();
+                    let chunk = source.pull(deadline).await.unwrap_or_else(|error| {
+                        panic!(
+                            "{phase} stopped after {} stream bytes: {error}",
+                            stream.len()
+                        )
+                    });
                     assert_eq!(chunk.kind, ReplicationChunkKind::Stream);
                     assert!(chunk.bytes.len() <= limits.chunk_bytes);
                     stream.extend(chunk.bytes);
