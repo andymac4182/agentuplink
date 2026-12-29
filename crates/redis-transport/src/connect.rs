@@ -68,12 +68,7 @@ trait Ask {
     fn ask<'a>(
         &'a mut self,
         request: Request,
-        deadline: Instant,
-    ) -> Pin<Box<dyn Future<Output = Result<Reply, Error>> + Send + 'a>>;
-
-    fn setup<'a>(
-        &'a mut self,
-        request: Request,
+        place: Place,
         deadline: Instant,
     ) -> Pin<Box<dyn Future<Output = Result<Reply, Error>> + Send + 'a>>;
 }
@@ -82,17 +77,10 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Ask for Line<S> {
     fn ask<'a>(
         &'a mut self,
         request: Request,
+        place: Place,
         deadline: Instant,
     ) -> Pin<Box<dyn Future<Output = Result<Reply, Error>> + Send + 'a>> {
-        Box::pin(self.run(request, Place::Shared, deadline, Stage::Verify(0)))
-    }
-
-    fn setup<'a>(
-        &'a mut self,
-        request: Request,
-        deadline: Instant,
-    ) -> Pin<Box<dyn Future<Output = Result<Reply, Error>> + Send + 'a>> {
-        Box::pin(self.run(request, Place::Setup, deadline, Stage::Verify(0)))
+        Box::pin(self.run(request, place, deadline, Stage::Verify(0)))
     }
 }
 
@@ -102,7 +90,7 @@ impl Fresh<'_> {
     /// Commands that alter the connection belong in [`Self::setup`].
     pub async fn run(&mut self, request: Request) -> Result<Reply, Error> {
         let deadline = self.deadline.min(Instant::now() + self.step);
-        let reply = self.line.ask(request, deadline).await?;
+        let reply = self.line.ask(request, Place::Shared, deadline).await?;
         self.answered = self.answered.saturating_add(1);
         Ok(reply)
     }
@@ -118,7 +106,7 @@ impl Fresh<'_> {
             return Err(Error::refused("the request is not for connection setup"));
         }
         let deadline = self.deadline.min(Instant::now() + self.step);
-        let reply = self.line.setup(request, deadline).await?;
+        let reply = self.line.ask(request, Place::Setup, deadline).await?;
         self.answered = self.answered.saturating_add(1);
         Ok(reply)
     }
