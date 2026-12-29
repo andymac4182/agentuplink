@@ -54,6 +54,11 @@ jobs:
           persist-credentials: false
       - name: Install the helper's minimum Rust toolchain
         run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Test the standalone coordination model
+        run: |
+          cargo +1.95.0 test --locked \
+            --manifest-path tests/mesh-coordination-model/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/mesh-qualification-target"
       - name: Test the shared runner and run the portable smoke suite
         run: |
           set -euo pipefail
