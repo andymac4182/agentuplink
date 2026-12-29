@@ -31,6 +31,7 @@ use rcgen::KeyPair;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::{Barrier, Semaphore},
     time::timeout,
 };
 use tunnel_catalog::{
@@ -50,6 +51,8 @@ const AUDIENCE: &str = "consumer-refusal-audience";
 const KID: &str = "consumer-refusal";
 const KNOWN_SUBJECT: &str = "consumer-refusal-member";
 const BUDGET: Duration = Duration::from_secs(5);
+const CALLER_COUNT: usize = 900;
+const MAX_SIMULTANEOUS_CONNECTS: usize = 64;
 
 const MISSING_MESSAGE: &str = "a consumer access token is required";
 const SCOPE_MESSAGE: &str = "the consumer access token does not grant this route's scope";
@@ -260,9 +263,14 @@ async fn send(
     head: &str,
     authorization: Option<&str>,
 ) -> (u16, serde_json::Value, Vec<String>) {
+    let socket = connect(address).await;
+    send_on_socket(socket, head, authorization).await
+}
+
+async fn connect(address: std::net::SocketAddr) -> TcpStream {
     // macOS resets a connection that finds 128 others waiting to be accepted.
     // The relay has not seen it, so it may be opened again.
-    let connect = async {
+    timeout(BUDGET, async {
         loop {
             match TcpStream::connect(address).await {
                 Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
@@ -271,8 +279,16 @@ async fn send(
                 opened => break opened.expect("connect"),
             }
         }
-    };
-    let mut socket = timeout(BUDGET, connect).await.expect("accepted in time");
+    })
+    .await
+    .expect("accepted in time")
+}
+
+async fn send_on_socket(
+    mut socket: TcpStream,
+    head: &str,
+    authorization: Option<&str>,
+) -> (u16, serde_json::Value, Vec<String>) {
     let mut request = format!("{head}Host: 127.0.0.1\r\nConnection: close\r\n");
     if head.contains("Upgrade: websocket") {
         request = format!("{head}Host: 127.0.0.1\r\n");
@@ -634,15 +650,44 @@ async fn new_callers_are_never_refused_for_the_number_of_checks() {
     .await;
     let head = "GET /v1/devices HTTP/1.1\r\n";
     let mut calls = tokio::task::JoinSet::new();
-    for call in 0..900 {
+    // On macOS, kern.ipc.somaxconn is 128. A 900-way burst of TCP handshakes
+    // can overflow that OS accept queue before Axum sees any HTTP request.
+    // Limit connection setup, hold all 900 connected sockets, then release
+    // every request together so the verifier and admission checks still see
+    // the complete concurrent caller burst.
+    let connect_slots = Arc::new(Semaphore::new(MAX_SIMULTANEOUS_CONNECTS));
+    let mut connecting = tokio::task::JoinSet::new();
+    for _ in 0..CALLER_COUNT {
+        let connect_slots = connect_slots.clone();
+        connecting.spawn(async move {
+            let _connect_slot = connect_slots
+                .acquire_owned()
+                .await
+                .expect("connection gate remains open");
+            connect(address).await
+        });
+    }
+    let mut sockets = Vec::with_capacity(CALLER_COUNT);
+    while let Some(socket) = connecting.join_next().await {
+        sockets.push(socket.expect("caller connected before sending its request"));
+    }
+    assert_eq!(sockets.len(), CALLER_COUNT);
+
+    let request_barrier = Arc::new(Barrier::new(CALLER_COUNT));
+    for call in 0..CALLER_COUNT {
         // Every token is new: they differ in their expiry.
-        let mut token = signer.token(KNOWN_SUBJECT, 300 + call, "devices:read");
+        let expires_in = 300 + i64::try_from(call).expect("caller count fits token expiry");
+        let mut token = signer.token(KNOWN_SUBJECT, expires_in, "devices:read");
         let forged = call % 3 == 0;
         if forged {
             token.replace_range(token.len() - 8.., "AAAAAAAA");
         }
+        let socket = sockets.pop().expect("one socket per caller");
+        let request_barrier = request_barrier.clone();
         calls.spawn(async move {
-            let (status, body, _) = send(address, head, Some(&format!("Bearer {token}"))).await;
+            request_barrier.wait().await;
+            let authorization = format!("Bearer {token}");
+            let (status, body, _) = send_on_socket(socket, head, Some(&authorization)).await;
             assert_eq!(status, if forged { 401 } else { 200 }, "{body}");
         });
     }
