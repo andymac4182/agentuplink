@@ -22,7 +22,8 @@ use rustls::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    task::JoinSet,
+    sync::mpsc,
+    task::{JoinHandle, JoinSet},
     time::Instant,
 };
 use tokio_rustls::TlsAcceptor;
@@ -625,8 +626,36 @@ async fn caller_deadline_can_extend_one_body_operation() -> TestResult {
     Ok(())
 }
 
+fn drive_siblings(
+    mut server: http2::ServerConnection<tokio_rustls::server::TlsStream<TcpStream>>,
+) -> (
+    mpsc::Receiver<http2::PendingRequest>,
+    JoinHandle<Result<(), Error>>,
+) {
+    let (send, receive) = mpsc::channel(1);
+    let driver = tokio::spawn(async move {
+        while let Some(pending) = server.accept().await? {
+            if let Err(error) = send.try_send(pending) {
+                error.into_inner().refuse();
+            }
+        }
+        Ok(())
+    });
+    (receive, driver)
+}
+
+async fn next_sibling(
+    siblings: &mut mpsc::Receiver<http2::PendingRequest>,
+) -> TestResult<http2::PendingRequest> {
+    Ok(
+        tokio::time::timeout(Duration::from_secs(3), siblings.recv())
+            .await?
+            .ok_or("HTTP/2 ended before admitting the sibling request")?,
+    )
+}
+
 #[tokio::test]
-async fn waiting_open_and_repeated_header_cancel_leave_a_live_sibling() -> TestResult {
+async fn queued_headers_and_repeated_cancel_leave_a_live_sibling() -> TestResult {
     let pki = Pki::new();
     let limits = Limits {
         max_concurrent_streams: 1,
@@ -640,14 +669,19 @@ async fn waiting_open_and_repeated_header_cancel_leave_a_live_sibling() -> TestR
     let pending = server.accept().await?.expect("connection remains open");
     let (_, active_stream) = pending.admit();
     let (mut active_server_send, mut active_server_recv) = active_stream.split();
+    let (mut siblings, server_driver) = drive_siblings(server);
 
-    let mut waiting = Box::pin(client.open(Request::builder().uri("/waiting").body(())?));
+    let mut waiting = client
+        .open(Request::builder().uri("/waiting").body(())?)
+        .await?;
     assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut waiting)
+        tokio::time::timeout(Duration::from_millis(50), siblings.recv())
             .await
             .is_err(),
-        "the peer's one-stream admission slot should hold the second open"
+        "the peer must not admit queued headers until the active stream retires"
     );
+    waiting.cancel();
+    waiting.cancel();
     drop(waiting);
 
     active_send.cancel();
@@ -670,7 +704,18 @@ async fn waiting_open_and_repeated_header_cancel_leave_a_live_sibling() -> TestR
         )
         .await?;
     let (mut sibling_send, mut sibling_recv) = sibling.split();
-    let pending = server.accept().await?.expect("sibling request is admitted");
+    let mut pending = next_sibling(&mut siblings).await?;
+    if pending.request().uri().path() == "/waiting" {
+        // h2 may serialize the queued headers before the reset so that the
+        // reset is not the first frame on an idle stream. Never admit them.
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            std::future::poll_fn(|context| pending.poll_reset(context)),
+        )
+        .await?;
+        pending = next_sibling(&mut siblings).await?;
+    }
+    assert_eq!(pending.request().uri().path(), "/same-connection-sibling");
     let (_, sibling_stream) = pending.admit();
     let (mut sibling_server_send, mut sibling_server_recv) = sibling_stream.split();
     sibling_send.finish().await?;
@@ -680,6 +725,7 @@ async fn waiting_open_and_repeated_header_cancel_leave_a_live_sibling() -> TestR
     assert!(sibling_recv.recv_chunk().await?.is_none());
     assert!(sibling_server_recv.recv_chunk().await?.is_none());
 
+    server_driver.abort();
     client_driver.abort();
     Ok(())
 }
@@ -703,6 +749,7 @@ async fn dropping_a_partial_request_write_resets_only_that_stream() -> TestResul
     let pending = server.accept().await?.expect("connection remains open");
     let (_, stream) = pending.admit();
     let (_server_send, mut recv) = stream.split();
+    let (mut siblings, server_driver) = drive_siblings(server);
 
     send.send_chunk_until(
         Bytes::from_static(b"prefix"),
@@ -747,7 +794,7 @@ async fn dropping_a_partial_request_write_resets_only_that_stream() -> TestResul
         .open(Request::builder().uri("/after-partial-cancel").body(())?)
         .await?;
     let (mut sibling_send, mut sibling_recv) = sibling.split();
-    let pending = server.accept().await?.expect("connection remains open");
+    let pending = next_sibling(&mut siblings).await?;
     let (_, sibling_stream) = pending.admit();
     let (mut sibling_server_send, mut sibling_server_recv) = sibling_stream.split();
     sibling_send.finish().await?;
@@ -757,6 +804,7 @@ async fn dropping_a_partial_request_write_resets_only_that_stream() -> TestResul
     assert!(sibling_recv.recv_chunk().await?.is_none());
     assert!(sibling_server_recv.recv_chunk().await?.is_none());
 
+    server_driver.abort();
     client_driver.abort();
     Ok(())
 }
@@ -780,6 +828,7 @@ async fn cancelling_a_stalled_response_reader_keeps_a_sibling_usable() -> TestRe
     let pending = server.accept().await?.expect("connection remains open");
     let (_, stream) = pending.admit();
     let (mut server_send, mut server_recv) = stream.split();
+    let (mut siblings, server_driver) = drive_siblings(server);
     let sent = Arc::new(AtomicUsize::new(0));
     let progress = Arc::clone(&sent);
     let server_task = tokio::spawn(async move {
@@ -824,7 +873,7 @@ async fn cancelling_a_stalled_response_reader_keeps_a_sibling_usable() -> TestRe
         .open(Request::builder().uri("/after-stalled-reader").body(())?)
         .await?;
     let (mut sibling_send, mut sibling_recv) = sibling.split();
-    let pending = server.accept().await?.expect("connection remains open");
+    let pending = next_sibling(&mut siblings).await?;
     let (_, sibling_stream) = pending.admit();
     let (mut sibling_server_send, mut sibling_server_recv) = sibling_stream.split();
     sibling_send.finish().await?;
@@ -834,6 +883,7 @@ async fn cancelling_a_stalled_response_reader_keeps_a_sibling_usable() -> TestRe
     assert!(sibling_recv.recv_chunk().await?.is_none());
     assert!(sibling_server_recv.recv_chunk().await?.is_none());
 
+    server_driver.abort();
     client_driver.abort();
     Ok(())
 }

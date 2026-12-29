@@ -526,18 +526,13 @@ impl ClientSend {
                 maximum: self.limits.max_chunk_bytes,
             });
         }
-        let result = {
-            let mut write = CancelClientWriteOnDrop {
-                send: self,
-                armed: true,
-            };
-            let stream = write.send.stream.as_mut().ok_or(Error::StreamEnded)?;
-            let result = send_h2_chunk(stream, chunk, deadline).await;
-            if result.is_ok() {
-                write.armed = false;
-            }
-            result
+        let mut write = CancelClientWriteOnDrop {
+            send: self,
+            armed: true,
         };
+        let stream = write.send.stream.as_mut().ok_or(Error::StreamEnded)?;
+        let result = send_h2_chunk(stream, chunk, deadline).await;
+        write.armed = result.is_err();
         result
     }
 
@@ -835,20 +830,15 @@ impl ServerSend {
         if !matches!(&self.state, ServerSendState::Body(_)) {
             return Err(Error::StreamEnded);
         }
-        let result = {
-            let mut write = CancelServerWriteOnDrop {
-                send: self,
-                armed: true,
-            };
-            let ServerSendState::Body(stream) = &mut write.send.state else {
-                unreachable!("response body state remains while sending DATA")
-            };
-            let result = send_h2_chunk(stream, chunk, deadline).await;
-            if result.is_ok() {
-                write.armed = false;
-            }
-            result
+        let mut write = CancelServerWriteOnDrop {
+            send: self,
+            armed: true,
         };
+        let ServerSendState::Body(stream) = &mut write.send.state else {
+            unreachable!("response body state remains while sending DATA")
+        };
+        let result = send_h2_chunk(stream, chunk, deadline).await;
+        write.armed = result.is_err();
         result
     }
 

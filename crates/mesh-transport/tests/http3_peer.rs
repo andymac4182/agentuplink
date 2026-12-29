@@ -35,6 +35,12 @@ const CASE_TIMEOUT: Duration = Duration::from_secs(3);
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+#[derive(Default)]
+struct StalledResponse {
+    started: Notify,
+    sent: AtomicUsize,
+}
+
 struct Leaf {
     certificate_der: rustls::pki_types::CertificateDer<'static>,
     private_key_der: Vec<u8>,
@@ -566,8 +572,7 @@ async fn authenticated_http3_peer_contract() -> TestResult {
     let hold_started = Arc::new(Notify::new());
     let hold_release = Arc::new(Notify::new());
     let incomplete_seen = Arc::new(Notify::new());
-    let stalled_started = Arc::new(Notify::new());
-    let stalled_sent = Arc::new(AtomicUsize::new(0));
+    let stalled = Arc::new(StalledResponse::default());
     let stop_server = Arc::new(Notify::new());
     let expected_client_certificate = client_leaf.certificate_der.clone();
     let server = tokio::spawn(serve_contract(
@@ -579,8 +584,7 @@ async fn authenticated_http3_peer_contract() -> TestResult {
         Arc::clone(&hold_started),
         Arc::clone(&hold_release),
         Arc::clone(&incomplete_seen),
-        Arc::clone(&stalled_started),
-        Arc::clone(&stalled_sent),
+        Arc::clone(&stalled),
         Arc::clone(&stop_server),
     ));
 
@@ -735,9 +739,9 @@ async fn authenticated_http3_peer_contract() -> TestResult {
             .status(),
         StatusCode::OK
     );
-    timeout(CASE_TIMEOUT, stalled_started.notified()).await?;
+    timeout(CASE_TIMEOUT, stalled.started.notified()).await?;
     sleep(Duration::from_millis(50)).await;
-    let stalled_progress = stalled_sent.load(Ordering::Acquire);
+    let stalled_progress = stalled.sent.load(Ordering::Acquire);
     assert!(stalled_progress > 0, "the response should start sending");
     assert!(
         stalled_progress < 64,
@@ -947,8 +951,7 @@ async fn serve_contract(
     hold_started: Arc<Notify>,
     hold_release: Arc<Notify>,
     incomplete_seen: Arc<Notify>,
-    stalled_started: Arc<Notify>,
-    stalled_sent: Arc<AtomicUsize>,
+    stalled: Arc<StalledResponse>,
     stop_server: Arc<Notify>,
 ) -> TestResult {
     let incoming = timeout(CASE_TIMEOUT, endpoint.accept())
@@ -990,8 +993,7 @@ async fn serve_contract(
                         Arc::clone(&hold_started),
                         Arc::clone(&hold_release),
                         Arc::clone(&incomplete_seen),
-                        Arc::clone(&stalled_started),
-                        Arc::clone(&stalled_sent),
+                        Arc::clone(&stalled),
                         Arc::clone(&stop_server),
                     )));
                 }
@@ -1010,8 +1012,7 @@ async fn handle_request(
     hold_started: Arc<Notify>,
     hold_release: Arc<Notify>,
     incomplete_seen: Arc<Notify>,
-    stalled_started: Arc<Notify>,
-    stalled_sent: Arc<AtomicUsize>,
+    stalled: Arc<StalledResponse>,
     stop_server: Arc<Notify>,
 ) -> TestResult {
     stream
@@ -1050,7 +1051,7 @@ async fn handle_request(
             stream.finish().await?;
         }
         "/stalled" => {
-            stalled_started.notify_one();
+            stalled.started.notify_one();
             for _ in 0..64 {
                 if stream
                     .send_data(Bytes::from(vec![b's'; 64 * 1024]))
@@ -1059,7 +1060,7 @@ async fn handle_request(
                 {
                     break;
                 }
-                stalled_sent.fetch_add(1, Ordering::Release);
+                stalled.sent.fetch_add(1, Ordering::Release);
             }
         }
         "/echo" => {
