@@ -1894,6 +1894,57 @@ Property tests generate event sequences with reordered, repeated, and dropped ev
 
 Use reproducible seeds and preserve minimized failing event traces. Add a regression case for each discovered failure rather than relying on a longer random run alone.
 
+### Redis owner read admission
+
+**AU-REDIS-DRIVER-14** covers explicit reads on the persistent
+[`Owner`](../crates/redis-transport/src/owner.rs). At `79d507dc`,
+`Owner::run` and `run_with` classify requests as `Unknown`, including a
+GET with the safe-read retry policy. The existing oversized SET test
+therefore reaches `Shared::run` without using the read selector. Only
+`run_op(..., OpKind::Read, ...)` opts into that selector. The tracked
+Rust callers of `run_op` outside the implementation at this revision are
+in `tests/owner.rs` and `tests/mesh_redis_acceptance.rs` of this crate.
+The catalog and mesh Redis paths use `Shared` directly. This is a public
+client path with no identified production caller in this checkout.
+
+At the baseline, the owner checks placement, shutdown, deadline and
+waiting capacity before publication, but skips wire size. A GET with a
+64-byte key encodes to 84 bytes. With a live lane and `queue_bytes = 64`,
+[`drain_reads`](../crates/redis-transport/src/batch_reads.rs) returns
+an empty batch and `Limit`, leaving the head in place. Dispatch restores
+it and repeats with the same `now`, so the deadline cannot end that loop.
+With a 256-byte batch target, a 20-byte read followed by that invalid
+read can instead form a 104-byte request and fail both callers.
+
+The [admission regressions](../crates/redis-transport/tests/owner/read_admission.rs)
+poll each invalid call exactly once on a current-thread runtime. On
+`Pending` the future is dropped before any yield to the owner. The drain
+test uses two selections with one clock sample. Neither runs the old
+unbounded dispatch loop. The test-only checkpoint is `7522dd9b`.
+
+| Decision | Required result |
+| --- | --- |
+| Explicit read above the lane's hard byte or command limit | Reject before charging a waiting place, publishing or dialing. Record one oversized refusal with `TooLarge / Check / No` and zero completed replies, including under `SafeRead`. |
+| Invalid queued follower | Stop before the follower. With an empty `Limit`, the owner removes and rejects only that head. The next selection reaches its sibling at the same time sample. |
+| Individually valid reads that together exceed the lane's queue limits | Split the group. The lane treats a merged pipeline as one request. |
+| One 64-byte read at a 64-byte queue limit and a 32-byte batch target | Send it alone. A smaller batch target does not invalidate a legal request. |
+| Read, invalid read, write, read | The in-memory peer must see the first read, write and second read in order, all on the same connection. |
+
+On admission the owner moves the already measured explicit read into
+the call, avoiding an extra finalization and copy. Repeated sizing of
+multi-digit headers and merged reply completion are separate work.
+These tests do not establish those properties.
+
+Static checks only so far. Run the following after host clearance in a
+private target with one Cargo job, incremental compilation disabled and
+both development and test debug levels set to zero.
+
+```sh
+cargo --locked fmt -p redis-transport -- --check
+cargo test --offline --locked -j 1 -p redis-transport --lib --test owner --no-fail-fast -- batch_reads::tests:: an_invalid_queued_read read_admission:: oversized_request_through_owner read_unknown_read_preserves_barrier_order owner_diagnostics_tracks_live_gauges
+cargo clippy --offline --locked -j 1 -p redis-transport --lib --test owner -- -D warnings
+```
+
 ### Shared Redis driver schedules
 
 The [driver tests](../crates/redis-transport/src/shared/schedules.rs) poll the

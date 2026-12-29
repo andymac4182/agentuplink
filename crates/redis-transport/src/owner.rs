@@ -25,7 +25,7 @@ use tokio::{
 };
 
 use crate::{
-    batch_reads::{BatchLimits, OpKind, QueuedOp, drain_reads},
+    batch_reads::{BatchLimits, DrainStop, OpKind, QueuedOp, drain_reads},
     connect::{Dial, Factory, Verify},
     diagnostics::Diagnostics,
     error::{Error, Kind, Sent, Stage, Violation},
@@ -33,6 +33,7 @@ use crate::{
     request::{Place, Reply, Request},
     script::Script,
     shared::{Shared, SharedConfig},
+    words::Taken,
 };
 
 /// Whether a failed request may be sent again.
@@ -112,6 +113,19 @@ impl Call {
 
     fn finish(self, outcome: Result<Reply, Error>) {
         let _ = self.reply.send(outcome);
+    }
+
+    fn into_read(mut self) -> QueuedOp<Self> {
+        QueuedOp {
+            kind: self.kind,
+            ready: true,
+            request_bytes: self.request.encoded_len(),
+            commands: self.request.command_count(),
+            cancelled: self.gone(),
+            expected_reply_bytes: 0,
+            deadline: self.deadline,
+            payload: self,
+        }
     }
 }
 
@@ -316,6 +330,22 @@ impl Owner {
             diag.note_admission_error(&error);
             return Err(error);
         }
+        if kind == OpKind::Read {
+            // Apply the lane's hard limits before waiting, publishing or
+            // opening a connection. A smaller batch target still allows
+            // a single valid read.
+            let shared = &self.inner.config.shared;
+            let commands = request.command_count();
+            if commands == 0
+                || commands > shared.queue_commands.clamp(1, Taken::COMMANDS)
+                || request.encoded_len() > shared.queue_bytes.clamp(1, Taken::BYTES)
+            {
+                let error = Error::unsent(Kind::TooLarge, Stage::Check);
+                diag.note_admission_error(&error);
+                diag.admission_wait(entered_at.elapsed().as_nanos() as u64);
+                return Err(error);
+            }
+        }
         let waiting = self.inner.waiting.fetch_add(1, Ordering::AcqRel);
         if waiting >= self.inner.config.waiting as u64 {
             self.inner.waiting.fetch_sub(1, Ordering::AcqRel);
@@ -331,7 +361,13 @@ impl Owner {
             inner: &self.inner,
             finished: false,
         };
-        let Some(held) = request.duplicate() else {
+        let held = if kind == OpKind::Read {
+            // encoded_len already finished this request. Move it into the
+            // call instead of finalizing and copying it again here.
+            request
+        } else if let Some(held) = request.duplicate() {
+            held
+        } else {
             guard.finished = true;
             let error = Error::unsent(Kind::Closed, Stage::Check);
             diag.note_admission_error(&error);
@@ -469,6 +505,76 @@ impl Drop for Owner {
 
 type CallOutcome = (Call, Result<Reply, Error>);
 type BatchOutcome = (OpKind, Vec<CallOutcome>);
+
+/// Select once at the dispatch clock sample. The lane sees a merged
+/// pipeline as one request, so the whole group must fit its queue.
+fn select_reads(
+    prefix: &mut VecDeque<QueuedOp<Call>>,
+    shared: SharedConfig,
+    now: Instant,
+) -> Vec<QueuedOp<Call>> {
+    let limits = BatchLimits {
+        commands: shared.batch_commands.min(shared.queue_commands),
+        request_bytes: shared.batch_bytes.min(shared.queue_bytes),
+        reply_bytes: shared.reply.bytes,
+        request_limit: shared.queue_bytes,
+    };
+    let (taken, stop) = drain_reads(prefix, limits, now);
+    // A limit after a valid prefix defers the next read. An empty limit
+    // would put the very same invalid head back at the very same time.
+    if taken.is_empty()
+        && stop == DrainStop::Limit
+        && let Some(invalid) = prefix.pop_front()
+    {
+        invalid
+            .payload
+            .finish(Err(Error::unsent(Kind::TooLarge, Stage::Check)));
+    }
+    taken
+}
+
+#[test]
+fn an_invalid_queued_read_is_removed_in_one_selection_without_losing_its_siblings() {
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(1);
+    let shared = SharedConfig {
+        queue_bytes: 64,
+        batch_bytes: 256,
+        ..SharedConfig::default()
+    };
+    let read = |seq, key: &[u8]| {
+        let (reply, answer) = oneshot::channel();
+        let call = Call {
+            seq,
+            kind: OpKind::Read,
+            request: Request::new("GET").arg(key),
+            script_fallback: None,
+            deadline,
+            policy: RetryPolicy::SafeRead,
+            attempts: 0,
+            reply,
+        };
+        (call.into_read(), answer)
+    };
+    let (a, _a) = read(1, b"a");
+    let (bad, mut rejected) = read(2, &[b'x'; 64]);
+    let (b, _b) = read(3, b"b");
+    let mut prefix = VecDeque::from([a, bad, b]);
+    let first = select_reads(&mut prefix, shared, now);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].payload.seq, 1);
+    assert_eq!(prefix.len(), 2);
+    assert!(select_reads(&mut prefix, shared, now).is_empty());
+    assert_eq!(prefix.len(), 1);
+    assert_eq!(
+        rejected.try_recv().unwrap().unwrap_err(),
+        Error::unsent(Kind::TooLarge, Stage::Check)
+    );
+    let last = select_reads(&mut prefix, shared, now);
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].payload.seq, 3);
+    assert!(prefix.is_empty());
+}
 
 struct Work {
     inner: Arc<Inner>,
@@ -695,29 +801,13 @@ impl Work {
                         if head.kind != OpKind::Read {
                             break;
                         }
-                        let mut call = self.queued.pop_front().expect("front");
-                        let request_bytes = call.request.encoded_len();
-                        let commands = call.request.command_count();
-                        let cancelled = call.gone();
-                        let deadline = call.deadline;
-                        read_prefix.push_back(QueuedOp {
-                            kind: OpKind::Read,
-                            ready: true,
-                            cancelled,
-                            commands,
-                            request_bytes,
-                            expected_reply_bytes: 0,
-                            deadline,
-                            payload: call,
-                        });
+                        read_prefix.push_back(self.queued.pop_front().expect("front").into_read());
                     }
-                    let limits = BatchLimits {
-                        commands: self.inner.config.shared.batch_commands,
-                        request_bytes: self.inner.config.shared.batch_bytes,
-                        reply_bytes: self.inner.config.shared.reply.bytes,
-                        request_limit: self.inner.config.shared.queue_bytes,
-                    };
-                    let (taken, _) = drain_reads(&mut read_prefix, limits, now);
+                    let shared = self.lanes[lane]
+                        .shared
+                        .as_ref()
+                        .expect("a live lane has a connection");
+                    let taken = select_reads(&mut read_prefix, shared.config(), now);
                     // Put any unbatched tail reads back ahead of queued barriers.
                     while let Some(rest) = read_prefix.pop_back() {
                         if !rest.cancelled {
@@ -727,10 +817,7 @@ impl Work {
                     if taken.is_empty() {
                         continue;
                     }
-                    let shared = self.lanes[lane]
-                        .shared
-                        .clone()
-                        .expect("a live lane has a connection");
+                    let shared = shared.clone();
                     if taken.len() == 1 {
                         let mut call = taken.into_iter().next().expect("one").payload;
                         let Some(request) = call.request.duplicate() else {

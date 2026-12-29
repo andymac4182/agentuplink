@@ -67,7 +67,8 @@ pub enum DrainStop {
 
 /// Drop cancelled or expired heads, then take a contiguous run of ready
 /// compatible reads.  A lone read is returned immediately.  A valid read
-/// larger than the batch window is returned alone.
+/// larger than the batch window is returned alone. An empty batch with
+/// [`DrainStop::Limit`] leaves an invalid head for the caller to reject.
 pub fn drain_reads<T>(
     queue: &mut VecDeque<QueuedOp<T>>,
     limits: BatchLimits,
@@ -119,7 +120,9 @@ pub fn drain_reads<T>(
         let next_bytes = request_bytes.saturating_add(next.request_bytes);
         let next_reply = reply_bytes.saturating_add(next.expected_reply_bytes);
         if !taken.is_empty()
-            && (next_commands > limits.commands
+            && (next.commands == 0
+                || next.request_bytes > limits.request_limit
+                || next_commands > limits.commands
                 || next_bytes > limits.request_bytes
                 || next_reply > limits.reply_bytes)
         {
