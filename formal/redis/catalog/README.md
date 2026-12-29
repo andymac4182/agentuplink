@@ -2,19 +2,21 @@
 
 [AU-CATALOG-PROOF-01](../../../docs/tasks.md#switchyard-connection-and-adapter-checks)
 covers the `Carrier::Batches` path in
-[batch.rs](../../../crates/tunnel-catalog/src/redis/batch.rs)
-at `8855727c`. The default verifier checks
-the whole file in the checkout. Historical comparisons use two earlier
-snapshots from Git. See [local evidence](#local-evidence) for the scope
-of each run.
+[batch.rs](../../../crates/tunnel-catalog/src/redis/batch.rs).
+The verifier pins the entire checked-out file, including the owned script
+adapter from `8855727c` and the read-only transport diagnostics accessor.
+It checks both carrier branches of that accessor in source. The Lean and
+Kani models cover the batcher's ticket and queue transitions. Historical
+comparisons use two earlier snapshots from Git. See
+[local evidence](#local-evidence) for each run's scope.
 
 | Source | Check reply counts before delivery | Candidates examined per gather |
 | --- | --- | --- |
-| Default, `8855727c` | Yes | At most 256, including the first |
+| Default, checked-out source | Yes | At most 256, including the first |
 | `--source 356dab14` | Yes | No bound under replenishment |
 | `--source d7223d51` | No | No bound under replenishment |
 
-The current pin adds an owned single-command entry point for Redis scripts.
+The owned single-command entry point passes Redis scripts to the same queue.
 Its call to `Batches::ask` uses the handle deadline and the same `Work::One`
 variant. The Rust bodies extracted by the verifier are byte-for-byte
 identical to those at `629b89f4`. The extracted adapter proof covers
@@ -31,14 +33,14 @@ A lost answer after that point is ambiguous for an outcome-sensitive write.
 | --- | --- |
 | [Ticket](../../../crates/tunnel-catalog/src/redis/batch.rs#L73) | At most one strong compare-exchange from `WAITING` wins per ticket. Only `SENT` and `GIVEN_UP` compete. Neither can be overwritten. Any number of subsequent attempts adds zero dispatches. |
 | [Caller](../../../crates/tunnel-catalog/src/redis/batch.rs#L207) | `has_sent()` tries to give up. A false result precludes any subsequent dispatch on that ticket. A true result means the driver won. The later acquire load after a failed compare-exchange sees a terminal word. |
-| [Adapter](../../../crates/tunnel-catalog/src/redis/batch.rs#L272) | Both request methods pass the handle deadline to `ask`. They clone the command or pipeline. The pipeline keeps its offset and count. A successful single returns the last value of its own group. |
-| [Selection](../../../crates/tunnel-catalog/src/redis/batch.rs#L409) | A receiver observed closed or an item sampled at or after its deadline skips the driver's claim. A previously cancelled ticket also fails. The item is removed and a timeout is attempted. Skipping the claim alone leaves a fresh word waiting. |
-| [FIFO](../../../crates/tunnel-catalog/src/redis/batch.rs#L396) | In receive order, the selected prefix followed by the eligible portion of the unprocessed suffix equals the eligible input. A nonfitting head is deferred **before** its eligibility check, then reconsidered first. Pipelines stand alone. Rejection costs one scan step. Up to 64 commands can win, and the 16 KiB test uses estimated sizes. A large first single can go alone. |
-| [Replies](../../../crates/tunnel-catalog/src/redis/batch.rs#L472) | For ordered, exact-sized successful results, accepted single `i` owns `[i, i+1)` within its call, starting at zero. A lone pipeline forwards its own `offset` and `count` and owns the entire returned group for `[offset, offset+count)`. Splitting work and senders keeps their order. Reversing the senders and popping answers preserves the pairing. A failed send still consumes that sender's group. |
+| [Adapter](../../../crates/tunnel-catalog/src/redis/batch.rs#L280) | Both request methods pass the handle deadline to `ask`. They clone the command or pipeline. The pipeline keeps its offset and count. A successful single returns the last value of its own group. |
+| [Selection](../../../crates/tunnel-catalog/src/redis/batch.rs#L417) | A receiver observed closed or an item sampled at or after its deadline skips the driver's claim. A previously cancelled ticket also fails. The item is removed and a timeout is attempted. Skipping the claim alone leaves a fresh word waiting. |
+| [FIFO](../../../crates/tunnel-catalog/src/redis/batch.rs#L404) | In receive order, the selected prefix followed by the eligible portion of the unprocessed suffix equals the eligible input. A nonfitting head is deferred **before** its eligibility check, then reconsidered first. Pipelines stand alone. Rejection costs one scan step. Up to 64 commands can win, and the 16 KiB test uses estimated sizes. A large first single can go alone. |
+| [Replies](../../../crates/tunnel-catalog/src/redis/batch.rs#L480) | For ordered, exact-sized successful results, accepted single `i` owns `[i, i+1)` within its call, starting at zero. A lone pipeline forwards its own `offset` and `count` and owns the entire returned group for `[offset, offset+count)`. Splitting work and senders keeps their order. Reversing the senders and popping answers preserves the pairing. A failed send still consumes that sender's group. |
 
 The [lane](../../../crates/tunnel-catalog/src/redis/lane.rs#L1576) sets
 `send_before` before running an operation. This resets a stale ticket even
-if the future never runs. [Batches::ask](../../../crates/tunnel-catalog/src/redis/batch.rs#L246)
+if the future never runs. [Batches::ask](../../../crates/tunnel-catalog/src/redis/batch.rs#L254)
 installs a fresh ticket on **first poll**, before reserving queue space.
 It shares that ticket with the queued item. Classify on the same handle
 after the **last poll** and completion or cancellation of that ask, before
@@ -60,7 +62,7 @@ These schedules describe the wrapper with a synthetic clock and sink.
    `send` poll hands A to the sink at 2. There is no recheck before that
    poll. The strict cutoff applies at the per-item sample. A wall-clock
    cutoff at the CAS, first poll, write or execution is stronger.
-2. **First poll can precede acceptance.** [run](../../../crates/tunnel-catalog/src/redis/batch.rs#L372)
+2. **First poll can precede acceptance.** [run](../../../crates/tunnel-catalog/src/redis/batch.rs#L380)
    polls the send future once before spawning a pending continuation.
    In `first_poll_order_does_not_force_sink_acceptance_order` A is marked
    sent. At tick 1 the sink returns pending without accepting A. It
@@ -88,7 +90,7 @@ These schedules describe the wrapper with a synthetic clock and sink.
    The selected count stayed at one while the driver kept scanning. At
    `629b89f4` a claimed head can have at most 255 followers examined before
    handoff. An empty scan with more queued work calls `yield_now`. The
-   [production tests](../../../crates/tunnel-catalog/src/redis/batch.rs#L696)
+   [production tests](../../../crates/tunnel-catalog/src/redis/batch.rs#L704)
    exercise refill and the empty turn. The proof fixture covers selection
    only. Tokio can wait for a concurrent sender inside `try_recv`, and the
    clock can advance between any two samples.
@@ -382,7 +384,9 @@ live Redis, hosted CI or deployment is part of this check.
 ### Bounded scan integration
 
 The integration combines the batcher at `629b89f4` with the adapter
-checks at `2da5bf7f`. The scan comparison has four negative Rust controls.
+checks at `2da5bf7f`. The catalog diagnostics accessor is included in the
+whole-file source pin and separately checked as a read-only carrier
+projection. The scan comparison has four negative Rust controls.
 They stop a turn one item early, charge a refused head twice, let one extra
 item through, or make the budget depend on accepted work. Lean controls
 include preserving the scan budget on refusal, admitting a 257th item and
@@ -390,7 +394,7 @@ reducing the budget only for a closed head. These checks complement
 the production refill test, which exercises the real Tokio channel.
 
 The checkout pin is SHA-256
-`a13e2b1b849fd8c047f329cdf118bd61837212dfc6d9041c6cdeab4ede1a0279`.
+`bdd0ef6a8b431fa341472bc2e579f5fc9855b2e67af7bee41104a27255e6f8d1`.
 The `4fe466bd` source audit passed on all three inputs, including 52 synthetic report
 checks per input. As separate negative checks, the default refused both
 historical snapshots and a changed byte string. The audit rejected each

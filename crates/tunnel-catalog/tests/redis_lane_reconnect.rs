@@ -32,7 +32,7 @@ use tokio::{
 use tunnel_catalog::{
     AuthenticatedConsumer, Catalog, CatalogError, CatalogFixture, CredentialRecord, FixtureDevice,
     GrantSpec, MembershipRecord, MembershipRole, PermissionSet, PrincipalIdentity, RedisCatalog,
-    RedisTransport, ServiceSpec, TenantRecord, UserRecord,
+    RedisLaneCarrier, RedisTransport, ServiceSpec, TenantRecord, UserRecord,
 };
 use uuid::Uuid;
 
@@ -428,6 +428,17 @@ async fn run_transport_scenario(proxied: RedisCatalog, proxy: &SeveringProxy) {
         tenant_id,
         principal_id: user_id,
     };
+    let initial = proxied.transport_diagnostics();
+    for lane in initial
+        .maintenance
+        .iter()
+        .chain(initial.authorization.iter())
+    {
+        assert_eq!(lane.carrier, RedisLaneCarrier::RedisRs);
+        assert!(lane.connected && !lane.reconnecting);
+        assert!(lane.connection.is_none());
+        assert_eq!(lane.reconnect_attempts, 0);
+    }
     let use_every_lane = async || {
         for lane in 0..MAINTENANCE_LANES {
             let device = proxied.resolve_device(&fingerprint, Utc::now()).await;
@@ -453,12 +464,45 @@ async fn run_transport_scenario(proxied: RedisCatalog, proxy: &SeveringProxy) {
     assert_eq!(proxy.accepted(), LANES);
     change(RedisTransport::Authorization).await;
     change(RedisTransport::Authorization).await;
+    let opted_in = proxied.transport_diagnostics();
+    for lane in opted_in
+        .maintenance
+        .iter()
+        .chain(opted_in.authorization.iter())
+    {
+        assert_eq!(lane.carrier, RedisLaneCarrier::RedisTransport);
+        assert!(lane.connected && !lane.reconnecting);
+        let connection = lane.connection.expect("transport queue diagnostics");
+        assert_eq!(connection.queued_commands.limit, 1_024);
+        assert_eq!(connection.queued_bytes.limit, 4 * 1024 * 1024);
+        for gauge in [
+            connection.queued_commands,
+            connection.queued_bytes,
+            connection.active_requests,
+            connection.in_flight_batches,
+            connection.retained_reply_slots,
+        ] {
+            assert!(gauge.current <= gauge.limit && gauge.peak <= gauge.limit);
+        }
+    }
+    assert_eq!(opted_in.returned_to_redis_rs, 0);
     use_every_lane().await;
     assert_eq!(proxy.accepted(), LANES + CHANGED);
 
     proxy.sever_all().await;
     tokio::time::sleep(StdDuration::from_millis(100)).await;
     use_every_lane().await;
+    let recovered = proxied.transport_diagnostics();
+    for lane in recovered
+        .maintenance
+        .iter()
+        .chain(recovered.authorization.iter())
+    {
+        assert_eq!(lane.carrier, RedisLaneCarrier::RedisTransport);
+        assert!(lane.connected && !lane.reconnecting);
+        assert!(lane.reconnect_attempts >= 1);
+        assert!(lane.connection.is_some());
+    }
     assert_eq!(proxy.accepted(), LANES + 2 * CHANGED, "each once");
 
     // Mix positive and negative answers on every lane during handover.
@@ -491,10 +535,28 @@ async fn run_transport_scenario(proxied: RedisCatalog, proxy: &SeveringProxy) {
         change(RedisTransport::Maintenance).await;
     };
     tokio::join!(mixed, switch);
+    let maintenance_only = proxied.transport_diagnostics();
+    assert!(maintenance_only.maintenance.iter().all(|lane| {
+        lane.carrier == RedisLaneCarrier::RedisTransport
+            && lane.connected
+            && lane.connection.is_some()
+    }));
+    assert!(maintenance_only.authorization.iter().all(|lane| {
+        lane.carrier == RedisLaneCarrier::RedisRs && lane.connected && lane.connection.is_none()
+    }));
     use_every_lane().await;
     assert_eq!(proxy.accepted(), LANES + 2 * CHANGED + AUTHORIZATION_LANES);
     change(RedisTransport::Off).await;
     change(RedisTransport::Off).await;
+    let returned = proxied.transport_diagnostics();
+    for lane in returned
+        .maintenance
+        .iter()
+        .chain(returned.authorization.iter())
+    {
+        assert_eq!(lane.carrier, RedisLaneCarrier::RedisRs);
+        assert!(lane.connected && lane.connection.is_none());
+    }
     use_every_lane().await;
     assert_eq!(proxy.accepted(), LANES + 3 * CHANGED);
 }
@@ -509,6 +571,108 @@ async fn m7_severed_redis_lanes_fail_once_then_reconnect_to_the_same_primary() {
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn lanes_change_to_the_transport_and_back_and_no_caller_fails() {
     with_a_severing_proxy(run_transport_scenario).await;
+}
+
+/// Models an older relay still using redis-rs beside a relay that opts its
+/// six supported lanes into `redis-transport`. Both retain the same catalog
+/// schema, primary identity and tenant-scoped authority.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn default_and_opt_in_catalogs_share_the_authoritative_namespace() {
+    let redis_url = std::env::var("TUNNEL_CATALOG_REDIS_URL")
+        .expect("mixed catalog test requires TUNNEL_CATALOG_REDIS_URL");
+    let namespace = format!("test-mixed-catalog-carriers-{}", Uuid::new_v4());
+    let (fixture, tenant_id, user_id, device_id, service_id, fingerprint) = fixture_values();
+    let legacy = RedisCatalog::connect_for_recovery(&redis_url, &namespace, INCARNATION)
+        .await
+        .expect("connect default catalog");
+    legacy
+        .activate_deployment_incarnation()
+        .await
+        .expect("activate shared namespace");
+    legacy
+        .seed_fixture(&fixture)
+        .await
+        .expect("seed shared catalog");
+    let opted_in =
+        RedisCatalog::connect_with_deployment_incarnation(&redis_url, &namespace, INCARNATION)
+            .await
+            .expect("connect opt-in catalog to the same primary and run");
+    opted_in
+        .use_transport(RedisTransport::Authorization)
+        .await
+        .expect("opt in the supported lanes");
+
+    let consumer = AuthenticatedConsumer {
+        tenant_id,
+        principal_id: user_id,
+    };
+    let legacy_device = legacy
+        .resolve_device(&fingerprint, Utc::now())
+        .await
+        .expect("default device check");
+    let opted_device = opted_in
+        .resolve_device(&fingerprint, Utc::now())
+        .await
+        .expect("opt-in device check");
+    assert_eq!(
+        legacy_device.map(|identity| identity.device_id),
+        Some(device_id)
+    );
+    assert_eq!(
+        opted_device.map(|identity| identity.device_id),
+        Some(device_id)
+    );
+
+    let now = Utc::now();
+    assert!(
+        legacy
+            .authorize(&consumer, device_id, service_id, now, now)
+            .await
+            .expect("default authorization")
+            .is_some()
+    );
+    assert!(
+        opted_in
+            .authorize(&consumer, device_id, service_id, now, now)
+            .await
+            .expect("opt-in authorization")
+            .is_some()
+    );
+    let ungranted_service = Uuid::new_v4();
+    assert!(
+        legacy
+            .authorize(&consumer, device_id, ungranted_service, now, now)
+            .await
+            .expect("default denial")
+            .is_none()
+    );
+    assert!(
+        opted_in
+            .authorize(&consumer, device_id, ungranted_service, now, now)
+            .await
+            .expect("opt-in denial")
+            .is_none()
+    );
+    assert!(
+        legacy
+            .transport_diagnostics()
+            .authorization
+            .iter()
+            .all(|lane| lane.carrier == RedisLaneCarrier::RedisRs)
+    );
+    assert!(
+        opted_in
+            .transport_diagnostics()
+            .authorization
+            .iter()
+            .all(|lane| lane.carrier == RedisLaneCarrier::RedisTransport)
+    );
+
+    legacy
+        .cleanup_fixture_namespace()
+        .await
+        .expect("clean shared fixture namespace");
 }
 
 async fn with_a_severing_proxy(scenario: impl AsyncFnOnce(RedisCatalog, &SeveringProxy)) {
