@@ -425,7 +425,9 @@ async fn another_live_redis_cannot_supply_the_first_run_id() {
     let crossed = first.checked(other.plain(), Login::default(), None);
     let error = crossed.connect(soon()).await.unwrap_err();
     assert_eq!(error.kind(), &Kind::Refused("another Redis child"));
-    assert_eq!(error.stage(), Stage::Verify(2));
+    // HELLO 2, HELLO and INFO each answered. The refused HELLO 3
+    // never reached this child and cannot advance the reply count.
+    assert_eq!(error.stage(), Stage::Verify(3));
     let factory = first.factory(Login::default());
     let run = factory.connect(soon()).await.unwrap().identity().clone();
     assert_eq!(factory.connect(soon()).await.unwrap().identity(), &run);
