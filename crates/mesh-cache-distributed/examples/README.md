@@ -59,35 +59,36 @@ engines with production memory and disk stores, bounded tier budgets, separate
 managed Redis owners, exact replica advertisements, and authenticated loopback
 peer reads and writes. It uses a counted synthetic origin and the owned
 disposable Redis fixture. The scenario checks one fill for 100 simultaneous
-cold readers and records that each distinct reader reached both local tiers
-before releasing the origin (#353 slice). It proves a peer hit after clearing
-the requester's local tiers and withdraws the exact advertisement when its
-maintenance worker stops (#367/#368). It composes the managed `RedisBackend`
-path from #366, checks managed `RedisStore` put/get/invalidate (#365), rejects
-one corrupt peer before reusing verified Redis publication (#363 slice),
-checks a shared two-store disk-entry budget (#364 slice), runs the #369 large
-reference adapter, and reads a disk hit after closing and reopening the replica
-store while Redis is stopped.
+cold readers. Each reader must finish a miss on both local tiers before the
+origin can return. The disk worker reserves a key while queued and can charge
+a returned value. A fixed 256 KiB scratch budget allows two charges per reader
+across local and peer traffic. A peer admission refusal fails this phase.
 
-This scenario does not repeat #353's warm, uncoordinated, distinct-key or
-namespace controls; the full #355 refusal, silence, lost-reply and reconnect
-fault matrix;
-#366's uncertain lease-operation and stale-owner faults; the joined #360
-cancellation case; the wider #363 corruption and repair matrix; or the broader
-#364 memory-pressure, pin, headroom, accounting, failed/cancelled-promotion and
-reopen-reconciliation controls. The joined outage case is narrower: it requires
-a managed Redis read to fail within its deadline while the owned process is
-stopped, verifies a reopened disk hit without a peer or origin read, restarts
-that same private loopback Redis, then checks that the same managed owner
-reconnects and completes a store round trip. The corruption case proves the
-bad peer hit was served over the authenticated socket while both requester
-tiers missed before the verified Redis publication supplied the value. The
-pressure case starts two stores at a barrier against one shared entry slot,
-observes one admission and one capacity rejection, frees the admitted slot,
-retries the rejected store, reads its value, and verifies the shared budget is
-returned on close.
+The requester then invalidates both local tiers. Only the next read counts
+toward the healthy peer check. It must find one exact Redis holder, perform
+one authenticated server read, verify the expected bytes and identify the
+serving tier. Holder discovery gets at most one second of the two-second
+peer deadline. A later corrupt peer hit must fall back to the verified Redis
+publication without another origin call. The scenario checks advertisement
+withdrawal on worker shutdown and runs the large-reference adapter through
+both owners with one source read.
 
-Build and supervise the external scenario with:
+The fixture reopens the disk store with empty memory, then stops Redis.
+Both managed owners must report transport failures within their deadlines.
+While Redis is down, the next read must hit disk without a peer or origin
+read. The fixture restarts Redis on the same loopback address. Each
+existing owner must reconnect and pass put, get and invalidate checks.
+A separate pressure case starts two stores at a barrier against one
+shared entry slot. It requires one admission and one refusal, releases the
+winner, retries the other store, reads its value and checks the final budget.
+
+The [qualification matrix](../../../docs/mesh-qualification.md) covers
+the wider cold and warm workload (#353), Redis fault matrix (#355),
+lease uncertainty (#366), cancellation (#360), alternate replica repair
+(#363), and memory and disk pressure (#364). These remain separate controls
+with their own failure conditions.
+
+Run the external scenario from the repository root.
 
 ```sh
 cargo +1.95.0 build --locked -p mesh-cache-distributed \
@@ -101,12 +102,24 @@ python3 -I -B scripts/mesh-qualify.py \
   --output /tmp/mesh-cache-stack.jsonl
 ```
 
-`mesh-qualify.py` accepts a custom case name only with `--binary`; its built-in
-cases keep their existing checks. The fixture requires `redis-server` on
+Use `--binary` to select the external case. The fixture requires `redis-server` on
 `PATH` and only binds loopback sockets. Its source does not claim the joined
 transport-cancellation acceptance from #360 or the complete peer-corruption
 repair controls from #363. The supervisor's `--disable-loopback` control is
 reported as an unavailable required fixture by the scenario binary.
+
+With the source at `272e104df`, seeds 1–20 each passed
+46 checks under Rust 1.95.0 and Redis 8.10.3. Each recorded 100 distinct
+cold readers, one origin fill, one holder hint, one peer-memory hit,
+zero peer read refusals, one corrupt socket hit and a disk hit during
+the outage. Both owners reconnected in every run. All 12 cleanup checks
+passed each time, including worker shutdown, process reaping, port reuse
+and scratch removal. With `--disable-loopback --expect-failure`, the
+supervisor reported an unavailable required fixture and verified teardown.
+
+To repeat the positive series, add `--seed N` for N from 1 to 20 and use a
+different output file for each seed. The [task tracker](../../../docs/tasks.md#shared-mesh-and-performance)
+records the separate live, pressure, feature and proof checks.
 
 ## Feature profiles
 
@@ -118,13 +131,3 @@ reported as an unavailable required fixture by the scenario binary.
 | `redis` | `redis` | Layered cache over a loopback Redis store |
 | `redis_singleflight` | `coordination`, `redis` | Two local fronts, one coordinated fill, cancellation and uncertainty |
 | `cache_stack_qualification` | `cache-stack-qualification` | Opt-in two-engine Redis, memory, disk, authenticated peer, large-reference, and restart fixture |
-
-At `aee3554e2e52f3ebc17b5eeff142cfb4c15ba1a9`, seeds 1–3 each passed
-32 checks under Rust 1.95.0 and Redis 8.10.3. Each run recorded 100 readers
-reaching both local tiers, one counted origin fill, a peer-memory hit,
-and a disk hit after reopening the store while Redis was unavailable.
-The fixture joined its workers, reaped Redis and reclaimed every owned
-port and scratch directory. Strict example Clippy and 45 minimal-feature
-tests passed. With `--disable-loopback`, the supervisor refused to credit
-the run and reported scratch teardown. Wider outage and repair coverage
-is tracked in [#370](https://github.com/andymac4182/agentuplink/issues/370).

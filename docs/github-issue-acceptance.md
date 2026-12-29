@@ -107,6 +107,10 @@ for the live backlog.
 
 ## Verified closures
 
+- [#369](https://github.com/andymac4182/agentuplink/issues/369#issuecomment-8202140626)
+  passed coordinated large-object staging, H2 and H3 transfer, cancellation
+  and budget recovery. [Reproduction and proof scope](mesh-qualification.md#coordinated-large-objects-369).
+
 - [#378](https://github.com/andymac4182/agentuplink/issues/378#issuecomment-8198076110)
   passed all six documented examples, 14 standalone Rust 1.95 profiles, and
   the independent HTTP/2 smoke. The Redis example reconciled an unknown
