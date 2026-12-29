@@ -73,9 +73,9 @@ abandoned stage file. The same concurrent offer is repeated with room for both
 writes as the unconstrained control. A refused admission under pressure and no
 refusals in the control are required for a pass.
 
-Run the focused case with the pinned workspace toolchain:
+Run the focused case with Rust 1.95.0.
 
-    cargo +1.100.1 test --locked -p mesh-cache --all-features \
+    cargo +1.95.0 test --locked -p mesh-cache --all-features \
       --test pressure_qualification -- \
       --exact shared_memory_and_disk_pressure_emits_a_reproducible_report --nocapture
 
@@ -85,6 +85,18 @@ count, free-space observations and refusal events, and freed occupancy. Its
 accounting is the application's TierBudget reservations; it does not measure
 process RSS. Both fixtures are local and synthetic. The runner records scenario
 scratch cleanup in its usual cleanup fields.
+
+At `c23103ec` on macOS arm64, Rust 1.95.0 passed 65 crate and doc tests
+and strict all-feature all-target Clippy. Ten additional focused runs
+each passed all 42 checks and removed their scratch directory. Each run
+admitted six of nine memory offers and 13 of 19 disk offers. The
+unconstrained control admitted both writes. The peak memory charge was
+32 bytes and two entries. The peak disk charge was 181 bytes and two
+entries, with 176 pending headroom bytes and two reservations. The
+probe observed the configured 128-byte floor and refused the intended
+offer once. Cancellation, failed promotion and reopening released every
+reservation and left zero partial stage files. Lean checked five
+theorems and Kani verified two harnesses with five reached covers.
 
 ## Durable Redis restart qualification
 
