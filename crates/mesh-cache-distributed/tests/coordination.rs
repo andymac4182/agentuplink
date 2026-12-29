@@ -349,9 +349,18 @@ impl LeaseBackend for StalledAcquireBackend {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn maintenance_shutdown_conditionally_withdraws_its_exact_advertisement() {
-    let backend = Arc::new(InMemoryBackend::new(32).unwrap());
-    let advertisements =
-        ReplicaAdvertisementCoordinator::new(backend, "tenant-maintenance").unwrap();
+    assert_maintenance_shutdown_withdraws_exact_advertisement(
+        Arc::new(InMemoryBackend::new(32).unwrap()),
+        "tenant-maintenance",
+    )
+    .await;
+}
+
+async fn assert_maintenance_shutdown_withdraws_exact_advertisement<B: LeaseBackend + 'static>(
+    backend: Arc<B>,
+    namespace: &'static str,
+) {
+    let advertisements = ReplicaAdvertisementCoordinator::new(backend, namespace).unwrap();
     let holder = LeaseToken::new();
     let origin = MemoryStore::new(8, 8, 16 * 1024).unwrap();
     origin.put(KEY, VALUE, TTL).await.unwrap();
@@ -451,7 +460,8 @@ async fn redis_replica_advertisements_fence_stale_renewal_and_cleanup() {
         SharedConfig::default(),
     )));
     let advertisements =
-        ReplicaAdvertisementCoordinator::new(backend, "tenant-redis-advertisement").unwrap();
+        ReplicaAdvertisementCoordinator::new(Arc::clone(&backend), "tenant-redis-advertisement")
+            .unwrap();
     let holder = LeaseToken::new();
     let first_hit = Hit {
         value: Bytes::from_static(b"redis replica v1"),
@@ -491,6 +501,12 @@ async fn redis_replica_advertisements_fence_stale_renewal_and_cleanup() {
         replacement.renew().await.unwrap(),
         AdvertisementLeaseState::Current
     );
+
+    assert_maintenance_shutdown_withdraws_exact_advertisement(
+        Arc::clone(&backend),
+        "tenant-redis-maintenance",
+    )
+    .await;
 }
 
 #[derive(Default)]
