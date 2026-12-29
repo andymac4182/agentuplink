@@ -12,7 +12,12 @@ const PORTS: u16 = u16::MAX - FIRST_PORT + 1;
 /// It grants no access: device mTLS and admission do that.
 pub(crate) fn offer_port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    FIRST_PORT + NEXT.fetch_add(1, Ordering::Relaxed) % PORTS
+    port_for_sequence(NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Map a wrapping sequence number to the dynamic port range.
+pub(crate) const fn port_for_sequence(sequence: u16) -> u16 {
+    FIRST_PORT + sequence % PORTS
 }
 
 #[cfg(test)]

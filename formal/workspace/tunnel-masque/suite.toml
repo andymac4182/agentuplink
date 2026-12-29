@@ -1,0 +1,7 @@
+theorems = [
+    "MasqueTarget.dynamic_range",
+    "MasqueTarget.adjacent_offers_differ",
+]
+
+[harnesses]
+dynamic_ports_are_bounded_and_consecutive_offers_differ = 2
