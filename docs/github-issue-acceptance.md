@@ -5,6 +5,23 @@ owns its acceptance criteria. Record the verified revision, command or
 hosted run, and any remaining criteria on the issue before closing it.
 The repository task tracker records local follow-ups and proof coverage.
 
+## Workspace-wide acceptance
+
+- **Redis RESP2**. Verify operations through the shared client against
+  disposable Redis. The compatibility inventory must cover command
+  families, binary request arguments, every RESP2 reply type and
+  connection-scoped modes. Record pipeline, error and recovery cases with
+  the Redis version and exact source revision. Track the work in
+  `REDIS-RESP2-01`.
+- **Formal verification**. Every shared crate and every other workspace
+  crate requires Lean theorems and Kani harnesses for named production
+  invariants. Run both tools against the complete inventory, including
+  the separate Redis catalog suite. Track results in `CRATE-13`.
+- **Rust build performance**. Check crate dependencies, Cargo feature
+  composition and CI entry points for avoidable builds. Compare matched
+  cold, warm, and affected-crate Cargo runs with test and proof coverage
+  intact. Track the work in `CRATE-BUILD-01`.
+
 ## Product milestones
 
 - [#1 M1: Axum multi-user tunnel with CLI mTLS](https://github.com/andymac4182/agentuplink/issues/1)
