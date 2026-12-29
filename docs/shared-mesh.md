@@ -270,8 +270,16 @@ At `9ff60d93`, the 15 Cargo commands for 14 standalone profiles took
 39.26 s on a local macOS arm64 target following an all-feature test build.
 An immediate repeat took 3.72 s, reused 543 reported units, and rebuilt
 only the temporary smoke executable. Both runs produced identical locked
-evidence. These times cover local Cargo commands. Hosted end-to-end
-savings still need a restore hit and its measured download time.
+evidence. These times cover local Cargo commands.
+
+Two hosted Linux x64 jobs used the same Rust 1.95.0 cache key and ran all
+14 profiles. The cache-miss job took 46.09 s from the restore step through
+qualification. Cargo reported 400 fresh units, 115 checks and 76 compiles.
+The next job restored 87 MiB in 1.80 s and took 20.70 s through
+qualification, with 540 fresh units, 47 checks and four compiles. These
+are observations from two hosted runs.
+[Cache miss and save](https://github.com/andymac4182/agentuplink/actions/runs/52572521970/job/162668386833) ·
+[Cache restore](https://github.com/andymac4182/agentuplink/actions/runs/52577642057/job/162686220199).
 
 ## Reusing workspace binaries in acceptance
 

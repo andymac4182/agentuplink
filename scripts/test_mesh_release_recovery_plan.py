@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -199,6 +200,22 @@ class MeshReleaseRecoveryPlanTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("outside their read-only inputs", result.stderr)
         self.assertEqual(original, assessment.read_bytes())
+
+    def test_install_preserves_output_created_by_a_concurrent_planner(self):
+        spec = importlib.util.spec_from_file_location("mesh_release_recovery_plan", SCRIPT)
+        planner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(planner)
+        destination = self.root / "competing-plan.json"
+        link = planner.os.link
+
+        def competing_writer(source, target):
+            target.write_bytes(b"earlier plan")
+            link(source, target)
+
+        with patch.object(planner.os, "link", side_effect=competing_writer):
+            with self.assertRaisesRegex(planner.RecoveryPlanError, "existing output has different contents"):
+                planner.install_once(destination, b"this plan", self.source, [self.bundle])
+        self.assertEqual(destination.read_bytes(), b"earlier plan")
 
 
 if __name__ == "__main__":

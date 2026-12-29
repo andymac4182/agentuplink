@@ -438,19 +438,8 @@ def build_documents(repository, bundle, pins_path, consumer, state_path, reason)
 
 
 def install_once(path, data, repository, protected_dirs):
-    path = Path(path)
-    if path.is_symlink():
-        raise RecoveryPlanError(f"output must not be a symbolic link: {path}")
-    destination = path.resolve()
-    if destination == repository or repository in destination.parents:
-        raise RecoveryPlanError("keep recovery plans and withdrawal markers outside the source checkout")
-    if any(destination == protected or protected in destination.parents for protected in protected_dirs):
-        raise RecoveryPlanError("keep recovery output outside immutable release bundles")
+    destination = preflight_output(path, data, repository, protected_dirs)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists():
-        if not destination.is_file() or destination.read_bytes() != data:
-            raise RecoveryPlanError(f"existing output has different contents: {destination}")
-        return destination
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
     temporary = Path(temporary_name)
     try:
@@ -458,7 +447,11 @@ def install_once(path, data, repository, protected_dirs):
             output.write(data)
             output.flush()
             os.fsync(output.fileno())
-        os.replace(temporary, destination)
+        try:
+            os.link(temporary, destination)
+        except FileExistsError:
+            if CANDIDATE.read_regular(destination, "recovery output") != data:
+                raise RecoveryPlanError(f"existing output has different contents: {destination}")
     finally:
         if temporary.exists():
             temporary.unlink()
