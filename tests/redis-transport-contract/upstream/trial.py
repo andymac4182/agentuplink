@@ -92,11 +92,12 @@ def twin_doctests():
 
 
 def transport_offline_suites():
-    # Unit tests and the three stream-only binaries run in full. Each
+    # Unit tests and stream-only binaries run in full. Each
     # executable with a fixture must match its entire scripted roster.
     regular = fixture("disposable", audit.OFFLINE_FIXTURE)
     audit.suite(audit.transport_options(), audit.TRANSPORT, mode="offline", selected={
         "redis_transport": None, "connect": None, "lease": None, "shared": None,
+        "modes": None, "reply_control": None, "cluster_modes": regular,
         "real": regular | {audit.TLS_GUARD},
         "upstream_tls": fixture("tls_disposable", audit.OFFLINE_FIXTURE),
     })

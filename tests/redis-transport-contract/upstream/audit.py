@@ -42,8 +42,10 @@ if os.name == "posix":
     LIVE_FIXTURE.add("teardown_reports_a_deadline_and_a_missing_directory")
 FIXTURE = OFFLINE_FIXTURE | LIVE_FIXTURE
 FIXTURE_MODULES = {"upstream": "server::disposable", "real": "disposable",
-                   "upstream_tls": "tls_disposable", "redis": "disposable"}
-TRANSPORT = {"redis_transport", "connect", "lease", "shared", "real", "upstream_tls"}
+                   "upstream_tls": "tls_disposable", "redis": "disposable",
+                   "cluster_modes": "disposable"}
+TRANSPORT = {"redis_transport", "connect", "lease", "shared", "modes", "reply_control",
+             "real", "upstream_tls", "cluster_modes"}
 TWIN = {"redis_twin", "redis"}
 CONTRACT_GUARDS = {"setup::guarded_login", "server::replacement"}
 TLS_GUARD = "cancelled_tls_dial_cannot_redirect_a_reconnect"
@@ -442,7 +444,7 @@ def execute(transport):
     if transport:
         crate = suite(transport_options(), TRANSPORT, mode="full")
         require(TLS_GUARD in crate["real"], "missing Transport TLS cancellation check")
-        for binary in ("real", "upstream_tls"):
+        for binary in sorted(crate.keys() & FIXTURE_MODULES.keys()):
             crate[binary] = separate_fixture(crate[binary], binary)
         existing = set().union(*crate.values())
         require(len(existing) == sum(map(len, crate.values())), "ambiguous Transport test names")
