@@ -4,30 +4,10 @@ use http::{HeaderMap, Method, header, request::Parts};
 use hyper::ext::Protocol as Extended;
 use tunnel_connector::{Protocol, Target, TargetHost};
 
-/// How a client asks.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Form {
-    /// `CONNECT host:port`.  Nothing in it but the name in TLS says which
-    /// proxy it is for.
-    Classic,
-    /// `connect-tcp` or `connect-udp` at the template, as an upgrade of
-    /// HTTP/1.1 or an extended CONNECT.
-    Capsules,
-    /// A WebSocket at the template, for what lets nothing else pass and for
-    /// browsers: binary messages of a connection's bytes, or of one datagram.
-    WebSocket,
-}
+mod form;
 
-impl Form {
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Classic => "connect",
-            Self::Capsules => "capsules",
-            Self::WebSocket => "websocket",
-        }
-    }
-}
+pub use form::Form;
+use form::{Upgrade, upgrade_form};
 
 /// What a request to connect says.
 pub struct Asked {
@@ -69,21 +49,30 @@ pub fn asked(parts: &Parts) -> Option<Asked> {
         });
     }
     let (protocol, target) = Target::in_path(parts.uri.path())?;
-    let is = |token: &str| match parts.extensions.get::<Extended>() {
-        Some(extended) => parts.method == Method::CONNECT && extended.as_str() == token,
+    let extended = parts.extensions.get::<Extended>();
+    let upgrade = match extended {
+        Some(_) => Upgrade::Extended {
+            connect: parts.method == Method::CONNECT,
+        },
         None => {
-            parts.method == Method::GET
-                && has_token(&parts.headers, header::CONNECTION, "upgrade")
-                && has_token(&parts.headers, header::UPGRADE, token)
+            let get = parts.method == Method::GET;
+            Upgrade::Legacy {
+                get,
+                connection_upgrade: get && has_token(&parts.headers, header::CONNECTION, "upgrade"),
+            }
         }
     };
-    let form = if is("websocket") {
-        Form::WebSocket
-    } else if is(protocol.upgrade_token()) {
-        Form::Capsules
-    } else {
-        return None;
-    };
+    let form = upgrade_form(upgrade, |form| {
+        let token = match form {
+            Form::WebSocket => "websocket",
+            Form::Capsules => protocol.upgrade_token(),
+            Form::Classic => return false,
+        };
+        match extended {
+            Some(value) => value.as_str() == token,
+            None => has_token(&parts.headers, header::UPGRADE, token),
+        }
+    })?;
     Some(Asked { form, target })
 }
 
@@ -122,6 +111,26 @@ mod tests {
                 "{uri}"
             );
         }
+    }
+
+    #[test]
+    fn extended_connect_requires_the_connect_method_and_matching_protocol() {
+        let path = "/.well-known/masque/udp/localhost/53/";
+        let extended = |method, protocol: &'static str| {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .extension(Extended::from_static(protocol))
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket")
+        };
+
+        assert_eq!(
+            read(extended(Method::CONNECT, "connect-udp")),
+            Some((Form::Capsules, Some("udp:localhost:53".to_owned())))
+        );
+        assert_eq!(read(extended(Method::GET, "websocket")), None);
+        assert_eq!(read(extended(Method::CONNECT, "connect-tcp")), None);
     }
 
     #[test]

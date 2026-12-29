@@ -1,0 +1,9 @@
+theorems = [
+    "ConnectUpgrade.extended_requires_connect",
+    "ConnectUpgrade.legacy_requires_get_and_connection_upgrade",
+    "ConnectUpgrade.websocket_precedes_capsules",
+    "ConnectUpgrade.capsules_require_matching_token",
+]
+
+[harnesses]
+upgrade_requires_the_carrier_method_and_token = 5
