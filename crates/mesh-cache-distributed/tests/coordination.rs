@@ -10,8 +10,8 @@ use mesh_cache_distributed::{
     },
 };
 use mesh_coordination::{
-    AcquireOutcome, BackendError, BackendFuture, HolderAdvertisement, InMemoryBackend, Lease,
-    LeaseBackend, LeaseKey, LeaseToken, MAX_TTL, MutationOutcome, PublishedOutcome, PublishedValue,
+    AcquireOutcome, BackendFuture, HolderAdvertisement, InMemoryBackend, Lease, LeaseBackend,
+    LeaseKey, LeaseToken, MAX_TTL, MutationOutcome, PublishedOutcome, PublishedValue,
 };
 use mesh_test_support::qualification::{
     Counts, FixtureState, Load, RunMetadata, Scenario, ScenarioContext, ScenarioDescriptor,
@@ -416,8 +416,10 @@ async fn stalled_advertisement_backend_does_not_hold_reads_or_worker_shutdown() 
         advertisements,
         holder: LeaseToken::new(),
     };
-    let mut config = EngineConfig::default();
-    config.operation_timeout = Duration::from_millis(5);
+    let config = EngineConfig {
+        operation_timeout: Duration::from_millis(5),
+        ..EngineConfig::default()
+    };
     let (engine, maintenance) = Engine::new(
         config,
         MemoryStore::new(8, 8, 16 * 1024).unwrap(),
