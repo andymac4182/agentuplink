@@ -153,6 +153,14 @@ verified restoration after an executable mismatch, a failed restart, and
 a service left running the old executable. The preflight did not restart
 the demo.
 
+The existing demo has wide HTTP windows and uses the default idle-socket
+policy. A separate preflight on that host validated the proposed
+120-second parking window, quiet TLS and a loopback-only metrics listener
+against the active configuration. The configuration digest and live relay
+process stayed the same. The updated rollout pairs these settings with an
+attested build that contains the idle-timer fix. Its local rehearsal
+also verified restoration when the private metrics check failed.
+
 ## Check a saved trial offline
 
 Use one opt-in `relay_groups` stdout JSONL file or `-` for stdin. Pin the duration,
