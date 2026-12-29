@@ -1,3 +1,5 @@
+harness_timeout_seconds = 300
+
 theorems = [
   "TunnelProtocol.encoded_length_respects_frame_ceiling",
   "TunnelProtocol.window_update_validation_contract",
@@ -6,6 +8,7 @@ theorems = [
 
 [harnesses]
 decoder_preserves_all_fields_from_a_valid_network_order_header = 1
+one_byte_data_frame_encode_decode_round_trip = 1
 window_update_rejects_every_nonzero_acknowledgement = 1
 data_frame_rejects_zero_sequence = 1
 encoded_length_adds_the_fixed_header_to_payload_length = 1

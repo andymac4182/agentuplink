@@ -55,6 +55,42 @@ fn decoder_preserves_all_fields_from_a_valid_network_order_header() {
 }
 
 #[kani::proof]
+#[kani::unwind(80)]
+fn one_byte_data_frame_encode_decode_round_trip() {
+    let payload_byte: u8 = kani::any();
+    let mut payload = Vec::with_capacity(1);
+    payload.push(payload_byte);
+    let epoch: u64 = kani::any();
+    let generation: u64 = kani::any();
+    let ack: u64 = kani::any();
+    let original = Frame::data(epoch, generation, 1, 1, ack, payload);
+
+    let encoded = original.encode().expect("constructed DATA frame is valid");
+    assert_eq!(encoded.len(), HEADER_LEN + 1);
+    assert!(encoded.len() <= MAX_FRAME_LEN);
+    assert_eq!(encoded[0], b'A');
+    assert_eq!(encoded[1], b'T');
+    assert_eq!(encoded[2], b'U');
+    assert_eq!(encoded[3], b'N');
+    assert_eq!(encoded[64], payload_byte);
+
+    let decoded = Frame::decode(&encoded).expect("encoded frame decodes");
+    assert_eq!(decoded.version, original.version);
+    assert_eq!(decoded.kind, original.kind);
+    assert_eq!(decoded.flags, original.flags);
+    assert_eq!(decoded.epoch, epoch);
+    assert_eq!(decoded.generation, generation);
+    assert_eq!(decoded.stream_id, 1);
+    assert_eq!(decoded.sequence, 1);
+    assert_eq!(decoded.ack, ack);
+    assert_eq!(decoded.window, 0);
+    assert_eq!(decoded.payload.len(), 1);
+    assert_eq!(decoded.payload[0], payload_byte);
+
+    kani::cover!(payload_byte == 0, "zero DATA byte");
+}
+
+#[kani::proof]
 #[kani::unwind(1)]
 fn window_update_rejects_every_nonzero_acknowledgement() {
     let acknowledgement: u64 = kani::any();
