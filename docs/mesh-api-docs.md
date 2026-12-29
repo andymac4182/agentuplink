@@ -76,7 +76,7 @@ migration is inferred when those inputs are absent. These are Git-source
 artifacts under the existing `publish = false` policy; this staging step does
 not enable registry publication.
 
-The release workflow in #381 remains a separate gate. API staging does not
-qualify a release or meet the required integration, performance, source
-compatibility, Rust 1.95, clean-consumer, immutable-tag or retry-rehearsal
-requirements.
+The [#381 candidate dry run](mesh-candidate-release.md) is a separate gate.
+API staging does not qualify a release or meet the required integration,
+performance, source compatibility, Rust 1.95, clean-consumer, immutable-tag
+or retry-rehearsal requirements by itself.

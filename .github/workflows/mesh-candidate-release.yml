@@ -1,0 +1,132 @@
+name: Shared mesh candidate dry run
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_commit:
+        description: Full 40-character candidate commit
+        required: true
+        type: string
+      release_id:
+        description: Shared mesh release identifier
+        required: true
+        type: string
+      previous_release:
+        description: Previous supported shared mesh release identifier
+        required: true
+        type: string
+      previous_commit:
+        description: Full commit of the previous supported release
+        required: true
+        type: string
+      evidence_run_id:
+        description: Successful qualification run that uploaded all required evidence
+        required: true
+        type: string
+      evidence_artifact:
+        description: Artifact containing the documented evidence bundle
+        required: true
+        default: mesh-candidate-evidence
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: mesh-candidate-${{ inputs.release_id }}
+  cancel-in-progress: false
+
+jobs:
+  dry-run:
+    # The verifier is taken from trusted main. Candidate source is checked out
+    # separately and never receives a write token or release credentials.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out trusted verifier
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/heads/main
+          path: verifier
+          persist-credentials: false
+
+      - name: Require an immutable candidate commit input
+        env:
+          CANDIDATE_COMMIT: ${{ inputs.candidate_commit }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$CANDIDATE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Candidate must be a full 40-character lowercase commit ID"
+            exit 1
+          fi
+
+      - name: Check out exact candidate and available tags
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.candidate_commit }}
+          fetch-depth: 0
+          path: candidate
+          persist-credentials: false
+
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Confirm the evidence run is successful on the exact candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_COMMIT: ${{ inputs.candidate_commit }}
+          EVIDENCE_RUN_ID: ${{ inputs.evidence_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$EVIDENCE_RUN_ID" =~ ^[0-9]+$ ]]
+          workflow_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml" --jq '.id')"
+          metadata="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$EVIDENCE_RUN_ID" \
+            --jq '[.status, .conclusion, .head_sha, .head_branch, .event, (.workflow_id | tostring), .head_repository.full_name] | @tsv')"
+          expected=$'completed\tsuccess\t'"$CANDIDATE_COMMIT"$'\tmain\tpush\t'"$workflow_id"$'\t'"$GITHUB_REPOSITORY"
+          if [[ "$metadata" != "$expected" ]]; then
+            echo "::error::Evidence must come from a successful main push CI run on the exact candidate commit"
+            exit 1
+          fi
+
+      - name: Download prerequisite evidence bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.evidence_run_id }}
+          name: ${{ inputs.evidence_artifact }}
+          path: evidence
+
+      - name: Resolve locked source metadata
+        working-directory: candidate
+        run: cargo fetch --locked
+
+      - name: Assemble and verify candidate without publication
+        env:
+          CANDIDATE_COMMIT: ${{ inputs.candidate_commit }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          PREVIOUS_RELEASE: ${{ inputs.previous_release }}
+          PREVIOUS_COMMIT: ${{ inputs.previous_commit }}
+        run: |
+          set -euo pipefail
+          python3 -I -B "$GITHUB_WORKSPACE/verifier/scripts/mesh-candidate-release.py" \
+            --repository "$GITHUB_WORKSPACE/candidate" \
+            --evidence-dir "$GITHUB_WORKSPACE/evidence" \
+            --release "$RELEASE_ID" \
+            --candidate "$CANDIDATE_COMMIT" \
+            --previous-release "$PREVIOUS_RELEASE" \
+            --previous-commit "$PREVIOUS_COMMIT" \
+            --notes docs/mesh-release-notes.md \
+            --output "$RUNNER_TEMP/mesh-candidate-release"
+
+      - name: Save checked dry-run bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mesh-candidate-dry-run-${{ inputs.release_id }}
+          path: ${{ runner.temp }}/mesh-candidate-release
+          if-no-files-found: error
+          retention-days: 30

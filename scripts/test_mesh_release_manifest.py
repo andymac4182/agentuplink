@@ -180,6 +180,10 @@ rust-version = "1.95"
         self.assertEqual(consumer.returncode, 0, consumer.stderr)
         self.assertEqual(local.stdout, consumer.stdout)
         result = json.loads(local.stdout)
+        self.assertEqual(
+            result["workspace_manifest_sha256"],
+            hashlib.sha256((self.source / "Cargo.toml").read_bytes()).hexdigest(),
+        )
         self.assertEqual(result["previous"]["source_commit"], self.previous)
         self.assertNotEqual(
             result["previous"]["protocol_patches"]["quinn-proto"]["tree"],

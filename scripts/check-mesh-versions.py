@@ -22,7 +22,7 @@ def dependencies(manifest):
             yield from config.get(section, {}).items()
 
 
-def check(root, cargo):
+def check(root=ROOT, cargo="cargo"):
     manifest = read_manifest(root / "Cargo.toml")
     workspace = manifest["workspace"]
     inventory = workspace["metadata"]["mesh-libraries"]
@@ -73,10 +73,12 @@ def check(root, cargo):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repository", type=Path, default=ROOT,
+                        help="candidate Git checkout to inspect")
     parser.add_argument("--cargo", default="cargo", help="Cargo executable used to check the lockfile")
     args = parser.parse_args()
     try:
-        check(ROOT, args.cargo)
+        check(args.repository.resolve(), args.cargo)
     except (OSError, ValueError, KeyError) as error:
         raise SystemExit(f"Mesh version check failed: {error}") from error
 

@@ -363,6 +363,7 @@ def manifest_for(args):
         "source_commit": candidate,
         "packages": packages,
         "protocol_patches": patches,
+        "workspace_manifest_sha256": root_digest,
         "workspace_lock_sha256": lock_digest,
         "previous": {
             "release": release_id(args.previous_release),
