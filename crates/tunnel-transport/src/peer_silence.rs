@@ -22,12 +22,9 @@
 //!
 //! [`PeerTransportError::Silent`]: crate::PeerTransportError::Silent
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
 use tokio::{
@@ -161,6 +158,7 @@ impl LastLook {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     /// A look can be a quarter of a second old.  What it found is no reason to
     /// fail a request that the peer has begun to answer again.
