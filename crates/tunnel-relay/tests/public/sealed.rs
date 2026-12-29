@@ -38,6 +38,7 @@ fn sealing(host: &Host, only: bool) -> Sealing {
         origin,
         only,
         direct: None,
+        ask: false,
     }
 }
 
@@ -100,7 +101,7 @@ async fn seen(app: &mut Connection, body: &str) -> std::io::Result<Value> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn an_app_hears_from_the_machine_how_to_reach_it_without_the_relay() {
-    let deployment = Deployment::empty().await;
+    let mut deployment = Deployment::empty().await;
     addresses::add_home(&deployment).await;
     let home = deployment.tenant("home");
     let host = Host::start(&home.relay_url).await;
@@ -138,8 +139,18 @@ async fn an_app_hears_from_the_machine_how_to_reach_it_without_the_relay() {
     seen(&mut app, "").await.expect("an answer");
     assert_eq!(app.direct(), Some(std::slice::from_ref(&at)));
 
-    let near = tokio::net::TcpStream::connect(&at).await.expect("there");
-    let mut near = app::connect_websocket(near, &at, invite.machine, &key, None, None)
+    // Reconnect with the same client key and the learned address after the
+    // relay has actually stopped.
+    deployment.stop_relay().await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), seen(&mut app, ""))
+            .await
+            .expect("the old relay connection ends")
+            .is_err()
+    );
+    let saved = &app.direct().expect("a saved address")[0];
+    let near = tokio::net::TcpStream::connect(saved).await.expect("there");
+    let mut near = app::connect_websocket(near, saved, invite.machine, &key, None, None)
         .await
         .expect("a connection");
     let got = seen(&mut near, "near").await.expect("an answer");
@@ -150,6 +161,7 @@ async fn an_app_hears_from_the_machine_how_to_reach_it_without_the_relay() {
     // Started without it, the machine names the address to nobody any more.
     running.stop().await;
     drop((app, near));
+    deployment.restart().await;
     let running = deployment.connect_sealed(&token, "machine", Some(with(None)));
     running.ready().await;
     let mut app = open(&deployment, &address(), invite.machine, &key, None)
@@ -160,6 +172,9 @@ async fn an_app_hears_from_the_machine_how_to_reach_it_without_the_relay() {
     assert!(tokio::net::TcpStream::connect(&at).await.is_err());
     let invite = store.invite(INVITE_LASTS).expect("files").expect("one");
     assert!(invite.direct.is_empty());
+    running.stop().await;
+    host.stop();
+    deployment.stop().await;
 }
 
 async fn plainly(deployment: &Deployment) -> Answer {

@@ -9,7 +9,7 @@
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,10 @@ const LOOK_AGAIN: Duration = Duration::from_secs(5);
 const TRY_AGAIN: Duration = Duration::from_secs(5);
 /// After a connection that could not be taken.
 const PAUSE: Duration = Duration::from_millis(100);
+/// As long as the app lets a request last.
+const ASKED: Duration = Duration::from_secs(30);
+/// As many addresses as an invite may name.
+const MOST_DIRECT: usize = 8;
 
 /// Who may connect at all.  Whoever does still has to be let in.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -215,6 +219,93 @@ async fn accept(listener: &TcpListener, from: From, machine: &Arc<Machine>) {
         // stranger fill a disk.
         open.spawn(async move { drop(serving.await) });
     }
+}
+
+/// Take connections for a while when an app asks, and nowhere until then.
+pub(super) async fn serve_asked(machine: &Arc<Machine>, observer: &dyn Observer) {
+    let Some(mut asks) = machine.asks() else {
+        return std::future::pending().await;
+    };
+    let mut listener: Option<TcpListener> = None;
+    let mut until = Instant::now();
+    let mut open = JoinSet::new();
+    let mut said = Vec::new();
+    loop {
+        let wait = until.saturating_duration_since(Instant::now());
+        tokio::select! {
+            asked = asks.recv() => {
+                let Some(asked) = asked else {
+                    return;
+                };
+                if listener.is_none() {
+                    match TcpListener::bind("0.0.0.0:0").await {
+                        Ok(bound) => listener = Some(bound),
+                        Err(error) => {
+                            observer.note(&format!("sealed connections on request: {error}"));
+                            let _ = asked.reply.send(Vec::new());
+                            continue;
+                        }
+                    }
+                }
+                until = Instant::now() + ASKED;
+                let port = listener
+                    .as_ref()
+                    .and_then(|listener| listener.local_addr().ok())
+                    .map(|at| at.port())
+                    .unwrap_or(0);
+                let at = addresses_on(port);
+                machine.at_passing(at.clone());
+                if said != at {
+                    observer.event(&Event::Direct { at: at.clone() });
+                    said = at.clone();
+                }
+                let _ = asked.reply.send(at);
+            }
+            accepted = async {
+                match &listener {
+                    Some(listener) => listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Ok((socket, peer)) = accepted else {
+                    tokio::time::sleep(PAUSE).await;
+                    continue;
+                };
+                let Ok(here) = socket.local_addr() else {
+                    continue;
+                };
+                if !is_near(peer.ip(), here.ip()) {
+                    continue;
+                }
+                let _ = socket.set_nodelay(true);
+                let place = machine.place().await;
+                let serving = machine.serve_directly(place, socket, here.to_string());
+                open.spawn(async move { drop(serving.await) });
+            }
+            Some(_) = open.join_next() => {}
+            () = tokio::time::sleep(wait), if listener.is_some() => {
+                listener = None;
+                said.clear();
+                machine.at_passing(Vec::new());
+            }
+        }
+    }
+}
+
+/// Where this machine would be reached on `port`.
+fn addresses_on(port: u16) -> Vec<String> {
+    let mut all = Vec::new();
+    for ip in own_addresses(false) {
+        let address = SocketAddr::new(ip, port).to_string();
+        if !all.contains(&address) {
+            all.push(address);
+        }
+    }
+    if all.is_empty() && port > 0 {
+        all.push(SocketAddr::from((Ipv4Addr::LOCALHOST, port)).to_string());
+    }
+    all.truncate(MOST_DIRECT);
+    all
 }
 
 #[cfg(test)]

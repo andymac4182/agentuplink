@@ -75,6 +75,7 @@ impl Sealed {
             origin,
             only: self == Self::Only,
             direct,
+            ask: false,
         })
     }
 }

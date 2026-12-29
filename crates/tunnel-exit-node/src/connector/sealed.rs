@@ -70,6 +70,8 @@ pub struct Sealing {
     /// Take them at an address of this machine too.  The relay hears nothing
     /// of it.
     pub direct: Option<Direct>,
+    /// Take them for a while when an app asks, and nowhere until then.
+    pub ask: bool,
 }
 
 /// What a caller gets where only sealed connections are taken.
@@ -79,6 +81,7 @@ pub(super) struct Sealed {
     machine: Arc<Machine>,
     only: bool,
     direct: Option<Direct>,
+    ask: bool,
     hostname: watch::Sender<String>,
     /// Where the HTTP proxy leads such a connection, once it needs to.
     door: OnceCell<(LoopbackOrigin, AbortOnDropHandle<()>)>,
@@ -112,6 +115,7 @@ impl Sealed {
             machine: Arc::new(machine.with_files(files())),
             only: sealing.only,
             direct: sealing.direct,
+            ask: sealing.ask,
             hostname: watch::Sender::new(String::new()),
             door: OnceCell::new(),
         })
@@ -124,6 +128,12 @@ impl Sealed {
     /// Take the connections that come to this machine itself, until it is
     /// dropped.
     pub(super) async fn serve_directly(&self, observer: &dyn Observer) {
+        if self.ask {
+            // Invites are not to name an address that lasts only while asked.
+            let _ = self.machine.at_directly(Vec::new()).await;
+            direct::serve_asked(&self.machine, observer).await;
+            return;
+        }
         let Some(direct) = &self.direct else {
             // Invites are not to name an address that an earlier run had.  An
             // app that is told of one all the same goes by the relay.

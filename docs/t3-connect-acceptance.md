@@ -228,6 +228,16 @@ and reason. Line 14 remains open for that rejection. The guest smoke passed
 after the restart, the temporary tenant was removed, and the relay reported
 ready.
 
+A follow-up on the same release used separate signed upload URLs for each
+60 MiB request. Curl received HTTP 413 and the origin's size-limit message
+over HTTP/1.1 in 2.1 seconds and over HTTP/2 in 1.8 seconds. An HTTP/1.1
+request with `Expect: 100-continue` also received the message in 1.9 seconds.
+An isolated Chrome 159 session recorded HTTP 204 for 1 MiB and HTTP 413
+for 60 MiB in its HTTP/2 resource timings. The Chrome probe did not finish
+reading the response text. The Node 26.0.0 fetch harness saw a stream
+closure. The expected message is verified through curl. The browser-facing
+check still needs to show the message to the caller.
+
 ## The released files on a Mac
 
 On 26 December 2026 the connector of `v0.1.0-main.51887027534.fd4de2bdaca8` for

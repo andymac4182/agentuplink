@@ -109,6 +109,51 @@ An unknown mutation outcome may have committed. The engine surfaces it
 without retrying the origin. A cancelled owner stops renewing and the
 lease expires.
 
+### Origin amplification qualification
+
+The `coordination` integration target implements the shared
+[`Scenario`](../mesh-test-support/src/qualification.rs) contract. Its
+`cache-origin-amplification-*` JSONL record includes five measurements:
+100 simultaneous cold reads of one identity, a warm read, 100 uncoordinated
+reads, and distinct-key and isolated-namespace controls. Each measurement
+reports counted origin attempts and fills, leaders and followers, follower
+acquisition attempts, the 5-second read deadline, latency percentiles, and
+remaining owners. The report's amplification is origin attempts divided by
+unique cache identities. Input keys and values are synthetic.
+
+Run the in-process scenario with Rust 1.95:
+
+```sh
+AGENT_UPLINK_REVISION="$(git rev-parse HEAD)" \
+AGENT_UPLINK_TOOLCHAIN="$(rustc +1.95.0 --version)" \
+cargo +1.95.0 test --locked -p mesh-cache-distributed --features coordination \
+  --test coordination origin_amplification_qualification_reports_memory_controls \
+  -- --exact --nocapture
+```
+
+For cross-process coordination, start a fresh disposable Redis on loopback in
+one terminal:
+
+```sh
+redis-server --bind 127.0.0.1 --port 16379 --save '' --appendonly no
+```
+
+Then run the ignored Redis scenario in another terminal and stop the server
+after the test exits:
+
+```sh
+AGENT_UPLINK_REVISION="$(git rev-parse HEAD)" \
+AGENT_UPLINK_TOOLCHAIN="$(rustc +1.95.0 --version)" \
+REDIS_TWIN_TEST_ADDRESS=127.0.0.1:16379 \
+cargo +1.95.0 test --locked -p mesh-cache-distributed \
+  --features 'coordination redis' --test coordination \
+  origin_amplification_qualification_reports_redis_controls \
+  -- --exact --ignored --nocapture
+```
+
+Use only a disposable Redis instance dedicated to this run; the test opens
+100 independent connections and does not manage the Redis process.
+
 ### Large objects
 
 Use [`stream::verify_to_stage`](src/stream.rs) with an object-delimited

@@ -665,6 +665,7 @@ async fn a_proof_for_one_connection_is_worth_nothing_on_another() {
     let foreign = app::connect_with(
         link::stream(socket),
         home.machine.fingerprint(),
+        &key,
         None,
         |_| key.hello(&[7; 32], None),
     );
@@ -675,6 +676,65 @@ async fn a_proof_for_one_connection_is_worth_nothing_on_another() {
         Ended::Refused(Refusal::BadHello)
     ));
     assert_eq!(home.requests(), before);
+}
+
+#[tokio::test]
+async fn a_tls_client_certificate_is_required() {
+    let home = Home::new().await;
+    let (app, end) = duplex(1 << 16);
+    let machine = home.machine.clone();
+    let served = tokio::spawn(async move { machine.serve_tls(end, HOST).await });
+    let mut config = app::client_config(home.machine.fingerprint())
+        .unwrap()
+        .with_no_client_auth();
+    config.alpn_protocols = vec![crate::ALPN.to_vec()];
+    let connection = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(rustls::pki_types::ServerName::try_from(HOST).unwrap(), app);
+    // A TLS 1.3 client can finish sending its handshake before it reads the
+    // server's alert. Check the server's result while keeping the client alive.
+    let _client = connection.await;
+    let Ended::Failed(error) = served.await.unwrap() else {
+        panic!("the machine accepted TLS without a client certificate");
+    };
+    assert_eq!(
+        error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<rustls::Error>()),
+        Some(&rustls::Error::NoCertificatesPresented),
+    );
+    assert_eq!(home.requests(), 0);
+}
+
+#[tokio::test]
+async fn a_hello_cannot_enroll_a_different_key_from_the_certificate() {
+    let home = Home::new().await;
+    let invite = home.invite();
+    let key = AppKey::generate().unwrap();
+    let other = AppKey::generate().unwrap();
+    let (app, end) = duplex(1 << 16);
+    let machine = home.machine.clone();
+    let served = tokio::spawn(async move { machine.serve_tls(end, HOST).await });
+    let mut http = app::connect_with(app, invite.machine, &key, Some(HOST), |exported| {
+        other.hello(exported, Some((&invite, "app")))
+    })
+    .await
+    .unwrap();
+    assert!(ask(&mut http, "").await.is_err());
+    assert!(matches!(
+        served.await.unwrap(),
+        Ended::Refused(Refusal::BadHello)
+    ));
+    assert_eq!(home.requests(), 0);
+    assert!(home.store.approved().unwrap().is_empty());
+
+    let (app, end) = duplex(1 << 16);
+    let served = home.serve(end);
+    let mut http = open(app, invite.machine, &key, Some(&invite))
+        .await
+        .unwrap();
+    assert!(ask(&mut http, "paired").await.unwrap().ends_with("paired"));
+    drop(http);
+    served.await.unwrap();
 }
 
 /// One exchange over a relay that flips a bit of byte `at` of one direction.

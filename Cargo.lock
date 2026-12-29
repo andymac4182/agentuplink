@@ -2086,6 +2086,7 @@ dependencies = [
  "bytes",
  "mesh-cache",
  "mesh-coordination",
+ "mesh-test-support",
  "redis-transport",
  "sha2",
  "tempfile",

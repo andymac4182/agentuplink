@@ -108,27 +108,38 @@ fn sealing(mode: Option<&str>, origin: Option<&str>) -> Result<Option<Sealing>, 
         origin,
         only,
         direct: None,
+        ask: false,
     }))
 }
 
-/// `listen` as `ADDRESS:PORT`, `from` as `near` or `anywhere`, and `at` as
-/// addresses with commas between.
+/// `listen` as `ADDRESS:PORT` or `ask`, `from` as `near` or `anywhere`, and
+/// `at` as addresses with commas between.
 fn direct(
     listen: Option<&str>,
     from: Option<&str>,
     at: Option<&str>,
-) -> Result<Option<Direct>, CliError> {
+) -> Result<(Option<Direct>, bool), CliError> {
     let Some(listen) = listen else {
         return match from.or(at) {
-            None => Ok(None),
+            None => Ok((None, false)),
             Some(_) => Err(config_error("RELAY_CONNECTOR_DIRECT is not set")),
         };
     };
-    Direct::parse(listen, from, at).map(Some).ok_or_else(|| {
-        config_error(
-            "RELAY_CONNECTOR_DIRECT is an address and a port, RELAY_CONNECTOR_DIRECT_FROM near or anywhere, and RELAY_CONNECTOR_DIRECT_AT hosts and ports with commas between",
-        )
-    })
+    if listen == "ask" {
+        return match from.or(at) {
+            None => Ok((None, true)),
+            Some(_) => Err(config_error(
+                "RELAY_CONNECTOR_DIRECT ask takes no RELAY_CONNECTOR_DIRECT_FROM or RELAY_CONNECTOR_DIRECT_AT",
+            )),
+        };
+    }
+    Direct::parse(listen, from, at)
+        .map(|direct| (Some(direct), false))
+        .ok_or_else(|| {
+            config_error(
+                "RELAY_CONNECTOR_DIRECT is an address and a port, ask, RELAY_CONNECTOR_DIRECT_FROM near or anywhere, and RELAY_CONNECTOR_DIRECT_AT hosts and ports with commas between",
+            )
+        })
 }
 
 /// `off`, or whether nothing else is taken.
@@ -169,19 +180,22 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
                 text("RELAY_CONNECTOR_SEALED")?.as_deref(),
                 text("RELAY_CONNECTOR_SEALED_ORIGIN")?.as_deref(),
             )?;
-            let direct = direct(
+            let (direct, ask) = direct(
                 text("RELAY_CONNECTOR_DIRECT")?.as_deref(),
                 text("RELAY_CONNECTOR_DIRECT_FROM")?.as_deref(),
                 text("RELAY_CONNECTOR_DIRECT_AT")?.as_deref(),
             )?;
-            match (&mut sealing, direct) {
-                (Some(sealing), direct) => sealing.direct = direct,
-                (None, Some(_)) => {
+            match (&mut sealing, direct, ask) {
+                (Some(sealing), direct, ask) => {
+                    sealing.direct = direct;
+                    sealing.ask = ask;
+                }
+                (None, Some(_), _) | (None, None, true) => {
                     return Err(config_error(
                         "RELAY_CONNECTOR_DIRECT needs RELAY_CONNECTOR_SEALED on or only",
                     ));
                 }
-                (None, None) => {}
+                (None, None, false) => {}
             }
             sealing
         },
@@ -253,12 +267,14 @@ mod tests {
         ] {
             assert!(sealing(Some(mode), origin).is_err(), "{mode} {origin:?}");
         }
-        assert!(matches!(direct(None, None, None), Ok(None)));
+        assert!(matches!(direct(None, None, None), Ok((None, false))));
         assert!(matches!(
             direct(Some("0.0.0.0:7443"), None, None),
-            Ok(Some(_))
+            Ok((Some(_), false))
         ));
+        assert!(matches!(direct(Some("ask"), None, None), Ok((None, true))));
         assert!(direct(Some("7443"), None, None).is_err());
+        assert!(direct(Some("ask"), Some("near"), None).is_err());
         assert!(direct(None, Some("anywhere"), None).is_err());
     }
 }

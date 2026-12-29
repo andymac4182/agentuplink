@@ -50,6 +50,7 @@ async fn an_older_end_gets_what_it_knows() {
         zstd: false,
         tickets: Vec::new(),
         direct: Vec::new(),
+        passing: false,
     };
     assert_eq!(expected, older);
 
@@ -60,7 +61,7 @@ async fn an_older_end_gets_what_it_knows() {
     let request = format!("ws://{HOST}{PATH}").into_client_request().unwrap();
     let (socket, _) = tokio_tungstenite::client_async(request, app).await.unwrap();
     let machine = home.machine.fingerprint();
-    let mut http = app::connect_with(link::stream(socket), machine, None, |exported| {
+    let mut http = app::connect_with(link::stream(socket), machine, &key, None, |exported| {
         let hello = key.hello(exported, None)?;
         Ok(Hello {
             zstd: false,

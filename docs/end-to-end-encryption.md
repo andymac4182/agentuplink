@@ -1,8 +1,8 @@
 # End-to-end encryption
 
-Status, 26 December 2026: an experiment. The [machine's end](#the-machines-end) is in
-`tunnel-exit-node` and off unless you ask for it. No app speaks it yet, so the relay can still read
-what it carries for everyone. Nobody outside has reviewed it, and its protocol can still change.
+Status, 29 December 2026: an experiment. The [machine's end](#the-machines-end) is in
+`tunnel-exit-node` and off by default. The T3 Code desktop client supports sealed connections.
+The protocol can still change, and outside review is pending.
 [What was tested](#what-was-tested).
 
 The recommended way is a second encrypted connection, from the app to the machine, inside the one that exists today. The relay and CloudFront keep carrying it but can no longer open it.
@@ -80,11 +80,14 @@ Version 0, which may change without notice.
 
 1. The app opens a WebSocket at `/agentuplink/sealed/0` of the machine's address, or a TLS connection that
    the relay passes through. The machine takes both, with the same key.
-2. Inside is TLS 1.3 with the key exchange X25519MLKEM768 and ALPN `agentuplink-sealed/0`. The app goes on
-   only if the machine's P-256 key has the SHA-256 from the link. Nothing is resumed.
-3. The app sends its own P-256 public key and a signature over a value that only this TLS connection has
-   (RFC 9266's idea, with a label of our own). An app that is new adds the secret. A signature from
-   another connection is worthless.
+2. Inside is mutual TLS 1.3 with the key exchange X25519MLKEM768 and ALPN `agentuplink-sealed-mtls/0`.
+   The app checks the machine's P-256 key against the SHA-256 pin from the link. The machine requires a
+   client certificate and verifies the app's TLS signature. Both certificates carry the existing pairing
+   keys. Neither side resumes a session.
+3. The app's hello must name the same P-256 key as the client certificate and sign a value exported
+   from this connection. The machine checks whether that key is already approved. A new app also sends
+   its one-time secret through TLS. An app presenting a different key or an invalid invite gets no
+   service access.
 4. The machine answers `welcome`, or `refused` and why. Only then does it read any HTTP/2.
 5. HTTP/2 carries requests, and WebSockets as RFC 8441 has them, to the one service on the machine.
 
@@ -94,6 +97,10 @@ It works the same for a service that the relay reaches as byte streams and for o
 The relay needs no change for the WebSocket. What it tells the machine changes nothing here: the service that
 encrypted connections lead to is the one named on the machine, and the lists of apps and invites are files
 on it, under `sealed` in its state directory.
+
+The desktop checks the machine pin before sending the hello, invite or requests. Its TLS library can
+send the app's public certificate during the handshake, so an endpoint that actively impersonates a
+machine can see that certificate before the desktop rejects the pin.
 
 The service hears the address that the app asked for, as `Host` and `X-Forwarded-Host`, and its scheme as
 `X-Forwarded-Proto`. An app that gives its own windows a local address can so sign requests for that one
@@ -122,8 +129,8 @@ unpack, so an older app or machine gets plain bodies.
 
 **Opening costs one round trip more than an unencrypted connection.** The app's first TLS message goes along with
 the request for the WebSocket, in the header `X-Sealed-Hello`. A machine that read it says so in its answer, and
-otherwise the app sends it again. Nothing of the app's own is in it. Its key and its first request follow once
-the machine has proved its key, so nothing that a relay could repeat ever changes anything.
+otherwise the app sends it again. The app's client certificate goes inside the TLS handshake. The hello,
+invite and service request follow only after the app verifies the machine's pin.
 
 **A crowd of strangers doesn't push an app out.** Anyone can open a connection, and an app far away needs some
 round trips to show who it is. So its request also carries `X-Sealed-Pass`: base64url of
@@ -131,9 +138,7 @@ round trips to show who it is. So its request also carries `X-Sealed-Pass`: base
 `SHA-256("agentuplink-sealed-pass-key-1\0" || x)`, where `x` is the app's public key as an uncompressed point, or for
 a new link its secret as text. Both only travel encrypted, so strangers can't make a pass, and
 to the relay each one looks new. A pass gives a place to finish the handshake in. It lets nobody in, and one that
-somebody read and repeats never costs an app a connection it has. Update app and machine
-soon after each other: with a version before 27 December 2026 on one side they still connect, but the pass counts for
-nothing, so in a crowd that app waits like a stranger. An app has a key of its own for each machine,
+somebody read and repeats never costs an app a connection it has. An app has a key of its own for each machine,
 because a machine that knew it could make passes for another one.
 
 The relay carries only 48 streams to one machine at once, for everybody. It takes a stranger's back as soon as the
@@ -158,8 +163,8 @@ gets a place all the same: it shows the relay [a ticket](sealed-crowds.md).
 
 ### Without the relay
 
-An experiment on top of the experiment, and off unless you ask for it. The machine can take the same connections
-itself, at an address and a port that you choose. On a home or office network the app then doesn't need the relay,
+An experiment on top of the experiment. The machine can take the same connections
+itself, at an address and a port that you choose, or for a while when an app asks (`--direct ask`). On a home or office network the app then doesn't need the relay,
 and it works when the relay is down.
 
 ```sh
@@ -213,7 +218,7 @@ changes T3 Code's settings over a connection that isn't encrypted to the machine
 a damaged one.
 
 **An address proves nothing, only the key does.** A café can have another machine at `192.168.1.5`. The app checks
-the key before it sends anything of its own, gives up on that one without a warning and goes by the relay. A wrong
+the key before sending the hello or any requests, gives up on that address and goes by the relay. A wrong
 key by the relay still stops the app and says so, because the relay finds the machine by its name.
 
 **What an app should do** (T3 Code's Mac app does, on the branch `sealed-direct` of our fork):
@@ -399,8 +404,10 @@ The rule is that nothing the relay says about a key counts. The app learns a mac
 
 1. The machine makes its key when it's set up. The key never leaves it.
 2. It shows a QR code, and the same thing as a link to copy for a server without a screen. Both hold the machine's address, the fingerprint of its key and a secret that works once.
-3. The app connects through the relay and goes on only if the far end proves it has that key.
-4. The app then sends the secret through the encrypted connection, so the machine knows this is the device that saw the code. It adds the app's key to its list.
+3. The app connects directly or through the relay. It verifies the machine's pinned key, and the machine
+   verifies that the app holds the private key for its client certificate.
+4. The app sends the secret through the encrypted connection. The machine verifies the secret before
+   adding the certificate's key to its list.
 
 One scan therefore proves both sides. The relay never sees the fingerprint or the secret.
 
@@ -459,7 +466,9 @@ This is about the whole design. What exists is the machine's end above and the b
 
 ### Older versions
 
-Nothing released breaks by itself. An older app or machine keeps using today's way, and the relay needs no protocol change, because it already carries plain WebSockets. The one setting that shuts older apps out is `only`, which somebody has to choose for a machine ([table](#the-machines-end)).
+Upgrade the sealed app and connector together. The mutual TLS ALPN is required on both direct and relayed
+sealed connections. Existing pairing records and invites remain usable after the upgrade. The relay
+continues to carry the existing WebSocket path.
 
 ### What T3 Code needs
 

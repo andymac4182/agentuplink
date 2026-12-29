@@ -1,6 +1,11 @@
 //! The machine's end.
 
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::IpAddr,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -11,7 +16,7 @@ use rcgen::PublicKeyData;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::watch,
+    sync::{mpsc, oneshot, watch},
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
@@ -32,6 +37,7 @@ use crate::{
     provider, read_frame,
     room::{Guest, Room},
     share::{FEW_FILES, Shares},
+    tls::{AppKeyProof, client_key},
     to_sign, write_frame,
 };
 
@@ -66,6 +72,28 @@ fn read_first(header: &HeaderValue) -> Option<Vec<u8>> {
 /// What a connection that came directly holds until its app is in.
 type Turn = (Place, Option<Handshake>);
 
+/// An app asked this machine to take a connection itself for a while.
+pub struct Ask {
+    /// Where the app is on its networks.
+    pub here: Vec<String>,
+    /// Where this machine then takes those connections.
+    pub reply: oneshot::Sender<Vec<String>>,
+}
+
+/// How long an app waits for that answer.
+const OFFER: Duration = Duration::from_secs(2);
+/// As many addresses as an app may name.
+const MOST_HERE: usize = 32;
+
+/// Addresses an app may name, and no others.
+fn nearby(here: &[String]) -> Vec<String> {
+    here.iter()
+        .filter(|address| address.parse::<IpAddr>().is_ok())
+        .take(MOST_HERE)
+        .cloned()
+        .collect()
+}
+
 /// How a connection ended.
 #[derive(Debug)]
 pub enum Ended {
@@ -95,6 +123,8 @@ pub struct Machine {
     pub(crate) before_settings: Option<Arc<tokio::sync::Notify>>,
     pub(crate) room: Room,
     direct: watch::Sender<Vec<String>>,
+    passing: watch::Sender<Vec<String>>,
+    asks: OnceLock<mpsc::Sender<Ask>>,
     expected: Expected,
     bounds: Bounds,
     shares: Shares,
@@ -130,10 +160,12 @@ impl Machine {
             .self_signed(&key)
             .map_err(io::Error::other)?;
         let private = PrivatePkcs8KeyDer::from(key.serialize_der());
-        let mut config = rustls::ServerConfig::builder_with_provider(provider())
+        let provider = provider();
+        let client_verifier = AppKeyProof(provider.signature_verification_algorithms);
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(io::Error::other)?
-            .with_no_client_auth()
+            .with_client_cert_verifier(Arc::new(client_verifier))
             .with_single_cert(vec![certificate.der().clone()], private.into())
             .map_err(io::Error::other)?;
         config.alpn_protocols = vec![ALPN.to_vec()];
@@ -155,6 +187,8 @@ impl Machine {
             before_settings: None,
             room: Room::default(),
             direct: watch::Sender::default(),
+            passing: watch::Sender::default(),
+            asks: OnceLock::new(),
             expected: Expected::new(),
             bounds: Bounds::new(),
             shares: Shares::new(FEW_FILES),
@@ -205,6 +239,39 @@ impl Machine {
         tokio::task::spawn_blocking(move || store.set_direct(&direct))
             .await
             .map_err(io::Error::other)?
+    }
+
+    /// Take requests to listen for a while.  Only one listener may.
+    pub fn asks(&self) -> Option<mpsc::Receiver<Ask>> {
+        let (asks, asked) = mpsc::channel(8);
+        self.asks.set(asks).ok().map(|()| asked)
+    }
+
+    /// Where it takes those connections until the app asks again, or nowhere.
+    pub fn at_passing(&self, mut direct: Vec<String>) {
+        direct.truncate(MOST_DIRECT);
+        self.passing.send_replace(direct);
+    }
+
+    /// The addresses this welcome names, and whether they last only while asked.
+    async fn ways(&self, here: Vec<String>) -> (Vec<String>, bool) {
+        if !here.is_empty()
+            && let Some(asks) = self.asks.get()
+        {
+            let (reply, answered) = oneshot::channel();
+            if asks.send(Ask { here, reply }).await.is_ok()
+                && let Ok(Ok(direct)) = timeout(OFFER, answered).await
+                && !direct.is_empty()
+            {
+                return (direct, true);
+            }
+        }
+        let passing = self.passing.borrow().clone();
+        if passing.is_empty() {
+            (self.direct.borrow().clone(), false)
+        } else {
+            (passing, true)
+        }
     }
 
     /// What the relay is to know the tickets of this machine's apps by.
@@ -475,6 +542,18 @@ impl Machine {
             .await
             .map_err(in_time)?
             .map_err(Ended::Failed)?;
+        let session = tls.get_ref().1;
+        if session.alpn_protocol() != Some(ALPN) {
+            return Err(Ended::Failed(io::Error::other(
+                "sealed mutual TLS ALPN required",
+            )));
+        }
+        let certificate = session
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .ok_or_else(|| Ended::Failed(io::Error::other("sealed client certificate required")))?;
+        let tls_key =
+            client_key(certificate).map_err(|error| Ended::Failed(io::Error::other(error)))?;
         let hello: Hello = timeout(step, read_frame(&mut tls))
             .await
             .map_err(in_time)?
@@ -485,12 +564,18 @@ impl Machine {
             .export_keying_material([0; 32], EXPORTER, None)
             .map_err(|error| Ended::Failed(io::Error::other(error)))?;
         let unpacks = hello.zstd;
-        let app = self.check(&exported, hello).await;
+        let here = nearby(&hello.here);
+        let app = self.check(&exported, &tls_key, hello).await;
+        let (direct, passing) = match &app {
+            Ok(_) => self.ways(here).await,
+            Err(_) => (Vec::new(), false),
+        };
         let answer = match app {
             Ok(app) => Answer::Welcome {
                 zstd: true,
                 tickets: self.tickets(app).await,
-                direct: self.direct.borrow().clone(),
+                direct,
+                passing,
             },
             Err(why) => Answer::Refused { why },
         };
@@ -517,10 +602,18 @@ impl Machine {
         }
     }
 
-    async fn check(&self, exported: &[u8; 32], hello: Hello) -> Result<Fingerprint, Refusal> {
+    async fn check(
+        &self,
+        exported: &[u8; 32],
+        tls_key: &[u8],
+        hello: Hello,
+    ) -> Result<Fingerprint, Refusal> {
         let key = URL_SAFE_NO_PAD
             .decode(&hello.key)
             .map_err(|_| Refusal::BadHello)?;
+        if key != tls_key {
+            return Err(Refusal::BadHello);
+        }
         let signature = URL_SAFE_NO_PAD
             .decode(&hello.signature)
             .map_err(|_| Refusal::BadHello)?;

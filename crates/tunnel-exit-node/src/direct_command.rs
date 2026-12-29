@@ -69,6 +69,7 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
         origin: action.origin,
         only: true,
         direct: Some(action.direct),
+        ask: false,
     };
     open_files::ask_for_more();
     let stop = CancellationToken::new();

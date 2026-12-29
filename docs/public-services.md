@@ -605,7 +605,7 @@ tunnel-exit-node connector --version  # {"protocol":1,"version":"..."}
 | `NODE_EXTRA_CA_CERTS` | Optional PEM, trusted beside the public CAs |
 | `RELAY_CONNECTOR_SEALED` | Optional: `off` (the default), `on` or `only`. Take [connections that the relay cannot read](end-to-end-encryption.md#the-machines-end), an experiment |
 | `RELAY_CONNECTOR_SEALED_ORIGIN` | The loopback address those lead to, such as `127.0.0.1:3000`. Needed unless that is off |
-| `RELAY_CONNECTOR_DIRECT` | Optional, when those are `on` or `only`: an address and a port of this machine, such as `0.0.0.0:7443`, to take them [without the relay](end-to-end-encryption.md#without-the-relay) too. On a café's Wi-Fi strangers can try to connect there, so a computer that travels should have its Tailscale address here, or nothing |
+| `RELAY_CONNECTOR_DIRECT` | Optional, when those are `on` or `only`: an address and a port of this machine, such as `0.0.0.0:7443`, to take them [without the relay](end-to-end-encryption.md#without-the-relay) too, or `ask` to take them for a while when an app asks. On a café's Wi-Fi strangers can try to connect there, so a computer that travels should have its Tailscale address here, or nothing |
 | `RELAY_CONNECTOR_DIRECT_FROM` | Optional: `near` (the default), for [addresses that look near](end-to-end-encryption.md#without-the-relay), or `anywhere` |
 | `RELAY_CONNECTOR_DIRECT_AT` | Optional: hosts with ports that lead there as well, with commas between, for apps to be told |
 

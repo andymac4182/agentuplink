@@ -643,6 +643,7 @@ web_origins = ["https://app.example.test"]
             origin: tunnel_connector::LoopbackOrigin::new("127.0.0.1", 9).expect("an origin"),
             only: false,
             direct: None,
+            ask: false,
         });
         self.connect_sealed(token, machine, sealing)
     }
