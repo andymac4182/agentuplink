@@ -1460,7 +1460,9 @@ enum OwnerCleanupItem {
 /// never the terminal-cleanup overflow signal).
 #[derive(Clone)]
 struct CleanupDispatcher {
-    tx: mpsc::Sender<OwnerCleanupItem>,
+    /// A claim left parked for direct release at shutdown must not keep
+    /// the worker alive. Its backlog fallback still works after detaching.
+    tx: Option<mpsc::Sender<OwnerCleanupItem>>,
     pending: Arc<AtomicUsize>,
     refused: Arc<AtomicBool>,
     refused_count: Arc<AtomicUsize>,
@@ -1475,6 +1477,10 @@ struct CleanupDispatcher {
 
 impl CleanupDispatcher {
     fn enqueue(&self, item: OwnerCleanupItem) {
+        let Some(tx) = &self.tx else {
+            self.keep_or_refuse(item, "closed");
+            return;
+        };
         // Items already kept go first: a new one queues behind them.
         if !self.backlog.is_empty() {
             self.keep_or_refuse(item, "saturated");
@@ -1486,7 +1492,7 @@ impl CleanupDispatcher {
         // release this reservation immediately rather than counting work
         // that was never queued.
         self.pending.fetch_add(1, Ordering::AcqRel);
-        match self.tx.try_send(item) {
+        match tx.try_send(item) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(item)) => {
                 self.pending.fetch_sub(1, Ordering::AcqRel);
@@ -1520,7 +1526,7 @@ impl CleanupDispatcher {
     /// closed, so the caller can leave the item where it is (task row
     /// M6-C179).  `take` returning `None` also returns `false`.
     fn enqueue_if_room(&self, take: impl FnOnce() -> Option<OwnerCleanupItem>) -> bool {
-        let Ok(permit) = self.tx.try_reserve() else {
+        let Some(permit) = self.tx.as_ref().and_then(|tx| tx.try_reserve().ok()) else {
             return false;
         };
         let Some(item) = take() else {
@@ -1540,7 +1546,7 @@ impl CleanupDispatcher {
         backlog: OwnerBacklog,
     ) -> Self {
         Self {
-            tx,
+            tx: Some(tx),
             pending,
             refused,
             refused_count: Arc::new(AtomicUsize::new(0)),
@@ -1911,6 +1917,16 @@ impl ClaimHandoffs {
     /// handoff.  Guards already parked stay parked.
     fn close(&mut self) {
         self.closed = true;
+    }
+
+    /// The worker cannot finish draining its queue while even one parked
+    /// claim holds a sender. Preserve the armed identity and the supervisor's
+    /// fallback in place, without copying the overflow into another queue.
+    fn detach_remaining_senders(&mut self) {
+        debug_assert!(self.closed);
+        for parked in self.guards.values_mut() {
+            parked.dispatcher.tx = None;
+        }
     }
 
     /// Close the registry and take the next armed guard's cleanup item; the
@@ -2832,7 +2848,7 @@ impl CleanupWorker {
         });
         Self {
             dispatcher: Some(CleanupDispatcher {
-                tx,
+                tx: Some(tx),
                 pending,
                 refused: Arc::new(AtomicBool::new(false)),
                 refused_count: Arc::new(AtomicUsize::new(0)),
@@ -24744,6 +24760,7 @@ impl RelayActor {
             let claims = &mut self.cleanup_state.claims;
             while dispatcher.enqueue_if_room(|| claims.take_next_after_end()) {}
         }
+        self.cleanup_state.claims.detach_remaining_senders();
         // Shutting the worker down drops its dispatcher, the last one the
         // actor holds, so the worker drains what its queue accepted and ends.
         if let Some(cleanup) = self.cleanup.take()
@@ -39859,12 +39876,7 @@ mod cleanup_tests {
 
         for _ in 0..CLEANUP_QUEUE_CAPACITY {
             pending.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            worker
-                .dispatcher
-                .as_ref()
-                .expect("dispatcher")
-                .tx
-                .try_send(OwnerCleanupItem::Token(queued_owner.clone()))
+            tx.try_send(OwnerCleanupItem::Token(queued_owner.clone()))
                 .expect("test queue capacity");
         }
 
@@ -40111,6 +40123,31 @@ mod cleanup_tests {
             None,
             "a claim parked in a registry dropped undrained was left to lease expiry"
         );
+    }
+
+    /// A cancellation between detaching overflow senders and releasing
+    /// the parked items must preserve the exact token for the supervisor.
+    #[test]
+    fn a_detached_parked_claim_retains_its_backlog_fallback() {
+        let (backlog, mut drain) = super::OwnerBacklog::new(1);
+        let (tx, mut rx) = mpsc::channel(CLEANUP_QUEUE_CAPACITY);
+        let dispatcher =
+            CleanupDispatcher::for_test(tx, Arc::default(), Arc::default(), backlog.clone());
+        let mut claims = super::ClaimHandoffs::default();
+        let mut armed = claims.deposit(Some(super::OwnerClaimCleanup::new(dispatcher)));
+        armed.arm_token(owner_token(65));
+        claims.close();
+        claims.detach_remaining_senders();
+        assert!(rx.is_closed());
+        drop(claims);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert!(
+            matches!(drain.pop_front(), Some(OwnerCleanupItem::Token(token)) if token == owner_token(65))
+        );
+        assert!(backlog.is_empty());
     }
 
     /// **Task row M6-C278 item 12.** With the cleanup worker already gone
