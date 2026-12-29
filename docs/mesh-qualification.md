@@ -64,6 +64,46 @@ child exits nonzero as expected, and the runner still verifies cleanup. This
 lets a consumer report an intentionally detected defect without turning the
 qualification command into a false green.
 
+## Redis outage qualification
+
+`crates/mesh-cache-distributed/tests/redis_outage_qualification.rs` adds the
+consumer-side #355 scenario to the same runner. Its loopback RESP fixture
+records a refused dial, holds one connected read silent, and commits an
+`INCR` before dropping its reply. Eight safe readers contend against the
+configured owner and shared queues; the report includes attempt and dial caps,
+outcomes against original deadlines, queue peaks and gauges after recovery,
+elapsed recovery and cleanup, and whether the fixture port can be rebound. A later GET
+must observe the single committed increment. A verified local cache hit is
+allowed without a lease lookup; after a cold miss, a committed-but-unknown
+lease acquire that returns no reply must fail before origin access or fenced
+publication.
+
+Run the scenario from the repository root with the pinned toolchain:
+
+```sh
+AGENT_UPLINK_REVISION="$(git rev-parse HEAD)" \
+AGENT_UPLINK_TOOLCHAIN="$(rustc +1.100.1 --version)" \
+cargo +1.100.1 test --locked -p mesh-cache-distributed \
+  --features coordination --test redis_outage_qualification -- \
+  --exact redis_owner_outage_qualification_reports_bounded_recovery --nocapture
+```
+
+The focused companion suites retain the existing refusal, silence, deadline,
+overload, dropped-INCR and fenced-cache controls:
+
+```sh
+cargo +1.100.1 test --locked -p redis-transport --test connect --test owner
+cargo +1.100.1 test --locked -p mesh-cache-distributed --features coordination --test engine
+```
+
+For the Redis coordination adapter's existing committed-acquire/lost-reply
+control, run its ignored loopback Redis test when `redis-server` is installed:
+
+```sh
+cargo +1.100.1 test --locked -p mesh-coordination --features redis --test redis -- \
+  --ignored dropped_redis_reply_reports_unknown_without_replaying_the_acquire
+```
+
 ## JSONL report contract
 
 Each output line is one scenario record with schema version `1`:
