@@ -30,6 +30,7 @@ mod reply_control;
 mod request;
 mod script;
 mod shared;
+mod tracking;
 mod words;
 
 mod atomics {
@@ -65,6 +66,10 @@ pub use reply_control::{
 pub use request::{Place, Reply, Request};
 pub use script::{PreparedScript, Script};
 pub use shared::{Shared, SharedConfig};
+pub use tracking::{
+    Invalidation, InvalidationConnection, InvalidationReader, TrackingConfig, TrackingData,
+    TrackingPair,
+};
 
 /// Share a stream whose server the caller has already verified.  For tests
 /// and measurements: everybody else has a [`Factory`].

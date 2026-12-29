@@ -37,6 +37,14 @@ theorems = [
   "RedisReplication.ack_offset_stays_within_the_delivered_history",
   "RedisReplication.ack_offset_does_not_regress",
   "RedisReplication.accepted_delivery_stays_within_signed_limit",
+    "RedisTracking.one_operation_begins_only_when_ready",
+    "RedisTracking.completion_returns_only_a_busy_socket",
+    "RedisTracking.failed_or_cancelled_operation_closes_every_state",
+    "RedisTracking.redirected_client_id_must_be_positive",
+    "RedisTracking.optin_caching_requires_one_ordinary_command",
+    "RedisTracking.optin_caching_rejects_nonordinary_commands",
+    "RedisTracking.invalidation_batches_are_nonempty_and_bounded",
+    "RedisTracking.invalidation_batches_reject_empty_frames",
 ]
 
 [harnesses]
@@ -65,3 +73,7 @@ snapshot_progress_is_bounded_and_overflow_safe = 3
 fixed_snapshot_pull_never_exceeds_either_bound = 2
 replication_ack_offset_is_history_bounded_and_monotone = 6
 replication_ack_delivery_never_crosses_signed_offset_limit = 4
+tracking_state_allows_only_one_owned_operation_and_closes_on_failure = 5
+tracking_redirect_requires_a_positive_client_id = 3
+optin_caching_admits_exactly_one_ordinary_command = 4
+invalidation_key_batches_are_nonempty_and_bounded = 3

@@ -41,6 +41,9 @@ mod monitor_state;
 #[path = "../../../crates/redis-transport/src/reply_control/state.rs"]
 mod reply_control_state;
 
+#[path = "../../../crates/redis-transport/src/tracking/state.rs"]
+mod tracking_state;
+
 #[kani::proof]
 fn declared_items_fit_only_with_overhead_and_minimum_wire_bytes() {
     let bytes: usize = kani::any();
@@ -571,6 +574,82 @@ fn asking_target_requires_the_ack_and_cannot_be_started_twice() {
 
 #[path = "../../../crates/redis-transport/src/replication/ack.rs"]
 mod ack;
+fn arbitrary_tracking_state() -> tracking_state::State {
+    use tracking_state::State;
+
+    match kani::any::<u8>() % 3 {
+        0 => State::Ready,
+        1 => State::Busy,
+        _ => State::Closed,
+    }
+}
+
+fn arbitrary_tracking_event() -> tracking_state::Event {
+    use tracking_state::Event;
+
+    match kani::any::<u8>() % 3 {
+        0 => Event::Begin,
+        1 => Event::Complete,
+        _ => Event::Failed,
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn tracking_state_allows_only_one_owned_operation_and_closes_on_failure() {
+    use tracking_state::{Event, State, transition};
+
+    let state = arbitrary_tracking_state();
+    let event = arbitrary_tracking_event();
+    let found = transition(state, event);
+    let expected = match (state, event) {
+        (_, Event::Failed) => Some(State::Closed),
+        (State::Ready, Event::Begin) => Some(State::Busy),
+        (State::Busy, Event::Complete) => Some(State::Ready),
+        _ => None,
+    };
+    assert_eq!(found, expected);
+    assert_eq!(transition(State::Busy, Event::Begin), None);
+    assert_eq!(transition(State::Closed, Event::Begin), None);
+
+    kani::cover!(state == State::Ready && event == Event::Begin);
+    kani::cover!(state == State::Busy && event == Event::Complete);
+    kani::cover!(event == Event::Failed);
+    kani::cover!(state == State::Busy && event == Event::Begin);
+    kani::cover!(state == State::Closed && event == Event::Begin);
+}
+
+#[kani::proof]
+fn tracking_redirect_requires_a_positive_client_id() {
+    let client_id: i64 = kani::any();
+    assert_eq!(tracking_state::client_id_is_valid(client_id), client_id > 0);
+    kani::cover!(client_id == 1 && tracking_state::client_id_is_valid(client_id));
+    kani::cover!(client_id == 0 && !tracking_state::client_id_is_valid(client_id));
+    kani::cover!(client_id == -1 && !tracking_state::client_id_is_valid(client_id));
+}
+
+#[kani::proof]
+fn optin_caching_admits_exactly_one_ordinary_command() {
+    let commands: usize = kani::any();
+    let ordinary: bool = kani::any();
+    let admitted = tracking_state::cached_request_allowed(commands, ordinary);
+    assert_eq!(admitted, commands == 1 && ordinary);
+    kani::cover!(commands == 0 && ordinary && !admitted);
+    kani::cover!(commands == 1 && ordinary && admitted);
+    kani::cover!(commands == 2 && ordinary && !admitted);
+    kani::cover!(commands == 1 && !ordinary && !admitted);
+}
+
+#[kani::proof]
+fn invalidation_key_batches_are_nonempty_and_bounded() {
+    let count: usize = kani::any();
+    let maximum: usize = kani::any();
+    let admitted = tracking_state::invalidation_count_allowed(count, maximum);
+    assert_eq!(admitted, count > 0 && count <= maximum);
+    kani::cover!(count == 1 && maximum == 1 && admitted);
+    kani::cover!(count == 2 && maximum == 1 && !admitted);
+    kani::cover!(count == 0 && maximum == 1 && !admitted);
+}
 
 #[path = "../../../crates/redis-transport/src/replication/limits.rs"]
 mod replication_limits;

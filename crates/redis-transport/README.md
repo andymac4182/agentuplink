@@ -67,6 +67,19 @@ channels to share a slot ([`SSUBSCRIBE`](https://redis.io/docs/latest/commands/s
 The exclusive API waits for every acknowledgement from a command before it
 accepts another command, while `next` pulls one bounded frame at a time.
 
+RESP2 client tracking uses two factory-verified, caller-owned connections. The
+invalidation socket reads its own `CLIENT ID` and subscribes to
+`__redis__:invalidate`; the data socket enables `CLIENT TRACKING ON REDIRECT`
+with `OPTIN`. Each `TrackingData::cache_next` sends `CLIENT CACHING YES`,
+requires exact `+OK`, then sends one ordinary command on that same data socket
+under the same absolute deadline. The pull reader accepts bounded message
+arrays of keys and a null flush marker. Losing either handle fails closed;
+there is no local cache, reconnect, replay or resubscribe. Callers must
+discard their cache if the invalidation stream fails and handle Redis's
+documented race between a read reply and its invalidation.
+
+Official wire references: [CLIENT TRACKING](https://redis.io/docs/latest/commands/client-tracking/), [CLIENT CACHING](https://redis.io/docs/latest/commands/client-caching/), [CLIENT ID](https://redis.io/docs/latest/commands/client-id/), and [client-side caching](https://redis.io/docs/latest/develop/reference/client-side-caching/). `CLIENT NO-EVICT` and `CLIENT NO-TOUCH` remain refused because they are separate persistent connection settings. `SCRIPT DEBUG` remains refused because it starts Redis's Lua debugger protocol.
+
 The Pub/Sub qualification passed 238 enabled Redis Transport tests and
 strict Clippy on Rust 1.95. The production-linked suite passed 12 Lean
 theorems and 13 Kani harnesses with 38 reached covers. The tests include

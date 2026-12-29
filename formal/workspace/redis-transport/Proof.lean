@@ -413,3 +413,66 @@ theorem accepted_delivery_stays_within_signed_limit
   split at h <;> simp_all
 
 end RedisReplication
+
+namespace RedisTracking
+
+inductive State where
+  | ready
+  | busy
+  | closed
+  deriving DecidableEq
+
+inductive Event where
+  | begin
+  | complete
+  | failed
+  deriving DecidableEq
+
+def transition (state : State) (event : Event) : Option State :=
+  match state, event with
+  | _, .failed => some .closed
+  | .ready, .begin => some .busy
+  | .busy, .complete => some .ready
+  | _, _ => none
+
+def validClientId (clientId : Int) : Prop := clientId > 0
+
+def cachedRequestAllowed (commands : Nat) (ordinary : Bool) : Bool :=
+  commands == 1 && ordinary
+
+def invalidationCountAllowed (count maximum : Nat) : Bool :=
+  decide (0 < count) && decide (count ≤ maximum)
+
+theorem one_operation_begins_only_when_ready (state : State) :
+    transition state .begin = (if state = .ready then some .busy else none) := by
+  cases state <;> rfl
+
+theorem completion_returns_only_a_busy_socket :
+    transition .busy .complete = some .ready := by
+  rfl
+
+theorem failed_or_cancelled_operation_closes_every_state (state : State) :
+    transition state .failed = some .closed := by
+  cases state <;> rfl
+
+theorem redirected_client_id_must_be_positive (clientId : Int) :
+    validClientId clientId ↔ 0 < clientId := by
+  rfl
+
+theorem optin_caching_requires_one_ordinary_command (commands : Nat) :
+    cachedRequestAllowed commands true = true ↔ commands = 1 := by
+  simp [cachedRequestAllowed]
+
+theorem optin_caching_rejects_nonordinary_commands (commands : Nat) :
+    cachedRequestAllowed commands false = false := by
+  simp [cachedRequestAllowed]
+
+theorem invalidation_batches_are_nonempty_and_bounded (count maximum : Nat) :
+    invalidationCountAllowed count maximum = true ↔ 0 < count ∧ count ≤ maximum := by
+  simp [invalidationCountAllowed]
+
+theorem invalidation_batches_reject_empty_frames (maximum : Nat) :
+    invalidationCountAllowed 0 maximum = false := by
+  simp [invalidationCountAllowed]
+
+end RedisTracking

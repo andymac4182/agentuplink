@@ -72,6 +72,19 @@ cancellation or uncertainty. The supervised one-node Redis 8.10.3 Cluster case p
 commands. The combined suite checked 27 Lean theorems and verified 18 Kani
 harnesses with 66 reached covers.
 
+## RESP2 client tracking
+
+The tracking source imports its pure tracking/state.rs into Kani. The harnesses
+check positive redirected client IDs, the one ordinary command admitted after
+CLIENT CACHING YES, nonempty invalidation arrays within the configured key
+limit, and the serialized ready/busy/closed transitions. Lean states the same
+domain properties. Synthetic duplex cases cover the two verified socket
+identities, CLIENT ID/SUBSCRIBE/CLIENT TRACKING wire order, exact setup and
+caching acknowledgements, grouped key and null flush invalidations, refusal of
+multi-command requests, and cancellation that retires the affected exclusive
+handles. The files and suite metadata are source-only here; Cargo, Lean, Kani
+and live Redis qualification remain pending.
+
 ## Replication bounds
 
 `Proof.rs` imports the production `replication/limits.rs` directly. Kani

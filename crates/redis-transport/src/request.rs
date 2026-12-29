@@ -1231,6 +1231,13 @@ mod tests {
             (&["CLIENT", "REPLY", "OFF"], Place::Refused),
             (&["CLIENT", "REPLY", "SKIP"], Place::Refused),
             (&["client", "reply", "skip"], Place::Refused),
+            (
+                &["CLIENT", "TRACKING", "ON", "REDIRECT", "42"],
+                Place::Refused,
+            ),
+            (&["CLIENT", "CACHING", "YES"], Place::Refused),
+            (&["CLIENT", "NO-EVICT", "ON"], Place::Refused),
+            (&["CLIENT", "NO-TOUCH", "ON"], Place::Refused),
             (&["CLIENT", "something-new"], Place::Refused),
             (&["CLIENT"], Place::Refused),
             (&["SCRIPT", "debug", "YES"], Place::Refused),
