@@ -694,10 +694,12 @@ def validate_existing_branch(repository, branch, base, manifest, receipt, digest
     return commit
 
 
-def write_proposal(repository, base, manifest, receipt, digest, settings, current, branch):
+def write_proposal(
+    repository, base, manifest, receipt, digest, settings, current, branch, withdrawal_markers,
+):
     with tempfile.TemporaryDirectory(prefix="mesh-consumer-update-") as temporary:
         worktree = Path(temporary) / "worktree"
-        git(repository, "worktree", "add", "--detach", str(worktree), base)
+        git(repository, "-c", f"core.hooksPath={os.devnull}", "worktree", "add", "--detach", str(worktree), base)
         try:
             for path in settings["dependency_files"] + settings["patch_files"] + settings["lockfiles"]:
                 managed_file = ensure_worktree_path(worktree, path)
@@ -827,6 +829,7 @@ def write_proposal(repository, base, manifest, receipt, digest, settings, curren
                 detail = committed.stderr.decode(errors="replace").strip()
                 raise ConsumerUpdateError(f"could not create local proposal commit: {detail}")
             commit = git_text(worktree, "rev-parse", "HEAD")
+            refuse_withdrawn(withdrawal_markers, manifest["release"], manifest["source_commit"], digest)
             ref = f"refs/heads/{branch}"
             created = git(repository, "update-ref", ref, commit, "0" * 40, check=False)
             if created.returncode:
@@ -856,9 +859,9 @@ def write_proposal(repository, base, manifest, receipt, digest, settings, curren
 def stage(args):
     source_repository = args.source_repository.resolve()
     consumer_repository = args.consumer_repository.resolve()
-    bundle = args.release_bundle.resolve()
-    if bundle.is_symlink():
+    if args.release_bundle.is_symlink():
         raise ConsumerUpdateError("release bundle must not be a symbolic link")
+    bundle = args.release_bundle.resolve()
     if git_common_dir(source_repository) == git_common_dir(consumer_repository):
         raise ConsumerUpdateError("release source and consumer must be separate repositories")
     try:
@@ -948,7 +951,7 @@ def stage(args):
             "message": "preview only; pass --stage to run consumer verification and create a local branch",
         }
     commit, created = write_proposal(
-        consumer_repository, base, manifest, receipt, digest, settings, current, branch
+        consumer_repository, base, manifest, receipt, digest, settings, current, branch, args.withdrawal_marker
     )
     return {
         "status": "staged" if created else "retry",

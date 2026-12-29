@@ -140,6 +140,9 @@ if os.environ.get("MESH_TEST_MUTATE_REFERENCE") == "1":
         reference.write("\\n# unrelated verifier mutation\\n")
 lock = Path("Cargo.lock")
 lock.write_text("synthetic lock for " + os.environ["AGENTUPLINK_MESH_SOURCE_COMMIT"] + "\\n", encoding="utf-8")
+withdrawal = os.environ.get("MESH_TEST_WITHDRAWAL_PATH")
+if withdrawal:
+    Path(withdrawal).write_text(os.environ["MESH_TEST_WITHDRAWAL_CONTENT"], encoding="utf-8")
 counter = os.environ.get("MESH_TEST_VERIFY_COUNT")
 if counter:
     path = Path(counter)
@@ -261,9 +264,10 @@ if counter:
         base = self.git(consumer, "rev-parse", "HEAD")
         unrelated = self.write(consumer / "README.md", "local uncommitted work\n")
         hook_marker = self.root / "pre-commit-hook-ran"
-        hook = consumer / ".git/hooks/pre-commit"
-        hook.write_text(f"#!/bin/sh\n/bin/touch '{hook_marker}'\n", encoding="utf-8")
-        hook.chmod(0o755)
+        for name in ("pre-commit", "post-checkout"):
+            hook = consumer / ".git/hooks" / name
+            hook.write_text(f"#!/bin/sh\n/bin/touch '{hook_marker}'\n", encoding="utf-8")
+            hook.chmod(0o755)
         before_status = self.git(consumer, "status", "--porcelain=v1", "--untracked-files=all")
 
         preview = self.decode(self.run_update(consumer))
@@ -380,10 +384,26 @@ if counter:
             "Synthetic recovery withdrawal.",
         )
         marker_path = self.root / "withdrawn.json"
-        marker_path.write_text(json.dumps(marker, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        env = dict(os.environ, MESH_TEST_WITHDRAWAL_PATH=str(marker_path),
+                   MESH_TEST_WITHDRAWAL_CONTENT=json.dumps(marker))
+        interrupted = self.run_update(consumer, stage=True, markers=[marker_path], env=env)
+        self.assertNotEqual(interrupted.returncode, 0)
+        self.assertTrue(marker_path.is_file())
+        self.assertIn("is withdrawn by exact release, source commit, and manifest digest", interrupted.stderr)
+        self.assertEqual(self.git(consumer, "branch", "--list", "mesh-update/*"), "")
         result = self.run_update(consumer, stage=True, markers=[marker_path])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("is withdrawn by exact release, source commit, and manifest digest", result.stderr)
+        self.assertEqual(self.git(consumer, "branch", "--list", "mesh-update/*"), "")
+
+    def test_symbolic_release_bundle_is_refused(self):
+        consumer = self.setup_consumer()
+        linked_bundle = self.root / "linked-release-bundle"
+        linked_bundle.symlink_to(self.bundle, target_is_directory=True)
+        self.bundle = linked_bundle
+        result = self.run_update(consumer, stage=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("release bundle must not be a symbolic link", result.stderr)
         self.assertEqual(self.git(consumer, "branch", "--list", "mesh-update/*"), "")
 
     def test_opt_out_is_refused(self):
