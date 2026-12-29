@@ -102,6 +102,33 @@ WebSocket HTTP traffic. The 200 MB memory investigation, cold attach throughput,
 under load and standard T3 Connect feature parity have separate acceptance
 requirements.
 
+### Qualification of the idle timer fix
+
+A private Linux arm64 build at `79d5d292` applied the runtime patch only to
+the attested `8a1dcbc8` baseline. The fix records successful unary and stream
+admissions immediately. A short operation can otherwise complete between
+the samples that update the idle deadline. The same runtime change and both
+regressions are on main at `18678bdb`.
+
+The candidate returned to 60-second idle parking and the same three hosts,
+Redis, worker settings and offered load. At idle, each relay held 20,000
+sessions with 20,000 sockets. Median RSS was 386.8, 387.3 and 389.0 MiB.
+The primer verified 20,000 calls on each relay. The next common 60 seconds
+started at 2026-12-29T11:38:00Z. Each relay held all 20,000 live exits
+without a worker loss in the window. Every relay sample recorded at least
+40,000 attached device sockets while requests were active.
+
+| Zone | Lowest verified calls/s | Verified calls in window | p99 including warmup |
+| --- | ---: | ---: | ---: |
+| us-east-1a | 1,175 | 74,998 | 100.0 ms |
+| us-east-1b | 1,179 | 74,999 | 96.4 ms |
+| us-east-1c | 1,177 | 74,997 | 98.6 ms |
+
+All 243,750 scheduled requests verified across warmup, the measured window
+and drain. The physical candidate result covers the timer fix on the pinned
+baseline. The main release needs its own published artifact and deployment
+verification.
+
 ## Check a saved trial offline
 
 Use one opt-in `relay_groups` stdout JSONL file or `-` for stdin. Pin the duration,
