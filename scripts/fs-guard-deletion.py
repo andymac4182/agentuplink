@@ -1573,14 +1573,9 @@ GATE4_CASES: list[tuple[str, list[Edit]]] = [
         "close on a moved grant revision",
         [
             (
-                PROVIDER_SRC,
-                """        if live.revision != self.admitted_revision {
-            self.stats.revision_closures += 1;
-            self.close();
-            return vec![Outbound::Close(SessionErrorCode::CapabilitiesChanged)];
-        }
-""",
-                "",
+                PROVIDER / "src" / "authority.rs",
+                "    if live.revision != admitted_revision {",
+                "    if false && live.revision != admitted_revision {",
             )
         ],
     ),
@@ -1588,14 +1583,9 @@ GATE4_CASES: list[tuple[str, list[Edit]]] = [
         "close on an expired authorization snapshot",
         [
             (
-                PROVIDER_SRC,
-                """        if !live.fresh {
-            self.stats.freshness_closures += 1;
-            self.close();
-            return vec![Outbound::Close(SessionErrorCode::AuthExpired)];
-        }
-""",
-                "",
+                PROVIDER / "src" / "authority.rs",
+                "    if !live.fresh {",
+                "    if false && !live.fresh {",
             )
         ],
     ),
@@ -1603,11 +1593,9 @@ GATE4_CASES: list[tuple[str, list[Edit]]] = [
         "recheck each primitive against the live grant",
         [
             (
-                PROVIDER_SRC,
-                """        for primitive in queued.accepted.primitives.iter() {
-            if !primitive.is_permitted(live.grant, self.features) {""",
-                """        for primitive in queued.accepted.primitives.iter() {
-            if false && !primitive.is_permitted(live.grant, self.features) {""",
+                PROVIDER / "src" / "authority.rs",
+                "    if !primitives_permitted(live.grant) {",
+                "    if false && !primitives_permitted(live.grant) {",
             )
         ],
     ),

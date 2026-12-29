@@ -4,6 +4,8 @@ extern crate core;
 mod capability;
 #[path = "../../../crates/tunnel-fs-core/src/limits.rs"]
 mod limits;
+#[path = "../../../crates/tunnel-fs-core/src/path.rs"]
+mod path;
 
 use capability::{Capability, CapabilitySet, ClientOperation, Feature, FeatureSet, Primitive};
 use limits::{LimitField, LimitRule, Limits};
@@ -61,7 +63,8 @@ fn read_only_tracks_mutating_capabilities() {
 }
 
 #[kani::proof]
-#[kani::unwind(8)]
+// Copy currently expands to ten primitive checks.
+#[kani::unwind(12)]
 fn operation_advertisement_requires_all_primitives() {
     let grant = grant_from_mask(kani::any());
     let features = features_from_mask(kani::any());

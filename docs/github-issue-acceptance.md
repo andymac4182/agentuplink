@@ -95,3 +95,19 @@ The repository task tracker records local follow-ups and proof coverage.
   Independent mesh library versions and four local versioning controls passed
   at `5960a771`. Rust 1.95 consumer qualification and API compatibility retain
   their separate issue criteria.
+
+## Work in progress
+
+- [#8](https://github.com/andymac4182/agentuplink/issues/8) passed the
+  local ACP real-path and three-relay rotation scenarios at `bb30c8c0`.
+  The process-based relay rekey gate also passed. Platform process-tree
+  cleanup evidence and the joined rerun on the current revision remain
+  pending.
+- [#341](https://github.com/andymac4182/agentuplink/issues/341) shares the
+  silence transitions across carriers at `f0429f5b`. The production
+  transition tests and both solvers passed. The joined carrier loopback
+  suite and measured failure bounds remain pending.
+- [#347](https://github.com/andymac4182/agentuplink/issues/347) has a bounded
+  scheduler and replay records at `8f9209e0`. Six focused Rust tests and
+  strict Clippy passed on Rust 1.100.1. The runner integration from #346
+  and the minimum Rust version check remain pending.
