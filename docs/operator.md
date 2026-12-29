@@ -657,6 +657,13 @@ of these types that the relay could not serve, naming the field:
   client profile with an `[exports.<service>.fs]` table:
   `filesystem exports are unsupported on this host` (task row M6-C80).
 
+Native rename is opt-in at both ends. The exit's `[exports.<service>.fs]`
+table must include `features = ["atomicRename"]`, and the Redis service record
+must include `fs_features = ["atomicRename"]`. The grant needs both
+`fs:write` and `fs:delete`. Missing `fs_features` keeps the descriptor's
+`atomicRename` false, including for older service records; the exit still
+enforces its local feature setting and performs the confined native rename.
+
 Before M6-C57 the dry run accepted any `type`, but the write recorded only the
 operation names. So an MCP, ACP or filesystem service was provisioned without
 the field the relay serves it by, and every request got `404`.

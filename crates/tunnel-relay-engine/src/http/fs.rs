@@ -58,7 +58,7 @@ use uuid::Uuid;
 
 use tunnel_fs_core::default_limits;
 use tunnel_fs_core::{
-    Availability, Capability, CapabilitySet, CaseSensitivity, Descriptor, ExportIdentity,
+    Availability, Capability, CapabilitySet, CaseSensitivity, Descriptor, ExportIdentity, Feature,
     FeatureSet, Identifier, SessionErrorCode, TRANSPORT_SUBPROTOCOL, admits_session,
 };
 use tunnel_fs_ninep::record::{Record, RecordDecoder};
@@ -257,6 +257,7 @@ struct Admitted {
     consumer_expires_at: chrono::DateTime<Utc>,
     capabilities: CapabilitySet,
     case_sensitivity: CaseSensitivity,
+    features: FeatureSet,
 }
 
 /// Both relays must see a supported host and a declared case behaviour.
@@ -275,6 +276,23 @@ fn export_case_sensitivity(
         .and_then(serde_json::Value::as_str)
         .and_then(parse_case_sensitivity)
         .ok_or(StatusCode::NOT_FOUND)
+}
+
+/// Optional features explicitly declared by the Redis service record and
+/// usable under this grant. The exit still applies its own configured feature
+/// set at the native provider boundary, so this can never select emulation.
+fn export_features(capabilities: &serde_json::Value, grant: CapabilitySet) -> FeatureSet {
+    let atomic_rename = capabilities
+        .get(crate::FS_FEATURES_CAPABILITY)
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|features| {
+            features.len() == 1 && features[0].as_str() == Some(Feature::AtomicRename.as_str())
+        });
+    if atomic_rename && grant.allows(Capability::Write) && grant.allows(Capability::Delete) {
+        FeatureSet::NONE.with(Feature::AtomicRename)
+    } else {
+        FeatureSet::NONE
+    }
 }
 
 /// M6-C53: the same classification, status and message as every other route,
@@ -402,6 +420,7 @@ async fn admit(
             "the grant names no filesystem capability",
         ));
     }
+    let features = export_features(&capabilities, derived);
     let mut grant = grant;
     grant.valid_until = grant.valid_until.min(validated.expires_at);
     Ok(Admitted {
@@ -412,6 +431,7 @@ async fn admit(
         grant,
         capabilities: derived,
         case_sensitivity,
+        features,
     })
 }
 
@@ -576,11 +596,10 @@ async fn descriptor_with_place(
         availability,
         admitted.case_sensitivity,
         admitted.capabilities,
-        // Gate 4 advertises no optional feature: no symlinks, no hard links, no
-        // atomic rename, no native append, no exclusive create, no birth time
-        // and no fsync.  Each would need its own tested implementation, and the
-        // descriptor may not advertise what the provider does not enforce.
-        FeatureSet::NONE,
+        // Only service-record opt-ins are advertised. The grant must include
+        // write and delete, and the exit independently enforces its local
+        // feature configuration in the native provider.
+        admitted.features,
         default_limits(),
     );
     let mut response = (StatusCode::OK, descriptor.to_json()).into_response();
@@ -1232,10 +1251,14 @@ async fn pump<S, R, E>(
 #[cfg(test)]
 mod tests {
     use super::{
-        capability_metadata, derive_capabilities, parse_case_sensitivity, revision_matches,
+        capability_metadata, derive_capabilities, export_features, parse_case_sensitivity,
+        revision_matches,
     };
     use axum::http::{HeaderMap, StatusCode};
-    use tunnel_fs_core::{Capability, CapabilitySet, CaseSensitivity};
+    use tunnel_fs_core::{
+        Availability, Capability, CapabilitySet, CaseSensitivity, Descriptor, ExportIdentity,
+        Feature, FeatureSet, Identifier, Limits,
+    };
 
     fn grant_with(operations: &[&str]) -> tunnel_catalog::GrantSnapshot {
         tunnel_catalog::GrantSnapshot {
@@ -1251,6 +1274,63 @@ mod tests {
             valid_until: chrono::Utc::now(),
             read_started_at: chrono::Utc::now(),
         }
+    }
+
+    fn descriptor_json(
+        capabilities: &serde_json::Value,
+        grant: CapabilitySet,
+    ) -> serde_json::Value {
+        let descriptor = Descriptor::new(
+            ExportIdentity {
+                device_id: Identifier::parse("device-1").expect("device identifier"),
+                service_id: Identifier::parse("workspace").expect("service identifier"),
+                grant_revision: Identifier::parse("revision-1").expect("revision identifier"),
+            },
+            Availability::Online,
+            CaseSensitivity::Sensitive,
+            grant,
+            export_features(capabilities, grant),
+            Limits::PROFILE_DEFAULT,
+        );
+        serde_json::from_str(&descriptor.to_json()).expect("descriptor JSON")
+    }
+
+    #[test]
+    fn only_an_explicit_catalog_opt_in_and_write_delete_grant_advertise_native_rename() {
+        let write_delete = CapabilitySet::from_slice(&[Capability::Write, Capability::Delete]);
+        let old_record = serde_json::json!({"operations": ["fs:connect", "fs:write", "fs:delete"]});
+        let old_descriptor = descriptor_json(&old_record, write_delete);
+        assert_eq!(old_descriptor["features"]["atomicRename"], false);
+        assert!(!old_descriptor["operations"].to_string().contains("rename"));
+
+        let opted_in = serde_json::json!({
+            "operations": ["fs:connect", "fs:write", "fs:delete"],
+            "fs_features": ["atomicRename"]
+        });
+        let new_descriptor = descriptor_json(&opted_in, write_delete);
+        assert_eq!(new_descriptor["features"]["atomicRename"], true);
+        assert!(new_descriptor["operations"].to_string().contains("rename"));
+
+        for grant in [
+            CapabilitySet::DENY.with(Capability::Write),
+            CapabilitySet::DENY.with(Capability::Delete),
+        ] {
+            let descriptor = descriptor_json(&opted_in, grant);
+            assert_eq!(descriptor["features"]["atomicRename"], false);
+            assert!(!descriptor["operations"].to_string().contains("rename"));
+        }
+
+        assert_eq!(
+            export_features(
+                &serde_json::json!({"fs_features": ["atomicRename", "unknown"]}),
+                write_delete,
+            ),
+            FeatureSet::NONE
+        );
+        assert_eq!(
+            export_features(&opted_in, write_delete),
+            FeatureSet::NONE.with(Feature::AtomicRename)
+        );
     }
 
     /// M3-15: a filesystem upgrade whose rotation freeze outlasted the
