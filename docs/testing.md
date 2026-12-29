@@ -448,6 +448,21 @@ fixture_trial timeout -k 5s 30s python3 -I -B -m unittest discover -f -s "$U" -p
 fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" offline
 ```
 
+For the current root workspace, use `offline-transport` for the maintained
+client. The historical two-client recipe above also refers to Twin, which
+is a dependency of the standalone contract fixture and has no root
+workspace test or doctest target. After the private-target setup, run
+
+```sh
+fixture_trial timeout -k 10s 300s python3 -B "$U/trial.py" offline-transport
+```
+
+This stage selects the six Transport fixture and stream binaries by name,
+runs the Transport side of the standalone contract, checks the 78 probe
+rows and repeats the four offline supervisor and TLS cases. Run the other
+Transport integration targets through the workspace test gate. The live
+review requirement still applies.
+
 The runner repeats the four Transport checks for close, parent loss,
 exit attribution and TLS cancellation three times each. The Python
 suite includes two process tests, so it also needs subprocess clearance.

@@ -58,8 +58,8 @@ TWIN_LIVE = fixture("disposable", audit.LIVE_FIXTURE) | {
 }
 
 
-def contracts(mode):
-    for transport in (False, True):
+def contracts(mode, clients=(False, True)):
+    for transport in clients:
         options = ["--manifest-path", str(audit.MANIFEST)]
         if transport:
             options += ["--features", "transport"]
@@ -91,15 +91,28 @@ def twin_doctests():
         audit.run_case(docs, name, token)
 
 
-def offline():
+def transport_offline_suites():
     # Unit tests and the three stream-only binaries run in full. Each
     # executable with a fixture must match its entire scripted roster.
     regular = fixture("disposable", audit.OFFLINE_FIXTURE)
-    audit.suite(["-p", "redis-transport"], audit.TRANSPORT, mode="offline", selected={
+    options = ["-p", "redis-transport", "--lib"]
+    for target in sorted(audit.TRANSPORT - {"redis_transport"}):
+        options.extend(["--test", target])
+    audit.suite(options, audit.TRANSPORT, mode="offline", selected={
         "redis_transport": None, "connect": None, "lease": None, "shared": None,
         "real": regular | {audit.TLS_GUARD},
         "upstream_tls": fixture("tls_disposable", audit.OFFLINE_FIXTURE),
     })
+
+
+def offline_transport():
+    transport_offline_suites()
+    contracts("offline", clients=(True,))
+    repeat_offline()
+
+
+def offline():
+    transport_offline_suites()
     audit.suite(["-p", "redis-twin"], audit.TWIN, mode="offline", selected={
         "redis_twin": None,
         "redis": regular | {"coalesced_tail_is_processed_without_a_follow_up_read"},
@@ -152,7 +165,8 @@ def unseeded_live():
 
 
 if __name__ == "__main__":
-    stages = {"doctests": twin_doctests, "offline": offline, "live": live, "repeat-live": repeat_live,
+    stages = {"doctests": twin_doctests, "offline": offline, "offline-transport": offline_transport,
+              "live": live, "repeat-live": repeat_live,
               "unseeded-live": unseeded_live}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=stages)

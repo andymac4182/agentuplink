@@ -5,6 +5,11 @@ owns its acceptance criteria. Record the verified revision, command or
 hosted run, and any remaining criteria on the issue before closing it.
 The repository task tracker records local follow-ups and proof coverage.
 
+A fresh GitHub query on 2026-12-30 found 50 open issues. The links
+below preserve the original baseline and its completed issues. Follow the
+recorded closure receipts and [the current GitHub issue list](https://github.com/andymac4182/agentuplink/issues?q=is%3Aissue%20is%3Aopen)
+for the live backlog.
+
 ## Workspace-wide acceptance
 
 - **Redis RESP2**. Verify operations through the shared client against
