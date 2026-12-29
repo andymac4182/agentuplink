@@ -17070,6 +17070,27 @@ impl RelayActor {
             .retain(|tombstone| tombstone.deadline_ms > now_ms);
     }
 
+    /// The renewal already selected one exact session. Deadlines can differ
+    /// across rotations and recoveries, so look past a still-live front.
+    /// Drop at most one journal per callback. Admission and observation
+    /// still prune every expired item before checking capacity or replay.
+    #[cfg(feature = "idle-journal-reclaim")]
+    fn reclaim_one_expired_rotation_journal(
+        history: &mut VecDeque<RotationTombstone>,
+        cutoff_ms: u64,
+    ) {
+        if let Some(index) = history
+            .iter()
+            .position(|item| item.deadline_ms <= cutoff_ms)
+        {
+            let _ = history.remove(index);
+        }
+        // Also release the backing allocation left by an earlier lazy prune.
+        if history.is_empty() {
+            *history = VecDeque::new();
+        }
+    }
+
     fn rotation_tombstone_capacity_available(rotation: &mut RotationRuntime, now_ms: u64) -> bool {
         Self::prune_rotation_tombstones(rotation, now_ms);
         rotation.tombstones.len() < MAX_ROTATION_TOMBSTONES
@@ -23827,6 +23848,19 @@ impl RelayActor {
                     }
                 }
             };
+            // Only expire history that was already stale when this
+            // successful renewal started, even if its reply was delayed.
+            #[cfg(feature = "idle-journal-reclaim")]
+            if close_reason.is_none()
+                && let Some((asked, Ok(true))) = renewed
+                && let Some(rotation) = session.rotation.as_mut()
+                && rotation.tombstones.capacity() != 0
+            {
+                Self::reclaim_one_expired_rotation_journal(
+                    &mut rotation.tombstones,
+                    runtime::monotonic_millis_at(asked),
+                );
+            }
         }
         if let Some(timeout) = identity_lookup_timeout {
             self.actor_load
@@ -37174,6 +37208,60 @@ mod stream_identity_tests {
         RelayActor::prune_rotation_tombstones(&mut rotation, deadline_a);
         assert!(matches!(
             RelayActor::observe_rotation_journal(&mut rotation, &retired, deadline_a),
+            RotationJournalDecision::Error(
+                tunnel_protocol::control_journal::JournalError::MissingMessage
+            )
+        ));
+    }
+
+    #[cfg(feature = "idle-journal-reclaim")]
+    #[test]
+    fn idle_journal_reclaim_preserves_live_prefix_and_limits_drops() {
+        let live = test_attempt("live", 1);
+        let mut rotation = test_rotation_runtime(0, live.clone(), 40);
+        let request = ControlMessage::RotateFrozen(tunnel_protocol::RotateFrozen {
+            message_id: "request".to_owned(),
+            reply_to: "quiesce".to_owned(),
+            attempt: live,
+            snapshot: FenceSnapshot::new("snapshot", Vec::new()),
+        });
+        assert!(matches!(
+            RelayActor::observe_rotation_journal(&mut rotation, &request, 1),
+            RotationJournalDecision::New
+        ));
+        for (id, bytes) in [("first", b"one"), ("second", b"two")] {
+            rotation
+                .journal
+                .append_response(request.message_id(), id, bytes, 2)
+                .unwrap();
+        }
+        assert!(RelayActor::retain_rotation_tombstone(&mut rotation));
+        for generation in [2, 3] {
+            rotation.attempt = Some(test_attempt(&generation.to_string(), generation));
+            rotation.attempt_deadline_ms = Some(20);
+            rotation.journal = ControlJournal::new(1, 1024, 0, 20).unwrap();
+            assert!(RelayActor::retain_rotation_tombstone(&mut rotation));
+        }
+        rotation.attempt = None;
+        rotation.attempt_deadline_ms = None;
+
+        let history = &mut rotation.tombstones;
+        RelayActor::reclaim_one_expired_rotation_journal(history, 19);
+        assert_eq!(history.len(), 3);
+        RelayActor::reclaim_one_expired_rotation_journal(history, 20);
+        assert_eq!(history.len(), 2);
+        RelayActor::reclaim_one_expired_rotation_journal(history, 21);
+        assert_eq!(history.len(), 1);
+        let RotationJournalDecision::CompletedDuplicate(prefix) =
+            RelayActor::observe_rotation_journal(&mut rotation, &request, 39)
+        else {
+            panic!("live attempt lost its reply prefix");
+        };
+        assert_eq!(prefix, vec![b"one".to_vec(), b"two".to_vec()]);
+        RelayActor::reclaim_one_expired_rotation_journal(&mut rotation.tombstones, 40);
+        assert_eq!(rotation.tombstones.capacity(), 0);
+        assert!(matches!(
+            RelayActor::observe_rotation_journal(&mut rotation, &request, 40),
             RotationJournalDecision::Error(
                 tunnel_protocol::control_journal::JournalError::MissingMessage
             )

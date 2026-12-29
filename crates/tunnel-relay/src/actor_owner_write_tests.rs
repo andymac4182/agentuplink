@@ -463,6 +463,12 @@ async fn owned_session_fixture(session_id: &str) -> Fixture {
 /// One maintenance round: the tick starts the background authority work and
 /// the resulting command is handled by the actor.
 async fn maintenance_round(actor: &mut RelayActor) {
+    let result = maintenance_result(actor).await;
+    actor.handle(result).await;
+}
+
+/// Stop just before delivery so a test can hold the catalog result across expiry.
+async fn maintenance_result(actor: &mut RelayActor) -> Command {
     actor.tick().await;
     loop {
         let command = tokio::time::timeout(Duration::from_secs(5), actor.rx.recv())
@@ -470,11 +476,10 @@ async fn maintenance_round(actor: &mut RelayActor) {
             .expect("maintenance must report within its bound")
             .expect("command channel remains open");
         // The round's other answer, which comes in any order.
-        let done = !matches!(command, Command::DeviceChanges { .. });
-        actor.handle(command).await;
-        if done {
-            break;
+        if !matches!(command, Command::DeviceChanges { .. }) {
+            return command;
         }
+        actor.handle(command).await;
     }
 }
 
@@ -511,6 +516,180 @@ async fn dispatch_outcome(fixture: &mut Fixture) -> Option<EchoOutcome> {
         })
         .await;
     response_rx.try_recv().ok()
+}
+
+/// Two completed attempts whose original deadlines coincide. Establish the
+/// process origin before pausing the per-test Tokio clock.
+async fn journal_fixture() -> (Fixture, u64) {
+    use super::stream_identity_tests::{session_attempt, test_rotation_runtime};
+
+    let mut fixture = owned_session_fixture("idle-journal").await;
+    let _ = super::monotonic_millis();
+    tokio::time::pause();
+    let start = tokio::time::Instant::now().into_std();
+    let deadline = super::runtime::monotonic_millis_at(start) + 1;
+    let owner = super::runtime::owner_id(&fixture.claim.token);
+    let session = fixture.actor.session_mut(&fixture.key).unwrap();
+    session.profile = super::RuntimeProfile::M2;
+    let mut active = session_attempt(&fixture.key, &owner, "next", 3);
+    active.old_connection_id.clone_from(&session.connection_id);
+    let mut rotation = test_rotation_runtime(0, active, deadline);
+    let mut first = session_attempt(&fixture.key, &owner, "first", 1);
+    let mut second = session_attempt(&fixture.key, &owner, "second", 2);
+    first
+        .new_connection_id
+        .clone_from(&second.old_connection_id);
+    second.new_connection_id.clone_from(&session.connection_id);
+    for attempt in [first, second] {
+        rotation.journal =
+            tunnel_protocol::control_journal::ControlJournal::new(1, 1024, 0, deadline).unwrap();
+        rotation.journal.observe("retired", b"request", 0).unwrap();
+        rotation.journal.complete("retired", b"reply", 0).unwrap();
+        rotation.attempt = Some(attempt);
+        assert!(RelayActor::retain_rotation_tombstone(&mut rotation));
+    }
+    rotation.attempt = None;
+    rotation.attempt_deadline_ms = None;
+    session.rotation = Some(rotation);
+    session.generation = 3;
+    let data_tx = session.active_carrier.as_ref().unwrap().tx.clone();
+    session.attach_data_for_test(data_tx);
+    (fixture, deadline)
+}
+
+fn archived_generations(fixture: &Fixture) -> Vec<u64> {
+    let session = fixture.actor.session_for(&fixture.key).unwrap();
+    session
+        .rotation
+        .as_ref()
+        .unwrap()
+        .tombstones
+        .iter()
+        .map(|entry| {
+            assert!(entry.journal.used_bytes() > 0);
+            entry.attempt.old_generation
+        })
+        .collect()
+}
+
+/// Dispatch through the real tick and memory catalog. Substitute only the
+/// request instant, since Tokio's paused clock does not move std::Instant.
+async fn journal_renewal(fixture: &mut Fixture, asked: Instant) -> Command {
+    let mut result = maintenance_result(&mut fixture.actor).await;
+    let Command::MaintenanceResult {
+        key,
+        renewed: Some((started, _)),
+        ..
+    } = &mut result
+    else {
+        panic!("expected a renewal");
+    };
+    assert_eq!(key, &fixture.key);
+    *started = asked;
+    result
+}
+
+#[tokio::test]
+async fn idle_journal_reclaim_delayed_confirmation_uses_the_request_time() {
+    let (mut fixture, deadline) = journal_fixture().await;
+    let asked = tokio::time::Instant::now().into_std();
+    assert_eq!(super::runtime::monotonic_millis_at(asked), deadline - 1);
+    let result = journal_renewal(&mut fixture, asked).await;
+    tokio::time::advance(Duration::from_millis(2)).await;
+    let delivered = super::runtime::monotonic_millis_at(tokio::time::Instant::now().into_std());
+    assert_eq!(delivered, deadline + 1);
+    fixture.actor.handle(result).await;
+    assert_eq!(archived_generations(&fixture), [1, 2]);
+    let session = fixture.actor.session_mut(&fixture.key).unwrap();
+    assert_eq!(session.last_lease_renewal, asked);
+    // Physical retention must not extend replay.
+    let rotation = session.rotation.as_mut().unwrap();
+    assert_eq!(
+        rotation.tombstones[0]
+            .journal
+            .response("retired", delivered),
+        Err(tunnel_protocol::control_journal::JournalError::Expired)
+    );
+}
+
+async fn lost_journal_renewal() -> Fixture {
+    let (mut fixture, deadline) = journal_fixture().await;
+    tokio::time::advance(Duration::from_millis(2)).await;
+    let asked = tokio::time::Instant::now().into_std();
+    assert_eq!(super::runtime::monotonic_millis_at(asked), deadline + 1);
+    let before = fixture
+        .actor
+        .session_for(&fixture.key)
+        .unwrap()
+        .last_lease_renewal;
+    fixture
+        .catalog
+        .lose_renew_reply
+        .store(true, Ordering::Release);
+    let lost = journal_renewal(&mut fixture, asked).await;
+    fixture.actor.handle(lost).await;
+    let session = fixture.actor.session_for(&fixture.key).unwrap();
+    assert_eq!(
+        session.lease_maintenance.unknown().unwrap().cause,
+        Some(UnknownWriteCause::ConnectionLost)
+    );
+    assert!(session.lease_maintenance.blocks_admission());
+    assert_eq!(session.last_lease_renewal, before);
+    assert_eq!(
+        fixture.catalog.current_owner_calls.load(Ordering::Acquire),
+        0
+    );
+    assert_eq!(archived_generations(&fixture), [1, 2]);
+    fixture
+        .catalog
+        .lose_renew_reply
+        .store(false, Ordering::Release);
+    fixture
+}
+
+#[tokio::test]
+async fn idle_journal_reclaim_owner_readback_keeps_expired_replies() {
+    let mut fixture = lost_journal_renewal().await;
+    maintenance_round(&mut fixture.actor).await;
+    let session = fixture.actor.session_for(&fixture.key).unwrap();
+    assert!(!session.lease_maintenance.blocks_admission());
+    assert!(!session.lease_maintenance.is_in_flight());
+    assert_eq!(session.owner, fixture.claim.token);
+    assert_eq!(
+        fixture.catalog.current_owner_calls.load(Ordering::Acquire),
+        1
+    );
+    assert_eq!(fixture.catalog.renew_calls.load(Ordering::Acquire), 1);
+    assert_eq!(archived_generations(&fixture), [1, 2]);
+}
+
+#[tokio::test]
+async fn idle_journal_reclaim_next_confirmed_renewal_drops_only_one() {
+    let mut fixture = lost_journal_renewal().await;
+    maintenance_round(&mut fixture.actor).await;
+    assert_eq!(archived_generations(&fixture), [1, 2]);
+    // Make the next ordinary renewal due on the actor's std clock too.
+    let session = fixture.actor.session_mut(&fixture.key).unwrap();
+    assert!(!session.lease_maintenance.blocks_admission());
+    session.last_lease_renewal -= OWNER_LEASE / 3;
+    tokio::time::advance(OWNER_LEASE / 3).await;
+    let asked = tokio::time::Instant::now().into_std();
+    let confirmed = journal_renewal(&mut fixture, asked).await;
+    fixture.actor.handle(confirmed).await;
+    let session = fixture.actor.session_for(&fixture.key).unwrap();
+    assert_eq!(session.last_lease_renewal, asked);
+    assert_eq!(
+        fixture.catalog.current_owner_calls.load(Ordering::Acquire),
+        1
+    );
+    assert_eq!(fixture.catalog.renew_calls.load(Ordering::Acquire), 2);
+    assert_eq!(fixture.actor.maintenance_in_flight, 0);
+    let expected: &[u64] = if cfg!(feature = "idle-journal-reclaim") {
+        &[2]
+    } else {
+        &[1, 2]
+    };
+    assert_eq!(archived_generations(&fixture), expected);
 }
 
 #[test]

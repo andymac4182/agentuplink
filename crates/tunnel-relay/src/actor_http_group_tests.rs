@@ -360,6 +360,136 @@ fn readiness_fails_closed_for_each_live_session_exclusion() {
     );
 }
 
+/// The renewal may free a retired attempt without releasing a live OPEN
+/// or making a recovering member eligible for a group call.
+#[tokio::test]
+async fn idle_journal_reclaim_needs_an_exact_renewal_and_preserves_group_state() {
+    use tunnel_protocol::http_open;
+
+    use super::stream_identity_tests::{
+        session_attempt, test_recovery_runtime, test_rotation_runtime,
+    };
+
+    // Initialize the shared origin before constructing deterministic renewal times.
+    let _ = super::monotonic_millis();
+    let at = Instant::now() + Duration::from_millis(2);
+    let deadline = super::runtime::monotonic_millis_at(at);
+    for expected in [
+        HttpGroupAvailability::Ready,
+        HttpGroupAvailability::ProxyHold,
+        HttpGroupAvailability::Offline,
+    ] {
+        let recovering = expected == HttpGroupAvailability::Offline;
+        let mut fixture = ActorFixture::new();
+        let key = fixture.key.clone();
+        let owner = super::runtime::owner_id(&fixture.owner);
+        let prior = session_attempt(&key, &owner, "prior", 1);
+        let mut past = test_rotation_runtime(0, prior.clone(), deadline);
+        past.journal.observe("retired", b"request", 0).unwrap();
+        past.journal.complete("retired", b"complete", 0).unwrap();
+        assert!(RelayActor::retain_rotation_tombstone(&mut past));
+
+        let mut next = session_attempt(&key, &owner, "next", prior.new_generation);
+        next.old_connection_id.clone_from(&prior.new_connection_id);
+        let recovery = test_recovery_runtime(deadline - 1, 1);
+        let end = recovery.episode_deadline_ms;
+        let mut rotation = test_rotation_runtime(0, next.clone(), end);
+        rotation.tombstones = past.tombstones;
+        if recovering {
+            rotation
+                .state
+                .transport_lost(&next, deadline - 1, RecoveryReason::OldTransportLost)
+                .unwrap();
+            rotation.recovery = Some(Box::new(recovery));
+            rotation
+                .journal
+                .observe("resume", b"active", deadline - 1)
+                .unwrap();
+            rotation
+                .journal
+                .complete("resume", b"ready", deadline - 1)
+                .unwrap();
+        } else {
+            rotation.attempt = None;
+            rotation.attempt_deadline_ms = None;
+            rotation.journal = RelayActor::placeholder_journal();
+            rotation.completed_rotation_diagnostics = Some(super::RelayRotationSnapshot {
+                attempt: Some(prior.clone()),
+                old_socket_closed: [true, true],
+                ..Default::default()
+            });
+        }
+        let session = fixture.actor.session_mut(&key).unwrap();
+        session.generation = prior.new_generation;
+        session.connection_id.clone_from(&prior.new_connection_id);
+        session.rotation = Some(rotation);
+        if expected == HttpGroupAvailability::ProxyHold {
+            session.http_openings = super::Reservations::negotiated_profile(true, true);
+            session.http_reclaim =
+                super::ReclaimWindow::negotiate(true, &[http_open::RECLAIM_FEATURE.to_owned()]);
+            for id in 1..=http_open::MAX_RECLAIM_PENDING as u64 {
+                session.http_reclaim.retire(id);
+            }
+        }
+        fixture.restore_carrier();
+        let mut stale = key.clone();
+        stale.epoch += 1;
+        let mut other_session = key.clone();
+        other_session.session_id.push_str("-previous");
+        for (target, asked, due) in [
+            (stale, Some(at), false),
+            (other_session, Some(at), false),
+            (key.clone(), None, false),
+            (key.clone(), Some(at - Duration::from_millis(1)), false),
+            (key.clone(), Some(at), true),
+        ] {
+            if target == key {
+                let session = fixture.actor.session_mut(&key).unwrap();
+                session
+                    .lease_maintenance
+                    .on_event(super::LeaseEvent::RoundStarted)
+                    .unwrap();
+            }
+            fixture.actor.maintenance_in_flight += 1;
+            let renewal = asked.map(|start| (start, Ok(true)));
+            let identity = asked.is_none().then(|| {
+                Ok(Some(
+                    fixture.actor.session_for(&key).unwrap().identity.clone(),
+                ))
+            });
+            fixture
+                .actor
+                .finish_maintenance_round(target, renewal, identity)
+                .await;
+            let reclaimed = cfg!(feature = "idle-journal-reclaim") && due;
+            let session = fixture.actor.session_for(&key).unwrap();
+            let rotation = session.rotation.as_ref().unwrap();
+            assert_eq!(rotation.tombstones.is_empty(), reclaimed);
+            assert_eq!(rotation.tombstones.capacity() == 0, reclaimed);
+            assert_eq!(
+                fixture.actor.http_group_availability(&fixture.owner),
+                expected
+            );
+        }
+        if recovering {
+            let session = fixture.actor.session_mut(&key).unwrap();
+            let rotation = session.rotation.as_mut().unwrap();
+            assert_eq!(rotation.state.phase(), RotationPhase::Recovering);
+            assert_eq!(rotation.attempt.as_ref(), Some(&next));
+            assert_eq!(rotation.recovery.as_ref().unwrap().episode_deadline_ms, end);
+            assert_eq!(
+                rotation.journal.response("resume", deadline).unwrap(),
+                Some(b"ready".as_slice())
+            );
+        } else {
+            let view = fixture.actor.snapshot();
+            let proof = view.sessions[0].rotation_diagnostics.as_ref().unwrap();
+            assert_eq!(proof.attempt.as_ref(), Some(&prior));
+            assert_eq!(proof.old_socket_closed, [true, true]);
+        }
+    }
+}
+
 #[tokio::test]
 async fn full_exit_journal_is_only_a_bounded_fallback_for_group_selection() {
     use tunnel_protocol::http_open;

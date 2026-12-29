@@ -805,6 +805,76 @@ loopback Redis. Record which runs actually enable the setting. Include
 WebSocket and HTTP/2 device traffic, refusal, close, rotation and stalled
 writes on both settings. Keep resident memory measurements separate.
 
+### Expired rotation journals (AU-IDLE-12)
+
+The relay feature `idle-journal-reclaim` is off by default. The
+[journal test](../crates/tunnel-relay/src/actor.rs) checks ordered replies
+before expiry, exclusion at the deadline and a live archive ahead of two
+expired ones. The [HTTP group cases](../crates/tunnel-relay/src/actor_http_group_tests.rs)
+check a stale epoch, a different session at the same epoch, identity-only
+results, completed diagnostics, a full OPEN reclaim window and active recovery.
+
+The [owner-write tests](../crates/tunnel-relay/src/actor_owner_write_tests.rs)
+start maintenance through the actor tick and use the in-memory catalog.
+For original deadline `D`, require all three schedules.
+
+1. Hold the answer to a renewal started at `D − 1 ms` until `D + 1 ms`.
+   Both archives remain. The expired journal refuses replay at delivery.
+2. Lose the reply after the renewal commits. Admission blocks. An exact
+   owner read clears the unknown write with one write and one read.
+   Both archives remain. Device authorization checks still apply.
+3. Make the next ordinary renewal due. On confirmation the feature drops
+   just the first expired archive. The default retains both.
+
+After native checks are authorized, reuse this worktree's one isolated
+`CARGO_TARGET_DIR` under `/private/tmp`. Expect four `idle_journal_reclaim_`
+tests by default and five with the feature. Check the neighboring tests in
+both modes, including awaited, mismatched and stale RETIRED messages.
+
+```sh
+(
+set -eu
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
+case "${CARGO_TARGET_DIR:-}" in
+    /private/tmp/?*) ;;
+    *) echo "Set the worktree's isolated target under /private/tmp" >&2; exit 1 ;;
+esac
+nice -n 15 cargo test --locked -j 1 -p tunnel-protocol --lib control_journal::tests:: -- --test-threads=1
+for mode in default reclaim
+do
+    set --
+    if [ "$mode" = reclaim ]; then
+        set -- --features idle-journal-reclaim
+    fi
+    nice -n 15 cargo test --locked -j 1 -p tunnel-relay "$@" --lib idle_journal_reclaim_ -- --test-threads=1
+    nice -n 15 cargo test --locked -j 1 -p tunnel-relay "$@" --lib -- --test-threads=1 \
+        completed_rotation_journal_replays_after_attempt_clear_and_new_attempt \
+        rotation_tombstone_capacity_rejects_without_evicting_live_history \
+        a_retired_read_past_the_deadline_ends_the_attempt \
+        a_late_retired_for_another_retire_still_ends_the_session \
+        overlap_deadline_while_retiring_forces_retirement_and_keeps_serving \
+        missing_connector_retirement_completes_after_bounded_grace_and_rotates_again \
+        recovery_retry_waits_for_policy_gap_and_stale_timer_cannot_resurrect \
+        lost_renewal_reply_keeps_the_session_unready_without_replay_until_the_owner_is_read_back \
+        failed_owner_read_keeps_the_session_unready_until_the_confirmed_lease_runs_out \
+        after_a_lost_renewal_both_the_device_and_the_owner_must_be_confirmed \
+        owner_read_without_the_exact_token_fences_the_session \
+        a_renewal_that_was_never_sent_is_tried_again_while_the_lease_lasts \
+        a_renewed_lease_counts_from_the_renewal \
+        full_exit_journal_is_only_a_bounded_fallback_for_group_selection
+    nice -n 15 cargo clippy --locked -j 1 -p tunnel-relay "$@" --all-targets -- -D warnings
+done
+)
+```
+
+The tests substitute the renewal start instant in a real result. Paused
+Tokio time controls scripted delivery, and the fixture backdates the
+confirmed lease to make renewal due on the process clock. This cannot
+establish production scheduling, Redis latency or RSS. Keep dedicated
+loopback Redis, real socket rotation and recovery, workspace checks and
+[maintenance and memory measurements](idle-exit-measurements.md#expired-rotation-journals)
+as separate gates.
+
 ### Compact QUIC events
 
 [AU-QUIC-EVENTS-01](tasks.md#switchyard-connection-and-adapter-checks) is an

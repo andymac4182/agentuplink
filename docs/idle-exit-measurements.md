@@ -21,6 +21,7 @@ steady device connections and record any temporary third during rotation.
 | Case | Control and change | Population and primary measurement |
 | --- | --- | --- |
 | Default path | The matching main revision and trial revision, with the new key omitted on both | Direct WebSocket, then HTTP/2. Check the wrapper's cost even when the option is off. |
+| Expired rotation journals | Same relay revision with default features, then add only `--features idle-journal-reclaim` | Use [long-lived M2 sessions](#expired-rotation-journals) with two steady sockets. Keep all other settings fixed and compare multiple rotation and renewal cycles. |
 | Quiet TLS | Same trial binary, `device_quiet_tls = false` and `true` | Compare WebSocket at 1,000 and 4,000 exits, then HTTP/2 at 500 and 2,000. Measure resident relay bytes per ready exit. Repeat HTTP/3 and T3 as unchanged controls. |
 | Smaller QUIC events | Same base, quiet TLS off, compare default and `--features compact-quic-events` builds of the same revision | HTTP/3 at 500 and 2,000. Check the cost of joining, coalesced packets, busy traffic and re-idling as well as idle RSS. Use WebSocket as an unchanged control. |
 | Forwarding client | Same client base, compare its default with an opt-in 16 KiB read buffer from `0c79af10` | Hold one device, first with one forwarding WebSocket, then with 16. Measure the forwarding process per open connection, separately for TCP and UDP. Direct TCP CONNECT bypasses this buffer. Exclude this case from the relay savings. |
@@ -98,6 +99,84 @@ controls. Label the two populations separately.
    [run log](testing.md#current-bootstrap-checks). Record conclusions in
    [the tracker](tasks.md#idle-connections-on-the-relay). Never include
    credentials, payloads or fixture files.
+
+## Expired rotation journals
+
+AU-IDLE-12 adds the relay build feature `idle-journal-reclaim`. The default
+keeps lazy cleanup when admitting a rotation or observing a journaled
+message. Once the original deadline passes, archived replies are already
+ineligible for replay. An idle session can still hold their allocations
+until the next such operation or teardown.
+
+With the feature, [the relay actor](../crates/tunnel-relay/src/actor.rs)
+also checks the exact session on an ordinary successful owner renewal
+that reaches the end of the session check without a close decision. It
+uses the start time already carried by the result. A reply that crosses
+the deadline can leave the archive for a later renewal. Identity-only
+checks, early returns for identity rechecks, lost renewals and owner
+readback do not reclaim it. The active attempt, including a RETIRED still
+awaited after expiry, keeps its existing rules. Roll back by building
+without the feature.
+
+### Maintenance work
+
+The callback reuses the borrowed session. There is no added session scan,
+time sample, timer, queue, field or Redis operation. An unallocated deque
+skips even the timestamp conversion. Otherwise the actor examines at most
+eight deadlines, looking past a live front, and drops at most one expired
+archive in place. Removing an interior entry may move neighboring entries.
+The actor releases empty deque storage, so the next archive can require
+a fresh allocation.
+
+Destruction runs on the actor. Each [journal](../crates/tunnel-protocol/src/control_journal.rs)
+allows up to 128 request entries and separately 128 response records. The
+charge limit is the smaller of the queue byte limit and 4 MiB. This
+accounting does not measure live heap, RSS or elapsed time. A fixed backlog
+of eight expired archives drains in at most eight eligible confirmations.
+There is no wall-clock bound on when those confirmations arrive.
+
+For one successful renewal of each of 20,000 M2 sessions, the upper bounds
+are 160,000 deadline comparisons and 20,000 archive drops. Renewals become
+due at one third of the default 30-second lease. The 256 slots for due
+authority work can refill as replies arrive, so a burst can exceed 256.
+
+### Clustered expiry cost
+
+This is a short measurement design awaiting coordination. Run the
+[serial regressions](testing.md#expired-rotation-journals-au-idle-12)
+first. Use a test-only driver around the actor callback, with the same
+revision, build profile, system allocator and worker count in both modes.
+
+1. Outside timing, seed one actor with 256 distinct synthetic M2 sessions
+   and prebuild one successful renewal result per exact key. Use one
+   completed request and one 256-byte reply per archive. Set a common
+   request start `D`. Compare an empty history, one live archive expiring at
+   `D + 1 ms`, one expiring at `D`, and seven live entries followed by one
+   expiring at `D`.
+2. Deliver 256 together, then repeat with eight groups of 32 on fresh
+   fixtures. Exclude setup, pauses between groups and teardown. Run one
+   warm-up and three measured passes per case, alternating default and
+   opt-in order. Time each call and each group in the driver only. Report
+   callback p50, p95, p99, maximum, group drain time and raw counts.
+3. Outside timing verify the archive order and count on every session.
+   Only the enabled, due cases should drop an archive, exactly 256 per
+   pass. Require unchanged ownership, balanced in-flight slots and no
+   closures. Keep any failed sample. These small journals do not
+   establish worst-case destruction cost or real Redis latency.
+
+For fleet acceptance keep the fresh 60-second sample as a control. The
+[first scheduled rotation](../crates/tunnel-relay/src/actor_fleet_rotation.rs)
+is normally due at 285–300 seconds with a 30-second overlap from attempt
+start. Compare matched pre-rotation, retained and post-expiry intervals
+over several cycles. Require observed attempt deadlines and confirmed
+renewal start times for the same ready population. Leave intervals with
+unknown eligibility unclassified. Record live allocations and raw RSS,
+lease age, queue depth, maintenance backlog, lost replies and closures.
+The [actor metrics](../crates/tunnel-relay/src/metrics.rs) aggregate busy
+time across commands. Policy tick timing excludes later callbacks and due
+dispatches include readbacks. They cannot prove reclamation. A released
+allocation can stay resident. No latency or RSS result is available for
+this feature.
 
 ## Candidate checks before measuring
 
