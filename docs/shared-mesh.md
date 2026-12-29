@@ -616,3 +616,8 @@ the crate versions and coupled protocol patch trees, and checks the locked
 consumer profiles and benchmark report against the candidate. The notes path
 names a Markdown file committed in that candidate. The manifest stores
 artifact digests and source identities for the separate release gates.
+
+For a read-only withdrawal and rollback plan using the exact predecessor,
+locked dependency digest and feature profiles recorded by this manifest, see
+the [shared mesh release recovery guide](mesh-release-recovery.md). The
+planner leaves release tags, evidence, and consumer repositories untouched.

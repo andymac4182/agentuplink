@@ -182,7 +182,7 @@ Gate: inspect phase, owner/session/connection IDs, stream-direction sequence cur
 
 ## M6 — Operable private alpha and release artifacts
 
-Requires M1/M2/M7 transport and cluster gates, M3/M4/M5/M8 supported adapter gates, and runtime diagnostics. Add deployment examples, credential provisioning, backup/recovery, metrics/audit retention, service installation, graceful upgrades, dependency/license/secret checks and packaging. Complete the suites in [testing.md](testing.md); report any narrower supported platform scope explicitly.
+Requires M1/M2/M7 transport and cluster gates, M3/M4/M5/M8 supported adapter gates, and runtime diagnostics. Add deployment examples, credential provisioning, backup/recovery, metrics/audit retention, service installation, graceful upgrades, dependency/license/secret checks, packaging, and the shared-mesh release withdrawal and recovery procedure ([#382](mesh-release-recovery.md); external rehearsal remains pending). Complete the suites in [testing.md](testing.md); report any narrower supported platform scope explicitly.
 
 Gate: clean-machine release binaries on advertised OS/architectures, checksums/provenance, soak/resource evidence, three-node multi-user demo of **cloud agent → server → WebSocket → desktop ACP/MCP/CUA/VFS**, and verified credential/revocation/recovery procedures. Keep the repository private until the owner explicitly requests publication.
 

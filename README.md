@@ -167,6 +167,7 @@ restoration of arbitrary backups.
 | [Embedding in Node and Electron](docs/embedding.md) | The relay as a native addon inside a Node web server behind a TLS-terminating load balancer, the client inside an Electron app, key proof in protocol |
 | [Publishing the embedding libraries to npm](docs/npm-publishing.md) | The two npm packages, the one-time npm and GitHub setup, cutting a release, dry runs, taking a version back |
 | [Relay cluster](docs/cluster.md) | HTTP/3 peers, mTLS, Redis key distribution, ownership, recovery |
+| [Shared mesh release recovery](docs/mesh-release-recovery.md) | Read-only predecessor planning, version withdrawal markers, and rollback safety gates |
 | [Filesystem API](docs/filesystem-api.md) | Endpoint, authentication, capabilities, paths, byte/operation semantics |
 | [SDK adapter contracts](docs/filesystem-adapters.md) | Files SDK, Mastra, AI SDK, just-bash, compatibility gaps and implementation slices |
 | [ACP over HTTP](docs/acp.md) | Host-to-CLI-agent sessions, streaming, callbacks, permissions, cancellation |
