@@ -23,6 +23,9 @@ use tokio::{
 
 const SECOND: Duration = Duration::from_secs(1);
 
+#[path = "owner/read_admission.rs"]
+mod read_admission;
+
 struct Door {
     peers: UnboundedSender<DuplexStream>,
     dials: Arc<AtomicUsize>,

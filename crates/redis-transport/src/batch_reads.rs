@@ -282,6 +282,65 @@ mod tests {
     }
 
     #[test]
+    fn a_hard_limit_leaves_the_head_for_the_owner_to_reject() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(5);
+        let limits = BatchLimits {
+            request_bytes: 256,
+            request_limit: 64,
+            ..BatchLimits::default()
+        };
+        // A GET with a 64-byte key occupies 84 bytes with RESP framing.
+        let mut queue = VecDeque::from([read("large", 84, 0, later), read("ok", 20, 0, later)]);
+        // Model exactly two selections with the dispatch clock held fixed.
+        // Repeating this step cannot consume the head or reach its deadline.
+        for _ in 0..2 {
+            let (taken, stop) = drain_reads(&mut queue, limits, now);
+            assert!(taken.is_empty());
+            assert_eq!(stop, DrainStop::Limit);
+            assert_eq!(queue.len(), 2);
+            assert_eq!(queue[0].payload, "large");
+        }
+        queue.pop_front();
+        let (taken, _) = drain_reads(&mut queue, limits, now);
+        assert_eq!(taken[0].payload, "ok");
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn an_invalid_follower_stops_a_read_prefix_even_with_a_wide_batch() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(5);
+        let limits = BatchLimits {
+            request_bytes: 256,
+            request_limit: 64,
+            ..BatchLimits::default()
+        };
+        for (bytes, commands) in [(65, 1), (20, 0)] {
+            let mut bad = read("bad", bytes, 0, later);
+            bad.commands = commands;
+            let mut queue = VecDeque::from([
+                read("A", 20, 0, later),
+                bad,
+                read("B", 20, 0, later),
+                write("W", later),
+                read("C", 20, 0, later),
+            ]);
+            let (taken, stop) = drain_reads(&mut queue, limits, now);
+            assert_eq!(stop, DrainStop::Limit);
+            assert_eq!(taken.len(), 1);
+            assert_eq!(taken[0].payload, "A");
+            assert_eq!(queue.pop_front().unwrap().payload, "bad");
+            let (taken, stop) = drain_reads(&mut queue, limits, now);
+            assert_eq!(stop, DrainStop::Barrier);
+            assert_eq!(taken.len(), 1);
+            assert_eq!(taken[0].payload, "B");
+            assert_eq!(queue[0].payload, "W");
+            assert_eq!(queue[1].payload, "C");
+        }
+    }
+
+    #[test]
     fn unclassified_and_affine_commands_are_barriers() {
         let now = Instant::now();
         let later = now + Duration::from_secs(5);
