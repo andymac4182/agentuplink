@@ -435,6 +435,7 @@ impl PeerClient {
                 stream: send,
                 budget: send_budget,
                 finished: false,
+                cancelled: false,
             },
             PeerRecv {
                 stream: recv,
@@ -522,6 +523,20 @@ pub struct PeerSend {
     stream: h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
     budget: StreamLease,
     finished: bool,
+    cancelled: bool,
+}
+
+struct CancelPeerSendOnDrop<'a> {
+    send: &'a mut PeerSend,
+    armed: bool,
+}
+
+impl Drop for CancelPeerSendOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.send.cancel();
+        }
+    }
 }
 
 impl PeerSend {
@@ -530,10 +545,25 @@ impl PeerSend {
         if self.finished {
             return Err(Error::StreamEnded);
         }
-        let budget = Arc::clone(&*self.budget);
-        h3_body::client::send_chunk_until(&mut self.stream, &budget, deadline, chunk)
-            .await
-            .map_err(classify_body_error)
+        let mut write = CancelPeerSendOnDrop {
+            send: self,
+            armed: true,
+        };
+        let budget = Arc::clone(&*write.send.budget);
+        let result =
+            h3_body::client::send_chunk_until(&mut write.send.stream, &budget, deadline, chunk)
+                .await
+                .map_err(classify_body_error);
+        if matches!(
+            &result,
+            Ok(())
+                | Err(Error::Body(h3_body::Error::Limit(
+                    LimitExceeded::Body { .. }
+                )))
+        ) {
+            write.armed = false;
+        }
+        result
     }
 
     /// Send one logical body under an absolute deadline without ending it.
@@ -545,10 +575,25 @@ impl PeerSend {
         if self.finished {
             return Err(Error::StreamEnded);
         }
-        let budget = Arc::clone(&*self.budget);
-        h3_body::client::send_body_until(&mut self.stream, &budget, deadline, body)
-            .await
-            .map_err(classify_body_error)
+        let mut write = CancelPeerSendOnDrop {
+            send: self,
+            armed: true,
+        };
+        let budget = Arc::clone(&*write.send.budget);
+        let result =
+            h3_body::client::send_body_until(&mut write.send.stream, &budget, deadline, body)
+                .await
+                .map_err(classify_body_error);
+        if matches!(
+            &result,
+            Ok(())
+                | Err(Error::Body(h3_body::Error::Limit(
+                    LimitExceeded::Body { .. }
+                )))
+        ) {
+            write.armed = false;
+        }
+        result
     }
 
     /// Finish the request body under an absolute deadline.
@@ -556,28 +601,34 @@ impl PeerSend {
         if self.finished {
             return Err(Error::StreamEnded);
         }
-        match timeout_at(deadline, self.stream.finish()).await {
+        let mut write = CancelPeerSendOnDrop {
+            send: self,
+            armed: true,
+        };
+        match timeout_at(deadline, write.send.stream.finish()).await {
             Ok(Ok(())) => {
-                self.finished = true;
+                write.send.finished = true;
+                write.send.budget.finish();
+                write.armed = false;
                 Ok(())
             }
             Ok(Err(error)) => {
                 let error = classify_stream_error(error);
-                self.cancel();
                 Err(error)
             }
-            Err(_) => {
-                self.cancel();
-                Err(Error::Timeout)
-            }
+            Err(_) => Err(Error::Timeout),
         }
     }
 
     /// Abort the request sending direction.
     pub fn cancel(&mut self) {
-        self.stream
-            .stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        if !self.cancelled {
+            self.stream
+                .stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            self.cancelled = true;
+        }
         self.finished = true;
+        self.budget.finish();
     }
 }
 
@@ -598,23 +649,37 @@ pub struct PeerRecv {
     response_received: bool,
 }
 
+struct CancelPeerRecvOnDrop<'a> {
+    recv: &'a mut PeerRecv,
+    armed: bool,
+}
+
+impl Drop for CancelPeerRecvOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.recv.cancel();
+        }
+    }
+}
+
 impl PeerRecv {
     /// Receive response headers under an absolute deadline.
     pub async fn recv_response_until(&mut self, deadline: Instant) -> Result<Response<()>, Error> {
         if self.response_received || self.finished {
             return Err(Error::StreamEnded);
         }
-        match timeout_at(deadline, self.stream.recv_response()).await {
+        let mut read = CancelPeerRecvOnDrop {
+            recv: self,
+            armed: true,
+        };
+        match timeout_at(deadline, read.recv.stream.recv_response()).await {
             Ok(Ok(response)) => {
-                self.response_received = true;
+                read.recv.response_received = true;
+                read.armed = false;
                 Ok(response)
             }
             Ok(Err(error)) => Err(classify_stream_error(error)),
-            Err(_) => {
-                self.stream
-                    .stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-                Err(Error::Timeout)
-            }
+            Err(_) => Err(Error::Timeout),
         }
     }
 
@@ -624,13 +689,31 @@ impl PeerRecv {
         if !self.response_received || self.finished {
             return Err(Error::StreamEnded);
         }
-        let budget = Arc::clone(&*self.budget);
-        let chunk = h3_body::client::recv_chunk_until(&mut self.stream, &budget, deadline)
+        let mut read = CancelPeerRecvOnDrop {
+            recv: self,
+            armed: true,
+        };
+        let budget = Arc::clone(&*read.recv.budget);
+        let chunk = h3_body::client::recv_chunk_until(&mut read.recv.stream, &budget, deadline)
             .await
-            .map_err(classify_body_error)?;
+            .map_err(classify_body_error);
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                if matches!(
+                    &error,
+                    Error::Body(h3_body::Error::Limit(LimitExceeded::Body { .. }))
+                ) {
+                    read.armed = false;
+                }
+                return Err(error);
+            }
+        };
         if chunk.is_none() {
-            self.finished = true;
+            read.recv.finished = true;
+            read.recv.budget.finish();
         }
+        read.armed = false;
         Ok(chunk)
     }
 
@@ -642,21 +725,43 @@ impl PeerRecv {
         if !self.response_received || self.finished {
             return Err(Error::StreamEnded);
         }
-        let budget = Arc::clone(&*self.budget);
-        let chunk = h3_body::client::recv_owned_chunk_until(&mut self.stream, &budget, deadline)
-            .await
-            .map_err(classify_body_error)?;
+        let mut read = CancelPeerRecvOnDrop {
+            recv: self,
+            armed: true,
+        };
+        let budget = Arc::clone(&*read.recv.budget);
+        let chunk =
+            h3_body::client::recv_owned_chunk_until(&mut read.recv.stream, &budget, deadline)
+                .await
+                .map_err(classify_body_error);
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                if matches!(
+                    &error,
+                    Error::Body(h3_body::Error::Limit(LimitExceeded::Body { .. }))
+                ) {
+                    read.armed = false;
+                }
+                return Err(error);
+            }
+        };
         if chunk.is_none() {
-            self.finished = true;
+            read.recv.finished = true;
+            read.recv.budget.finish();
         }
+        read.armed = false;
         Ok(chunk)
     }
 
     /// Stop receiving the response body.
     pub fn cancel(&mut self) {
-        self.stream
-            .stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-        self.finished = true;
+        if !self.finished {
+            self.stream
+                .stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+            self.finished = true;
+        }
+        self.budget.finish();
     }
 }
 

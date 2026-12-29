@@ -182,6 +182,33 @@ impl BodyBudget {
             length,
         })
     }
+
+    /// Reserve an outbound buffer until the final `Bytes` owner is dropped.
+    ///
+    /// Transports that copy or retain a `Bytes` after accepting it must send
+    /// this value instead of releasing the reservation when their write call
+    /// returns.
+    pub fn reserve_bytes(self: &Arc<Self>, bytes: Bytes) -> Result<Bytes, LimitExceeded> {
+        if bytes.is_empty() {
+            return Ok(bytes);
+        }
+        let charge = self.reserve(bytes.len())?;
+        Ok(Bytes::from_owner(ChargedBytes {
+            bytes,
+            _charge: charge,
+        }))
+    }
+}
+
+struct ChargedBytes {
+    bytes: Bytes,
+    _charge: BodyCharge,
+}
+
+impl AsRef<[u8]> for ChargedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 /// A single-owner receive buffer. Both budgets stay charged while it is
@@ -325,6 +352,24 @@ mod tests {
         assert_eq!(budget.stream_bytes(), 0);
         assert_eq!(budget.connection_bytes(), 0);
         assert_eq!(bytes.as_ref(), &[7; 4]);
+    }
+
+    #[test]
+    fn reserved_outbound_bytes_keep_the_charge_until_the_last_clone_drops() {
+        let budget = BodyBudget::new(Arc::default(), 8, 8, 8);
+        let reserved = budget.reserve_bytes(Bytes::from_static(b"buffer")).unwrap();
+        let retained = reserved.clone();
+
+        assert_eq!(reserved.as_ref(), b"buffer");
+        assert_eq!(budget.stream_bytes(), 6);
+        assert_eq!(budget.connection_bytes(), 6);
+        drop(reserved);
+        assert_eq!(budget.stream_bytes(), 6);
+        assert_eq!(budget.connection_bytes(), 6);
+
+        drop(retained);
+        assert_eq!(budget.stream_bytes(), 0);
+        assert_eq!(budget.connection_bytes(), 0);
     }
 
     #[test]

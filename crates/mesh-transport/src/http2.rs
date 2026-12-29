@@ -486,6 +486,19 @@ pub struct ClientSend {
     ended: bool,
 }
 
+struct CancelClientWriteOnDrop<'a> {
+    send: &'a mut ClientSend,
+    armed: bool,
+}
+
+impl Drop for CancelClientWriteOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.send.cancel();
+        }
+    }
+}
+
 impl ClientSend {
     fn new(stream: h2::SendStream<Bytes>, limits: Limits) -> Self {
         Self {
@@ -514,12 +527,17 @@ impl ClientSend {
             });
         }
         let result = {
-            let stream = self.stream.as_mut().ok_or(Error::StreamEnded)?;
-            send_h2_chunk(stream, chunk, deadline).await
+            let mut write = CancelClientWriteOnDrop {
+                send: self,
+                armed: true,
+            };
+            let stream = write.send.stream.as_mut().ok_or(Error::StreamEnded)?;
+            let result = send_h2_chunk(stream, chunk, deadline).await;
+            if result.is_ok() {
+                write.armed = false;
+            }
+            result
         };
-        if result.is_err() {
-            self.cancel();
-        }
         result
     }
 
@@ -733,6 +751,19 @@ enum ServerSendState {
     Ended,
 }
 
+struct CancelServerWriteOnDrop<'a> {
+    send: &'a mut ServerSend,
+    armed: bool,
+}
+
+impl Drop for CancelServerWriteOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.send.cancel();
+        }
+    }
+}
+
 impl ServerSend {
     fn new(reply: h2::server::SendResponse<Bytes>, limits: Limits) -> Self {
         Self {
@@ -747,21 +778,30 @@ impl ServerSend {
         if self.ended {
             return Err(Error::StreamEnded);
         }
+        if !matches!(&self.state, ServerSendState::Head(_)) {
+            return Err(Error::StreamEnded);
+        }
         let deadline = self.limits.stream_deadline()?;
         let send = {
-            let ServerSendState::Head(reply) = &mut self.state else {
-                return Err(Error::StreamEnded);
+            let mut write = CancelServerWriteOnDrop {
+                send: self,
+                armed: true,
             };
-            match timeout_at(deadline, async {
+            let ServerSendState::Head(reply) = &mut write.send.state else {
+                unreachable!("response head state remains while sending headers")
+            };
+            let result = timeout_at(deadline, async {
                 reply
                     .send_response(response, false)
                     .map_err(|error| classify_h2_error(&error))
             })
             .await
-            {
-                Ok(result) => result,
-                Err(_) => Err(Error::Timeout),
+            .map_err(|_| Error::Timeout)
+            .and_then(|result| result);
+            if result.is_ok() {
+                write.armed = false;
             }
+            result
         };
         let send = match send {
             Ok(send) => send,
@@ -792,15 +832,23 @@ impl ServerSend {
                 maximum: self.limits.max_chunk_bytes,
             });
         }
-        let result = {
-            let ServerSendState::Body(stream) = &mut self.state else {
-                return Err(Error::StreamEnded);
-            };
-            send_h2_chunk(stream, chunk, deadline).await
-        };
-        if result.is_err() {
-            self.cancel();
+        if !matches!(&self.state, ServerSendState::Body(_)) {
+            return Err(Error::StreamEnded);
         }
+        let result = {
+            let mut write = CancelServerWriteOnDrop {
+                send: self,
+                armed: true,
+            };
+            let ServerSendState::Body(stream) = &mut write.send.state else {
+                unreachable!("response body state remains while sending DATA")
+            };
+            let result = send_h2_chunk(stream, chunk, deadline).await;
+            if result.is_ok() {
+                write.armed = false;
+            }
+            result
+        };
         result
     }
 

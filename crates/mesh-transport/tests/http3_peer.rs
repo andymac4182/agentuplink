@@ -134,6 +134,292 @@ fn server_rustls_config(pki: &Pki, leaf: &Leaf) -> TestResult<ServerConfig> {
     Ok(config)
 }
 
+async fn authenticated_adapter_pair(
+    pki: &Pki,
+    limits: Limits,
+) -> TestResult<(
+    MeshPeerClient,
+    http3::ServerConnection,
+    quinn::Endpoint,
+    quinn::Endpoint,
+)> {
+    let client_leaf = pki.peer("adapter-client");
+    let server_leaf = pki.peer("adapter-server");
+    let endpoint = server_endpoint(pki, &server_leaf, limits)?;
+    let address = endpoint.local_addr()?;
+    let (server_tx, server_rx) = oneshot::channel();
+    let accepting_endpoint = endpoint.clone();
+    let expected_client_certificate = client_leaf.certificate_der.clone();
+    let server_task = tokio::spawn(async move {
+        let result: TestResult<http3::ServerConnection> = async {
+            let incoming = timeout(CASE_TIMEOUT, accepting_endpoint.accept())
+                .await?
+                .ok_or("server endpoint stopped before the adapter connected")?;
+            let connection = timeout(CASE_TIMEOUT, incoming).await??;
+            let peer = http3::verified_peer_identity(&connection)?;
+            if peer.leaf().as_ref() != expected_client_certificate.as_ref() {
+                return Err("server observed an unexpected client certificate".into());
+            }
+            Ok(
+                http3::ServerConnection::new(connection, limits, Instant::now() + CASE_TIMEOUT)
+                    .await?,
+            )
+        }
+        .await;
+        let _ = server_tx.send(result);
+    });
+
+    let client_endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let peer = MeshPeerClient::connect(
+        &client_endpoint,
+        address,
+        client_tls(pki, &client_leaf)?,
+        quinn::TransportConfig::default(),
+        limits,
+        Instant::now() + CASE_TIMEOUT,
+    )
+    .await?;
+    let server = timeout(CASE_TIMEOUT, server_rx).await??;
+    timeout(CASE_TIMEOUT, server_task).await??;
+    Ok((peer, server?, client_endpoint, endpoint))
+}
+
+#[tokio::test]
+async fn waiting_admission_and_cancelled_response_headers_leave_a_live_sibling() -> TestResult {
+    let pki = Pki::new();
+    let limits = Limits {
+        stream_body_bytes: 1024,
+        connection_body_bytes: 1024,
+        streams: 1,
+        chunk_bytes: 1024,
+        header_bytes: 32 * 1024,
+    };
+    let (peer, mut server, _client_endpoint, _server_endpoint) =
+        authenticated_adapter_pair(&pki, limits).await?;
+    let deadline = Instant::now() + CASE_TIMEOUT;
+    let (mut send, mut recv) = peer.open_request(post("/header-cancel"), deadline).await?;
+    let pending = server
+        .accept_until(deadline)
+        .await?
+        .expect("connection remains open");
+    let (_, stream) = pending.admit();
+    let (mut server_send, mut server_recv) = stream.split();
+
+    let mut waiting = Box::pin(peer.open_request(post("/waiting"), deadline));
+    assert!(
+        timeout(Duration::from_millis(50), &mut waiting)
+            .await
+            .is_err(),
+        "the first stream should hold the client's only admission place"
+    );
+    drop(waiting);
+
+    let response = Response::builder()
+        .header("x-fill", "z".repeat(16 * 1024))
+        .body(())?;
+    let mut header_write = Box::pin(server_send.send_response_until(response, deadline));
+    assert!(
+        timeout(Duration::from_millis(50), &mut header_write)
+            .await
+            .is_err(),
+        "the unread response header should block behind the small QUIC stream window"
+    );
+
+    send.cancel();
+    send.cancel();
+    recv.cancel();
+    recv.cancel();
+    let header_result = timeout(CASE_TIMEOUT, &mut header_write).await?;
+    assert!(
+        matches!(
+            header_result,
+            Err(Error::Cancelled | Error::Interrupted | Error::Transport(_))
+        ),
+        "cancelled header write should fail its stream: {header_result:?}"
+    );
+    drop(header_write);
+    assert!(matches!(
+        server_recv
+            .recv_chunk_until(Instant::now() + CASE_TIMEOUT)
+            .await,
+        Err(Error::Cancelled | Error::Interrupted | Error::Transport(_))
+    ));
+
+    let sibling_deadline = Instant::now() + CASE_TIMEOUT;
+    let (mut sibling_send, mut sibling_recv) = peer
+        .open_request(post("/same-connection-sibling"), sibling_deadline)
+        .await?;
+    let pending = server
+        .accept_until(sibling_deadline)
+        .await?
+        .expect("sibling request is admitted");
+    let (_, sibling_stream) = pending.admit();
+    let (mut sibling_server_send, mut sibling_server_recv) = sibling_stream.split();
+    sibling_send.finish_until(sibling_deadline).await?;
+    sibling_server_send
+        .send_response_until(Response::new(()), sibling_deadline)
+        .await?;
+    sibling_server_send.finish_until(sibling_deadline).await?;
+    assert!(
+        sibling_recv
+            .recv_response_until(sibling_deadline)
+            .await?
+            .status()
+            .is_success()
+    );
+    assert!(
+        sibling_recv
+            .recv_chunk_until(sibling_deadline)
+            .await?
+            .is_none()
+    );
+    assert!(
+        sibling_server_recv
+            .recv_chunk_until(sibling_deadline)
+            .await?
+            .is_none()
+    );
+    peer.close();
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_received_bytes_are_reclaimed_after_the_last_buffer_drops() -> TestResult {
+    let pki = Pki::new();
+    let limits = Limits {
+        stream_body_bytes: 8,
+        connection_body_bytes: 8,
+        streams: 2,
+        chunk_bytes: 8,
+        header_bytes: 32 * 1024,
+    };
+    let (peer, mut server, _client_endpoint, _server_endpoint) =
+        authenticated_adapter_pair(&pki, limits).await?;
+    let deadline = Instant::now() + CASE_TIMEOUT;
+    let (mut first_send, mut first_recv) =
+        peer.open_request(post("/charge-first"), deadline).await?;
+    let pending = server
+        .accept_until(deadline)
+        .await?
+        .expect("connection remains open");
+    let (_, first_stream) = pending.admit();
+    let (mut first_server_send, mut first_server_recv) = first_stream.split();
+    first_send.finish_until(deadline).await?;
+    first_server_send
+        .send_response_until(Response::new(()), deadline)
+        .await?;
+    first_server_send
+        .send_chunk_until(Bytes::from_static(b"12345678"), deadline)
+        .await?;
+    first_server_send.finish_until(deadline).await?;
+    assert!(
+        first_recv
+            .recv_response_until(deadline)
+            .await?
+            .status()
+            .is_success()
+    );
+    let held = first_recv
+        .recv_owned_chunk_until(deadline)
+        .await?
+        .expect("charged response body");
+    assert_eq!(held.as_ref(), b"12345678");
+    assert!(first_recv.recv_owned_chunk_until(deadline).await?.is_none());
+    assert!(
+        first_server_recv
+            .recv_chunk_until(deadline)
+            .await?
+            .is_none()
+    );
+
+    let second_deadline = Instant::now() + CASE_TIMEOUT;
+    let (mut second_send, mut second_recv) = peer
+        .open_request(post("/charge-blocked"), second_deadline)
+        .await?;
+    let pending = server
+        .accept_until(second_deadline)
+        .await?
+        .expect("second request is admitted");
+    let (_, second_stream) = pending.admit();
+    let (mut second_server_send, mut second_server_recv) = second_stream.split();
+    second_send.finish_until(second_deadline).await?;
+    second_server_send
+        .send_response_until(Response::new(()), second_deadline)
+        .await?;
+    second_server_send
+        .send_chunk_until(Bytes::from_static(b"x"), second_deadline)
+        .await?;
+    second_server_send.finish_until(second_deadline).await?;
+    assert!(
+        second_recv
+            .recv_response_until(second_deadline)
+            .await?
+            .status()
+            .is_success()
+    );
+    assert!(matches!(
+        second_recv.recv_owned_chunk_until(second_deadline).await,
+        Err(Error::Body(_))
+    ));
+    second_send.cancel();
+    second_recv.cancel();
+    assert!(
+        second_server_recv
+            .recv_chunk_until(second_deadline)
+            .await?
+            .is_none()
+    );
+
+    drop(held);
+    let third_deadline = Instant::now() + CASE_TIMEOUT;
+    let (mut third_send, mut third_recv) = peer
+        .open_request(post("/charge-reclaimed"), third_deadline)
+        .await?;
+    let pending = server
+        .accept_until(third_deadline)
+        .await?
+        .expect("third request is admitted");
+    let (_, third_stream) = pending.admit();
+    let (mut third_server_send, mut third_server_recv) = third_stream.split();
+    third_send.finish_until(third_deadline).await?;
+    third_server_send
+        .send_response_until(Response::new(()), third_deadline)
+        .await?;
+    third_server_send
+        .send_chunk_until(Bytes::from_static(b"x"), third_deadline)
+        .await?;
+    third_server_send.finish_until(third_deadline).await?;
+    assert!(
+        third_recv
+            .recv_response_until(third_deadline)
+            .await?
+            .status()
+            .is_success()
+    );
+    assert_eq!(
+        third_recv
+            .recv_owned_chunk_until(third_deadline)
+            .await?
+            .expect("reclaimed body budget")
+            .as_ref(),
+        b"x"
+    );
+    assert!(
+        third_recv
+            .recv_owned_chunk_until(third_deadline)
+            .await?
+            .is_none()
+    );
+    assert!(
+        third_server_recv
+            .recv_chunk_until(third_deadline)
+            .await?
+            .is_none()
+    );
+    peer.close();
+    Ok(())
+}
+
 /// A completed QUIC handshake alone must not return an HTTP/3-ready adapter.
 #[tokio::test]
 async fn setup_deadline_covers_peer_http3_settings() -> TestResult {
@@ -280,6 +566,8 @@ async fn authenticated_http3_peer_contract() -> TestResult {
     let hold_started = Arc::new(Notify::new());
     let hold_release = Arc::new(Notify::new());
     let incomplete_seen = Arc::new(Notify::new());
+    let stalled_started = Arc::new(Notify::new());
+    let stalled_sent = Arc::new(AtomicUsize::new(0));
     let stop_server = Arc::new(Notify::new());
     let expected_client_certificate = client_leaf.certificate_der.clone();
     let server = tokio::spawn(serve_contract(
@@ -291,6 +579,8 @@ async fn authenticated_http3_peer_contract() -> TestResult {
         Arc::clone(&hold_started),
         Arc::clone(&hold_release),
         Arc::clone(&incomplete_seen),
+        Arc::clone(&stalled_started),
+        Arc::clone(&stalled_sent),
         Arc::clone(&stop_server),
     ));
 
@@ -369,6 +659,10 @@ async fn authenticated_http3_peer_contract() -> TestResult {
         matches!(&interrupted, Err(Error::Interrupted | Error::Cancelled)),
         "{interrupted:?}"
     );
+    send.cancel();
+    send.cancel();
+    recv.cancel();
+    recv.cancel();
     timeout(CASE_TIMEOUT, incomplete_seen.notified()).await?;
 
     // Hold one admitted stream with no response DATA, and complete a sibling.
@@ -426,6 +720,63 @@ async fn authenticated_http3_peer_contract() -> TestResult {
             .is_none()
     );
     assert!(!held_reader.is_finished());
+
+    // Leave the response unread until the QUIC stream window fills, cancel
+    // both halves repeatedly, then prove the same connection still works.
+    let stalled_deadline = Instant::now() + CASE_TIMEOUT;
+    let (mut stalled_send, mut stalled_recv) = peer
+        .open_request(post("/stalled"), stalled_deadline)
+        .await?;
+    stalled_send.finish_until(stalled_deadline).await?;
+    assert_eq!(
+        stalled_recv
+            .recv_response_until(stalled_deadline)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    timeout(CASE_TIMEOUT, stalled_started.notified()).await?;
+    sleep(Duration::from_millis(50)).await;
+    let stalled_progress = stalled_sent.load(Ordering::Acquire);
+    assert!(stalled_progress > 0, "the response should start sending");
+    assert!(
+        stalled_progress < 64,
+        "the response should stop at the unread stream window"
+    );
+    stalled_send.cancel();
+    stalled_send.cancel();
+    stalled_recv.cancel();
+    stalled_recv.cancel();
+
+    let after_stall_deadline = Instant::now() + CASE_TIMEOUT;
+    let (mut after_stall_send, mut after_stall_recv) = peer
+        .open_request(post("/echo"), after_stall_deadline)
+        .await?;
+    after_stall_send
+        .send_chunk_until(Bytes::from_static(b"after stall"), after_stall_deadline)
+        .await?;
+    after_stall_send.finish_until(after_stall_deadline).await?;
+    assert_eq!(
+        after_stall_recv
+            .recv_response_until(after_stall_deadline)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        after_stall_recv
+            .recv_chunk_until(after_stall_deadline)
+            .await?
+            .expect("same-connection sibling body")
+            .as_ref(),
+        b"after stall"
+    );
+    assert!(
+        after_stall_recv
+            .recv_chunk_until(after_stall_deadline)
+            .await?
+            .is_none()
+    );
 
     goaway.notify_one();
     timeout(CASE_TIMEOUT, goaway_sent.notified()).await?;
@@ -596,6 +947,8 @@ async fn serve_contract(
     hold_started: Arc<Notify>,
     hold_release: Arc<Notify>,
     incomplete_seen: Arc<Notify>,
+    stalled_started: Arc<Notify>,
+    stalled_sent: Arc<AtomicUsize>,
     stop_server: Arc<Notify>,
 ) -> TestResult {
     let incoming = timeout(CASE_TIMEOUT, endpoint.accept())
@@ -637,6 +990,8 @@ async fn serve_contract(
                         Arc::clone(&hold_started),
                         Arc::clone(&hold_release),
                         Arc::clone(&incomplete_seen),
+                        Arc::clone(&stalled_started),
+                        Arc::clone(&stalled_sent),
                         Arc::clone(&stop_server),
                     )));
                 }
@@ -655,6 +1010,8 @@ async fn handle_request(
     hold_started: Arc<Notify>,
     hold_release: Arc<Notify>,
     incomplete_seen: Arc<Notify>,
+    stalled_started: Arc<Notify>,
+    stalled_sent: Arc<AtomicUsize>,
     stop_server: Arc<Notify>,
 ) -> TestResult {
     stream
@@ -691,6 +1048,19 @@ async fn handle_request(
             }
             stream.send_data(Bytes::from_static(b"released")).await?;
             stream.finish().await?;
+        }
+        "/stalled" => {
+            stalled_started.notify_one();
+            for _ in 0..64 {
+                if stream
+                    .send_data(Bytes::from(vec![b's'; 64 * 1024]))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                stalled_sent.fetch_add(1, Ordering::Release);
+            }
         }
         "/echo" => {
             while let Some(mut chunk) = stream.recv_data().await? {

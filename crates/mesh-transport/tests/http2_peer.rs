@@ -624,3 +624,216 @@ async fn caller_deadline_can_extend_one_body_operation() -> TestResult {
     client_driver.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn waiting_open_and_repeated_header_cancel_leave_a_live_sibling() -> TestResult {
+    let pki = Pki::new();
+    let limits = Limits {
+        max_concurrent_streams: 1,
+        ..short_limits()
+    };
+    let (client, client_driver, mut server, _, _) = authenticated_pair(&pki, limits).await?;
+    let active = client
+        .open(Request::builder().uri("/header-cancel").body(())?)
+        .await?;
+    let (mut active_send, mut active_recv) = active.split();
+    let pending = server.accept().await?.expect("connection remains open");
+    let (_, active_stream) = pending.admit();
+    let (mut active_server_send, mut active_server_recv) = active_stream.split();
+
+    let mut waiting = Box::pin(client.open(Request::builder().uri("/waiting").body(())?));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut waiting)
+            .await
+            .is_err(),
+        "the peer's one-stream admission slot should hold the second open"
+    );
+    drop(waiting);
+
+    active_send.cancel();
+    active_send.cancel();
+    assert!(matches!(
+        active_recv.recv_response().await,
+        Err(Error::Cancelled | Error::Interrupted)
+    ));
+    assert!(matches!(
+        active_server_recv.recv_chunk().await,
+        Err(Error::Cancelled | Error::Interrupted)
+    ));
+    active_server_send.cancel();
+
+    let sibling = client
+        .open(
+            Request::builder()
+                .uri("/same-connection-sibling")
+                .body(())?,
+        )
+        .await?;
+    let (mut sibling_send, mut sibling_recv) = sibling.split();
+    let pending = server.accept().await?.expect("sibling request is admitted");
+    let (_, sibling_stream) = pending.admit();
+    let (mut sibling_server_send, mut sibling_server_recv) = sibling_stream.split();
+    sibling_send.finish().await?;
+    sibling_server_send.send_response(Response::new(())).await?;
+    sibling_server_send.finish().await?;
+    assert!(sibling_recv.recv_response().await?.status().is_success());
+    assert!(sibling_recv.recv_chunk().await?.is_none());
+    assert!(sibling_server_recv.recv_chunk().await?.is_none());
+
+    client_driver.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropping_a_partial_request_write_resets_only_that_stream() -> TestResult {
+    let pki = Pki::new();
+    let limits = Limits {
+        max_concurrent_streams: 4,
+        stream_window_bytes: 1024,
+        connection_window_bytes: 16 * 1024,
+        max_send_buffer_bytes: 16 * 1024,
+        max_chunk_bytes: 4 * 1024,
+        ..short_limits()
+    };
+    let (client, client_driver, mut server, _, _) = authenticated_pair(&pki, limits).await?;
+    let request = client
+        .open(Request::builder().uri("/partial-write").body(())?)
+        .await?;
+    let (mut send, _) = request.split();
+    let pending = server.accept().await?.expect("connection remains open");
+    let (_, stream) = pending.admit();
+    let (_server_send, mut recv) = stream.split();
+
+    send.send_chunk_until(
+        Bytes::from_static(b"prefix"),
+        Instant::now() + Duration::from_secs(3),
+    )
+    .await?;
+    let mut partial = Box::pin(send.send_chunk_until(
+        Bytes::from(vec![b'x'; limits.max_chunk_bytes]),
+        Instant::now() + Duration::from_secs(3),
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut partial)
+            .await
+            .is_err(),
+        "the second write should wait after exhausting the small receive window"
+    );
+    drop(partial);
+    assert!(matches!(
+        send.finish().await,
+        Err(Error::StreamEnded | Error::Cancelled | Error::Interrupted)
+    ));
+    send.cancel();
+    send.cancel();
+
+    let mut body = Vec::new();
+    loop {
+        match recv
+            .recv_chunk_until(Instant::now() + Duration::from_secs(3))
+            .await
+        {
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            Ok(None) => panic!("a dropped partial write ended the request cleanly"),
+            Err(Error::Cancelled | Error::Interrupted | Error::StreamEnded) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if !body.is_empty() {
+        assert!(body.starts_with(b"prefix"));
+    }
+
+    let sibling = client
+        .open(Request::builder().uri("/after-partial-cancel").body(())?)
+        .await?;
+    let (mut sibling_send, mut sibling_recv) = sibling.split();
+    let pending = server.accept().await?.expect("connection remains open");
+    let (_, sibling_stream) = pending.admit();
+    let (mut sibling_server_send, mut sibling_server_recv) = sibling_stream.split();
+    sibling_send.finish().await?;
+    sibling_server_send.send_response(Response::new(())).await?;
+    sibling_server_send.finish().await?;
+    assert!(sibling_recv.recv_response().await?.status().is_success());
+    assert!(sibling_recv.recv_chunk().await?.is_none());
+    assert!(sibling_server_recv.recv_chunk().await?.is_none());
+
+    client_driver.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_a_stalled_response_reader_keeps_a_sibling_usable() -> TestResult {
+    let pki = Pki::new();
+    let limits = Limits {
+        max_concurrent_streams: 4,
+        stream_window_bytes: 4 * 1024,
+        connection_window_bytes: 16 * 1024,
+        max_send_buffer_bytes: 4 * 1024,
+        max_chunk_bytes: 1024,
+        ..short_limits()
+    };
+    let (client, client_driver, mut server, _, _) = authenticated_pair(&pki, limits).await?;
+    let request = client
+        .open(Request::builder().uri("/stalled-reader").body(())?)
+        .await?;
+    let (mut send, mut recv) = request.split();
+    let pending = server.accept().await?.expect("connection remains open");
+    let (_, stream) = pending.admit();
+    let (mut server_send, mut server_recv) = stream.split();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let progress = Arc::clone(&sent);
+    let server_task = tokio::spawn(async move {
+        server_send.send_response(Response::new(())).await?;
+        while server_recv.recv_chunk().await?.is_some() {}
+        for _ in 0..64 {
+            server_send
+                .send_chunk(Bytes::from(vec![b'r'; limits.max_chunk_bytes]))
+                .await?;
+            progress.fetch_add(1, Ordering::Release);
+        }
+        server_send.finish().await
+    });
+
+    send.finish().await?;
+    assert!(recv.recv_response().await?.status().is_success());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        sent.load(Ordering::Acquire) > 0,
+        "the response should have made progress before reaching flow control"
+    );
+    assert!(
+        sent.load(Ordering::Acquire) < 64,
+        "a response that is not read should stop at HTTP/2 flow control"
+    );
+    send.cancel();
+    send.cancel();
+    loop {
+        match recv.recv_chunk().await {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("cancelling a stalled response ended it cleanly"),
+            Err(Error::Cancelled | Error::Interrupted) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    assert!(matches!(
+        server_task.await?,
+        Err(Error::Cancelled | Error::Interrupted | Error::StreamEnded)
+    ));
+
+    let sibling = client
+        .open(Request::builder().uri("/after-stalled-reader").body(())?)
+        .await?;
+    let (mut sibling_send, mut sibling_recv) = sibling.split();
+    let pending = server.accept().await?.expect("connection remains open");
+    let (_, sibling_stream) = pending.admit();
+    let (mut sibling_server_send, mut sibling_server_recv) = sibling_stream.split();
+    sibling_send.finish().await?;
+    sibling_server_send.send_response(Response::new(())).await?;
+    sibling_server_send.finish().await?;
+    assert!(sibling_recv.recv_response().await?.status().is_success());
+    assert!(sibling_recv.recv_chunk().await?.is_none());
+    assert!(sibling_server_recv.recv_chunk().await?.is_none());
+
+    client_driver.abort();
+    Ok(())
+}

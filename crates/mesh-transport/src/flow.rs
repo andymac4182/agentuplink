@@ -213,6 +213,14 @@ impl StreamLease {
             },
         )
     }
+
+    /// Finish this stream direction and return its slot once both directions
+    /// have ended. Retained body charges remain independent of the slot.
+    pub(crate) fn finish(&mut self) {
+        if self.direction.take().is_some_and(BodyDirection::finish) {
+            self.permits.add_permits(1);
+        }
+    }
 }
 
 impl std::ops::Deref for StreamLease {
@@ -229,9 +237,7 @@ impl std::ops::Deref for StreamLease {
 
 impl Drop for StreamLease {
     fn drop(&mut self) {
-        if self.direction.take().is_some_and(BodyDirection::finish) {
-            self.permits.add_permits(1);
-        }
+        self.finish();
     }
 }
 

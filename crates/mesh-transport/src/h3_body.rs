@@ -64,8 +64,8 @@ macro_rules! body_io {
                 deadline: Instant,
                 chunk: Bytes,
             ) -> Result<(), Error> {
-                let _charge = budget
-                    .reserve(chunk.len())
+                let chunk = budget
+                    .reserve_bytes(chunk)
                     .inspect_err(|error| {
                         if matches!(error, LimitExceeded::Chunk { .. }) {
                             stream.reset_send();

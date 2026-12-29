@@ -4,7 +4,7 @@ use std::sync::{Arc, atomic::AtomicUsize};
 
 use bytes::Bytes;
 use http::{Request, Response};
-use mesh_http::{Body, Chunk, ReceivedChunk};
+use mesh_http::{Body, Chunk, LimitExceeded, ReceivedChunk};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     time::{Instant, timeout_at},
@@ -321,16 +321,15 @@ enum ServerSendState {
     Ended,
 }
 
-struct ResetServerSendOnDrop<'a> {
-    stream: &'a mut h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+struct CancelServerSendOnDrop<'a> {
+    send: &'a mut ServerSend,
     armed: bool,
 }
 
-impl Drop for ResetServerSendOnDrop<'_> {
+impl Drop for CancelServerSendOnDrop<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.stream
-                .stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            self.send.cancel();
         }
     }
 }
@@ -342,51 +341,58 @@ impl ServerSend {
         response: Response<()>,
         deadline: Instant,
     ) -> Result<(), Error> {
-        let result = match &mut self.state {
-            ServerSendState::Head(stream) => {
-                let mut write = ResetServerSendOnDrop {
-                    stream,
-                    armed: true,
-                };
-                let result = timeout_at(deadline, write.stream.send_response(response)).await;
-                if matches!(&result, Ok(Ok(()))) {
-                    write.armed = false;
-                }
-                result
-            }
-            ServerSendState::Body(_) | ServerSendState::Ended => {
-                return Err(Error::StreamEnded);
-            }
+        if !matches!(&self.state, ServerSendState::Head(_)) {
+            return Err(Error::StreamEnded);
+        }
+        let mut write = CancelServerSendOnDrop {
+            send: self,
+            armed: true,
         };
+        let ServerSendState::Head(stream) = &mut write.send.state else {
+            unreachable!("response head state remains while sending headers")
+        };
+        let result = timeout_at(deadline, stream.send_response(response)).await;
         match result {
             Ok(Ok(())) => {
-                let state = std::mem::replace(&mut self.state, ServerSendState::Ended);
+                let state = std::mem::replace(&mut write.send.state, ServerSendState::Ended);
                 let ServerSendState::Head(stream) = state else {
                     unreachable!("response head state remains while sending the head")
                 };
-                self.state = ServerSendState::Body(stream);
+                write.send.state = ServerSendState::Body(stream);
+                write.armed = false;
                 Ok(())
             }
-            Ok(Err(error)) => {
-                self.state = ServerSendState::Ended;
-                Err(classify_stream_error(error))
-            }
-            Err(_) => {
-                self.state = ServerSendState::Ended;
-                Err(Error::Timeout)
-            }
+            Ok(Err(error)) => Err(classify_stream_error(error)),
+            Err(_) => Err(Error::Timeout),
         }
     }
 
     /// Send one bounded response body chunk under an absolute deadline.
     pub async fn send_chunk_until(&mut self, chunk: Bytes, deadline: Instant) -> Result<(), Error> {
-        let ServerSendState::Body(stream) = &mut self.state else {
+        let ServerSendState::Body(_) = &self.state else {
             return Err(Error::StreamEnded);
         };
-        let budget = Arc::clone(&*self.budget);
-        h3_body::server::send_chunk_until(stream, &budget, deadline, chunk)
+        let mut write = CancelServerSendOnDrop {
+            send: self,
+            armed: true,
+        };
+        let ServerSendState::Body(stream) = &mut write.send.state else {
+            unreachable!("response body state remains while sending DATA")
+        };
+        let budget = Arc::clone(&*write.send.budget);
+        let result = h3_body::server::send_chunk_until(stream, &budget, deadline, chunk)
             .await
-            .map_err(classify_body_error)
+            .map_err(classify_body_error);
+        if matches!(
+            &result,
+            Ok(())
+                | Err(Error::Body(super::h3_body::Error::Limit(
+                    LimitExceeded::Body { .. }
+                )))
+        ) {
+            write.armed = false;
+        }
+        result
     }
 
     /// Send one logical response body under an absolute deadline.
@@ -395,46 +401,48 @@ impl ServerSend {
         body: Body<'_>,
         deadline: Instant,
     ) -> Result<(), Error> {
-        let ServerSendState::Body(stream) = &mut self.state else {
+        let ServerSendState::Body(_) = &self.state else {
             return Err(Error::StreamEnded);
         };
-        let budget = Arc::clone(&*self.budget);
-        h3_body::server::send_body_until(stream, &budget, deadline, body)
+        let mut write = CancelServerSendOnDrop {
+            send: self,
+            armed: true,
+        };
+        let ServerSendState::Body(stream) = &mut write.send.state else {
+            unreachable!("response body state remains while sending DATA")
+        };
+        let budget = Arc::clone(&*write.send.budget);
+        let result = h3_body::server::send_body_until(stream, &budget, deadline, body)
             .await
-            .map_err(classify_body_error)
+            .map_err(classify_body_error);
+        if result.is_ok() {
+            write.armed = false;
+        }
+        result
     }
 
     /// Finish the response body under an absolute deadline.
     pub async fn finish_until(&mut self, deadline: Instant) -> Result<(), Error> {
-        let result = match &mut self.state {
-            ServerSendState::Body(stream) => {
-                let mut write = ResetServerSendOnDrop {
-                    stream,
-                    armed: true,
-                };
-                let result = timeout_at(deadline, write.stream.finish()).await;
-                if matches!(&result, Ok(Ok(()))) {
-                    write.armed = false;
-                }
-                result
-            }
-            ServerSendState::Head(_) | ServerSendState::Ended => {
-                return Err(Error::StreamEnded);
-            }
+        if !matches!(&self.state, ServerSendState::Body(_)) {
+            return Err(Error::StreamEnded);
+        }
+        let mut write = CancelServerSendOnDrop {
+            send: self,
+            armed: true,
         };
+        let ServerSendState::Body(stream) = &mut write.send.state else {
+            unreachable!("response body state remains while ending the body")
+        };
+        let result = timeout_at(deadline, stream.finish()).await;
         match result {
             Ok(Ok(())) => {
-                self.state = ServerSendState::Ended;
+                write.send.state = ServerSendState::Ended;
+                write.send.budget.finish();
+                write.armed = false;
                 Ok(())
             }
-            Ok(Err(error)) => {
-                self.state = ServerSendState::Ended;
-                Err(classify_stream_error(error))
-            }
-            Err(_) => {
-                self.state = ServerSendState::Ended;
-                Err(Error::Timeout)
-            }
+            Ok(Err(error)) => Err(classify_stream_error(error)),
+            Err(_) => Err(Error::Timeout),
         }
     }
 
@@ -447,6 +455,7 @@ impl ServerSend {
             }
             ServerSendState::Ended => {}
         }
+        self.budget.finish();
     }
 }
 
@@ -465,19 +474,50 @@ pub struct ServerRecv {
     finished: bool,
 }
 
+struct CancelServerRecvOnDrop<'a> {
+    recv: &'a mut ServerRecv,
+    armed: bool,
+}
+
+impl Drop for CancelServerRecvOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.recv.cancel();
+        }
+    }
+}
+
 impl ServerRecv {
     /// Receive one request body chunk. `None` means a clean end-of-body.
     pub async fn recv_chunk_until(&mut self, deadline: Instant) -> Result<Option<Chunk>, Error> {
         if self.finished {
             return Err(Error::StreamEnded);
         }
-        let budget = Arc::clone(&*self.budget);
-        let chunk = h3_body::server::recv_chunk_until(&mut self.stream, &budget, deadline)
+        let mut read = CancelServerRecvOnDrop {
+            recv: self,
+            armed: true,
+        };
+        let budget = Arc::clone(&*read.recv.budget);
+        let chunk = h3_body::server::recv_chunk_until(&mut read.recv.stream, &budget, deadline)
             .await
-            .map_err(classify_body_error)?;
+            .map_err(classify_body_error);
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                if matches!(
+                    &error,
+                    Error::Body(super::h3_body::Error::Limit(LimitExceeded::Body { .. }))
+                ) {
+                    read.armed = false;
+                }
+                return Err(error);
+            }
+        };
         if chunk.is_none() {
-            self.finished = true;
+            read.recv.finished = true;
+            read.recv.budget.finish();
         }
+        read.armed = false;
         Ok(chunk)
     }
 
@@ -489,21 +529,43 @@ impl ServerRecv {
         if self.finished {
             return Err(Error::StreamEnded);
         }
-        let budget = Arc::clone(&*self.budget);
-        let chunk = h3_body::server::recv_owned_chunk_until(&mut self.stream, &budget, deadline)
-            .await
-            .map_err(classify_body_error)?;
+        let mut read = CancelServerRecvOnDrop {
+            recv: self,
+            armed: true,
+        };
+        let budget = Arc::clone(&*read.recv.budget);
+        let chunk =
+            h3_body::server::recv_owned_chunk_until(&mut read.recv.stream, &budget, deadline)
+                .await
+                .map_err(classify_body_error);
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                if matches!(
+                    &error,
+                    Error::Body(super::h3_body::Error::Limit(LimitExceeded::Body { .. }))
+                ) {
+                    read.armed = false;
+                }
+                return Err(error);
+            }
+        };
         if chunk.is_none() {
-            self.finished = true;
+            read.recv.finished = true;
+            read.recv.budget.finish();
         }
+        read.armed = false;
         Ok(chunk)
     }
 
     /// Stop receiving the request body.
     pub fn cancel(&mut self) {
-        self.stream
-            .stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+        if !self.finished {
+            self.stream
+                .stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+        }
         self.finished = true;
+        self.budget.finish();
     }
 }
 
