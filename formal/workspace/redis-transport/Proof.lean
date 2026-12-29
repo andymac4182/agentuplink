@@ -40,7 +40,7 @@ def resp3Marker (marker : Nat) : Bool :=
 theorem resp2_marker_set_is_exact (marker : Nat) :
     resp2Marker marker = true ↔
       marker = 43 ∨ marker = 45 ∨ marker = 58 ∨ marker = 36 ∨ marker = 42 := by
-  simp [resp2Marker]
+  simp [resp2Marker, or_assoc]
 
 theorem resp3_markers_are_disjoint_from_resp2 (marker : Nat) :
     resp3Marker marker = true → resp2Marker marker = false := by
