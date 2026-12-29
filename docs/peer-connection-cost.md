@@ -94,3 +94,41 @@ tested the same pinned Agent Uplink sources with its 0.11.18 Quinn port.
 Its focused HTTP/3, 9P, cluster, remote, service and cache run passed 612
 cases with 49 ignored. These counts exclude hosted checks and later changes
 to main. Linux fleet, cross-host and dedicated throughput runs remain open.
+
+## Throughput follow-up on 29 December 2026
+
+H3 now keeps the first receive chunk inline, reuses parsed URI parts,
+skips regular header storage for status-only responses and counts senders
+inside the shared state. The [six rounds](peer-throughput.csv) used Rust
+1.100.1 and the same release fixture on macOS arm64. Each round used a
+different order of three processes, one at a time. The two projects
+alternated which ran its round first.
+
+| Variant | Source | Median echoes/s | Median CPU µs/echo |
+| --- | --- | ---: | ---: |
+| pre | `bae41616` with the earlier transport sources below | 6,787 | 91.36 |
+| old | `bae41616` including the memory changes | 9,583 | 81.79 |
+| new | `e03a7b3d` | 24,330 | 63.24 |
+
+For the pre-memory control, start at `bae41616` and replace just the Rust
+files changed by `a2f68f41` under `vendor` and `crates/tunnel-transport/src`
+with their versions from its parent `ecf7a4ba`. Keep the fixture, manifests
+and lockfile fixed. Rebuild each variant and retain separate executables.
+
+```sh
+python3 scripts/peer-connection-cost.py --three-way --links 128 \
+  --rounds 250 --idle 1 /path/to/pre /path/to/old /path/to/new
+```
+
+Each process completed 32,000 checked 1 KiB echoes. Compared with `old`,
+`new` won all six rounds for throughput and CPU. The medians of the
+within-round changes were +47.4% throughput and −11.8% CPU per echo.
+Against `pre`, it won five rounds for both metrics. Median paired
+process footprint fell 12.7% idle and 25.2% active against `pre`.
+These samples report total KiB for 128 links without subtracting a
+single-link control. The one-second idle window excludes long timer cycles.
+
+The control with the memory changes ranged from 3,813 to 28,386 echoes/s
+on this busy host. Its fastest run beat five of the six new runs. The
+paired results justify keeping the changes for this workload, but the
+size of any throughput gain needs confirmation on a dedicated host.

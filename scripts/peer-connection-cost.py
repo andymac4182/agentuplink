@@ -2,6 +2,7 @@
 import argparse
 import ctypes
 import errno
+import itertools
 import json
 import os
 import re
@@ -93,13 +94,23 @@ def measure(binary, count, rounds, idle):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", nargs="+")
-    parser.add_argument("--repeats", type=int, default=3)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--repeats", type=int, default=3)
+    mode.add_argument("--three-way", action="store_true",
+                      help="measure three binaries in all six orders at --links only")
     parser.add_argument("--idle", type=int, default=12)
     parser.add_argument("--links", type=int, default=128)
     parser.add_argument("--rounds", type=int, default=500)
     args = parser.parse_args()
     if not 2 <= args.links <= 512 or min(args.repeats, args.idle, args.rounds) < 1:
         parser.error("choose 2..512 links and positive repeats, idle seconds and rounds")
+    if args.three_way:
+        if len(args.binaries) != 3:
+            parser.error("--three-way needs exactly three binaries")
+        for order in itertools.permutations(args.binaries):
+            for binary in order:
+                measure(binary, args.links, args.rounds, args.idle)
+        raise SystemExit(0)
     for run in range(args.repeats):
         for binary in args.binaries[::1 if run % 2 == 0 else -1]:
             for count in [1, args.links]:
