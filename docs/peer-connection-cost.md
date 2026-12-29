@@ -152,3 +152,21 @@ The carrier suite passed 42 of 43 with two test threads. The HTTP/1 case
 of `a_request_given_up_while_it_waits_never_runs` saw one handler invocation
 instead of zero. The same binary passed all 43 serially. The cause of the
 intermittent cancellation failure remains open. No deadlines changed.
+
+### Stabilizing the follow-up tests
+
+The checks in `c4256d02` now distinguish progress from total runtime.
+The full-connection test gives each exchange ten seconds and verifies
+all 1,600 echoed bodies per carrier. The cancellation test sends an echo
+on the live sibling before releasing the held slot and waits for terminal
+stream counters before asserting zero handler calls. This replaces two
+fixed sleeps. It exercises cancellation on a working link and makes no
+guarantee about delivery of a reset across network loss.
+
+For the two idle welcome checks a test-only barrier separates invite
+processing from the three-second client wakeup deadline. The transport
+and sealed app changes are confined to test builds. With four test
+threads the 43 carrier tests, 118 transport unit tests and 78 sealed
+unit tests passed. After the mutual TLS merge at `4c0bbfc4`, all 80
+sealed unit tests passed. Both carrier cases and both idle wakeup cases
+also passed six more paired runs each on macOS. Strict all-target Clippy passed for both crates.
