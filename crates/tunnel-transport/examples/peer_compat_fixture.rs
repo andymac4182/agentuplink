@@ -336,7 +336,11 @@ async fn serve(args: Args) -> Result<(), String> {
                     )
                     .await
                 }
-                "/mutate" => {
+                "/mutate" | "/hold-mutate" => {
+                    if request.uri().path() == "/hold-mutate" {
+                        held.notify_one();
+                        sleep(Duration::from_millis(hold_ms)).await;
+                    }
                     let value = count.fetch_add(1, Ordering::SeqCst) + 1;
                     reply(stream, value.to_string().into_bytes()).await
                 }
@@ -372,7 +376,7 @@ async fn serve(args: Args) -> Result<(), String> {
     }));
 
     // A non-zero value makes this a bounded replacement witness: the first
-    // admitted /hold stream causes a planned server drain after that delay.
+    // admitted /hold or /hold-mutate stream triggers the planned drain.
     if let Some(after) = args.values.get("stop-after-first-ms") {
         let after = after
             .parse::<u64>()
@@ -487,7 +491,7 @@ async fn client(args: Args) -> Result<(), String> {
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>();
-            let text = if matches!(path, "/status" | "/mutate") {
+            let text = if matches!(path, "/status" | "/mutate" | "/hold-mutate") {
                 std::str::from_utf8(&reply)
                     .ok()
                     .and_then(|value| value.parse::<usize>().ok())

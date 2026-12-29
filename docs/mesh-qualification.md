@@ -400,10 +400,12 @@ targets a counted mutation; the before/after handler count must stay unchanged.
 Positive same-version mutation controls must each return and retain a count of
 one.
 
-A bounded transport-level replacement witness admits a read-only `/hold` echo
-on the baseline process, requests its planned drain, then starts the candidate
-on the same loopback port and returns the port to the baseline for rollback.
-The report includes each call's elapsed time, both endpoint limits, selected
+The replacement witness admits a read-only echo on the baseline process,
+starts its planned drain, then starts the candidate on the same loopback port
+and returns the port to the baseline. A second run repeats the transition with
+a counted mutation. The baseline's final drain record must show exactly one
+accepted mutation. The replacement and rolled-back processes must report
+zero. The report includes each call's elapsed time, both endpoint limits, selected
 carrier, process exit status, process reaping, socket rebind and temporary
 directory cleanup.
 
@@ -416,9 +418,9 @@ uncovered and must be reported as such:
 - Redis membership, owner fencing, authorization refresh, protocol-feature
   negotiation, rotation markers, public HTTP/9P streams, or recovery of
   application-side effects across relay replacement.
-- Exactly-once mutation across a process or owner change. The counted
-  mutation checks prove safe refusal and single execution within each fixture
-  process; the replacement witness drains only a read-only echo.
+- Durable application mutation reconciliation when the process or Redis
+  owner fails before the result reaches the caller. The fixture uses one
+  planned transport drain and in-process counters.
 - Historical baseline source trees that predate `peer_compat_fixture`. They
   fail closed until a fixture-compatible build or an audited measurement-only
   overlay exists.

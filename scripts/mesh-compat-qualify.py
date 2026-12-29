@@ -783,117 +783,98 @@ def run_matrix(args, baseline, candidate, record):
             cases[-1]["verdict"] = "failed"
             cases[-1]["failure"] = "candidate fixture process did not stop and release its port"
 
-        # A transport-only rolling witness: an admitted read-only echo drains
-        # on the old process, then the same loopback port is served by the
-        # candidate and returned to the baseline. This does not model Redis
-        # owner transfer or an application mutation across relay processes.
         rolling_limits = make_limits(2048, 4096, 8000, 8000)
-        rolling_old = add_server(
-            baseline,
-            [COMMON_CARRIER, BASELINE_ONLY_CARRIER],
-            rolling_limits["server_config"],
-            stop_after_first_ms=20,
-            hold_ms=160,
-        )
-        admitted = call(
-            candidate,
-            pki,
-            rolling_old,
-            COMMON_CARRIER,
-            "/hold",
-            rolling_limits["client_config"],
-            body_file=body_file,
-            expect_file=body_file,
-            timeout_seconds=max(10, args.timeout_ms / 1000 + 3),
-        )
-        append_call(
-            cases,
-            "admitted-read-drains-during-one-peer-replacement",
-            candidate,
-            baseline,
-            COMMON_CARRIER,
-            rolling_limits,
-            admitted,
-            expected_ok=True,
-            expected_exact=True,
-        )
-        old_stop = finish(rolling_old, natural=True)
-        cases[-1]["server_stop"] = old_stop
-        cases[-1]["verdict"] = (
-            "passed"
-            if cases[-1]["verdict"] == "passed"
-            and old_stop["exit_status"] == 0
-            and not old_stop["termination_requested"]
-            and old_stop["port_reusable"]
-            else "failed"
-        )
-        cases[-1]["failure"] = None if cases[-1]["verdict"] == "passed" else "old fixture did not finish its planned admitted-work drain"
 
-        replacement = add_server(
-            candidate,
-            [COMMON_CARRIER, CANDIDATE_ONLY_CARRIER],
-            rolling_limits["server_config"],
-            port=rolling_old.port,
-        )
-        replaced = call(
-            baseline,
-            pki,
-            replacement,
-            COMMON_CARRIER,
-            "/echo",
-            rolling_limits["client_config"],
-            body_file=body_file,
-            expect_file=body_file,
-        )
-        append_call(
-            cases,
-            "candidate-serves-new-streams-after-replacement",
-            baseline,
-            candidate,
-            COMMON_CARRIER,
-            rolling_limits,
-            replaced,
-            expected_ok=True,
-            expected_exact=True,
-        )
-        replacement_stop = finish(replacement)
-        cases[-1]["server_stop"] = replacement_stop
-        if cases[-1]["verdict"] != "passed" or not replacement_stop["process_exited"] or replacement_stop["timed_out"] or not replacement_stop["port_reusable"]:
-            cases[-1]["verdict"] = "failed"
-            cases[-1]["failure"] = "candidate replacement process did not stop cleanly"
+        def rolling_case(*, counted_mutation):
+            rolling_old = add_server(
+                baseline,
+                [COMMON_CARRIER, BASELINE_ONLY_CARRIER],
+                rolling_limits["server_config"],
+                stop_after_first_ms=20,
+                hold_ms=160,
+            )
+            payload = None if counted_mutation else body_file
+            admitted = call(
+                candidate,
+                pki,
+                rolling_old,
+                COMMON_CARRIER,
+                "/hold-mutate" if counted_mutation else "/hold",
+                rolling_limits["client_config"],
+                body_file=payload,
+                expect_file=payload,
+                timeout_seconds=max(10, args.timeout_ms / 1000 + 3),
+            )
+            mode = "mutation" if counted_mutation else "read"
+            append_call(
+                cases,
+                f"admitted-{mode}-drains-during-one-peer-replacement",
+                candidate,
+                baseline,
+                COMMON_CARRIER,
+                rolling_limits,
+                admitted,
+                expected_ok=True,
+                expected_exact=True if not counted_mutation else None,
+                expected_text="1" if counted_mutation else None,
+            )
+            old_stop = finish(rolling_old, natural=True)
+            cases[-1]["server_stop"] = old_stop
+            stop_records = [
+                item for item in old_stop["stdout_records"]
+                if item.get("event") == "stopped"
+            ]
+            expected_mutations = int(counted_mutation)
+            if (
+                old_stop["exit_status"] != 0
+                or old_stop["termination_requested"]
+                or not old_stop["port_reusable"]
+                or len(stop_records) != 1
+                or stop_records[0].get("planned_shutdown") is not True
+                or stop_records[0].get("accepted_mutations") != expected_mutations
+            ):
+                cases[-1]["verdict"] = "failed"
+                cases[-1]["failure"] = "planned drain did not preserve the admitted operation count"
 
-        rollback = add_server(
-            baseline,
-            [COMMON_CARRIER, BASELINE_ONLY_CARRIER],
-            rolling_limits["server_config"],
-            port=rolling_old.port,
-        )
-        rolled_back = call(
-            candidate,
-            pki,
-            rollback,
-            COMMON_CARRIER,
-            "/echo",
-            rolling_limits["client_config"],
-            body_file=body_file,
-            expect_file=body_file,
-        )
-        append_call(
-            cases,
-            "baseline-serves-new-streams-after-rollback",
-            candidate,
-            baseline,
-            COMMON_CARRIER,
-            rolling_limits,
-            rolled_back,
-            expected_ok=True,
-            expected_exact=True,
-        )
-        rollback_stop = finish(rollback)
-        cases[-1]["server_stop"] = rollback_stop
-        if cases[-1]["verdict"] != "passed" or not rollback_stop["process_exited"] or rollback_stop["timed_out"] or not rollback_stop["port_reusable"]:
-            cases[-1]["verdict"] = "failed"
-            cases[-1]["failure"] = "baseline rollback process did not stop cleanly"
+            successors = [
+                (candidate, baseline, CANDIDATE_ONLY_CARRIER, "candidate", "replacement"),
+                (baseline, candidate, BASELINE_ONLY_CARRIER, "baseline", "rollback"),
+            ]
+            for owner, caller, tcp_carrier, label, phase in successors:
+                endpoint = add_server(
+                    owner,
+                    [COMMON_CARRIER, tcp_carrier],
+                    rolling_limits["server_config"],
+                    port=rolling_old.port,
+                )
+                if counted_mutation:
+                    observed = call(
+                        caller, pki, endpoint, COMMON_CARRIER, "/status",
+                        rolling_limits["client_config"],
+                    )
+                    append_call(
+                        cases, f"{label}-mutation-count-after-{phase}-is-zero",
+                        caller, owner, COMMON_CARRIER, rolling_limits, observed,
+                        expected_ok=True, expected_text="0",
+                    )
+                else:
+                    echo_case(
+                        f"{label}-serves-new-streams-after-{phase}",
+                        caller, endpoint, owner, COMMON_CARRIER, rolling_limits,
+                    )
+                stopped = finish(endpoint)
+                cases[-1]["server_stop"] = stopped
+                if (
+                    not stopped["process_exited"]
+                    or stopped["timed_out"]
+                    or not stopped["port_reusable"]
+                ):
+                    cases[-1]["verdict"] = "failed"
+                    cases[-1]["failure"] = f"{label} {phase} process did not stop cleanly"
+
+        rolling_case(counted_mutation=False)
+        rolling_case(counted_mutation=True)
+
     finally:
         run_finished = time.monotonic()
         for server in list(active_servers):
