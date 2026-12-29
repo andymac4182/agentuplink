@@ -71,7 +71,10 @@ def read_run(path: Path, expected_variant: str) -> dict[str, dict]:
             if features != ["cpu"]:
                 raise ValueError(f"{path}:{line_number}: {scenario} is not a CPU-only run")
             if not all(
-                environment.get(name) for name in ("host", "os", "arch", "build_profile")
+                environment.get(name) for name in (
+                    "host", "os", "arch", "build_profile", "cpu_boundary",
+                    "cpu_client_included", "cpu_fixture_included", "cpu_server_included",
+                )
             ):
                 raise ValueError(f"{path}:{line_number}: {scenario} is missing host or profile metadata")
             if not isinstance(record.get("toolchain"), str) or not isinstance(
@@ -147,10 +150,6 @@ def profile(record: dict) -> tuple:
         json.dumps(record["fixtures"], sort_keys=True),
         evidence.get("cpu_counter"),
         evidence.get("cpu_unit"),
-        evidence.get("cpu_boundary"),
-        evidence.get("cpu_client_included"),
-        evidence.get("cpu_fixture_included"),
-        evidence.get("cpu_server_included"),
         evidence.get("payload_bytes"),
         evidence.get("warmup_operations"),
         evidence.get("repeat_count"),

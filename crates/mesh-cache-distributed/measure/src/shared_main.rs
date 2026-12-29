@@ -299,39 +299,15 @@ impl SharedScenario {
             };
             let mut evidence = summary.evidence();
             evidence.extend(BTreeMap::from([
-                (
-                    "cpu_boundary".to_owned(),
-                    "one process; measured API operation and response verification included; setup, warmup, teardown, and report formatting excluded".to_owned(),
-                ),
-                (
-                    "cpu_client_included".to_owned(),
-                    "yes; client-side benchmark and operation code run in the measured process".to_owned(),
-                ),
-                (
-                    "cpu_fixture_included".to_owned(),
-                    "yes; the synthetic API implementation runs in the measured process".to_owned(),
-                ),
-                (
-                    "cpu_server_included".to_owned(),
-                    "no; no separate server process is started".to_owned(),
-                ),
                 ("warmup_operations".to_owned(), WARMUP.to_string()),
                 ("repeat_count".to_owned(), REPEATS.to_string()),
                 ("payload_bytes".to_owned(), self.probe.size().to_string()),
                 (
-                    "variant".to_owned(),
-                    env::var("AGENT_UPLINK_VARIANT")
-                        .unwrap_or_else(|_| "unmatched".to_owned()),
-                ),
-                (
-                    "match_id".to_owned(),
-                    env::var("AGENT_UPLINK_MATCH_ID")
-                        .unwrap_or_else(|_| "unmatched".to_owned()),
-                ),
-                (
                     "negative_control".to_owned(),
                     if self.negative_control && self.probe.has_negative_control() {
-                        format!("{CPU_CONTROL_ITERATIONS}-iteration integer loop injected in repeat 1")
+                        format!(
+                            "{CPU_CONTROL_ITERATIONS}-iteration integer loop injected in repeat 1"
+                        )
                     } else {
                         "none".to_owned()
                     },
@@ -639,14 +615,16 @@ impl Scenario for SharedScenario {
 
     fn evidence(&self) -> BTreeMap<String, String> {
         let mut evidence = self.metrics_evidence();
-        evidence.insert(
-            "completed_operations".to_owned(),
-            self.completed.to_string(),
-        );
-        evidence.insert(
-            "teardown_completed".to_owned(),
-            self.teardown_completed.to_string(),
-        );
+        if !meter::CPU {
+            evidence.insert(
+                "completed_operations".to_owned(),
+                self.completed.to_string(),
+            );
+            evidence.insert(
+                "teardown_completed".to_owned(),
+                self.teardown_completed.to_string(),
+            );
+        }
         evidence
     }
 }
@@ -668,37 +646,58 @@ fn metadata() -> Result<RunMetadata, String> {
         env::var("AGENT_UPLINK_HOST")
             .unwrap_or_else(|_| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH))
     };
+    let mut environment = BTreeMap::from([
+        ("os".to_owned(), std::env::consts::OS.to_owned()),
+        ("arch".to_owned(), std::env::consts::ARCH.to_owned()),
+        ("host".to_owned(), host),
+        (
+            "available_parallelism".to_owned(),
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .to_string(),
+        ),
+        (
+            "ci".to_owned(),
+            env::var("CI").unwrap_or_else(|_| "false".to_owned()),
+        ),
+        (
+            "build_profile".to_owned(),
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            }
+            .to_owned(),
+        ),
+        ("variant".to_owned(), variant),
+        ("match_id".to_owned(), match_id),
+    ]);
+    if meter::CPU {
+        environment.extend([
+                (
+                    "cpu_boundary".to_owned(),
+                    "one process; measured API operation and response verification included; setup, warmup, teardown, and report formatting excluded".to_owned(),
+                ),
+                (
+                    "cpu_client_included".to_owned(),
+                    "yes; client-side benchmark and operation code run in the measured process".to_owned(),
+                ),
+                (
+                    "cpu_fixture_included".to_owned(),
+                    "yes; the synthetic API implementation runs in the measured process".to_owned(),
+                ),
+                (
+                    "cpu_server_included".to_owned(),
+                    "no; no separate server process is started".to_owned(),
+                ),
+        ]);
+    }
     Ok(RunMetadata {
         seed: 741,
         revision,
         toolchain,
         features: vec![if meter::CPU { "cpu" } else { "peak-allocation" }.to_owned()],
-        environment: BTreeMap::from([
-            ("os".to_owned(), std::env::consts::OS.to_owned()),
-            ("arch".to_owned(), std::env::consts::ARCH.to_owned()),
-            ("host".to_owned(), host),
-            (
-                "available_parallelism".to_owned(),
-                std::thread::available_parallelism()
-                    .map_or(1, usize::from)
-                    .to_string(),
-            ),
-            (
-                "ci".to_owned(),
-                env::var("CI").unwrap_or_else(|_| "false".to_owned()),
-            ),
-            (
-                "build_profile".to_owned(),
-                if cfg!(debug_assertions) {
-                    "debug"
-                } else {
-                    "release"
-                }
-                .to_owned(),
-            ),
-            ("variant".to_owned(), variant),
-            ("match_id".to_owned(), match_id),
-        ]),
+        environment,
     })
 }
 

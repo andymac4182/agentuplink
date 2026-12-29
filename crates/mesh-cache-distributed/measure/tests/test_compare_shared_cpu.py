@@ -46,10 +46,6 @@ def record(
         "cpu_cost_max_per_verified_operation": (
             f"{max(costs):.6f}" if costs else "none"
         ),
-        "cpu_boundary": "one benchmark process",
-        "cpu_client_included": "yes",
-        "cpu_fixture_included": "yes",
-        "cpu_server_included": "no",
         "payload_bytes": scenario.rsplit("_", 1)[-1],
         "warmup_operations": "256",
         "repeat_count": str(len(costs)),
@@ -62,6 +58,10 @@ def record(
         "toolchain": toolchain,
         "features": ["cpu"],
         "environment": {
+            "cpu_boundary": "one benchmark process",
+            "cpu_client_included": "yes",
+            "cpu_fixture_included": "yes",
+            "cpu_server_included": "no",
             "os": "macos",
             "arch": "aarch64",
             "host": "cpu-test-host",
