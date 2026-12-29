@@ -25,9 +25,10 @@ use rcgen::{
     KeyUsagePurpose,
 };
 use rustls::{
-    ClientConfig, RootCertStore, ServerConfig,
+    ClientConfig, RootCertStore, ServerConfig, SignatureAlgorithm, SignatureScheme,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
     server::WebPkiClientVerifier,
+    sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey},
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -163,7 +164,11 @@ impl SyntheticPki {
         Ok(Arc::new(config))
     }
 
-    fn server_config(&self, server: &Credential) -> FixtureResult<Arc<ServerConfig>> {
+    fn server_config(
+        &self,
+        server: &Credential,
+        full_handshakes: Option<&Arc<AtomicUsize>>,
+    ) -> FixtureResult<Arc<ServerConfig>> {
         let mut client_roots = RootCertStore::empty();
         client_roots
             .add(self.root.clone())
@@ -173,16 +178,48 @@ impl SyntheticPki {
             WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider.clone())
                 .build()
                 .map_err(|error| error.to_string())?;
+        let mut key = CertifiedKey::from_der(
+            vec![server.certificate.clone(), self.root.clone()],
+            key_der(server),
+            &provider,
+        )
+        .map_err(|error| error.to_string())?;
+        if let Some(counter) = full_handshakes {
+            key.key = Arc::new(CountingKey {
+                inner: key.key,
+                counter: Arc::clone(counter),
+            });
+        }
         let config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|error| error.to_string())?
             .with_client_cert_verifier(verifier)
-            .with_single_cert(
-                vec![server.certificate.clone(), self.root.clone()],
-                key_der(server),
-            )
-            .map_err(|error| error.to_string())?;
+            .with_cert_resolver(Arc::new(SingleCertAndKey::from(key)));
         Ok(Arc::new(config))
+    }
+}
+
+// In rustls TLS 1.3 the server selects a CertificateVerify signer on a full
+// handshake. A completed resumed handshake authenticates without that step.
+#[derive(Debug)]
+struct CountingKey {
+    inner: Arc<dyn SigningKey>,
+    counter: Arc<AtomicUsize>,
+}
+
+impl SigningKey for CountingKey {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        let signer = self.inner.choose_scheme(offered)?;
+        self.counter.fetch_add(1, Ordering::AcqRel);
+        Some(signer)
+    }
+
+    fn public_key(&self) -> Option<rustls::pki_types::SubjectPublicKeyInfoDer<'_>> {
+        self.inner.public_key()
+    }
+
+    fn algorithm(&self) -> SignatureAlgorithm {
+        self.inner.algorithm()
     }
 }
 
@@ -370,7 +407,7 @@ async fn finish_server(mut task: JoinHandle<FixtureResult<()>>) -> FixtureResult
 }
 
 async fn start_http2_server(
-    pki: &SyntheticPki,
+    server_config: Arc<ServerConfig>,
     server: &Credential,
     client: &Credential,
     gate: Option<DialGate>,
@@ -380,7 +417,6 @@ async fn start_http2_server(
         .await
         .map_err(|error| error.to_string())?;
     let address = listener.local_addr().map_err(|error| error.to_string())?;
-    let server_config = pki.server_config(server)?;
     let expected_client = client.pin();
     let generation = server.generation;
     let requests = Arc::new(AtomicUsize::new(0));
@@ -472,13 +508,13 @@ async fn serve_http2_once(
 }
 
 async fn start_http3_server(
-    pki: &SyntheticPki,
+    server_config: Arc<ServerConfig>,
     server: &Credential,
     client: &Credential,
     gate: Option<DialGate>,
     hold: Option<HoldGate>,
 ) -> FixtureResult<Http3Server> {
-    let tls = http3::ServerTls::new(pki.server_config(server)?);
+    let tls = http3::ServerTls::new(server_config);
     let config = tls
         .server_config(quinn::TransportConfig::default(), http3::Limits::default())
         .map_err(|error| error.to_string())?;
@@ -843,9 +879,21 @@ async fn qualify_http2() -> FixtureResult<BTreeMap<String, String>> {
     let control_scope = TrustScope::new([control.pin()])?;
 
     let (old_hold, old_started, release_old) = hold_gate();
-    let old_server = start_http2_server(&pki, &predecessor, &client, None, Some(old_hold)).await?;
+    let full_handshakes = Arc::new(AtomicUsize::new(0));
+    let old_config = pki.server_config(&predecessor, Some(&full_handshakes))?;
+    let old_server = start_http2_server(
+        Arc::clone(&old_config),
+        &predecessor,
+        &client,
+        None,
+        Some(old_hold),
+    )
+    .await?;
     let old_tls = client_http2_tls(&pki, &client, &predecessor.server_name)?;
-    let old_peer = connect_http2(old_server.address, old_tls).await?;
+    let old_peer = connect_http2(old_server.address, old_tls.clone()).await?;
+    if full_handshakes.load(Ordering::Acquire) != 1 {
+        return Err("predecessor did not complete a full initial TLS handshake".to_owned());
+    }
     let old_revision = require_generation(
         &target_scope,
         &old_peer.identity,
@@ -861,7 +909,14 @@ async fn qualify_http2() -> FixtureResult<BTreeMap<String, String>> {
         .map_err(|_| "predecessor request never reached the server hold barrier".to_owned())?
         .map_err(|_| "predecessor hold barrier closed unexpectedly".to_owned())?;
 
-    let control_server = start_http2_server(&pki, &control, &client, None, None).await?;
+    let control_server = start_http2_server(
+        pki.server_config(&control, None)?,
+        &control,
+        &client,
+        None,
+        None,
+    )
+    .await?;
     let control_tls = client_http2_tls(&pki, &client, &control.server_name)?;
     let control_peer = connect_http2(control_server.address, control_tls).await?;
     let control_revision = require_generation(
@@ -872,8 +927,14 @@ async fn qualify_http2() -> FixtureResult<BTreeMap<String, String>> {
     )?;
 
     let (successor_gate, successor_accepted, release_successor) = dial_gate();
-    let successor_server =
-        start_http2_server(&pki, &successor, &client, Some(successor_gate), None).await?;
+    let successor_server = start_http2_server(
+        pki.server_config(&successor, None)?,
+        &successor,
+        &client,
+        Some(successor_gate),
+        None,
+    )
+    .await?;
     let successor_tls = client_http2_tls(&pki, &client, &successor.server_name)?;
     let successor_address = successor_server.address;
     let successor_dial =
@@ -917,8 +978,14 @@ async fn qualify_http2() -> FixtureResult<BTreeMap<String, String>> {
     )?;
 
     let (retired_gate, retired_accepted, release_retired) = dial_gate();
-    let retired_dial_server =
-        start_http2_server(&pki, &predecessor, &client, Some(retired_gate), None).await?;
+    let retired_dial_server = start_http2_server(
+        pki.server_config(&predecessor, None)?,
+        &predecessor,
+        &client,
+        Some(retired_gate),
+        None,
+    )
+    .await?;
     let retired_tls = client_http2_tls(&pki, &client, &predecessor.server_name)?;
     let retired_address = retired_dial_server.address;
     let retired_dial =
@@ -996,12 +1063,37 @@ async fn qualify_http2() -> FixtureResult<BTreeMap<String, String>> {
         return Err("unrelated trust scope admitted the target successor".to_owned());
     }
 
+    let resumed_server =
+        start_http2_server(Arc::clone(&old_config), &predecessor, &client, None, None).await?;
+    let resumed_peer = connect_http2(resumed_server.address, old_tls).await?;
+    if full_handshakes.load(Ordering::Acquire) != 1 {
+        return Err("withdrawal control fell back to a full TLS handshake".to_owned());
+    }
+    require_refused(&target_scope, &resumed_peer.identity)?;
+    if guarded_http2_request(
+        &target_scope,
+        &resumed_peer,
+        &[&predecessor, &successor, &control],
+        Generation::Predecessor,
+        TARGET_NAME,
+        "/resumed",
+    )
+    .await
+    .is_ok()
+        || resumed_server.requests.load(Ordering::Acquire) != 0
+    {
+        return Err("resumed predecessor dispatched after withdrawal".to_owned());
+    }
+
     let (fresh_server, fresh_peer) = {
-        let server = start_http2_server(&pki, &predecessor, &client, None, None).await?;
+        let server = start_http2_server(old_config, &predecessor, &client, None, None).await?;
         let tls = client_http2_tls(&pki, &client, &predecessor.server_name)?;
         let peer = connect_http2(server.address, tls).await?;
         (server, peer)
     };
+    if full_handshakes.load(Ordering::Acquire) != 2 {
+        return Err("fresh control did not complete a full TLS handshake".to_owned());
+    }
     require_refused(&target_scope, &fresh_peer.identity)?;
     if guarded_http2_request(
         &target_scope,
@@ -1044,6 +1136,7 @@ async fn qualify_http2() -> FixtureResult<BTreeMap<String, String>> {
     }
 
     drop(fresh_peer);
+    drop(resumed_peer);
     drop(successor_peer);
     drop(stale_predecessor);
     drop(old_peer);
@@ -1053,6 +1146,7 @@ async fn qualify_http2() -> FixtureResult<BTreeMap<String, String>> {
         successor_server,
         retired_dial_server,
         fresh_server,
+        resumed_server,
         control_server,
     ] {
         finish_server(server.task).await?;
@@ -1093,9 +1187,21 @@ async fn qualify_http3() -> FixtureResult<BTreeMap<String, String>> {
     let control_scope = TrustScope::new([control.pin()])?;
 
     let (old_hold, old_started, release_old) = hold_gate();
-    let old_server = start_http3_server(&pki, &predecessor, &client, None, Some(old_hold)).await?;
+    let full_handshakes = Arc::new(AtomicUsize::new(0));
+    let old_config = pki.server_config(&predecessor, Some(&full_handshakes))?;
+    let old_server = start_http3_server(
+        Arc::clone(&old_config),
+        &predecessor,
+        &client,
+        None,
+        Some(old_hold),
+    )
+    .await?;
     let old_tls = client_http3_tls(&pki, &client, &predecessor.server_name)?;
-    let old_peer = connect_http3(old_server.address, old_tls).await?;
+    let old_peer = connect_http3(old_server.address, old_tls.clone()).await?;
+    if full_handshakes.load(Ordering::Acquire) != 1 {
+        return Err("predecessor did not complete a full initial TLS handshake".to_owned());
+    }
     let old_revision = require_generation(
         &target_scope,
         &old_peer.identity,
@@ -1111,7 +1217,14 @@ async fn qualify_http3() -> FixtureResult<BTreeMap<String, String>> {
         .map_err(|_| "predecessor request never reached the server hold barrier".to_owned())?
         .map_err(|_| "predecessor hold barrier closed unexpectedly".to_owned())?;
 
-    let control_server = start_http3_server(&pki, &control, &client, None, None).await?;
+    let control_server = start_http3_server(
+        pki.server_config(&control, None)?,
+        &control,
+        &client,
+        None,
+        None,
+    )
+    .await?;
     let control_tls = client_http3_tls(&pki, &client, &control.server_name)?;
     let control_peer = connect_http3(control_server.address, control_tls).await?;
     let control_revision = require_generation(
@@ -1122,8 +1235,14 @@ async fn qualify_http3() -> FixtureResult<BTreeMap<String, String>> {
     )?;
 
     let (successor_gate, successor_accepted, release_successor) = dial_gate();
-    let successor_server =
-        start_http3_server(&pki, &successor, &client, Some(successor_gate), None).await?;
+    let successor_server = start_http3_server(
+        pki.server_config(&successor, None)?,
+        &successor,
+        &client,
+        Some(successor_gate),
+        None,
+    )
+    .await?;
     let successor_tls = client_http3_tls(&pki, &client, &successor.server_name)?;
     let successor_address = successor_server.address;
     let successor_dial =
@@ -1167,8 +1286,14 @@ async fn qualify_http3() -> FixtureResult<BTreeMap<String, String>> {
     )?;
 
     let (retired_gate, retired_accepted, release_retired) = dial_gate();
-    let retired_dial_server =
-        start_http3_server(&pki, &predecessor, &client, Some(retired_gate), None).await?;
+    let retired_dial_server = start_http3_server(
+        pki.server_config(&predecessor, None)?,
+        &predecessor,
+        &client,
+        Some(retired_gate),
+        None,
+    )
+    .await?;
     let retired_tls = client_http3_tls(&pki, &client, &predecessor.server_name)?;
     let retired_address = retired_dial_server.address;
     let retired_dial =
@@ -1246,12 +1371,37 @@ async fn qualify_http3() -> FixtureResult<BTreeMap<String, String>> {
         return Err("unrelated trust scope admitted the target successor".to_owned());
     }
 
+    let resumed_server =
+        start_http3_server(Arc::clone(&old_config), &predecessor, &client, None, None).await?;
+    let resumed_peer = connect_http3(resumed_server.address, old_tls).await?;
+    if full_handshakes.load(Ordering::Acquire) != 1 {
+        return Err("withdrawal control fell back to a full TLS handshake".to_owned());
+    }
+    require_refused(&target_scope, &resumed_peer.identity)?;
+    if guarded_http3_request(
+        &target_scope,
+        &resumed_peer,
+        &[&predecessor, &successor, &control],
+        Generation::Predecessor,
+        TARGET_NAME,
+        "/resumed",
+    )
+    .await
+    .is_ok()
+        || resumed_server.requests.load(Ordering::Acquire) != 0
+    {
+        return Err("resumed predecessor dispatched after withdrawal".to_owned());
+    }
+
     let (fresh_server, fresh_peer) = {
-        let server = start_http3_server(&pki, &predecessor, &client, None, None).await?;
+        let server = start_http3_server(old_config, &predecessor, &client, None, None).await?;
         let tls = client_http3_tls(&pki, &client, &predecessor.server_name)?;
         let peer = connect_http3(server.address, tls).await?;
         (server, peer)
     };
+    if full_handshakes.load(Ordering::Acquire) != 2 {
+        return Err("fresh control did not complete a full TLS handshake".to_owned());
+    }
     require_refused(&target_scope, &fresh_peer.identity)?;
     if guarded_http3_request(
         &target_scope,
@@ -1294,6 +1444,7 @@ async fn qualify_http3() -> FixtureResult<BTreeMap<String, String>> {
     }
 
     drop(fresh_peer);
+    drop(resumed_peer);
     drop(successor_peer);
     drop(stale_predecessor);
     drop(old_peer);
@@ -1303,6 +1454,7 @@ async fn qualify_http3() -> FixtureResult<BTreeMap<String, String>> {
         successor_server,
         retired_dial_server,
         fresh_server,
+        resumed_server,
         control_server,
     ] {
         server
@@ -1374,7 +1526,7 @@ fn evidence(
         ),
         (
             "tls_ticket_resumption".to_owned(),
-            "not_exercised".to_owned(),
+            "resumed_predecessor_refused_before_request".to_owned(),
         ),
     ])
 }
@@ -1398,7 +1550,7 @@ impl Scenario for RotationScenario {
         ScenarioDescriptor::new(
             format!("peer_identity_rotation_{}", self.protocol.as_str()),
             SCENARIO_TIMEOUT,
-            "authenticated requests",
+            "rotation checks",
         )
         .requires(self.protocol.fixture_name())
     }
@@ -1420,17 +1572,17 @@ impl Scenario for RotationScenario {
         let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         self.evidence = Some(evidence);
         Ok(Load {
-            offered: 9,
-            completed: 9,
+            offered: 10,
+            completed: 10,
             concurrency: 2,
             duration_ms,
         })
     }
 
     fn check(&mut self, _context: &ScenarioContext, load: &Load) -> Result<Counts, String> {
-        let valid = self.evidence.is_some() && load.offered == 9 && load.completed == 9;
+        let valid = self.evidence.is_some() && load.offered == 10 && load.completed == 10;
         Ok(Counts {
-            successes: u64::from(valid) * 9,
+            successes: u64::from(valid) * 10,
             failures: u64::from(!valid),
         })
     }
