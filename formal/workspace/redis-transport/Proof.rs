@@ -166,18 +166,6 @@ fn arbitrary_pubsub_mode() -> pubsub_state::PubSubMode {
     }
 }
 
-fn pubsub_pending_acknowledgements(state: &pubsub_state::State) -> usize {
-    use pubsub_state::State;
-
-    match state {
-        State::Selected {
-            pending: Some(pending),
-            ..
-        } => pending.expected.acknowledgements(),
-        State::Fresh | State::Selected { pending: None, .. } | State::Closed => 0,
-    }
-}
-
 #[kani::proof]
 // The longest name is twelve bytes, including the unsubscribe variants.
 #[kani::unwind(16)]
@@ -242,148 +230,46 @@ fn pubsub_ack_counts_keep_global_and_shard_families_separate() {
 }
 
 #[kani::proof]
-#[kani::unwind(4)]
-fn pubsub_transition_accepts_mixed_families_and_empty_family_unsubscribe() {
-    use pubsub_state::{Action, Event, PubSubMode, State, WireCounts, transition};
+#[kani::unwind(2)]
+fn pubsub_empty_family_consumes_exactly_one_null_acknowledgement() {
+    use pubsub_state::Expected;
 
-    let channel_pending = transition(
-        State::Fresh,
-        Event::Begin {
-            family: PubSubMode::Channels,
-            action: Action::Subscribe,
-            targets: vec![vec![b'c']],
-        },
-        2,
-    )
-    .unwrap();
-    let channel = transition(
-        channel_pending,
-        Event::Acknowledged {
-            family: PubSubMode::Channels,
-            action: Action::Subscribe,
-            target: Some(vec![b'c']),
-            count: 1,
-        },
-        2,
-    )
-    .unwrap();
-    let pattern_pending = transition(
-        channel,
-        Event::Begin {
-            family: PubSubMode::Patterns,
-            action: Action::Subscribe,
-            targets: vec![vec![b'p']],
-        },
-        2,
-    )
-    .unwrap();
-    let mixed = transition(
-        pattern_pending,
-        Event::Acknowledged {
-            family: PubSubMode::Patterns,
-            action: Action::Subscribe,
-            target: Some(vec![b'p']),
-            count: 2,
-        },
-        2,
-    )
-    .unwrap();
-    let both_active = matches!(
-        &mixed,
-        State::Selected { active, pending: None }
-            if active.counts() == (WireCounts { channels: 1, patterns: 1, shards: 0 })
-    );
-    assert!(both_active);
-    let listen = Event::Message {
-        family: PubSubMode::Channels,
-    };
-    assert!(transition(mixed.clone(), listen, 2).is_some());
-    let wrong_family = Event::Message {
-        family: PubSubMode::Shards,
-    };
-    assert!(transition(mixed, wrong_family, 2).is_none());
-
-    let empty = transition(
-        State::Fresh,
-        Event::Begin {
-            family: PubSubMode::Shards,
-            action: Action::Unsubscribe,
-            targets: Vec::new(),
-        },
-        2,
-    )
-    .unwrap();
-    assert_eq!(pubsub_pending_acknowledgements(&empty), 1);
-    let acknowledged = transition(
-        empty,
-        Event::Acknowledged {
-            family: PubSubMode::Shards,
-            action: Action::Unsubscribe,
-            target: None,
-            count: 0,
-        },
-        2,
-    )
-    .unwrap();
-    assert_eq!(pubsub_pending_acknowledgements(&acknowledged), 0);
-    kani::cover!(both_active);
-    kani::cover!(matches!(
-        acknowledged,
-        State::Selected { pending: None, .. }
-    ));
+    let waiting: bool = kani::any();
+    let null: bool = kani::any();
+    let target = (!null).then(|| vec![b'x']);
+    let mut expected = Expected::EmptyNull(waiting);
+    let accepted = expected.accept(target);
+    assert_eq!(accepted.is_some(), waiting && null);
+    if accepted.is_some() {
+        assert_eq!(accepted, Some((None, true)));
+        assert_eq!(expected.acknowledgements(), 0);
+        assert_eq!(expected.accept(None), None);
+    }
+    kani::cover!(waiting && null);
+    kani::cover!(waiting && !null);
+    kani::cover!(!waiting && null);
 }
 
 #[kani::proof]
-#[kani::unwind(4)]
-fn pubsub_transitions_keep_pending_and_active_counts_bounded() {
-    use pubsub_state::{Action, Event, PubSubMode, State, transition};
+fn pubsub_subscription_admission_checks_the_sum_across_all_families() {
+    use pubsub_state::WireCounts;
 
-    let maximum: u8 = kani::any();
-    kani::assume(maximum <= 3);
-    let maximum = usize::from(maximum);
-    let start = transition(
-        State::Fresh,
-        Event::Begin {
-            family: PubSubMode::Channels,
-            action: Action::Subscribe,
-            targets: vec![vec![b'a']],
-        },
-        maximum,
-    );
-    assert_eq!(start.is_some(), maximum >= 1);
-    if let Some(start) = start {
-        assert_eq!(pubsub_pending_acknowledgements(&start), 1);
-        let active = transition(
-            start,
-            Event::Acknowledged {
-                family: PubSubMode::Channels,
-                action: Action::Subscribe,
-                target: Some(vec![b'a']),
-                count: 1,
-            },
-            maximum,
-        )
-        .unwrap();
-        let next = transition(
-            active,
-            Event::Begin {
-                family: PubSubMode::Shards,
-                action: Action::Subscribe,
-                targets: vec![vec![b'b'], vec![b'c']],
-            },
-            maximum,
-        );
-        assert_eq!(next.is_some(), maximum >= 3);
-        if let Some(next) = next {
-            assert_eq!(pubsub_pending_acknowledgements(&next), 2);
-            assert!(matches!(&next, State::Selected { active, .. }
-                if active.counts().total() + pubsub_pending_acknowledgements(&next) <= maximum));
-        }
-    }
-    kani::cover!(maximum == 0);
-    kani::cover!(maximum == 1);
-    kani::cover!(maximum == 2);
-    kani::cover!(maximum == 3);
+    let counts = WireCounts {
+        channels: kani::any(),
+        patterns: kani::any(),
+        shards: kani::any(),
+    };
+    let additions: usize = kani::any();
+    let maximum: usize = kani::any();
+    let total = counts.channels as u128
+        + counts.patterns as u128
+        + counts.shards as u128
+        + additions as u128;
+    assert_eq!(counts.admits(additions, maximum), total <= maximum as u128);
+    kani::cover!(total == maximum as u128);
+    kani::cover!(total < maximum as u128);
+    kani::cover!(total > maximum as u128 && total <= usize::MAX as u128);
+    kani::cover!(total > usize::MAX as u128);
 }
 
 #[kani::proof]

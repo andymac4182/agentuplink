@@ -45,6 +45,14 @@ impl WireCounts {
         }
     }
 
+    pub(crate) fn admits(self, additions: usize, maximum: usize) -> bool {
+        self.channels
+            .checked_add(self.patterns)
+            .and_then(|count| count.checked_add(self.shards))
+            .and_then(|count| count.checked_add(additions))
+            .is_some_and(|count| count <= maximum)
+    }
+
     pub(crate) fn total(self) -> usize {
         self.channels
             .saturating_add(self.patterns)
@@ -120,7 +128,7 @@ impl Expected {
         }
     }
 
-    fn accept(&mut self, target: Option<Vec<u8>>) -> Option<(Option<Vec<u8>>, bool)> {
+    pub(crate) fn accept(&mut self, target: Option<Vec<u8>>) -> Option<(Option<Vec<u8>>, bool)> {
         match self {
             Self::Ordered { targets, next } => {
                 let actual = target.as_ref()?;
@@ -154,7 +162,7 @@ impl Expected {
 pub(crate) struct Pending {
     family: PubSubMode,
     action: Action,
-    pub(crate) expected: Expected,
+    expected: Expected,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -283,7 +291,7 @@ fn begin(
             }
             additions = additions.saturating_add(1);
         }
-        if active.counts().total().saturating_add(additions) > maximum {
+        if !active.counts().admits(additions, maximum) {
             return None;
         }
     }
