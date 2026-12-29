@@ -8,6 +8,8 @@
 //! reservation travels with the owned record and is released when the record
 //! is dropped.
 
+mod allowance;
+
 use bytes::{BufMut, Bytes, BytesMut};
 use core::fmt;
 use event_listener::Event;
@@ -850,7 +852,7 @@ fn acquire(
 ) -> Result<(), ResourceError> {
     let mut current = counter.load(Ordering::Acquire);
     loop {
-        let Some(next) = current.checked_add(requested) else {
+        let Some(next) = allowance::next_charge(current, requested, maximum) else {
             return Err(ResourceError::Exhausted {
                 limit,
                 requested,
@@ -858,14 +860,6 @@ fn acquire(
                 maximum,
             });
         };
-        if next > maximum {
-            return Err(ResourceError::Exhausted {
-                limit,
-                requested,
-                current,
-                maximum,
-            });
-        }
         match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => return Ok(()),
             Err(observed) => current = observed,

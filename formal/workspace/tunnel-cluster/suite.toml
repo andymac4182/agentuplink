@@ -1,0 +1,8 @@
+theorems = [
+    "PeerFrameAllowance.admitted_charge_matches_exact_balance",
+    "PeerFrameAllowance.a_refused_charge_exceeds_the_allowance",
+    "PeerFrameAllowance.adding_no_charge_may_keep_a_full_counter",
+]
+
+[harnesses]
+a_peer_charge_is_admitted_only_when_the_exact_balance_fits = 4
