@@ -1,0 +1,19 @@
+[package]
+name = "mesh-peer-identity-rotation-qualification"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+bytes = "=1.12.2"
+http = "=1.6.0"
+mesh-test-support = { path = "../../crates/mesh-test-support", version = "=0.1.0" }
+mesh-transport = { path = "../../crates/mesh-transport", version = "=0.1.0", default-features = false, features = ["http2", "http3"] }
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
+tokio = { version = "=1.55.1", default-features = false, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[workspace]
+resolver = "3"

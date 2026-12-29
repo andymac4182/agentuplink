@@ -803,3 +803,40 @@ the consumer's exact predecessor release, the corresponding package and patch
 tree IDs, and a SHA-256 digest for each declared consumer lockfile. After
 verification, the staged state records the candidate pins and refreshed
 consumer lockfile digests.
+
+### Standalone peer identity rotation qualification
+
+Issue [#358](https://github.com/andymac4182/agentuplink/issues/358) adds an
+independent Rust 1.95 consumer under
+[`tests/peer-identity-rotation`](../tests/peer-identity-rotation/README.md).
+It drives the shared HTTP/2 and HTTP/3 adapters directly over synthetic
+mutual-TLS loopback peers. Each protocol case holds a predecessor request,
+crosses an approved overlap with an in-flight successor dial, completes that
+request on the successor, then withdraws the predecessor. Warm and fresh
+predecessor access and a dial completed after withdrawal must fail before an
+HTTP request is dispatched. The case also checks empty and unrelated pin
+scopes and keeps a separate control peer live.
+
+The fixture owns a separate Cargo workspace and lockfile. It does not add
+dependencies to Agent Uplink's workspace graph and does not repeat the relay
+path already covered for [#339](https://github.com/andymac4182/agentuplink/issues/339)
+or [#342](https://github.com/andymac4182/agentuplink/issues/342). The pins
+are synthetic leaf-DER values supplied to the generic shared pin publisher;
+the fixture does not implement production SPKI derivation, membership or
+authorization. Session-ticket resumption is also outside this case. Every
+connection uses a fresh client TLS configuration and HTTP/3 endpoint, so the
+withdrawal paths exercised are warm connection reuse and a fresh handshake.
+
+Reproduce both protocol cases with:
+
+```sh
+cargo +1.95.0 run --locked \
+  --manifest-path tests/peer-identity-rotation/Cargo.toml -- \
+  --revision "$(git rev-parse HEAD)" --protocol both
+```
+
+At the source checkpoint based on the exact pushed carrier acceptance commit
+`40adee3320d33e836357e9d030e53e53142954cb`, Rust formatting and Cargo metadata
+checks passed. The executable was not built or run; live HTTP/2 and HTTP/3
+qualification, strict Clippy, full workspace checks and M7 acceptance reruns
+remain with the root verifier.
