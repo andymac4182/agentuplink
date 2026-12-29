@@ -399,6 +399,19 @@ The `veth` command uses isolated network namespaces on one Linux host. The
 127.0.0.1 commands above remain the loopback smoke path; keep those results
 separate from the veth comparison.
 
+### Local H3 adapter smoke
+
+At `4bbc36dc` on macOS arm64, Rust 1.100.1 passed strict example Clippy
+and 17 example tests. Two local rounds reversed adapter order. Each adapter
+completed six phases covering mixed calls and separate uploads and
+downloads. The relay adapter verified 114 operations and 110,166,016
+bytes. The standalone adapter verified 121 operations and 117,735,424 bytes.
+Both adapters used the same transport policy and established the connection
+before each measurement. The supervisor verified all 12 JSONL rows, reaped
+all four server processes, and checked that their UDP ports could be bound
+again. The loopback test verifies successful transfers. The controlled
+Linux namespace resource comparison remains pending.
+
 ## Comparing the relay carriers
 
 Use `http1`, `http2` and `http3` for relay comparisons. Each client warms a
