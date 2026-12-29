@@ -1984,6 +1984,8 @@ New since 69a34bf1:
 | exit node | `exports.ID.proxy.keep_idle_seconds` | How many seconds an unused connection to the service is kept for the same caller, at most 60; 0 keeps none. |
 | exit node | `exports.ID.proxy.options.connect` | Open connections to where a caller says, as far as the device's owner allows (`connect_policies`). |
 | exit node | `limits.http_open_renew` | Offer to keep a permission offer fresh for 30 seconds after a call, with one small message a second. |
+| relay | `cluster.even_out_per_second` | How many exits a second this relay may let go to other relays while it holds more than a quarter above the average of all relays (task row M7-C269). |
+| relay | `cluster.leave_seconds` | How long this relay may take, when it is told to stop, to let its exits go to other relays first (task row M7-C266). |
 | relay | `device_follow_network` | Keep up with a device that changes network. |
 | relay | `device_quiet_tls` | Use unbuffered TLS on the relay's device TCP listener. |
 | relay | `device_tcp_congestion` | How the relay's operating system paces WebSocket and HTTP/2 replies to exits on the relay's own device listener: `"system"` (default), `"cubic"` or the opt-in `"bbr"`. |

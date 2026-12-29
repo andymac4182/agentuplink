@@ -1349,6 +1349,8 @@ impl TransportSetting {
     }
 
     /// Runs for as long as the process does.
+    // Only the Unix signal branch below takes `self` mutably.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     async fn follow(mut self) {
         let mut gone_back = self.catalog.lanes_gone_back();
         Self::include_startup_fallbacks(&mut gone_back);

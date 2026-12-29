@@ -588,6 +588,8 @@ fn supervise() -> io::Result<()> {
 }
 
 fn private_directory(home: &Path) -> io::Result<()> {
+    // Only Unix sets a mode on it below.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut directory = fs::DirBuilder::new();
     #[cfg(unix)]
     {

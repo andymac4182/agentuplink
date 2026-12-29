@@ -113,7 +113,7 @@ class SettingsTable(unittest.TestCase):
     def test_a_new_setting_anywhere_is_red(self):
         for path, field, row in [
             ("crates/tunnel-relay/src/config.rs", "    pub max_waiting_calls: usize,\n    /// H", "relay | `planted`"),
-            ("crates/tunnel-relay/src/config.rs", "    pub peer_bind: SocketAddr,\n", "relay | `cluster.planted`"),
+            ("crates/tunnel-cluster-runtime/src/config.rs", "    pub peer_bind: SocketAddr,\n", "relay | `cluster.planted`"),
             ("crates/tunnel-public/src/config.rs", "    pub state_dir: PathBuf,\n", "relay | `public.planted`"),
             ("crates/tunnel-public/src/settings.rs", "    pub session_days: u32,\n", "customer | `planted`"),
             ("crates/tunnel-mcp-export/src/config.rs", "    pub json_response_bytes: Option<u64>,\n",
@@ -127,7 +127,7 @@ class SettingsTable(unittest.TestCase):
                 self.assertEqual(left, [])
 
     def test_a_new_named_value_is_red(self):
-        rows, _ = self.planted("crates/tunnel-exit-node/src/config.rs", '#[serde(rename = "masque-h2")]',
+        rows, _ = self.planted("crates/tunnel-exit-core/src/config.rs", '#[serde(rename = "masque-h2")]',
                                '#[serde(rename = "planted")]\n    Planted,\n    #[serde(rename = "masque-h2")]')
         self.assertEqual(len(rows), 1)
         self.assertIn('`connection.transport = "planted"`', rows[0])
