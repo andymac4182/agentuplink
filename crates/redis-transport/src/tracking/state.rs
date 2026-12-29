@@ -98,15 +98,9 @@ const fn decimal_digits(mut value: usize) -> usize {
 }
 
 fn add_bulk(total: usize, value_len: usize, maximum: usize) -> Option<usize> {
-    let Some(framed_len) = value_len.checked_add(decimal_digits(value_len)) else {
-        return None;
-    };
-    let Some(wire_len) = framed_len.checked_add(5) else {
-        return None;
-    };
-    let Some(next) = total.checked_add(wire_len) else {
-        return None;
-    };
+    let framed_len = value_len.checked_add(decimal_digits(value_len))?;
+    let wire_len = framed_len.checked_add(5)?;
+    let next = total.checked_add(wire_len)?;
     if next <= maximum { Some(next) } else { None }
 }
 
