@@ -106,7 +106,8 @@ samples `[3, 3, 3]` and `[4, 2, 3]` in either order give relay lows of
 is impossible. The comparison checks feasibility only. The original
 sample counts cannot be recovered from the minima.
 
-Partial reports may omit two other projections.
+Partial reports may omit the following fields. When present, they must
+agree with the report.
 
 * `window.target_exits_per_host` is positive. A `loopback_control` must meet
   it on every relay every second. A missed target is compatible with
@@ -114,14 +115,29 @@ Partial reports may omit two other projections.
 * `aggregate.sessions_min_sum` must equal the sum of the three relay
   minima for that second. For example, lows of 2, 3 and 2 require a sum
   of 7 even if the pooled minimum was 8.
+* `aggregate.recomputed_sessions_min` must equal that sum when the sum
+  reaches `window.exits`. Otherwise it must be `null`. With nine exits,
+  lows of 3, 3 and 3 require 9. Lows of 2, 3 and 2 require `null` even
+  when the pooled minimum was 8.
+* `failures` must be an array of strings. A nonempty array requires
+  `failed`, and an empty array contradicts `failed`. The preflight
+  never prints the failure messages.
+* `drain.controls_ok` must be a boolean. A false value requires `failed`.
+  A true value can accompany `failed` if a separate audit failed.
 
-Counts are unsigned 64-bit integers. An explicit `null` count is incomplete.
-Booleans and fractional values are invalid. To replay the seven edited
-reports and compare the bound with all 524 sets of relay lows for 1–12
-fixed exits, run
+Counts are unsigned 64-bit integers. Except for `recomputed_sessions_min`,
+an explicit `null` count is incomplete. Booleans and fractional values are
+invalid as counts.
+
+To check the verdict and derived minimum, replay the earlier seven edits
+and compare the bound with all 524 sets of relay lows for 1–12 fixed
+exits, run
 
 ```sh
 python3 -I -B scripts/test_shard_topology.py \
+  Topology.test_explicit_failures_and_drain_must_agree_with_status \
+  Topology.test_recomputed_minimum_requires_the_full_exit_count \
+  Topology.test_recomputed_minimum_is_null_when_relay_lows_leave_a_gap \
   Topology.test_seven_impossible_report_edits \
   Topology.test_fixed_two_sample_bounds_against_all_small_observations
 ```

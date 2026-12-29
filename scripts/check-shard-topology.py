@@ -113,6 +113,13 @@ def capacity_shape(receipt, shape):
         raise ValueError()
     if "status" in receipt and receipt["status"] not in ("loopback_control", "failed", "incomplete"):
         raise ValueError()
+    failures = receipt.get("failures", [])
+    if not isinstance(failures, list) or not all(isinstance(item, str) for item in failures):
+        raise ValueError()
+    drain = receipt.get("drain", {})
+    if not isinstance(drain, dict) or (
+            "controls_ok" in drain and type(drain["controls_ok"]) is not bool):
+        raise ValueError()
     window = receipt.get("window", {})
     shape.fields(window, {"schema", "profile", "start_ms", "end_ms", "seconds", "exits",
                           "sample_offsets_ms", "sample_timeout_ms", *PROFILE}, extra=True)
@@ -148,6 +155,8 @@ def capacity_shape(receipt, shape):
                 shape.integer(at, "observation")
         if "sessions_min_sum" in aggregate:
             shape.integer(aggregate["sessions_min_sum"], "sessions_min_sum")
+        if aggregate.get("recomputed_sessions_min") is not None:
+            shape.integer(aggregate["recomputed_sessions_min"], "recomputed_sessions_min")
         for row in relays:
             shape.integer(row.get("relay"), "relay")
 
@@ -165,6 +174,12 @@ def pooled_ceiling(lows, limits):
 
 
 def compare(data, receipt):
+    failed = receipt["status"] == "failed"
+    if "failures" in receipt and bool(receipt["failures"]) != failed:
+        raise Inconsistent("checker status disagrees with failures")
+    # A separate audit can fail even if the drain controls passed.
+    if not failed and receipt.get("drain", {}).get("controls_ok") is False:
+        raise Inconsistent("checker status contradicts failed drain controls")
     window = receipt["window"]
     if window["profile"] != data["profile"] or any(window[k] != v for k, v in PROFILE.items()):
         raise Inconsistent("different workload or scope")
@@ -213,6 +228,10 @@ def compare(data, receipt):
         floor = sum(lows)
         if "sessions_min_sum" in aggregate and aggregate["sessions_min_sum"] != floor:
             raise Inconsistent(f"second {i}: sessions_min_sum differs from host minima")
+        if "recomputed_sessions_min" in aggregate:
+            expected = floor if floor == window["exits"] else None
+            if aggregate["recomputed_sessions_min"] != expected:
+                raise Inconsistent(f"second {i}: recomputed_sessions_min contradicts exit count")
         if aggregate["sessions_min"] < floor:
             raise Inconsistent(f"second {i}: aggregate below declared history minima")
         if aggregate["sessions_min"] > pooled_ceiling(lows, limits):
