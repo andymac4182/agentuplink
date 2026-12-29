@@ -14,12 +14,7 @@ if [ -z "${TUNNEL_CATALOG_REDIS_URL:-}" ]; then
   export TUNNEL_CATALOG_REDIS_URL="$TEST_REDIS_URL"
 fi
 
-gate() {
-  label=$1
-  shift
-  echo "m4-harness-verify: ${label}" >&2
-  "$@"
-}
+. "$(dirname -- "$0")/harness-gates.sh"
 
 gate "build locked workspace binaries" \
   cargo build --locked --workspace --bins
