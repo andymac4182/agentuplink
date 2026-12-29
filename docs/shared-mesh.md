@@ -85,7 +85,7 @@ A retry after an uncertain write can repeat a side effect.
 | --- | --- | --- |
 | none | `pool`, `pins`, `requests`, listener policy, and stream admission in `flow` | none of `quinn`, `quinn-proto`, `h3` or `h3-quinn` |
 | `quic` | `flow::PeerWindows` and the window functions | `quinn` |
-| `http3` (default) | `h3_body`, and `quic` | `h3`, `quinn` |
+| `http3` (default) | `h3_body`, `http3::PeerClient`, and `quic` | `h3`, `h3-quinn`, `http`, `quinn`, `rustls`, `aws-lc-rs` |
 | `http2` | authenticated HTTP/2 peer streams and caller-owned rustls TLS settings | `h2`, `http`, `rustls`, `tokio-rustls` |
 | `pinned-origin` | The origin pin error, independent of the others | none |
 
@@ -93,13 +93,41 @@ A retry after an uncertain write can repeat a side effect.
 that only speaks HTTP/2 sets `default-features = false` and enables `http2`.
 That build has no QUIC dependencies. Callers supply their own rustls client
 and server configurations, including trust roots, certificate identities and
-crypto provider. The adapter fixes ALPN to `h2`, disables early data, bounds
-stream and connection flow control, and makes a request body available only
-after the caller admits its authenticated request head. `quic` and `http3`
-need the [patched `h3` and `quinn-proto`](reusable-crates.md#distribution)
-in the root manifest, as before. The
+crypto provider. Both protocol adapters clone those configurations, keep the
+caller-selected provider and trust policy, set their own ALPN and disable
+early data. The HTTP/2 client handshake returns the authenticated peer
+certificate chain before request dispatch; its server returns `PendingRequest`,
+which withholds the request body until caller policy admits it. The HTTP/3
+client checks the negotiated `h3` ALPN and peer SETTINGS within one setup
+deadline and exposes the verified server chain before opening a request. The
+`http3::verified_peer_identity` helper lets a server caller inspect the
+verified client chain after QUIC handshake and before building H3. The
+`http3` feature uses the [patched `h3`, `h3-quinn` and `quinn-proto`](reusable-crates.md#distribution).
+The QUIC-only profile uses the Quinn patch. The
 [boundary check](../scripts/check-crate-boundaries.py) resolves independent
-consumers for the core, HTTP/2 and HTTP/3 builds.
+consumers for the core, HTTP/2 and HTTP/3 builds. The HTTP/3 client exposes the
+same `Client`, `ClientStream`, `ClientSend` and `ClientRecv` roles as HTTP/2,
+with explicit absolute deadlines on stream operations. It uses shared request
+and response heads and the shared body/window helpers. Received HTTP/3 chunks
+retain their byte charge until their final slice is dropped. Its direct
+adapter does not yet adapt links to the shared pool or expose an HTTP/3
+pending-request admission type that withholds each body until policy succeeds.
+The [synthetic loopback contract](../crates/mesh-transport/tests/http3_peer.rs)
+covers authenticated identity on both sides, streaming, typed refusal,
+incomplete DATA, GOAWAY and sibling progress. It also rejects a server
+without HTTP/3 ALPN and enforces the setup deadline against a QUIC peer
+that never sends HTTP/3 SETTINGS. Run it alongside the HTTP/2 suite:
+
+```sh
+cargo +1.95.0 test --locked -p mesh-transport --all-features
+```
+
+All 93 tests and strict all-target Clippy passed on macOS arm64 on Rust
+1.95.0. The 14 locked independent consumer profiles also passed. The
+HTTP/2-only profile resolved 42 normal package IDs and excluded Quinn
+and HTTP/3. The HTTP/3-only and combined profiles resolved 56 and 63 IDs
+respectively. The matched comparison against the relay's HTTP/3 adapter
+remains open.
 
 ## Peer connection pool
 

@@ -2136,6 +2136,7 @@ dependencies = [
  "bytes",
  "h2",
  "h3",
+ "h3-quinn",
  "http",
  "mesh-http",
  "quinn",

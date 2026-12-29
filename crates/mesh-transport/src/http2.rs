@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+pub use crate::identity::{PeerIdentity, PeerIdentityError};
 use bytes::Bytes;
 use http::{Request, Response};
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -156,56 +157,25 @@ pub enum Error {
     Transport(String),
 }
 
-/// A public, verified certificate chain for the peer on one TLS connection.
-///
-/// It contains public certificate data only, never the local private key.
-/// Applications resolve it to an identity and apply their own trust policy.
-#[derive(Clone)]
-pub struct PeerIdentity(Arc<[CertificateDer<'static>]>);
-
-impl fmt::Debug for PeerIdentity {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("PeerIdentity")
-            .field("certificate_count", &self.0.len())
-            .finish_non_exhaustive()
-    }
+fn peer_identity_from_certificates(
+    certificates: Option<&[CertificateDer<'static>]>,
+) -> Result<PeerIdentity, Error> {
+    let certificates = certificates
+        .ok_or_else(|| Error::Authentication(PeerIdentityError::Missing.to_string()))?;
+    PeerIdentity::from_verified_certificates(certificates)
 }
 
 impl PeerIdentity {
-    fn from_certificates(certificates: Option<&[CertificateDer<'static>]>) -> Result<Self, Error> {
-        let certificates = certificates
-            .ok_or_else(|| Error::Authentication("the peer sent no certificate".to_owned()))?;
-        Self::from_verified_certificates(certificates)
-    }
-
-    /// Retain a certificate chain that the caller has already authenticated.
+    /// Retain a certificate chain authenticated by the caller's TLS policy.
     ///
-    /// Use this when a caller completes TLS itself, for example when a
-    /// listener multiplexes HTTP/1 and HTTP/2 ALPN. The adapter never treats
-    /// these bytes as proof on their own; the caller must verify the chain
-    /// before constructing this value.
+    /// This preserves the HTTP/2 adapter's original return type. Applications
+    /// that share the identity type without enabling HTTP/2 can use
+    /// [`Self::try_from_verified_certificates`].
     pub fn from_verified_certificates(
         certificates: &[CertificateDer<'static>],
     ) -> Result<Self, Error> {
-        if certificates.is_empty() {
-            return Err(Error::Authentication(
-                "the peer sent an empty certificate chain".to_owned(),
-            ));
-        }
-        Ok(Self(Arc::from(certificates.to_vec())))
-    }
-
-    /// The chain authenticated by the caller's rustls verifier.
-    #[must_use]
-    pub fn certificates(&self) -> &[CertificateDer<'static>] {
-        &self.0
-    }
-
-    /// The peer's leaf certificate.
-    #[must_use]
-    pub fn leaf(&self) -> &CertificateDer<'static> {
-        &self.0[0]
+        Self::try_from_verified_certificates(certificates)
+            .map_err(|error| Error::Authentication(error.to_string()))
     }
 }
 
@@ -269,7 +239,7 @@ impl ClientTls {
             .map_err(classify_tls_error)?;
         let (_, session) = stream.get_ref();
         require_h2_alpn(session.alpn_protocol())?;
-        let identity = PeerIdentity::from_certificates(session.peer_certificates())?;
+        let identity = peer_identity_from_certificates(session.peer_certificates())?;
         Ok((identity, stream))
     }
 }
@@ -325,7 +295,7 @@ impl ServerTls {
             .map_err(classify_tls_error)?;
         let (_, session) = stream.get_ref();
         require_h2_alpn(session.alpn_protocol())?;
-        let identity = PeerIdentity::from_certificates(session.peer_certificates())?;
+        let identity = peer_identity_from_certificates(session.peer_certificates())?;
         Ok((identity, stream))
     }
 }

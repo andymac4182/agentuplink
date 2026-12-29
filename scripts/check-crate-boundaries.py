@@ -360,6 +360,9 @@ MESH_HTTP3_SOURCE = """\
 fn main() {
     let _: Option<mesh_transport::flow::PeerWindows> = None;
     let _: Option<mesh_transport::h3_body::Error> = None;
+    let _: Option<mesh_transport::http3::PeerClient> = None;
+    let _: Option<mesh_transport::http3::ClientTls> = None;
+    let _: Option<mesh_transport::http3::ServerTls> = None;
     let _: Option<mesh_transport::pool::PoolLimits> = None;
 }
 """
@@ -388,7 +391,7 @@ def names(*names: str) -> frozenset[str]:
 RELAY_STACK = names("axum", "tunnel-relay", "tunnel-relay-engine", "tunnel-transport", *PATCHES, "quinn")
 # Products build on the mesh crates, never the other way round.
 MESH_FORBIDDEN = names("axum", "hyper", "redis", "rustls", "tunnel-identity", "tunnel-protocol", "tunnel-transport")
-MESH_H2_FORBIDDEN = MESH_FORBIDDEN - names("rustls")
+MESH_TLS_FORBIDDEN = MESH_FORBIDDEN - names("rustls")
 CACHE_TRANSPORT_FORBIDDEN = names(
     "axum", "h2", "h3", "h3-quinn", "hyper", "mesh-transport", "quinn", "quinn-proto",
     "tunnel-identity", "tunnel-protocol", "tunnel-transport",
@@ -501,9 +504,9 @@ MESH_FIXTURES = (
     ),
     transport_fixture(
         "mesh-transport-default-consumer",
-        present=names("h3", "quinn"),
-        forbidden=MESH_FORBIDDEN,
-        patches={"h3": PATCHES["h3"], "quinn-proto": PATCHES["quinn-proto"]},
+        present=names("h3", "h3-quinn", "quinn", "rustls"),
+        forbidden=MESH_TLS_FORBIDDEN,
+        patches=PATCHES,
         enabled_features={"mesh-transport": names("http3", "quic")},
     ),
     transport_fixture(
@@ -520,7 +523,7 @@ MESH_FIXTURES = (
         features=("http2",),
         no_default_features=True,
         present=names("h2"),
-        forbidden=MESH_H2_FORBIDDEN | names(*PATCHES, "quinn"),
+        forbidden=MESH_TLS_FORBIDDEN | names(*PATCHES, "quinn"),
         direct=names("bytes", "h2", "http", "mesh-http", "rustls", "thiserror", "tokio", "tokio-rustls", "tokio-util"),
         pending_features=(("mesh-transport", "http2"),),
         enabled_features={"mesh-transport": names("http2")},
@@ -530,10 +533,10 @@ MESH_FIXTURES = (
         "mesh-transport-http3-consumer",
         features=("http3",),
         no_default_features=True,
-        present=names("h3", "quinn"),
-        forbidden=MESH_FORBIDDEN,
-        direct=names("h3", "mesh-http", "quinn", "thiserror", "tokio", "tokio-util"),
-        patches={"h3": PATCHES["h3"], "quinn-proto": PATCHES["quinn-proto"]},
+        present=names("h3", "h3-quinn", "quinn", "rustls"),
+        forbidden=MESH_TLS_FORBIDDEN,
+        direct=names("bytes", "h3", "h3-quinn", "http", "mesh-http", "quinn", "rustls", "thiserror", "tokio", "tokio-util"),
+        patches=PATCHES,
         enabled_features={"mesh-transport": names("http3", "quic")},
         source=MESH_HTTP3_SOURCE,
     ),
@@ -541,10 +544,10 @@ MESH_FIXTURES = (
         "mesh-transport-http2-http3-consumer",
         features=("http2", "http3"),
         no_default_features=True,
-        present=names("h2", "h3", "quinn"),
-        forbidden=MESH_H2_FORBIDDEN,
-        direct=names("bytes", "h2", "h3", "http", "mesh-http", "quinn", "rustls", "thiserror", "tokio", "tokio-rustls", "tokio-util"),
-        patches={"h3": PATCHES["h3"], "quinn-proto": PATCHES["quinn-proto"]},
+        present=names("h2", "h3", "h3-quinn", "quinn", "rustls"),
+        forbidden=MESH_TLS_FORBIDDEN,
+        direct=names("bytes", "h2", "h3", "h3-quinn", "http", "mesh-http", "quinn", "rustls", "thiserror", "tokio", "tokio-rustls", "tokio-util"),
+        patches=PATCHES,
         pending_features=(("mesh-transport", "http2"),),
         enabled_features={"mesh-transport": names("http2", "http3", "quic")},
         source=MESH_HTTP3_SOURCE,
