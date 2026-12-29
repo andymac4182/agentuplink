@@ -92,6 +92,8 @@ impl Open {
 pub(crate) struct Line<S> {
     stream: S,
     scanner: Scanner,
+    /// Bytes read beyond a completed streaming Pub/Sub frame.
+    pending: Vec<u8>,
     /// From the first byte of a request until its last answer.
     busy: bool,
     open: Open,
@@ -102,6 +104,7 @@ impl<S> Line<S> {
         Self {
             stream,
             scanner: Scanner::new(limits),
+            pending: Vec::new(),
             busy: false,
             open: Open::default(),
         }
@@ -117,7 +120,7 @@ impl<S> Line<S> {
 
     /// Whether the next caller can have it as if it were new.
     pub(crate) fn is_clean(&self) -> bool {
-        !self.busy && self.open == Open::None
+        !self.busy && self.pending.is_empty() && self.open == Open::None
     }
 }
 
@@ -126,7 +129,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
     /// connection included.
     pub(crate) fn is_quiet(&mut self) -> bool {
         let mut context = Context::from_waker(Waker::noop());
-        !self.busy && unasked(&mut self.stream, &mut context).is_pending()
+        !self.busy
+            && self.pending.is_empty()
+            && unasked(&mut self.stream, &mut context).is_pending()
     }
 
     /// Send `request` once and wait for its answer, until `deadline`.  If the
@@ -212,6 +217,170 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
             return Err(error);
         }
         Ok(Reply::new(caller))
+    }
+
+    /// Write one subscription command without consuming the connection's
+    /// unsolicited Pub/Sub stream. The caller owns subsequent frame reads.
+    pub(crate) async fn write_stream_command(
+        &mut self,
+        request: Request,
+        command: &str,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        let Some(mut caller) = request.close() else {
+            return Err(Error::unsent(Kind::Closed, Stage::Reply));
+        };
+        let valid = caller.parcel_mut().is_some_and(|parcel| {
+            if parcel.commands != 1
+                || !matches!(
+                    command,
+                    "SUBSCRIBE"
+                        | "UNSUBSCRIBE"
+                        | "PSUBSCRIBE"
+                        | "PUNSUBSCRIBE"
+                        | "SSUBSCRIBE"
+                        | "SUNSUBSCRIBE"
+                )
+            {
+                return false;
+            }
+            let Some(Value::Array(mut words)) = Values::new(&parcel.bytes, 1).next() else {
+                return false;
+            };
+            matches!(words.next(), Some(Value::Bulk(name)) if name == command.as_bytes())
+        });
+        if !valid {
+            caller.keep();
+            return Err(Error::unsent(
+                Kind::Refused("the command is not a single Pub/Sub operation"),
+                Stage::Check,
+            ));
+        }
+        if self.busy {
+            caller.keep();
+            return Err(Error::unsent(Kind::Closed, Stage::Reply));
+        }
+        if deadline <= Instant::now() {
+            caller.keep();
+            return Err(Error::unsent(Kind::TimedOut, Stage::Reply));
+        }
+        let bytes = caller
+            .parcel_mut()
+            .map_or(&[][..], |parcel| parcel.bytes.as_slice());
+        let mut written = 0;
+        self.busy = true;
+        let stream = &mut self.stream;
+        let write = timeout_at(
+            deadline,
+            poll_fn(|context| {
+                while written < bytes.len() {
+                    match Pin::new(&mut *stream).poll_write(context, &bytes[written..]) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(0)) => return Poll::Ready(Err(Kind::Closed)),
+                        Poll::Ready(Ok(count)) => written += count,
+                        Poll::Ready(Err(error)) => return Poll::Ready(Err(broken(&error))),
+                    }
+                }
+                Poll::Ready(
+                    ready!(Pin::new(&mut *stream).poll_flush(context))
+                        .map_err(|error| broken(&error)),
+                )
+            }),
+        )
+        .await;
+        let result = match write {
+            Ok(Ok(())) => {
+                self.busy = false;
+                Ok(())
+            }
+            Ok(Err(kind)) => Err(Error::new(
+                kind,
+                Stage::Reply,
+                if written == 0 {
+                    Sent::No
+                } else {
+                    Sent::Unknown
+                },
+            )),
+            Err(_) => Err(Error::new(
+                Kind::TimedOut,
+                Stage::Reply,
+                if written == 0 {
+                    Sent::No
+                } else {
+                    Sent::Unknown
+                },
+            )),
+        };
+        caller.keep();
+        result
+    }
+
+    /// Read exactly one bounded RESP2 value, retaining a short read-ahead for
+    /// the next Pub/Sub call. Canceling the read leaves the line unusable.
+    pub(crate) async fn read_stream_reply(&mut self, deadline: Instant) -> Result<Vec<u8>, Error> {
+        if self.busy {
+            return Err(Error::unsent(Kind::Closed, Stage::Reply));
+        }
+        if deadline <= Instant::now() {
+            return Err(Error::unanswered(Kind::TimedOut));
+        }
+        self.busy = true;
+        self.scanner.renew();
+        let mut queued = std::mem::take(&mut self.pending);
+        let mut at = 0;
+        let mut frame = Vec::with_capacity(LOOK);
+        let stream = &mut self.stream;
+        let scanner = &mut self.scanner;
+        let pending = &mut self.pending;
+        let read = timeout_at(
+            deadline,
+            poll_fn(|context| {
+                loop {
+                    if at < queued.len() {
+                        let input = &queued[at..];
+                        match scanner.scan(input, 1) {
+                            Ok(Scan::Whole(end)) => {
+                                frame.extend_from_slice(&input[..end]);
+                                pending.extend_from_slice(&input[end..]);
+                                return Poll::Ready(Ok(std::mem::take(&mut frame)));
+                            }
+                            Ok(Scan::More) => {
+                                frame.extend_from_slice(input);
+                                at = queued.len();
+                            }
+                            Err(violation) => {
+                                return Poll::Ready(Err(Kind::Protocol(violation)));
+                            }
+                        }
+                    }
+
+                    let mut bytes = [0; LOOK];
+                    let mut buffer = ReadBuf::new(&mut bytes);
+                    match Pin::new(&mut *stream).poll_read(context, &mut buffer) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(error)) => return Poll::Ready(Err(broken(&error))),
+                        Poll::Ready(Ok(())) if buffer.filled().is_empty() => {
+                            return Poll::Ready(Err(Kind::Closed));
+                        }
+                        Poll::Ready(Ok(())) => {
+                            queued.clear();
+                            queued.extend_from_slice(buffer.filled());
+                            at = 0;
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+        match read {
+            Ok(Ok(frame)) => {
+                self.busy = false;
+                Ok(frame)
+            }
+            Ok(Err(kind)) => Err(Error::new(kind, Stage::Reply, Sent::Unknown)),
+            Err(_) => Err(Error::unanswered(Kind::TimedOut)),
+        }
     }
 }
 

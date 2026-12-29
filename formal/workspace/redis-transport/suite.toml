@@ -4,6 +4,13 @@ theorems = [
     "RedisReplyAllowance.final_reply_can_exhaust_both_budgets",
     "RedisResp2.resp2_marker_set_is_exact",
     "RedisResp2.resp3_markers_are_disjoint_from_resp2",
+    "RedisPubSub.low_labels_are_channel_family",
+    "RedisPubSub.middle_labels_are_pattern_family",
+    "RedisPubSub.high_labels_are_shard_family",
+    "RedisPubSub.one_label_cannot_classify_as_two_families",
+    "RedisPubSub.begin_refuses_a_different_subscription_family",
+    "RedisPubSub.one_ack_clears_the_pending_operation",
+    "RedisPubSub.an_ack_after_completion_is_refused",
 ]
 
 [harnesses]
@@ -17,3 +24,6 @@ scanner_accepts_null_bulk = 1
 scanner_accepts_null_array = 1
 scanner_accepts_empty_array = 1
 bounded_scanner_refuses_resp3_top_level_markers = 10
+pubsub_frame_labels_are_confined_to_their_subscription_family = 4
+pubsub_transition_serializes_acknowledgements_and_rejects_mode_switches = 3
+pubsub_command_names_follow_the_selected_family_and_action = 6

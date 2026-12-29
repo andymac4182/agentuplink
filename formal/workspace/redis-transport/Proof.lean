@@ -50,3 +50,105 @@ theorem resp3_markers_are_disjoint_from_resp2 (marker : Nat) :
   omega
 
 end RedisResp2
+
+namespace RedisPubSub
+
+inductive Mode where
+  | channels
+  | patterns
+  | shards
+  deriving DecidableEq
+
+inductive Action where
+  | subscribe
+  | unsubscribe
+  deriving DecidableEq
+
+def labelFamily (label : Nat) : Option Mode :=
+  if label < 3 then some .channels
+  else if label < 6 then some .patterns
+  else if label < 9 then some .shards
+  else none
+
+def acceptsLabel (mode : Mode) (label : Nat) : Prop :=
+  labelFamily label = some mode
+
+theorem low_labels_are_channel_family (label : Nat) (low : label < 3) :
+    labelFamily label = some .channels := by
+  simp [labelFamily, low]
+
+theorem middle_labels_are_pattern_family
+    (label : Nat) (low : 3 ≤ label) (high : label < 6) :
+    labelFamily label = some .patterns := by
+  have notLow : ¬ label < 3 := Nat.not_lt.mpr low
+  simp [labelFamily, notLow, high]
+
+theorem high_labels_are_shard_family
+    (label : Nat) (low : 6 ≤ label) (high : label < 9) :
+    labelFamily label = some .shards := by
+  have notLow : ¬ label < 3 := by omega
+  have notMiddle : ¬ label < 6 := Nat.not_lt.mpr low
+  simp [labelFamily, notLow, notMiddle, high]
+
+theorem one_label_cannot_classify_as_two_families
+    (label : Nat) (first second : Mode)
+    (firstAccepted : acceptsLabel first label)
+    (secondAccepted : acceptsLabel second label) :
+    first = second := by
+  have same : some first = some second := firstAccepted.symm.trans secondAccepted
+  simpa using same
+
+inductive State where
+  | fresh
+  | selected (mode : Mode) (active : Nat) (pending : Option (Action × Nat))
+  | closed
+  deriving DecidableEq
+
+inductive Event where
+  | begin (mode : Mode) (action : Action) (acknowledgements : Nat)
+  | acknowledged (mode : Mode) (action : Action) (active : Nat)
+  | message (mode : Mode)
+  | failed
+
+def transition (state : State) (event : Event) (maximum : Nat) : Option State :=
+  match state, event with
+  | _, .failed => some .closed
+  | .fresh, .begin mode .subscribe acknowledgements =>
+      if 0 < acknowledgements && acknowledgements ≤ maximum then
+        some (.selected mode 0 (some (.subscribe, acknowledgements)))
+      else none
+  | .selected current active none, .begin mode action acknowledgements =>
+      if current = mode && 0 < acknowledgements && acknowledgements ≤ maximum &&
+          (action = .unsubscribe || active + acknowledgements ≤ maximum) then
+        some (.selected mode active (some (action, acknowledgements)))
+      else none
+  | .selected current _ (some (pending, remaining)), .acknowledged mode action active =>
+      if current = mode && pending = action && active ≤ maximum then
+        some (.selected mode active
+          (if remaining ≤ 1 then none else some (action, remaining - 1)))
+      else none
+  | .selected current active pending, .message mode =>
+      if current = mode then some (.selected current active pending) else none
+  | _, _ => none
+
+theorem begin_refuses_a_different_subscription_family
+    (mode other : Mode) (action : Action) (count maximum : Nat)
+    (different : other ≠ mode) :
+    transition (.selected mode 0 none) (.begin other action count) maximum = none := by
+  have modes : mode ≠ other := Ne.symm different
+  cases action <;> simp [transition, modes]
+
+theorem one_ack_clears_the_pending_operation
+    (mode : Mode) (action : Action) (active maximum : Nat)
+    (bounded : active ≤ maximum) :
+    transition (.selected mode 0 (some (action, 1)))
+      (.acknowledged mode action active) maximum = some (.selected mode active none) := by
+  simp [transition, bounded]
+
+theorem an_ack_after_completion_is_refused
+    (mode : Mode) (action : Action) (active maximum : Nat) :
+    transition (.selected mode active none)
+      (.acknowledged mode action active) maximum = none := by
+  simp [transition]
+
+end RedisPubSub

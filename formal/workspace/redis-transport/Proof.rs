@@ -29,6 +29,9 @@ mod error {
 #[path = "../../../crates/redis-transport/src/reply.rs"]
 mod reply;
 
+#[path = "../../../crates/redis-transport/src/pubsub/state.rs"]
+mod pubsub_state;
+
 #[kani::proof]
 fn declared_items_fit_only_with_overhead_and_minimum_wire_bytes() {
     let bytes: usize = kani::any();
@@ -142,4 +145,160 @@ fn bounded_scanner_refuses_resp3_top_level_markers() {
     kani::cover!(marker == b'=');
     kani::cover!(marker == b'>');
     kani::cover!(marker == b'|');
+}
+
+fn arbitrary_pubsub_mode() -> pubsub_state::PubSubMode {
+    use pubsub_state::PubSubMode;
+
+    match kani::any::<u8>() % 3 {
+        0 => PubSubMode::Channels,
+        1 => PubSubMode::Patterns,
+        _ => PubSubMode::Shards,
+    }
+}
+
+#[kani::proof]
+// The longest name is twelve bytes, including the unsubscribe variants.
+#[kani::unwind(16)]
+fn pubsub_frame_labels_are_confined_to_their_subscription_family() {
+    use pubsub_state::{FrameKind, PubSubMode, frame_kind};
+
+    let mode = arbitrary_pubsub_mode();
+    let index: u8 = kani::any();
+    kani::assume(index < 9);
+    let label = match index {
+        0 => b"subscribe".as_slice(),
+        1 => b"unsubscribe".as_slice(),
+        2 => b"message".as_slice(),
+        3 => b"psubscribe".as_slice(),
+        4 => b"punsubscribe".as_slice(),
+        5 => b"pmessage".as_slice(),
+        6 => b"ssubscribe".as_slice(),
+        7 => b"sunsubscribe".as_slice(),
+        _ => b"smessage".as_slice(),
+    };
+    let family = match index / 3 {
+        0 => PubSubMode::Channels,
+        1 => PubSubMode::Patterns,
+        _ => PubSubMode::Shards,
+    };
+    let kind = match index % 3 {
+        0 => FrameKind::Subscribed,
+        1 => FrameKind::Unsubscribed,
+        _ => FrameKind::Message,
+    };
+    let expected = if mode == family { Some(kind) } else { None };
+
+    assert_eq!(frame_kind(mode, label), expected);
+    kani::cover!(mode == family && kind == FrameKind::Subscribed);
+    kani::cover!(mode == family && kind == FrameKind::Unsubscribed);
+    kani::cover!(mode == family && kind == FrameKind::Message);
+    kani::cover!(mode != family);
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn pubsub_transition_serializes_acknowledgements_and_rejects_mode_switches() {
+    use pubsub_state::{Action, Event, PubSubMode, State, transition};
+
+    let mode = arbitrary_pubsub_mode();
+    let maximum: usize = kani::any();
+    let requested: usize = kani::any();
+    let active: usize = kani::any();
+    kani::assume(maximum <= 3);
+    kani::assume(requested <= 3);
+
+    let started = transition(
+        State::Fresh,
+        Event::Begin {
+            mode,
+            action: Action::Subscribe,
+            acknowledgements: requested,
+        },
+        maximum,
+    );
+    assert_eq!(started.is_some(), requested > 0 && requested <= maximum);
+    if let Some(started) = started {
+        let other = match mode {
+            PubSubMode::Channels => PubSubMode::Patterns,
+            PubSubMode::Patterns => PubSubMode::Shards,
+            PubSubMode::Shards => PubSubMode::Channels,
+        };
+        assert!(
+            transition(
+                started,
+                Event::Begin {
+                    mode: other,
+                    action: Action::Subscribe,
+                    acknowledgements: 1,
+                },
+                maximum,
+            )
+            .is_none()
+        );
+        assert_eq!(
+            transition(started, Event::Message { mode }, maximum),
+            Some(started)
+        );
+        assert_eq!(
+            transition(started, Event::Failed, maximum),
+            Some(State::Closed)
+        );
+
+        let acknowledged = transition(
+            started,
+            Event::Acknowledged {
+                mode,
+                action: Action::Subscribe,
+                active,
+            },
+            maximum,
+        );
+        assert_eq!(acknowledged.is_some(), active <= maximum);
+        if let Some(acknowledged) = acknowledged {
+            let another = transition(
+                acknowledged,
+                Event::Begin {
+                    mode,
+                    action: Action::Subscribe,
+                    acknowledgements: 1,
+                },
+                maximum,
+            );
+            assert_eq!(another.is_some(), requested == 1 && active < maximum);
+        }
+    }
+    kani::cover!(requested == 2 && maximum == 2);
+    kani::cover!(requested == 1 && maximum == 1 && active == 1);
+    kani::cover!(requested == 0);
+}
+
+#[kani::proof]
+// The longest name is twelve bytes, including the unsubscribe variants.
+#[kani::unwind(16)]
+fn pubsub_command_names_follow_the_selected_family_and_action() {
+    use pubsub_state::{Action, PubSubMode, command_name};
+
+    let mode = arbitrary_pubsub_mode();
+    let action = if kani::any() {
+        Action::Subscribe
+    } else {
+        Action::Unsubscribe
+    };
+    let expected = match (mode, action) {
+        (PubSubMode::Channels, Action::Subscribe) => "SUBSCRIBE",
+        (PubSubMode::Channels, Action::Unsubscribe) => "UNSUBSCRIBE",
+        (PubSubMode::Patterns, Action::Subscribe) => "PSUBSCRIBE",
+        (PubSubMode::Patterns, Action::Unsubscribe) => "PUNSUBSCRIBE",
+        (PubSubMode::Shards, Action::Subscribe) => "SSUBSCRIBE",
+        (PubSubMode::Shards, Action::Unsubscribe) => "SUNSUBSCRIBE",
+    };
+    assert_eq!(command_name(mode, action), expected);
+
+    kani::cover!(mode == PubSubMode::Channels && action == Action::Subscribe);
+    kani::cover!(mode == PubSubMode::Channels && action == Action::Unsubscribe);
+    kani::cover!(mode == PubSubMode::Patterns && action == Action::Subscribe);
+    kani::cover!(mode == PubSubMode::Patterns && action == Action::Unsubscribe);
+    kani::cover!(mode == PubSubMode::Shards && action == Action::Subscribe);
+    kani::cover!(mode == PubSubMode::Shards && action == Action::Unsubscribe);
 }

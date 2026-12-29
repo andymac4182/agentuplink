@@ -849,6 +849,86 @@ async fn transactions_blocking_reads_and_replicas_work_on_leased_connections() {
 }
 
 #[tokio::test]
+#[ignore = "requires a disposable Redis 7 or later"]
+async fn exclusive_resp2_subscriptions_deliver_binary_messages() {
+    use redis_transport::{PubSubConfig, PubSubFrameKind, PubSubMode};
+
+    let redis = Redis::launch(&[], None).await;
+    let factory = redis.factory(Login::default());
+    let (producer, _) = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .share(SharedConfig::default());
+    let channel = b"topic:\0\xff";
+    let payload = b"message\r\n\x00\xfe";
+
+    for (mode, subject, publish, label) in [
+        (
+            PubSubMode::Channels,
+            channel.as_slice(),
+            "PUBLISH",
+            b"message".as_slice(),
+        ),
+        (
+            PubSubMode::Patterns,
+            b"topic:*".as_slice(),
+            "PUBLISH",
+            b"pmessage".as_slice(),
+        ),
+        (
+            PubSubMode::Shards,
+            channel.as_slice(),
+            "SPUBLISH",
+            b"smessage".as_slice(),
+        ),
+    ] {
+        let mut subscriber = factory
+            .connect(soon())
+            .await
+            .unwrap()
+            .pubsub(PubSubConfig::default());
+        subscriber
+            .subscribe(mode, &[subject], soon())
+            .await
+            .unwrap();
+        let acknowledgement = subscriber.next(soon()).await.unwrap();
+        assert_eq!(acknowledgement.kind(), PubSubFrameKind::Subscribed(mode));
+        assert_eq!(subscriber.active_subscriptions(), 1);
+
+        let count = producer
+            .run(Request::new(publish).arg(channel).arg(payload), soon())
+            .await
+            .unwrap();
+        assert!(matches!(count.value(), Value::Integer(1)));
+        let message = subscriber.next(soon()).await.unwrap();
+        assert_eq!(message.kind(), PubSubFrameKind::Message(mode));
+        let Value::Array(mut fields) = message.value() else {
+            panic!("expected a RESP2 subscription array");
+        };
+        assert!(matches!(fields.next(), Some(Value::Bulk(bytes)) if bytes == label));
+        if mode == PubSubMode::Patterns {
+            assert!(matches!(fields.next(), Some(Value::Bulk(bytes)) if bytes == subject));
+        }
+        assert!(matches!(fields.next(), Some(Value::Bulk(bytes)) if bytes == channel));
+        assert!(matches!(fields.next(), Some(Value::Bulk(bytes)) if bytes == payload));
+        assert!(fields.next().is_none());
+
+        subscriber
+            .unsubscribe(mode, &[subject], soon())
+            .await
+            .unwrap();
+        let acknowledgement = subscriber.next(soon()).await.unwrap();
+        assert_eq!(acknowledgement.kind(), PubSubFrameKind::Unsubscribed(mode));
+        assert_eq!(subscriber.active_subscriptions(), 0);
+    }
+
+    drop(producer);
+    drop(factory);
+    redis.close().unwrap();
+}
+
+#[tokio::test]
 #[ignore = "requires redis-server"]
 async fn a_script_is_known_after_the_first_time_and_its_errors_are_redis_s() {
     let server = Redis::launch(&[], None).await;

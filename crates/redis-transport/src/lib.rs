@@ -19,6 +19,7 @@ mod line;
 mod mget_snapshot;
 mod owner;
 mod pipeline;
+mod pubsub;
 mod recycle;
 mod reply;
 mod request;
@@ -44,6 +45,7 @@ pub use pipeline::{
     Admission, Held, InFlight, Occupied, PipelineLimits, Queued, bounded_request, command_len,
     encode_command, encode_prefixed, prefixed_command_len,
 };
+pub use pubsub::{PubSub, PubSubConfig, PubSubFrame, PubSubFrameKind, PubSubMode};
 pub use reply::{ReplyLimits, Value, Values};
 pub use request::{Place, Reply, Request};
 pub use script::{PreparedScript, Script};
