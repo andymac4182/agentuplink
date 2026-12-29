@@ -18,8 +18,13 @@ tokio = { version = "1.55", default-features = false, features = ["macros", "rt"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+mesh-test-support = { path = "../mesh-test-support", version = "0.1.0" }
 redis-transport = { path = "../redis-transport", version = "0.1.0" }
 tokio = { version = "1.55", features = ["io-util", "net", "rt-multi-thread", "test-util"] }
+
+[[example]]
+name = "redis_restart_qualification"
+required-features = ["redis"]
 
 [lints.rust]
 unsafe_code = "forbid"

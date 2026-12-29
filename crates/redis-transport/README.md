@@ -35,7 +35,30 @@ let reply = mine.run(request, deadline).await?;
 - **Leased connections** go to the next caller only with every answer read and no transaction open. Any other one is closed and a new one takes its place. One that ended while idle is not handed out.
 - **No locks** in the crate, and none on the path of a shared command that finds room in the queue. Tokio has some inside: its timer, which each request on a leased connection sets and a shared connection sets about every two seconds, and its semaphore, for callers that find the queue full.
 
-It builds with Rust 1.95 and tokio 1.53.3. The tests against a real Redis run with `cargo test -p redis-transport -- --include-ignored`.
+## RESP2 compatibility inventory
+
+The transport writes generic RESP arrays of bulk-string command words. It
+does not need a typed implementation for each Redis command. `Request`
+accepts binary arguments, and ordinary commands that produce one RESP2 reply
+can use the shared lane. The classifier moves connection-affine operations
+to a lease or refuses modes that can send extra replies.
+
+| Surface | Supported path | Boundary |
+|---|---|---|
+| RESP2 replies | Status (`+`), error (`-`), signed integer (`:`), bulk (`$`, including null), and array (`*`, including null and nesting). Binary bulk data is retained in place. | RESP3 markers, including its push marker (`>`), fail the scanner. RESP2 pub/sub arrays require a refused subscription mode. There is no RESP3 map, set, attribute, boolean, double, big-number or blob-error reader. |
+| Shared command families | String and key/expiry operations; hashes, lists, sets, sorted sets, bit and geospatial operations; non-blocking stream reads; scripts and one-reply server, ACL, publish, and installed module commands (JSON, Bloom, Search and vector families). | The command is still the server's responsibility. Module availability, authorization and server version determine which verbs succeed. One top-level reply per command is required. |
+| Leased command families | `WATCH`/`MULTI`/`EXEC`, blocking list and sorted-set reads, `XREAD`/`XREADGROUP` with `BLOCK`, plus `WAIT` and `WAITAOF`. Several commands in a request stay ordered on that caller's connection. | A connection returns to the pool only after every reply is read and no transaction remains open. Cancellation or an unsolicited reply discards it. |
+| Connection setup | `AUTH`, `SELECT`, `CLIENT SETNAME`/`SETINFO`, and `HELLO 2` are available before sharing through `Fresh::setup`; `Login` performs its configured authentication and database selection first. | Setup commands are refused after sharing or leasing. `HELLO 3` remains refused. |
+| Extra-response or connection modes | `PUBLISH` is a shared command because it returns one count. | Subscribe/unsubscribe, `MONITOR`, `SYNC`/`PSYNC`, `ASKING`, `READONLY`/`READWRITE`, `RESET`, `QUIT`, and `CLIENT REPLY` modes are refused. Subscription messages, monitor output and replication streams need a dedicated bounded streaming API. |
+| Topology and retries | A caller can use one selected Redis endpoint. Each error says whether dispatch was absent, unknown or answered; automatic retry is opt-in for safe reads, with a single same-connection `NOSCRIPT` fallback for prepared scripts. | No cluster/Sentinel discovery or redirect routing. An unknown write outcome is never replayed automatically. |
+
+The pinned redis-rs corpus in
+[`tests/redis-transport-contract/upstream`](../../tests/redis-transport-contract/upstream/README.md)
+maps the broader command families and exclusions by source assertion. Its
+live full-audit commands remain subject to the fixture review documented
+there.
+
+It keeps a Rust 1.95 minimum and uses the workspace-pinned Rust 1.100.1 and Tokio 1.55.1. The real Redis cases are opt-in and use the disposable supervisor in `tests/support/disposable.rs`; follow the current fixture-review hold in `docs/testing.md` before running them.
 
 ## Beside today's client
 

@@ -6,10 +6,10 @@ use mesh_coordination::{
     LeaseKey, LeaseToken, MAX_TTL, MAX_VALUE_BYTES, MutationOutcome, OperationCertainty,
     PublishedOutcome, redis::RedisBackend,
 };
+use mesh_test_support::redis_process::RedisProcess;
 use redis_transport::{Request, SharedConfig, Value, share_verified};
 use std::{
     net::SocketAddr,
-    process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -22,60 +22,6 @@ use tokio::{
     task::JoinSet,
     time::{sleep, timeout},
 };
-
-struct RedisProcess {
-    child: Child,
-    address: SocketAddr,
-}
-
-impl RedisProcess {
-    async fn start() -> Self {
-        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = reservation.local_addr().unwrap();
-        drop(reservation);
-
-        let mut child = Command::new("redis-server")
-            .arg("--bind")
-            .arg("127.0.0.1")
-            .arg("--port")
-            .arg(address.port().to_string())
-            .arg("--save")
-            .arg("")
-            .arg("--appendonly")
-            .arg("no")
-            .arg("--protected-mode")
-            .arg("yes")
-            .arg("--daemonize")
-            .arg("no")
-            .arg("--loglevel")
-            .arg("warning")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("redis-server must be installed for Redis backend tests");
-
-        for _ in 0..200 {
-            if TcpStream::connect(address).await.is_ok() {
-                return Self { child, address };
-            }
-            if let Some(status) = child.try_wait().unwrap() {
-                panic!("disposable redis-server exited early: {status}");
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("disposable redis-server did not accept loopback connections");
-    }
-}
-
-impl Drop for RedisProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 async fn backend(address: SocketAddr) -> RedisBackend {
     let stream = TcpStream::connect(address).await.unwrap();
@@ -90,13 +36,13 @@ fn key(name: &str) -> LeaseKey {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a local redis-server binary"]
 async fn one_hundred_independent_clients_choose_one_singleflight_origin() {
-    let redis = RedisProcess::start().await;
+    let redis = RedisProcess::start_ephemeral().expect("start disposable loopback Redis");
     let key = key("one-origin");
     let origin_count = Arc::new(AtomicUsize::new(0));
     let mut callers = JoinSet::new();
 
     for _ in 0..100 {
-        let client = backend(redis.address).await;
+        let client = backend(redis.address()).await;
         let key = key.clone();
         let origin_count = origin_count.clone();
         callers.spawn(async move {
@@ -135,7 +81,7 @@ async fn one_hundred_independent_clients_choose_one_singleflight_origin() {
         assert_eq!(holder.token, winner.token);
         assert_eq!(holder.generation, winner.generation);
     }
-    let observer = backend(redis.address).await;
+    let observer = backend(redis.address()).await;
     let holder = observer.holder_advertisement(&key).await.unwrap().unwrap();
     assert_eq!(holder.token, winner.token);
     assert_eq!(holder.generation, winner.generation);
@@ -144,10 +90,10 @@ async fn one_hundred_independent_clients_choose_one_singleflight_origin() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a local redis-server binary"]
 async fn expired_and_replaced_owners_are_fenced_and_completion_is_atomic() {
-    let redis = RedisProcess::start().await;
+    let redis = RedisProcess::start_ephemeral().expect("start disposable loopback Redis");
     let key = key("replacement");
-    let first_client = backend(redis.address).await;
-    let second_client = backend(redis.address).await;
+    let first_client = backend(redis.address()).await;
+    let second_client = backend(redis.address()).await;
     let first = match first_client
         .acquire(&key, LeaseToken::new(), Duration::from_millis(80))
         .await
@@ -331,8 +277,8 @@ async fn expired_and_replaced_owners_are_fenced_and_completion_is_atomic() {
 #[tokio::test]
 #[ignore = "requires a local redis-server binary"]
 async fn input_and_expiry_limits_fail_before_dispatch() {
-    let redis = RedisProcess::start().await;
-    let client = backend(redis.address).await;
+    let redis = RedisProcess::start_ephemeral().expect("start disposable loopback Redis");
+    let client = backend(redis.address()).await;
     let key = key("limits");
     for ttl in [
         Duration::ZERO,
@@ -373,8 +319,8 @@ async fn input_and_expiry_limits_fail_before_dispatch() {
 #[tokio::test]
 #[ignore = "requires a local redis-server binary"]
 async fn long_scoped_holder_advertisements_expire_and_withdraw_conditionally() {
-    let redis = RedisProcess::start().await;
-    let backend = Arc::new(backend(redis.address).await);
+    let redis = RedisProcess::start_ephemeral().expect("start disposable loopback Redis");
+    let backend = Arc::new(backend(redis.address()).await);
     let advertisements = HolderAdvertisements::new(backend.clone());
     let object = LeaseKey::new("s".repeat(128), "n".repeat(512)).unwrap();
     let holder = LeaseToken::new();
@@ -425,12 +371,12 @@ async fn long_scoped_holder_advertisements_expire_and_withdraw_conditionally() {
 #[tokio::test]
 #[ignore = "requires a local redis-server binary"]
 async fn namespace_generation_counter_stays_durable_and_exact_above_two_to_the_53() {
-    let redis = RedisProcess::start().await;
+    let redis = RedisProcess::start_ephemeral().expect("start disposable loopback Redis");
     let namespace = b"redis-coordination-test";
     let mut counter = b"mesh-coordination\x01G".to_vec();
     counter.extend_from_slice(&(namespace.len() as u16).to_be_bytes());
     counter.extend_from_slice(namespace);
-    let stream = TcpStream::connect(redis.address).await.unwrap();
+    let stream = TcpStream::connect(redis.address()).await.unwrap();
     let shared = share_verified(stream, SharedConfig::default());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     assert!(matches!(
@@ -447,7 +393,7 @@ async fn namespace_generation_counter_stays_durable_and_exact_above_two_to_the_5
         Value::Status(b"OK")
     ));
 
-    let client = backend(redis.address).await;
+    let client = backend(redis.address()).await;
     let key = key("large-generation");
     let lease = match client
         .acquire(&key, LeaseToken::new(), Duration::from_secs(1))
@@ -475,10 +421,10 @@ async fn namespace_generation_counter_stays_durable_and_exact_above_two_to_the_5
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a local redis-server binary"]
 async fn dropped_redis_reply_reports_unknown_without_replaying_the_acquire() {
-    let redis = RedisProcess::start().await;
+    let redis = RedisProcess::start_ephemeral().expect("start disposable loopback Redis");
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_address = proxy_listener.local_addr().unwrap();
-    let redis_address = redis.address;
+    let redis_address = redis.address();
     let proxy = tokio::spawn(async move {
         let (client, _) = proxy_listener.accept().await.unwrap();
         timeout(
@@ -501,7 +447,7 @@ async fn dropped_redis_reply_reports_unknown_without_replaying_the_acquire() {
     assert_eq!(error.kind, BackendErrorKind::Unavailable);
     proxy.await.unwrap();
 
-    let observer = backend(redis.address).await;
+    let observer = backend(redis.address()).await;
     let holder = observer.holder_advertisement(&key).await.unwrap().unwrap();
     assert_eq!(holder.token, token);
     assert_eq!(holder.generation, 1);

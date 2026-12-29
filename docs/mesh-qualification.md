@@ -56,13 +56,80 @@ exit. The timeout probe kills and reaps the direct scenario child, confirms its
 loopback port can be rebound, and removes the supervisor-owned temporary root.
 Both probes have failed scenario verdicts by design; the command succeeds only
 when it observes those failures and all cleanup checks pass. No command starts
-a descendant process.
+an unowned descendant process. Consumer scenarios run in a supervised process
+group so the parent can stop their owned child fixtures on timeout.
+
+## Durable Redis restart qualification
+
+`mesh-coordination` implements the `redis-restart` case through the same
+`mesh_test_support::qualification::Scenario` and JSONL report contract. Build
+its consumer example, then give the resulting binary to the shared supervisor:
+
+```sh
+cargo +1.100.1 build --locked \
+  --manifest-path crates/mesh-coordination/Cargo.toml \
+  --features redis \
+  --example redis_restart_qualification \
+  --target-dir target/mesh-qualification
+python3 -I -B scripts/mesh-qualify.py \
+  --case redis-restart \
+  --case-timeout-seconds 45 \
+  --binary target/mesh-qualification/debug/examples/redis_restart_qualification \
+  --crate-feature redis \
+  --seed 741 \
+  --rust-toolchain 1.100.1 \
+  --target-dir target/mesh-qualification \
+  --output /tmp/mesh-redis-restart.jsonl
+```
+
+The scenario requires `redis-server` on `PATH` and a POSIX host. It starts an
+AOF-enabled Redis primary on loopback with `appendfsync always`, records the
+active lease, result and holder advertisement through public coordination
+APIs, kills and restarts that exact process with the same data directory, then
+reconnects three independent backend clients. It checks the changed Redis
+process identity, preserved owner/generation and payload, and decreased TTLs
+before allowing a new publication. It observes result expiry separately from
+lease expiry, then requires a higher generation. A test proxy holds a reply to
+a write that Redis already applied before restart; the reply is delivered only
+after successor work is published, which must remain intact.
+
+The lost-history control starts a separate empty AOF Redis instance with the
+same synthetic key. It observes that the captured active owner and result are
+missing, then stops before `acquire`, `publish` or any other mutation on that
+control instance. It does not clear or restore the primary. Observation fields
+are recorded under `environment` keys prefixed with `observation.`; these
+include process IDs/run IDs, outage and reconnect latency, generations and
+before/after TTLs. The supervisor runs the scenario in its own process group
+and checks any recorded fixture ports if it must time out the process.
+
+The backend has no public durable-generation checkpoint or rollback detector.
+This case proves safe stop when the scenario's captured active owner is absent;
+it does not claim detection of every possible rollback after that external
+checkpoint is lost.
 
 For an explicitly failing one-off case, pass `--expect-failure` with
 `--case`. The command succeeds only when the scenario record is failed, the
 child exits nonzero as expected, and the runner still verifies cleanup. This
 lets a consumer report an intentionally detected defect without turning the
 qualification command into a false green.
+
+### Local Redis restart evidence
+
+At `c8896e28458ee6211c1bc0a64e401943fbaca01a`, Redis 8.10.3 and Rust 1.95.0 passed
+all 23 checks on macOS arm64. The AOF Redis restart took
+12 ms. Three separately connected clients recovered
+the outstanding generation-one holder and publication. Its lease TTL
+decreased from 19995 ms to
+19959 ms. After expiry the new holder took
+generation two, and the old holder's mutations were refused.
+The held pre-restart reply arrived after successor publication. The
+observer's final read still returned the successor's work. The empty
+history control stopped before any mutation. Both Redis processes and
+the reply proxy were reaped, both ports were reusable, and the
+supervisor and scenario scratch directories were removed.
+
+Strict all-target Clippy, six real Redis coordination companion tests
+and the four portable qualification and supervision smoke cases passed.
 
 ## Redis outage qualification
 
@@ -133,7 +200,7 @@ Each output line is one scenario record with schema version `1`:
 | Field | Meaning |
 | --- | --- |
 | `scenario`, `seed`, `revision`, `toolchain`, `features` | Identity and reproducibility inputs |
-| `environment` | Operating system, architecture and CI marker |
+| `environment` | Operating system, architecture, CI marker, and optional namespaced scenario observations |
 | `evidence` | Scenario-defined replay evidence, bounded to 16 fields, 8 KiB per value and 16 KiB total |
 | `fixtures` | Each requirement, whether it is required, its availability and any reason |
 | `load` | Offered and completed work, concurrency and elapsed milliseconds |

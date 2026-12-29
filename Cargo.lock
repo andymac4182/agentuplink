@@ -2098,6 +2098,7 @@ name = "mesh-coordination"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "mesh-test-support",
  "redis-transport",
  "tokio",
  "uuid",

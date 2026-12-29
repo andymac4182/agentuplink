@@ -68,6 +68,7 @@ trait Ask {
     fn ask<'a>(
         &'a mut self,
         request: Request,
+        place: Place,
         deadline: Instant,
     ) -> Pin<Box<dyn Future<Output = Result<Reply, Error>> + Send + 'a>>;
 }
@@ -76,16 +77,36 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Ask for Line<S> {
     fn ask<'a>(
         &'a mut self,
         request: Request,
+        place: Place,
         deadline: Instant,
     ) -> Pin<Box<dyn Future<Output = Result<Reply, Error>> + Send + 'a>> {
-        Box::pin(self.run(request, Place::Shared, deadline, Stage::Verify(0)))
+        Box::pin(self.run(request, place, deadline, Stage::Verify(0)))
     }
 }
 
 impl Fresh<'_> {
+    /// Run a command that is safe on any connection while checking this one.
+    ///
+    /// Commands that alter the connection belong in [`Self::setup`].
     pub async fn run(&mut self, request: Request) -> Result<Reply, Error> {
         let deadline = self.deadline.min(Instant::now() + self.step);
-        let reply = self.line.ask(request, deadline).await?;
+        let reply = self.line.ask(request, Place::Shared, deadline).await?;
+        self.answered = self.answered.saturating_add(1);
+        Ok(reply)
+    }
+
+    /// Configure this fresh connection before it becomes shared or leased.
+    ///
+    /// A request must include a command classified as connection setup, and
+    /// no command in it may be leased or refused. The same connection is used
+    /// after verification; setup commands cannot be run through [`Shared`] or
+    /// [`crate::Leased`].
+    pub async fn setup(&mut self, request: Request) -> Result<Reply, Error> {
+        if request.place() != Place::Setup {
+            return Err(Error::refused("the request is not for connection setup"));
+        }
+        let deadline = self.deadline.min(Instant::now() + self.step);
+        let reply = self.line.ask(request, Place::Setup, deadline).await?;
         self.answered = self.answered.saturating_add(1);
         Ok(reply)
     }

@@ -2,8 +2,18 @@ theorems = [
     "RedisReplyAllowance.declared_items_require_their_full_wire_budget",
     "RedisReplyAllowance.later_replies_require_bytes_and_values",
     "RedisReplyAllowance.final_reply_can_exhaust_both_budgets",
+    "RedisResp2.resp2_marker_set_is_exact",
+    "RedisResp2.resp3_markers_are_disjoint_from_resp2",
 ]
 
 [harnesses]
 declared_items_fit_only_with_overhead_and_minimum_wire_bytes = 4
 later_pipeline_replies_require_both_budgets = 4
+scanner_accepts_status = 1
+scanner_accepts_error = 1
+scanner_accepts_integer = 1
+scanner_accepts_bulk = 1
+scanner_accepts_null_bulk = 1
+scanner_accepts_null_array = 1
+scanner_accepts_empty_array = 1
+bounded_scanner_refuses_resp3_top_level_markers = 10

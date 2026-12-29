@@ -13,8 +13,11 @@ python3 -I -B formal/workspace/verify.py --inventory --require-all
 Use Python 3.11 or later and the [pinned installer](../redis/catalog/README.md#combined-verification-after-a-solver-slot-is-reserved)
 for the solver directory. Pass `--crate NAME` to rerun an individual
 workspace suite. The [catalog suite](../redis/catalog/README.md) has its own
-runner and source audit. The standard workspace run checks the new suites.
-The strict inventory command fails while any workspace crate is pending.
+runner and source audit. The standard workspace run checks the workspace
+suites. CI also runs the catalog Rust and Lean comparison with negative
+controls, and the positive catalog Kani harnesses. Both steps use the same
+pinned solver installation. The strict inventory command fails while any
+workspace crate is pending.
 
 `Proof.lean` describes a specification and proves named properties under
 Lean's standard axioms. The runner rejects additional axioms, including

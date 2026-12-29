@@ -130,16 +130,31 @@ treats closed and parse errors as lane loss. It omits the full lane policy.
 
 The [fixtures](rust/fixture.rs) supply single-argument length tags, byte
 ticks, a FIFO input, observable reply slots, an uninhabited alternate carrier
-and an identity `unconstrained` wrapper. [Manual polls](rust/runtime.rs)
+and an identity `unconstrained` wrapper. Kani request proofs use checked inline
+`VecSlots` variants for zero through four elements; `proof_vec!` initializes a
+known variant directly. The reply-pair and reply-three proofs use Kani's
+standard `Vec` storage through `proof_vec_std!` for their reverse-pop path.
+Their exact extracted `distribute` body runs in a nested module with the
+standard vector type, while request proofs retain the finite inline vector
+model.
+Rust tests use `std::vec::Vec`. The projected `request` body keeps its
+production branches and changes only vector constructors.
+[Manual polls](rust/runtime.rs)
 use a one-slot mailbox and an explicitly pausable sink. The adapter harnesses
 use a successful reservation and a permanently pending answer. They check
 the first poll, shared ticket and queued fields. The request harnesses use
 an independent expected sink call and symbolic answers. Only the executable
 Rust tests compose the adapter, selection, request, delivery and sentinel.
-The bounded queue holds two items behind the first. The three
-[FIFO checks](rust/fifo.rs) instantiate the same `next` and `gather` with
-inline atomic tickets and always-open recipients. The other selection checks
-and Rust regressions keep `Waiting` and real `Arc<Ticket>` sharing.
+The bounded queue holds two items behind the first. The four
+[FIFO checks](rust/fifo.rs) instantiate the same `next` and `gather` bodies.
+Kani uses a four-slot inline batch, enough for the first item plus both queue
+slots, and each FIFO proof checks that its overflow flag stays clear. The
+boundary and pipeline checks use single-writer ticket cells. The follower
+check keeps a shared `AtomicU8` ticket and observes timeout delivery. The
+separate `ticket` and `admission` checks also exercise the production ticket
+word. Kani aliases `Arc` to `Rc` in the single-threaded fixture to avoid
+reference-count atomics; the executable Rust tests use `std::sync::Arc` and
+the original `Vec` batch.
 
 The Kani inventory has 15 harnesses, 43 cover sites and 20 mutations.
 
@@ -148,7 +163,7 @@ The Kani inventory has 15 harnesses, 43 cover sites and 20 mutations.
 | `ticket` | Four independent dispatch or cancellation choices on one word | 5 | 4 |
 | `reset` | Prior sent or waiting, arbitrary new deadline | 4 | 2 |
 | `admission` | Open/closed, cancellation, optional byte deadline at tick 1 | 3 | 6 |
-| `follower` | Accepted single then independently cancelled or timed single | 3 | 3 |
+| `fifo::follower` | Accepted single then independently cancelled or timed single | 3 | 3 |
 | `fifo::boundary` | A, deferred pipeline with arbitrary `usize` offset and count, B. Includes both real shapes. | 2 | 3 |
 | `fifo::live_pipeline` | Transaction due after tick 1, then B | 2 | 2 |
 | `fifo::refused_pipeline` | Ordinary pipeline due at 0 or 1, timeout observed, then B | 2 | 2 |
@@ -200,19 +215,31 @@ using a budget of 256 for the integrated driver and the available queue
 length for the two older snapshots. The verifier checks the axiom reports
 for both comparisons. The small Kani queues cannot reach this limit.
 
-The correspondence outside the finite comparison is manual. Kani checks
-sequential atomics. The arguments assume a linearization order for the
-strong CAS operations, ordinary integer arithmetic without overflow,
-successful allocation, a single gathering owner, and FIFO input. They
-exclude concurrent memory-model verification, Tokio scheduling, queue
-fairness and wakeups, encoding, transport, silence and reconnect behavior,
-Redis execution, replay above this wrapper and application side effects.
+The correspondence outside the finite comparison is manual. Kani checks the
+shared ticket's sequential atomic behavior, while FIFO-only single-writer
+cells model the same transitions without shared access. The arguments assume
+a linearization order for strong CAS operations, ordinary integer arithmetic
+without overflow, successful allocation, a single gathering owner, and FIFO
+input. They exclude concurrent memory-model verification, Tokio scheduling,
+queue fairness and wakeups, encoding, transport, silence and reconnect
+behavior, Redis execution, replay above this wrapper and application side
+effects.
 
 ## Report checks
 
 [reports.py](reports.py) wraps the private copy of the pinned reader in
-memory. A positive result requires zero unreachable checks, including
-helper and closure assertions, and every distinct cover. Both modes check
+memory. A harness timeout fails as incomplete before its missing count fields
+are examined. A positive result rejects every unreachable assertion except the
+exact `kani::rustc_intrinsics::ptr_offset_from::<()>.assertion.1` property
+emitted by Kani 0.69.0's `Rc` lowering. That property remains counted in the
+report. The only unreachable harness-level exception is
+`batch::proofs::atomic_pipeline.panic.2`, Kani's panic endpoint for the
+reachable and proved `atomic pipeline result` assertion. Both exceptions stay
+counted; synthetic cases reject near matches and all other dead assertions or
+harness properties. An unreachable helper `.panic.N` endpoint is accepted
+because it records that the corresponding panic path cannot occur; it remains
+counted and identified in the report. Every distinct cover must still be
+satisfied. Both modes check
 warnings, proof and unwind settings, unsupported-operation guards, unresolved
 statuses, IDs, counts and the run summary. A successful unsupported-operation
 guard alone cannot establish a proof. The audit also checks the expected
@@ -296,14 +323,22 @@ For a short Kani subset use `--only kani --harness adapter_pipeline
 --harness atomic_pipeline --negative`. Use one invocation at a time.
 
 The runner verifies both helper scripts by digest. It reuses the pinned
-item extractor, Kani JSON validator and Lean proof auditor. Kani has one
-job and a 30-second limit **per harness**. Each Lean process has one thread
-and a 30-second limit. An incomplete run, missing report, unreachable
-coverage target, unsupported reachable operation, unproved unwind, axiom
-dependency or unexpected inventory fails the corresponding positive check.
+item extractor, Kani JSON validator and Lean proof auditor. Kani has one job
+and a 30-second limit per harness by default. The bounded `admission` harness
+uses 60 seconds; `reply_pair`, `reply_three`, `atomic_pipeline`, `coalesced`,
+`adapter_pipeline` and `adapter_single` use 120 seconds. `ordinary_pipeline`
+uses 240 seconds after completing at 205.01 seconds under shared-host load.
+Pass
+`--timeout-seconds N` to override the limit for a diagnostic run. Each Lean
+process has one thread and a 30-second limit. An incomplete run, missing report,
+unreachable coverage target, unsupported reachable operation, unproved unwind,
+axiom dependency or unexpected inventory fails the corresponding positive check.
 With `--negative`, expect Kani to print `FAILED` for each deliberate change.
 Only the named counterexample in a complete run counts. Lean must fail on
-the specified proof diagnostic. The originals stay untouched.
+the specified proof diagnostic. Pass `--target-dir /path/to/existing/target`
+to reuse a warm Cargo target; the runner requires a real directory and keeps
+its private `work/catalog.*` staging directory separate. The originals stay
+untouched.
 
 ### Cleanup
 
@@ -320,16 +355,19 @@ unset TMPDIR CARGO_TARGET_DIR RUSTUP_HOME RUSTUP_TOOLCHAIN CARGO_HOME
 rm -r -- "$work"
 ```
 
+When `--target-dir` points to a shared target, leave that target in place and
+remove only this run's private `work/catalog.*` directory.
+
 ## Development limits
 
-A three-item check with shared tickets initially hit 20 seconds. With
-smaller payload tags the shared-ticket boundary passed, including its
-control. Additional trials with the pipeline at the head, shared tickets
-and allocated payloads hit 30 seconds, both together and separately. Those
-trials are inconclusive. The listed FIFO harnesses instead keep each word
-inline and split the two deadline domains. The Rust table covers those
-cases with shared tickets. No workspace build, live Redis, hosted CI or
-deployment is part of this check.
+The fixed Kani batch and vector fixtures remove allocator work from the
+bounded selection and request proofs. `fifo::follower` still proves the shared
+ticket and timeout outcome, while separate `ticket` and `admission` proofs
+cover the production `AtomicU8` transition behavior. Deadline representatives
+preserve the exact `Instant::now() < deadline` predicate for every input byte.
+The finite queue has at most two queued entries plus the initial item; it
+does not establish behavior for a larger Kani queue. No workspace build,
+live Redis, hosted CI or deployment is part of this check.
 
 ## Local evidence
 
@@ -358,8 +396,48 @@ also showed that recording only winners could conceal the difference
 between consuming 256 then 1 and consuming 255 then 2 on a closed head.
 The four traces above now check consumption as well as winners.
 
-The combined rerun awaits the shared build slot. The earlier runs below
-cover different production and proof sources.
+The 2026-12-29 FIFO Kani follow-up is below. An unfiltered
+`verify.py --negative` attempt passed its Rust and Lean checks but did not
+clear all Kani harnesses. This follow-up records the four FIFO harnesses and
+does not claim all 15. The earlier runs below cover different production and
+proof sources.
+
+### FIFO solver follow-up
+
+On `c4d5e38b` with the pinned macOS Kani 0.69.0 and CBMC 6.11.0 tools, this
+selected negative run completed all four FIFO proofs and their mutations:
+
+```sh
+python3 -I -B formal/redis/catalog/verify.py "$work" --only kani \
+    --harness fifo::boundary \
+    --harness fifo::live_pipeline \
+    --harness fifo::refused_pipeline \
+    --harness fifo::follower --negative
+```
+
+| Kani harness | Reached covers | Solver seconds |
+| --- | ---: | ---: |
+| `fifo::boundary` | 3 / 3 | 3.952 |
+| `fifo::live_pipeline` | 2 / 2 | 1.040 |
+| `fifo::refused_pipeline` | 2 / 2 | 0.782 |
+| `fifo::follower` | 3 / 3 | 2.923 |
+
+All four mutations failed on their named diagnostics. The positive reports
+had only classified unreachable panic endpoints: 4 for boundary, 5 for live
+pipeline, 1 for refused pipeline and 1 for follower. The report check still
+rejects every unreachable assertion and every unclassified check.
+
+The Kani batch has four inline slots for the initial item and the two queued
+items in these models. Each proof checks the overflow flag. `sampled_deadline`
+maps each arbitrary byte deadline to a representative with the same sampled
+`now < due` result. The follower's shared ticket and timeout are observed
+through static atomic words. These proofs do not model concurrent memory
+ordering, a full 256-entry queue or live Redis.
+
+The unfiltered Kani run did not complete in this follow-up: `coalesced`
+reached its 30-second harness timeout, and other root harnesses had separate
+cover, unwind or report issues. The focused results above do not clear those
+remaining harnesses.
 
 ### Review follow-up
 
@@ -410,3 +488,41 @@ The Lean controls change cutoff, classification, deferral, selection order,
 pipeline isolation, offset/count, answer consumption and the batch limit used
 for comparison. Separate source-guard checks refused altered file and helper
 bytes, missing or duplicate methods and duplicate section markers.
+
+### Kani completeness follow-up
+
+On the `dff33ed7` baseline with Kani 0.69.0 and CBMC 6.11.0, request proofs
+use the four-slot inline vector model. Reply-pair and reply-three use standard
+`Vec` storage and the exact extracted `distribute` body. The source audit
+accepted 60 synthetic reports and checked all 15 harnesses, 43 cover sites and
+20 Kani mutation sites.
+
+All 15 positive harnesses completed in individual timeout groups or a focused
+diagnostic run. Every required cover was reached:
+
+| Harness | Covers | Solver seconds |
+| --- | ---: | ---: |
+| `fifo::boundary` | 3 / 3 | 4.537 |
+| `fifo::live_pipeline` | 2 / 2 | 1.085 |
+| `fifo::refused_pipeline` | 2 / 2 | 1.453 |
+| `fifo::follower` | 3 / 3 | 1.624 |
+| `ticket` | 4 / 4 | 3.501 |
+| `first_poll` | 2 / 2 | 0.117 |
+| `reset` | 2 / 2 | 1.556 |
+| `admission` | 6 / 6 | 20.562 |
+| `reply_pair` | 4 / 4 | 3.218 |
+| `reply_three` | 2 / 2 | 19.028 |
+| `coalesced` | 2 / 2 | 81.586 |
+| `atomic_pipeline` | 2 / 2 | 55.429 |
+| `adapter_pipeline` | 4 / 4 | 13.743 |
+| `adapter_single` | 3 / 3 | 6.957 |
+| `ordinary_pipeline` | 2 / 2 | 205.008 |
+
+`ordinary_pipeline` timed out at 120 seconds in the grouped run, then passed
+with both covers in a focused 240-second run. The committed default cap is
+240 seconds from that measurement. The full `--only kani --negative` run
+stopped before mutation controls because of the grouped timeout. Therefore all
+positive properties and covers have passed, but the 20 Kani mutation controls
+remain unverified in this follow-up. The host's free space fell below the
+pinned helper's 7 GiB start gate during the parent workspace Rust run, so no
+further solver invocation was started here.

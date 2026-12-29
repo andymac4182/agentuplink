@@ -69,8 +69,11 @@ published membership. The relays used one `m7g.2xlarge` Redis primary with TLS
 and durable AOF. Three separate `c7g.4xlarge` workers held the synthetic exits.
 The device profile was WebSocket with opt-in lazy data sockets, a
 120-second idle park window and quiet TLS. Startup connection retries were
-recorded separately before the stable 20,000-exit baseline. The test workers allowed TCP
-TIME_WAIT reuse with timestamps and the standard one-second reuse delay.
+recorded before the stable 20,000-exit baseline. Worker error counters entered
+the measured window at 138, 174 and 188 and remained at those values in all
+samples through the first observation after the window. Ready-loss and ended
+counters were zero throughout. The test workers allowed TCP TIME_WAIT reuse
+with timestamps and the standard one-second reuse delay.
 
 The 30-second idle interval began at 2026-12-29T11:23:17+00:00. Each relay
 reported 20,000 sessions and 20,000 device sockets in all 120 RSS samples.
@@ -154,6 +157,14 @@ groups. The temporary workers, relay and network stacks, transfer bucket,
 and five state volume snapshots were deleted. The existing demo continued
 to report the pinned version and passed the hosted guest smoke, including
 both hosted exits, token exchange, both Envoys and sign-out.
+
+A 30 December Brisbane-time guest smoke passed the same checks. The demo
+on ports 443 and 8443 and its T3 tenant on port 443 negotiated TLS 1.3 with
+verified hostnames and trust chains. The two demo ports served certificates
+expiring 16 March 2027 UTC, and the public T3 tenant certificate had
+an expiry of 11 July 2027 UTC. The T3 origin certificate
+had an expiry of 25 March 2027 UTC. Its renewal timer was enabled and
+active, with a successful last scheduled check.
 
 A separate preflight on the demonstration stack matched the running relay
 and both running exit processes to the attested Linux arm64 archive. A
