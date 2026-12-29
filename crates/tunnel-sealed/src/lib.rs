@@ -9,10 +9,11 @@
 //!
 //! 1. A WebSocket at [`PATH`] of the machine's address, whose binary messages
 //!    are a byte stream ([`link`]).
-//! 2. TLS 1.3 with the machine's own key, which the app knows from an
-//!    [`Invite`] and never from the relay.
-//! 3. A [`Hello`] from the app, which proves its key on this connection, and
-//!    an [`Answer`].  Nothing else of the app's is read before.
+//! 2. Mutual TLS 1.3 with the machine's pinned key from the [`Invite`] and
+//!    a client certificate carrying the app's key.
+//! 3. A [`Hello`] bound to the TLS client key, checked against the machine's
+//!    approvals or an invite, and an [`Answer`]. Nothing else of the app's
+//!    is read before.
 //! 4. HTTP/2.  Each request goes on to the one service on the machine.
 
 pub mod app;
@@ -28,6 +29,7 @@ mod private;
 mod room;
 mod share;
 mod store;
+mod tls;
 
 use std::fmt;
 
@@ -37,13 +39,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub use direct::Place;
 pub use invite::{Invite, InviteError, is_direct};
-pub use machine::{Ended, Machine};
+pub use machine::{Ask, Ended, Machine};
 pub use store::{Approved, Store};
 
 /// Where a machine takes these connections.
 pub const PATH: &str = "/agentuplink/sealed/0";
 
-const ALPN: &[u8] = b"agentuplink-sealed/0";
+const ALPN: &[u8] = b"agentuplink-sealed-mtls/0";
 const EXPORTER: &[u8] = b"EXPORTER-agentuplink-sealed-app-0";
 /// The largest [`Hello`] or [`Answer`].
 const MAX_FRAME: u16 = 4096;
@@ -101,6 +103,10 @@ struct Hello {
     /// The app can unpack bodies ([`packed`]).
     #[serde(default)]
     zstd: bool,
+    /// Addresses of the app, when it asks this machine to take a connection
+    /// itself for a while.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    here: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -117,6 +123,9 @@ enum Answer {
         /// Where the machine itself takes connections now ([`Invite::direct`]).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         direct: Vec<String>,
+        /// Those addresses last only while this app keeps asking.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        passing: bool,
     },
     Refused {
         why: Refusal,

@@ -24,7 +24,7 @@ use rustls::{
     DigitallySignedStruct, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::WebPkiSupportedAlgorithms,
-    pki_types::{CertificateDer, ServerName, UnixTime},
+    pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
@@ -119,6 +119,7 @@ impl AppKey {
             invite: invite.map(|(invite, _)| invite.secret()),
             name: invite.map(|(_, name)| name.to_owned()),
             zstd: true,
+            here: Vec::new(),
         })
     }
 }
@@ -337,7 +338,7 @@ pub async fn connect<S: Io + 'static>(
     invite: Option<(&Invite, &str)>,
     server_name: Option<&str>,
 ) -> io::Result<Connection> {
-    connect_with(io, machine, server_name, |exported| {
+    connect_with(io, machine, key, server_name, |exported| {
         key.hello(exported, invite)
     })
     .await
@@ -436,23 +437,38 @@ pub fn no_place_left(error: &io::Error) -> bool {
         .any(busy)
 }
 
-pub(crate) async fn connect_with<S: Io + 'static>(
-    io: S,
+pub(crate) fn client_config(
     machine: Fingerprint,
-    server_name: Option<&str>,
-    hello: impl FnOnce(&[u8; 32]) -> io::Result<Hello>,
-) -> io::Result<Connection> {
+) -> io::Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>> {
     let provider = provider();
     let known = Known {
         machine,
         algorithms: provider.signature_verification_algorithms,
     };
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(known))
-        .with_no_client_auth();
+        .with_custom_certificate_verifier(Arc::new(known)))
+}
+
+pub(crate) async fn connect_with<S: Io + 'static>(
+    io: S,
+    machine: Fingerprint,
+    key: &AppKey,
+    server_name: Option<&str>,
+    hello: impl FnOnce(&[u8; 32]) -> io::Result<Hello>,
+) -> io::Result<Connection> {
+    let private = PrivatePkcs8KeyDer::from(key.to_pkcs8()?.to_vec());
+    let signing_key =
+        rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&private, &rcgen::PKCS_ECDSA_P256_SHA256)
+            .map_err(io::Error::other)?;
+    let certificate = rcgen::CertificateParams::default()
+        .self_signed(&signing_key)
+        .map_err(io::Error::other)?;
+    let mut config = client_config(machine)?
+        .with_client_auth_cert(vec![certificate.der().clone()], private.into())
+        .map_err(io::Error::other)?;
     config.alpn_protocols = vec![ALPN.to_vec()];
     config.enable_sni = server_name.is_some();
     config.resumption = rustls::client::Resumption::disabled();
@@ -461,6 +477,9 @@ pub(crate) async fn connect_with<S: Io + 'static>(
     let mut tls = TlsConnector::from(Arc::new(config))
         .connect(name, io)
         .await?;
+    if tls.get_ref().1.alpn_protocol() != Some(ALPN) {
+        return Err(io::Error::other("sealed mutual TLS ALPN required"));
+    }
     let exported = tls
         .get_ref()
         .1

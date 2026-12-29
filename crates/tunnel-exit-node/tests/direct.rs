@@ -84,6 +84,7 @@ impl Desk {
             origin: service().await,
             only: true,
             direct: Direct::parse(&free.to_string(), None, None),
+            ask: false,
         };
         let (told, events) = mpsc::unbounded_channel();
         let (stop, state) = (CancellationToken::new(), home.path().to_owned());
