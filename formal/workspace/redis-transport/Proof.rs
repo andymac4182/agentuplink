@@ -65,59 +65,70 @@ fn later_pipeline_replies_require_both_budgets() {
     kani::cover!(owed == 2 && bytes == 3 && values == 0 && !fits);
 }
 
-#[kani::proof]
-// The longest fixture is 12 wire bytes. Kani checks the unwinding assertions.
-#[kani::unwind(16)]
-fn bounded_scanner_accepts_every_resp2_reply_shape() {
-    use reply::{ReplyLimits, Scan, Scanner, Value, Values};
-
-    let wires: [&[u8]; 7] = [
-        b"+OK\r\n",
-        b"-ERR bad\r\n",
-        b":2\r\n",
-        b"$3\r\nfoo\r\n",
-        b"$-1\r\n",
-        b"*-1\r\n",
-        b"*1\r\n*1\r\n:2\r\n",
-    ];
-    let shape: u8 = kani::any();
-    kani::assume(shape < wires.len() as u8);
-    let wire = wires[usize::from(shape)];
-    let mut scanner = Scanner::new(ReplyLimits::default());
-    assert_eq!(scanner.scan(wire, 1), Ok(Scan::Whole(wire.len())));
-
-    let value = Values::new(wire, 1)
+fn complete_reply(wire: &[u8]) -> reply::Value<'_> {
+    let mut scanner = reply::Scanner::new(reply::ReplyLimits::default());
+    assert_eq!(scanner.scan(wire, 1), Ok(reply::Scan::Whole(wire.len())));
+    reply::Values::new(wire, 1)
         .next()
-        .expect("one complete RESP2 reply");
-    match shape {
-        0 => assert!(matches!(value, Value::Status(b"OK"))),
-        1 => assert!(matches!(value, Value::Error(_))),
-        2 => assert!(matches!(value, Value::Integer(2))),
-        3 => assert!(matches!(value, Value::Bulk(bytes) if bytes == b"foo")),
-        4 => assert!(matches!(value, Value::Null)),
-        5 => assert!(matches!(value, Value::NullArray)),
-        6 => {
-            let Value::Array(mut values) = value else {
-                panic!("expected array")
-            };
-            let Some(Value::Array(mut nested)) = values.next() else {
-                panic!("expected nested array")
-            };
-            assert!(matches!(nested.next(), Some(Value::Integer(2))));
-            assert!(nested.next().is_none());
-            assert!(values.next().is_none());
-        }
-        _ => unreachable!(),
-    }
-
-    kani::cover!(shape == 0);
-    kani::cover!(shape == 1);
-    kani::cover!(shape == 2);
-    kani::cover!(shape == 3);
-    kani::cover!(shape == 4);
-    kani::cover!(shape == 5);
-    kani::cover!(shape == 6);
+        .expect("one complete RESP2 reply")
 }
+
+macro_rules! reply_shape {
+    ($harness:ident, $wire:literal, $matches:expr) => {
+        #[kani::proof]
+        #[kani::unwind(16)]
+        fn $harness() {
+            let value = complete_reply($wire);
+            let matched = ($matches)(value);
+            assert!(matched);
+            kani::cover!(matched);
+        }
+    };
+}
+
+use reply::Value;
+
+// Separate fixture types avoid sending a symbolic, varying-sized buffer
+// through every scanner branch in one solver query.
+reply_shape!(scanner_accepts_status, b"+OK\r\n", |value| matches!(
+    value,
+    Value::Status(b"OK")
+));
+reply_shape!(scanner_accepts_error, b"-ERR bad\r\n", |value| matches!(
+    value,
+    Value::Error(_)
+));
+reply_shape!(scanner_accepts_integer, b":2\r\n", |value| matches!(
+    value,
+    Value::Integer(2)
+));
+reply_shape!(scanner_accepts_bulk, b"$3\r\nfoo\r\n", |value| matches!(
+    value,
+    Value::Bulk(b"foo")
+));
+reply_shape!(scanner_accepts_null_bulk, b"$-1\r\n", |value| matches!(
+    value,
+    Value::Null
+));
+reply_shape!(scanner_accepts_null_array, b"*-1\r\n", |value| matches!(
+    value,
+    Value::NullArray
+));
+reply_shape!(
+    scanner_accepts_nested_array,
+    b"*1\r\n*1\r\n:2\r\n",
+    |value| {
+        let Value::Array(mut outer) = value else {
+            return false;
+        };
+        let Some(Value::Array(mut inner)) = outer.next() else {
+            return false;
+        };
+        matches!(inner.next(), Some(Value::Integer(2)))
+            && inner.next().is_none()
+            && outer.next().is_none()
+    }
+);
 
 #[kani::proof]
 #[kani::unwind(4)]

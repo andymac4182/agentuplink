@@ -9,5 +9,11 @@ theorems = [
 [harnesses]
 declared_items_fit_only_with_overhead_and_minimum_wire_bytes = 4
 later_pipeline_replies_require_both_budgets = 4
-bounded_scanner_accepts_every_resp2_reply_shape = 7
+scanner_accepts_status = 1
+scanner_accepts_error = 1
+scanner_accepts_integer = 1
+scanner_accepts_bulk = 1
+scanner_accepts_null_bulk = 1
+scanner_accepts_null_array = 1
+scanner_accepts_nested_array = 1
 bounded_scanner_refuses_resp3_top_level_markers = 10
