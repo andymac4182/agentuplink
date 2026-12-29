@@ -81,7 +81,6 @@ impl<K: Eq + Hash + Clone> CarrierChoices<K> {
             return CarrierUpdate::Ignored;
         }
 
-        let longest_wait = self.first_wait.saturating_mul(MAX_BACKOFF_MULTIPLIER);
         if let Some(choice) = self.known.get_mut(destination) {
             let previous = choice.carrier;
             if previous == carrier {
@@ -200,7 +199,7 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(30);
 
-    fn choices(max_destinations: usize) -> CarrierChoices<u16> {
+    fn fixture_choices(max_destinations: usize) -> CarrierChoices<u16> {
         CarrierChoices::new(2, max_destinations, WAIT)
     }
 
@@ -222,7 +221,7 @@ mod tests {
 
     #[test]
     fn an_away_preferred_carrier_is_tried_less_and_less_often() {
-        let mut choices = choices(4);
+        let mut choices = fixture_choices(4);
         let destination = 1;
         let mut now = Duration::ZERO;
         assert_eq!(
@@ -239,7 +238,7 @@ mod tests {
 
     #[test]
     fn a_carrier_that_comes_and_goes_does_not_drag_calls_with_it() {
-        let mut choices = choices(4);
+        let mut choices = fixture_choices(4);
         let destination = 1;
         let start = Duration::ZERO;
         let mut now = start;
@@ -282,7 +281,7 @@ mod tests {
 
     #[test]
     fn remembered_destinations_are_bounded_and_bad_indices_are_ignored() {
-        let mut choices = choices(4);
+        let mut choices = fixture_choices(4);
         let now = Duration::ZERO;
         for destination in 1..=9 {
             assert!(matches!(
@@ -297,14 +296,14 @@ mod tests {
         assert_eq!(choices.len(), 4);
         assert_eq!(choices.connected(&10, 2, now), CarrierUpdate::Ignored);
 
-        let mut disabled = choices(0);
+        let mut disabled = fixture_choices(0);
         assert_eq!(disabled.connected(&1, 1, now), CarrierUpdate::Ignored);
         assert_eq!(disabled.len(), 0);
     }
 
     #[test]
     fn a_full_pool_does_not_consume_the_failback_wait() {
-        let mut choices = choices(4);
+        let mut choices = fixture_choices(4);
         let destination = 1;
         choices.connected(&destination, 1, Duration::ZERO);
         assert!(!choices.try_better(&destination, WAIT, false));
