@@ -1,5 +1,10 @@
 //! TLS configuration and identity extraction.
 
+mod role;
+
+pub use role::{CertificateRole, SanName};
+use role::{DEVICE_ROLE_PREFIX, PEER_ROLE_PREFIX};
+
 use std::{fmt, io::Cursor, sync::Arc};
 
 use rustls::{
@@ -15,8 +20,6 @@ use thiserror::Error;
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
 const TLS13: &[&rustls::SupportedProtocolVersion] = &[&version::TLS13];
-const DEVICE_ROLE_PREFIX: &str = "urn:agent-tunnel:device:";
-const PEER_ROLE_PREFIX: &str = "urn:agent-tunnel:peer:";
 const ML_DSA_65_OID: &str = "2.16.840.1.101.3.4.3.18";
 
 /// A SHA-256 digest of a certificate's DER-encoded SubjectPublicKeyInfo.
@@ -50,73 +53,6 @@ impl SpkiSha256 {
 impl fmt::Display for SpkiSha256 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&encode_hex(&self.0))
-    }
-}
-
-/// The authenticated role encoded by a leaf certificate's URI SAN.
-///
-/// The URI SAN is an identity hint only.  A relay must still map the
-/// fingerprint and role identifier to its authoritative credential record.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CertificateRole {
-    /// A desktop/connector device identity.
-    Device {
-        /// Stable device identifier from the URI SAN.
-        id: String,
-    },
-    /// A private relay peer identity.
-    Peer {
-        /// Stable relay-node identifier from the URI SAN.
-        id: String,
-    },
-}
-
-impl CertificateRole {
-    /// Return the role's stable catalogue identifier.
-    #[must_use]
-    pub fn id(&self) -> &str {
-        match self {
-            Self::Device { id } | Self::Peer { id } => id,
-        }
-    }
-
-    /// Return whether this is a device role.
-    #[must_use]
-    pub const fn is_device(&self) -> bool {
-        matches!(self, Self::Device { .. })
-    }
-
-    /// Return whether this is a peer role.
-    #[must_use]
-    pub const fn is_peer(&self) -> bool {
-        matches!(self, Self::Peer { .. })
-    }
-}
-
-/// A parsed Subject Alternative Name value retained for audit and policy
-/// checks.  The raw certificate remains outside the application request.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SanName {
-    /// DNS SAN.
-    Dns(String),
-    /// URI SAN.
-    Uri(String),
-    /// RFC 822/e-mail SAN.
-    Rfc822(String),
-    /// IP address SAN represented as lower-case hexadecimal bytes.
-    Ip(String),
-    /// Directory name SAN.
-    Directory(String),
-    /// Other or unsupported GeneralName values rendered for diagnostics.
-    Other(String),
-}
-
-impl SanName {
-    fn as_role_uri(&self) -> Option<&str> {
-        match self {
-            Self::Uri(uri) => Some(uri),
-            _ => None,
-        }
     }
 }
 
@@ -736,23 +672,10 @@ pub fn spki_sha256_from_der(der: &[u8]) -> Result<SpkiSha256, TlsIdentityError> 
 }
 
 fn role_from_sans(sans: &[SanName]) -> Result<CertificateRole, TlsIdentityError> {
-    let mut role = None;
-    for uri in sans.iter().filter_map(SanName::as_role_uri) {
-        let candidate = if let Some(id) = uri.strip_prefix(DEVICE_ROLE_PREFIX) {
-            CertificateRole::Device { id: id.to_owned() }
-        } else if let Some(id) = uri.strip_prefix(PEER_ROLE_PREFIX) {
-            CertificateRole::Peer { id: id.to_owned() }
-        } else {
-            continue;
-        };
-        if candidate.id().is_empty() {
-            return Err(TlsIdentityError::EmptyRoleId);
-        }
-        if role.replace(candidate).is_some() {
-            return Err(TlsIdentityError::InvalidRole);
-        }
-    }
-    role.ok_or(TlsIdentityError::InvalidRole)
+    role::extract(sans).map_err(|error| match error {
+        role::InvalidRole::Empty => TlsIdentityError::EmptyRoleId,
+        role::InvalidRole::MissingOrMultiple => TlsIdentityError::InvalidRole,
+    })
 }
 
 fn san_name(name: &GeneralName<'_>) -> SanName {
