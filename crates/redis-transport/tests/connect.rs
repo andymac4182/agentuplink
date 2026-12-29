@@ -364,6 +364,99 @@ async fn terminal_verified_commands_require_their_exact_acknowledgements() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn shutdown_confirmation_is_possible_only_for_an_acknowledged_abort() {
+    use redis_transport::{Shutdown, ShutdownOutcome, ShutdownSave};
+
+    let stop = Shutdown::Stop {
+        save: ShutdownSave::ServerDefault,
+        now: false,
+        force: false,
+    };
+    let save = Shutdown::Stop {
+        save: ShutdownSave::Save,
+        now: false,
+        force: false,
+    };
+    let no_save = Shutdown::Stop {
+        save: ShutdownSave::NoSave,
+        now: true,
+        force: true,
+    };
+    const STOP: &str = "*1\r\n$8\r\nSHUTDOWN\r\n";
+    const SAVE: &str = "*2\r\n$8\r\nSHUTDOWN\r\n$4\r\nSAVE\r\n";
+    const NO_SAVE: &str = "*4\r\n$8\r\nSHUTDOWN\r\n$6\r\nNOSAVE\r\n$3\r\nNOW\r\n$5\r\nFORCE\r\n";
+    const ABORT: &str = "*2\r\n$8\r\nSHUTDOWN\r\n$5\r\nABORT\r\n";
+
+    for (command, frame, response, expected) in [
+        (stop, STOP, "", Ok(ShutdownOutcome::Unconfirmed)),
+        (save, SAVE, "", Ok(ShutdownOutcome::Unconfirmed)),
+        (no_save, NO_SAVE, "", Ok(ShutdownOutcome::Unconfirmed)),
+        (stop, STOP, "+OK\r\n", Err(Sent::Unknown)),
+        (stop, STOP, "-ERR refused\r\n", Err(Sent::Answered)),
+        (
+            Shutdown::Abort,
+            ABORT,
+            "+OK\r\n",
+            Ok(ShutdownOutcome::Aborted),
+        ),
+        (Shutdown::Abort, ABORT, "+RESET\r\n", Err(Sent::Unknown)),
+        (Shutdown::Abort, ABORT, "", Err(Sent::Unknown)),
+        (
+            Shutdown::Abort,
+            ABORT,
+            "-ERR not stopping\r\n",
+            Err(Sent::Answered),
+        ),
+    ] {
+        let (factory, mut peers) = factory(Login::default());
+        let server = tokio::spawn(async move {
+            let mut peer = peers.recv().await.unwrap();
+            expect(&mut peer, ID).await;
+            peer.write_all(b"$3\r\none\r\n").await.unwrap();
+            expect(&mut peer, frame).await;
+            peer.write_all(response.as_bytes()).await.unwrap();
+            peer.shutdown().await.unwrap();
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            peers
+        });
+        let verified = factory.connect(far()).await.unwrap();
+        let outcome = verified
+            .shutdown(command, far())
+            .await
+            .map_err(|error| error.sent());
+        assert_eq!(outcome, expected, "{command:?}");
+        assert!(server.await.unwrap().try_recv().is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_deadlines_distinguish_unsent_from_dispatched() {
+    use redis_transport::Shutdown;
+    for expired in [true, false] {
+        let (factory, mut peers) = factory(Login::default());
+        let server = tokio::spawn(async move {
+            let mut peer = peers.recv().await.unwrap();
+            expect(&mut peer, ID).await;
+            peer.write_all(b"$3\r\none\r\n").await.unwrap();
+            if !expired {
+                expect(&mut peer, "*2\r\n$8\r\nSHUTDOWN\r\n$5\r\nABORT\r\n").await;
+            }
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            peers
+        });
+        let verified = factory.connect(far()).await.unwrap();
+        let deadline = if expired { Instant::now() } else { far() };
+        let error = verified
+            .shutdown(Shutdown::Abort, deadline)
+            .await
+            .unwrap_err();
+        assert!(error.timed_out());
+        assert_eq!(error.sent(), if expired { Sent::No } else { Sent::Unknown });
+        assert!(server.await.unwrap().try_recv().is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn canceling_a_terminal_request_closes_the_original_socket() {
     let (factory, mut peers) = factory(Login::default());
     let (arrived, wire_seen) = tokio::sync::oneshot::channel();

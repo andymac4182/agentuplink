@@ -755,8 +755,10 @@ fn place_of<'a>(mut arguments: impl Iterator<Item = &'a [u8]>) -> Place {
         b"AUTH" | b"SELECT" => Place::Setup,
         b"HELLO" if next_is(&mut arguments, &["2"]) => Place::Setup,
         b"ASKING" | b"HELLO" | b"MONITOR" | b"PSUBSCRIBE" | b"PSYNC" | b"PUNSUBSCRIBE"
-        | b"QUIT" | b"READONLY" | b"READWRITE" | b"REPLCONF" | b"RESET" | b"SSUBSCRIBE"
-        | b"SUBSCRIBE" | b"SUNSUBSCRIBE" | b"SYNC" | b"UNSUBSCRIBE" => Place::Refused,
+        | b"QUIT" | b"READONLY" | b"READWRITE" | b"REPLCONF" | b"RESET" | b"SHUTDOWN"
+        | b"SSUBSCRIBE" | b"SUBSCRIBE" | b"SUNSUBSCRIBE" | b"SYNC" | b"UNSUBSCRIBE" => {
+            Place::Refused
+        }
         b"SCRIPT" if next_is(&mut arguments, &["DEBUG"]) => Place::Refused,
         b"CLIENT" => {
             let part = arguments.next().unwrap_or_default();
@@ -1207,6 +1209,9 @@ mod tests {
             (&["discard"], Place::Leased),
             (&["Quit"], Place::Refused),
             (&["reset"], Place::Refused),
+            (&["sHuTdOwN"], Place::Refused),
+            (&["SHUTDOWN", "ABORT"], Place::Refused),
+            (&["SHUTDOWN", "NOSAVE", "NOW", "FORCE"], Place::Refused),
             (&["ssubscribe", "x"], Place::Refused),
             (&["PSYNC", "?", "-1"], Place::Refused),
             (&["REPLCONF", "capa", "eof"], Place::Refused),

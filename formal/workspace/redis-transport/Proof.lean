@@ -385,6 +385,33 @@ theorem client_settings_map_to_one_exact_command
       | .noTouch, .off => ("NO-TOUCH", "OFF") := by
   cases setting <;> cases mode <;> rfl
 
+inductive Shutdown where
+  | stop
+  | abort
+
+inductive ShutdownSignal where
+  | closedAfterDispatch
+  | ok
+  | other
+
+inductive ShutdownOutcome where
+  | unconfirmed
+  | aborted
+
+def shutdownOutcome : Shutdown → ShutdownSignal → Option ShutdownOutcome
+  | .stop, .closedAfterDispatch => some .unconfirmed
+  | .abort, .ok => some .aborted
+  | _, _ => none
+
+theorem abort_requires_an_exact_ack (command : Shutdown) (signal : ShutdownSignal) :
+    shutdownOutcome command signal = some .aborted ↔ command = .abort ∧ signal = .ok := by
+  cases command <;> cases signal <;> simp [shutdownOutcome]
+
+theorem shutdown_closure_is_unconfirmed (command : Shutdown) (signal : ShutdownSignal) :
+    shutdownOutcome command signal = some .unconfirmed ↔
+      command = .stop ∧ signal = .closedAfterDispatch := by
+  cases command <;> cases signal <;> simp [shutdownOutcome]
+
 end RedisModes
 
 namespace RedisReplication

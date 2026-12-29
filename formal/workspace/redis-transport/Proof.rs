@@ -1044,3 +1044,44 @@ fn replication_ack_delivery_never_crosses_signed_offset_limit() {
         }
     }
 }
+
+#[kani::proof]
+fn shutdown_connection_loss_never_confirms_an_abort() {
+    use asking_mode_contract::{
+        Shutdown, ShutdownOutcome, ShutdownSave, ShutdownSignal, shutdown_outcome,
+    };
+    let abort: bool = kani::any();
+    let command = if abort {
+        Shutdown::Abort
+    } else {
+        let save = match kani::any::<u8>() % 3 {
+            0 => ShutdownSave::ServerDefault,
+            1 => ShutdownSave::Save,
+            _ => ShutdownSave::NoSave,
+        };
+        Shutdown::Stop {
+            save,
+            now: kani::any(),
+            force: kani::any(),
+        }
+    };
+    let signal = match kani::any::<u8>() % 3 {
+        0 => ShutdownSignal::ClosedAfterDispatch,
+        1 => ShutdownSignal::Ok,
+        _ => ShutdownSignal::Other,
+    };
+    let outcome = shutdown_outcome(command, signal);
+    assert_eq!(
+        outcome == Some(ShutdownOutcome::Aborted),
+        abort && signal == ShutdownSignal::Ok
+    );
+    assert_eq!(
+        outcome == Some(ShutdownOutcome::Unconfirmed),
+        !abort && signal == ShutdownSignal::ClosedAfterDispatch
+    );
+    kani::cover!(outcome == Some(ShutdownOutcome::Aborted));
+    kani::cover!(outcome == Some(ShutdownOutcome::Unconfirmed));
+    kani::cover!(abort && signal == ShutdownSignal::ClosedAfterDispatch && outcome.is_none());
+    kani::cover!(!abort && signal == ShutdownSignal::Ok && outcome.is_none());
+    kani::cover!(signal == ShutdownSignal::Other && outcome.is_none());
+}

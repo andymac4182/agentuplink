@@ -108,6 +108,23 @@ ordinary exclusive requests are refused so callers must use `eval_debug` for
 exactly one bounded EVAL/EVALSHA or send `SCRIPT DEBUG NO` first. Shared and
 leased requests still refuse SCRIPT DEBUG.
 
+### Terminal commands and routing evidence
+
+A generic shared or leased request refuses `SHUTDOWN`, including in a
+pipeline. Use `Verified::shutdown` with an explicit `Shutdown::Stop` or
+`Shutdown::Abort`. The connection is consumed even on cancellation.
+[Redis closes the socket on shutdown](https://redis.io/docs/latest/commands/shutdown/).
+The client returns `ShutdownOutcome::Unconfirmed` for a close after dispatch.
+Check server state through an independent supervisor. Only an exact `+OK` to
+`ABORT` yields `Aborted`. A complete Redis error remains answered, and a
+timeout before dispatch remains unsent. No outcome triggers a replay.
+
+The owned `every_command_of_this_redis_has_a_place` test reads `COMMAND`
+and checks both individual and pipelined placement for each top-level verb
+and its nested subcommands. On servers advertising `COMMAND LIST` it requires
+the two inventories to match. This checks routing without executing arbitrary
+administrative commands. Separate cases exercise the actual protocol modes.
+
 ## Caller-owned Lua debugging
 
 `SCRIPT DEBUG YES` starts forked debugging: Redis runs the session in a child
