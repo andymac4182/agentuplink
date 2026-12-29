@@ -169,7 +169,7 @@ def transition (state : State) (event : Event) (maximum : Nat) : Option State :=
 theorem begin_allows_another_family_after_prior_acknowledgements :
     transition (.selected 1 0 0 none) (.begin .patterns .subscribe 1) 4 =
       some (.selected 1 0 0 (some (.patterns, .subscribe, 1))) := by
-  simp [transition, wireCount]
+  simp [transition]
 
 theorem begin_refuses_subscriptions_that_exceed_the_total_bound
     (channels patterns shards acknowledgements maximum : Nat)
@@ -190,7 +190,7 @@ theorem one_channel_pattern_ack_updates_the_shared_count
       (.acknowledged .channels .subscribe 1 (1 + patterns)) maximum =
         some (.selected 1 patterns shards none) := by
   have oneBound : 1 ≤ maximum := by omega
-  simp [transition, wireCount, bounded, oneBound]
+  simp [transition, wireCount, oneBound]
 
 theorem an_ack_after_completion_is_refused
     (channels patterns shards count maximum : Nat) :
