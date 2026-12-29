@@ -2086,10 +2086,12 @@ dependencies = [
  "mesh-cache",
  "mesh-coordination",
  "mesh-test-support",
+ "mesh-transport",
  "redis-transport",
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
