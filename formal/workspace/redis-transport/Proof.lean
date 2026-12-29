@@ -665,29 +665,29 @@ def transition : State → Event → Option State
 theorem yes_sync_and_no_keep_distinct_persistence :
     persistence .yes = some .forkedRollback ∧
     persistence .sync = some .synchronousRetained ∧ persistence .no = none := by
-  rfl
+  exact ⟨rfl, rfl, rfl⟩
 
 theorem end_marker_requires_a_separate_final_reply :
     transition (.readingOutput .sync) .endMarkerRead = some (.awaitingFinalReply .sync) ∧
     transition (.awaitingFinalReply .sync) .finalReplyRead = none ∧
     transition (.awaitingFinalReply .sync) .beginFinalReply = some (.readingFinalReply .sync) := by
-  rfl
+  exact ⟨rfl, rfl, rfl⟩
 
 theorem final_reply_keeps_the_selected_mode :
     transition (.readingFinalReply .yes) .finalReplyRead = some (.complete .yes) ∧
     transition (.readingFinalReply .sync) .finalReplyRead = some (.complete .sync) ∧
     transition (.complete .sync) (.set .no) = some (.setting .no (some .sync)) := by
-  rfl
+  exact ⟨rfl, rfl, rfl⟩
 
 theorem one_debugger_command_returns_to_output_phase :
     transition (.awaitingCommand .yes) .beginCommand = some (.writingCommand .yes) ∧
     transition (.writingCommand .yes) .commandWritten = some (.awaitingOutput .yes) ∧
     transition (.writingCommand .yes) .commandUnsent = some (.awaitingCommand .yes) := by
-  rfl
+  exact ⟨rfl, rfl, rfl⟩
 
 theorem failure_preserves_mode_and_terminal_phase :
     transition (.readingFinalReply .yes) .failed = some (.uncertain .yes .finalReply) ∧
     transition (.awaitingCommand .sync) .abandoned = some (.uncertain .sync .abandoned) := by
-  rfl
+  exact ⟨rfl, rfl⟩
 
 end RedisScriptDebug
