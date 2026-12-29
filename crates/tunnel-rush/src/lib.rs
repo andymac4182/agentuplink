@@ -23,6 +23,8 @@ use std::{
 use mesh_cache::expiry::ExpiryHint;
 use tokio::{sync::watch, time::Instant};
 
+mod reservation;
+
 /// So many start at any moment without a wait.
 const AT_ONCE: u64 = 64;
 /// The time between two handshakes, at first and at least.
@@ -130,8 +132,7 @@ impl Rush {
         let taken = self
             .next
             .try_update(Relaxed, Relaxed, |next| {
-                let mine = next.max(earliest);
-                (mine <= last && at <= last).then(|| mine + between)
+                reservation::advance(next, earliest, at, last, between)
             })
             .ok()?;
         Some(Duration::from_nanos(taken.max(earliest).saturating_sub(at)))

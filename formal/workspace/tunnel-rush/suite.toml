@@ -1,0 +1,7 @@
+theorems = [
+    "RushReservation.refusal_iff_ineligible",
+    "RushReservation.accepted_slot_and_successor",
+]
+
+[harnesses]
+reserves_the_first_eligible_slot_without_overflow = 5
