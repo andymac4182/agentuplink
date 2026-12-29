@@ -38,3 +38,41 @@ CPU time includes user and system ticks converted with the Mach timebase. Use lo
 phase includes task creation and completion. Handshakes are outside both
 phases. Do not extrapolate these results to a relay fleet, WAN, a mounted
 filesystem or a full exit session.
+
+## Local results on 29 December 2026
+
+Compared the transport at `3da05ece` with the code in `a2f68f41` on
+macOS arm64, Rust 1.100.1. Both used the same fixture. Two intervening
+commits changed other packages and documentation. The measured runs
+used `--rounds 200 --idle 12 --repeats 3`, giving 25,600 responses at
+128 links. The [samples](peer-connection-cost.csv) are in execution order.
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Idle KiB per pair | 204.47 | 178.02 |
+| Active KiB per pair | 262.80 | 194.90 |
+| Idle CPU µs per second per pair | 69.44 | 76.74 |
+| CPU µs per echo at 128 links | 102.34 | 94.61 |
+| Echoes per second at 128 links | 4,671 | 4,214 |
+
+Each row shows the median of three runs. Idle CPU divides total process
+CPU by 128 and includes the runtime. Other builds shared the machine.
+Physical footprint fell in all three comparisons, by 13% at idle and
+26% under load at the median. Idle CPU ranges overlapped and throughput
+varied from 2,008 to 4,735 echoes/s before and 4,104 to 5,171 afterwards.
+These runs do not establish a throughput or idle CPU improvement.
+
+The new Quinn maps grow on remote stream use, including gaps implied by
+higher IDs. They can retain capacity after bursts. H3 stores only the
+two QPACK receive halves after setup and avoids a boxed waiter on a
+ready stream open. The client takes the driver and pin watcher together
+at shutdown, adapting mount-rs's ownership model so no queue or supervisor
+task is needed while serving. The first shutdown starts a join that
+survives cancellation. Later calls return immediately.
+
+A [second series](peer-active.csv) alternated six pairs of 128-link
+processes with 250 echoes per link and one second idle. Each variant
+won three throughput comparisons. Median paired throughput change was
+−6.7% and paired CPU time per echo changed by +0.8%. The control ranged
+from 2,636 to 24,470 echoes/s. Repeat on a dedicated host before using
+these figures for a capacity decision.

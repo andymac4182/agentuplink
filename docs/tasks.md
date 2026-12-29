@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-29T20:36:22+10:00
+Last updated: 2026-12-29T20:59:56+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1837,7 +1837,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 
 | ID | Task | Status | Owner | Acceptance scope and evidence | Completed at |
 | --- | --- | --- | --- | --- | --- |
-| PERF-PEER-COST-01 | Measure idle and active HTTP/3 peer connections and allocate stream and shutdown state on demand. | in progress | Codex | Compare fresh release processes with one and 128 warmed links. Run stream credit, cancellation, peer stall, transport and workspace checks. Keep Linux fleet and cross-host measurements separate. | — |
+| PERF-PEER-COST-01 | Measure idle and active HTTP/3 peer connections and allocate stream and shutdown state on demand. | implemented awaiting verification | Codex | [Matched macOS results](peer-connection-cost.md) at `a2f68f41`. Lower physical footprint across three comparisons. Repeat throughput on a dedicated host, complete workspace checks and verify Linux and cross-host behavior separately. | — |
 | MESH-COORD-01 | Share fenced leases and expiring holder advertisements. | verified local | Codex | [Local checks](shared-mesh.md#cache-verification) at `b0ec9dfafb94`. Memory and Redis each served 100 callers with one fill. Stale owners, conditional removal, expiry, cancellation and lost replies passed. | 2026-12-28T17:05:23+10:00 |
 | MESH-CACHE-01 | Combine cache tiers, adaptive peer reads, verified streaming and optional fill coordination. | verified local | Codex | [Local checks](shared-mesh.md#cache-verification) at `b0ec9dfafb94`. Slow and corrupt replicas, loser cancellation, bounded warming, renewal, concurrent reads during maintenance and verified staging passed. The Rust 1.95 consumer and standalone meter passed. | 2026-12-28T17:05:23+10:00 |
 | MESH-LOCAL-01 | Bound local admission and add an optional immutable disk tier. | verified local | Codex | [Local checks](shared-mesh.md#cache-verification) at `b0ec9dfafb94`. Temporary directory tests covered atomic promotion, pins, cancellation, corruption and restart recovery. Concurrent reservations and simulated headroom limits passed. | 2026-12-28T17:05:23+10:00 |
@@ -6351,3 +6351,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-29T20:36:22+10:00 | T3C-74 | new scope | Owner requested settings and workflow parity with standard T3 Connect as launch work. Inventory and deployed acceptance are pending. |
 | 2026-12-29T20:29:47+10:00 | PERF-PEER-COST-01 | new scope | Measure the [loopback peer workload](peer-connection-cost.md) shared with mount-rs and verify the Quinn, H3 and client lifecycle changes. |
 | 2026-12-29T20:50:14+10:00 | CRATE-11, CRATE-13, CRATE-14 | scoped workspace checks | The additional supervisor, 9P and tunnel wire suites passed both solvers. The SDK passed 16 tests with OpenSSL 3.6 and the client passed 620 tests, 40 framework peer cases and a package smoke check. The data attachment failure did not recur in 17 follow-up runs and remains open. |
+| 2026-12-29T20:59:56+10:00 | PERF-PEER-COST-01 | implementation and focused checks | The [peer workload](peer-connection-cost.md) measured both phases. Locked tests passed 438 cases across transport, mesh HTTP, mesh transport and MASQUE, 349 in standalone Quinn and 271 in H3. Strict focused Clippy passed. No fleet or throughput claim. |
