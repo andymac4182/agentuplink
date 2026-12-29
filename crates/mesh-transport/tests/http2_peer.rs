@@ -561,6 +561,12 @@ async fn cancelling_after_request_end_still_resets_the_response() -> TestResult 
         client_recv.recv_chunk().await,
         Err(Error::Cancelled | Error::Interrupted)
     ));
+    let reset = tokio::time::timeout(
+        Duration::from_secs(1),
+        std::future::poll_fn(|context| server_send.poll_reset(context)),
+    )
+    .await?;
+    assert_eq!(reset, Error::Cancelled);
     assert!(matches!(
         server_send
             .send_chunk(Bytes::from_static(b"after request end"))

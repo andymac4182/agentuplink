@@ -855,6 +855,20 @@ impl ServerSend {
         }
     }
 
+    /// Observe a peer reset even after the request body has reached its clean end.
+    pub fn poll_reset(&mut self, context: &mut Context<'_>) -> Poll<Error> {
+        let reset = match &mut self.state {
+            ServerSendState::Head(reply) => reply.poll_reset(context),
+            ServerSendState::Body(stream) => stream.poll_reset(context),
+            ServerSendState::Ended => return Poll::Ready(Error::StreamEnded),
+        };
+        reset.map(|result| match result {
+            Ok(h2::Reason::CANCEL) => Error::Cancelled,
+            Ok(_) => Error::Interrupted,
+            Err(error) => classify_h2_error(&error),
+        })
+    }
+
     /// Refuse a stream that has not been dispatched.
     pub fn refuse(&mut self) {
         match &mut self.state {
@@ -978,11 +992,13 @@ fn classify_h2_error(error: &h2::Error) -> Error {
     if error.is_go_away() && error.is_remote() && error.reason() == Some(h2::Reason::NO_ERROR) {
         return Error::GoAway;
     }
+    if error.is_reset() && error.reason() == Some(h2::Reason::CANCEL) {
+        return Error::Cancelled;
+    }
     if error.is_reset() && error.is_remote() {
         return match error.reason() {
             Some(reason) if reason == h2::Reason::REFUSED_STREAM => Error::Refused,
             Some(reason) if u32::from(reason) == BUSY_REASON => Error::Capacity,
-            Some(reason) if reason == h2::Reason::CANCEL => Error::Cancelled,
             _ => Error::Interrupted,
         };
     }
