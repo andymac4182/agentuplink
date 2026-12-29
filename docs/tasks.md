@@ -407,6 +407,12 @@ partial contributions and identifies the additional integration evidence needed.
 | M7-I28 | [x] Return an actionable non-retryable owner-busy result to the actual CLI. | verified local | m7_fragmentation and m7_lifecycle (Luna), root validation | Current native1044 real three-relay CLI contention passes: one atomic winner, one exact non-retryable actionable OWNER_BUSY terminal diagnostic, exact conflict counter, no reconnect loop, preserved owner/sibling, higher successor epoch, stale cleanup refused and successor canary. Fixture elapsed17,487ms. Log `/tmp/agent-tunnel-continuation-native-1044-verify-m7-owner-contention.log`. Client55 tests and strict client Clippy pass. **Edge-case tests:** [FP-08, EC-004, EC-027, IN-08, IN-09, OG-05](m7-task-tests.md#m7-i28). | 2026-09-10T10:42:53+10:00 |
 | M7-I29 | [ ] Test the private operation-status route against the serving relay. | planned | — | M0-22 found that the [serving handler](../crates/tunnel-relay-engine/src/http.rs#L4012) returns an empty 200 after envelope validation. The [privileged RPC fixture](../crates/tunnel-test-harness/tests/m7_privileged_rpc.rs#L295) has its own handler. Define the response for unavailable outcomes and verify a missing or empty reply cannot confirm a mutation or cause a second dispatch. If lookup is supported, cover tenant, owner and operation isolation. See [EC-053/054](m7-edge-cases.md). | — |
 
+### Open issue #362 qualification slice
+
+| ID | Task | Status | Owner | Acceptance or evidence | Completed at |
+|---|---|---|---|---|---|
+| M7-C273 | [ ] Qualify peer wire compatibility with independently built, pinned baseline and candidate executables. | source implemented, runtime verification pending | Codex | Added `peer_compat_fixture` and `scripts/mesh-compat-qualify.py`: authenticated loopback mixed directions, same-version controls, distinct chunk/runtime limits, one-sided carrier refusal with unchanged mutation count, and planned drain/replacement/rollback on one loopback port. See [mesh-qualification.md](mesh-qualification.md#pinned-peer-wire-compatibility). Static and synthetic Python controls only; no Cargo build or live fixture run in this change. Historical baseline without this fixture CLI fails closed. Full relay/Redis ownership transfer and exactly-once mutation recovery remain uncovered. **Edge-case tests:** [EC-035 and OG-07](m7-edge-cases.md). | — |
+
 ## M3 — MCP service adapter
 
 | ID | Task | Status | Owner | Acceptance or evidence | Completed at |

@@ -399,6 +399,12 @@ Disable 0-RTT for all peer requests and device operations. Early application dat
 - **Same port number.** TCP carriers listen at the TCP port of the signed `peer_endpoint`, so a membership record needs no new field.
 - **Changing a running cluster** takes two steps, since there is no negotiation: add the new transport to `peer_accept` on every relay, then change `peer_transport` on each.
 
+The pinned process-level transport fixture in
+[`mesh-qualification.md`](mesh-qualification.md#pinned-peer-wire-compatibility)
+checks selected carrier behavior between independently built test endpoints.
+It does not negotiate internal protocol features, transfer Redis ownership, or
+change the current requirement to upgrade a relay cluster as a unit.
+
 How they compare, what each deployment needs and what is not covered are in [relay-mesh-http.md](relay-mesh-http.md). The public consumer API does not require browser HTTP/3 or WebSocket-over-HTTP/3 support.
 
 ## Internal request contract

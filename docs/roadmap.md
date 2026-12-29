@@ -119,6 +119,11 @@ ownership races, tenant isolation, readiness, Redis/peer loss, key changes,
 backpressure, physical write stalls, cancellation, terminal cleanup, protocol
 compatibility, partial responses, and shutdown using bounded synthetic loads.
 Release/source parity and state-preserving rollback remain required evidence.
+Issue [#362](https://github.com/andymac4182/agentuplink/issues/362) adds a
+pinned-executable transport fixture to the qualification tools. Its loopback
+replacement witness does not add evidence for Redis ownership transfer or
+application-side rollback. Those dimensions remain explicit gaps alongside the
+existing EC-035 and OG-07 evidence.
 
 ## M3 — MCP service adapter
 

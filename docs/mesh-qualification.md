@@ -350,3 +350,75 @@ revision=$(git rev-parse HEAD)
 The stdout rows remain one JSON object per phase, so the existing harness can
 continue validating them. The nested records describe the calls submitted in
 each measurement window; `matched_comparisons` appears on the final phase row.
+## Pinned peer wire compatibility
+
+`scripts/mesh-compat-qualify.py` is an opt-in process-level scenario for
+`tunnel-transport`'s `peer_compat_fixture` example. It never builds a binary.
+Build the example independently from the baseline and candidate source trees,
+embedding the full revision, toolchain string and enabled crate features at
+compile time. Give each build its own target directory:
+
+```sh
+MESH_COMPAT_BUILD_REVISION="$(git rev-parse HEAD)" \
+MESH_COMPAT_BUILD_TOOLCHAIN="$(rustc +1.100.1 --version)" \
+cargo +1.100.1 build --locked -p tunnel-transport \
+  --example peer_compat_fixture --target-dir target/mesh-compat-baseline
+```
+
+Run that command once in each pinned source tree, using a different target
+directory and the exact source revision being recorded. The example reports
+its selected crate features through `cfg!` and the supplied build toolchain and
+revision through `--describe`. Compute each executable's SHA-256 with
+`shasum -a 256`, then run:
+
+```sh
+python3 -I -B scripts/mesh-compat-qualify.py \
+  --baseline-bin /absolute/path/baseline/peer_compat_fixture \
+  --baseline-revision BASELINE_COMMIT --baseline-sha256 BASELINE_BINARY_SHA256 \
+  --candidate-bin /absolute/path/candidate/peer_compat_fixture \
+  --candidate-revision CANDIDATE_COMMIT --candidate-sha256 CANDIDATE_BINARY_SHA256 \
+  --seed 741 --output /tmp/mesh-peer-compatibility.jsonl
+```
+
+The supervisor checks both executable hashes and embedded revisions before it
+opens sockets, and rejects identical binaries or revisions. A baseline without
+the fixture CLI, or with a different fixture protocol, produces a failed JSONL
+record and starts no endpoint. There is no implicit rebuild, version label
+substitution, or “mixed” result from two invocations of one binary.
+
+The fixture generates synthetic ML-DSA peer certificates in its temporary
+directory. Both processes authenticate the certificate chain and the other
+endpoint's SPKI pin. The matrix uses a 96 KiB deterministic echo in both
+directions, baseline-to-baseline and candidate-to-candidate controls, and
+separate chunk and stream-timeout limits, with each sender chunk bound at or
+below its peer's receive bound. The baseline enables HTTP/3, `http2-plain` and
+`http1`; the candidate enables HTTP/3, `http2-plain` and `http2`. The matrix
+selects `http2-plain` as the common carrier, `http1` for the baseline control,
+and `http2` for the candidate control. A candidate-only carrier request to the
+baseline server is made with one selected carrier and no fallback. That request
+targets a counted mutation; the before/after handler count must stay unchanged.
+Positive same-version mutation controls must each return and retain a count of
+one.
+
+A bounded transport-level replacement witness admits a read-only `/hold` echo
+on the baseline process, requests its planned drain, then starts the candidate
+on the same loopback port and returns the port to the baseline for rollback.
+The report includes each call's elapsed time, both endpoint limits, selected
+carrier, process exit status, process reaping, socket rebind and temporary
+directory cleanup.
+
+This is wire-fixture evidence. It does not enable mixed-version relay
+deployments or certify owner routing. The following combinations remain
+uncovered and must be reported as such:
+
+- HTTP/3 exercise, HTTP/1.1 plain, and carrier pairs beyond the explicit common
+  and one-sided cases above.
+- Redis membership, owner fencing, authorization refresh, protocol-feature
+  negotiation, rotation markers, public HTTP/9P streams, or recovery of
+  application-side effects across relay replacement.
+- Exactly-once mutation across a process or owner change. The counted
+  mutation checks prove safe refusal and single execution within each fixture
+  process; the replacement witness drains only a read-only echo.
+- Historical baseline source trees that predate `peer_compat_fixture`. They
+  fail closed until a fixture-compatible build or an audited measurement-only
+  overlay exists.
