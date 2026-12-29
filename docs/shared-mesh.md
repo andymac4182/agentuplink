@@ -646,3 +646,37 @@ For a read-only withdrawal and rollback plan using the exact predecessor,
 locked dependency digest and feature profiles recorded by this manifest, see
 the [shared mesh release recovery guide](mesh-release-recovery.md). The
 planner leaves release tags, evidence, and consumer repositories untouched.
+
+## Peer carrier retirement and live trust qualification
+
+The pinned application M7 run at `5a36d993` on macOS arm64 passed all 92
+stages with an owned Redis 8.10.3 instance. C11 passed eight scoped
+diagnostic captures and OG-02 reported ten of ten complete correlations.
+The gates exercised actual CLI GOAWAY recovery, planned replacement,
+revoked peer keys and a selected-owner transport cut after a counted
+effect. The selected owner ran the effect once. The consumer reported
+interruption or an unknown outcome, and the operation did not replay.
+The candidate's carrier, tunnel relay and formal suite source files
+match the tested revision. The published batch also contains the
+independently verified Redis client modes, pressure fixture and optional
+mixed-version example from intervening main commits.
+
+Pinned Rust 1.100.1 at `cd2a577d` passed formatting, strict workspace
+Clippy and 6,654 tests. The owned M1 and M2 checks passed, including three
+actual five-minute rotations with 114,187 records and zero replay, and
+accelerated rotation fault cases. The assembled application source then
+picked up the independently verified HTTP/3 test fixture correction
+before the exact M7 run. Standalone Rust 1.95.0 at `1e7feec2` passed
+116 transport checks, strict Clippy and all 14 consumer dependency
+profiles. The carrier source at `06102ea5` passed eight Lean theorems and
+four Kani harnesses with nine covers in `mesh-transport`, and three Lean
+theorems and one Kani harness with four covers in `tunnel-transport`.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+sh scripts/m1-harness-verify.sh
+sh scripts/m2-harness-verify.sh
+sh scripts/m7-harness-verify.sh
+```
