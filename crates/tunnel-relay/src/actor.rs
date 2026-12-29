@@ -2743,13 +2743,16 @@ impl Drop for StrandedClaimRelease {
                     counters.aborted_owners.fetch_add(1, Ordering::AcqRel);
                 };
                 let _ = tokio::time::timeout_at(deadline, async {
-                    // A producer already sending at the seal can still
-                    // deliver. Account for it as soon as we take the item,
-                    // under the same concurrency limit as the known work.
-                    let arrivals = stream::unfold(late.as_mut(), |state| async move {
-                        let remaining = state?;
-                        let item = remaining.next_after_seal().await?;
-                        Some((item, Some(remaining)))
+                    // The receiver was closed by pop_front_or_seal. Poll it
+                    // in place so a deadline can still drain late sends.
+                    let arrivals = stream::poll_fn(|cx| {
+                        let Some(remaining) = &mut late else {
+                            return std::task::Poll::Ready(None);
+                        };
+                        remaining
+                            .rx
+                            .poll_recv(cx)
+                            .map(|next| next.map(|item| remaining.taken(item)))
                     })
                     .inspect(|_| found());
                     let catalog = &catalog;
