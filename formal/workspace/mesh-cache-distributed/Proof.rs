@@ -60,43 +60,32 @@ fn reference_payload_fits(encoded_len: usize) -> bool {
 fn preferred_pair_returns_distinct_lowest_ranked_peers() {
     let peers = kani::any::<[u8; 4]>();
     kani::assume(peers[0] < 4 && peers[1] < 4 && peers[2] < 4 && peers[3] < 4);
-    kani::assume(
-        peers[0] != peers[1]
-            && peers[0] != peers[2]
-            && peers[0] != peers[3]
-            && peers[1] != peers[2]
-            && peers[1] != peers[3]
-            && peers[2] != peers[3],
-    );
     let scores = kani::any::<[u8; 4]>();
     let selected = preferred_pair(peers.iter(), |peer| scores[*peer as usize]);
-
-    let mut expected = [
-        (scores[0], 0u8),
-        (scores[1], 1u8),
-        (scores[2], 2u8),
-        (scores[3], 3u8),
-    ];
-    for first in 0..4 {
-        for second in first + 1..4 {
-            if expected[second] < expected[first] {
-                expected.swap(first, second);
-            }
+    let rank = |id: u8| (scores[id as usize], id);
+    let first = selected[0].copied().unwrap();
+    let second = selected[1].copied();
+    let mut saw_first = false;
+    let mut saw_second = false;
+    // Compare directly to every offered ID. This also covers duplicate inputs
+    // without assuming a permutation or constructing a second sorting network.
+    for peer in peers {
+        saw_first |= peer == first;
+        if peer != first {
+            let runner_up = second.unwrap();
+            saw_second |= peer == runner_up;
+            assert!(rank(first) < rank(runner_up));
+            assert!(rank(runner_up) <= rank(peer));
         }
     }
+    assert!(saw_first);
+    assert_eq!(second.is_some(), saw_second);
 
-    let first = selected[0].copied().unwrap();
-    let second = selected[1].copied().unwrap();
-    assert_eq!(first, expected[0].1);
-    assert_eq!(second, expected[1].1);
-    assert_ne!(first, second);
-    assert!(
-        (scores[first as usize], first) <= (scores[second as usize], second)
-    );
-
-    kani::cover!(scores[first as usize] == scores[second as usize]);
+    kani::cover!(second.is_some_and(|id| scores[first as usize] == scores[id as usize]));
     kani::cover!(first != peers[0]);
-    kani::cover!(scores[0] != scores[1]);
+    kani::cover!(second.is_some_and(|id| scores[first as usize] != scores[id as usize]));
+    kani::cover!(second.is_none());
+    kani::cover!(peers[0] == peers[1] && second.is_some());
 }
 
 #[kani::proof]
