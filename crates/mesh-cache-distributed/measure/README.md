@@ -145,11 +145,13 @@ cargo +1.95.0 test --locked --features peak-allocation \
   --test shared_budgets
 ```
 
-The shared probe requires `--features peak-allocation` and reports an explicit
-error for `--features cpu`, because that mode omits heap counters; the existing
-CPU instruction probe still requires macOS and a working `proc_pid_rusage`
+The shared probe requires exactly one instrumentation feature. Allocation runs
+use `--features peak-allocation`. CPU runs use `--features cpu`, which omits
+heap instrumentation. The CPU mode reads macOS process-retired instructions
+through `proc_pid_rusage` and records `unsupported` with zero samples on other
+targets. The standalone cache CSV still requires macOS for its instruction
 counter. Requested-byte values are reported on all allocation targets.
-Host-specific requested-byte ceilings for the new shared rows still need
+Host-specific requested-byte ceilings for the shared rows still need
 calibration from matched release runs before they can be checked in a target
 limits file.
 
@@ -175,3 +177,89 @@ The one-allocation control failed the 64-byte cache-hit allocation
 budget and reported peak extra live bytes of 64 on its first repeat.
 The other four rows passed. The default cache meter's four release
 tests and all three shared qualification tests passed.
+
+### Shared mesh CPU cost
+
+The shared CPU mode measures the same five synthetic public-API workloads as
+the allocation mode: 64-byte and 16 KiB warm cache reads, 64-byte and 16 KiB
+peer body handoffs, and a 64-byte in-memory coordination publication read.
+Each case runs 256 warmup operations followed by five repeats of 16,384
+verified operations. `cpu_total_by_repeat` retains raw counter totals;
+`cpu_cost_per_verified_operation_by_repeat` and the min, median and max fields
+divide only by verified operations. Latency is not used as a CPU estimate.
+
+The counter is macOS `proc_pid_rusage` `RUSAGE_INFO_V4.ri_instructions`, with
+units of retired instructions. The boundary is the one benchmark process:
+the client-side operation and synthetic API/fixture work, including payload
+verification, are included. Fixture setup, warmup, teardown and report
+formatting are excluded. There is no separate server or client process and no
+network or Redis work. The JSONL report records the OS, architecture, exact
+Rust toolchain, build profile, feature, seed, fixture, workload size and
+repeat counts. CPU mode does not compile or install the allocation counter.
+Set `AGENT_UPLINK_HOST` to the same stable, privacy-safe machine label for
+both sides of a comparison; CPU mode requires it and the comparator checks it
+along with the OS and architecture.
+
+Run each revision with the same locked release profile, host, toolchain,
+fixture inputs and match ID. The measurement source must be available as a
+measurement-only overlay on the baseline revision, as for the allocation
+comparison above.
+
+```sh
+AGENT_UPLINK_HOST="macos-arm64-lab-01" \
+AGENT_UPLINK_REVISION="$BASELINE_REVISION" \
+AGENT_UPLINK_TOOLCHAIN="$(rustc +1.95.0 --version)" \
+AGENT_UPLINK_VARIANT=baseline \
+AGENT_UPLINK_MATCH_ID=mesh-cpu-352 \
+cargo +1.95.0 run --release --locked --features cpu \
+  --manifest-path crates/mesh-cache-distributed/measure/Cargo.toml \
+  --target-dir target/mesh-cpu --bin mesh-shared-budgets \
+  > /tmp/mesh-cpu-baseline.jsonl
+
+AGENT_UPLINK_HOST="macos-arm64-lab-01" \
+AGENT_UPLINK_REVISION="$CANDIDATE_REVISION" \
+AGENT_UPLINK_TOOLCHAIN="$(rustc +1.95.0 --version)" \
+AGENT_UPLINK_VARIANT=candidate \
+AGENT_UPLINK_MATCH_ID=mesh-cpu-352 \
+cargo +1.95.0 run --release --locked --features cpu \
+  --manifest-path crates/mesh-cache-distributed/measure/Cargo.toml \
+  --target-dir target/mesh-cpu --bin mesh-shared-budgets \
+  > /tmp/mesh-cpu-candidate.jsonl
+
+python3 -I -B crates/mesh-cache-distributed/measure/compare_shared_cpu.py \
+  /tmp/mesh-cpu-baseline.jsonl /tmp/mesh-cpu-candidate.jsonl \
+  > /tmp/mesh-cpu-comparison.jsonl
+```
+
+The comparator pairs repeats by scenario and refuses different host, OS,
+architecture, toolchain, build profile, instrumentation, fixture, payload,
+warmup, repeat count or operation count. It reports each side's run-to-run
+range and the paired candidate-minus-baseline delta and percent change. It
+does not apply a performance threshold. Establish a separate calibration for
+each host, architecture, compiler and build profile before introducing a
+budget; do not copy allocation results or historical CPU results into this
+record. No shared CPU measurement or calibrated CPU budget is recorded yet.
+
+On non-macOS targets the same synthetic operations are verified and reported,
+but every CPU evidence object has `cpu_status=unsupported`, an explicit
+reason, zero counter samples and no per-operation cost. The comparator refuses
+those records. A supported run with zero or incomplete counter samples is
+reported as `no_samples` or `insufficient` and also cannot be compared.
+
+The deliberate CPU control adds a 4,000,000-iteration integer loop to one
+repeat of the 64-byte cache case. It passes only when the extra retired
+instructions exceed the other repeats; the control does not add allocation
+instrumentation.
+
+```sh
+AGENT_UPLINK_HOST="macos-arm64-lab-01" \
+AGENT_UPLINK_REVISION="$CANDIDATE_REVISION" \
+AGENT_UPLINK_TOOLCHAIN="$(rustc +1.95.0 --version)" \
+AGENT_UPLINK_VARIANT=candidate \
+AGENT_UPLINK_MATCH_ID=mesh-cpu-352-control \
+cargo +1.95.0 test --release --locked --features cpu \
+  --manifest-path crates/mesh-cache-distributed/measure/Cargo.toml \
+  --target-dir target/mesh-cpu --test shared_cpu
+
+python3 -I -B crates/mesh-cache-distributed/measure/tests/test_compare_shared_cpu.py
+```

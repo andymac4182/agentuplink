@@ -106,6 +106,9 @@ impl Meter {
 }
 
 fn run() -> Result<ExitCode, String> {
+    if CPU && !cfg!(target_os = "macos") {
+        return Err("the standalone cache instruction CSV requires macOS; use the shared JSONL reporter for an explicit unsupported-counter record".into());
+    }
     if CPU && cfg!(debug_assertions) {
         return Err("use --release with --features cpu".into());
     }

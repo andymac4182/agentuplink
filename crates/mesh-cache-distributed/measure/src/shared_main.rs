@@ -1,5 +1,5 @@
-//! Allocation probes for shared mesh APIs. The allocator is linked only into
-//! this standalone measurement binary, never into a product library.
+//! Allocation and CPU probes for shared mesh APIs. Instrumentation is linked
+//! only into this standalone measurement binary, never into a product library.
 
 #[path = "../../../redis-twin/measure/src/meter.rs"]
 mod meter;
@@ -11,6 +11,7 @@ use mesh_coordination::{
     PublishedOutcome,
 };
 use mesh_http::BodyBudget;
+use mesh_test_support::measurement::CpuMeasurementSummary;
 use mesh_test_support::qualification::{
     Counts, FixtureState, RunMetadata, Scenario, ScenarioContext, ScenarioDescriptor,
     ScenarioRecord, Verdict, run_scenario,
@@ -33,11 +34,12 @@ use tokio::runtime::{Builder, Runtime};
 
 const WARMUP: usize = 256;
 const COUNT: usize = 16_384;
-const REPEATS: usize = 3;
+const REPEATS: usize = meter::REPEATS;
 const BYTE: u8 = 0x57;
 const CACHE_KEY: &[u8] = b"measure\0warm";
 const RETAINED_AGE: Duration = Duration::from_secs(3600);
 const CONTROL_BYTES: usize = 64;
+const CPU_CONTROL_ITERATIONS: u64 = 4_000_000;
 const SCENARIO_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn poll<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
@@ -116,7 +118,7 @@ enum Prepared {
     },
 }
 
-struct AllocationScenario {
+struct SharedScenario {
     probe: Probe,
     negative_control: bool,
     prepared: Option<Prepared>,
@@ -127,7 +129,7 @@ struct AllocationScenario {
     teardown_completed: bool,
 }
 
-impl AllocationScenario {
+impl SharedScenario {
     fn new(probe: Probe, negative_control: bool) -> Self {
         Self {
             probe,
@@ -144,6 +146,15 @@ impl AllocationScenario {
     fn run_sync(&mut self, context: &ScenarioContext) -> Result<(), String> {
         for _ in 0..WARMUP {
             self.operation_once()?;
+        }
+        if meter::CPU && !cfg!(target_os = "macos") {
+            for _ in 0..REPEATS {
+                for _ in 0..COUNT {
+                    self.operation_once()?;
+                    self.completed += 1;
+                }
+            }
+            return Ok(());
         }
         for repeat in 0..REPEATS {
             if context.remaining().is_zero() {
@@ -197,7 +208,11 @@ impl AllocationScenario {
 
     fn inject_control(&self, repeat: usize) {
         if self.negative_control && self.probe.has_negative_control() && repeat == 0 {
-            drop(black_box(vec![BYTE; CONTROL_BYTES]));
+            if meter::CPU {
+                cpu_work_control();
+            } else {
+                drop(black_box(vec![BYTE; CONTROL_BYTES]));
+            }
         }
     }
 
@@ -215,6 +230,7 @@ impl AllocationScenario {
 
         let negative_control = self.negative_control;
         let probe = self.probe;
+        let counter_supported = !meter::CPU || cfg!(target_os = "macos");
         let (samples, completed) = runtime.block_on(async {
             for _ in 0..WARMUP {
                 read_publication(backend, key, *generation, *size).await?;
@@ -225,15 +241,21 @@ impl AllocationScenario {
                 if context.remaining().is_zero() {
                     return Err("scenario deadline elapsed before a measured repeat".to_owned());
                 }
-                let start = meter::Start::now();
+                let start = counter_supported.then(meter::Start::now);
                 for _ in 0..COUNT {
                     read_publication(backend, key, *generation, *size).await?;
                     completed += 1;
                 }
                 if negative_control && probe.has_negative_control() && repeat == 0 {
-                    drop(black_box(vec![BYTE; CONTROL_BYTES]));
+                    if meter::CPU {
+                        cpu_work_control();
+                    } else {
+                        drop(black_box(vec![BYTE; CONTROL_BYTES]));
+                    }
                 }
-                samples.push(start.finish());
+                if let Some(start) = start {
+                    samples.push(start.finish());
+                }
             }
             Ok::<_, String>((samples, completed))
         })?;
@@ -252,6 +274,70 @@ impl AllocationScenario {
     }
 
     fn metrics_evidence(&self) -> BTreeMap<String, String> {
+        if meter::CPU {
+            let counter = "macOS proc_pid_rusage RUSAGE_INFO_V4 ri_instructions";
+            let summary = if cfg!(target_os = "macos") {
+                CpuMeasurementSummary::from_repeat_totals(
+                    counter,
+                    "retired_instructions",
+                    self.completed,
+                    COUNT as u64,
+                    self.samples
+                        .iter()
+                        .map(meter::Sample::instructions)
+                        .collect(),
+                )
+            } else {
+                CpuMeasurementSummary::unsupported(
+                    counter,
+                    "retired_instructions",
+                    self.completed,
+                    COUNT as u64,
+                    "the macOS process instruction counter is unavailable on this target",
+                )
+            };
+            let mut evidence = summary.evidence();
+            evidence.extend(BTreeMap::from([
+                (
+                    "cpu_boundary".to_owned(),
+                    "one process; measured API operation and response verification included; setup, warmup, teardown, and report formatting excluded".to_owned(),
+                ),
+                (
+                    "cpu_client_included".to_owned(),
+                    "yes; client-side benchmark and operation code run in the measured process".to_owned(),
+                ),
+                (
+                    "cpu_fixture_included".to_owned(),
+                    "yes; the synthetic API implementation runs in the measured process".to_owned(),
+                ),
+                (
+                    "cpu_server_included".to_owned(),
+                    "no; no separate server process is started".to_owned(),
+                ),
+                ("warmup_operations".to_owned(), WARMUP.to_string()),
+                ("repeat_count".to_owned(), REPEATS.to_string()),
+                ("payload_bytes".to_owned(), self.probe.size().to_string()),
+                (
+                    "variant".to_owned(),
+                    env::var("AGENT_UPLINK_VARIANT")
+                        .unwrap_or_else(|_| "unmatched".to_owned()),
+                ),
+                (
+                    "match_id".to_owned(),
+                    env::var("AGENT_UPLINK_MATCH_ID")
+                        .unwrap_or_else(|_| "unmatched".to_owned()),
+                ),
+                (
+                    "negative_control".to_owned(),
+                    if self.negative_control && self.probe.has_negative_control() {
+                        format!("{CPU_CONTROL_ITERATIONS}-iteration integer loop injected in repeat 1")
+                    } else {
+                        "none".to_owned()
+                    },
+                ),
+            ]));
+            return evidence;
+        }
         let per_op = |value: i128| format!("{:.6}", value as f64 / COUNT as f64);
         let allocations = self.sample_median(|sample| i128::from(sample.allocations()));
         let reallocations = self.sample_median(|sample| i128::from(sample.reallocations()));
@@ -320,6 +406,33 @@ impl AllocationScenario {
     }
 }
 
+#[inline(never)]
+fn cpu_work_control() {
+    let mut value = black_box(0x9e37_79b9_u64);
+    for step in 0..CPU_CONTROL_ITERATIONS {
+        value = value
+            .wrapping_mul(1_664_525)
+            .wrapping_add(step ^ 1_013_904_223);
+    }
+    black_box(value);
+}
+
+fn cpu_control_detected(samples: &[meter::Sample]) -> bool {
+    let Some(control) = samples.first().map(meter::Sample::instructions) else {
+        return false;
+    };
+    let mut normal = samples
+        .iter()
+        .skip(1)
+        .map(meter::Sample::instructions)
+        .collect::<Vec<_>>();
+    if normal.is_empty() {
+        return false;
+    }
+    normal.sort_unstable();
+    control as f64 > normal[normal.len() / 2] as f64 * 1.1
+}
+
 async fn read_publication(
     backend: &InMemoryBackend,
     key: &LeaseKey,
@@ -339,7 +452,7 @@ async fn read_publication(
     Ok(())
 }
 
-impl Scenario for AllocationScenario {
+impl Scenario for SharedScenario {
     fn descriptor(&self) -> ScenarioDescriptor {
         ScenarioDescriptor::new(self.probe.name(), SCENARIO_TIMEOUT, "operation")
             .requires("synthetic_in_memory_mesh_apis")
@@ -437,33 +550,51 @@ impl Scenario for AllocationScenario {
                 load.offered, load.completed
             ));
         }
-        if self.samples.len() != REPEATS {
-            return Err(format!("expected {REPEATS} measured repeats"));
-        }
-        if self
-            .samples
-            .iter()
-            .any(|sample| sample.net_live_bytes() != 0)
-        {
-            return Err("net live requested bytes changed after a complete repeat".to_owned());
-        }
-        if self
-            .samples
-            .iter()
-            .any(|sample| sample.reallocations() != 0)
-        {
-            return Err("unexpected reallocations in the measured operation".to_owned());
-        }
-        let allocation_limit = self.probe.allocation_limit() * COUNT as u64;
-        if self
-            .samples
-            .iter()
-            .any(|sample| sample.allocations() > allocation_limit)
-        {
-            return Err(format!(
-                "allocation limit {} per operation exceeded in at least one repeat",
-                self.probe.allocation_limit()
-            ));
+        if meter::CPU {
+            if cfg!(target_os = "macos") {
+                if self.samples.len() != REPEATS
+                    || self.samples.iter().any(|sample| sample.instructions() == 0)
+                {
+                    return Err(format!("expected {REPEATS} nonzero CPU counter samples"));
+                }
+                if self.negative_control && self.probe.has_negative_control() {
+                    if cpu_control_detected(&self.samples) {
+                        return Err("CPU work control detected: the injected work increased retired instructions".to_owned());
+                    }
+                    return Err("CPU work control was not detected".to_owned());
+                }
+            } else if !self.samples.is_empty() {
+                return Err("unsupported CPU counter unexpectedly produced samples".to_owned());
+            }
+        } else {
+            if self.samples.len() != REPEATS {
+                return Err(format!("expected {REPEATS} measured repeats"));
+            }
+            if self
+                .samples
+                .iter()
+                .any(|sample| sample.net_live_bytes() != 0)
+            {
+                return Err("net live requested bytes changed after a complete repeat".to_owned());
+            }
+            if self
+                .samples
+                .iter()
+                .any(|sample| sample.reallocations() != 0)
+            {
+                return Err("unexpected reallocations in the measured operation".to_owned());
+            }
+            let allocation_limit = self.probe.allocation_limit() * COUNT as u64;
+            if self
+                .samples
+                .iter()
+                .any(|sample| sample.allocations() > allocation_limit)
+            {
+                return Err(format!(
+                    "allocation limit {} per operation exceeded in at least one repeat",
+                    self.probe.allocation_limit()
+                ));
+            }
         }
         if !self.operation_state_restored {
             return Err("the operation left its body budget charged".to_owned());
@@ -528,14 +659,23 @@ fn metadata() -> Result<RunMetadata, String> {
         .map_err(|_| "set AGENT_UPLINK_VARIANT to baseline or candidate".to_owned())?;
     let match_id = env::var("AGENT_UPLINK_MATCH_ID")
         .map_err(|_| "set AGENT_UPLINK_MATCH_ID to the shared comparison name".to_owned())?;
+    let host = if meter::CPU {
+        env::var("AGENT_UPLINK_HOST").map_err(|_| {
+            "set AGENT_UPLINK_HOST to a stable label for the measured host".to_owned()
+        })?
+    } else {
+        env::var("AGENT_UPLINK_HOST")
+            .unwrap_or_else(|_| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH))
+    };
     Ok(RunMetadata {
         seed: 741,
         revision,
         toolchain,
-        features: vec!["peak-allocation".to_owned()],
+        features: vec![if meter::CPU { "cpu" } else { "peak-allocation" }.to_owned()],
         environment: BTreeMap::from([
             ("os".to_owned(), std::env::consts::OS.to_owned()),
             ("arch".to_owned(), std::env::consts::ARCH.to_owned()),
+            ("host".to_owned(), host),
             (
                 "available_parallelism".to_owned(),
                 std::thread::available_parallelism()
@@ -562,10 +702,10 @@ fn metadata() -> Result<RunMetadata, String> {
 }
 
 fn run() -> Result<ExitCode, String> {
-    if meter::CPU {
-        return Err("the shared allocation report requires the allocator mode; --features cpu is unsupported".to_owned());
+    if meter::CPU && meter::PEAK {
+        return Err("choose either --features cpu or --features peak-allocation".to_owned());
     }
-    if !meter::PEAK {
+    if !meter::CPU && !meter::PEAK {
         return Err("the shared allocation report requires --features peak-allocation".to_owned());
     }
     let args = env::args().skip(1).collect::<Vec<_>>();
@@ -574,6 +714,11 @@ fn run() -> Result<ExitCode, String> {
         [flag] if flag == "--negative-control" => true,
         _ => return Err("usage: mesh-shared-budgets [--negative-control]".to_owned()),
     };
+    if meter::CPU && !cfg!(target_os = "macos") && negative_control {
+        return Err(
+            "the CPU negative control requires the macOS retired-instruction counter".to_owned(),
+        );
+    }
     let metadata = metadata()?;
     let fixture_states = [FixtureState::available("synthetic_in_memory_mesh_apis")];
     let stamp = SystemTime::now()
@@ -590,9 +735,9 @@ fn run() -> Result<ExitCode, String> {
     ];
     let mut records = Vec::with_capacity(probes.len());
     for (index, probe) in probes.into_iter().enumerate() {
-        let mut scenario = AllocationScenario::new(probe, negative_control);
+        let mut scenario = SharedScenario::new(probe, negative_control);
         let scratch = scratch_root.join(format!(
-            "agentuplink-mesh-alloc-{}-{stamp}-{index}",
+            "agentuplink-mesh-measure-{}-{stamp}-{index}",
             std::process::id()
         ));
         records.push(run_scenario(
@@ -606,10 +751,13 @@ fn run() -> Result<ExitCode, String> {
         && records.iter().any(|record| {
             record.scenario == "warm_cache_hit_64"
                 && record.verdict == Verdict::Failed
-                && record
-                    .failure
-                    .as_deref()
-                    .is_some_and(|failure| failure.contains("allocation limit 0"))
+                && record.failure.as_deref().is_some_and(|failure| {
+                    if meter::CPU {
+                        failure.contains("CPU work control detected")
+                    } else {
+                        failure.contains("allocation limit 0")
+                    }
+                })
         })
         && records
             .iter()

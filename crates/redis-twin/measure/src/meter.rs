@@ -91,7 +91,7 @@ mod heap {
     }
 }
 
-#[cfg(feature = "cpu")]
+#[cfg(all(feature = "cpu", target_os = "macos"))]
 fn instructions() -> u64 {
     unsafe extern "C" {
         fn measured_counts(dst: *mut u64) -> i32;
@@ -105,6 +105,11 @@ fn instructions() -> u64 {
     );
     assert!(values[0] > 0, "no retired instruction counter on this host");
     values[0]
+}
+
+#[cfg(all(feature = "cpu", not(target_os = "macos")))]
+fn instructions() -> u64 {
+    0
 }
 
 #[derive(Clone, Copy)]
@@ -173,6 +178,10 @@ pub struct Sample {
 }
 
 impl Sample {
+    pub fn instructions(&self) -> u64 {
+        self.values[4]
+    }
+
     pub fn allocations(&self) -> u64 {
         self.values[0]
     }

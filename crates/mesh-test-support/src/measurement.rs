@@ -237,6 +237,230 @@ impl LatencySummary {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CpuMeasurementStatus {
+    Unsupported,
+    NoSamples,
+    Insufficient,
+    Measured,
+}
+
+impl CpuMeasurementStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::NoSamples => "no_samples",
+            Self::Insufficient => "insufficient",
+            Self::Measured => "measured",
+        }
+    }
+}
+
+/// Counter evidence for one repeatable CPU-cost workload.
+///
+/// Counter totals are kept separate from wall-clock latency. The denominator
+/// is the number of successfully verified logical operations in each repeat.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CpuMeasurementSummary {
+    pub status: CpuMeasurementStatus,
+    pub counter: String,
+    pub unit: String,
+    pub verified_operations: u64,
+    pub operations_per_repeat: u64,
+    pub totals_by_repeat: Vec<u64>,
+    pub per_operation_by_repeat: Vec<f64>,
+    pub minimum_per_operation: Option<f64>,
+    pub median_per_operation: Option<f64>,
+    pub maximum_per_operation: Option<f64>,
+    pub reason: Option<String>,
+}
+
+impl CpuMeasurementSummary {
+    pub fn unsupported(
+        counter: impl Into<String>,
+        unit: impl Into<String>,
+        verified_operations: u64,
+        operations_per_repeat: u64,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            status: CpuMeasurementStatus::Unsupported,
+            counter: counter.into(),
+            unit: unit.into(),
+            verified_operations,
+            operations_per_repeat,
+            totals_by_repeat: Vec::new(),
+            per_operation_by_repeat: Vec::new(),
+            minimum_per_operation: None,
+            median_per_operation: None,
+            maximum_per_operation: None,
+            reason: Some(reason.into()),
+        }
+    }
+
+    pub fn from_repeat_totals(
+        counter: impl Into<String>,
+        unit: impl Into<String>,
+        verified_operations: u64,
+        operations_per_repeat: u64,
+        totals_by_repeat: Vec<u64>,
+    ) -> Self {
+        let counter = counter.into();
+        let unit = unit.into();
+        if totals_by_repeat.is_empty() {
+            return Self {
+                status: CpuMeasurementStatus::NoSamples,
+                counter,
+                unit,
+                verified_operations,
+                operations_per_repeat,
+                totals_by_repeat,
+                per_operation_by_repeat: Vec::new(),
+                minimum_per_operation: None,
+                median_per_operation: None,
+                maximum_per_operation: None,
+                reason: Some("no CPU counter observations were collected".to_owned()),
+            };
+        }
+        let expected_operations = operations_per_repeat.checked_mul(totals_by_repeat.len() as u64);
+        let invalid_count =
+            operations_per_repeat == 0 || expected_operations != Some(verified_operations);
+        if invalid_count {
+            return Self {
+                status: CpuMeasurementStatus::Insufficient,
+                counter,
+                unit,
+                verified_operations,
+                operations_per_repeat,
+                totals_by_repeat,
+                per_operation_by_repeat: Vec::new(),
+                minimum_per_operation: None,
+                median_per_operation: None,
+                maximum_per_operation: None,
+                reason: Some("counter repeats do not match verified operation count".to_owned()),
+            };
+        }
+        if totals_by_repeat.iter().all(|total| *total == 0) {
+            return Self {
+                status: CpuMeasurementStatus::NoSamples,
+                counter,
+                unit,
+                verified_operations,
+                operations_per_repeat,
+                totals_by_repeat,
+                per_operation_by_repeat: Vec::new(),
+                minimum_per_operation: None,
+                median_per_operation: None,
+                maximum_per_operation: None,
+                reason: Some("the CPU counter produced no nonzero samples".to_owned()),
+            };
+        }
+        if totals_by_repeat.contains(&0) {
+            return Self {
+                status: CpuMeasurementStatus::Insufficient,
+                counter,
+                unit,
+                verified_operations,
+                operations_per_repeat,
+                totals_by_repeat,
+                per_operation_by_repeat: Vec::new(),
+                minimum_per_operation: None,
+                median_per_operation: None,
+                maximum_per_operation: None,
+                reason: Some("one or more CPU counter repeats had no sample".to_owned()),
+            };
+        }
+        let per_operation_by_repeat = totals_by_repeat
+            .iter()
+            .map(|total| *total as f64 / operations_per_repeat as f64)
+            .collect::<Vec<_>>();
+        let range = RangeSummary::from_values(per_operation_by_repeat.clone());
+        let Some(range) = range else {
+            return Self {
+                status: CpuMeasurementStatus::NoSamples,
+                counter,
+                unit,
+                verified_operations,
+                operations_per_repeat,
+                totals_by_repeat,
+                per_operation_by_repeat: Vec::new(),
+                minimum_per_operation: None,
+                median_per_operation: None,
+                maximum_per_operation: None,
+                reason: Some("the CPU counter produced no samples".to_owned()),
+            };
+        };
+        Self {
+            status: CpuMeasurementStatus::Measured,
+            counter,
+            unit,
+            verified_operations,
+            operations_per_repeat,
+            totals_by_repeat,
+            per_operation_by_repeat,
+            minimum_per_operation: Some(range.minimum),
+            median_per_operation: Some(range.median),
+            maximum_per_operation: Some(range.maximum),
+            reason: None,
+        }
+    }
+
+    /// String-valued fields for the schema-version-1 qualification `evidence`
+    /// map. The established #346 report envelope remains unchanged.
+    pub fn evidence(&self) -> BTreeMap<String, String> {
+        let optional = |value: Option<f64>| value.map_or_else(|| "none".to_owned(), number);
+        let mut evidence = BTreeMap::from([
+            ("cpu_status".to_owned(), self.status.as_str().to_owned()),
+            ("cpu_counter".to_owned(), self.counter.clone()),
+            ("cpu_unit".to_owned(), self.unit.clone()),
+            (
+                "cpu_verified_operations".to_owned(),
+                self.verified_operations.to_string(),
+            ),
+            (
+                "cpu_operations_per_repeat".to_owned(),
+                self.operations_per_repeat.to_string(),
+            ),
+            (
+                "cpu_sample_count".to_owned(),
+                self.totals_by_repeat.len().to_string(),
+            ),
+            (
+                "cpu_total_by_repeat".to_owned(),
+                self.totals_by_repeat
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            (
+                "cpu_cost_per_verified_operation_by_repeat".to_owned(),
+                self.per_operation_by_repeat
+                    .iter()
+                    .map(|value| format!("{value:.6}"))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            (
+                "cpu_cost_min_per_verified_operation".to_owned(),
+                optional(self.minimum_per_operation),
+            ),
+            (
+                "cpu_cost_median_per_verified_operation".to_owned(),
+                optional(self.median_per_operation),
+            ),
+            (
+                "cpu_cost_max_per_verified_operation".to_owned(),
+                optional(self.maximum_per_operation),
+            ),
+        ]);
+        if let Some(reason) = &self.reason {
+            evidence.insert("cpu_reason".to_owned(), reason.clone());
+        }
+        evidence
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeasurementSummary {
     pub elapsed_ns: u64,
@@ -1177,6 +1401,78 @@ fn json_string(value: &str) -> String {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn cpu_cost_reports_counter_units_and_repeat_variation_per_verified_operation() {
+        let summary = CpuMeasurementSummary::from_repeat_totals(
+            "test counter",
+            "retired_instructions",
+            30,
+            10,
+            vec![120, 100, 110],
+        );
+
+        assert_eq!(summary.status, CpuMeasurementStatus::Measured);
+        assert_eq!(summary.per_operation_by_repeat, vec![12.0, 10.0, 11.0]);
+        assert_eq!(summary.minimum_per_operation, Some(10.0));
+        assert_eq!(summary.median_per_operation, Some(11.0));
+        assert_eq!(summary.maximum_per_operation, Some(12.0));
+        let evidence = summary.evidence();
+        assert_eq!(evidence["cpu_unit"], "retired_instructions");
+        assert_eq!(evidence["cpu_verified_operations"], "30");
+        assert_eq!(evidence["cpu_total_by_repeat"], "120,100,110");
+        assert_eq!(
+            evidence["cpu_cost_per_verified_operation_by_repeat"],
+            "12.000000,10.000000,11.000000"
+        );
+    }
+
+    #[test]
+    fn cpu_cost_distinguishes_unsupported_and_missing_samples() {
+        let unsupported = CpuMeasurementSummary::unsupported(
+            "host process counter",
+            "retired_instructions",
+            20,
+            10,
+            "counter is unavailable on this target",
+        );
+        assert_eq!(unsupported.status, CpuMeasurementStatus::Unsupported);
+        assert!(unsupported.per_operation_by_repeat.is_empty());
+        assert_eq!(
+            unsupported.evidence()["cpu_cost_median_per_verified_operation"],
+            "none"
+        );
+
+        let no_samples = CpuMeasurementSummary::from_repeat_totals(
+            "host process counter",
+            "retired_instructions",
+            0,
+            0,
+            Vec::new(),
+        );
+        assert_eq!(no_samples.status, CpuMeasurementStatus::NoSamples);
+        assert_eq!(no_samples.evidence()["cpu_sample_count"], "0");
+        assert_eq!(no_samples.evidence()["cpu_total_by_repeat"], "");
+    }
+
+    #[test]
+    fn cpu_cost_rejects_a_denominator_that_does_not_match_verified_operations() {
+        let summary = CpuMeasurementSummary::from_repeat_totals(
+            "test counter",
+            "retired_instructions",
+            11,
+            10,
+            vec![120],
+        );
+
+        assert_eq!(summary.status, CpuMeasurementStatus::Insufficient);
+        assert!(summary.reason.is_some());
+        assert_eq!(summary.evidence()["cpu_sample_count"], "1");
+        assert_eq!(
+            summary.evidence()["cpu_cost_median_per_verified_operation"],
+            "none"
+        );
+    }
 
     fn plan(variant: &str) -> MeasurementPlan {
         MeasurementPlan {

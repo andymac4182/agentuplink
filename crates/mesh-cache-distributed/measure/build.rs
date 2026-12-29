@@ -4,11 +4,12 @@ fn main() {
     if env::var_os("CARGO_FEATURE_CPU").is_none() {
         return;
     }
-    assert_eq!(
-        env::var("CARGO_CFG_TARGET_OS").as_deref(),
-        Ok("macos"),
-        "the optional instruction counter requires macOS"
-    );
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        println!(
+            "cargo:warning=the shared CPU report will record the retired-instruction counter as unsupported on this target"
+        );
+        return;
+    }
     let source = "../../redis-twin/measure/counts.c";
     println!("cargo:rerun-if-changed={source}");
     println!("cargo:rerun-if-env-changed=CC");
