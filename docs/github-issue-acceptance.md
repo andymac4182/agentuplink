@@ -155,6 +155,16 @@ The repository task tracker records local follow-ups and proof coverage.
   the tested revision `3671eba5`. The standalone memory tests now run in
   shared qualification CI. The first hosted result is pending.
 
+- [#349](https://github.com/andymac4182/agentuplink/issues/349) and
+  [#350](https://github.com/andymac4182/agentuplink/issues/350) have a shared
+  measurement collector for matched load and raw latency samples. At
+  `67dfecac`, Rust 1.95 all-target Clippy passed. Three matched runs per
+  variant each verified 64 operations with 66 attempts, two retries and
+  4,096 useful bytes in the in-memory fixture. The report keeps wire
+  bytes unavailable and records sample adequacy and repeat ranges.
+  Real peer, cache and coordination workloads and saturation curves
+  remain separate acceptance work.
+
 - [#380](https://github.com/andymac4182/agentuplink/issues/380) has a
   deterministic generator and verifier. Five synthetic clean-checkout
   controls passed, including changed patch trees, missing crates, dirty
