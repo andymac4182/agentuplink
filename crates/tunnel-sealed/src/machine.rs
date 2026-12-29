@@ -90,6 +90,8 @@ pub struct Machine {
     fingerprint: Fingerprint,
     origin: LoopbackOrigin,
     #[cfg(test)]
+    pub(crate) before_welcome: Option<Arc<tokio::sync::Barrier>>,
+    #[cfg(test)]
     pub(crate) before_settings: Option<Arc<tokio::sync::Notify>>,
     pub(crate) room: Room,
     direct: watch::Sender<Vec<String>>,
@@ -147,6 +149,8 @@ impl Machine {
             fingerprint: Fingerprint::of(&key.subject_public_key_info()),
             store,
             origin,
+            #[cfg(test)]
+            before_welcome: None,
             #[cfg(test)]
             before_settings: None,
             room: Room::default(),
@@ -490,6 +494,10 @@ impl Machine {
             },
             Err(why) => Answer::Refused { why },
         };
+        #[cfg(test)]
+        if let Some(ready) = &self.before_welcome {
+            ready.wait().await;
+        }
         timeout(step, write_frame(&mut tls, &answer))
             .await
             .map_err(in_time)?

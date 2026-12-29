@@ -1477,7 +1477,7 @@ async fn a_request_given_up_while_it_waits_never_runs() -> TestResult {
     let pki = Pki::new();
     let ways = [false, true].map(|sent| PeerCarrier::ALL.map(|carrier| (carrier, sent)));
     for (carrier, sent) in ways.into_iter().flatten() {
-        let (server, client, _sibling) = with_no_place_left(&pki, carrier).await?;
+        let (server, client, mut sibling) = with_no_place_left(&pki, carrier).await?;
         let destination = PeerDestination::new(server.address(carrier), SERVER_NAME);
         let accepted = |server: &Server| server.stats.snapshot().connections[0].accepted_streams;
         for _ in 0..20 {
@@ -1499,8 +1499,11 @@ async fn a_request_given_up_while_it_waits_never_runs() -> TestResult {
             }
             recv.cancel();
         }
-        // Their resets arrive well before the place is free.
-        sleep(Duration::from_millis(5)).await;
+        // Drive the same connection after dropping both halves of the last
+        // request. In particular, the TCP carriers must process the preceding
+        // resets before they can echo these bytes. Keep the place occupied
+        // until then, without waiting out the server's admission grace.
+        echoes(&mut sibling, b"still here").await?;
         server.release.send_replace(true);
         timeout(PATIENCE, async {
             while exchange(&client, destination.address, "/echo", b"x")
@@ -1511,7 +1514,22 @@ async fn a_request_given_up_while_it_waits_never_runs() -> TestResult {
             }
         })
         .await?;
-        sleep(Duration::from_millis(100)).await;
+        // Every accepted request except the live sibling must have a
+        // terminal outcome before we check that no /count handler ran.
+        timeout(PATIENCE, async {
+            loop {
+                let snapshot = server.stats.snapshot();
+                let connection = &snapshot.connections[0];
+                let ended = connection.completed_streams
+                    + connection.cancelled_streams
+                    + connection.error_streams;
+                if ended + 1 == connection.accepted_streams {
+                    break;
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
         let counted = server.counted.load(Ordering::SeqCst);
         assert_eq!(counted, 0, "{carrier}, all sent: {sent}");
         server.stop().await?;
@@ -1591,16 +1609,23 @@ async fn calls_that_follow_each_other_on_a_full_connection_all_succeed() -> Test
         let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
         let address = server.address(carrier);
         let mut callers = tokio::task::JoinSet::new();
-        for _ in 0..16 {
+        for caller in 0..16 {
             let client = client.clone();
             callers.spawn(async move {
-                for _ in 0..100 {
-                    exchange(&client, address, "/echo", b"x").await?;
+                // Bound each caller's wait for progress. Timing the first join
+                // instead requires 100 round trips under contention in one window.
+                for call in 1..=100 {
+                    let answer = timeout(PATIENCE, exchange(&client, address, "/echo", b"x"))
+                        .await
+                        .map_err(|_| {
+                            format!("{carrier} caller {caller} stalled on call {call}")
+                        })??;
+                    assert_eq!(answer, b"x", "{carrier} caller {caller} call {call}");
                 }
-                Ok::<_, PeerTransportError>(())
+                TestResult::Ok(())
             });
         }
-        while let Some(done) = timeout(PATIENCE, callers.join_next()).await? {
+        while let Some(done) = callers.join_next().await {
             assert!(matches!(done, Ok(Ok(()))), "{carrier}: {done:?}");
         }
     }

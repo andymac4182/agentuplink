@@ -185,6 +185,22 @@ impl Home {
         (key, http, served)
     }
 
+    /// Start the idle wakeup deadline only after invite redemption and ticket
+    /// generation have finished on the blocking pool. No HTTP request helps
+    /// the client notice the answer.
+    async fn awaiting_welcome(&mut self) -> Connection {
+        let ready = Arc::new(tokio::sync::Barrier::new(2));
+        Arc::get_mut(&mut self.machine).unwrap().before_welcome = Some(ready.clone());
+        let (_key, http, mut served) = self.entered().await;
+        tokio::select! {
+            ended = &mut served => panic!("machine ended before answering: {ended:?}"),
+            result = tokio::time::timeout(Duration::from_secs(15), ready.wait()) => {
+                result.expect("machine did not prepare its answer");
+            }
+        }
+        http
+    }
+
     fn requests(&self) -> usize {
         self.seen.requests.load(Ordering::SeqCst)
     }
@@ -442,12 +458,14 @@ async fn assert_carrier_dropped(mut peer: DuplexStream) {
 
 #[tokio::test]
 async fn an_idle_app_hears_the_welcome_and_websocket_settings() {
-    let home = Home::new().await;
-    let (_key, http, _served) = home.entered().await;
+    let mut home = Home::new().await;
+    let http = home.awaiting_welcome().await;
     let wait = Duration::from_secs(3);
-    let welcome = tokio::time::timeout(wait, http.welcomed()).await;
+    tokio::time::timeout(wait, http.welcomed())
+        .await
+        .expect("the welcome did not wake the app")
+        .unwrap();
     assert!(http.is_let_in(), "no welcome was read");
-    welcome.expect("the welcome did not wake the app").unwrap();
     tokio::time::timeout(wait, http.takes_websockets())
         .await
         .expect("the settings did not wake the app")
@@ -460,7 +478,7 @@ async fn the_welcome_and_delayed_settings_wake_their_own_idle_waiters() {
     let mut home = Home::new().await;
     let resume = Arc::new(tokio::sync::Notify::new());
     Arc::get_mut(&mut home.machine).unwrap().before_settings = Some(resume.clone());
-    let (_key, http, _served) = home.entered().await;
+    let http = home.awaiting_welcome().await;
     let wait = Duration::from_secs(3);
     let mut settings = std::pin::pin!(async {
         tokio::try_join!(http.takes_websockets(), http.takes_websockets())
