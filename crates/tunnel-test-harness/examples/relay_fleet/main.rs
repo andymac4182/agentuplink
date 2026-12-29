@@ -124,14 +124,27 @@ impl Arguments {
         Ok(serde_json::from_slice(&text)?)
     }
 
-    /// The exits of a kind, from the `from`th up to `most` of them.
-    pub fn exits(&self, kind: Kind, from: usize, most: usize) -> Result<Vec<Exit>, Failure> {
-        let text = std::fs::read_to_string(self.directory.join(exits_file(kind)))?;
-        text.lines()
-            .skip(from)
+    /// Stream one worker's slice. Each row includes a certificate chain
+    /// and key, so reading the entire manifest in every worker can cost
+    /// several times as much memory as the connected fleet.
+    fn exits(
+        &self,
+        kind: Kind,
+        from: usize,
+        most: usize,
+    ) -> Result<impl Iterator<Item = Result<Exit, Failure>> + use<>, Failure> {
+        use std::io::{BufRead, BufReader};
+        let file = std::fs::File::open(self.directory.join(exits_file(kind)))?;
+        let mut input = BufReader::new(file);
+        for _ in 0..from {
+            if input.skip_until(b'\n')? == 0 {
+                return Err("exit manifest shorter than requested start".into());
+            }
+        }
+        Ok(input
+            .lines()
             .take(most)
-            .map(|line| Ok(serde_json::from_str(line)?))
-            .collect()
+            .map(|line| Ok(serde_json::from_str(&line?)?)))
     }
 }
 
@@ -145,6 +158,15 @@ async fn main() -> Result<(), Failure> {
     let mut words = std::env::args().skip(1);
     let command = words.next().unwrap_or_default();
     let arguments = Arguments::parse(words)?;
+    if command == "exits" && arguments.get("loopback-ports", false)? {
+        if arguments.get("kind", Kind::WebSocket)? != Kind::WebSocket {
+            return Err("--loopback-ports needs WebSocket exits".into());
+        }
+        tunnel_exit_node::fleet_loopback::configure(
+            arguments.fleet()?.device_port,
+            arguments.get("from", 0_usize)?,
+        )?;
+    }
     match command.as_str() {
         "prepare" => prepare::run(&arguments).await,
         "exits" => exits::run(&arguments).await,

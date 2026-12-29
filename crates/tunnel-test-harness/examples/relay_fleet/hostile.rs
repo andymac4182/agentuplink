@@ -292,7 +292,7 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
             service,
             certificate,
             key,
-        } = exit
+        } = exit?
         else {
             return Err("a hostile exit needs a certificate".into());
         };

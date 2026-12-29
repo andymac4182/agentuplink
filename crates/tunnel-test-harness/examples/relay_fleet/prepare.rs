@@ -3,6 +3,7 @@
 //! Run `--step files` before Redis starts, then `--step catalog`. A device-only
 //! fixture without a public listener uses `--step private-catalog` instead.
 
+use std::io::{BufWriter, Write};
 use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -22,7 +23,11 @@ use tunnel_test_harness::{
 };
 use uuid::Uuid;
 
-use crate::{Arguments, DOMAIN, Exit, Failure, Fleet, Kind, TENANT, exits_file};
+use crate::{
+    Arguments, DOMAIN, Exit, Failure, Fleet, Kind, TENANT,
+    call::{Target, targets_file},
+    exits_file,
+};
 
 const ISSUER: &str = "https://issuer.fleet.test/";
 const AUDIENCE: &str = "agent-tunnel";
@@ -217,13 +222,42 @@ fn at(time: time::OffsetDateTime) -> Result<DateTime<Utc>, Failure> {
     DateTime::from_timestamp(time.unix_timestamp(), 0).ok_or_else(|| "a time".into())
 }
 
-fn lines(directory: &Path, kind: Kind, exits: &[Exit]) -> Result<(), Failure> {
-    let mut text = String::new();
-    for exit in exits {
-        text += &serde_json::to_string(exit)?;
-        text.push('\n');
+/// Keep each worker's full credentials out of the caller's hot path.
+/// Both manifests have the same order, including prefix and partial runs.
+struct Manifest {
+    credentials: BufWriter<std::fs::File>,
+    targets: BufWriter<std::fs::File>,
+}
+
+impl Manifest {
+    fn create(directory: &Path, kind: Kind) -> Result<Self, Failure> {
+        let open = |name| std::fs::File::create(directory.join(name)).map(BufWriter::new);
+        Ok(Self {
+            credentials: open(exits_file(kind))?,
+            targets: open(targets_file(kind))?,
+        })
     }
-    Ok(std::fs::write(directory.join(exits_file(kind)), text)?)
+
+    fn push(&mut self, exit: &Exit) -> Result<(), Failure> {
+        serde_json::to_writer(&mut self.credentials, exit)?;
+        self.credentials.write_all(b"\n")?;
+        serde_json::to_writer(&mut self.targets, &Target::from(exit))?;
+        self.targets.write_all(b"\n")?;
+        Ok(())
+    }
+
+    fn flush(mut self) -> std::io::Result<()> {
+        self.credentials.flush()?;
+        self.targets.flush()
+    }
+}
+
+fn lines(directory: &Path, kind: Kind, exits: &[Exit]) -> Result<(), Failure> {
+    let mut output = Manifest::create(directory, kind)?;
+    for exit in exits {
+        output.push(exit)?;
+    }
+    Ok(output.flush()?)
 }
 
 async fn catalog(arguments: &Arguments, scope: Scope) -> Result<(), Failure> {
@@ -295,9 +329,17 @@ async fn catalog(arguments: &Arguments, scope: Scope) -> Result<(), Failure> {
 
     for kind in [Kind::WebSocket, Kind::MasqueH2, Kind::Masque] {
         let count = arguments.get(kind.name(), 0)?;
-        let exits = own(&catalog, &pki, (tenant_id, caller.user_id), count).await?;
-        lines(&directory, kind, &exits)?;
-        eprintln!("prepared {} {}", exits.len(), kind.name());
+        let mut output = Manifest::create(&directory, kind)?;
+        own(
+            &catalog,
+            &pki,
+            (tenant_id, caller.user_id),
+            count,
+            &mut output,
+        )
+        .await?;
+        output.flush()?;
+        eprintln!("prepared {count} {}", kind.name());
     }
 
     if matches!(scope, Scope::Devices) {
@@ -348,8 +390,8 @@ async fn own(
     pki: &Arc<FixturePki>,
     (tenant_id, caller): (Uuid, Uuid),
     count: usize,
-) -> Result<Vec<Exit>, Failure> {
-    let mut exits = Vec::with_capacity(count);
+    output: &mut Manifest,
+) -> Result<(), Failure> {
     let mut left = count;
     while left > 0 {
         let page = left.min(DEVICES_PER_OWNER);
@@ -422,12 +464,12 @@ async fn own(
                     active: true,
                 },
             ));
-            exits.push(Exit::Own {
+            output.push(&Exit::Own {
                 device: device_id,
                 service: service_id,
                 certificate: material.certificate_pem + &pki.device_ca.certificate_pem,
                 key: material.private_key_pem,
-            });
+            })?;
         }
         catalog
             .add_fleet_fixture_page(
@@ -450,7 +492,7 @@ async fn own(
             )
             .await?;
     }
-    Ok(exits)
+    Ok(())
 }
 
 /// Addresses for T3 Code, as linking a machine makes them, and what its
@@ -521,6 +563,39 @@ async fn machines(
 #[cfg(test)]
 mod private_tests {
     use super::*;
+
+    #[test]
+    fn workers_read_only_the_requested_manifest_slice() -> Result<(), Failure> {
+        let temp = tempfile::tempdir()?;
+        let arguments = Arguments {
+            directory: temp.path().to_owned(),
+            values: Default::default(),
+        };
+        let rows = ["first", "second"].map(|name| Exit::T3 {
+            name: name.into(),
+            token: "synthetic".repeat(4096),
+        });
+        lines(temp.path(), Kind::T3, &rows)?;
+        let targets = std::fs::read_to_string(temp.path().join(targets_file(Kind::T3)))?;
+        assert!(targets.contains("second"));
+        assert!(!targets.contains("synthetic"));
+        let path = temp.path().join(exits_file(Kind::T3));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)?
+            .write_all(b"invalid row\n")?;
+        let mut slice = arguments.exits(Kind::T3, 1, 1)?;
+        assert!(
+            matches!(slice.next().transpose()?, Some(Exit::T3 { name, .. }) if name == "second")
+        );
+        assert!(slice.next().is_none());
+        assert!(matches!(
+            arguments.exits(Kind::T3, 2, 1)?.next(),
+            Some(Err(_))
+        ));
+        assert!(arguments.exits(Kind::T3, 4, 1).is_err());
+        Ok(())
+    }
 
     #[test]
     fn device_only_preparation_rejects_a_public_listener_or_t3_exits() -> Result<(), Failure> {

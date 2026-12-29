@@ -17,7 +17,8 @@ path = "src/entry.rs"
 [features]
 masque = ["tunnel-exit-node/masque"]
 # What `examples/relay_fleet` needs: every transport, and public addresses.
-fleet = ["masque", "tunnel-relay/public"]
+fleet = ["masque", "tunnel-relay/public", "fleet-loopback"]
+fleet-loopback = ["tunnel-exit-node/fleet-loopback"]
 
 [[example]]
 name = "relay_fleet"
