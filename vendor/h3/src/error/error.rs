@@ -36,6 +36,11 @@ pub enum ConnectionError {
 }
 
 impl ConnectionError {
+    /// Returns whether the underlying connection timed out.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout)
+    }
+
     /// Returns whether the peer closed the connection with QUIC application
     /// code 0 and no HTTP/3 error.
     ///

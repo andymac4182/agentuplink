@@ -58,6 +58,8 @@ where
     pub(super) sent_closing: Option<StreamId>,
     // Has a GOAWAY frame been received? If so, this is PushId the last the remote will accept.
     pub(super) recv_closing: Option<PushId>,
+    // Has the peer's initial SETTINGS frame been processed?
+    pub(super) peer_settings_received: bool,
     // The id of the last stream received by this connection.
     pub(super) last_accepted_stream: Option<StreamId>,
 }
@@ -121,6 +123,25 @@ where
     C: quic::Connection<B>,
     B: Buf,
 {
+    /// Wait until the peer's initial HTTP/3 SETTINGS frame has been processed.
+    ///
+    /// A completed QUIC handshake does not establish HTTP/3 readiness. Servers
+    /// that expose request admission during setup can use this method to keep
+    /// the protocol's SETTINGS exchange inside their setup deadline.
+    pub async fn wait_for_peer_settings(&mut self) -> Result<(), ConnectionError> {
+        poll_fn(|cx| loop {
+            if self.peer_settings_received {
+                return Poll::Ready(Ok(()));
+            }
+            match self.poll_next_control(cx) {
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        })
+        .await
+    }
+
     /// Accept an incoming request.
     ///
     /// This method returns a [`RequestResolver`] which can be used to read the request and send the response.
@@ -244,6 +265,7 @@ where
 
         match &frame {
             Frame::Settings(_setting) => {
+                self.peer_settings_received = true;
                 #[cfg(feature = "tracing")]
                 trace!("Got settings > {:?}", _setting);
             }

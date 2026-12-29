@@ -157,6 +157,7 @@ impl Builder {
             ongoing_streams: HashSet::new(),
             sent_closing: None,
             recv_closing: None,
+            peer_settings_received: false,
             last_accepted_stream: None,
         })
     }

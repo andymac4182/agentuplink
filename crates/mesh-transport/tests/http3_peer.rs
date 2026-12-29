@@ -2,7 +2,14 @@
 
 #![cfg(feature = "http3")]
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use bytes::{Buf, Bytes};
 use http::{Request, Response, StatusCode};
@@ -170,6 +177,42 @@ async fn setup_deadline_covers_peer_http3_settings() -> TestResult {
     assert!(began.elapsed() < CASE_TIMEOUT);
     client_endpoint.close(quinn::VarInt::from_u32(0), b"readiness test done");
     timeout(CASE_TIMEOUT, server).await??;
+    Ok(())
+}
+
+/// A completed QUIC handshake alone must not make the server H3-ready.
+#[tokio::test]
+async fn server_setup_deadline_covers_peer_http3_settings() -> TestResult {
+    let pki = Pki::new();
+    let client_leaf = pki.peer("client");
+    let server_leaf = pki.peer("server");
+    let limits = Limits::default();
+    let endpoint = server_endpoint(&pki, &server_leaf, limits)?;
+    let address = endpoint.local_addr()?;
+    let server = tokio::spawn(async move {
+        let incoming = timeout(CASE_TIMEOUT, endpoint.accept())
+            .await?
+            .ok_or("loopback endpoint stopped before accepting the peer")?;
+        let connection = timeout(CASE_TIMEOUT, incoming).await??;
+        let began = Instant::now();
+        let result =
+            http3::ServerConnection::new(connection, limits, began + Duration::from_millis(150))
+                .await;
+        assert!(matches!(result, Err(Error::Timeout)));
+        assert!(began.elapsed() >= Duration::from_millis(100));
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    });
+
+    let client_endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let client_tls = client_tls(&pki, &client_leaf)?;
+    let client_config = client_tls.client_config(quinn::TransportConfig::default(), limits)?;
+    let connection = client_endpoint
+        .connect_with(client_config, address, SERVER_NAME)?
+        .await?;
+    let joined = timeout(CASE_TIMEOUT, server).await?;
+    joined??;
+    connection.close(quinn::VarInt::from_u32(0), b"settings deadline test done");
+    client_endpoint.close(quinn::VarInt::from_u32(0), b"settings deadline test done");
     Ok(())
 }
 
@@ -397,6 +440,147 @@ async fn authenticated_http3_peer_contract() -> TestResult {
     assert_eq!(held?, b"released");
     peer.close();
     stop_server.notify_one();
+    let joined = timeout(CASE_TIMEOUT, server).await?;
+    joined??;
+    Ok(())
+}
+
+/// The server can refuse a body after inspecting its head, while another
+/// admitted request continues over the same authenticated connection.
+#[tokio::test]
+async fn server_refuses_pending_request_without_body_access_and_keeps_live_sibling() -> TestResult {
+    let pki = Pki::new();
+    let client_leaf = pki.peer("client");
+    let server_leaf = pki.peer("server");
+    let limits = Limits::default();
+    let endpoint = server_endpoint(&pki, &server_leaf, limits)?;
+    let address = endpoint.local_addr()?;
+    let (pending_head_tx, pending_head_rx) = oneshot::channel();
+    let (refuse_tx, refuse_rx) = oneshot::channel();
+    let (sibling_done, sibling_done_rx) = oneshot::channel();
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let body_reads = Arc::new(AtomicUsize::new(0));
+    let server_dispatches = Arc::clone(&dispatches);
+    let server_body_reads = Arc::clone(&body_reads);
+    let expected_client_certificate = client_leaf.certificate_der.clone();
+    let server = tokio::spawn(async move {
+        let incoming = timeout(CASE_TIMEOUT, endpoint.accept())
+            .await?
+            .ok_or("loopback endpoint stopped before accepting the peer")?;
+        let connection = timeout(CASE_TIMEOUT, incoming).await??;
+        let mut server =
+            http3::ServerConnection::new(connection, limits, Instant::now() + CASE_TIMEOUT).await?;
+        assert_eq!(
+            server.peer_identity().leaf().as_ref(),
+            expected_client_certificate.as_ref(),
+            "server policy sees the authenticated client before request admission"
+        );
+
+        let pending = server
+            .accept_until(Instant::now() + CASE_TIMEOUT)
+            .await?
+            .ok_or("server stopped before the refusal request")?;
+        assert_eq!(pending.request().uri().path(), "/refuse-before-body");
+        assert_eq!(
+            pending.peer_identity().leaf().as_ref(),
+            expected_client_certificate.as_ref(),
+            "each pending request carries the authenticated connection identity"
+        );
+        pending_head_tx
+            .send(())
+            .map_err(|_| std::io::Error::other("test client left before seeing the head"))?;
+        refuse_rx.await?;
+        assert_eq!(server_dispatches.load(Ordering::SeqCst), 0);
+        assert_eq!(server_body_reads.load(Ordering::SeqCst), 0);
+        pending.refuse();
+
+        let pending = server
+            .accept_until(Instant::now() + CASE_TIMEOUT)
+            .await?
+            .ok_or("server stopped before the sibling request")?;
+        assert_eq!(pending.request().uri().path(), "/live-sibling");
+        let (_, stream) = pending.admit();
+        server_dispatches.fetch_add(1, Ordering::SeqCst);
+        let (mut send, mut recv) = stream.split();
+        let deadline = Instant::now() + CASE_TIMEOUT;
+        send.send_response_until(Response::new(()), deadline)
+            .await?;
+        let mut request_body = Vec::new();
+        while let Some(chunk) = recv.recv_chunk_until(deadline).await? {
+            server_body_reads.fetch_add(1, Ordering::SeqCst);
+            request_body.extend_from_slice(chunk.as_ref());
+        }
+        assert_eq!(request_body, b"live request");
+        send.send_chunk_until(Bytes::from_static(b"live sibling"), deadline)
+            .await?;
+        send.finish_until(deadline).await?;
+        timeout(CASE_TIMEOUT, sibling_done_rx).await??;
+        server.close();
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    });
+
+    let client_endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let peer = MeshPeerClient::connect(
+        &client_endpoint,
+        address,
+        client_tls(&pki, &client_leaf)?,
+        quinn::TransportConfig::default(),
+        limits,
+        Instant::now() + CASE_TIMEOUT,
+    )
+    .await?;
+
+    let refusal_deadline = Instant::now() + CASE_TIMEOUT;
+    let mut refused = peer
+        .open(post("/refuse-before-body"), refusal_deadline)
+        .await?;
+    timeout(CASE_TIMEOUT, pending_head_rx).await??;
+    refused
+        .send_chunk_until(
+            Bytes::from_static(b"body must stay unread"),
+            refusal_deadline,
+        )
+        .await?;
+    refused.finish_until(refusal_deadline).await?;
+    assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+    assert_eq!(body_reads.load(Ordering::SeqCst), 0);
+    refuse_tx
+        .send(())
+        .map_err(|_| std::io::Error::other("server left before refusing the request"))?;
+    let refusal = refused.recv_response_until(refusal_deadline).await;
+    assert!(
+        matches!(&refusal, Err(Error::Refused | Error::Cancelled)),
+        "request refusal should be typed and happen before dispatch: {refusal:?}"
+    );
+
+    let sibling_deadline = Instant::now() + CASE_TIMEOUT;
+    let mut sibling = peer.open(post("/live-sibling"), sibling_deadline).await?;
+    sibling
+        .send_chunk_until(Bytes::from_static(b"live request"), sibling_deadline)
+        .await?;
+    sibling.finish_until(sibling_deadline).await?;
+    assert_eq!(
+        sibling
+            .recv_response_until(sibling_deadline)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        sibling
+            .recv_chunk_until(sibling_deadline)
+            .await?
+            .ok_or("live sibling response was empty")?
+            .as_ref(),
+        b"live sibling"
+    );
+    assert!(sibling.recv_chunk_until(sibling_deadline).await?.is_none());
+    assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+    assert!(body_reads.load(Ordering::SeqCst) > 0);
+
+    sibling_done
+        .send(())
+        .map_err(|_| std::io::Error::other("server closed before sibling completion"))?;
     let joined = timeout(CASE_TIMEOUT, server).await?;
     joined??;
     Ok(())

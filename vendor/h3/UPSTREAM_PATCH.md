@@ -14,12 +14,16 @@ decoder for longer ones and padding. The test build exposes the same
 state trait as the optional backend to run both feature configurations.
 
 The client exposes `wait_for_remote_goaway` for the private peer driver.
-It waits for a validated GOAWAY without opening a new stream.
-`wait_for_peer_settings` waits for the peer's SETTINGS. A control frame that
-has been read is no longer lost while the optional GREASE stream waits for
-room: that stream goes on by itself (`poll_control`).
+It waits for a validated GOAWAY without opening a new stream. Client and
+server connections expose `wait_for_peer_settings` to wait for the peer's
+initial SETTINGS. The server records that frame while polling its control
+stream, so standalone admission can finish HTTP/3 setup before accepting a
+request. A control frame that has been read is no longer lost while the
+optional GREASE stream waits for room: that stream goes on by itself
+(`poll_control`).
 `RequestResolver::transport_stream` lends the transport's stream. The error
-adapter identifies a clean remote QUIC application close (code zero).
+adapter identifies a clean remote QUIC application close (code zero) and
+exposes a typed timeout predicate.
 The server's optional rejection guards reset abandoned requests, including
 futures dropped before the first poll. `c246-unresolved-request.patch`
 contains those guards. Upstream 0.0.9 now creates `RequestEnd` at accept

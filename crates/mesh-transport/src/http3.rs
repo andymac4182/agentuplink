@@ -3,7 +3,10 @@
 //! TLS wrappers preserve the caller's provider, trust and identity policy,
 //! while fixing the protocol ALPN and disabling early data. The client exposes
 //! its verified server chain before any request can be dispatched. Server-side
-//! request admission remains owned by the application.
+//! callers inspect the verified client chain and each bounded request head
+//! before admitting a request body.
+
+mod server;
 
 use std::{
     fmt,
@@ -26,6 +29,7 @@ use crate::{
     flow::{self, PeerWindows, StreamLease},
     h3_body,
 };
+pub use server::{PendingRequest, ServerConnection, ServerRecv, ServerSend, ServerStream};
 
 /// HTTP/3's application protocol negotiation identifier.
 pub const H3_ALPN: &[u8] = b"h3";
@@ -119,6 +123,14 @@ pub enum Error {
         observed: usize,
         /// Configured maximum byte count.
         maximum: usize,
+    },
+    /// An HTTP/3 request or response field section exceeded its configured bound.
+    #[error("HTTP/3 header field section has {observed} bytes, maximum is {maximum}")]
+    HeaderTooLarge {
+        /// Observed encoded header size.
+        observed: u64,
+        /// Configured maximum header size.
+        maximum: u64,
     },
     /// Quinn or HTTP/3 rejected a connection or stream operation.
     #[error("HTTP/3 transport failed: {0}")]
@@ -688,7 +700,25 @@ fn classify_stream_error(error: h3::error::StreamError) -> Error {
             Error::Cancelled
         }
         h3::error::StreamError::RemoteTerminate { .. } => Error::Interrupted,
+        h3::error::StreamError::HeaderTooBig {
+            actual_size,
+            max_size,
+            ..
+        } => Error::HeaderTooLarge {
+            observed: *actual_size,
+            maximum: *max_size,
+        },
         _ => Error::Transport(error.to_string()),
+    }
+}
+
+fn classify_connection_error(error: h3::error::ConnectionError) -> Error {
+    if error.is_timeout() {
+        Error::Timeout
+    } else if error.is_h3_no_error() {
+        Error::Interrupted
+    } else {
+        Error::Transport(error.to_string())
     }
 }
 
@@ -698,7 +728,9 @@ fn classify_body_error(error: h3_body::Error) -> Error {
         h3_body::Error::Limit(LimitExceeded::Chunk { observed, maximum }) => {
             Error::ChunkTooLarge { observed, maximum }
         }
-        h3_body::Error::Client(error) => classify_stream_error(error),
+        h3_body::Error::Client(error) | h3_body::Error::Server(error) => {
+            classify_stream_error(error)
+        }
         error => Error::Body(error),
     }
 }
