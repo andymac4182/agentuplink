@@ -10,7 +10,7 @@ cache and transport matrix on Rust 1.95.0. ``--evidence-json`` emits the exact
 normal trees, requested features, candidate digests, toolchain, and deny rules.
 Nothing is written to the checkout unless a caller explicitly chooses a path
 inside it for evidence or ``--target-dir``. A persistent target is serialized
-between invocations and records the compiler context used to create it. Use
+between invocations and records the most recent compiler context. Use
 ``--report-build-states`` on matched cold and warm runs to record elapsed time
 and Cargo's Fresh, Checking, and Compiling units.
 """
@@ -1208,7 +1208,7 @@ def persistent_target_context(target: str | None, cargo: str, toolchain: str) ->
 
 @contextmanager
 def persistent_target(path: Path, context: dict[str, object]):
-    """Lock a caller-selected target and validate/adopt its build context."""
+    """Lock a caller-selected target and record its build context."""
     path = path.expanduser().resolve()
     path.mkdir(parents=True, exist_ok=True)
     lock_path = path / TARGET_LOCK
@@ -1244,13 +1244,14 @@ def persistent_target(path: Path, context: dict[str, object]):
                 # A missing or damaged marker does not make an existing Cargo
                 # target unusable. Cargo still validates every artifact.
                 pass
-            if recorded is not None and recorded != context:
-                raise GateError(
-                    f"Cargo target context differs for {path}; use a separate target for another toolchain, target, or build profile"
+            if recorded != context:
+                # Cargo fingerprints the compiler and flags for each unit.
+                # A changed context can still reuse compatible artifacts.
+                temporary_marker = marker_path.with_name(f"{marker_path.name}.tmp-{os.getpid()}")
+                temporary_marker.write_text(
+                    json.dumps(context, sort_keys=True) + "\n", encoding="utf-8"
                 )
-            temporary_marker = marker_path.with_name(f"{marker_path.name}.tmp-{os.getpid()}")
-            temporary_marker.write_text(json.dumps(context, sort_keys=True) + "\n", encoding="utf-8")
-            os.replace(temporary_marker, marker_path)
+                os.replace(temporary_marker, marker_path)
             yield path
         finally:
             if locked:
@@ -1304,7 +1305,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--target-dir",
         type=Path,
-        help="reuse a dedicated Cargo target directory (one compiler context and writer at a time)",
+        help="reuse a dedicated Cargo target directory with one gate writer at a time",
     )
     parser.add_argument(
         "--report-build-states",
