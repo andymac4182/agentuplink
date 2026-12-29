@@ -18,6 +18,13 @@ theorems = [
     "RedisMonitor.record_reads_require_the_active_socket",
     "RedisMonitor.a_second_start_is_refused",
     "RedisMonitor.failed_or_cancelled_operations_close_the_socket",
+    "RedisReplyControl.only_acknowledged_on_restores_on",
+    "RedisReplyControl.a_complete_reply_keeps_the_on_socket",
+    "RedisReplyControl.off_is_a_replyless_transition",
+    "RedisReplyControl.skipped_command_retires_its_socket",
+    "RedisReplyControl.suppressed_command_retires_its_socket",
+    "RedisReplyControl.skip_requires_on_mode",
+    "RedisReplyControl.cancellation_or_failure_closes_the_socket",
 ]
 
 [harnesses]
@@ -36,3 +43,4 @@ pubsub_transition_serializes_acknowledgements_and_rejects_mode_switches = 3
 pubsub_command_names_follow_the_selected_family_and_action = 6
 measuring_again_does_not_add_array_header_bytes = 4
 monitor_state_requires_one_owned_operation_at_a_time = 6
+reply_mode_transitions_require_ack_or_retire_after_replyless_writes = 12

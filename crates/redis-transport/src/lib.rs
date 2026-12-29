@@ -23,6 +23,7 @@ mod pipeline;
 mod pubsub;
 mod recycle;
 mod reply;
+mod reply_control;
 mod request;
 mod script;
 mod shared;
@@ -49,6 +50,9 @@ pub use pipeline::{
 };
 pub use pubsub::{PubSub, PubSubConfig, PubSubFrame, PubSubFrameKind, PubSubMode};
 pub use reply::{ReplyLimits, Value, Values};
+pub use reply_control::{
+    ReplyControl, ReplyControlConfig, ReplyControlOutcome, ReplyMode, ReplyUnconfirmed,
+};
 pub use request::{Place, Reply, Request};
 pub use script::{PreparedScript, Script};
 pub use shared::{Shared, SharedConfig};

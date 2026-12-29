@@ -324,6 +324,116 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
         result
     }
 
+    /// Write a command whose reply is intentionally suppressed by the Redis
+    /// connection mode. The caller owns the verified exclusive line and its
+    /// mode state; it retires the line after a suppressed user command.
+    pub(crate) async fn write_without_reply(
+        &mut self,
+        prefix: &[u8],
+        request: Option<Request>,
+        max_bytes: usize,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        let mut request = request;
+        if request
+            .as_ref()
+            .is_some_and(|request| request.command_count() != 1 || request.place() > Place::Leased)
+        {
+            return Err(Error::unsent(
+                Kind::Refused("reply suppression requires one ordinary command"),
+                Stage::Check,
+            ));
+        }
+        let request_bytes = request.as_mut().map_or(0, Request::encoded_len);
+        let total = prefix.len().saturating_add(request_bytes);
+        if total > max_bytes {
+            return Err(Error::unsent(Kind::TooLarge, Stage::Check));
+        }
+        if deadline <= Instant::now() {
+            return Err(Error::unsent(Kind::TimedOut, Stage::Reply));
+        }
+        if !self.is_clean() || !self.is_quiet() {
+            self.busy = true;
+            return Err(Error::unsent(Kind::Closed, Stage::Reply));
+        }
+
+        let mut caller = match request {
+            Some(request) => Some(
+                request
+                    .close()
+                    .ok_or_else(|| Error::unsent(Kind::Closed, Stage::Reply))?,
+            ),
+            None => None,
+        };
+        let request_bytes = caller
+            .as_mut()
+            .and_then(|caller| caller.parcel_mut())
+            .map_or(&[][..], |parcel| parcel.bytes.as_slice());
+        let parts = [prefix, request_bytes];
+        let mut part = 0;
+        let mut within = 0;
+        let mut written = 0;
+        self.busy = true;
+        let stream = &mut self.stream;
+        let write = timeout_at(
+            deadline,
+            poll_fn(|context| {
+                loop {
+                    while part < parts.len() && within == parts[part].len() {
+                        part += 1;
+                        within = 0;
+                    }
+                    if part == parts.len() {
+                        return Poll::Ready(
+                            ready!(Pin::new(&mut *stream).poll_flush(context))
+                                .map_err(|error| broken(&error)),
+                        );
+                    }
+                    match Pin::new(&mut *stream).poll_write(context, &parts[part][within..]) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(0)) => return Poll::Ready(Err(Kind::Closed)),
+                        Poll::Ready(Ok(count)) => {
+                            written += count;
+                            within += count;
+                        }
+                        Poll::Ready(Err(error)) => {
+                            return Poll::Ready(Err(broken(&error)));
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+        let result = match write {
+            Ok(Ok(())) => {
+                self.busy = false;
+                Ok(())
+            }
+            Ok(Err(kind)) => Err(Error::new(
+                kind,
+                Stage::Reply,
+                if written == 0 {
+                    Sent::No
+                } else {
+                    Sent::Unknown
+                },
+            )),
+            Err(_) => Err(Error::new(
+                Kind::TimedOut,
+                Stage::Reply,
+                if written == 0 {
+                    Sent::No
+                } else {
+                    Sent::Unknown
+                },
+            )),
+        };
+        if let Some(caller) = caller {
+            caller.keep();
+        }
+        result
+    }
+
     /// Read exactly one bounded RESP2 value, retaining a short read-ahead for
     /// the next dedicated stream call. Canceling the read leaves the line unusable.
     pub(crate) async fn read_stream_reply(&mut self, deadline: Instant) -> Result<Vec<u8>, Error> {

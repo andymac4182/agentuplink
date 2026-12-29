@@ -38,6 +38,9 @@ mod pubsub_state;
 #[path = "../../../crates/redis-transport/src/monitor/state.rs"]
 mod monitor_state;
 
+#[path = "../../../crates/redis-transport/src/reply_control/state.rs"]
+mod reply_control_state;
+
 #[kani::proof]
 fn declared_items_fit_only_with_overhead_and_minimum_wire_bytes() {
     let bytes: usize = kani::any();
@@ -374,4 +377,72 @@ fn monitor_state_requires_one_owned_operation_at_a_time() {
     kani::cover!(state == State::Busy && event == Event::Record);
     kani::cover!(state == State::Closed && event == Event::Failed);
     kani::cover!(state == State::Fresh && event == Event::Record);
+}
+
+fn arbitrary_reply_control_state() -> reply_control_state::State {
+    use reply_control_state::State;
+
+    match kani::any::<u8>() % 8 {
+        0 => State::On,
+        1 => State::Off,
+        2 => State::BusyOn,
+        3 => State::BusyOff,
+        4 => State::BusyRun,
+        5 => State::BusySkip,
+        6 => State::BusySuppress,
+        _ => State::Closed,
+    }
+}
+
+fn arbitrary_reply_control_event() -> reply_control_state::Event {
+    use reply_control_state::{Event, Operation};
+
+    match kani::any::<u8>() % 9 {
+        0 => Event::Begin(Operation::SetOn),
+        1 => Event::Begin(Operation::SetOff),
+        2 => Event::Begin(Operation::Run),
+        3 => Event::Begin(Operation::Skip),
+        4 => Event::Begin(Operation::Suppress),
+        5 => Event::Acknowledged,
+        6 => Event::ReplyRead,
+        7 => Event::NoReplyWritten,
+        _ => Event::Failed,
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn reply_mode_transitions_require_ack_or_retire_after_replyless_writes() {
+    use reply_control_state::{Event, Operation, State, transition};
+
+    let state = arbitrary_reply_control_state();
+    let event = arbitrary_reply_control_event();
+    let expected = match (state, event) {
+        (_, Event::Failed) => Some(State::Closed),
+        (State::On, Event::Begin(Operation::SetOn)) => Some(State::BusyOn),
+        (State::On, Event::Begin(Operation::SetOff)) => Some(State::BusyOff),
+        (State::On, Event::Begin(Operation::Run)) => Some(State::BusyRun),
+        (State::On, Event::Begin(Operation::Skip)) => Some(State::BusySkip),
+        (State::Off, Event::Begin(Operation::SetOn)) => Some(State::BusyOn),
+        (State::Off, Event::Begin(Operation::Suppress)) => Some(State::BusySuppress),
+        (State::BusyOn, Event::Acknowledged) => Some(State::On),
+        (State::BusyRun, Event::ReplyRead) => Some(State::On),
+        (State::BusyOff, Event::NoReplyWritten) => Some(State::Off),
+        (State::BusySkip | State::BusySuppress, Event::NoReplyWritten) => Some(State::Closed),
+        _ => None,
+    };
+    assert_eq!(transition(state, event), expected);
+
+    kani::cover!(state == State::On && event == Event::Begin(Operation::SetOff));
+    kani::cover!(state == State::On && event == Event::Begin(Operation::Run));
+    kani::cover!(state == State::BusyRun && event == Event::ReplyRead);
+    kani::cover!(state == State::BusyOff && event == Event::NoReplyWritten);
+    kani::cover!(state == State::Off && event == Event::Begin(Operation::SetOn));
+    kani::cover!(state == State::BusyOn && event == Event::Acknowledged);
+    kani::cover!(state == State::On && event == Event::Begin(Operation::Skip));
+    kani::cover!(state == State::BusySkip && event == Event::NoReplyWritten);
+    kani::cover!(state == State::Off && event == Event::Begin(Operation::Suppress));
+    kani::cover!(state == State::BusySuppress && event == Event::NoReplyWritten);
+    kani::cover!(state == State::BusySkip && event == Event::Failed);
+    kani::cover!(state == State::Off && event == Event::Begin(Operation::Skip));
 }

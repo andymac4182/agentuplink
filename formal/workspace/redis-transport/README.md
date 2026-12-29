@@ -44,3 +44,12 @@ Synthetic duplex cases pin the exact `+OK` startup reply, typed Redis errors,
 status-only bounded records, cancellation closure, and refusal on generic
 shared and leased requests. All 19 Lean theorems and 15 Kani harnesses passed,
 with 48 covers reached.
+
+The CLIENT REPLY slice imports the production mode state into Kani. It checks
+that `On` needs its acknowledgement, a complete ordinary reply keeps the
+socket available, `Off` remains available for `On` or one suppressed write,
+and a skipped or suppressed command closes its socket. Lean records the same
+transitions. Synthetic duplex cases cover the
+exact `ON` acknowledgement, replyless `OFF`/`SKIP` commands, one bounded
+suppressed request, generic shared refusal, and cancellation retirement.
+Source was added at this checkpoint; Cargo, Lean and Kani have not been run.

@@ -414,7 +414,14 @@ async fn a_request_given_up_takes_its_connection_with_it() {
     assert_eq!(mine.identity(), Some(&4));
     let error = mine.run(Request::new("GET"), Instant::now()).await;
     assert_eq!(error.unwrap_err().sent(), Sent::No);
-    for refused in ["AUTH x", "SELECT 1", "SUBSCRIBE x", "CLIENT REPLY OFF"] {
+    for refused in [
+        "AUTH x",
+        "SELECT 1",
+        "SUBSCRIBE x",
+        "CLIENT REPLY ON",
+        "CLIENT REPLY OFF",
+        "CLIENT REPLY SKIP",
+    ] {
         let error = run(&mut mine, &[refused]).await.unwrap_err();
         assert!(matches!(error.kind(), Kind::Refused(_)), "{refused}");
     }

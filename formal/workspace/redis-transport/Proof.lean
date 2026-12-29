@@ -220,3 +220,78 @@ theorem failed_or_cancelled_operations_close_the_socket (state : State) :
   cases state <;> rfl
 
 end RedisMonitor
+
+namespace RedisReplyControl
+
+inductive State where
+  | on
+  | off
+  | busyOn
+  | busyOff
+  | busyRun
+  | busySkip
+  | busySuppress
+  | closed
+  deriving DecidableEq
+
+inductive Operation where
+  | setOn
+  | setOff
+  | run
+  | skip
+  | suppress
+  deriving DecidableEq
+
+inductive Event where
+  | begin (operation : Operation)
+  | acknowledged
+  | replyRead
+  | noReplyWritten
+  | failed
+  deriving DecidableEq
+
+def transition (state : State) (event : Event) : Option State :=
+  match state, event with
+  | _, .failed => some .closed
+  | .on, .begin .setOn => some .busyOn
+  | .on, .begin .setOff => some .busyOff
+  | .on, .begin .run => some .busyRun
+  | .on, .begin .skip => some .busySkip
+  | .off, .begin .setOn => some .busyOn
+  | .off, .begin .suppress => some .busySuppress
+  | .busyOn, .acknowledged => some .on
+  | .busyRun, .replyRead => some .on
+  | .busyOff, .noReplyWritten => some .off
+  | .busySkip, .noReplyWritten => some .closed
+  | .busySuppress, .noReplyWritten => some .closed
+  | _, _ => none
+
+theorem only_acknowledged_on_restores_on :
+    transition .busyOn .acknowledged = some .on := by
+  rfl
+
+theorem off_is_a_replyless_transition :
+    transition .busyOff .noReplyWritten = some .off := by
+  rfl
+
+theorem a_complete_reply_keeps_the_on_socket :
+    transition .busyRun .replyRead = some .on := by
+  rfl
+
+theorem skipped_command_retires_its_socket :
+    transition .busySkip .noReplyWritten = some .closed := by
+  rfl
+
+theorem suppressed_command_retires_its_socket :
+    transition .busySuppress .noReplyWritten = some .closed := by
+  rfl
+
+theorem skip_requires_on_mode :
+    transition .off (.begin .skip) = none := by
+  rfl
+
+theorem cancellation_or_failure_closes_the_socket (state : State) :
+    transition state .failed = some .closed := by
+  cases state <;> rfl
+
+end RedisReplyControl
