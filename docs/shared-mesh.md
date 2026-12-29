@@ -273,6 +273,21 @@ only the temporary smoke executable. Both runs produced identical locked
 evidence. These times cover local Cargo commands. Hosted end-to-end
 savings still need a restore hit and its measured download time.
 
+## Reusing workspace binaries in acceptance
+
+M1 and M2 execute the harness artifact reported by the locked workspace
+build. This keeps external binaries and the harness on the same build
+graph, including when Cargo uses a custom target directory or target triple.
+The dispatch controls check one build, exact artifact selection, M2 pass
+markers, and early termination on failure.
+
+Three alternating warm pairs on macOS arm64 used Rust 1.100.1 and the same
+locked target at `cd2a577d`. The workspace build plus the separate harness
+build took a median of 0.694 s and reported 844 fresh artifacts. The
+workspace build alone took a median of 0.365 s and reported 427 fresh
+artifacts. These are local Cargo timings. The revised scripts also passed
+the real Redis-backed M1 gate and the accelerated and fault M2 gates.
+
 ## Buffers and latency
 
 On receive, detach slices from larger buffers and release empty frames
