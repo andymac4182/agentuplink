@@ -1882,6 +1882,76 @@ async fn interrupt_owner_cleanup(held_for: Duration, expected: usize) {
     );
 }
 
+/// The fallback has no supervisor of its own. Stop the runtime after
+/// seven catalog replies and before the eighth call can mutate its owner.
+#[test]
+fn dropping_the_runtime_accounts_for_in_flight_fallback_owners() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .expect("cleanup runtime");
+    let (catalog, backlog) = runtime.block_on(async {
+        let mut catalog = HeldCatalog::new();
+        let entered = CancellationToken::new();
+        catalog.stall_release = Some((8, entered.clone()));
+        let (tenant, devices, backlog, supervisor) = committed_owner_backlog(&catalog, 8).await;
+        drop(supervisor);
+        timeout(Duration::from_secs(1), async {
+            entered.cancelled().await;
+            while catalog.releases_in_flight.load(Ordering::Acquire) != 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("seven completions and one held release");
+        assert_eq!(still_claimed(&catalog, tenant, &devices).await, 1);
+        assert_eq!(catalog.release_attempts.load(Ordering::Acquire), 8);
+        (catalog, backlog)
+    });
+    let counters = backlog.counters();
+    let settled_before_stop = counters.stranded_released.load(Ordering::Acquire);
+    drop(runtime);
+    assert_eq!(catalog.releases_in_flight.load(Ordering::Acquire), 0);
+    assert_eq!(counters.aborted_found.load(Ordering::Acquire), 8);
+    assert_eq!(counters.aborted_owners.load(Ordering::Acquire), 8);
+    assert_eq!(
+        (
+            settled_before_stop,
+            counters.stranded_released.load(Ordering::Acquire),
+            counters.stranded_abandoned.load(Ordering::Acquire),
+        ),
+        (7, 7, 1)
+    );
+}
+
+/// A runtime being torn down can accept a spawn and never poll it.
+/// Dropping the supervisor without any runtime has the same outcome.
+#[test]
+fn unstarted_runtime_fallback_accounts_for_known_owners() {
+    for enter in [true, false] {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("cleanup runtime");
+        let (catalog, backlog, supervisor) = runtime.block_on(async {
+            let catalog = HeldCatalog::new();
+            let (_, _, backlog, supervisor) = committed_owner_backlog(&catalog, 2).await;
+            (catalog, backlog, supervisor)
+        });
+        {
+            let _entered = enter.then(|| runtime.enter());
+            drop(supervisor);
+        }
+        drop(runtime);
+        let counters = backlog.counters();
+        assert_eq!(catalog.release_attempts.load(Ordering::Acquire), 0);
+        assert_eq!(counters.aborted_found.load(Ordering::Acquire), 2);
+        assert_eq!(counters.stranded_released.load(Ordering::Acquire), 0);
+        assert_eq!(counters.stranded_abandoned.load(Ordering::Acquire), 2);
+    }
+}
+
 /// Seven completed calls must survive cancellation of the entire drain
 /// while the eighth still owns its slot. Only that last owner needs retry.
 #[tokio::test(start_paused = true)]
