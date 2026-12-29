@@ -175,6 +175,39 @@ if the second socket were half of the resident cost, and it is not a
 20,000-exit result. An earlier unmatched run without socket counts is not
 used here.
 
+## Linux arm64 lazy park sample
+
+Source `91a23401`, Rust 1.100.1, Debian Bookworm in Docker Desktop's
+Linux arm64 VM, 4 KiB pages and a four-CPU container quota. Each count used a
+fresh relay, the direct WebSocket device-only `private-catalog` fixture, and
+loopback Redis 7.0.15. The join rate was 100 exits/s. The table reports median
+relay RSS from 30 one-second `smaps_rollup` samples, after 30 seconds at
+the requested ready count. Every sample held the expected socket count
+with zero exit losses, reconnects or ends. Eager data used
+`idle_data_park_seconds = 0`. Lazy parking used `idle_data_park_seconds = 5`.
+
+| Case | Device sockets at 256 / 1,024 | RSS at 256 (MiB) | RSS at 1,024 (MiB) | RSS per additional exit (KiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Eager data socket · glibc | 512 / 2,048 | 41.7 | 73.3 | 42.1 |
+| Lazy parking · glibc | 256 / 1,024 | 36.7 | 52.9 | 21.6 |
+| Lazy parking + quiet TLS · glibc | 256 / 1,024 | 35.9 | 49.1 | 17.6 |
+| Lazy parking + quiet TLS · mimalloc | 256 / 1,024 | 59.9 | 83.2 | 31.1 |
+| Lazy parking + quiet TLS · jemalloc | 256 / 1,024 | 64.9 | 75.7 | 14.3 |
+
+On glibc, lazy parking with quiet TLS reduced the measured RSS slope by
+58% from the eager setting. It had the lowest absolute RSS at both counts.
+The Linux smoke test completed all four HTTP requests and verified one
+socket before demand, two after the cold GET with a 256-byte reply and
+the cold POST with 64 KiB in each direction, and one after each park
+window.
+
+Production requires 500–900 MiB of relay RSS at 20,000 idle exits. The
+[physical shard gate](shard-capacity.md) also requires three distinct relay
+hosts sharing one Redis, each with 20,000 live exits and 1,000 verified
+small HTTP calls in every common full second. Its checker currently counts
+active data carriers. A parked fleet needs evidence of ready authenticated
+control sessions alongside the verified calls per host.
+
 ## macOS lazy-from-start park sample
 
 On 2026-12-29, macOS 27.0 arm64, Rust 1.100.1, the same device-only
