@@ -14,15 +14,15 @@ coordination = ["dep:mesh-coordination", "dep:sha2"]
 redis = ["dep:redis-transport", "mesh-coordination?/redis"]
 
 [dependencies]
-mesh-cache = { path = "../mesh-cache", features = ["store", "turn"] }
-redis-transport = { path = "../redis-transport", optional = true }
-mesh-coordination = { path = "../mesh-coordination", optional = true }
+mesh-cache = { path = "../mesh-cache", version = "0.1.0", features = ["store", "turn"] }
+redis-transport = { path = "../redis-transport", version = "0.1.0", optional = true }
+mesh-coordination = { path = "../mesh-coordination", version = "0.1.0", optional = true }
 bytes = "1"
 sha2 = { version = "0.11", optional = true }
 tokio = { version = "1.47", default-features = false, features = ["io-util", "macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
-redis-transport = { path = "../redis-transport" }
+redis-transport = { path = "../redis-transport", version = "0.1.0" }
 tempfile = "3"
 sha2 = "0.11"
 tokio = { version = "1.47", features = ["io-util", "net", "rt-multi-thread", "test-util"] }

@@ -1,0 +1,8 @@
+theorems = [
+    "BackendEndpoint.mapped_ipv6_acceptance_matches_ipv4",
+    "BackendEndpoint.unbound_port_cannot_dispatch",
+]
+
+[harnesses]
+ipv4_admission_checks_port_and_loopback_block = 3
+ipv6_admission_uses_mapped_address_and_preserves_endpoint = 3

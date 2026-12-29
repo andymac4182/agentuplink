@@ -20,7 +20,7 @@ pinned-origin = []
 [dependencies]
 bytes = { version = "1.10.1", optional = true }
 h3 = { version = "0.0.9", optional = true }
-mesh-http = { path = "../mesh-http" }
+mesh-http = { path = "../mesh-http", version = "0.1.0" }
 quinn = { version = "0.11.11", default-features = false, optional = true }
 thiserror = "2.0.17"
 tokio = { version = "1.47.1", default-features = false, features = ["macros", "rt", "sync", "time"] }
