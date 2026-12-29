@@ -363,6 +363,15 @@ async fn cancelled_tls_dial_cannot_redirect_a_reconnect() {
         // verify the scripted child on the third stream only.
         let (result, ()) = tokio::join!(factory.connect(deadline), async {
             let mut peer = acceptor.accept(rx.recv().await.unwrap()).await.unwrap();
+            const HELLO: &[u8] = b"*2\r\n$5\r\nHELLO\r\n$1\r\n2\r\n";
+            let mut hello = [0; HELLO.len()];
+            peer.read_exact(&mut hello).await.unwrap();
+            assert_eq!(&hello[..], HELLO);
+            peer.write_all(b"*2\r\n$5\r\nproto\r\n:2\r\n")
+                .await
+                .unwrap();
+            peer.flush().await.unwrap();
+
             const INFO: &[u8] = b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n";
             let mut request = [0; INFO.len()];
             peer.read_exact(&mut request).await.unwrap();
