@@ -607,13 +607,14 @@ tool version, every feature profile and its output. Supply that file to
 release's previous commit and that all shared crates and required profiles
 passed.
 
-No shared-mesh release tag is visible on `origin` at this point. The first real
-baseline review and Rust 1.95 qualification remain pending; do not infer a
-baseline from a binary development tag or choose one automatically. The
-compatibility controls are exercised with synthetic additive and breaking
-fixtures using a synthetic Cargo/tool stand-in; they check gate orchestration,
-not the real tool's findings. The actual `cargo-semver-checks` run, first
-reviewed baseline and release qualification remain pending.
+The [first reviewed source baseline](mesh-compatibility-baselines/first-mesh.json)
+pins `33feac3d`. This revision includes the independently versioned library
+set, both authenticated peer adapters, and runnable consumer examples.
+The package list, transport features and patch source identities match
+the reviewed candidate. Use this record for the first report. Selecting a
+baseline automatically remains disabled. The synthetic additive and breaking
+controls exercise the checker orchestration. The real per-profile tool report
+and the first shared-mesh release remain pending.
 
 ### Versioned API documentation
 

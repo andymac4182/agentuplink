@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "decision": "approved",
+  "baseline_commit": "33feac3ddb520a01c8e5b4c334cde44a1ec10bfb",
+  "reviewed_by": [
+    "Codex"
+  ],
+  "reviewed_at": "2026-12-30T05:17:57+10:00",
+  "scope": "Reference revision for the first shared-mesh release source compatibility checks. Covers the eight independently supported libraries, their supported Rust 1.95 profiles and coupled transport patches.",
+  "rationale": "This main revision includes the independently versioned library inventory, the authenticated HTTP/2 and HTTP/3 adapters, the standalone dependency profiles and the runnable consumer examples. At the review cutoff 5ebece7f it matches the candidate package inventory, transport feature roster and coupled patch source identifiers. The release gate still requires the actual per-profile source compatibility report."
+}
