@@ -1349,9 +1349,13 @@ mod tests {
 
     #[test]
     fn real_delayed_memory_fixture_is_measured_through_verified_completion() {
-        let start = Instant::now();
-        let mut collector = MeasurementCollector::start_at(plan("candidate"), start).unwrap();
-        std::thread::sleep(Duration::from_millis(2));
+        // This fixture measures real sleep through completion. Its four
+        // submissions need not fit the 20 ms synthetic-clock test window.
+        let mut fixture = plan("candidate");
+        fixture.warmup = Duration::ZERO;
+        fixture.duration = Duration::from_secs(2);
+        fixture.timeout = Duration::from_secs(5);
+        let mut collector = MeasurementCollector::start_at(fixture, Instant::now()).unwrap();
         for id in 0..4 {
             let submitted_at = Instant::now();
             std::thread::sleep(Duration::from_millis(2));
@@ -1373,6 +1377,8 @@ mod tests {
                 .unwrap();
         }
         let summary = collector.finish().unwrap();
+        assert_eq!(summary.verified_operations, 4);
+        assert!(summary.deadline_met);
         assert_eq!(summary.latency.status, SampleStatus::Sufficient);
         assert!(summary.latency.p50_ns.unwrap() >= 2_000_000);
         assert_eq!(summary.queue_delay.status, SampleStatus::Empty);
