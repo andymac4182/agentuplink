@@ -504,11 +504,12 @@ and download into private on-disk stages, resets both streams after an actual
 4 KiB stage write has been flushed, and checks the typed remote reset. A same-connection
 sibling request queues while the download is active and must finish after its
 reset. The retained final response buffer keeps its byte charge until the last
-clone is dropped. A two-peer cache race leaves the slow peer's private stage
-unpublished, verifies the complete fast response, and promotes only that
-winner's stage. The #343 H2 and H3 integration targets keep their connection
-fixtures private; this test provides one generic carrier wrapper over the same
-public adapters because no importable shared connection fixture is exposed.
+clone is dropped. In the two-peer race the fast response waits until the
+slow stage has flushed 4 KiB and both private stages hold independent
+reservations. The fast file must still be empty. After release, only the
+verified winner may remain and be promoted. The H2 and H3 integration tests
+for #343 keep their fixtures private. This test shares a generic wrapper over
+the same public adapters.
 The named `cache_cancellation_qualification` test target is enabled only by
 the `cache-cancellation-qualification` feature. That feature enables both
 carrier adapters and the cache, fixture-support, and temporary-file
@@ -553,7 +554,7 @@ reported a typed reset, every drain matched the sent response, and every
 repetition ended with zero measured resources and stage files. The
 shared fixture proof suite checked four Lean theorems and three Kani
 harnesses with five reached covers. Dependency inspection confirmed that
-default `mesh-transport` excludes the two optional mesh dependencies.
+default `mesh-transport` excludes the optional cache qualification dependencies.
 
 The saturated HTTP/2 run revealed that the `h2` DATA-capacity poll can end
 before exposing the reset reason. The shared adapter now checks for an
@@ -564,3 +565,47 @@ revision passed the three targeted Kani harnesses and five covers. The full
 formal sweep at `d44f433c` checked 253 Lean theorems and 121 Kani harnesses
 with 439 covers. The final atomic API change was checked again under Rust
 1.95 and in the production-linked ledger suite.
+
+## Coordinated large objects (#369)
+
+The [reference scenario](../crates/mesh-transport/tests/cache_cancellation_qualification/reference.rs)
+uses the same H2 and H3 fixtures as #360. The application supplies a trusted
+length of 128 KiB and a SHA-256 digest independently of the peer. The caller chooses the
+disk key and the small, length-prefixed object and version reference.
+The coordination service still caps the entire publication at 64 KiB.
+The ordinary inline adapter is unchanged.
+
+Each carrier must reject a one-byte corruption with no committed record,
+accept a matching transfer through the original stream window, then open
+and reverify that disk record for a follower with zero source reads. The
+last case withholds the response after a 4 KiB prefix reaches disk. Cancelling
+must reset the peer, unlink the stage and release the full reservation.
+The next read waits for the cancelled lease and reaches the source exactly
+once. An independent control delivers the correct bytes followed by a reset
+and requires the EOF probe to fail.
+
+Run the carrier command above and the distributed-cache checks below with
+a private target. Set `REDIS_TWIN_TEST_ADDRESS` to the address of a disposable
+loopback Redis. The independent connection and fencing tests start their
+own local processes.
+
+```sh
+cargo +1.95.0 test --locked -p mesh-transport -p mesh-test-support --all-features
+cargo +1.95.0 test --locked -p mesh-cache-distributed --all-features
+cargo +1.95.0 test --locked -p mesh-cache-distributed --all-features --tests -- --ignored --test-threads=1
+cargo +1.95.0 clippy --locked -p mesh-cache-distributed -p mesh-transport --all-targets --all-features -- -D warnings
+```
+
+At `3ee3b8ec` on macOS arm64, Rust 1.95.0 passed 148 transport and test-support
+checks, 116 distributed-cache checks and all eight opt-in Redis checks against
+Redis 8.10.3. This includes all 14 reference cases and the combined #363
+corruption, fallback and restart witness. The reference tests exercise
+lost publication replies, stale leaders, renewal failure during commit,
+expired and corrupt follower reads, admission refusal and both sides of
+the inline limit. Ten additional runs of the carrier target passed all
+50 tests, including 60 carrier cancellation repetitions across
+both protocols. The [formal runner](../formal/workspace/README.md) at
+`e588677e` checked 19 named Lean theorems and 11 Kani harnesses with 28 covers
+across `mesh-cache-distributed`, `mesh-test-support` and `mesh-transport`.
+The proofs cover the declared size, ranking, accounting and carrier properties.
+The loopback tests supply the I/O and cancellation evidence.
