@@ -8,6 +8,8 @@
 //! Only an operator-installed Ed25519 public key can authorize the resulting
 //! [`VerifiedRecoveryApproval`].
 
+mod version;
+
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -365,17 +367,13 @@ impl RecoveryApprovalVerifier {
             &signed.signature,
         )?;
 
-        if let Some(highest) = highest_accepted_version {
-            if approval.approval_version < highest {
-                return Err(RecoveryError::VersionRollback {
-                    highest,
-                    received: approval.approval_version,
-                });
+        match version::decision(highest_accepted_version, approval.approval_version) {
+            version::Decision::Advance => {}
+            version::Decision::Rollback { highest, received } => {
+                return Err(RecoveryError::VersionRollback { highest, received });
             }
-            if approval.approval_version == highest {
-                return Err(RecoveryError::EqualVersionConflict {
-                    version: approval.approval_version,
-                });
+            version::Decision::Conflict { version } => {
+                return Err(RecoveryError::EqualVersionConflict { version });
             }
         }
 
