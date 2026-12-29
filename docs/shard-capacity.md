@@ -6,6 +6,41 @@ Every host must hold at least **20,000 live exit sessions** and complete at leas
 sessions and 3,000 verified calls per second across the [shard](shards.md).
 No faster host, later second or [single-relay trial](relay-capacity.md) can cover a miss.
 
+## December 29, 2026 AWS control and first full trial
+
+Attested release `8a1dcbc88d0a` ran on three `c7g.2xlarge` relay hosts in
+`us-east-1a`, `us-east-1b` and `us-east-1c`, with one separate authority
+and an `m7g.2xlarge` shared Redis primary using TLS and durable AOF. Three
+separate `c7g.4xlarge` workers connected synthetic WebSocket exits. The relay
+used lazy data attachments, quiet TLS and five-second idle parking.
+
+The three-host pilot verified all 1,700 HTTP requests per relay including
+warmup and held 32 exits per host. The scaled idle run reached 20,000 exits
+per host in 127 seconds with no connection losses, then sampled each relay
+four times per second for 30 seconds. Each sample showed 20,000 device
+sessions and 20,000 sockets. Median RSS was 389.3, 390.7 and 386.9 MiB.
+The highest RSS sampled was 390.7 MiB.
+
+The first 60-second full trial began at 2026-12-29T11:00:40Z. Each worker
+offered 1,250 requests per second over HTTP/2 directly to its owning relay,
+cycling through all 20,000 exits. Each 256-byte POST required status 200,
+the full 256-byte reply and a matching origin receipt. This trial missed
+the throughput and live-session gates.
+
+| Zone | Minimum live sessions | Lowest verified calls/s | Verified calls including warmup and drain | HTTP 503s |
+| --- | ---: | ---: | ---: | ---: |
+| us-east-1a | 17,680 | 1 | 77,154 | 4,096 |
+| us-east-1b | 17,554 | 0 | 77,043 | 4,207 |
+| us-east-1c | 17,750 | 0 | 77,149 | 4,101 |
+
+All relay readiness samples stayed green. The independent worker counts
+showed losses and reconnects during the same window. Relay A logged 4,341
+control closes and 1,810 failed rotation candidate dials in the surrounding
+diagnostic window. EC2 ENA reported zero bandwidth, packet-rate and
+connection-tracking allowance errors. Further tests are required to establish
+where the 503s and connection losses originate. The measurements are for the
+temporary qualification environment. The live demonstration stack is smaller.
+
 ## Check a saved trial offline
 
 Use one opt-in `relay_groups` stdout JSONL file or `-` for stdin. Pin the duration,
