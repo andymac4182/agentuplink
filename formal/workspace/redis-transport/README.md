@@ -7,10 +7,9 @@ It checks their result against widened accounting and reaches exact fit,
 shortage, and overflow cases.
 
 The same suite imports the production RESP2 scanner. Kani checks bounded
-complete status, error, integer, bulk, null bulk and null array replies,
-and that ten top-level RESP3 markers fail with `Syntax`. A separate proof
-checks that the production value reader preserves the layers and limits of
-a complete nested array. The `ErrorLine` and `Violation` definitions in the
+complete status, error, integer, bulk, null bulk, null array and empty array
+replies. It also checks that ten top-level RESP3 markers fail with
+`Syntax`. The Rust scanner tests cover nested arrays and split input. The `ErrorLine` and `Violation` definitions in the
 harness are small adapters; the scanner, limits and reply-value reader are
 the production source. Lean states the exact five-marker RESP2 set and that
 the modeled RESP3 markers are disjoint from it.

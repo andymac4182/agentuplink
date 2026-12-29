@@ -114,23 +114,10 @@ reply_shape!(scanner_accepts_null_array, b"*-1\r\n", |value| matches!(
     value,
     Value::NullArray
 ));
-#[kani::proof]
-#[kani::unwind(6)]
-fn reply_reader_keeps_nested_arrays_separate() {
-    let mut replies = reply::Values::new(b"*1\r\n*1\r\n:2\r\n", 1);
-    let Some(Value::Array(mut outer)) = replies.next() else {
-        panic!("expected outer array");
-    };
-    let Some(Value::Array(mut inner)) = outer.next() else {
-        panic!("expected nested array");
-    };
-    let nested_integer = matches!(inner.next(), Some(Value::Integer(2)));
-    assert!(nested_integer);
-    assert!(inner.next().is_none());
-    assert!(outer.next().is_none());
-    assert!(replies.next().is_none());
-    kani::cover!(nested_integer);
-}
+reply_shape!(scanner_accepts_empty_array, b"*0\r\n", |value| matches!(
+    value,
+    Value::Array(values) if values.is_empty()
+));
 
 #[kani::proof]
 #[kani::unwind(4)]
