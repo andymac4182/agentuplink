@@ -145,6 +145,21 @@ struct Batches {
 }
 
 impl BatchedConnection {
+    /// A script command is built for a single call. Hand its buffers to the
+    /// queue once a slot is available. The other carrier already borrows it.
+    pub(super) async fn query_owned<T: redis::FromRedisValue>(
+        &mut self,
+        command: Cmd,
+    ) -> RedisResult<T> {
+        let Carrier::Batches(batches) = &mut self.carrier else {
+            return command.query_async(self).await;
+        };
+        let mut values = batches.ask(self.deadline, || Work::One(command)).await?;
+        let value = values.pop().ok_or_else(closed)?;
+        // Match Cmd::query_async, including errors nested in an array.
+        Ok(redis::from_redis_value(value.extract_error()?)?)
+    }
+
     pub(super) fn new(connection: MultiplexedConnection) -> Self {
         let (commands, waiting) = mpsc::channel(QUEUE);
         let (silent_tx, silent) = watch::channel(None);
@@ -545,6 +560,86 @@ mod tests {
             reply,
         };
         (item, answer)
+    }
+
+    fn test_queue() -> (BatchedConnection, mpsc::Receiver<Waiting>) {
+        let (commands, waiting) = mpsc::channel(1);
+        let connection = BatchedConnection {
+            carrier: Carrier::Batches(Batches {
+                commands,
+                silent: watch::channel(None).1,
+                ticket: Arc::default(),
+            }),
+            database: 0,
+            deadline: None,
+        };
+        (connection, waiting)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn owned_script_moves_its_buffer_only_into_a_free_slot_and_can_be_cancelled() {
+        let (mut connection, mut waiting) = test_queue();
+        let Carrier::Batches(batches) = &connection.carrier else {
+            unreachable!()
+        };
+        let (first, _answer) = ping();
+        batches.commands.try_send(first).unwrap();
+        let deadline = Instant::now() + DEADLINE;
+        connection.send_before(deadline);
+        let mut script = redis::cmd("EVALSHA");
+        script.arg("script").arg(0);
+        let buffer = |cmd: &Cmd| match cmd.args_iter().next() {
+            Some(redis::Arg::Simple(bytes)) => bytes.as_ptr().addr(),
+            _ => panic!("expected a command name"),
+        };
+        let original = buffer(&script);
+        let queued = {
+            let mut call = std::pin::pin!(connection.query_owned::<String>(script));
+            assert!(poll_once(call.as_mut()).await.is_pending());
+            assert_eq!(waiting.try_recv().unwrap().deadline, None);
+            assert!(waiting.try_recv().is_err());
+            assert!(poll_once(call.as_mut()).await.is_pending());
+            let queued = waiting.try_recv().expect("free slot");
+            assert_eq!(queued.deadline, Some(deadline));
+            let Work::One(cmd) = &queued.work else {
+                panic!("expected one command")
+            };
+            assert_eq!(buffer(cmd), original);
+            queued
+        };
+        assert!(queued.reply.is_closed());
+        assert!(gather(queued, &mut None, &mut waiting).is_empty());
+        assert!(!connection.has_sent());
+    }
+
+    #[tokio::test]
+    async fn owned_script_keeps_redis_reply_conversion_and_nested_errors() {
+        let (mut connection, mut waiting) = test_queue();
+        for reply in [
+            b"*1\r\n$2\r\n42\r\n".as_slice(),
+            b"*1\r\n$1\r\nx\r\n",
+            b"*1\r\n-NOPERM denied\r\n",
+        ] {
+            let value = redis::parse_redis_value(reply).unwrap();
+            let mut outcomes = Vec::new();
+            for owned in [false, true] {
+                let cmd = redis::cmd("EVALSHA");
+                let query = async {
+                    if owned {
+                        connection.query_owned::<Vec<u64>>(cmd).await
+                    } else {
+                        cmd.query_async::<Vec<u64>>(&mut connection).await
+                    }
+                };
+                let respond = async {
+                    let queued = waiting.recv().await.unwrap();
+                    queued.reply.send(Ok(vec![value.clone()])).unwrap();
+                };
+                let (result, ()) = tokio::join!(query, respond);
+                outcomes.push(result.map_err(|error| error.kind()));
+            }
+            assert_eq!(outcomes[0], outcomes[1]);
+        }
     }
 
     /// Each timeout wakes the next producer synchronously. Holding all

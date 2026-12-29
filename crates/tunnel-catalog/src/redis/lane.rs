@@ -1826,11 +1826,10 @@ async fn run_script<T: FromRedisValue>(
 ) -> Result<T, RedisError> {
     let placeholder = bound_run_id();
     let command = run_bound_script_command("EVALSHA", hash, keys, args, placeholder, run_id);
-    match command.query_async::<T>(connection).await {
+    match connection.query_owned(command).await {
         Err(error) if is_noscript(&error) => {
-            run_bound_script_command("EVAL", source, keys, args, placeholder, run_id)
-                .query_async::<T>(connection)
-                .await
+            let command = run_bound_script_command("EVAL", source, keys, args, placeholder, run_id);
+            connection.query_owned(command).await
         }
         result => result,
     }
@@ -1844,17 +1843,27 @@ fn run_bound_script_command(
     placeholder: &str,
     run_id: &str,
 ) -> redis::Cmd {
-    let mut command = redis::cmd(command_name);
-    command.arg(script).arg(keys.len() as i64);
-    for key in keys {
-        command.arg(key);
-    }
-    for arg in args {
-        command.arg(if arg == placeholder {
+    let bound = args.iter().map(|arg| {
+        if arg == placeholder {
             run_id
         } else {
             arg.as_str()
-        });
+        }
+    });
+    // Cmd stores one offset per argument and all its bytes in a second
+    // buffer. Allow 20 bytes for the decimal key count.
+    let bytes = command_name.len()
+        + script.len()
+        + 20
+        + keys.iter().map(String::len).sum::<usize>()
+        + bound.clone().map(str::len).sum::<usize>();
+    let mut command = redis::Cmd::with_capacity(3 + keys.len() + args.len(), bytes);
+    command.arg(command_name).arg(script).arg(keys.len() as i64);
+    for key in keys {
+        command.arg(key);
+    }
+    for arg in bound {
+        command.arg(arg);
     }
     command
 }
@@ -1916,6 +1925,92 @@ mod tests {
     /// A stalled authority: one reply takes longer than the operation
     /// deadline even with no other caller queued.
     const STALLED_REPLY_DELAY: Duration = Duration::from_millis(2_600);
+
+    #[test]
+    fn bound_script_bytes_keep_keys_and_replace_only_exact_argument_markers() {
+        let marker = bound_run_id();
+        let embedded = format!("prefix-{marker}");
+        let keys = [marker.to_owned(), "key\r\n二".to_owned()];
+        let args = [
+            marker.to_owned(),
+            String::new(),
+            embedded.clone(),
+            marker.to_owned(),
+        ];
+        let run = "r".repeat(128);
+        for (name, script) in [("EVALSHA", "hash"), ("EVAL", "return ARGV[1]\n")] {
+            let command = run_bound_script_command(name, script, &keys, &args, marker, &run);
+            let expected = redis::cmd(name)
+                .arg(script)
+                .arg(2)
+                .arg(marker)
+                .arg("key\r\n二")
+                .arg(&run)
+                .arg("")
+                .arg(&embedded)
+                .arg(&run)
+                .get_packed_command();
+            assert_eq!(command.get_packed_command(), expected);
+            let empty = run_bound_script_command(name, script, &[], &[], marker, &run);
+            assert_eq!(
+                empty.get_packed_command(),
+                redis::cmd(name).arg(script).arg(0).get_packed_command()
+            );
+        }
+    }
+
+    /// Compare command construction and the copy at batch handoff in isolation.
+    /// Run in release mode with --ignored --nocapture on an otherwise idle host.
+    #[test]
+    #[ignore = "local Redis script command cost, no server required"]
+    fn measure_owned_script_command() {
+        use std::hint::black_box;
+
+        const CALLS: u32 = 100_000;
+        let hash = "a".repeat(40);
+        let run = "r".repeat(40);
+        let marker = bound_run_id();
+        // Field lengths of a fleet device challenge, with a bound run argument.
+        let keys = [217, 148, 107, 144, 182, 188, 87, 81, 144].map(|n| "k".repeat(n));
+        let mut args = [16, 16, 7, 7, 38, 0, 64, 64, 36, 36].map(|n| "a".repeat(n));
+        args[5] = marker.to_owned();
+        let previous = || {
+            let mut command = redis::cmd("EVALSHA");
+            command.arg(&hash).arg(keys.len() as i64);
+            for key in &keys {
+                command.arg(key);
+            }
+            for arg in &args {
+                command.arg(if arg == marker {
+                    run.as_str()
+                } else {
+                    arg.as_str()
+                });
+            }
+            black_box(&command).clone()
+        };
+        let owned = || run_bound_script_command("EVALSHA", &hash, &keys, &args, marker, &run);
+        assert_eq!(
+            previous().get_packed_command(),
+            owned().get_packed_command()
+        );
+        let measure = |build: &dyn Fn() -> redis::Cmd| {
+            let start = Instant::now();
+            for _ in 0..CALLS {
+                black_box(build());
+            }
+            start.elapsed().as_nanos() / u128::from(CALLS)
+        };
+        for round in 0..6 {
+            let (before, after) = if round % 2 == 0 {
+                (measure(&previous), measure(&owned))
+            } else {
+                let after = measure(&owned);
+                (measure(&previous), after)
+            };
+            println!("script command ns/call, previous={before}, owned={after}");
+        }
+    }
 
     #[test]
     fn cached_reads_keep_reserved_run_argument_rejection_and_exact_noscript_gate() {
