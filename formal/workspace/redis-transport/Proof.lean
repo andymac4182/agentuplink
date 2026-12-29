@@ -562,3 +562,132 @@ theorem each_binary_broadcast_prefix_has_at_least_eighteen_wire_bytes
   omega
 
 end RedisTracking
+
+namespace RedisScriptDebug
+
+inductive Mode where
+  | yes
+  | sync
+  | no
+  deriving DecidableEq
+
+inductive Persistence where
+  | forkedRollback
+  | synchronousRetained
+  deriving DecidableEq
+
+def persistence : Mode → Option Persistence
+  | .yes => some .forkedRollback
+  | .sync => some .synchronousRetained
+  | .no => none
+
+inductive Phase where
+  | setting
+  | eval
+  | logs
+  | command
+  | finalReply
+  | abandoned
+  deriving DecidableEq
+
+inductive State where
+  | disabled
+  | setting (mode : Mode) (previous : Option Mode)
+  | enabled (mode : Mode)
+  | writingEval (mode : Mode)
+  | awaitingOutput (mode : Mode)
+  | readingOutput (mode : Mode)
+  | awaitingCommand (mode : Mode)
+  | writingCommand (mode : Mode)
+  | awaitingFinalReply (mode : Mode)
+  | readingFinalReply (mode : Mode)
+  | complete (mode : Mode)
+  | rejected (mode : Mode)
+  | uncertain (mode : Mode) (phase : Phase)
+  deriving DecidableEq
+
+inductive Event where
+  | set (mode : Mode)
+  | setAcknowledged
+  | setRejected
+  | beginEval
+  | evalWritten
+  | evalUnsent
+  | beginRead
+  | logsRead
+  | endMarkerRead
+  | evalRejected
+  | beginCommand
+  | commandWritten
+  | commandUnsent
+  | beginFinalReply
+  | finalReplyRead
+  | failed
+  | abandoned
+  deriving DecidableEq
+
+def transition : State → Event → Option State
+  | .disabled, .set mode => some (.setting mode none)
+  | .enabled previous, .set mode => some (.setting mode (some previous))
+  | .complete previous, .set mode => some (.setting mode (some previous))
+  | .rejected previous, .set mode => some (.setting mode (some previous))
+  | .setting .yes _, .setAcknowledged => some (.enabled .yes)
+  | .setting .sync _, .setAcknowledged => some (.enabled .sync)
+  | .setting .no _, .setAcknowledged => some .disabled
+  | .setting _ none, .setRejected => some .disabled
+  | .setting _ (some previous), .setRejected => some (.enabled previous)
+  | .enabled mode, .beginEval => some (.writingEval mode)
+  | .writingEval mode, .evalWritten => some (.awaitingOutput mode)
+  | .writingEval mode, .evalUnsent => some (.enabled mode)
+  | .awaitingOutput mode, .beginRead => some (.readingOutput mode)
+  | .readingOutput mode, .logsRead => some (.awaitingCommand mode)
+  | .readingOutput mode, .endMarkerRead => some (.awaitingFinalReply mode)
+  | .readingOutput mode, .evalRejected => some (.rejected mode)
+  | .awaitingCommand mode, .beginCommand => some (.writingCommand mode)
+  | .writingCommand mode, .commandWritten => some (.awaitingOutput mode)
+  | .writingCommand mode, .commandUnsent => some (.awaitingCommand mode)
+  | .awaitingFinalReply mode, .beginFinalReply => some (.readingFinalReply mode)
+  | .readingFinalReply mode, .finalReplyRead => some (.complete mode)
+  | state, .failed => match state with
+      | .setting mode _ => some (.uncertain mode .setting)
+      | .writingEval mode => some (.uncertain mode .eval)
+      | .awaitingOutput mode | .readingOutput mode => some (.uncertain mode .logs)
+      | .awaitingCommand mode | .writingCommand mode => some (.uncertain mode .command)
+      | .awaitingFinalReply mode | .readingFinalReply mode => some (.uncertain mode .finalReply)
+      | _ => none
+  | state, .abandoned => match state with
+      | .setting mode _ | .enabled mode | .writingEval mode | .awaitingOutput mode
+      | .readingOutput mode | .awaitingCommand mode | .writingCommand mode
+      | .awaitingFinalReply mode | .readingFinalReply mode => some (.uncertain mode .abandoned)
+      | _ => none
+  | _, _ => none
+
+theorem yes_sync_and_no_keep_distinct_persistence :
+    persistence .yes = some .forkedRollback ∧
+    persistence .sync = some .synchronousRetained ∧ persistence .no = none := by
+  rfl
+
+theorem end_marker_requires_a_separate_final_reply :
+    transition (.readingOutput .sync) .endMarkerRead = some (.awaitingFinalReply .sync) ∧
+    transition (.awaitingFinalReply .sync) .finalReplyRead = none ∧
+    transition (.awaitingFinalReply .sync) .beginFinalReply = some (.readingFinalReply .sync) := by
+  rfl
+
+theorem final_reply_keeps_the_selected_mode :
+    transition (.readingFinalReply .yes) .finalReplyRead = some (.complete .yes) ∧
+    transition (.readingFinalReply .sync) .finalReplyRead = some (.complete .sync) ∧
+    transition (.complete .sync) (.set .no) = some (.setting .no (some .sync)) := by
+  rfl
+
+theorem one_debugger_command_returns_to_output_phase :
+    transition (.awaitingCommand .yes) .beginCommand = some (.writingCommand .yes) ∧
+    transition (.writingCommand .yes) .commandWritten = some (.awaitingOutput .yes) ∧
+    transition (.writingCommand .yes) .commandUnsent = some (.awaitingCommand .yes) := by
+  rfl
+
+theorem failure_preserves_mode_and_terminal_phase :
+    transition (.readingFinalReply .yes) .failed = some (.uncertain .yes .finalReply) ∧
+    transition (.awaitingCommand .sync) .abandoned = some (.uncertain .sync .abandoned) := by
+  rfl
+
+end RedisScriptDebug

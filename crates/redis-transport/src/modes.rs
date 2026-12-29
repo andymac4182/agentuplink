@@ -15,6 +15,7 @@ use crate::{
     },
     reply::Value,
     request::{Place, Reply, Request},
+    script_debug::{ScriptDebugMode, state::State as ScriptDebugState},
 };
 
 /// A checked Redis connection that has one owner and is never shared or
@@ -23,9 +24,10 @@ use crate::{
 /// Generic [`Request`] use still refuses connection-scoped commands. This
 /// handle is the only public route to the typed modes implemented here.
 pub struct Exclusive<S, I> {
-    line: Option<Line<S>>,
+    pub(crate) line: Option<Line<S>>,
     identity: I,
     generation: u64,
+    pub(crate) script_debug: ScriptDebugState,
 }
 
 impl<V, D> Factory<V, D>
@@ -53,6 +55,7 @@ impl<S, I> Verified<S, I> {
             line: Some(self.line),
             identity: self.identity,
             generation,
+            script_debug: ScriptDebugState::Disabled,
         }
     }
 }
@@ -75,6 +78,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I> Exclusive<S, I> {
     /// A canceled or uncertain operation retires the socket. It is never
     /// replayed and this handle cannot return it to a pool.
     pub async fn run(&mut self, request: Request, deadline: Instant) -> Result<Reply, Error> {
+        if !matches!(self.script_debug, ScriptDebugState::Disabled) {
+            return Err(Error::unsent(
+                Kind::Refused("SCRIPT DEBUG requires its caller-owned session API"),
+                Stage::Check,
+            ));
+        }
         if request.place() > Place::Leased {
             return Err(Error::unsent(
                 Kind::Refused("the command is not valid on an exclusive connection"),
@@ -107,6 +116,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I> Exclusive<S, I> {
     /// alone is never allowed to consume a later caller's command. No retry is
     /// attempted if either write or reply becomes uncertain.
     pub async fn asking(&mut self, request: Request, deadline: Instant) -> Result<Reply, Error> {
+        if !matches!(self.script_debug, ScriptDebugState::Disabled) {
+            return Err(Error::unsent(
+                Kind::Refused("SCRIPT DEBUG must be disabled before another connection mode"),
+                Stage::Check,
+            ));
+        }
         let commands = request.command_count();
         if !asking_target_is_single(commands)
             || !matches!(request.place(), Place::Shared | Place::Leased)
@@ -249,6 +264,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I> Exclusive<S, I> {
     }
 
     async fn set_mode(&mut self, request: Request, deadline: Instant) -> Result<Reply, Error> {
+        if !matches!(self.script_debug, ScriptDebugState::Disabled) {
+            return Err(Error::unsent(
+                Kind::Refused("SCRIPT DEBUG must be disabled before another connection mode"),
+                Stage::Check,
+            ));
+        }
         if deadline <= Instant::now() {
             return Err(Error::unsent(Kind::TimedOut, Stage::Reply));
         }

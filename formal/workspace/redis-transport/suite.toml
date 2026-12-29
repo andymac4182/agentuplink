@@ -50,6 +50,11 @@ theorems = [
     "RedisTracking.optout_is_the_only_mode_that_admits_caching_no",
     "RedisTracking.tracking_lifecycle_keeps_the_first_terminal_reason",
     "RedisTracking.each_binary_broadcast_prefix_has_at_least_eighteen_wire_bytes",
+    "RedisScriptDebug.yes_sync_and_no_keep_distinct_persistence",
+    "RedisScriptDebug.end_marker_requires_a_separate_final_reply",
+    "RedisScriptDebug.final_reply_keeps_the_selected_mode",
+    "RedisScriptDebug.one_debugger_command_returns_to_output_phase",
+    "RedisScriptDebug.failure_preserves_mode_and_terminal_phase",
 ]
 
 [harnesses]
@@ -87,3 +92,7 @@ tracking_modes_only_admit_their_matching_cache_mark = 5
 broadcast_prefix_preflight_is_exact_and_never_exceeds_limit = 4
 broadcast_prefix_preflight_rejects_machine_width_overflow = 1
 tracking_lifecycle_preserves_the_first_terminal_reason = 4
+script_debug_modes_preserve_their_persistence_semantics = 3
+script_debug_end_marker_requires_a_distinct_final_reply = 4
+script_debug_command_returns_to_output_only_after_one_write = 3
+script_debug_uncertainty_keeps_mode_and_exchange_phase = 3

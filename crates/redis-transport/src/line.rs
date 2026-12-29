@@ -92,6 +92,7 @@ impl Open {
 pub(crate) struct Line<S> {
     stream: S,
     scanner: Scanner,
+    base_limits: ReplyLimits,
     /// Bytes read beyond a completed streaming Pub/Sub frame.
     pending: Vec<u8>,
     /// From the first byte of a request until its last answer.
@@ -104,6 +105,7 @@ impl<S> Line<S> {
         Self {
             stream,
             scanner: Scanner::new(limits),
+            base_limits: limits,
             pending: Vec::new(),
             busy: false,
             open: Open::default(),
@@ -116,6 +118,10 @@ impl<S> Line<S> {
 
     pub(crate) fn limit(&mut self, limits: ReplyLimits) {
         self.scanner = Scanner::new(limits);
+    }
+
+    pub(crate) fn restore_limit(&mut self) {
+        self.scanner = Scanner::new(self.base_limits);
     }
 
     /// Whether the next caller can have it as if it were new.
@@ -319,6 +325,114 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
                     Sent::Unknown
                 },
             )),
+        };
+        caller.keep();
+        result
+    }
+
+    /// Write one bounded command without reading its response. SCRIPT DEBUG
+    /// uses this for one EVAL/EVALSHA and for one caller-supplied LDB command;
+    /// the caller then pulls each RESP2 frame with `read_stream_reply`.
+    pub(crate) async fn write_debug_command(
+        &mut self,
+        request: Request,
+        max_bytes: usize,
+        eval_only: bool,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        let mut caller = request
+            .close()
+            .ok_or_else(|| Error::unsent(Kind::Closed, Stage::Check))?;
+        let valid = caller.parcel_mut().is_some_and(|parcel| {
+            if parcel.commands != 1 || parcel.bytes.len() > max_bytes {
+                return false;
+            }
+            if !eval_only {
+                return true;
+            }
+            let Some(Value::Array(mut words)) = Values::new(&parcel.bytes, 1).next() else {
+                return false;
+            };
+            matches!(words.next(), Some(Value::Bulk(name)) if
+                name.eq_ignore_ascii_case(b"EVAL") || name.eq_ignore_ascii_case(b"EVALSHA"))
+        });
+        if !valid {
+            caller.keep();
+            return Err(Error::unsent(
+                Kind::Refused(if eval_only {
+                    "debug evaluation requires one bounded EVAL or EVALSHA"
+                } else {
+                    "a Lua debugger command must be one bounded request"
+                }),
+                Stage::Check,
+            ));
+        }
+        if deadline <= Instant::now() {
+            caller.keep();
+            return Err(Error::unsent(Kind::TimedOut, Stage::Reply));
+        }
+        if !self.is_clean() || !self.is_quiet() {
+            caller.keep();
+            return Err(Error::unsent(Kind::Closed, Stage::Reply));
+        }
+
+        let bytes = caller
+            .parcel_mut()
+            .map_or(&[][..], |parcel| parcel.bytes.as_slice());
+        let mut written = 0;
+        self.busy = true;
+        let stream = &mut self.stream;
+        let write = timeout_at(
+            deadline,
+            poll_fn(|context| {
+                while written < bytes.len() {
+                    match Pin::new(&mut *stream).poll_write(context, &bytes[written..]) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(0)) => return Poll::Ready(Err(Kind::Closed)),
+                        Poll::Ready(Ok(count)) => written += count,
+                        Poll::Ready(Err(error)) => return Poll::Ready(Err(broken(&error))),
+                    }
+                }
+                Poll::Ready(
+                    ready!(Pin::new(&mut *stream).poll_flush(context))
+                        .map_err(|error| broken(&error)),
+                )
+            }),
+        )
+        .await;
+        let result = match write {
+            Ok(Ok(())) => {
+                self.busy = false;
+                Ok(())
+            }
+            Ok(Err(kind)) => {
+                if written == 0 {
+                    self.busy = false;
+                }
+                Err(Error::new(
+                    kind,
+                    Stage::Reply,
+                    if written == 0 {
+                        Sent::No
+                    } else {
+                        Sent::Unknown
+                    },
+                ))
+            }
+            Err(_) => {
+                if written == 0 {
+                    self.busy = false;
+                }
+                Err(Error::new(
+                    Kind::TimedOut,
+                    Stage::Reply,
+                    if written == 0 {
+                        Sent::No
+                    } else {
+                        Sent::Unknown
+                    },
+                ))
+            }
         };
         caller.keep();
         result

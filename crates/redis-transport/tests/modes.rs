@@ -3,8 +3,9 @@
 use std::time::Duration;
 
 use redis_transport::{
-    ClientMode, ConnectConfig, Dial, Error, Factory, Fresh, Kind, Login, Place, Request, Sent,
-    Value, Verify,
+    ClientMode, ConnectConfig, Dial, Error, Factory, Fresh, Kind, Login, Place, Request,
+    ScriptDebugConfig, ScriptDebugEvent, ScriptDebugMode, ScriptDebugPersistence, ScriptDebugPhase,
+    ScriptDebugStatus, Sent, Value, Verify,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
@@ -552,5 +553,316 @@ async fn client_mode_reply_wait_uses_the_original_deadline() {
         .unwrap_err();
     assert_eq!(error.kind(), &Kind::TimedOut);
     assert_eq!(error.sent(), Sent::Unknown);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn lua_debug_yes_and_sync_read_the_marker_then_the_separate_eval_reply() {
+    let (factory, mut peers) = factory();
+    let server = tokio::spawn(async move {
+        for (mode, word) in [
+            (ScriptDebugMode::Yes, "YES"),
+            (ScriptDebugMode::Sync, "SYNC"),
+        ] {
+            let mut peer = peers.recv().await.unwrap();
+            checked(&mut peer).await;
+            let mode_command = format!(
+                "*3\r\n$6\r\nSCRIPT\r\n$5\r\nDEBUG\r\n${}\r\n{word}\r\n",
+                word.len()
+            );
+            expect(&mut peer, mode_command.as_bytes()).await;
+            peer.write_all(b"+OK\r\n").await.unwrap();
+            expect(
+                &mut peer,
+                b"*3\r\n$4\r\nEVAL\r\n$12\r\nreturn 1 + 2\r\n$1\r\n0\r\n",
+            )
+            .await;
+            peer.write_all(b"*1\r\n+-> 1 return 1 + 2\r\n")
+                .await
+                .unwrap();
+            expect(&mut peer, b"*1\r\n$8\r\ncontinue\r\n").await;
+            // The end marker is one debugger array; the integer is the distinct EVAL reply.
+            peer.write_all(b"*1\r\n+<endsession>\r\n:3\r\n")
+                .await
+                .unwrap();
+            expect(
+                &mut peer,
+                b"*3\r\n$6\r\nSCRIPT\r\n$5\r\nDEBUG\r\n$2\r\nNO\r\n",
+            )
+            .await;
+            peer.write_all(b"+OK\r\n").await.unwrap();
+            let mut byte = [0; 1];
+            assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
+        }
+    });
+
+    for mode in [ScriptDebugMode::Yes, ScriptDebugMode::Sync] {
+        let mut connection = factory.connect_exclusive(deadline()).await.unwrap();
+        connection.script_debug(mode, deadline()).await.unwrap();
+        assert_eq!(
+            connection.script_debug_status(),
+            ScriptDebugStatus::Enabled(mode)
+        );
+        let refused = connection
+            .run(Request::new("PING"), deadline())
+            .await
+            .unwrap_err();
+        assert!(matches!(refused.kind(), Kind::Refused(_)));
+        assert_eq!(refused.sent(), Sent::No);
+        let refused = connection
+            .eval_debug(
+                Request::new("PING"),
+                ScriptDebugConfig::default(),
+                deadline(),
+            )
+            .await
+            .err()
+            .expect("ordinary commands cannot start an LDB session");
+        assert_eq!(refused.mode(), Some(mode));
+        assert_eq!(refused.error().sent(), Sent::No);
+
+        let mut config = ScriptDebugConfig::default();
+        config.max_command_bytes = 64;
+        config.max_reply_bytes = b"*1\r\n+-> 1 return 1 + 2\r\n".len()
+            + b"*1\r\n+<endsession>\r\n".len()
+            + b":3\r\n".len();
+        let mut session = connection
+            .eval_debug(
+                Request::new("EVAL").arg("return 1 + 2").arg("0"),
+                config,
+                deadline(),
+            )
+            .await
+            .unwrap();
+        let ScriptDebugEvent::Logs(frame) = session.next(deadline()).await.unwrap() else {
+            panic!("expected initial debugger logs");
+        };
+        assert!(matches!(
+            frame.messages().next(),
+            Some(Value::Status(b"-> 1 return 1 + 2"))
+        ));
+        let too_large = session
+            .command(Request::new("continue").arg("x".repeat(64)), deadline())
+            .await
+            .unwrap_err();
+        assert_eq!(too_large.mode(), Some(mode));
+        assert_eq!(too_large.error().sent(), Sent::No);
+        assert_eq!(session.status(), ScriptDebugStatus::AwaitingCommand(mode));
+        session
+            .command(Request::new("continue"), deadline())
+            .await
+            .unwrap();
+        let ScriptDebugEvent::Finished {
+            mode: finished_mode,
+            reply,
+        } = session.next(deadline()).await.unwrap()
+        else {
+            panic!("expected final EVAL reply");
+        };
+        assert_eq!(finished_mode, mode);
+        assert_eq!(reply.value(), Value::Integer(3));
+        assert_eq!(
+            mode.persistence(),
+            Some(match mode {
+                ScriptDebugMode::Yes => ScriptDebugPersistence::ForkedRollback,
+                ScriptDebugMode::Sync => ScriptDebugPersistence::SynchronousRetained,
+                ScriptDebugMode::No => unreachable!(),
+            })
+        );
+        assert_eq!(session.status(), ScriptDebugStatus::Complete(mode));
+        drop(session);
+        connection
+            .script_debug(ScriptDebugMode::No, deadline())
+            .await
+            .unwrap();
+        assert_eq!(
+            connection.script_debug_status(),
+            ScriptDebugStatus::Disabled
+        );
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn lua_debug_no_is_explicit_and_restores_generic_exclusive_use() {
+    let (factory, mut peers) = factory();
+    let server = tokio::spawn(async move {
+        let mut peer = peers.recv().await.unwrap();
+        checked(&mut peer).await;
+        expect(
+            &mut peer,
+            b"*3\r\n$6\r\nSCRIPT\r\n$5\r\nDEBUG\r\n$2\r\nNO\r\n",
+        )
+        .await;
+        peer.write_all(b"+OK\r\n").await.unwrap();
+        expect(
+            &mut peer,
+            b"*3\r\n$4\r\nEVAL\r\n$12\r\nreturn 1 + 2\r\n$1\r\n0\r\n",
+        )
+        .await;
+        peer.write_all(b":3\r\n").await.unwrap();
+        expect(&mut peer, b"*1\r\n$4\r\nPING\r\n").await;
+        peer.write_all(b"+PONG\r\n").await.unwrap();
+    });
+
+    let mut connection = factory.connect_exclusive(deadline()).await.unwrap();
+    connection
+        .script_debug(ScriptDebugMode::No, deadline())
+        .await
+        .unwrap();
+    assert_eq!(
+        connection.script_debug_status(),
+        ScriptDebugStatus::Disabled
+    );
+    assert_eq!(
+        connection
+            .run(
+                Request::new("EVAL").arg("return 1 + 2").arg("0"),
+                deadline(),
+            )
+            .await
+            .unwrap()
+            .value(),
+        Value::Integer(3)
+    );
+    assert_eq!(
+        connection
+            .run(Request::new("PING"), deadline())
+            .await
+            .unwrap()
+            .value(),
+        Value::Status(b"PONG")
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn lua_debug_cancellation_at_final_reply_preserves_sync_uncertainty() {
+    let (factory, mut peers) = factory();
+    let (marker_sent, marker_ready) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut peer = peers.recv().await.unwrap();
+        checked(&mut peer).await;
+        expect(
+            &mut peer,
+            b"*3\r\n$6\r\nSCRIPT\r\n$5\r\nDEBUG\r\n$4\r\nSYNC\r\n",
+        )
+        .await;
+        peer.write_all(b"+OK\r\n").await.unwrap();
+        expect(
+            &mut peer,
+            b"*3\r\n$4\r\nEVAL\r\n$12\r\nreturn 1 + 2\r\n$1\r\n0\r\n",
+        )
+        .await;
+        peer.write_all(b"*1\r\n+-> 1 return 1 + 2\r\n")
+            .await
+            .unwrap();
+        expect(&mut peer, b"*1\r\n$8\r\ncontinue\r\n").await;
+        peer.write_all(b"*1\r\n+<endsession>\r\n").await.unwrap();
+        let _ = marker_sent.send(());
+        let mut byte = [0; 1];
+        assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
+    });
+
+    let mut connection = factory.connect_exclusive(deadline()).await.unwrap();
+    connection
+        .script_debug(ScriptDebugMode::Sync, deadline())
+        .await
+        .unwrap();
+    let mut session = connection
+        .eval_debug(
+            Request::new("EVAL").arg("return 1 + 2").arg("0"),
+            ScriptDebugConfig::default(),
+            deadline(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.next(deadline()).await.unwrap(),
+        ScriptDebugEvent::Logs(_)
+    ));
+    session
+        .command(Request::new("continue"), deadline())
+        .await
+        .unwrap();
+    marker_ready.await.unwrap();
+    let mut next = Box::pin(session.next(deadline()));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(matches!(
+        std::future::Future::poll(next.as_mut(), &mut context),
+        std::task::Poll::Pending
+    ));
+    drop(next);
+    assert_eq!(
+        session.status(),
+        ScriptDebugStatus::Uncertain {
+            mode: ScriptDebugMode::Sync,
+            phase: ScriptDebugPhase::FinalReply,
+        }
+    );
+    drop(session);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn lua_debug_lost_final_reply_reports_yes_rollback_mode() {
+    let (factory, mut peers) = factory();
+    let server = tokio::spawn(async move {
+        let mut peer = peers.recv().await.unwrap();
+        checked(&mut peer).await;
+        expect(
+            &mut peer,
+            b"*3\r\n$6\r\nSCRIPT\r\n$5\r\nDEBUG\r\n$3\r\nYES\r\n",
+        )
+        .await;
+        peer.write_all(b"+OK\r\n").await.unwrap();
+        expect(
+            &mut peer,
+            b"*3\r\n$4\r\nEVAL\r\n$12\r\nreturn 1 + 2\r\n$1\r\n0\r\n",
+        )
+        .await;
+        peer.write_all(b"*1\r\n+-> 1 return 1 + 2\r\n")
+            .await
+            .unwrap();
+        expect(&mut peer, b"*1\r\n$8\r\ncontinue\r\n").await;
+        peer.write_all(b"*1\r\n+<endsession>\r\n").await.unwrap();
+    });
+
+    let mut connection = factory.connect_exclusive(deadline()).await.unwrap();
+    connection
+        .script_debug(ScriptDebugMode::Yes, deadline())
+        .await
+        .unwrap();
+    let mut session = connection
+        .eval_debug(
+            Request::new("EVAL").arg("return 1 + 2").arg("0"),
+            ScriptDebugConfig::default(),
+            deadline(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.next(deadline()).await.unwrap(),
+        ScriptDebugEvent::Logs(_)
+    ));
+    session
+        .command(Request::new("continue"), deadline())
+        .await
+        .unwrap();
+    let error = session.next(deadline()).await.unwrap_err();
+    assert_eq!(error.mode(), Some(ScriptDebugMode::Yes));
+    assert_eq!(
+        error.persistence(),
+        Some(ScriptDebugPersistence::ForkedRollback)
+    );
+    assert_eq!(error.phase(), ScriptDebugPhase::FinalReply);
+    assert_eq!(error.error().sent(), Sent::Unknown);
+    assert_eq!(
+        session.status(),
+        ScriptDebugStatus::Uncertain {
+            mode: ScriptDebugMode::Yes,
+            phase: ScriptDebugPhase::FinalReply,
+        }
+    );
     server.await.unwrap();
 }

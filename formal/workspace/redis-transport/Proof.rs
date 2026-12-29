@@ -44,6 +44,9 @@ mod reply_control_state;
 #[path = "../../../crates/redis-transport/src/tracking/state.rs"]
 mod tracking_state;
 
+#[path = "../../../crates/redis-transport/src/script_debug/state.rs"]
+mod script_debug_state;
+
 #[kani::proof]
 fn declared_items_fit_only_with_overhead_and_minimum_wire_bytes() {
     let bytes: usize = kani::any();
@@ -841,6 +844,104 @@ fn tracking_lifecycle_preserves_the_first_terminal_reason() {
     kani::cover!(lifecycle == Lifecycle::Active && event == LifecycleEvent::Lost);
     kani::cover!(lifecycle == Lifecycle::Disabled && event == LifecycleEvent::Lost);
     kani::cover!(lifecycle == Lifecycle::Lost && event == LifecycleEvent::Disabled);
+}
+
+#[kani::proof]
+fn script_debug_modes_preserve_their_persistence_semantics() {
+    use script_debug_state::{ScriptDebugMode as Mode, ScriptDebugPersistence as Persistence};
+
+    let index: u8 = kani::any();
+    kani::assume(index < 3);
+    let mode = match index {
+        0 => Mode::Yes,
+        1 => Mode::Sync,
+        _ => Mode::No,
+    };
+    let expected = match index {
+        0 => Some(Persistence::ForkedRollback),
+        1 => Some(Persistence::SynchronousRetained),
+        _ => None,
+    };
+    assert_eq!(mode.persistence(), expected);
+    kani::cover!(mode == Mode::Yes);
+    kani::cover!(mode == Mode::Sync);
+    kani::cover!(mode == Mode::No);
+}
+
+#[kani::proof]
+fn script_debug_end_marker_requires_a_distinct_final_reply() {
+    use script_debug_state::{Event, ScriptDebugMode as Mode, State, transition};
+
+    let mode = if kani::any() { Mode::Yes } else { Mode::Sync };
+    assert_eq!(transition(State::Disabled, Event::BeginEval), None);
+    let enabled = transition(State::Disabled, Event::Set(mode)).unwrap();
+    let enabled = transition(enabled, Event::SetAcknowledged).unwrap();
+    let writing = transition(enabled, Event::BeginEval).unwrap();
+    let output = transition(writing, Event::EvalWritten).unwrap();
+    let reading = transition(output, Event::BeginRead).unwrap();
+    let final_reply = transition(reading, Event::EndMarkerRead).unwrap();
+    assert!(matches!(final_reply, State::AwaitingFinalReply(actual) if actual == mode));
+    assert_eq!(transition(final_reply, Event::FinalReplyRead), None);
+    let reading_final = transition(final_reply, Event::BeginFinalReply).unwrap();
+    assert_eq!(
+        transition(reading_final, Event::FinalReplyRead),
+        Some(State::Complete(mode))
+    );
+    assert_eq!(
+        transition(State::Complete(mode), Event::Set(Mode::No)),
+        Some(State::Setting {
+            mode: Mode::No,
+            previous: Some(mode),
+        })
+    );
+    kani::cover!(mode == Mode::Yes);
+    kani::cover!(mode == Mode::Sync);
+    kani::cover!(transition(State::Disabled, Event::BeginEval).is_none());
+    kani::cover!(transition(final_reply, Event::FinalReplyRead).is_none());
+}
+
+#[kani::proof]
+fn script_debug_command_returns_to_output_only_after_one_write() {
+    use script_debug_state::{Event, ScriptDebugMode as Mode, State, transition};
+
+    let mode = if kani::any() { Mode::Yes } else { Mode::Sync };
+    let waiting = State::AwaitingCommand(mode);
+    let writing = transition(waiting, Event::BeginCommand).unwrap();
+    assert_eq!(transition(writing, Event::CommandWritten), Some(State::AwaitingOutput(mode)));
+    assert_eq!(transition(writing, Event::CommandUnsent), Some(waiting));
+    assert_eq!(transition(waiting, Event::EndMarkerRead), None);
+    kani::cover!(mode == Mode::Yes);
+    kani::cover!(mode == Mode::Sync);
+    kani::cover!(matches!(writing, State::WritingCommand(_)));
+}
+
+#[kani::proof]
+fn script_debug_uncertainty_keeps_mode_and_exchange_phase() {
+    use script_debug_state::{
+        Event, ScriptDebugMode as Mode, ScriptDebugPhase as Phase, State, transition,
+    };
+
+    let mode = if kani::any() { Mode::Yes } else { Mode::Sync };
+    assert_eq!(
+        transition(State::ReadingFinalReply(mode), Event::Failed),
+        Some(State::Uncertain {
+            mode,
+            phase: Phase::FinalReply,
+        })
+    );
+    assert_eq!(
+        transition(State::AwaitingCommand(mode), Event::Abandoned),
+        Some(State::Uncertain {
+            mode,
+            phase: Phase::Abandoned,
+        })
+    );
+    kani::cover!(mode == Mode::Yes);
+    kani::cover!(mode == Mode::Sync);
+    kani::cover!(matches!(
+        transition(State::AwaitingCommand(mode), Event::Abandoned),
+        Some(State::Uncertain { phase: Phase::Abandoned, .. })
+    ));
 }
 
 #[path = "../../../crates/redis-transport/src/replication/limits.rs"]

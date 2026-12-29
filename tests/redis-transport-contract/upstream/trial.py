@@ -44,6 +44,7 @@ CONTRACT_LIVE = {
     "setup::removed_user", "transaction::read_only", "runtime::closed", "runtime::drop_blocked_lease",
     "server::disposable::forced_owner_exit_cleans_up_redis",
     "server::disposable::teardown_reports_a_deadline_and_a_missing_directory",
+    "scripts::lua_debug_yes_sync_and_no_use_bounded_owned_sessions",
 }
 REAL_LIVE = {
     "occupied_plain_port_is_never_probed", "occupied_tls_port_is_never_probed",

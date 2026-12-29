@@ -51,8 +51,8 @@ does not need a typed implementation for each Redis command. `Request`
 accepts binary arguments, and ordinary commands that produce one RESP2 reply
 can use the shared lane. The classifier moves transaction and blocking
 operations to a lease and refuses connection modes; the separately verified
-exclusive API explicitly exposes ASKING, READONLY, READWRITE, CLIENT NO-EVICT
-and CLIENT NO-TOUCH.
+exclusive API explicitly exposes ASKING, READONLY, READWRITE, CLIENT NO-EVICT,
+CLIENT NO-TOUCH, and caller-owned SCRIPT DEBUG sessions.
 
 | Surface | Supported path | Boundary |
 |---|---|---|
@@ -100,22 +100,52 @@ available in Redis 7.2 and later. Both accept only `ON` or `OFF`, return RESP2
 `+OK` on success, and return a simple error reply for invalid arguments or
 unsupported server versions. Their typed methods keep a complete Redis error
 answered and leave the same socket available. They do not reconnect or retry
-an uncertain command. `SCRIPT DEBUG` remains refused because it starts Redis's
-Lua debugger protocol.
+an uncertain command. Generic `SCRIPT DEBUG` remains refused because it starts
+Redis's Lua debugger protocol. On a verified `Exclusive`, callers can
+explicitly use `script_debug(ScriptDebugMode::{Yes, Sync, No}, deadline)`.
+Only exact `+OK` changes the recorded mode. While YES or SYNC is active,
+ordinary exclusive requests are refused so callers must use `eval_debug` for
+exactly one bounded EVAL/EVALSHA or send `SCRIPT DEBUG NO` first. Shared and
+leased requests still refuse SCRIPT DEBUG.
+
+## Caller-owned Lua debugging
+
+`SCRIPT DEBUG YES` starts forked debugging: Redis runs the session in a child
+and discards its data changes when it ends. `SCRIPT DEBUG SYNC` blocks Redis
+while debugging and retains data changes. `SCRIPT DEBUG NO` disables the
+setting. These modes are distinct in the typed API and in terminal errors.
+
+After an explicit YES or SYNC acknowledgement, `Exclusive::eval_debug` writes
+one EVAL/EVALSHA on the same verified socket and returns a pull-based session.
+Each `next` accepts one bounded RESP2 array of simple-string debugger messages.
+The exact `<endsession>` message ends that stream; Redis then sends the
+separate final EVAL/EVALSHA reply. The session reads and returns that reply
+while keeping the exclusive handle available for an explicit mode change.
+A direct Redis error before the first debugger array is returned as a rejected
+session and leaves the aligned socket available. After a completed or rejected
+session, the caller can explicitly send `SCRIPT DEBUG NO`; ordinary exclusive
+requests stay refused until Redis acknowledges it.
+
+`ScriptDebugConfig` bounds encoded command bytes, caller commands, top-level
+reply frames, aggregate reply bytes, and each frame's RESP2 limits. A lost
+reply, cancellation, or dropped active session retires the socket without
+replay. `ScriptDebugError` carries YES versus SYNC and its persistence rule;
+`ScriptDebugStatus` keeps the mode and uncertain phase visible after a dropped
+future. An uncertain SYNC result can have retained writes, while forked YES
+keeps its rollback behavior. The synthetic and supervised live sources use
+only small arithmetic scripts; no data-changing demonstration is needed to
+preserve the mode distinction.
+
+Wire references: the [SCRIPT DEBUG command documentation](https://redis.io/docs/latest/commands/script-debug/), the Redis 8.10.3 [`eval.c`](https://github.com/redis/redis/blob/8.10.3/src/eval.c) session writer, and [`redis-cli.c`](https://github.com/redis/redis/blob/8.10.3/src/redis-cli.c) end-marker reader. The source confirms the `<endsession>` array followed by a separate final EVAL/EVALSHA reply.
 
 Official wire references: [CLIENT TRACKING](https://redis.io/docs/latest/commands/client-tracking/), [CLIENT CACHING](https://redis.io/docs/latest/commands/client-caching/), [CLIENT ID](https://redis.io/docs/latest/commands/client-id/), [CLIENT NO-EVICT](https://redis.io/docs/latest/commands/client-no-evict/), [CLIENT NO-TOUCH](https://redis.io/docs/latest/commands/client-no-touch/), and [client-side caching](https://redis.io/docs/latest/develop/reference/client-side-caching/).
 
 The prior maintained supervised trial on Redis 8.10.3 passed 29 cases,
 including mixed-family Pub/Sub, MONITOR, terminal commands, reply modes,
-replication, OPTIN tracking and Cluster connection modes. The tracking tests
-covered key and flush invalidations through the actual redirected socket. The
-maintained owned-Redis roster now adds default tracking, OPTOUT with one-command
-CACHING NO, binary BCAST PREFIX filtering, NOLOOP and explicit OFF. Those five
-cases are source-only for this tracking-mode slice. Before this slice the
-combined production-linked suite checked 46 named Lean theorems and 29 Kani
-harnesses with 104 reached covers. The updated inventory declares 51 Lean
-theorems and 34 Kani harnesses with 122 expected covers; execution remains
-open. See the [formal inventory](../../formal/workspace/redis-transport/README.md).
+replication, tracking and Cluster connection modes. The later owned Redis
+8.10.3 run passed 35 cases, adding bounded NO-EVICT/NO-TOUCH and all tracking
+modes. The Lua debugger has synthetic and supervised trial cases.
+See the [formal inventory](../../formal/workspace/redis-transport/README.md).
 
 The [pinned redis-rs corpus](../../tests/redis-transport-contract/upstream/README.md)
 maps broader command families and exclusions by source assertion. Both

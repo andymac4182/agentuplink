@@ -177,6 +177,59 @@ async fn packed() {
     assert_eq!(got, Ok(list(&["apple"])));
 }
 
+#[cfg(feature = "transport")]
+#[tokio::test]
+#[ignore = "requires disposable redis-server"]
+async fn lua_debug_yes_sync_and_no_use_bounded_owned_sessions() {
+    use transport::{Request, ScriptDebugConfig, ScriptDebugEvent, ScriptDebugMode, Value as Resp};
+
+    let server = Redis::start().await;
+    for mode in [ScriptDebugMode::Yes, ScriptDebugMode::Sync] {
+        let factory = server.factory(transport::Login::default());
+        let mut connection = factory.connect_exclusive(end()).await.unwrap();
+        connection.script_debug(mode, end()).await.unwrap();
+        let mut session = connection
+            .eval_debug(
+                Request::new("EVAL").arg("return 1 + 2").arg("0"),
+                ScriptDebugConfig::default(),
+                end(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(session.next(end()).await.unwrap(), ScriptDebugEvent::Logs(_)));
+        session
+            .command(Request::new("continue"), end())
+            .await
+            .unwrap();
+        let ScriptDebugEvent::Finished {
+            mode: finished_mode,
+            reply,
+        } = session.next(end()).await.unwrap()
+        else {
+            panic!("Lua debugger did not return its final EVAL reply");
+        };
+        assert_eq!(finished_mode, mode);
+        assert_eq!(reply.value(), Resp::Integer(3));
+        drop(session);
+        connection
+            .script_debug(ScriptDebugMode::No, end())
+            .await
+            .unwrap();
+        assert_eq!(
+            connection
+                .run(
+                    Request::new("EVAL").arg("return 1 + 2").arg("0"),
+                    end(),
+                )
+                .await
+                .unwrap()
+                .value(),
+            Resp::Integer(3)
+        );
+    }
+    server.close().unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires disposable redis-server"]
 async fn two_keys() {

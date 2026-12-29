@@ -75,8 +75,37 @@ harnesses with 66 reached covers.
 The typed `CLIENT NO-EVICT` and `CLIENT NO-TOUCH` slice also imports the
 production mode contract into Kani. Its exact harness inventory is one harness
 with four covers, one for each setting and ON/OFF pair; the matching Lean
-theorem states that same four-way mapping. This slice is source-only until the
-root-owned Rust, Lean, Kani and Redis checks run.
+theorem states that same four-way mapping. At the verified local revision, the
+combined suite checked 47 named Lean theorems and 30 Kani harnesses with 108
+reached covers. Its focused Rust, strict Clippy, owned Redis 8.10.3 and audit
+results are recorded in the RESP2 tracker.
+
+## Caller-owned Lua debugging
+
+Kani imports `script_debug/state.rs`, the same pure transition model used by
+the exclusive API. The four exact harnesses are
+`script_debug_modes_preserve_their_persistence_semantics` (3 covers),
+`script_debug_end_marker_requires_a_distinct_final_reply` (4 covers),
+`script_debug_command_returns_to_output_only_after_one_write` (3 covers), and
+`script_debug_uncertainty_keeps_mode_and_exchange_phase` (3 covers). They
+cover explicit YES/SYNC/NO persistence mappings, refusal to start EVAL before
+an acknowledged setting, the end marker's required separate final reply, one
+command at a time, explicit NO after a completed session, and terminal
+uncertainty that retains YES versus SYNC.
+
+Lean's exact inventory is
+`RedisScriptDebug.yes_sync_and_no_keep_distinct_persistence`,
+`RedisScriptDebug.end_marker_requires_a_separate_final_reply`,
+`RedisScriptDebug.final_reply_keeps_the_selected_mode`,
+`RedisScriptDebug.one_debugger_command_returns_to_output_phase`, and
+`RedisScriptDebug.failure_preserves_mode_and_terminal_phase`.
+
+This source-only delta adds five Lean theorems and four Kani harnesses with 13
+declared covers to the 51/34/122 base, for an expected combined inventory of
+56 theorems, 38 harnesses and 135 covers. Neither Lean nor Kani was run for
+this delta. The synthetic duplex source and supervised Redis witness use only
+the tiny arithmetic script `return 1 + 2`; no data-changing script is needed
+to prove the distinct mode semantics.
 
 ## RESP2 client tracking
 
@@ -126,7 +155,6 @@ corresponding arithmetic bounds. At `ca7d4f42`, the combined replication,
 Pub/Sub, and transport suite checked 38 named Lean theorems and 25 Kani
 harnesses with 89 reached covers.
 
-The combined suite with tracking passed 46 named Lean theorems and 29 Kani
-harnesses with 104 reached covers. A supervised Redis 8.10.3 fixture confirmed
-the two-socket redirect, key invalidation after a separate writer, and the
-flush marker.
+The combined suite with the full tracking modes passed 51 named Lean
+theorems and 34 Kani harnesses with 122 reached covers. The supervised Redis
+8.10.3 trial exercised both tracking sockets and all modes.

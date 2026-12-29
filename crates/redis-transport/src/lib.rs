@@ -29,6 +29,7 @@ mod reply;
 mod reply_control;
 mod request;
 mod script;
+mod script_debug;
 mod shared;
 mod tracking;
 mod words;
@@ -66,6 +67,11 @@ pub use reply_control::{
 };
 pub use request::{Place, Reply, Request};
 pub use script::{PreparedScript, Script};
+pub use script_debug::{
+    ScriptDebugConfig, ScriptDebugError, ScriptDebugEvent, ScriptDebugFrame, ScriptDebugMode,
+    ScriptDebugPersistence, ScriptDebugPhase, ScriptDebugReply, ScriptDebugSession,
+    ScriptDebugStatus,
+};
 pub use shared::{Shared, SharedConfig};
 pub use tracking::{
     Invalidation, InvalidationConnection, InvalidationLifecycle, InvalidationReader,
