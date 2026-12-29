@@ -930,6 +930,44 @@ async fn exclusive_resp2_subscriptions_deliver_binary_messages() {
 
 #[tokio::test]
 #[ignore = "requires redis-server"]
+async fn exclusive_resp2_monitor_observes_commands_on_a_separate_socket() {
+    use redis_transport::MonitorConfig;
+
+    let redis = Redis::launch(&[], None).await;
+    let factory = redis.factory(Login::default());
+    let (producer, _) = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .share(SharedConfig::default());
+    let mut monitor = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .monitor(MonitorConfig::default());
+    monitor.start(soon()).await.unwrap();
+
+    for command in [
+        Request::new("SET").arg("monitor:fixture").arg("synthetic"),
+        Request::new("GET").arg("monitor:fixture"),
+    ] {
+        producer.run(command, soon()).await.unwrap();
+    }
+
+    for suffix in [
+        b" \"SET\" \"monitor:fixture\" \"synthetic\"".as_slice(),
+        b" \"GET\" \"monitor:fixture\"".as_slice(),
+    ] {
+        let record = monitor.next(soon()).await.unwrap();
+        assert!(matches!(record.value(), Value::Status(bytes) if bytes.ends_with(suffix)));
+    }
+
+    drop((monitor, producer, factory));
+    redis.close().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server"]
 async fn a_script_is_known_after_the_first_time_and_its_errors_are_redis_s() {
     let server = Redis::launch(&[], None).await;
     let factory = server.factory(Login::default());

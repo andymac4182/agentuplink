@@ -172,3 +172,51 @@ theorem growing_the_count_moves_only_the_body
   omega
 
 end RedisRequestArity
+
+namespace RedisMonitor
+
+inductive State where
+  | fresh
+  | busy
+  | active
+  | closed
+  deriving DecidableEq
+
+inductive Event where
+  | start
+  | started
+  | next
+  | record
+  | failed
+  deriving DecidableEq
+
+def transition (state : State) (event : Event) : Option State :=
+  match state, event with
+  | _, .failed => some .closed
+  | .fresh, .start => some .busy
+  | .busy, .started => some .active
+  | .busy, .record => some .active
+  | .active, .next => some .busy
+  | _, _ => none
+
+theorem startup_acknowledgement_activates_the_owned_socket :
+    transition .busy .started = some .active := by
+  rfl
+
+theorem each_record_read_returns_to_active :
+    transition .busy .record = some .active := by
+  rfl
+
+theorem record_reads_require_the_active_socket :
+    transition .fresh .record = none ∧ transition .closed .record = none :=
+  ⟨rfl, rfl⟩
+
+theorem a_second_start_is_refused :
+    transition .active .start = none := by
+  rfl
+
+theorem failed_or_cancelled_operations_close_the_socket (state : State) :
+    transition state .failed = some .closed := by
+  cases state <;> rfl
+
+end RedisMonitor

@@ -13,6 +13,11 @@ theorems = [
     "RedisPubSub.begin_refuses_a_different_subscription_family",
     "RedisPubSub.one_ack_clears_the_pending_operation",
     "RedisPubSub.an_ack_after_completion_is_refused",
+    "RedisMonitor.startup_acknowledgement_activates_the_owned_socket",
+    "RedisMonitor.each_record_read_returns_to_active",
+    "RedisMonitor.record_reads_require_the_active_socket",
+    "RedisMonitor.a_second_start_is_refused",
+    "RedisMonitor.failed_or_cancelled_operations_close_the_socket",
 ]
 
 [harnesses]
@@ -30,3 +35,4 @@ pubsub_frame_labels_are_confined_to_their_subscription_family = 4
 pubsub_transition_serializes_acknowledgements_and_rejects_mode_switches = 3
 pubsub_command_names_follow_the_selected_family_and_action = 6
 measuring_again_does_not_add_array_header_bytes = 4
+monitor_state_requires_one_owned_operation_at_a_time = 6

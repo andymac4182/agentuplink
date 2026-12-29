@@ -35,6 +35,9 @@ mod reply;
 #[path = "../../../crates/redis-transport/src/pubsub/state.rs"]
 mod pubsub_state;
 
+#[path = "../../../crates/redis-transport/src/monitor/state.rs"]
+mod monitor_state;
+
 #[kani::proof]
 fn declared_items_fit_only_with_overhead_and_minimum_wire_bytes() {
     let bytes: usize = kani::any();
@@ -324,4 +327,51 @@ fn measuring_again_does_not_add_array_header_bytes() {
     kani::cover!(boundary == 1);
     kani::cover!(boundary == 2);
     kani::cover!(boundary == 3);
+}
+
+fn arbitrary_monitor_state() -> monitor_state::State {
+    use monitor_state::State;
+
+    match kani::any::<u8>() % 4 {
+        0 => State::Fresh,
+        1 => State::Busy,
+        2 => State::Active,
+        _ => State::Closed,
+    }
+}
+
+fn arbitrary_monitor_event() -> monitor_state::Event {
+    use monitor_state::Event;
+
+    match kani::any::<u8>() % 5 {
+        0 => Event::Start,
+        1 => Event::Started,
+        2 => Event::Next,
+        3 => Event::Record,
+        _ => Event::Failed,
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn monitor_state_requires_one_owned_operation_at_a_time() {
+    use monitor_state::{Event, State, transition};
+
+    let state = arbitrary_monitor_state();
+    let event = arbitrary_monitor_event();
+    let expected = match (state, event) {
+        (_, Event::Failed) => Some(State::Closed),
+        (State::Fresh, Event::Start) => Some(State::Busy),
+        (State::Busy, Event::Started | Event::Record) => Some(State::Active),
+        (State::Active, Event::Next) => Some(State::Busy),
+        _ => None,
+    };
+    assert_eq!(transition(state, event), expected);
+
+    kani::cover!(state == State::Fresh && event == Event::Start);
+    kani::cover!(state == State::Busy && event == Event::Started);
+    kani::cover!(state == State::Active && event == Event::Next);
+    kani::cover!(state == State::Busy && event == Event::Record);
+    kani::cover!(state == State::Closed && event == Event::Failed);
+    kani::cover!(state == State::Fresh && event == Event::Record);
 }

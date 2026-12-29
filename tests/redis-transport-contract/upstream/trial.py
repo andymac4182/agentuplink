@@ -143,7 +143,10 @@ def transport_live_suites(extra_real=frozenset()):
 
 def live_transport():
     contracts("live", clients=(True,))
-    transport_live_suites({"exclusive_resp2_subscriptions_deliver_binary_messages"})
+    transport_live_suites({
+        "exclusive_resp2_subscriptions_deliver_binary_messages",
+        "exclusive_resp2_monitor_observes_commands_on_a_separate_socket",
+    })
 
 
 def live():

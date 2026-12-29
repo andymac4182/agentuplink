@@ -625,8 +625,8 @@ fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" live
 ```
 
 Use the maintained Transport-only selection for a current root workspace
-trial after clearance. It runs the 12 Transport contracts, seven Transport
-`real` tests including the RESP2 Pub/Sub case, and two TLS tests.
+trial after clearance. It runs the 12 Transport contracts, eight Transport
+`real` tests including RESP2 Pub/Sub and MONITOR, and two TLS tests.
 
 ```sh
 fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" live-transport
@@ -1975,6 +1975,33 @@ Redis 8.10.3, the rerun at `52758b1c` passed formatting, the library check,
 strict client Clippy and all 74 tests (23 unit, 4 connect, 12 lease, 29
 shared and 6 real Redis). The default run on the same code passed 68
 with the six real cases ignored.
+
+### Exclusive RESP2 MONITOR
+
+The [synthetic monitor suite](../crates/redis-transport/tests/monitor.rs)
+uses verified duplex connections. It checks that one verified socket receives
+the exact `MONITOR` command and `+OK` acknowledgement, then yields one bounded
+status record per pull, including coalesced read-ahead. It also checks typed
+server errors, malformed and oversized records, cancellation closing the
+owned socket, no redial, and refusal of generic MONITOR requests on both
+shared and leased connections. The pure state is imported by the
+[production-linked Kani harness](../formal/workspace/redis-transport/Proof.rs)
+and mirrored by the Lean inventory.
+
+Focused synthetic commands:
+
+```sh
+cargo test --locked -j 1 -p redis-transport --lib monitor::
+cargo test --locked -j 1 -p redis-transport --test monitor
+```
+
+On macOS arm64, Rust 1.95.0 passed 249 enabled all-feature Redis Transport
+tests and strict all-target Clippy. Lean checked 19 theorems and Kani
+verified 15 harnesses with 48 reached covers. A separate case ran in the
+supervised POSIX audit group against Redis 8.10.3 and observed an exact
+synthetic SET and GET on the exclusive monitor socket. The private target
+was clear of fixture directories before and after the case. Full corpus
+and applicable Redis-version acceptance are tracked separately.
 
 Each failure below was reproduced with its regression and any test-only
 hooks added before the corresponding fix. The same filters passed at

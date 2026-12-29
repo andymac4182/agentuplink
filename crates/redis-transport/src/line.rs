@@ -219,8 +219,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
         Ok(Reply::new(caller))
     }
 
-    /// Write one subscription command without consuming the connection's
-    /// unsolicited Pub/Sub stream. The caller owns subsequent frame reads.
+    /// Write one dedicated connection-mode command without consuming its
+    /// unsolicited stream. The caller owns subsequent frame reads.
     pub(crate) async fn write_stream_command(
         &mut self,
         request: Request,
@@ -234,7 +234,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
             if parcel.commands != 1
                 || !matches!(
                     command,
-                    "SUBSCRIBE"
+                    "MONITOR"
+                        | "SUBSCRIBE"
                         | "UNSUBSCRIBE"
                         | "PSUBSCRIBE"
                         | "PUNSUBSCRIBE"
@@ -247,12 +248,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
             let Some(Value::Array(mut words)) = Values::new(&parcel.bytes, 1).next() else {
                 return false;
             };
-            matches!(words.next(), Some(Value::Bulk(name)) if name == command.as_bytes())
+            let name_matches =
+                matches!(words.next(), Some(Value::Bulk(name)) if name == command.as_bytes());
+            let arguments_match = if command == "MONITOR" {
+                words.next().is_none()
+            } else {
+                words.next().is_some()
+            };
+            name_matches && arguments_match
         });
         if !valid {
             caller.keep();
             return Err(Error::unsent(
-                Kind::Refused("the command is not a single Pub/Sub operation"),
+                Kind::Refused("the command is not a single dedicated stream operation"),
                 Stage::Check,
             ));
         }
@@ -317,7 +325,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
     }
 
     /// Read exactly one bounded RESP2 value, retaining a short read-ahead for
-    /// the next Pub/Sub call. Canceling the read leaves the line unusable.
+    /// the next dedicated stream call. Canceling the read leaves the line unusable.
     pub(crate) async fn read_stream_reply(&mut self, deadline: Instant) -> Result<Vec<u8>, Error> {
         if self.busy {
             return Err(Error::unsent(Kind::Closed, Stage::Reply));

@@ -36,3 +36,11 @@ does not move its body twice. Kani calls the production width calculation at
 the 9-to-10 and 99-to-100 transitions and checks repeat measurement. Rust
 unit tests exercise the full buffer path, command classification after
 measurement, retry copies and pipelining.
+
+The MONITOR slice imports the production pure connection state into Kani and
+checks that startup and each record read own the socket exclusively, while
+failure closes it. Lean records the same successful and refused transitions.
+Synthetic duplex cases pin the exact `+OK` startup reply, typed Redis errors,
+status-only bounded records, cancellation closure, and refusal on generic
+shared and leased requests. All 19 Lean theorems and 15 Kani harnesses passed,
+with 48 covers reached.

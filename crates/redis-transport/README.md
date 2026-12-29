@@ -45,11 +45,11 @@ to a lease or refuses modes that can send extra replies.
 
 | Surface | Supported path | Boundary |
 |---|---|---|
-| RESP2 replies | Status (`+`), error (`-`), signed integer (`:`), bulk (`$`, including null), and array (`*`, including null and nesting). Binary bulk data is retained in place. Pub/Sub frames use the same bounded scanner. | RESP3 markers, including its push marker (`>`), fail the scanner. Pub/Sub arrays are accepted only by an exclusive verified connection and only in the selected channel, pattern or shard shape. There is no RESP3 map, set, attribute, boolean, double, big-number or blob-error reader. |
+| RESP2 replies | Status (`+`), error (`-`), signed integer (`:`), bulk (`$`, including null), and array (`*`, including null and nesting). Binary bulk data is retained in place. Pub/Sub frames and MONITOR records use the same bounded scanner. | RESP3 markers, including its push marker (`>`), fail the scanner. Pub/Sub arrays are accepted only by an exclusive verified connection and only in the selected channel, pattern or shard shape. MONITOR accepts only its complete `+OK` startup acknowledgement and subsequent RESP2 status records. There is no RESP3 map, set, attribute, boolean, double, big-number or blob-error reader. |
 | Shared command families | String and key/expiry operations; hashes, lists, sets, sorted sets, bit and geospatial operations; non-blocking stream reads; scripts and one-reply server, ACL, publish, and installed module commands (JSON, Bloom, Search and vector families). | The command is still the server's responsibility. Module availability, authorization and server version determine which verbs succeed. One top-level reply per command is required. |
 | Leased command families | `WATCH`/`MULTI`/`EXEC`, blocking list and sorted-set reads, `XREAD`/`XREADGROUP` with `BLOCK`, plus `WAIT` and `WAITAOF`. Several commands in a request stay ordered on that caller's connection. | A connection returns to the pool only after every reply is read and no transaction remains open. Cancellation or an unsolicited reply discards it. |
 | Connection setup | `AUTH`, `SELECT`, `CLIENT SETNAME`/`SETINFO`, and `HELLO 2` are available before sharing through `Fresh::setup`; `Login` performs its configured authentication and database selection first. | Setup commands are refused after sharing or leasing. `HELLO 3` remains refused. |
-| Extra-response or connection modes | `PUBLISH` stays on the shared lane because it returns one count. A separately verified `PubSub` connection supports `SUBSCRIBE`/`UNSUBSCRIBE`, `PSUBSCRIBE`/`PUNSUBSCRIBE`, and `SSUBSCRIBE`/`SUNSUBSCRIBE`, with bounded command and frame sizes. | One subscription family per socket; an explicit non-empty subject list is required for unsubscribe. `next(deadline)` is pull-based and applies the frame budget. There is no internal message queue, reconnect, resubscribe or replay. `MONITOR`, `SYNC`/`PSYNC`, `ASKING`, `READONLY`/`READWRITE`, `RESET`, `QUIT`, and `CLIENT REPLY` modes remain refused. |
+| Extra-response or connection modes | `PUBLISH` stays on the shared lane because it returns one count. Separately verified `PubSub` connections support channel, pattern and shard subscriptions. A separately verified `Monitor` connection supports Redis MONITOR. Both stream APIs are bounded and pull-based. | One subscription family per Pub/Sub socket; an explicit non-empty subject list is required for unsubscribe. MONITOR requires exact `+OK` startup and yields one bounded status record per `next(deadline)`. Neither API has an internal message queue, reconnect or replay; Pub/Sub also has no resubscribe path. MONITOR stays refused on generic shared and leased requests. `SYNC`/`PSYNC`, `ASKING`, `READONLY`/`READWRITE`, `RESET`, `QUIT`, and `CLIENT REPLY` modes remain refused. |
 | Topology and retries | A caller can use one selected Redis endpoint. Each error says whether dispatch was absent, unknown or answered; automatic retry is opt-in for safe reads, with a single same-connection `NOSCRIPT` fallback for prepared scripts. | No cluster/Sentinel discovery or redirect routing. An unknown write outcome is never replayed automatically. |
 
 The Pub/Sub qualification passed 238 enabled Redis Transport tests and
@@ -58,6 +58,12 @@ theorems and 13 Kani harnesses with 38 reached covers. The tests include
 coalesced RESP2 acknowledgements and messages, binary arguments, a slow
 read cancelled at the caller, and the resulting socket closure. The
 compiled Redis 7+ contract case requires the supervised fixture trial.
+
+The MONITOR source adds synthetic cases for the exact startup acknowledgement,
+typed server errors, status-only records, coalesced read-ahead, frame limits,
+cancellation and generic shared/leased refusal. Its Lean theorems and Kani
+harness import or model the production-owned stream state. These additions are
+source-only at this checkpoint: no Cargo, Lean or Kani execution has been run.
 
 The pinned redis-rs corpus in
 [`tests/redis-transport-contract/upstream`](../../tests/redis-transport-contract/upstream/README.md)
