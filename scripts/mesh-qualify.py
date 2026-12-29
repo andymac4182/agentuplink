@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import platform
+import signal
 import shutil
 import socket
 import subprocess
@@ -137,35 +138,84 @@ def run_scenario(binary, name, args, revision_value, toolchain_value, *, timeout
         ]
         if args.disable_loopback:
             command.append("--loopback-unavailable")
-        completed = subprocess.run(
+        process = subprocess.Popen(
             command,
             cwd=ROOT,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
+            start_new_session=(os.name == "posix"),
         )
-        row = attach_execution(
-            parse_record(completed.stdout, name),
-            timed_out=False,
-            process_exited=completed.returncode is not None,
-            expected=expected or "passed",
-            status=completed.returncode,
-        )
-        expected = expected or "passed"
-        status_matches = completed.returncode == (1 if row.get("verdict") == "failed" else 0)
-        row["execution"]["process_status_matches"] = status_matches
-        row["execution"]["observed"] = row["execution"]["observed"] and status_matches
-        scratch_removed = not scratch.exists()
-        row["cleanup"].setdefault("checks", {})["scenario_scratch_removed"] = scratch_removed
-        if not scratch_removed:
-            row["cleanup"]["scratch_removed"] = False
-            row["verdict"] = "failed"
-            row["failure_count"] = max(1, row.get("failure_count", 0))
-            row["failure"] = row.get("failure") or "scenario scratch directory survived teardown"
+        timed_out = False
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            stdout, stderr = terminate_process_tree(process)
+        if timed_out:
+            port_checks = scenario_port_checks(scratch)
+            ports_reusable = all(port_checks.values())
+            row = {
+                "schema_version": 1,
+                "scenario": name,
+                "seed": args.seed,
+                "revision": revision_value,
+                "toolchain": toolchain_value,
+                "features": list(args.crate_feature),
+                "environment": environment_metadata(),
+                "fixtures": [],
+                "load": {"offered": 1, "completed": 0, "concurrency": 1, "duration_ms": timeout * 1000},
+                "units": "operations",
+                "timeout_ms": timeout * 1000,
+                "success_count": 0,
+                "failure_count": 1,
+                "verdict": "failed",
+                "failure": f"supervisor timeout after {timeout * 1000} ms",
+                "phases_ms": {"setup": 0, "run": timeout * 1000, "check": 0, "teardown": 0},
+                "cleanup": {
+                    "teardown_completed": False,
+                    "scratch_removed": False,
+                    "checks": {
+                        "scenario_process_exited": process.poll() is not None,
+                        "owned_ports_reusable": ports_reusable,
+                        **{f"port_{name}_reusable": passed for name, passed in port_checks.items()},
+                    },
+                },
+                "execution": {
+                    "kind": "scenario",
+                    "timed_out": True,
+                    "process_started": True,
+                    "process_exited": process.poll() is not None,
+                    "child_exit_status": process.returncode,
+                    "expected_verdict": expected or "passed",
+                    "observed": False,
+                },
+            }
+        else:
+            completed = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+            row = attach_execution(
+                parse_record(completed.stdout, name),
+                timed_out=False,
+                process_exited=completed.returncode is not None,
+                expected=expected or "passed",
+                status=completed.returncode,
+            )
+            expected = expected or "passed"
+            status_matches = completed.returncode == (1 if row.get("verdict") == "failed" else 0)
+            row["execution"]["process_status_matches"] = status_matches
+            row["execution"]["observed"] = row["execution"]["observed"] and status_matches
+            scratch_removed = not scratch.exists()
+            row["cleanup"].setdefault("checks", {})["scenario_scratch_removed"] = scratch_removed
+            if not scratch_removed:
+                row["cleanup"]["scratch_removed"] = False
+                row["verdict"] = "failed"
+                row["failure_count"] = max(1, row.get("failure_count", 0))
+                row["failure"] = row.get("failure") or "scenario scratch directory survived teardown"
     finally:
         shutil.rmtree(temp_root, ignore_errors=True)
     temp_removed = not temp_root.exists()
     row["execution"]["temporary_directory_removed"] = temp_removed
+    row["cleanup"].setdefault("checks", {}).setdefault("scenario_scratch_removed", False)
     row["cleanup"].setdefault("checks", {})["temporary_directory_removed"] = temp_removed
     if not temp_removed:
         row["verdict"] = "failed"
@@ -175,6 +225,41 @@ def run_scenario(binary, name, args, revision_value, toolchain_value, *, timeout
     if row.get("verdict") != expected:
         row["execution"]["observed"] = False
     return row
+
+
+def terminate_process_tree(process):
+    try:
+        if os.name == "posix":
+            os.killpg(process.pid, signal.SIGTERM)
+        else:
+            process.terminate()
+    except ProcessLookupError:
+        pass
+    try:
+        return process.communicate(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            if os.name == "posix":
+                os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()
+        except ProcessLookupError:
+            pass
+        return process.communicate(timeout=2)
+
+
+def scenario_port_checks(scratch):
+    checks = {}
+    if not scratch.exists():
+        return checks
+    for marker in scratch.glob("*.port"):
+        try:
+            port = int(marker.read_text(encoding="ascii").strip())
+        except (OSError, ValueError):
+            checks[marker.name] = False
+            continue
+        checks[marker.name] = port_reusable(port)
+    return checks
 
 
 def skipped_record(name, args, revision_value, toolchain_value, reason):
@@ -372,7 +457,7 @@ def run_requested(args, binary, revision_value, toolchain_value):
                 args,
                 revision_value,
                 toolchain_value,
-                timeout=10,
+                timeout=args.case_timeout_seconds,
                 expected=expected,
             )
         )
@@ -408,7 +493,7 @@ def main():
     choice = parser.add_mutually_exclusive_group(required=True)
     choice.add_argument(
         "--case",
-        choices=("fast", "socket", "coordination-model", "coordination-replay-failure"),
+        choices=("fast", "socket", "coordination-model", "coordination-replay-failure", "redis-restart"),
         help="run one named scenario",
     )
     choice.add_argument("--suite", action="store_true", help="run the portable fast suite")
@@ -421,6 +506,12 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--rust-toolchain", default="1.95.0")
     parser.add_argument("--toolchain-version", help="version string when using a prebuilt binary")
+    parser.add_argument(
+        "--case-timeout-seconds",
+        type=int,
+        default=10,
+        help="supervisor deadline for one named scenario (default: 10)",
+    )
     parser.add_argument("--crate-feature", action="append", default=[])
     parser.add_argument("--target-dir", default=str(ROOT / "target/mesh-qualification"))
     parser.add_argument("--binary", help="use an already built scenario executable")
@@ -439,6 +530,10 @@ def main():
         parser.error("--expect-failure requires --case")
     if args.case in {"coordination-model", "coordination-replay-failure"} and not args.binary:
         parser.error("coordination cases require --binary from tests/mesh-coordination-model")
+    if args.case_timeout_seconds < 1:
+        parser.error("--case-timeout-seconds must be at least 1")
+    if args.case == "redis-restart" and not args.binary:
+        parser.error("redis-restart requires --binary from the mesh-coordination example")
     if args.case == "socket" and not args.with_socket:
         args.with_socket = True
     if args.smoke:
