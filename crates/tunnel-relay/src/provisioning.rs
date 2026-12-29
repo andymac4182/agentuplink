@@ -220,6 +220,12 @@ pub struct ServiceSection {
     /// reports it and never guesses it (M6-C57).
     #[serde(default)]
     pub fs_case_sensitivity: Option<String>,
+    /// Optional features the operator has enabled in the exit's filesystem
+    /// export. Provisioning accepts only `atomicRename`; the exit still has
+    /// to enable it locally, where the native provider enforces it against the
+    /// host filesystem. Missing records stay featureless.
+    #[serde(default)]
+    pub fs_features: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -270,6 +276,7 @@ impl ProvisioningPlan {
             }
         }
         summary.push_str(&body_zstd_summary(&service.capabilities));
+        summary.push_str(&fs_features_summary(&service.capabilities));
         summary.push_str(&proxy_options_summary(&service.capabilities));
         summary
     }
@@ -367,6 +374,8 @@ const FS_OPERATIONS: &[&str] = &[
 ];
 /// The filesystem case behaviours the relay's descriptor can report.
 const FS_CASE_SENSITIVITIES: &[&str] = &["sensitive", "insensitive-preserving"];
+/// The only optional filesystem provider feature certified for provisioning.
+const FS_FEATURES: &[&str] = &["atomicRename"];
 
 /// ` proxy_options={...}` for a dry run's summary, or nothing.
 pub(crate) fn proxy_options_summary(capabilities: &serde_json::Value) -> String {
@@ -382,6 +391,25 @@ pub(crate) fn body_zstd_summary(capabilities: &serde_json::Value) -> String {
         .get(HTTP_BODY_ZSTD_CAPABILITY)
         .map(|value| format!(" {HTTP_BODY_ZSTD_CAPABILITY}={value}"))
         .unwrap_or_default()
+}
+
+/// ` fs_features=...` for a filesystem service that explicitly opts in.
+pub(crate) fn fs_features_summary(capabilities: &serde_json::Value) -> String {
+    let Some(features) = capabilities
+        .get(crate::FS_FEATURES_CAPABILITY)
+        .and_then(serde_json::Value::as_array)
+    else {
+        return String::new();
+    };
+    let names = features
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!(" {}={}", crate::FS_FEATURES_CAPABILITY, names.join(","))
+    }
 }
 
 fn refuse_field(service_type: &str, field: &str) -> ProvisioningError {
@@ -470,11 +498,17 @@ pub(crate) fn service_capabilities(
             if service.fs_case_sensitivity.is_some() {
                 return Err(refuse_field(service_type, "fs_case_sensitivity"));
             }
+            if service.fs_features.is_some() {
+                return Err(refuse_field(service_type, "fs_features"));
+            }
             require_known_operations(service_type, ECHO_OPERATIONS, service_operations)?;
         }
         crate::HTTP_FORWARD_SERVICE_TYPE => {
             if service.fs_case_sensitivity.is_some() {
                 return Err(refuse_field(service_type, "fs_case_sensitivity"));
+            }
+            if service.fs_features.is_some() {
+                return Err(refuse_field(service_type, "fs_features"));
             }
             require_known_operations(service_type, HTTP_FORWARD_OPERATIONS, service_operations)?;
             let Some(profile) = service.http_forward_profile.as_deref() else {
@@ -597,6 +631,24 @@ pub(crate) fn service_capabilities(
             }
             capabilities[crate::FS_CASE_SENSITIVITY_CAPABILITY] =
                 serde_json::Value::String(case.to_owned());
+            if let Some(features) = service.fs_features.as_ref() {
+                let mut seen = BTreeSet::new();
+                for feature in features {
+                    if !FS_FEATURES.contains(&feature.as_str()) {
+                        return Err(ProvisioningError::Records(format!(
+                            "service.fs_features entry {feature:?} is not supported; the only provisionable filesystem feature is \"atomicRename\""
+                        )));
+                    }
+                    if !seen.insert(feature) {
+                        return Err(ProvisioningError::Records(format!(
+                            "service.fs_features entry {feature:?} is duplicated"
+                        )));
+                    }
+                }
+                if !features.is_empty() {
+                    capabilities[crate::FS_FEATURES_CAPABILITY] = serde_json::json!(features);
+                }
+            }
         }
         other => {
             return Err(ProvisioningError::Records(format!(
@@ -1455,6 +1507,66 @@ mod tests {
             capabilities,
             serde_json::json!({"operations": ["echo:invoke"]})
         );
+    }
+
+    #[test]
+    fn filesystem_native_rename_is_explicit_and_defaults_off() {
+        let dir = scratch();
+        let san = format!("urn:agent-tunnel:device:{DEVICE}");
+        let base = "type = \"fs\"\noperations = [\"fs:connect\", \"fs:write\", \"fs:delete\"]\n\
+                     fs_case_sensitivity = \"sensitive\"";
+
+        let (legacy, _) = plan_with(
+            &dir.0,
+            Some(&san),
+            &records_for(base, "[\"fs:connect\", \"fs:write\", \"fs:delete\"]"),
+        );
+        let legacy = legacy.expect("old filesystem records remain valid");
+        assert!(
+            legacy.records.services[0]
+                .capabilities
+                .get(crate::FS_FEATURES_CAPABILITY)
+                .is_none()
+        );
+        assert!(!legacy.summary().contains("fs_features="));
+
+        let explicit = format!("{base}\nfs_features = [\"atomicRename\"]");
+        let (plan, _) = plan_with(
+            &dir.0,
+            Some(&san),
+            &records_for(&explicit, "[\"fs:connect\", \"fs:write\", \"fs:delete\"]"),
+        );
+        let plan = plan.expect("explicit native rename feature");
+        assert_eq!(
+            plan.records.services[0].capabilities[crate::FS_FEATURES_CAPABILITY],
+            serde_json::json!(["atomicRename"])
+        );
+        assert!(plan.summary().contains("fs_features=atomicRename"));
+
+        for (fields, expected) in [
+            (
+                format!("{base}\nfs_features = [\"atomic-rename\"]"),
+                "is not supported",
+            ),
+            (
+                format!("{base}\nfs_features = [\"atomicRename\", \"atomicRename\"]"),
+                "is duplicated",
+            ),
+            (
+                "type = \"echo\"\noperations = [\"echo:invoke\"]\n\
+                 fs_features = [\"atomicRename\"]"
+                    .to_owned(),
+                "does not apply",
+            ),
+        ] {
+            let (result, _) = plan_with(
+                &dir.0,
+                Some(&san),
+                &records_for(&fields, "[\"fs:connect\", \"fs:write\", \"fs:delete\"]"),
+            );
+            let error = result.expect_err("invalid feature declaration").to_string();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[test]

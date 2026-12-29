@@ -1,0 +1,8 @@
+theorems = [
+    "AuthorityPublication.fatal_never_releases_a_publication",
+    "AuthorityPublication.restored_publication_requires_a_newer_version",
+    "AuthorityPublication.a_fresh_publication_cannot_regress",
+]
+
+[harnesses]
+authority_publication_is_monotonic_and_fatal_is_absorbing = 4

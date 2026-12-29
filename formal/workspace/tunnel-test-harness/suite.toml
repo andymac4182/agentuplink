@@ -1,0 +1,8 @@
+theorems = [
+    "FixtureResponseHead.a_read_needs_space_and_no_terminator",
+    "FixtureResponseHead.a_terminator_at_the_limit_is_complete",
+    "FixtureResponseHead.a_full_unterminated_head_is_refused",
+]
+
+[harnesses]
+held_response_head_reads_only_until_its_terminator_or_cap = 4

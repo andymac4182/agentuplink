@@ -99,7 +99,14 @@ def main() -> int:
     check(
         "just-bash copies the file and preserves its bytes",
         copied["exitCode"] == 0
-        and host("/outbox/copied-notes.txt") == host("/docs/notes.txt") == copied["stdout"].encode(),
+        and host("/docs/notes.txt") == copied["stdout"].encode(),
+    )
+    renamed = b["mv /outbox/copied-notes.txt /outbox/renamed-notes.txt && cat /outbox/renamed-notes.txt"]
+    check(
+        "just-bash moves the file and preserves its bytes",
+        renamed["exitCode"] == 0
+        and not os.path.lexists(os.path.join(root, "outbox", "copied-notes.txt"))
+        and host("/outbox/renamed-notes.txt") == host("/docs/notes.txt") == renamed["stdout"].encode(),
     )
     check("just-bash recorded no ambiguous remote mutation", result["justBash"]["operationFailures"] == 0)
 
@@ -187,7 +194,7 @@ def main() -> int:
     )
     expected = sorted(
         seed
-        + ["/outbox/files-sdk.txt", "/outbox/just-bash.txt", "/outbox/copied-notes.txt", "/outbox/mastra.txt", "/outbox/ai-sdk.txt"]
+        + ["/outbox/files-sdk.txt", "/outbox/just-bash.txt", "/outbox/renamed-notes.txt", "/outbox/mastra.txt", "/outbox/ai-sdk.txt"]
         + ["/uploads/" + n for n in uploads]
     )
     check("the export holds exactly the seed files plus the demo's writes", now == expected, f"{len(now)} files")

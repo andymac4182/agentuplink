@@ -1,4 +1,6 @@
 use crate::{HarnessError, Result};
+mod response_head;
+
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, StatusCode, body::Bytes};
 use hyper_util::rt::TokioIo;
@@ -72,8 +74,6 @@ impl Drop for ConnectionTask {
     }
 }
 
-/// Bound on one interim or final response head read from a held request.
-const MAX_HELD_RESPONSE_HEAD_BYTES: usize = 8 * 1024;
 /// How long a held request may wait for the relay to admit it.
 const HELD_ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -117,11 +117,15 @@ async fn read_response_head(
 ) -> Result<StatusCode> {
     let mut head = Vec::with_capacity(256);
     let mut byte = [0_u8; 1];
-    while !head.ends_with(b"\r\n\r\n") {
-        if head.len() >= MAX_HELD_RESPONSE_HEAD_BYTES {
-            return Err(HarnessError::Http(
-                "held consumer response head exceeded its bound".to_owned(),
-            ));
+    loop {
+        match response_head::progress(head.len(), head.ends_with(b"\r\n\r\n")) {
+            response_head::Progress::Complete => return parse_status_line(&head),
+            response_head::Progress::Limit => {
+                return Err(HarnessError::Http(
+                    "held consumer response head exceeded its bound".to_owned(),
+                ));
+            }
+            response_head::Progress::ReadByte => {}
         }
         // One byte at a time so nothing past this head (a final response
         // after `100 Continue`) is consumed here.
@@ -132,7 +136,6 @@ async fn read_response_head(
         }
         head.push(byte[0]);
     }
-    parse_status_line(&head)
 }
 
 fn parse_status_line(head: &[u8]) -> Result<StatusCode> {

@@ -117,6 +117,7 @@ async function justBash(remote: RemoteFilesystem): Promise<Record<string, unknow
     'grep -c "," /data/numbers.csv',
     'echo "written by just-bash" > /outbox/just-bash.txt && cat /outbox/just-bash.txt',
     'cp /docs/notes.txt /outbox/copied-notes.txt && cat /outbox/copied-notes.txt',
+    'mv /outbox/copied-notes.txt /outbox/renamed-notes.txt && cat /outbox/renamed-notes.txt',
   ];
   const results: { command: string; exitCode: number; stdout: string; stderr: string }[] = [];
   for (const command of commands) {

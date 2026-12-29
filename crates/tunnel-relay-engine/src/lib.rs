@@ -213,6 +213,9 @@ pub const FS_DELETE_OPERATION: &str = "fs:delete";
 /// this relay does not serve, and discovery answers 404 for it exactly as it
 /// does for an `http-forward` service naming no profile.
 pub const FS_CASE_SENSITIVITY_CAPABILITY: &str = "fs_case_sensitivity";
+/// The filesystem features an operator enabled and verified on the exit.
+/// Missing or malformed values are treated as no optional provider features.
+pub const FS_FEATURES_CAPABILITY: &str = "fs_features";
 /// The service capability by which a device declares that its host cannot serve
 /// filesystem exports at all.
 ///

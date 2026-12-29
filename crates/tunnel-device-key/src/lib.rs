@@ -8,6 +8,11 @@
 
 #![deny(unsafe_code)]
 
+mod reference_layout;
+
+use reference_layout::{
+    MAX_REFERENCE_BYTES, PUBLIC_KEY_BYTES, REFERENCE_MAGIC, REFERENCE_PREFIX_BYTES, layout,
+};
 use std::fmt;
 use std::sync::Arc;
 
@@ -64,13 +69,10 @@ mod platform {
     }
 }
 
-const REFERENCE_MAGIC: &[u8] = b"AGENTUPLINK-HARDWARE-P256\0";
 const REFERENCE_VERSION: u8 = 1;
 const REFERENCE_PLATFORM_MACOS: u8 = 1;
 const REFERENCE_PLATFORM_WINDOWS: u8 = 2;
 const REFERENCE_PLATFORM_LINUX: u8 = 3;
-const MAX_REFERENCE_BYTES: usize = 8 * 1024;
-const PUBLIC_KEY_BYTES: usize = 65;
 #[cfg(any(target_os = "windows", test))]
 const P1363_SIGNATURE_BYTES: usize = 64;
 
@@ -340,23 +342,11 @@ fn encode_reference(
     provider_reference: &[u8],
     public_key: &[u8; PUBLIC_KEY_BYTES],
 ) -> Result<Vec<u8>, Error> {
-    if !is_known_platform(platform)
-        || provider_reference.is_empty()
-        || provider_reference.len() > u16::MAX as usize
-        || public_key[0] != 0x04
-    {
+    if !is_known_platform(platform) || public_key[0] != 0x04 {
         return Err(Error::OperationFailed);
     }
 
-    let total = REFERENCE_MAGIC
-        .len()
-        .checked_add(1 + 1 + 2)
-        .and_then(|length| length.checked_add(provider_reference.len()))
-        .and_then(|length| length.checked_add(PUBLIC_KEY_BYTES))
-        .ok_or(Error::OperationFailed)?;
-    if total > MAX_REFERENCE_BYTES {
-        return Err(Error::OperationFailed);
-    }
+    let (_, total) = layout(provider_reference.len()).ok_or(Error::OperationFailed)?;
 
     let mut encoded = Vec::with_capacity(total);
     encoded.extend_from_slice(REFERENCE_MAGIC);
@@ -369,9 +359,8 @@ fn encode_reference(
 }
 
 fn parse_reference(reference: &[u8]) -> Result<ParsedReference, Error> {
-    let fixed_prefix = REFERENCE_MAGIC.len() + 1 + 1 + 2;
     if reference.len() > MAX_REFERENCE_BYTES
-        || reference.len() < fixed_prefix + PUBLIC_KEY_BYTES
+        || reference.len() < REFERENCE_PREFIX_BYTES + PUBLIC_KEY_BYTES
         || !reference.starts_with(REFERENCE_MAGIC)
     {
         return Err(Error::InvalidReference);
@@ -391,16 +380,7 @@ fn parse_reference(reference: &[u8]) -> Result<ParsedReference, Error> {
 
     let provider_length = u16::from_be_bytes([reference[cursor], reference[cursor + 1]]) as usize;
     cursor += 2;
-    if provider_length == 0 {
-        return Err(Error::InvalidReference);
-    }
-
-    let provider_end = cursor
-        .checked_add(provider_length)
-        .ok_or(Error::InvalidReference)?;
-    let public_end = provider_end
-        .checked_add(PUBLIC_KEY_BYTES)
-        .ok_or(Error::InvalidReference)?;
+    let (provider_end, public_end) = layout(provider_length).ok_or(Error::InvalidReference)?;
     if public_end != reference.len() {
         return Err(Error::InvalidReference);
     }

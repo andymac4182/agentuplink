@@ -48,8 +48,9 @@ that substitutes the current owner. Four operations are necessary to make the
 old lease stale and then exercise its mutation. The test passes only when the
 model reports that `Applied` violated the stale owner's expected `NotOwner`.
 
-The seed and each operation are printed in trace failures. Copying that printed
-sequence into the trace builder reproduces a failure. The qualification runner
+A trace failure prints its seed and the shortest executed prefix through the
+first failing operation. Copying that sequence into the trace builder
+reproduces the failure without replaying later planned actions. The qualification runner
 also records the generated model trace, the controlled schedule trace, the
 stale mutation finding, and the four-step minimal witness in its bounded JSONL
 `evidence` field. Its `coordination-replay-failure` case verifies that the

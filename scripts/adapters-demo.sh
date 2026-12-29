@@ -255,6 +255,7 @@ type = "fs"
 [exports."$service".fs]
 root = "$export_root"
 capabilities = ["read", "write", "list", "delete"]
+features = ["atomicRename"]
 
 [limits]
 max_streams = 64
@@ -327,6 +328,7 @@ type = "fs"
 display_name = "Demo files"
 operations = ["fs:connect", "fs:read", "fs:list", "fs:write", "fs:delete"]
 fs_case_sensitivity = "$case_sensitivity"
+fs_features = ["atomicRename"]
 
 [grant]
 operations = ["fs:connect", "fs:read", "fs:list", "fs:write", "fs:delete"]

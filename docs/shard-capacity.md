@@ -97,6 +97,10 @@ verified 600 calls through peer relay forwarding and 600 through the
 load balancer. All three relays were healthy in each target group.
 
 The pinned release remains deployed on the existing demonstration stack.
+The checksums, manifest commit and GitHub build attestation were verified
+for all five [release archives](https://github.com/andymac4182/agentuplink/releases/tag/v0.1.0-main.52474551617.8a1dcbc88d0a).
+Its highest idle RSS sample, 388.86 MiB, was below the
+[500–900 MiB production target](idle-exit-measurements.md).
 These capacity results cover the temporary three-host profile and synthetic
 WebSocket HTTP traffic. The 200 MB memory investigation, cold attach throughput, sustained recovery
 under load and standard T3 Connect feature parity have separate acceptance

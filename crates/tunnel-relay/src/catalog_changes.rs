@@ -279,6 +279,8 @@ struct NewService {
     http_body_zstd: Option<bool>,
     #[serde(default)]
     fs_case_sensitivity: Option<String>,
+    #[serde(default)]
+    fs_features: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -637,6 +639,9 @@ impl ServicePlan {
         summary.push_str(&crate::provisioning::proxy_options_summary(
             &self.service.capabilities,
         ));
+        summary.push_str(&crate::provisioning::fs_features_summary(
+            &self.service.capabilities,
+        ));
         summary.push_str(&format!(
             " operations={}",
             self.operations
@@ -668,6 +673,7 @@ pub fn plan_add_service(
         proxy_options: service.proxy_options,
         http_body_zstd: service.http_body_zstd,
         fs_case_sensitivity: service.fs_case_sensitivity,
+        fs_features: service.fs_features,
     };
     let capabilities = service_capabilities(&section, &operations, served_profiles)?;
     let plan = ServicePlan {
@@ -1890,6 +1896,21 @@ mod tests {
             &format!("{base}type = \"files\"\noperations = [\"files:read\"]\n"),
         );
         assert!(plan_add_service(&files, &[]).is_err());
+
+        let fs = write(
+            &dir.0,
+            "fs-native-rename.toml",
+            &format!(
+                "{base}type = \"fs\"\noperations = [\"fs:connect\", \"fs:write\", \"fs:delete\"]\n\
+                 fs_case_sensitivity = \"sensitive\"\nfs_features = [\"atomicRename\"]\n"
+            ),
+        );
+        let plan = plan_add_service(&fs, &[]).expect("filesystem service with native rename");
+        assert_eq!(
+            plan.service.capabilities[crate::FS_FEATURES_CAPABILITY],
+            serde_json::json!(["atomicRename"])
+        );
+        assert!(plan.summary().contains("fs_features=atomicRename"));
     }
 
     #[test]

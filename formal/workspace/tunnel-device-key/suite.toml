@@ -1,0 +1,8 @@
+theorems = [
+    "DeviceReferenceLayout.admitted_envelope_contains_both_complete_segments",
+    "DeviceReferenceLayout.empty_provider_record_is_refused",
+    "DeviceReferenceLayout.exact_capacity_is_accepted",
+]
+
+[harnesses]
+reference_layout_accepts_exact_nonempty_bounded_envelopes = 5

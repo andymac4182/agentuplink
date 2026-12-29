@@ -1,0 +1,8 @@
+theorems = [
+    "CertificateRoles.accepting_requires_one_nonempty_marker",
+    "CertificateRoles.a_second_marker_refuses",
+    "CertificateRoles.unrelated_names_do_not_supply_a_role",
+]
+
+[harnesses]
+exactly_one_nonempty_uri_role_is_required = 5

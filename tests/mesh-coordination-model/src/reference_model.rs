@@ -123,8 +123,12 @@ struct Trace {
 
 impl Trace {
     fn render(&self) -> String {
+        self.render_prefix(self.actions.len())
+    }
+
+    fn render_prefix(&self, steps: usize) -> String {
         let mut rendered = format!("seed={:#x}\n", self.seed);
-        for (index, action) in self.actions.iter().enumerate() {
+        for (index, action) in self.actions.iter().take(steps).enumerate() {
             let _ = writeln!(rendered, "{index:02}: {}", action.render());
         }
         rendered
@@ -330,7 +334,7 @@ pub async fn run_memory_seed_set() -> Result<usize, String> {
                 "reference model failed at step {}: {}\n{}\nreason: {}",
                 failure.step,
                 failure.action,
-                trace.render(),
+                trace.render_prefix(failure.step + 1),
                 failure.reason
             ));
         }
@@ -355,6 +359,7 @@ pub async fn stale_release_minimal_witness(seed: u64) -> Result<FailureWitness, 
                 ttl_ms: MEMORY_TIMING.replacement_lease_ms,
             },
             Action::Release { slot: 0 },
+            Action::Release { slot: 1 },
         ],
     };
     let inner: Arc<dyn LeaseBackend> =
@@ -368,8 +373,8 @@ pub async fn stale_release_minimal_witness(seed: u64) -> Result<FailureWitness, 
         {
             Ok(FailureWitness {
                 finding: failure.reason,
-                replay: trace.render(),
-                step_count: trace.actions.len(),
+                replay: trace.render_prefix(failure.step + 1),
+                step_count: failure.step + 1,
             })
         }
         Err(failure) => Err(format!(
@@ -377,7 +382,7 @@ pub async fn stale_release_minimal_witness(seed: u64) -> Result<FailureWitness, 
             failure.step,
             failure.action,
             failure.reason,
-            trace.render()
+            trace.render_prefix(failure.step + 1)
         )),
         Ok(()) => Err(format!(
             "reference model did not catch the stale mutation\n{}",
@@ -407,7 +412,7 @@ pub fn qualification_evidence(seed: u64) -> Result<QualificationEvidence, String
                     failure.step,
                     failure.action,
                     failure.reason,
-                    trace.render()
+                    trace.render_prefix(failure.step + 1)
                 )
             })?;
         let witness = stale_release_minimal_witness(seed).await?;
@@ -1396,6 +1401,8 @@ async fn stale_release_test_double_reports_minimal_replay() {
         .await
         .expect("reference model catches the deliberately stale release");
     assert!(witness.finding.contains("expected NotOwner, got Applied"));
+    assert_eq!(witness.step_count, 4);
+    assert!(!witness.replay.contains("release owner=1"));
     println!("reference model caught the intentionally stale test double");
     println!("model finding: {}", witness.finding);
     println!("smallest replayable trace:\n{}", witness.replay);
@@ -1657,7 +1664,7 @@ mod redis_target {
                     "Redis reference model failed at step {}: {}\n{}\nreason: {}",
                     failure.step,
                     failure.action,
-                    trace.render(),
+                    trace.render_prefix(failure.step + 1),
                     failure.reason
                 );
             }
