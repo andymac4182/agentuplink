@@ -7,7 +7,7 @@
 
 use crate::{
     admission::{Reservation, TierBudget},
-    store::{Hit, Store},
+    store::{Hit, Observation, Store},
 };
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -208,7 +208,7 @@ impl From<io::Error> for DiskError {
 /// the committed file reserved until every clone of that value is dropped.
 pub struct PinnedEntry {
     hit: Hit,
-    _pin: Arc<FileLease>,
+    pin: Arc<FileLease>,
 }
 
 impl PinnedEntry {
@@ -313,9 +313,31 @@ impl DiskStore {
             reply,
         });
         let (hit, pin) = response.await.map_err(|_| DiskError::Closed)??;
-        Ok(hit
-            .zip(pin)
-            .map(|(hit, pin)| PinnedEntry { hit, _pin: pin }))
+        Ok(hit.zip(pin).map(|(hit, pin)| PinnedEntry { hit, pin }))
+    }
+
+    async fn invalidate_key(
+        &self,
+        key: &[u8],
+        current: Option<Arc<FileLease>>,
+    ) -> Result<(), DiskError> {
+        if key.len() > self.max_key_bytes {
+            return Ok(());
+        }
+        let permit = self.sender.reserve().await.map_err(|_| DiskError::Closed)?;
+        let key_memory = self
+            .memory_budget
+            .try_admit(key.len())
+            .ok_or(DiskError::Capacity)?;
+        let key = copy_bytes(key)?;
+        let (reply, response) = oneshot::channel();
+        permit.send(Command::Invalidate {
+            key,
+            current,
+            _key_memory: key_memory,
+            reply,
+        });
+        response.await.map_err(|_| DiskError::Closed)?
     }
 
     /// Snapshot bounded worker accounting for diagnostics and tests.
@@ -389,22 +411,30 @@ impl Store for DiskStore {
     }
 
     async fn invalidate(&self, key: &[u8]) -> Result<(), Self::Error> {
-        if key.len() > self.max_key_bytes {
+        self.invalidate_key(key, None).await
+    }
+
+    async fn observe(&self, key: &[u8]) -> Result<Option<Observation>, Self::Error> {
+        Ok(self.get_pinned(key).await?.map(|entry| {
+            let mut observation = Observation::from(entry.hit);
+            observation.identity = Some(entry.pin);
+            observation
+        }))
+    }
+
+    async fn invalidate_observed(
+        &self,
+        key: &[u8],
+        observed: &Observation,
+    ) -> Result<(), Self::Error> {
+        let Some(entry) = observed
+            .identity
+            .as_ref()
+            .and_then(|identity| Arc::clone(identity).downcast::<FileLease>().ok())
+        else {
             return Ok(());
-        }
-        let permit = self.sender.reserve().await.map_err(|_| DiskError::Closed)?;
-        let key_memory = self
-            .memory_budget
-            .try_admit(key.len())
-            .ok_or(DiskError::Capacity)?;
-        let key = copy_bytes(key)?;
-        let (reply, response) = oneshot::channel();
-        permit.send(Command::Invalidate {
-            key,
-            _key_memory: key_memory,
-            reply,
-        });
-        response.await.map_err(|_| DiskError::Closed)?
+        };
+        self.invalidate_key(key, Some(entry)).await
     }
 }
 
@@ -434,6 +464,7 @@ enum Command {
     },
     Invalidate {
         key: Vec<u8>,
+        current: Option<Arc<FileLease>>,
         _key_memory: Reservation,
         reply: oneshot::Sender<Result<(), DiskError>>,
     },
@@ -553,13 +584,23 @@ impl Actor {
                 }
                 Command::Invalidate {
                     key,
+                    current,
                     _key_memory: _,
                     reply,
                 } => {
                     if reply.is_closed() {
                         continue;
                     }
-                    let result = self.invalidate(&key);
+                    let remains_current = current.as_ref().is_none_or(|pin| {
+                        self.entries
+                            .get(&key)
+                            .is_some_and(|entry| Arc::ptr_eq(pin, &entry.lease))
+                    });
+                    let result = if remains_current {
+                        self.invalidate(&key)
+                    } else {
+                        Ok(())
+                    };
                     let _ = reply.send(result);
                 }
                 Command::Stats { reply } => {

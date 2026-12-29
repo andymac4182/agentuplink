@@ -4,7 +4,7 @@
 //! most recent insert first. A write only copies pointers in its bucket.
 //! Eviction is FIFO within the bucket. Hits never reorder the table.
 use crate::admission::{Reservation, TierBudget};
-use crate::store::{Hit, Store};
+use crate::store::{Hit, Observation, Store};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use std::{
@@ -465,6 +465,22 @@ impl<A: AdmissionMode> Store for MemoryStore<A> {
     }
     async fn invalidate(&self, key: &[u8]) -> Result<(), Self::Error> {
         self.remove(key);
+        Ok(())
+    }
+
+    async fn invalidate_observed(
+        &self,
+        key: &[u8],
+        observed: &Observation,
+    ) -> Result<(), Self::Error> {
+        let bucket = self.bucket(key);
+        let old = bucket.load();
+        let current = old.rows.iter().rev().find(|row| &*row.key == key);
+        if current.is_some_and(|row| &row.hit == observed.hit()) {
+            let next = self.next(&old, key, None, old.version.saturating_add(1));
+            // Cleanup is optional. A conflicting write takes precedence.
+            let _ = bucket.compare_and_swap(&*old, next);
+        }
         Ok(())
     }
 }

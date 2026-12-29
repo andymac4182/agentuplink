@@ -14,5 +14,5 @@ pub mod stream;
 pub use mesh_cache::disk;
 pub use mesh_cache::{
     memory::MemoryStore,
-    store::{Hit, Store},
+    store::{Hit, Observation, Store},
 };

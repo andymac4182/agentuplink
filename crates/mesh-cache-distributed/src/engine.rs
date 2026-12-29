@@ -668,22 +668,6 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
         deadline_after(self.config.read_timeout)
     }
 
-    async fn store_get<S: Store>(
-        store: &S,
-        key: &[u8],
-        deadline: Instant,
-        stage: EngineStage,
-    ) -> Result<Option<Hit>, EngineError> {
-        match time::timeout_at(deadline, store.get(key)).await {
-            Ok(Ok(hit)) => Ok(hit),
-            Ok(Err(source)) => Err(EngineError::Store {
-                tier: stage,
-                source: Box::new(source),
-            }),
-            Err(_) => Err(timeout(stage, FailureCertainty::NotApplied)),
-        }
-    }
-
     async fn store_put<S: Store>(
         store: &S,
         key: &[u8],
@@ -717,32 +701,40 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
         hit.expires_at > Instant::now() && verify(&hit.value)
     }
 
+    async fn cache_hit<S: Store, V: FnMut(&[u8]) -> bool>(
+        store: &S,
+        key: &[u8],
+        deadline: Instant,
+        stage: EngineStage,
+        verify: &mut V,
+    ) -> Result<Option<Hit>, EngineError> {
+        match time::timeout_at(deadline, store.observe(key)).await {
+            Ok(Ok(Some(observed))) if Self::valid(observed.hit(), verify) => {
+                Ok(Some(observed.into_hit()))
+            }
+            Ok(Ok(Some(rejected))) => {
+                let _ = time::timeout_at(deadline, store.invalidate_observed(key, &rejected)).await;
+                Ok(None)
+            }
+            Ok(Ok(None) | Err(_)) => Ok(None),
+            Err(_) => Err(timeout(stage, FailureCertainty::NotApplied)),
+        }
+    }
+
     async fn cached<V: FnMut(&[u8]) -> bool>(
         &self,
         key: &[u8],
         deadline: Instant,
         verify: &mut V,
     ) -> Result<Option<Hit>, EngineError> {
-        match Self::store_get(&self.local, key, deadline, EngineStage::Local).await {
-            Ok(Some(hit)) if Self::valid(&hit, verify) => return Ok(Some(hit)),
-            Ok(Some(_)) => {
-                let _ = time::timeout_at(deadline, self.local.invalidate(key)).await;
-            }
-            Ok(None) | Err(EngineError::Store { .. }) => {}
-            Err(error) => return Err(error),
+        if let Some(hit) = self.local_hit(key, deadline, verify).await? {
+            return Ok(Some(hit));
         }
-        match Self::store_get(&self.disk, key, deadline, EngineStage::Disk).await {
-            Ok(Some(hit)) if Self::valid(&hit, verify) => {
-                let _ = Self::store_put(&self.local, key, &hit, deadline, EngineStage::Local).await;
-                return Ok(Some(hit));
-            }
-            Ok(Some(_)) => {
-                let _ = time::timeout_at(deadline, self.disk.invalidate(key)).await;
-            }
-            Ok(None) | Err(EngineError::Store { .. }) => {}
-            Err(error) => return Err(error),
+        let disk = Self::cache_hit(&self.disk, key, deadline, EngineStage::Disk, verify).await?;
+        if let Some(hit) = &disk {
+            let _ = Self::store_put(&self.local, key, hit, deadline, EngineStage::Local).await;
         }
-        Ok(None)
+        Ok(disk)
     }
 
     async fn local_hit<V: FnMut(&[u8]) -> bool>(
@@ -751,15 +743,7 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
         deadline: Instant,
         verify: &mut V,
     ) -> Result<Option<Hit>, EngineError> {
-        match Self::store_get(&self.local, key, deadline, EngineStage::Local).await {
-            Ok(Some(hit)) if Self::valid(&hit, verify) => Ok(Some(hit)),
-            Ok(Some(_)) => {
-                let _ = time::timeout_at(deadline, self.local.invalidate(key)).await;
-                Ok(None)
-            }
-            Ok(None) | Err(EngineError::Store { .. }) => Ok(None),
-            Err(error) => Err(error),
-        }
+        Self::cache_hit(&self.local, key, deadline, EngineStage::Local, verify).await
     }
 
     async fn selected_peers(

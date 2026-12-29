@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use mesh_cache::memory::MemoryError;
 use mesh_cache_distributed::{
-    Hit, MemoryStore, Store,
+    Hit, MemoryStore, Observation, Store,
     engine::{
         Acquire, CoordinatorError, Engine, EngineConfig, EngineError, FailureCertainty,
         FillCoordinator, LeaseStatus, PeerBackend, PublishStatus,
@@ -73,6 +73,43 @@ impl Store for CountingStore {
     }
 }
 
+// Reproduce a writer replacing the row after a read has obtained its snapshot.
+struct ReplacingStore {
+    inner: Arc<MemoryStore>,
+    remaining_replacement: AtomicBool,
+    replacement: &'static [u8],
+}
+
+impl Store for ReplacingStore {
+    type Error = MemoryError;
+
+    async fn get(&self, key: &[u8]) -> Result<Option<Hit>, Self::Error> {
+        let old = self.inner.get(key).await?;
+        if self.remaining_replacement.swap(false, Ordering::AcqRel) {
+            self.inner
+                .put(key, self.replacement, Duration::from_secs(60))
+                .await?;
+        }
+        Ok(old)
+    }
+
+    async fn put(&self, key: &[u8], value: &[u8], ttl: Duration) -> Result<(), Self::Error> {
+        self.inner.put(key, value, ttl).await
+    }
+
+    async fn invalidate(&self, key: &[u8]) -> Result<(), Self::Error> {
+        self.inner.invalidate(key).await
+    }
+
+    async fn invalidate_observed(
+        &self,
+        key: &[u8],
+        observed: &Observation,
+    ) -> Result<(), Self::Error> {
+        self.inner.invalidate_observed(key, observed).await
+    }
+}
+
 struct CancelOnDrop {
     count: Arc<AtomicUsize>,
     armed: bool,
@@ -91,6 +128,7 @@ struct PeerState {
     values: BTreeMap<String, Hit>,
     stall_get: bool,
     slow_peer: Option<String>,
+    delayed_peer: Option<(String, Duration)>,
     stall_put: bool,
     gets: AtomicUsize,
     get_started: AtomicBool,
@@ -108,6 +146,7 @@ impl PeerState {
             values,
             stall_get: false,
             slow_peer: None,
+            delayed_peer: None,
             stall_put: false,
             gets: AtomicUsize::new(0),
             get_started: AtomicBool::new(false),
@@ -141,6 +180,11 @@ impl PeerBackend for TestPeers {
         };
         if stalled {
             pending::<()>().await;
+        }
+        if let Some((delayed, duration)) = &self.0.delayed_peer
+            && delayed == &peer
+        {
+            tokio::time::sleep(*duration).await;
         }
         guard.armed = false;
         Ok(self.0.values.get(&peer).cloned())
@@ -278,9 +322,13 @@ fn hit(value: &[u8]) -> Hit {
     }
 }
 
-#[tokio::test]
-async fn rejects_corrupt_replica_and_tries_beyond_write_replication_factor() {
+#[tokio::test(start_paused = true)]
+async fn rejects_fast_corrupt_replica_and_promotes_a_slower_verified_hit() {
+    use sha2::{Digest, Sha256};
+
     let key = b"object/key";
+    let good = b"verified payload";
+    let expected = Sha256::digest(good);
     let names = vec![
         "peer-a".to_owned(),
         "peer-b".to_owned(),
@@ -289,20 +337,170 @@ async fn rejects_corrupt_replica_and_tries_beyond_write_replication_factor() {
     let placement = Placement::new(1, config().placement_seed).unwrap();
     let read_order = placement.select_count(key, names.clone(), 2);
     let values = BTreeMap::from([
-        (read_order[0].clone(), hit(b"corrupt")),
-        (read_order[1].clone(), hit(b"verified payload")),
+        (read_order[0].clone(), hit(b"verifieD payload")),
+        (read_order[1].clone(), hit(good)),
     ]);
-    let peers = TestPeers(Arc::new(PeerState::new(names, values)));
+    let mut state = PeerState::new(names, values);
+    state.delayed_peer = Some((read_order[1].clone(), Duration::from_millis(15)));
+    let peers = TestPeers(Arc::new(state));
+    let origin = CountingStore::new(memory());
     let (engine, _maintenance) =
-        Engine::new(config(), memory(), memory(), memory(), peers.clone()).unwrap();
+        Engine::new(config(), memory(), memory(), origin.clone(), peers.clone()).unwrap();
 
-    let found = engine
-        .get_verified(key, |value| value == b"verified payload")
+    let verify = |value: &[u8]| value.len() == good.len() && Sha256::digest(value) == expected;
+    for _ in 0..2 {
+        let found = engine.get_verified(key, verify).await.unwrap().unwrap();
+        assert_eq!(found.value.as_ref(), good);
+        assert_eq!(peers.0.gets.load(Ordering::Relaxed), 2);
+        assert_eq!(origin.reads.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(feature = "disk")]
+#[tokio::test]
+async fn verified_replica_repairs_an_immutable_disk_row_and_survives_restart() {
+    use mesh_cache::{
+        admission::TierBudget,
+        disk::{DiskStore, DiskStoreConfig},
+    };
+    use sha2::{Digest, Sha256};
+
+    let key = b"disk repair";
+    let good = b"valid object";
+    let expected = Sha256::digest(good);
+    let root = tempfile::tempdir().unwrap();
+    let disk_config = || {
+        DiskStoreConfig::new(
+            root.path(),
+            Arc::new(TierBudget::new(64 * 1024, 8)),
+            Arc::new(TierBudget::new(64 * 1024, 8)),
+        )
+    };
+    let disk = Arc::new(DiskStore::open(disk_config()).await.unwrap());
+    disk.put(key, b"xalid object", Duration::from_secs(30))
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(found.value, b"verified payload".as_slice());
-    assert!(peers.0.gets.load(Ordering::Relaxed) >= 2);
+
+    let peers = TestPeers(Arc::new(PeerState::new(
+        vec!["replica".to_owned()],
+        BTreeMap::from([("replica".to_owned(), hit(good))]),
+    )));
+    let origin = CountingStore::new(memory());
+    let (engine, _maintenance) = Engine::new(
+        config(),
+        memory(),
+        disk.clone(),
+        origin.clone(),
+        peers.clone(),
+    )
+    .unwrap();
+    let verify = |value: &[u8]| value.len() == good.len() && Sha256::digest(value) == expected;
+    let verified = engine.get_verified(key, verify).await.unwrap().unwrap();
+    assert_eq!(verified.value.as_ref(), good);
+    assert_eq!(peers.0.gets.load(Ordering::Relaxed), 1);
+    assert_eq!(origin.reads.load(Ordering::Relaxed), 0);
+    let repaired = disk.get(key).await.unwrap().unwrap();
+    assert!(verify(&repaired.value));
+    assert!(disk.data_dir().read_dir().unwrap().all(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("entry-")
+    }));
+    drop((engine, repaired));
+
+    Arc::try_unwrap(disk).unwrap().close().await.unwrap();
+    let reopened = DiskStore::open(disk_config()).await.unwrap();
+    let verified = reopened.get(key).await.unwrap().unwrap();
+    assert!(verify(&verified.value));
+    drop(verified);
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn all_invalid_tiers_leave_no_promoted_or_coordinated_value() {
+    use sha2::{Digest, Sha256};
+
+    let key = b"rejected everywhere";
+    let good = b"valid object";
+    let expected = Sha256::digest(good);
+    let local = Arc::new(memory());
+    let disk_tier = Arc::new(memory());
+    let origin = CountingStore::new(memory());
+    put(&local, key, b"xalid object").await;
+    put(&disk_tier, key, b"valid obje").await;
+    put(&origin, key, b"invalid byte").await;
+    let a = "peer-a".to_owned();
+    let b = "peer-b".to_owned();
+    let c = "peer-c".to_owned();
+    let peers = TestPeers(Arc::new(PeerState::new(
+        vec![a.clone(), b.clone(), c.clone()],
+        BTreeMap::from([
+            (a, hit(b"valid object with trailing bytes")),
+            (b, hit(b"valid obje")),
+            (c, hit(b"xalid object")),
+        ]),
+    )));
+    let coordinator = TestCoordinator::new(false);
+    let publishes = Arc::clone(&coordinator.publishes);
+    let (engine, _maintenance) = Engine::new(
+        config(),
+        local.clone(),
+        disk_tier.clone(),
+        origin.clone(),
+        peers.clone(),
+    )
+    .unwrap();
+    let engine = engine.with_coordinator(coordinator);
+    let verify = |value: &[u8]| value.len() == good.len() && Sha256::digest(value) == expected;
+    assert!(matches!(
+        engine.get_verified(key, verify).await,
+        Err(EngineError::RejectedValue)
+    ));
+    assert!(local.get(key).await.unwrap().is_none());
+    assert!(disk_tier.get(key).await.unwrap().is_none());
+    assert_eq!(peers.0.gets.load(Ordering::Relaxed), 2);
+    assert_eq!(origin.reads.load(Ordering::Relaxed), 1);
+    assert_eq!(publishes.load(Ordering::Relaxed), 0);
+    assert_eq!(peers.0.puts.load(Ordering::Relaxed), 0);
+    assert_eq!(peers.0.adverts.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn rejecting_a_snapshot_keeps_the_newer_verified_replacement() {
+    use sha2::{Digest, Sha256};
+
+    let key = b"replaced";
+    let good = b"valid payload";
+    let expected = Sha256::digest(good);
+    let local = Arc::new(memory());
+    put(&local, key, b"wrong payload").await;
+    let views = ReplacingStore {
+        inner: Arc::clone(&local),
+        remaining_replacement: AtomicBool::new(true),
+        replacement: good,
+    };
+    let origin = CountingStore::new(memory());
+    let peers = TestPeers(Arc::new(PeerState::new(Vec::new(), BTreeMap::new())));
+    let (engine, _maintenance) =
+        Engine::new(config(), views, memory(), origin.clone(), peers).unwrap();
+
+    let verify = |value: &[u8]| value.len() == good.len() && Sha256::digest(value) == expected;
+    assert!(engine.get_verified(key, verify).await.unwrap().is_none());
+    let next = engine.get_verified(key, verify).await.unwrap().unwrap();
+    assert_eq!(next.value.as_ref(), good);
+    assert_eq!(origin.reads.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn removing_the_still_current_bad_observation_leaves_a_miss() {
+    let key = b"invalid observation";
+    let memory = Arc::new(memory());
+    put(&memory, key, b"bad value").await;
+    let observed = memory.observe(key).await.unwrap().unwrap();
+    memory.invalidate_observed(key, &observed).await.unwrap();
+    assert!(memory.get(key).await.unwrap().is_none());
 }
 
 #[tokio::test]

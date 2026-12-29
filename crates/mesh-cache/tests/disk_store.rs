@@ -310,6 +310,80 @@ async fn corruption_after_open_is_reported_and_removed() {
     store.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn conditional_cleanup_checks_the_exact_pinned_file() {
+    let root = TempDir::new().unwrap();
+    let (disk, memory) = budgets(8192, 4);
+    let store = DiskStore::open(config(root.path(), disk, memory))
+        .await
+        .unwrap();
+    let key = b"observed";
+    let ttl = Duration::from_secs(60);
+    store.put(key, b"bad value", ttl).await.unwrap();
+    let old = store.observe(key).await.unwrap().unwrap();
+
+    store.invalidate(key).await.unwrap();
+    store.put(key, b"valid new value", ttl).await.unwrap();
+    store.invalidate_observed(key, &old).await.unwrap();
+    let new = store.observe(key).await.unwrap().unwrap();
+    assert_eq!(new.hit().value.as_ref(), b"valid new value");
+
+    store.invalidate_observed(key, &new).await.unwrap();
+    assert!(store.get(key).await.unwrap().is_none());
+    drop((old, new));
+    store.close().await.unwrap();
+
+    let (disk, memory) = budgets(8192, 4);
+    let reopened = DiskStore::open(config(root.path(), disk, memory))
+        .await
+        .unwrap();
+    assert!(reopened.get(key).await.unwrap().is_none());
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn reopen_rejects_truncated_oversized_and_invalid_header_records() {
+    let root = TempDir::new().unwrap();
+    let (disk, memory) = budgets(8192, 8);
+    let initial = config(root.path(), disk, memory);
+    let max_value = initial.max_value_bytes;
+    let store = DiskStore::open(initial).await.unwrap();
+    let bad_keys = [b"truncated".as_slice(), b"oversized", b"bad-header"];
+    for key in bad_keys.into_iter().chain([b"healthy".as_slice()]) {
+        store
+            .put(key, b"synthetic", Duration::from_secs(60))
+            .await
+            .unwrap();
+    }
+    store.close().await.unwrap();
+
+    let truncated = committed_file_for_key(&root, bad_keys[0]);
+    let oversized = committed_file_for_key(&root, bad_keys[1]);
+    let header = committed_file_for_key(&root, bad_keys[2]);
+    let write = |path: &Path| OpenOptions::new().write(true).open(path).unwrap();
+    write(&truncated)
+        .set_len(fs::metadata(&truncated).unwrap().len() - 1)
+        .unwrap();
+    write(&oversized)
+        .set_len((max_value + 4096) as u64)
+        .unwrap();
+    write(&header).write_all(b"invalid stored header").unwrap();
+
+    let (disk, memory) = budgets(8192, 8);
+    let reopened = DiskStore::open(config(root.path(), disk, memory))
+        .await
+        .unwrap();
+    for key in bad_keys {
+        assert!(reopened.get(key).await.unwrap().is_none());
+    }
+    assert!(!truncated.exists() && !oversized.exists() && !header.exists());
+    let healthy = reopened.get(b"healthy").await.unwrap().unwrap();
+    assert_eq!(healthy.value.as_ref(), b"synthetic");
+    assert_eq!(reopened.stats().await.unwrap().entries, 1);
+    drop(healthy);
+    reopened.close().await.unwrap();
+}
+
 struct GateIntegrity {
     entered: Arc<AtomicBool>,
     release: Arc<AtomicBool>,

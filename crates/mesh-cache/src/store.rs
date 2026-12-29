@@ -11,6 +11,35 @@ pub struct Hit {
     pub expires_at: Instant,
 }
 
+/// A cache hit with any store-owned identity needed for conditional cleanup.
+pub struct Observation {
+    hit: Hit,
+    #[cfg(feature = "disk")]
+    pub(crate) identity: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl Observation {
+    /// The bytes and expiry visible to the reader.
+    pub fn hit(&self) -> &Hit {
+        &self.hit
+    }
+
+    /// Return the original hit to the caller.
+    pub fn into_hit(self) -> Hit {
+        self.hit
+    }
+}
+
+impl From<Hit> for Observation {
+    fn from(hit: Hit) -> Self {
+        Self {
+            hit,
+            #[cfg(feature = "disk")]
+            identity: None,
+        }
+    }
+}
+
 /// Storage for opaque, versioned binary keys. The caller owns the namespace
 /// and the source of truth. Eviction may occur before the TTL.
 ///
@@ -33,6 +62,26 @@ pub trait Store: Send + Sync {
         ttl: Duration,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
     fn invalidate(&self, key: &[u8]) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Read a value with the identity required for conditional cleanup.
+    fn observe(
+        &self,
+        key: &[u8],
+    ) -> impl Future<Output = Result<Option<Observation>, Self::Error>> + Send {
+        async move { Ok(self.get(key).await?.map(Observation::from)) }
+    }
+
+    /// Remove a rejected read only if it still identifies the current row.
+    ///
+    /// Implementations must compare and remove atomically. Stores that cannot
+    /// do so leave the row for normal eviction or a verified replacement.
+    fn invalidate_observed(
+        &self,
+        _key: &[u8],
+        _observed: &Observation,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
 }
 
 impl<S: Store> Store for std::sync::Arc<S> {
@@ -51,5 +100,18 @@ impl<S: Store> Store for std::sync::Arc<S> {
     }
     fn invalidate(&self, key: &[u8]) -> impl Future<Output = Result<(), Self::Error>> + Send {
         (**self).invalidate(key)
+    }
+    fn observe(
+        &self,
+        key: &[u8],
+    ) -> impl Future<Output = Result<Option<Observation>, Self::Error>> + Send {
+        (**self).observe(key)
+    }
+    fn invalidate_observed(
+        &self,
+        key: &[u8],
+        observed: &Observation,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        (**self).invalidate_observed(key, observed)
     }
 }
