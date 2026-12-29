@@ -97,7 +97,7 @@ def transport_offline_suites():
     regular = fixture("disposable", audit.OFFLINE_FIXTURE)
     audit.suite(audit.transport_options(), audit.TRANSPORT, mode="offline", selected={
         "redis_transport": None, "connect": None, "lease": None, "shared": None,
-        "modes": None, "reply_control": None, "cluster_modes": regular,
+        "modes": None, "reply_control": None, "pubsub": None, "cluster_modes": regular,
         "real": regular | {audit.TLS_GUARD},
         "upstream_tls": fixture("tls_disposable", audit.OFFLINE_FIXTURE),
     })
@@ -143,6 +143,8 @@ def live_transport():
     contracts("live", clients=(True,))
     transport_live_suites({
         "exclusive_resp2_subscriptions_deliver_binary_messages",
+        "exclusive_resp2_subscriptions_mix_families_and_unsubscribe_all",
+        "every_command_of_this_redis_has_a_place",
         "exclusive_resp2_monitor_observes_commands_on_a_separate_socket",
         "terminal_resp2_commands_acknowledge_and_retire_verified_sockets",
         "exclusive_resp2_reply_modes_preserve_reply_alignment",

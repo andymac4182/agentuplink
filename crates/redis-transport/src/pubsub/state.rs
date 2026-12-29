@@ -52,12 +52,6 @@ impl WireCounts {
             .and_then(|count| count.checked_add(additions))
             .is_some_and(|count| count <= maximum)
     }
-
-    pub(crate) fn total(self) -> usize {
-        self.channels
-            .saturating_add(self.patterns)
-            .saturating_add(self.shards)
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
