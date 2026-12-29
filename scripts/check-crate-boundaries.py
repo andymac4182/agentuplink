@@ -937,6 +937,7 @@ def check_fixture(
     target: str | None,
     compile_fixture: bool,
     target_dir: Path,
+    toolchain: str,
 ) -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix=fixture.name + "-") as directory:
         root = Path(directory)
@@ -946,7 +947,7 @@ def check_fixture(
         shutil.copy2(LOCK, root / "Cargo.lock")
         # Cargo runs outside ROOT for the consumer. Rustup would otherwise
         # ignore the workspace pin and silently pick the host default.
-        env = root_environment()
+        env = root_environment(toolchain)
         env["CARGO_TARGET_DIR"] = str(target_dir)
 
         document = metadata(cargo, root, env)
@@ -1185,6 +1186,7 @@ def main(argv: list[str]) -> int:
                 args.target,
                 args.compile,
                 target_dir,
+                toolchain,
             )
             profiles.append(profile)
             print_profile(profile, toolchain)
