@@ -240,17 +240,17 @@ jobs:
         # after it. The first hosted runs after the billing block each showed
         # only the first failure per OS, and the job still fails on any.
         #
-        # Windows excludes the tests of tunnel-relay and of its engine: the
-        # relay is not built for Windows and refuses to start there (task row
-        # M6-C83). Both still compile and pass clippy above, and the other
-        # dependents' tests run.
+        # Windows excludes the tests of the relay's crates (tunnel-relay, its
+        # engine and its cluster runtime): the relay is not built for Windows
+        # and refuses to start there (task row M6-C83). They still compile and
+        # pass clippy above, and the other dependents' tests run.
         run: |
           set -euo pipefail
           # A plain string, not an array: macOS runs bash 3.2, where an empty
           # array under `set -u` is an unbound variable.
           exclude=""
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            exclude="--exclude tunnel-relay --exclude tunnel-relay-engine"
+            exclude="--exclude tunnel-relay --exclude tunnel-relay-engine --exclude tunnel-cluster-runtime"
           fi
           # shellcheck disable=SC2086
           cargo +1.100.1 test --workspace --all-targets --locked --no-fail-fast $exclude
