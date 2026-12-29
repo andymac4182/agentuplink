@@ -111,6 +111,18 @@ impl Call {
     }
 
     fn finish(self, outcome: Result<Reply, Error>) {
+        // A projected read can wait in the join set before normal delivery
+        // or shutdown. Recheck at the handoff, including server errors.
+        // Keep failures that already carry dispatch and prefix evidence.
+        let answered = match &outcome {
+            Ok(_) => true,
+            Err(error) => error.sent() == Sent::Answered,
+        };
+        let outcome = if self.kind == OpKind::Read && answered && self.expired(Instant::now()) {
+            Err(Error::unanswered(Kind::TimedOut))
+        } else {
+            outcome
+        };
         let _ = self.reply.send(outcome);
     }
 }
@@ -789,6 +801,10 @@ impl Work {
                                     break Err(Error::unsent(Kind::Closed, Stage::Queue));
                                 };
                                 tokio::select! {
+                                    // Prefer an available result's dispatch and prefix
+                                    // evidence. A ready reply still has to pass each
+                                    // caller's own deadline below.
+                                    biased;
                                     res = &mut run_fut => break res,
                                     () = sleep_until(deadline) => {
                                         let tick = Instant::now();
@@ -814,6 +830,12 @@ impl Work {
                                     ) {
                                         Some(frames) => {
                                             for (call, offset, count) in active {
+                                                if call.expired(Instant::now()) {
+                                                    call.finish(Err(Error::unanswered(
+                                                        Kind::TimedOut,
+                                                    )));
+                                                    continue;
+                                                }
                                                 let slice = &frames[offset..offset + count];
                                                 let start_byte = slice[0].0;
                                                 let end_byte = slice[count - 1].1;
@@ -841,8 +863,15 @@ impl Work {
                                     }
                                 }
                                 Err(error) => {
-                                    for (call, _, _) in active {
-                                        results.push((call, Err(error.clone())));
+                                    // Intersect the wire prefix with the original
+                                    // command range, even if an earlier caller left.
+                                    for (call, offset, count) in active {
+                                        let completed =
+                                            error.completed().saturating_sub(offset).min(count);
+                                        results.push((
+                                            call,
+                                            Err(error.clone().with_completed(completed)),
+                                        ));
                                     }
                                 }
                             }
@@ -1069,3 +1098,6 @@ fn split_frames(
     }
     (offset == bytes.len()).then_some(out)
 }
+
+#[cfg(test)]
+mod outcomes;

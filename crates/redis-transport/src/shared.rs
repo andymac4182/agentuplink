@@ -661,6 +661,25 @@ struct Owed {
     ends_batch: Option<Instant>,
 }
 
+impl Owed {
+    // A read may contain multiple replies at or past the cutoff. Freeze
+    // the prefix before crediting the first such frame. The driver still
+    // consumes this and all later frames in order.
+    // The in-place path still needs the unread tail of this buffer.
+    fn expire_pipeline(&mut self, room: &Room) -> Option<Vec<u8>> {
+        if self.left <= 1 || room.until(self.parcel.as_ref()?.deadline) > Instant::now() {
+            return None;
+        }
+        let mut parcel = self.parcel.take()?;
+        let completed = parcel.commands.saturating_sub(self.left);
+        let bytes = std::mem::take(&mut parcel.bytes);
+        parcel.go_back(Err(
+            Error::unanswered(Kind::TimedOut).with_completed(completed)
+        ));
+        Some(bytes)
+    }
+}
+
 /// How many batches may be on their way.
 ///
 /// Batches that wait for each other at Redis are better one larger batch, and
@@ -1177,7 +1196,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     // the bytes for alignment but never confirm an expired operation.
     fn deliver(&self, parcel: Box<Parcel>) {
         let outcome = if self.room.until(parcel.deadline) <= Instant::now() {
-            Err(Error::unanswered(Kind::TimedOut))
+            // The final frame arrived too late. Preserve the same earlier
+            // replies as expire() would have reported just before this read.
+            Err(Error::unanswered(Kind::TimedOut).with_completed(parcel.commands.saturating_sub(1)))
         } else {
             Ok(())
         };
@@ -1209,6 +1230,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             if !whole {
                 break;
             }
+            // The incoming tail lives in `rest`, outside the parcel.
+            drop(owed.expire_pipeline(&self.room));
             owed.left -= 1;
             let last = owed.left == 0;
             let now = *completed.get_or_insert_with(Instant::now);
@@ -1232,9 +1255,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 break;
             };
             at += end;
+            let expired = owed.expire_pipeline(&self.room);
             owed.left -= 1;
             let last = owed.left == 0;
             let now = *completed.get_or_insert_with(Instant::now);
+            if let Some(bytes) = expired {
+                self.progress(completed);
+                return self.answer(&bytes[at..]);
+            }
             if last && let Some(mut parcel) = self.settle(now) {
                 self.progress(completed);
                 let others = self.answer(&parcel.bytes[at..]);
