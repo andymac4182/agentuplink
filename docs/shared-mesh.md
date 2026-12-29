@@ -611,10 +611,30 @@ The [first reviewed source baseline](mesh-compatibility-baselines/first-mesh.jso
 pins `33feac3d`. This revision includes the independently versioned library
 set, both authenticated peer adapters, and runnable consumer examples.
 The package list, transport features and patch source identities match
-the reviewed candidate. Use this record for the first report. Selecting a
-baseline automatically remains disabled. The synthetic additive and breaking
-controls exercise the checker orchestration. The real per-profile tool report
-and the first shared-mesh release remain pending.
+the reviewed candidate. The first local comparison from that baseline to
+`c9a85d74b38f4d9cbb7ba604ed971da18503e167` passed all 21 profiles using
+Rust 1.95.0 and cargo-semver-checks 0.52.0. All 14 locked standalone profiles
+and the standalone smoke executable passed on the same candidate. Additive
+and deliberately breaking controls ran the same tool. Removing an export
+produced the expected `function_missing` error.
+
+The initial comparison detected three new public Redis replication error
+stages on an exhaustive enum. Redis transport retained the typed stages,
+made the enum extensible and advanced to 0.2.0 with
+[migration guidance](mesh-release-notes.md). Keep the generated comparison
+JSON beside its exact candidate when assembling a release bundle. The first
+shared-mesh distribution release remains pending.
+
+| Package | Feature profiles passed |
+| --- | --- |
+| `mesh-cache` | mesh-cache-default-consumer, mesh-cache-minimal-consumer, mesh-cache-all-features |
+| `mesh-transport` | mesh-transport-http2-consumer, mesh-transport-http3-consumer, mesh-transport-http2-http3-consumer, mesh-transport-default, mesh-transport-minimal, mesh-transport-all-features |
+| `mesh-cache-distributed` | mesh-cache-distributed-default, mesh-cache-distributed-minimal, mesh-cache-distributed-all-features |
+| `mesh-coordination` | mesh-coordination-default, mesh-coordination-minimal, mesh-coordination-all-features |
+| `mesh-http` | mesh-http-default |
+| `mesh-redis` | mesh-redis-default, mesh-redis-minimal, mesh-redis-all-features |
+| `ninep-wire` | ninep-wire-default |
+| `redis-transport` | redis-transport-default |
 
 ### Versioned API documentation
 
