@@ -66,7 +66,8 @@ fn later_pipeline_replies_require_both_budgets() {
 }
 
 #[kani::proof]
-#[kani::unwind(40)]
+// The longest fixture is 12 wire bytes. Kani checks the unwinding assertions.
+#[kani::unwind(16)]
 fn bounded_scanner_accepts_every_resp2_reply_shape() {
     use reply::{ReplyLimits, Scan, Scanner, Value, Values};
 
