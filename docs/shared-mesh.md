@@ -56,6 +56,13 @@ never grant access or prove that a write succeeded.
   Only publish the winner after it passes the integrity and length checks.
   Use an application-owned manifest for coordinated large transfers.
 
+The Redis cache store keeps its caller-managed `Shared` constructor and can
+opt into a `redis-transport::Owner`. That path applies the owner's bounded
+replacement policy only to cache reads, carrying one deadline through owner
+admission, connection setup and prepared-script fallback. Returned TTLs are
+anchored before those waits. `put` and `invalidate` keep single-dispatch
+semantics, so a lost acknowledgement remains an unknown outcome.
+
 These APIs are opt-in. Existing relay ownership, catalog data, consumer
 dependency pins and network formats are unchanged.
 

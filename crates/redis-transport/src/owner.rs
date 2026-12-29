@@ -447,6 +447,22 @@ impl Owner {
         arguments: &[A],
         deadline: Instant,
     ) -> Result<Reply, Error> {
+        self.script_with(script, keys, arguments, deadline, RetryPolicy::Never)
+            .await
+    }
+
+    /// Run a prepared script under `policy`, keeping `deadline` for both the
+    /// `EVALSHA` and its one same-connection `EVAL` fallback. A retry policy
+    /// other than [`RetryPolicy::Never`] can repeat the script. Use it only
+    /// when repetition cannot produce an unintended side effect.
+    pub async fn script_with<K: AsRef<[u8]>, A: AsRef<[u8]>>(
+        &self,
+        script: Script<'_>,
+        keys: &[K],
+        arguments: &[A],
+        deadline: Instant,
+        policy: RetryPolicy,
+    ) -> Result<Reply, Error> {
         if !script.paired() {
             return Err(Error::unsent(
                 Kind::Refused("script hash does not match its source"),
@@ -464,7 +480,7 @@ impl Owner {
             request("EVALSHA", script.hash),
             OpKind::Unknown,
             deadline,
-            RetryPolicy::Never,
+            policy,
             Some(request("EVAL", script.source)),
         )
         .await

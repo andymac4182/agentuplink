@@ -33,6 +33,10 @@ name = "redis_commands"
 required-features = ["redis"]
 
 [[test]]
+name = "redis_managed"
+required-features = ["redis"]
+
+[[test]]
 name = "redis_live"
 required-features = ["redis"]
 

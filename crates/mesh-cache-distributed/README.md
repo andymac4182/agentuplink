@@ -34,6 +34,14 @@ Use the same [Store](../mesh-cache/src/store.rs) contract for an in-process stor
 
 Enable `features = ["redis"]` and give [RedisStore](src/redis.rs) an established `redis_transport::Shared` connection. Clone a store to share its connection and immutable namespace. See the [loopback example](examples/redis.rs). The application sets connection policy and installs a replacement connection if a connection ends.
 
+To opt into managed replacement, pass a `redis_transport::Owner` to
+`RedisStore::with_owner`. Its configured lane and waiting limits bound
+replacement and concurrent callers. Cache reads use the owner's bounded
+`SafeRead` policy under one absolute deadline, including connection setup and
+prepared-script fallback. `put` and `invalidate` keep single-dispatch
+semantics; a lost reply remains an unknown outcome and is never replayed.
+`RedisStore::new(Shared, ...)` remains available with its existing policy.
+
 Reads use one EVAL round trip for the remaining expiry and a bounded range in the same Redis observation. `RedisStore::with_prepared_scripts` opts into the shared `EVALSHA` path with one `EVAL` fallback after a complete top-level `NOSCRIPT`. The server runs PTTL and, for a live key, GETRANGE. A non-expiring value is ineligible, an oversized value is an error and an empty expiring value is a hit. Writes use SET PX and invalidations use DEL. There is no automatic replay. Choose key and value limits that leave space for the namespace, command framing and reply overhead in the lane. Set the application's own upper bound for request time and Redis memory.
 
 ## Peer reads and placement

@@ -5,7 +5,9 @@
 
 use bytes::Bytes;
 use mesh_cache::store::{Hit, Store};
-use redis_transport::{Error, PreparedScript, Reply, Request, Sent, Shared, Value};
+use redis_transport::{
+    Error, Owner, PreparedScript, Reply, Request, RetryPolicy, Sent, Shared, Value,
+};
 use std::{fmt, time::Duration};
 use tokio::time::Instant;
 
@@ -105,10 +107,16 @@ impl From<Error> for TransportError {
     }
 }
 
-/// A binary cache namespace. Clones share their connection and immutable prefix.
+#[derive(Clone)]
+enum Connection {
+    Shared(Shared),
+    Managed(Owner),
+}
+
+/// A binary cache namespace. Clones share their connection owner and prefix.
 #[derive(Clone)]
 pub struct RedisStore {
-    shared: Shared,
+    connection: Connection,
     prefix: Bytes,
     max_key_bytes: usize,
     max_value_bytes: usize,
@@ -123,6 +131,37 @@ impl RedisStore {
     /// its own limits on the complete command, including RESP framing.
     pub fn new(
         shared: Shared,
+        namespace: &[u8],
+        max_key_bytes: usize,
+        max_value_bytes: usize,
+    ) -> Result<Self, RedisError> {
+        Self::build(
+            Connection::Shared(shared),
+            namespace,
+            max_key_bytes,
+            max_value_bytes,
+        )
+    }
+
+    /// Opt into a persistent [`redis_transport::Owner`] connection. Eligible
+    /// cache reads use its bounded safe-read retry policy; writes remain
+    /// single-dispatch and preserve unknown outcomes.
+    pub fn with_owner(
+        owner: Owner,
+        namespace: &[u8],
+        max_key_bytes: usize,
+        max_value_bytes: usize,
+    ) -> Result<Self, RedisError> {
+        Self::build(
+            Connection::Managed(owner),
+            namespace,
+            max_key_bytes,
+            max_value_bytes,
+        )
+    }
+
+    fn build(
+        connection: Connection,
         namespace: &[u8],
         max_key_bytes: usize,
         max_value_bytes: usize,
@@ -143,7 +182,7 @@ impl RedisStore {
         prefix.extend_from_slice(&(namespace.len() as u32).to_be_bytes());
         prefix.extend_from_slice(namespace);
         Ok(Self {
-            shared,
+            connection,
             prefix: Bytes::from(prefix),
             max_key_bytes,
             max_value_bytes,
@@ -211,9 +250,20 @@ impl RedisStore {
         }))
     }
 
-    async fn run(&self, request: Request) -> Result<Reply, RedisError> {
-        let deadline = Instant::now() + TIMEOUT;
-        Ok(self.shared.run(request, deadline).await?)
+    async fn run(&self, request: Request, deadline: Instant) -> Result<Reply, RedisError> {
+        match &self.connection {
+            Connection::Shared(shared) => Ok(shared.run(request, deadline).await?),
+            Connection::Managed(owner) => Ok(owner.run(request, deadline).await?),
+        }
+    }
+
+    async fn run_read(&self, request: Request, deadline: Instant) -> Result<Reply, RedisError> {
+        match &self.connection {
+            Connection::Shared(shared) => Ok(shared.run(request, deadline).await?),
+            Connection::Managed(owner) => Ok(owner
+                .run_with(request, deadline, RetryPolicy::SafeRead)
+                .await?),
+        }
     }
 }
 
@@ -226,27 +276,41 @@ impl Store for RedisStore {
         self.check_key(key)?;
         let physical = self.physical(key);
         let started = Instant::now();
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = started + TIMEOUT;
         let reply = if let Some(script) = &self.prepared {
-            self.shared
-                .script(
-                    script.as_script(),
-                    &[&physical],
-                    &[&self.range_end],
-                    deadline,
-                )
-                .await?
+            match &self.connection {
+                Connection::Shared(shared) => {
+                    shared
+                        .script(
+                            script.as_script(),
+                            &[&physical],
+                            &[&self.range_end],
+                            deadline,
+                        )
+                        .await?
+                }
+                Connection::Managed(owner) => {
+                    owner
+                        .script_with(
+                            script.as_script(),
+                            &[&physical],
+                            &[&self.range_end],
+                            deadline,
+                            RetryPolicy::SafeRead,
+                        )
+                        .await?
+                }
+            }
         } else {
-            self.shared
-                .run(
-                    Request::new("EVAL")
-                        .arg(READ)
-                        .arg(b"1")
-                        .arg(&physical)
-                        .arg(&self.range_end),
-                    deadline,
-                )
-                .await?
+            self.run_read(
+                Request::new("EVAL")
+                    .arg(READ)
+                    .arg(b"1")
+                    .arg(&physical)
+                    .arg(&self.range_end),
+                deadline,
+            )
+            .await?
         };
         self.hit(&reply, started)
     }
@@ -264,6 +328,7 @@ impl Store for RedisStore {
         }
         self.check_key(key)?;
         let physical = self.physical(key);
+        let deadline = Instant::now() + TIMEOUT;
         let mut digits = [0; 16];
         let reply = self
             .run(
@@ -272,6 +337,7 @@ impl Store for RedisStore {
                     .arg(value)
                     .arg(b"PX")
                     .arg(decimal(ms as u64, &mut digits)),
+                deadline,
             )
             .await?;
         match reply.value() {
@@ -283,7 +349,10 @@ impl Store for RedisStore {
     async fn invalidate(&self, key: &[u8]) -> Result<(), RedisError> {
         self.check_key(key)?;
         let physical = self.physical(key);
-        let reply = self.run(Request::new("DEL").arg(&physical)).await?;
+        let deadline = Instant::now() + TIMEOUT;
+        let reply = self
+            .run(Request::new("DEL").arg(&physical), deadline)
+            .await?;
         match reply.value() {
             Value::Integer(0 | 1) => Ok(()),
             _ => Err(RedisError::UnexpectedReply),

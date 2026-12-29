@@ -47,6 +47,27 @@ fn memory() -> MemoryStore {
     MemoryStore::new(8, 16, 8192).unwrap()
 }
 
+#[cfg(feature = "redis")]
+struct RedisReady;
+
+#[cfg(feature = "redis")]
+impl redis_transport::Verify for RedisReady {
+    type Identity = ();
+
+    async fn verify(
+        &self,
+        connection: &mut redis_transport::Fresh<'_>,
+    ) -> Result<(), redis_transport::Error> {
+        let reply = connection
+            .run(redis_transport::Request::new("PING"))
+            .await?;
+        match reply.value() {
+            redis_transport::Value::Status(b"PONG") => Ok(()),
+            _ => Err(redis_transport::Error::refused("Redis did not answer PONG")),
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn memory_and_layered_memory_follow_the_same_contract() {
     contract(memory()).await;
@@ -56,8 +77,9 @@ async fn memory_and_layered_memory_follow_the_same_contract() {
 #[cfg(feature = "redis")]
 #[tokio::test]
 #[ignore = "requires a disposable loopback Redis"]
-async fn redis_and_layered_redis_follow_the_same_contract() {
+async fn shared_managed_and_layered_redis_follow_the_same_contract() {
     use mesh_cache_distributed::redis::RedisStore;
+    use redis_transport::{ConnectConfig, Endpoint, Factory, Login, Owner, OwnerConfig};
     let addr: std::net::SocketAddr = std::env::var("REDIS_TWIN_TEST_ADDRESS")
         .unwrap()
         .parse()
@@ -68,6 +90,19 @@ async fn redis_and_layered_redis_follow_the_same_contract() {
     let redis = RedisStore::new(shared, b"shared-contract", 256, 1024).unwrap();
     contract(redis.clone()).await;
     contract(Layered::new(memory(), redis, Limits::default()).unwrap()).await;
+
+    let host = addr.ip().to_string();
+    let endpoint = Endpoint::new(&host, addr.port(), None).unwrap();
+    let factory = Arc::new(Factory::new(
+        endpoint,
+        Login::default(),
+        RedisReady,
+        ConnectConfig::default(),
+    ));
+    let owner = Owner::new(factory, OwnerConfig::default());
+    let managed = RedisStore::with_owner(owner, b"managed-contract", 256, 1024).unwrap();
+    contract(managed.clone()).await;
+    contract(Layered::new(memory(), managed, Limits::default()).unwrap()).await;
 }
 
 #[tokio::test(start_paused = true)]
