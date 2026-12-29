@@ -1206,6 +1206,330 @@ async fn exclusive_resp2_tracking_redirects_key_and_flush_invalidations() {
 
 #[tokio::test]
 #[ignore = "requires redis-server"]
+async fn exclusive_resp2_tracking_default_mode_invalidates_reads_on_owned_redis() {
+    use redis_transport::{Invalidation, TrackingConfig, TrackingMode, TrackingOptions};
+
+    let redis = Redis::launch(&[], None).await;
+    let factory = redis.factory(Login::default());
+    let config = TrackingConfig::default();
+    let subscriber = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .client_invalidations(config, soon())
+        .await
+        .unwrap();
+    let (mut data, mut invalidations) = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .client_tracking_with_options(
+            subscriber,
+            config,
+            TrackingOptions::new(TrackingMode::Default),
+            soon(),
+        )
+        .await
+        .unwrap()
+        .split();
+    let (writer, _) = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .share(SharedConfig::default());
+
+    let key = b"tracking:default";
+    writer
+        .run(Request::new("SET").arg(key).arg("before"), soon())
+        .await
+        .unwrap();
+    assert!(matches!(
+        data.run(Request::new("GET").arg(key), soon())
+            .await
+            .unwrap()
+            .value(),
+        Value::Bulk(b"before")
+    ));
+    writer
+        .run(Request::new("SET").arg(key).arg("after"), soon())
+        .await
+        .unwrap();
+    assert_eq!(
+        invalidations.next(soon()).await.unwrap(),
+        Invalidation::Keys(vec![key.to_vec()])
+    );
+
+    drop((data, invalidations, writer, factory));
+    redis.close().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server"]
+async fn exclusive_resp2_tracking_optout_caching_no_skips_only_one_owned_read() {
+    use redis_transport::{Invalidation, TrackingConfig, TrackingMode, TrackingOptions};
+
+    let redis = Redis::launch(&[], None).await;
+    let factory = redis.factory(Login::default());
+    let config = TrackingConfig::default();
+    let subscriber = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .client_invalidations(config, soon())
+        .await
+        .unwrap();
+    let (mut data, mut invalidations) = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .client_tracking_with_options(
+            subscriber,
+            config,
+            TrackingOptions::new(TrackingMode::OptOut),
+            soon(),
+        )
+        .await
+        .unwrap()
+        .split();
+    let (writer, _) = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .share(SharedConfig::default());
+
+    let skipped = b"tracking:optout:skip";
+    let followed = b"tracking:optout:followed";
+    writer
+        .run(Request::new("SET").arg(skipped).arg("before"), soon())
+        .await
+        .unwrap();
+    writer
+        .run(Request::new("SET").arg(followed).arg("before"), soon())
+        .await
+        .unwrap();
+    assert!(matches!(
+        data.do_not_cache_next(Request::new("GET").arg(skipped), soon())
+            .await
+            .unwrap()
+            .value(),
+        Value::Bulk(b"before")
+    ));
+    assert!(matches!(
+        data.run(Request::new("GET").arg(followed), soon())
+            .await
+            .unwrap()
+            .value(),
+        Value::Bulk(b"before")
+    ));
+    writer
+        .run(Request::new("SET").arg(skipped).arg("after"), soon())
+        .await
+        .unwrap();
+    writer
+        .run(Request::new("SET").arg(followed).arg("after"), soon())
+        .await
+        .unwrap();
+    assert_eq!(
+        invalidations.next(soon()).await.unwrap(),
+        Invalidation::Keys(vec![followed.to_vec()])
+    );
+    let no_second_message = invalidations
+        .next(Instant::now() + Duration::from_millis(100))
+        .await
+        .unwrap_err();
+    assert!(no_second_message.timed_out());
+
+    drop((data, invalidations, writer, factory));
+    redis.close().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server"]
+async fn exclusive_resp2_tracking_broadcast_prefix_filters_binary_keys_on_owned_redis() {
+    use redis_transport::{Invalidation, TrackingConfig, TrackingMode, TrackingOptions};
+
+    let redis = Redis::launch(&[], None).await;
+    let factory = redis.factory(Login::default());
+    let config = TrackingConfig::default();
+    let prefix = b"tracking:bcast:\0";
+    let subscriber = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .client_invalidations(config, soon())
+        .await
+        .unwrap();
+    let (data, mut invalidations) = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .client_tracking_with_options(
+            subscriber,
+            config,
+            TrackingOptions::new(TrackingMode::Broadcast {
+                prefixes: vec![prefix.to_vec()],
+            }),
+            soon(),
+        )
+        .await
+        .unwrap()
+        .split();
+    let (writer, _) = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .share(SharedConfig::default());
+
+    let mut tracked = prefix.to_vec();
+    tracked.extend_from_slice(b"key");
+    writer
+        .run(
+            Request::new("SET").arg(b"tracking:bcast:other").arg("no"),
+            soon(),
+        )
+        .await
+        .unwrap();
+    writer
+        .run(Request::new("SET").arg(&tracked).arg("yes"), soon())
+        .await
+        .unwrap();
+    assert_eq!(
+        invalidations.next(soon()).await.unwrap(),
+        Invalidation::Keys(vec![tracked])
+    );
+
+    drop((data, invalidations, writer, factory));
+    redis.close().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server"]
+async fn exclusive_resp2_tracking_noloop_suppresses_own_writes_on_owned_redis() {
+    use redis_transport::{Invalidation, TrackingConfig, TrackingMode, TrackingOptions};
+
+    let redis = Redis::launch(&[], None).await;
+    let factory = redis.factory(Login::default());
+    let config = TrackingConfig::default();
+    let subscriber = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .client_invalidations(config, soon())
+        .await
+        .unwrap();
+    let (mut data, mut invalidations) = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .client_tracking_with_options(
+            subscriber,
+            config,
+            TrackingOptions::new(TrackingMode::Default).no_loop(),
+            soon(),
+        )
+        .await
+        .unwrap()
+        .split();
+    let (writer, _) = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .share(SharedConfig::default());
+
+    let own_key = b"tracking:noloop:own";
+    let external_key = b"tracking:noloop:external";
+    data.run(Request::new("GET").arg(own_key), soon())
+        .await
+        .unwrap();
+    data.run(Request::new("GET").arg(external_key), soon())
+        .await
+        .unwrap();
+    data.run(Request::new("SET").arg(own_key).arg("own"), soon())
+        .await
+        .unwrap();
+    writer
+        .run(
+            Request::new("SET").arg(external_key).arg("external"),
+            soon(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        invalidations.next(soon()).await.unwrap(),
+        Invalidation::Keys(vec![external_key.to_vec()])
+    );
+
+    data.run(Request::new("GET").arg(own_key), soon())
+        .await
+        .unwrap();
+    writer
+        .run(Request::new("SET").arg(own_key).arg("after-read"), soon())
+        .await
+        .unwrap();
+    assert_eq!(
+        invalidations.next(soon()).await.unwrap(),
+        Invalidation::Keys(vec![own_key.to_vec()])
+    );
+
+    drop((data, invalidations, writer, factory));
+    redis.close().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server"]
+async fn exclusive_resp2_tracking_off_acknowledges_on_the_owned_socket() {
+    use redis_transport::{InvalidationLifecycle, TrackingConfig, TrackingMode, TrackingOptions};
+
+    let redis = Redis::launch(&[], None).await;
+    let factory = redis.factory(Login::default());
+    let config = TrackingConfig::default();
+    let subscriber = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .client_invalidations(config, soon())
+        .await
+        .unwrap();
+    let (mut data, mut invalidations) = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .client_tracking_with_options(
+            subscriber,
+            config,
+            TrackingOptions::new(TrackingMode::Default),
+            soon(),
+        )
+        .await
+        .unwrap()
+        .split();
+    let (writer, _) = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .share(SharedConfig::default());
+
+    data.disable(soon()).await.unwrap();
+    assert_eq!(
+        data.invalidation_lifecycle(),
+        InvalidationLifecycle::Disabled
+    );
+    writer
+        .run(Request::new("SET").arg("tracking:off").arg("after"), soon())
+        .await
+        .unwrap();
+    assert!(matches!(
+        invalidations.next(soon()).await.unwrap_err().kind(),
+        Kind::Closed
+    ));
+    assert_eq!(invalidations.lifecycle(), InvalidationLifecycle::Disabled);
+
+    drop((data, invalidations, writer, factory));
+    redis.close().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server"]
 async fn exclusive_resp2_client_eviction_and_touch_modes_toggle_on_owned_redis() {
     fn assert_mode_flags(reply: redis_transport::Reply, enabled: bool) {
         let Value::Bulk(info) = reply.value() else {

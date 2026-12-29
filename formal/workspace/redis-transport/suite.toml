@@ -46,6 +46,10 @@ theorems = [
     "RedisTracking.optin_caching_rejects_nonordinary_commands",
     "RedisTracking.invalidation_batches_are_nonempty_and_bounded",
     "RedisTracking.invalidation_batches_reject_empty_frames",
+    "RedisTracking.optin_is_the_only_mode_that_admits_caching_yes",
+    "RedisTracking.optout_is_the_only_mode_that_admits_caching_no",
+    "RedisTracking.tracking_lifecycle_keeps_the_first_terminal_reason",
+    "RedisTracking.each_binary_broadcast_prefix_has_at_least_eighteen_wire_bytes",
 ]
 
 [harnesses]
@@ -79,3 +83,7 @@ tracking_state_allows_only_one_owned_operation_and_closes_on_failure = 5
 tracking_redirect_requires_a_positive_client_id = 3
 optin_caching_admits_exactly_one_ordinary_command = 4
 invalidation_key_batches_are_nonempty_and_bounded = 3
+tracking_modes_only_admit_their_matching_cache_mark = 5
+broadcast_prefix_preflight_is_exact_and_never_exceeds_limit = 4
+broadcast_prefix_preflight_rejects_machine_width_overflow = 1
+tracking_lifecycle_preserves_the_first_terminal_reason = 4

@@ -4,13 +4,16 @@ mod state;
 
 use std::{
     fmt,
+    future::poll_fn,
     num::NonZeroU64,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
+    task::Poll,
 };
 
+use atomic_waker::AtomicWaker;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     time::Instant,
@@ -24,19 +27,67 @@ use crate::{
     request::{Place, Reply, Request},
 };
 
-use state::{Event, State, transition};
+use state::{CacheMark, Event, Lifecycle, LifecycleEvent, Mode, State, transition};
+
+pub use state::Lifecycle as InvalidationLifecycle;
 
 const INVALIDATION_CHANNEL: &[u8] = b"__redis__:invalidate";
 
 /// Bounds data commands and RESP2 invalidation frames for client tracking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrackingConfig {
-    /// Maximum encoded bytes in CLIENT CACHING YES and its following command.
+    /// Maximum encoded bytes in tracking setup, ordinary/marked commands and CLIENT TRACKING OFF.
     pub max_command_bytes: usize,
     /// Maximum invalidated keys in one frame. A flush invalidation has no keys.
     pub max_invalidated_keys: usize,
     /// RESP2 bounds used for setup acknowledgements and invalidation frames.
     pub reply: ReplyLimits,
+}
+
+/// Redis's RESP2 server-side tracking mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrackingMode {
+    /// Track keys from read-only commands on the data connection.
+    Default,
+    /// Track a read only after [`TrackingData::cache_next`].
+    OptIn,
+    /// Track reads unless [`TrackingData::do_not_cache_next`] marks one out.
+    OptOut,
+    /// Send invalidations for matching keys without keeping a per-key table.
+    /// An empty prefix list asks Redis to broadcast every key.
+    Broadcast {
+        /// Binary key prefixes. Their RESP2 framing is checked against
+        /// [`TrackingConfig::max_command_bytes`] before any prefix is copied.
+        prefixes: Vec<Vec<u8>>,
+    },
+}
+
+/// Mode options for [`Verified::client_tracking_with_options`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackingOptions {
+    mode: TrackingMode,
+    no_loop: bool,
+}
+
+impl TrackingOptions {
+    /// Select a tracking mode with Redis's normal loopback invalidations.
+    #[must_use]
+    pub fn new(mode: TrackingMode) -> Self {
+        Self {
+            mode,
+            no_loop: false,
+        }
+    }
+
+    /// Suppress invalidations for writes made by this data connection.
+    ///
+    /// With default or opt-out tracking, Redis still removes a modified key
+    /// from its tracking table. Read it again to receive later invalidations.
+    #[must_use]
+    pub fn no_loop(mut self) -> Self {
+        self.no_loop = true;
+        self
+    }
 }
 
 impl Default for TrackingConfig {
@@ -125,12 +176,37 @@ impl<S, I> Verified<S, I> {
     }
 
     /// Enable RESP2 tracking with an explicit redirect to invalidations and
-    /// OPTIN mode. The Redis identity returned by both connection checks must
-    /// match. The resulting pair can be split into concurrently owned handles.
+    /// OPTIN mode. This preserves the original OPTIN wire behavior.
     pub async fn client_tracking(
         self,
         invalidations: InvalidationConnection<S, I>,
         config: TrackingConfig,
+        deadline: Instant,
+    ) -> Result<TrackingPair<S, I>, Error>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        I: PartialEq,
+    {
+        self.client_tracking_with_options(
+            invalidations,
+            config,
+            TrackingOptions::new(TrackingMode::OptIn),
+            deadline,
+        )
+        .await
+    }
+
+    /// Enable RESP2 tracking with an explicit redirect and typed mode options.
+    ///
+    /// The Redis identity returned by both connection checks must match.
+    /// Broadcast prefixes are binary-safe and bounded by
+    /// `config.max_command_bytes` before the request is allocated or copied.
+    /// The resulting pair can be split into concurrently owned handles.
+    pub async fn client_tracking_with_options(
+        self,
+        invalidations: InvalidationConnection<S, I>,
+        config: TrackingConfig,
+        options: TrackingOptions,
         deadline: Instant,
     ) -> Result<TrackingPair<S, I>, Error>
     where
@@ -143,16 +219,47 @@ impl<S, I> Verified<S, I> {
             ));
         }
 
+        let TrackingOptions { mode, no_loop } = options;
+        let (mode, prefixes) = match mode {
+            TrackingMode::Default => (Mode::Default, None),
+            TrackingMode::OptIn => (Mode::OptIn, None),
+            TrackingMode::OptOut => (Mode::OptOut, None),
+            TrackingMode::Broadcast { prefixes } => (Mode::Broadcast, Some(prefixes)),
+        };
+        let prefixes = prefixes.as_deref().unwrap_or_default();
+        let client_id = invalidations.client_id.get().to_string();
+        let wire_bytes = state::tracking_command_bytes(
+            config.max_command_bytes,
+            client_id.len(),
+            mode,
+            no_loop,
+            prefixes.len(),
+            prefixes.iter().map(Vec::len),
+        );
+        if wire_bytes.is_none() {
+            return Err(Error::unsent(Kind::TooLarge, Stage::Check));
+        }
+
         let mut line = self.line;
         line.limit(config.reply);
         let mut request = Request::new("CLIENT")
             .arg("TRACKING")
             .arg("ON")
             .arg("REDIRECT")
-            .arg(invalidations.client_id.get().to_string())
-            .arg("OPTIN");
-        if request.encoded_len() > config.max_command_bytes {
-            return Err(Error::unsent(Kind::TooLarge, Stage::Check));
+            .arg(client_id);
+        match mode {
+            Mode::Default => {}
+            Mode::OptIn => request = request.arg("OPTIN"),
+            Mode::OptOut => request = request.arg("OPTOUT"),
+            Mode::Broadcast => {
+                request = request.arg("BCAST");
+                for prefix in prefixes {
+                    request = request.arg("PREFIX").arg(prefix);
+                }
+            }
+        }
+        if no_loop {
+            request = request.arg("NOLOOP");
         }
         let reply = line
             .run(request, Place::Refused, deadline, Stage::Reply)
@@ -161,20 +268,21 @@ impl<S, I> Verified<S, I> {
             return Err(protocol_error());
         }
 
-        let alive = Arc::new(AtomicBool::new(true));
+        let lifecycle = Arc::new(TrackingLifecycle::new());
         Ok(TrackingPair {
             data: TrackingData {
                 line: Some(line),
                 identity: self.identity,
                 config,
-                alive: Arc::clone(&alive),
+                mode,
+                lifecycle: Arc::clone(&lifecycle),
                 state: State::Ready,
             },
             invalidations: InvalidationReader {
                 line: Some(invalidations.line),
                 max_invalidated_keys: invalidations.max_invalidated_keys,
                 reply: invalidations.reply,
-                alive,
+                lifecycle,
                 state: State::Ready,
             },
         })
@@ -207,12 +315,13 @@ impl<S, I> fmt::Debug for TrackingPair<S, I> {
     }
 }
 
-/// The verified RESP2 data connection with tracking enabled and redirected.
+/// The caller-owned RESP2 data connection with tracking enabled and redirected.
 pub struct TrackingData<S, I> {
     line: Option<Line<S>>,
     identity: I,
     config: TrackingConfig,
-    alive: Arc<AtomicBool>,
+    mode: Mode,
+    lifecycle: Arc<TrackingLifecycle>,
     state: State,
 }
 
@@ -223,25 +332,143 @@ impl<S, I> TrackingData<S, I> {
         &self.identity
     }
 
+    /// The invalidation stream's explicit lifecycle state.
+    #[must_use]
+    pub fn invalidation_lifecycle(&self) -> InvalidationLifecycle {
+        self.lifecycle.status()
+    }
+
+    /// Run one ordinary command on this same caller-owned data socket.
+    /// Reads follow Redis's selected tracking mode.
+    pub async fn run(&mut self, mut request: Request, deadline: Instant) -> Result<Reply, Error>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        self.ensure_active()?;
+        if !state::ordinary_request_allowed(
+            request.command_count(),
+            request.place() == Place::Shared,
+        ) {
+            return Err(Error::unsent(
+                Kind::Refused("tracking requires one ordinary command"),
+                Stage::Check,
+            ));
+        }
+        if request.encoded_len() > self.config.max_command_bytes {
+            return Err(Error::unsent(Kind::TooLarge, Stage::Check));
+        }
+        if deadline <= Instant::now() {
+            return Err(Error::unsent(Kind::TimedOut, Stage::Reply));
+        }
+
+        let mut operation = self.begin()?;
+        let reply = operation
+            .line()
+            .run(request, Place::Shared, deadline, Stage::Reply)
+            .await?;
+        if !operation.lifecycle.is_active() {
+            return Err(closed_error());
+        }
+        operation.restore()?;
+        Ok(reply)
+    }
+
     /// Send CLIENT CACHING YES immediately before exactly one ordinary
     /// shared-lane command on this same connection and under one deadline.
     ///
     /// This API does not keep a local cache. If the invalidation stream fails,
     /// callers must discard cached values and this handle refuses later reads.
-    pub async fn cache_next(
+    pub async fn cache_next(&mut self, request: Request, deadline: Instant) -> Result<Reply, Error>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        self.ensure_active()?;
+        if !state::cache_mark_allowed(self.mode, CacheMark::Yes) {
+            return Err(Error::unsent(
+                Kind::Refused("CLIENT CACHING YES requires OPTIN tracking"),
+                Stage::Check,
+            ));
+        }
+        self.cache_marked_next(request, "YES", deadline).await
+    }
+
+    /// In OPTOUT mode, send CLIENT CACHING NO immediately before exactly one
+    /// ordinary command on this same connection under one absolute deadline.
+    pub async fn do_not_cache_next(
         &mut self,
-        mut request: Request,
+        request: Request,
         deadline: Instant,
     ) -> Result<Reply, Error>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        if !self.alive.load(Ordering::Acquire) {
-            self.close();
-            return Err(closed_error());
+        self.ensure_active()?;
+        if !state::cache_mark_allowed(self.mode, CacheMark::No) {
+            return Err(Error::unsent(
+                Kind::Refused("CLIENT CACHING NO requires OPTOUT tracking"),
+                Stage::Check,
+            ));
         }
-        if !state::cached_request_allowed(request.command_count(), request.place() == Place::Shared)
+        self.cache_marked_next(request, "NO", deadline).await
+    }
+
+    /// Send CLIENT TRACKING OFF on the owned data socket and finish its
+    /// invalidation lifecycle as `Disabled` after Redis returns exact `+OK`.
+    ///
+    /// A complete Redis error keeps the still-enabled connection usable. An
+    /// unexpected reply, cancellation or uncertain exchange retires the pair
+    /// and records `Lost`; the command is never retried. Exact `+OK` retires
+    /// the data socket and wakes a pending invalidation read with `Disabled`.
+    pub async fn disable(&mut self, deadline: Instant) -> Result<(), Error>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        self.ensure_active()?;
+        if deadline <= Instant::now() {
+            return Err(Error::unsent(Kind::TimedOut, Stage::Reply));
+        }
+        let mut request = Request::new("CLIENT").arg("TRACKING").arg("OFF");
+        if request.encoded_len() > self.config.max_command_bytes {
+            return Err(Error::unsent(Kind::TooLarge, Stage::Check));
+        }
+
+        let mut operation = self.begin()?;
+        match operation
+            .line()
+            .run(request, Place::Refused, deadline, Stage::Reply)
+            .await
         {
+            Ok(reply) if matches!(reply.value(), Value::Status(b"OK")) => {
+                let disabled = operation.lifecycle.finish(LifecycleEvent::Disabled);
+                operation.retire();
+                if disabled {
+                    Ok(())
+                } else {
+                    Err(closed_error())
+                }
+            }
+            Err(error) if error.sent() == Sent::Answered => {
+                operation.restore()?;
+                Err(error)
+            }
+            Err(error) => Err(error),
+            Ok(_) => Err(protocol_error()),
+        }
+    }
+
+    async fn cache_marked_next(
+        &mut self,
+        mut request: Request,
+        mark: &str,
+        deadline: Instant,
+    ) -> Result<Reply, Error>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        if !state::ordinary_request_allowed(
+            request.command_count(),
+            request.place() == Place::Shared,
+        ) {
             return Err(Error::unsent(
                 Kind::Refused("tracking requires one ordinary command"),
                 Stage::Check,
@@ -251,8 +478,10 @@ impl<S, I> TrackingData<S, I> {
             return Err(Error::unsent(Kind::TimedOut, Stage::Reply));
         }
 
-        let mut caching = Request::new("CLIENT").arg("CACHING").arg("YES");
-        let bytes = caching.encoded_len().saturating_add(request.encoded_len());
+        let mut caching = Request::new("CLIENT").arg("CACHING").arg(mark);
+        let Some(bytes) = caching.encoded_len().checked_add(request.encoded_len()) else {
+            return Err(Error::unsent(Kind::TooLarge, Stage::Check));
+        };
         if bytes > self.config.max_command_bytes {
             return Err(Error::unsent(Kind::TooLarge, Stage::Check));
         }
@@ -265,15 +494,27 @@ impl<S, I> TrackingData<S, I> {
         if !matches!(acknowledgement.value(), Value::Status(b"OK")) {
             return Err(protocol_error());
         }
+        if !operation.lifecycle.is_active() {
+            return Err(closed_error());
+        }
         let reply = operation
             .line()
             .run(request, Place::Shared, deadline, Stage::Reply)
             .await?;
-        if !operation.alive.load(Ordering::Acquire) {
+        if !operation.lifecycle.is_active() {
             return Err(closed_error());
         }
         operation.restore()?;
         Ok(reply)
+    }
+
+    fn ensure_active(&mut self) -> Result<(), Error> {
+        if self.lifecycle.is_active() {
+            Ok(())
+        } else {
+            self.close();
+            Err(closed_error())
+        }
     }
 
     fn begin(&mut self) -> Result<InFlight<'_, S>, Error> {
@@ -283,13 +524,13 @@ impl<S, I> TrackingData<S, I> {
         self.state = next;
         let Some(line) = self.line.take() else {
             self.state = State::Closed;
-            self.alive.store(false, Ordering::Release);
+            self.lifecycle.finish(LifecycleEvent::Lost);
             return Err(closed_error());
         };
         Ok(InFlight {
             slot: &mut self.line,
             state: &mut self.state,
-            alive: Arc::clone(&self.alive),
+            lifecycle: Arc::clone(&self.lifecycle),
             line: Some(line),
             restored: false,
         })
@@ -298,13 +539,13 @@ impl<S, I> TrackingData<S, I> {
     fn close(&mut self) {
         self.state = State::Closed;
         self.line = None;
-        self.alive.store(false, Ordering::Release);
+        self.lifecycle.finish(LifecycleEvent::Lost);
     }
 }
 
 impl<S, I> Drop for TrackingData<S, I> {
     fn drop(&mut self) {
-        self.alive.store(false, Ordering::Release);
+        self.lifecycle.finish(LifecycleEvent::Lost);
     }
 }
 
@@ -313,7 +554,9 @@ impl<S, I> fmt::Debug for TrackingData<S, I> {
         formatter
             .debug_struct("TrackingData")
             .field("config", &self.config)
+            .field("mode", &self.mode)
             .field("state", &self.state)
+            .field("invalidation_lifecycle", &self.lifecycle.status())
             .finish_non_exhaustive()
     }
 }
@@ -323,11 +566,17 @@ pub struct InvalidationReader<S> {
     line: Option<Line<S>>,
     max_invalidated_keys: usize,
     reply: ReplyLimits,
-    alive: Arc<AtomicBool>,
+    lifecycle: Arc<TrackingLifecycle>,
     state: State,
 }
 
 impl<S> InvalidationReader<S> {
+    /// The shared invalidation lifecycle: active, explicitly disabled or lost.
+    #[must_use]
+    pub fn lifecycle(&self) -> InvalidationLifecycle {
+        self.lifecycle.status()
+    }
+
     /// Read one bounded key invalidation or flush marker before deadline.
     /// A malformed or cancelled read closes both tracking handles; no
     /// reconnect or resubscribe is attempted.
@@ -335,7 +584,7 @@ impl<S> InvalidationReader<S> {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        if !self.alive.load(Ordering::Acquire) {
+        if !self.lifecycle.is_active() {
             self.close();
             return Err(closed_error());
         }
@@ -344,10 +593,15 @@ impl<S> InvalidationReader<S> {
         }
 
         let max_invalidated_keys = self.max_invalidated_keys;
+        let lifecycle = Arc::clone(&self.lifecycle);
         let mut operation = self.begin()?;
-        let bytes = operation.line().read_stream_reply(deadline).await?;
+        let bytes = tokio::select! {
+            biased;
+            () = lifecycle.wait_terminal() => return Err(closed_error()),
+            reply = operation.line().read_stream_reply(deadline) => reply?,
+        };
         let invalidation = parse_invalidation(&bytes, max_invalidated_keys)?;
-        if !operation.alive.load(Ordering::Acquire) {
+        if !operation.lifecycle.is_active() {
             return Err(closed_error());
         }
         operation.restore()?;
@@ -361,13 +615,13 @@ impl<S> InvalidationReader<S> {
         self.state = next;
         let Some(line) = self.line.take() else {
             self.state = State::Closed;
-            self.alive.store(false, Ordering::Release);
+            self.lifecycle.finish(LifecycleEvent::Lost);
             return Err(closed_error());
         };
         Ok(InFlight {
             slot: &mut self.line,
             state: &mut self.state,
-            alive: Arc::clone(&self.alive),
+            lifecycle: Arc::clone(&self.lifecycle),
             line: Some(line),
             restored: false,
         })
@@ -376,13 +630,13 @@ impl<S> InvalidationReader<S> {
     fn close(&mut self) {
         self.state = State::Closed;
         self.line = None;
-        self.alive.store(false, Ordering::Release);
+        self.lifecycle.finish(LifecycleEvent::Lost);
     }
 }
 
 impl<S> Drop for InvalidationReader<S> {
     fn drop(&mut self) {
-        self.alive.store(false, Ordering::Release);
+        self.lifecycle.finish(LifecycleEvent::Lost);
     }
 }
 
@@ -393,14 +647,79 @@ impl<S> fmt::Debug for InvalidationReader<S> {
             .field("max_invalidated_keys", &self.max_invalidated_keys)
             .field("reply", &self.reply)
             .field("state", &self.state)
+            .field("lifecycle", &self.lifecycle.status())
             .finish_non_exhaustive()
+    }
+}
+
+struct TrackingLifecycle {
+    state: AtomicU8,
+    waker: AtomicWaker,
+}
+
+impl TrackingLifecycle {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(Lifecycle::Active as u8),
+            waker: AtomicWaker::new(),
+        }
+    }
+
+    fn status(&self) -> Lifecycle {
+        match self.state.load(Ordering::Acquire) {
+            value if value == Lifecycle::Active as u8 => Lifecycle::Active,
+            value if value == Lifecycle::Disabled as u8 => Lifecycle::Disabled,
+            _ => Lifecycle::Lost,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.status() == Lifecycle::Active
+    }
+
+    fn finish(&self, event: LifecycleEvent) -> bool {
+        loop {
+            let current = self.status();
+            let next = state::lifecycle_transition(current, event);
+            if current == next {
+                return false;
+            }
+            if self
+                .state
+                .compare_exchange(
+                    current as u8,
+                    next as u8,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                self.waker.wake();
+                return true;
+            }
+        }
+    }
+
+    async fn wait_terminal(&self) {
+        poll_fn(|context| {
+            if !self.is_active() {
+                return Poll::Ready(());
+            }
+            self.waker.register(context.waker());
+            if self.is_active() {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await
     }
 }
 
 struct InFlight<'a, S> {
     slot: &'a mut Option<Line<S>>,
     state: &'a mut State,
-    alive: Arc<AtomicBool>,
+    lifecycle: Arc<TrackingLifecycle>,
     line: Option<Line<S>>,
     restored: bool,
 }
@@ -413,6 +732,9 @@ impl<S> InFlight<'_, S> {
     }
 
     fn restore(mut self) -> Result<(), Error> {
+        if !self.lifecycle.is_active() {
+            return Err(closed_error());
+        }
         let Some(next) = transition(*self.state, Event::Complete) else {
             return Err(protocol_error());
         };
@@ -424,6 +746,13 @@ impl<S> InFlight<'_, S> {
         self.restored = true;
         Ok(())
     }
+
+    fn retire(mut self) {
+        *self.state = State::Closed;
+        *self.slot = None;
+        self.line = None;
+        self.restored = true;
+    }
 }
 
 impl<S> Drop for InFlight<'_, S> {
@@ -431,7 +760,7 @@ impl<S> Drop for InFlight<'_, S> {
         if !self.restored {
             *self.state = transition(*self.state, Event::Failed).unwrap_or(State::Closed);
             *self.slot = None;
-            self.alive.store(false, Ordering::Release);
+            self.lifecycle.finish(LifecycleEvent::Lost);
         }
     }
 }

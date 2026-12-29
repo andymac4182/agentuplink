@@ -81,15 +81,23 @@ root-owned Rust, Lean, Kani and Redis checks run.
 ## RESP2 client tracking
 
 The tracking source imports its pure tracking/state.rs into Kani. The harnesses
-check positive redirected client IDs, the one ordinary command admitted after
-CLIENT CACHING YES, nonempty invalidation arrays within the configured key
-limit, and the serialized ready/busy/closed transitions. Lean states the same
-domain properties. Synthetic duplex cases cover the two verified socket
-identities, CLIENT ID/SUBSCRIBE/CLIENT TRACKING wire order, exact setup and
-caching acknowledgements, grouped key and null flush invalidations, refusal of
-multi-command requests, and cancellation that retires the affected exclusive
-handles. The files and suite metadata are source-only here; Cargo, Lean, Kani
-and live Redis qualification remain pending.
+check positive redirected client IDs, exact one-command admission for OPTIN
+and OPTOUT marks, and bounded RESP2 setup sizing before binary broadcast
+prefixes are copied. The exact-size harness uses production
+`tracking_command_bytes` over arbitrary native prefix lengths, output budgets
+and NOLOOP settings. Additional harnesses check that only OPTIN admits YES,
+only OPTOUT admits NO, and the invalidation lifecycle preserves its first
+terminal reason (`Disabled` or `Lost`). Lean states those mode and lifecycle
+properties and the minimum 18-byte framing cost of each PREFIX/value pair.
+Synthetic duplex cases cover both verified socket identities, unchanged OPTIN
+wire order, default and OPTOUT setup, binary BCAST PREFIX plus NOLOOP, exact
+one-command CACHING NO, preflight refusal without writing an oversized prefix,
+OFF waking a pending invalidation reader, grouped key and null flush
+invalidations, generic-lane refusals, and cancellation/loss of either owned
+handle. The current inventory declares 51 named Lean theorems and 34 Kani
+harnesses with 122 expected covers. This slice remains source-only: the
+focused Rust tests, strict Clippy, Lean, Kani and maintained owned-Redis roster
+have not run at this revision.
 
 ## Replication bounds
 

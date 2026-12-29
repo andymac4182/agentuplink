@@ -68,8 +68,8 @@ pub use request::{Place, Reply, Request};
 pub use script::{PreparedScript, Script};
 pub use shared::{Shared, SharedConfig};
 pub use tracking::{
-    Invalidation, InvalidationConnection, InvalidationReader, TrackingConfig, TrackingData,
-    TrackingPair,
+    Invalidation, InvalidationConnection, InvalidationLifecycle, InvalidationReader,
+    TrackingConfig, TrackingData, TrackingMode, TrackingOptions, TrackingPair,
 };
 
 /// Share a stream whose server the caller has already verified.  For tests

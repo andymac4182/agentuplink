@@ -151,6 +151,11 @@ def live_transport():
         "exclusive_resp2_reply_modes_preserve_reply_alignment",
         "exclusive_resp2_replication_reads_fixed_and_diskless_snapshots",
         "exclusive_resp2_tracking_redirects_key_and_flush_invalidations",
+        "exclusive_resp2_tracking_default_mode_invalidates_reads_on_owned_redis",
+        "exclusive_resp2_tracking_optout_caching_no_skips_only_one_owned_read",
+        "exclusive_resp2_tracking_broadcast_prefix_filters_binary_keys_on_owned_redis",
+        "exclusive_resp2_tracking_noloop_suppresses_own_writes_on_owned_redis",
+        "exclusive_resp2_tracking_off_acknowledges_on_the_owned_socket",
         "exclusive_resp2_client_eviction_and_touch_modes_toggle_on_owned_redis",
     })
     audit.suite(["-p", "redis-transport", "--test", "cluster_modes"],

@@ -399,11 +399,16 @@ class CaseIsolation(unittest.TestCase):
         self.assertIn("exclusive_resp2_reply_modes_preserve_reply_alignment", cases["real"])
         self.assertIn("exclusive_resp2_replication_reads_fixed_and_diskless_snapshots", cases["real"])
         self.assertIn("exclusive_resp2_tracking_redirects_key_and_flush_invalidations", cases["real"])
+        self.assertIn("exclusive_resp2_tracking_default_mode_invalidates_reads_on_owned_redis", cases["real"])
+        self.assertIn("exclusive_resp2_tracking_optout_caching_no_skips_only_one_owned_read", cases["real"])
+        self.assertIn("exclusive_resp2_tracking_broadcast_prefix_filters_binary_keys_on_owned_redis", cases["real"])
+        self.assertIn("exclusive_resp2_tracking_noloop_suppresses_own_writes_on_owned_redis", cases["real"])
+        self.assertIn("exclusive_resp2_tracking_off_acknowledges_on_the_owned_socket", cases["real"])
         self.assertIn("exclusive_resp2_client_eviction_and_touch_modes_toggle_on_owned_redis",
                       cases["real"])
         self.assertIn("exclusive_resp2_subscriptions_mix_families_and_unsubscribe_all", cases["real"])
         self.assertIn("every_command_of_this_redis_has_a_place", cases["real"])
-        self.assertEqual(sum(map(len, cases.values())), 17)
+        self.assertEqual(sum(map(len, cases.values())), 22)
         self.assertEqual(cluster.kwargs["selected"], {
             "cluster_modes": {"asking_readonly_and_readwrite_work_on_an_owned_cluster_node"},
         })

@@ -498,8 +498,8 @@ fn reply_mode_transitions_require_ack_or_retire_after_replyless_writes() {
 mod asking_mode_contract;
 
 use asking_mode_contract::{
-    AskingEvent, AskingPhase, ClientMode, ClientSetting, advance_asking,
-    asking_target_is_single, client_command,
+    AskingEvent, AskingPhase, ClientMode, ClientSetting, advance_asking, asking_target_is_single,
+    client_command,
 };
 
 #[kani::proof]
@@ -669,7 +669,7 @@ fn tracking_redirect_requires_a_positive_client_id() {
 fn optin_caching_admits_exactly_one_ordinary_command() {
     let commands: usize = kani::any();
     let ordinary: bool = kani::any();
-    let admitted = tracking_state::cached_request_allowed(commands, ordinary);
+    let admitted = tracking_state::ordinary_request_allowed(commands, ordinary);
     assert_eq!(admitted, commands == 1 && ordinary);
     kani::cover!(commands == 0 && ordinary && !admitted);
     kani::cover!(commands == 1 && ordinary && admitted);
@@ -686,6 +686,161 @@ fn invalidation_key_batches_are_nonempty_and_bounded() {
     kani::cover!(count == 1 && maximum == 1 && admitted);
     kani::cover!(count == 2 && maximum == 1 && !admitted);
     kani::cover!(count == 0 && maximum == 1 && !admitted);
+}
+
+fn arbitrary_tracking_mode() -> tracking_state::Mode {
+    use tracking_state::Mode;
+
+    match kani::any::<u8>() % 4 {
+        0 => Mode::Default,
+        1 => Mode::OptIn,
+        2 => Mode::OptOut,
+        _ => Mode::Broadcast,
+    }
+}
+
+fn arbitrary_cache_mark() -> tracking_state::CacheMark {
+    use tracking_state::CacheMark;
+
+    if kani::any() {
+        CacheMark::Yes
+    } else {
+        CacheMark::No
+    }
+}
+
+#[kani::proof]
+fn tracking_modes_only_admit_their_matching_cache_mark() {
+    use tracking_state::{CacheMark, Mode, cache_mark_allowed};
+
+    let mode = arbitrary_tracking_mode();
+    let mark = arbitrary_cache_mark();
+    let admitted = cache_mark_allowed(mode, mark);
+    let expected = matches!(
+        (mode, mark),
+        (Mode::OptIn, CacheMark::Yes) | (Mode::OptOut, CacheMark::No)
+    );
+    assert_eq!(admitted, expected);
+    kani::cover!(mode == Mode::OptIn && mark == CacheMark::Yes && admitted);
+    kani::cover!(mode == Mode::OptIn && mark == CacheMark::No && !admitted);
+    kani::cover!(mode == Mode::OptOut && mark == CacheMark::No && admitted);
+    kani::cover!(mode == Mode::Default && mark == CacheMark::Yes && !admitted);
+    kani::cover!(mode == Mode::Broadcast && mark == CacheMark::No && !admitted);
+}
+
+fn tracking_decimal_digits(mut value: u128) -> u128 {
+    let mut digits = 1;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn tracking_bulk_bytes(value_len: u128) -> u128 {
+    value_len + tracking_decimal_digits(value_len) + 5
+}
+
+#[kani::proof]
+#[kani::unwind(16)]
+fn broadcast_prefix_preflight_is_exact_and_never_exceeds_limit() {
+    use tracking_state::{Mode, tracking_command_bytes};
+
+    let maximum = kani::any::<u16>() as usize;
+    let client_id_len = kani::any::<u16>() as usize;
+    let first_prefix_len = kani::any::<u16>() as usize;
+    let second_prefix_len = kani::any::<u16>() as usize;
+    let no_loop: bool = kani::any();
+    let actual = tracking_command_bytes(
+        maximum,
+        client_id_len,
+        Mode::Broadcast,
+        no_loop,
+        2,
+        [first_prefix_len, second_prefix_len],
+    );
+
+    let argument_count = if no_loop { 11u128 } else { 10 };
+    let expected = 1
+        + tracking_decimal_digits(argument_count)
+        + 2
+        + tracking_bulk_bytes(6)
+        + tracking_bulk_bytes(8)
+        + tracking_bulk_bytes(2)
+        + tracking_bulk_bytes(8)
+        + tracking_bulk_bytes(client_id_len as u128)
+        + tracking_bulk_bytes(5)
+        + tracking_bulk_bytes(6)
+        + tracking_bulk_bytes(first_prefix_len as u128)
+        + tracking_bulk_bytes(6)
+        + tracking_bulk_bytes(second_prefix_len as u128)
+        + if no_loop { tracking_bulk_bytes(6) } else { 0 };
+    assert_eq!(
+        actual.map(|bytes| bytes as u128),
+        (expected <= maximum as u128).then_some(expected)
+    );
+    if let Some(bytes) = actual {
+        assert!(bytes <= maximum);
+    }
+    kani::cover!(expected == maximum as u128 && actual.is_some());
+    kani::cover!(expected > maximum as u128 && actual.is_none());
+    kani::cover!(first_prefix_len >= 10 && actual.is_some());
+    kani::cover!(second_prefix_len == 0 && actual.is_some());
+}
+
+#[kani::proof]
+fn broadcast_prefix_preflight_rejects_machine_width_overflow() {
+    use tracking_state::{Mode, tracking_command_bytes};
+
+    let actual = tracking_command_bytes(
+        usize::MAX,
+        usize::MAX,
+        Mode::Broadcast,
+        true,
+        2,
+        [usize::MAX, 0],
+    );
+    assert!(actual.is_none());
+    kani::cover!(actual.is_none());
+}
+
+fn arbitrary_tracking_lifecycle() -> tracking_state::Lifecycle {
+    use tracking_state::Lifecycle;
+
+    match kani::any::<u8>() % 3 {
+        0 => Lifecycle::Active,
+        1 => Lifecycle::Disabled,
+        _ => Lifecycle::Lost,
+    }
+}
+
+fn arbitrary_tracking_lifecycle_event() -> tracking_state::LifecycleEvent {
+    use tracking_state::LifecycleEvent;
+
+    if kani::any() {
+        LifecycleEvent::Disabled
+    } else {
+        LifecycleEvent::Lost
+    }
+}
+
+#[kani::proof]
+fn tracking_lifecycle_preserves_the_first_terminal_reason() {
+    use tracking_state::{Lifecycle, LifecycleEvent, lifecycle_transition};
+
+    let lifecycle = arbitrary_tracking_lifecycle();
+    let event = arbitrary_tracking_lifecycle_event();
+    let next = lifecycle_transition(lifecycle, event);
+    let expected = match (lifecycle, event) {
+        (Lifecycle::Active, LifecycleEvent::Disabled) => Lifecycle::Disabled,
+        (Lifecycle::Active, LifecycleEvent::Lost) => Lifecycle::Lost,
+        (terminal, _) => terminal,
+    };
+    assert_eq!(next, expected);
+    kani::cover!(lifecycle == Lifecycle::Active && event == LifecycleEvent::Disabled);
+    kani::cover!(lifecycle == Lifecycle::Active && event == LifecycleEvent::Lost);
+    kani::cover!(lifecycle == Lifecycle::Disabled && event == LifecycleEvent::Lost);
+    kani::cover!(lifecycle == Lifecycle::Lost && event == LifecycleEvent::Disabled);
 }
 
 #[path = "../../../crates/redis-transport/src/replication/limits.rs"]

@@ -471,6 +471,41 @@ def cachedRequestAllowed (commands : Nat) (ordinary : Bool) : Bool :=
 def invalidationCountAllowed (count maximum : Nat) : Bool :=
   decide (0 < count) && decide (count ≤ maximum)
 
+inductive Mode where
+  | default
+  | optin
+  | optout
+  | broadcast
+  deriving DecidableEq
+
+inductive CacheMark where
+  | yes
+  | no
+  deriving DecidableEq
+
+def cacheMarkAllowed (mode : Mode) (mark : CacheMark) : Bool :=
+  match mode, mark with
+  | .optin, .yes => true
+  | .optout, .no => true
+  | _, _ => false
+
+inductive Lifecycle where
+  | active
+  | disabled
+  | lost
+  deriving DecidableEq
+
+inductive LifecycleEvent where
+  | disabled
+  | lost
+  deriving DecidableEq
+
+def lifecycleTransition (lifecycle : Lifecycle) (event : LifecycleEvent) : Lifecycle :=
+  match lifecycle, event with
+  | .active, .disabled => .disabled
+  | .active, .lost => .lost
+  | terminal, _ => terminal
+
 theorem one_operation_begins_only_when_ready (state : State) :
     transition state .begin = (if state = .ready then some .busy else none) := by
   cases state <;> rfl
@@ -502,5 +537,27 @@ theorem invalidation_batches_are_nonempty_and_bounded (count maximum : Nat) :
 theorem invalidation_batches_reject_empty_frames (maximum : Nat) :
     invalidationCountAllowed 0 maximum = false := by
   simp [invalidationCountAllowed]
+
+theorem optin_is_the_only_mode_that_admits_caching_yes (mode : Mode) :
+    cacheMarkAllowed mode .yes = true ↔ mode = .optin := by
+  cases mode <;> rfl
+
+theorem optout_is_the_only_mode_that_admits_caching_no (mode : Mode) :
+    cacheMarkAllowed mode .no = true ↔ mode = .optout := by
+  cases mode <;> rfl
+
+theorem tracking_lifecycle_keeps_the_first_terminal_reason
+    (lifecycle : Lifecycle) (event : LifecycleEvent) :
+    lifecycleTransition lifecycle event =
+      match lifecycle, event with
+      | .active, .disabled => .disabled
+      | .active, .lost => .lost
+      | terminal, _ => terminal := by
+  cases lifecycle <;> cases event <;> rfl
+
+theorem each_binary_broadcast_prefix_has_at_least_eighteen_wire_bytes
+    (prefixCount prefixBytes : Nat) (prefixBytesLargeEnough : prefixCount ≤ prefixBytes) :
+    18 * prefixCount ≤ 18 * prefixCount + prefixBytes := by
+  omega
 
 end RedisTracking

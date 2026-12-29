@@ -73,13 +73,25 @@ accepts another command, while `next` pulls one bounded frame at a time.
 RESP2 client tracking uses two factory-verified, caller-owned connections. The
 invalidation socket reads its own `CLIENT ID` and subscribes to
 `__redis__:invalidate`; the data socket enables `CLIENT TRACKING ON REDIRECT`
-with `OPTIN`. Each `TrackingData::cache_next` sends `CLIENT CACHING YES`,
-requires exact `+OK`, then sends one ordinary command on that same data socket
-under the same absolute deadline. The pull reader accepts bounded message
-arrays of keys and a null flush marker. Losing either handle fails closed;
-there is no local cache, reconnect, replay or resubscribe. Callers must
-discard their cache if the invalidation stream fails and handle Redis's
-documented race between a read reply and its invalidation.
+with an explicit `TrackingMode`. The original `client_tracking` entry point
+continues to select `OPTIN` with the same wire request. `TrackingData::run`
+uses Redis's default, opt-out or broadcast tracking behavior. In `OPTIN`,
+`cache_next` sends `CLIENT CACHING YES`; in `OPTOUT`, `do_not_cache_next`
+sends `CLIENT CACHING NO`. Both require exact `+OK` and then send one ordinary
+command on that same data socket under one absolute deadline. Broadcast mode
+accepts binary prefixes, checks the complete RESP2 setup frame against
+`max_command_bytes` before copying them into a request, and supports Redis's
+all-keys behavior with an empty prefix list. `TrackingOptions::no_loop` passes
+Redis's NOLOOP policy; for default and opt-out tracking Redis removes a
+modified key from its tracking table even when it suppresses that invalidation.
+
+The pull reader accepts bounded message arrays of keys and a null flush marker.
+`TrackingData::disable` sends `CLIENT TRACKING OFF` on its owned data socket
+and closes the invalidation lifecycle after exact `+OK`. Both handles expose
+whether invalidations are active, explicitly disabled or lost. Losing either
+handle fails closed; there is no local cache, reconnect, replay or resubscribe.
+Callers must discard cached values on loss and handle Redis's documented race
+between a read reply and its invalidation.
 
 `CLIENT NO-EVICT` protects the current connection from client eviction and is
 available in Redis 7.0 and later. `CLIENT NO-TOUCH` stops this connection's
@@ -95,14 +107,15 @@ Official wire references: [CLIENT TRACKING](https://redis.io/docs/latest/command
 
 The prior maintained supervised trial on Redis 8.10.3 passed 29 cases,
 including mixed-family Pub/Sub, MONITOR, terminal commands, reply modes,
-replication, tracking and Cluster connection modes. The newly added owned
-Redis witness for CLIENT NO-EVICT and CLIENT NO-TOUCH is in the maintained
-trial roster and awaits root-owned execution. The tracking tests covered key
-and flush invalidations through the actual redirected socket. Before this
-slice, the combined production-linked suite checked 46 named Lean theorems and
-29 Kani harnesses with 104 reached covers. This slice adds one Lean theorem
-and a Kani harness with four expected covers; solver execution remains open.
-See the [formal inventory](../../formal/workspace/redis-transport/README.md).
+replication, OPTIN tracking and Cluster connection modes. The tracking tests
+covered key and flush invalidations through the actual redirected socket. The
+maintained owned-Redis roster now adds default tracking, OPTOUT with one-command
+CACHING NO, binary BCAST PREFIX filtering, NOLOOP and explicit OFF. Those five
+cases are source-only for this tracking-mode slice. Before this slice the
+combined production-linked suite checked 46 named Lean theorems and 29 Kani
+harnesses with 104 reached covers. The updated inventory declares 51 Lean
+theorems and 34 Kani harnesses with 122 expected covers; execution remains
+open. See the [formal inventory](../../formal/workspace/redis-transport/README.md).
 
 The [pinned redis-rs corpus](../../tests/redis-transport-contract/upstream/README.md)
 maps broader command families and exclusions by source assertion. Both
