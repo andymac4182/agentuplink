@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 import io
+from itertools import product
 import json
 from pathlib import Path
 import runpy
@@ -10,7 +11,8 @@ import unittest
 from unittest.mock import patch
 
 
-main = runpy.run_path(str(Path(__file__).with_name("check-shard-topology.py")))["main"]
+preflight = runpy.run_path(str(Path(__file__).with_name("check-shard-topology.py")))
+main = preflight["main"]
 
 
 def example(seconds=2):
@@ -34,7 +36,7 @@ def example(seconds=2):
 
 def capacity(seconds=2, start=4500):
     """Comparison fields only, shaped like the a15e29be checker's JSON output."""
-    window = dict(schema=1, scope="loopback", relays=3, profile="echo", seconds=seconds,
+    window = dict(schema=1, scope="loopback", relays=3, profile="echo", seconds=seconds, exits=9,
                   start_ms=start, end_ms=start + 1000 * seconds, transport="websocket",
                   placement="fixed", http="HTTP/1.1 GET", request_body_bytes=0,
                   response="exact path", selection="random exit", attribution="ingress",
@@ -163,6 +165,147 @@ class Topology(unittest.TestCase):
         del receipt["window"]["sample_timeout_ms"]
         self.compare(receipt, 3)
 
+    def test_seven_impossible_report_edits(self):
+        # Each edit alone used to align, including both aggregate timestamps
+        # that still fall inside the correct sampling slots.
+        edits = (
+            ("window", "sample_offsets_ms", [1, 601]),
+            ("window", "sample_timeout_ms", 251),
+            ("aggregate", "observed_ms", [5502, 6104]),
+            ("aggregate", "observed_ms", [5503, 6105]),
+            ("window", "exits", 8),
+            ("window", "target_exits_per_host", 4),
+            ("aggregate", "sessions_min_sum", 8),
+        )
+        for scope, key, value in edits:
+            with self.subTest(scope=scope, key=key, value=value):
+                receipt = capacity()
+                row = receipt["window"] if scope == "window" else receipt["seconds"][1]["aggregate"]
+                row[key] = value
+                result = self.compare(receipt, 1)
+                self.assertEqual(result["capacity_comparison"]["status"], "different")
+
+    def test_slot_maxima_can_come_from_different_relays(self):
+        receipt = capacity()
+        bucket = receipt["seconds"][0]
+        bucket["relays"][0]["observed_ms"] = [4749, 5100]
+        bucket["relays"][1]["observed_ms"] = [4500, 5349]
+        bucket["aggregate"]["observed_ms"] = [4749, 5349]
+        bucket["relays"].reverse()
+        self.compare(receipt, 0)
+        bucket["aggregate"]["observed_ms"] = [4749, 5100]
+        self.compare(receipt, 1)
+
+    def test_population_fields_are_checked_independently(self):
+        for key in ("exits", "target_exits_per_host", "sessions_min_sum"):
+            valid = 3 if key == "target_exits_per_host" else 9
+            cases = [(valid, 0), (None, 3)]
+            cases.extend((bad, 2) for bad in (False, True, -1, 2**64, 3.0, "MARKER", [], {}))
+            for value, code in cases:
+                with self.subTest(key=key, value=value):
+                    receipt = capacity()
+                    row = (receipt["seconds"][1]["aggregate"] if key == "sessions_min_sum"
+                           else receipt["window"])
+                    row[key] = value
+                    self.compare(receipt, code)
+        for key in ("exits", "target_exits_per_host"):
+            receipt = capacity()
+            receipt["window"][key] = 0
+            self.compare(receipt, 2)
+
+    def test_fixed_placement_requires_exit_count_even_with_complete_minima(self):
+        receipt = capacity()
+        del receipt["window"]["exits"]
+        result = self.compare(receipt, 3)
+        self.assertEqual(result["capacity_comparison"]["status"], "not_compared")
+        receipt["window"]["target_exits_per_host"] = False
+        self.compare(receipt, 2)
+
+    def test_fixed_placement_assigns_tenth_exit_only_to_relay_zero(self):
+        for lows in ([4, 3, 3], [3, 4, 3], [3, 3, 4], [5, 3, 2]):
+            with self.subTest(lows=lows):
+                data, receipt = example(), capacity()
+                receipt["window"]["exits"] = 10
+                data["live_min"][1] = lows
+                bucket = receipt["seconds"][1]
+                for row, low in zip(bucket["relays"], lows):
+                    row["sessions_min"] = low
+                bucket["relays"].reverse()
+                bucket["aggregate"].update(sessions_min=10, sessions_min_sum=10)
+                self.compare(receipt, 0 if lows == [4, 3, 3] else 1, data)
+
+    def test_two_samples_can_support_staggered_but_not_impossible_pooled_minima(self):
+        # Ten fixed exits give caps of 4, 3, 3. Project both sample orders.
+        for first, second in (([3, 3, 3], [4, 2, 3]), ([3, 3, 3], [4, 2, 2]),
+                              ([4, 2, 3], [4, 3, 3]), ([2, 3, 3], [4, 2, 2])):
+            for a, b in ((first, second), (second, first)):
+                with self.subTest(a=a, b=b):
+                    data, receipt = example(), capacity()
+                    receipt["window"]["exits"] = 10
+                    bucket = receipt["seconds"][1]
+                    lows = data["live_min"][1] = list(map(min, a, b))
+                    for row, low in zip(bucket["relays"], lows):
+                        row["sessions_min"] = low
+                    pooled = min(sum(a), sum(b))
+                    bucket["aggregate"].update(sessions_min=pooled, sessions_min_sum=sum(lows))
+                    self.compare(receipt, 0, data)
+                    bucket["aggregate"]["sessions_min"] = pooled + 1
+                    self.compare(receipt, 1, data)
+
+    def test_fixed_two_sample_bounds_against_all_small_observations(self):
+        # Independently enumerate actual ordered samples, including zero lows.
+        checked = 0
+        for exits in range(1, 13):
+            limits = [len(range(relay, exits, 3)) for relay in range(3)]
+            samples = list(product(*(range(limit + 1) for limit in limits)))
+            possible = {lows: set() for lows in samples}
+            for a, b in product(samples, repeat=2):
+                possible[tuple(map(min, a, b))].add(min(sum(a), sum(b)))
+            for lows, totals in possible.items():
+                ceiling = preflight["pooled_ceiling"](lows, limits)
+                self.assertEqual(totals, set(range(sum(lows), ceiling + 1)), (exits, lows))
+                checked += 1
+        self.assertEqual(checked, 524)
+
+    def test_sample_count_when_supplied_matches_both_timestamps(self):
+        for lane in ("relay", "aggregate"):
+            receipt = capacity()
+            bucket = receipt["seconds"][1]
+            row = bucket["relays"][1] if lane == "relay" else bucket["aggregate"]
+            for count, code in ((2, 0), (1, 1), (3, 1), (None, 3), (True, 2)):
+                with self.subTest(lane=lane, count=count):
+                    row["samples"] = count
+                    self.compare(receipt, code)
+
+    def test_reported_sum_is_the_sum_of_host_lows_not_the_pooled_minimum(self):
+        data, receipt = example(), capacity()
+        receipt["window"].update(exits=9, target_exits_per_host=2)
+        data["live_min"][1] = [2, 3, 2]
+        bucket = receipt["seconds"][1]
+        for row, low in zip(bucket["relays"], data["live_min"][1]):
+            row["sessions_min"] = low
+        bucket["aggregate"].update(sessions_min=8, sessions_min_sum=7)
+        self.compare(receipt, 0, data)
+        bucket["aggregate"]["sessions_min_sum"] = 8
+        self.compare(receipt, 1, data)
+        bucket["aggregate"].update(sessions_min=10, sessions_min_sum=7)
+        self.compare(receipt, 1, data)
+
+    def test_one_positive_miss_hidden_by_a_green_shard_preserves_unsuccessful_status(self):
+        data, receipt = example(), capacity()
+        receipt["window"].update(exits=10, target_exits_per_host=3)
+        data["live_min"][1] = [4, 2, 3]
+        bucket = receipt["seconds"][1]
+        for row, low in zip(bucket["relays"], data["live_min"][1]):
+            row["sessions_min"] = low
+        bucket["aggregate"]["sessions_min_sum"] = 9
+        self.compare(receipt, 1, data)
+        for status, code in (("failed", 1), ("incomplete", 3)):
+            receipt["status"] = status
+            result = self.compare(receipt, code, data)
+            self.assertEqual(result["status"], status)
+            self.assertEqual(result["capacity_comparison"]["status"], "aligned")
+
     def test_matching_zero_is_known_but_cannot_support_a_successful_control(self):
         for triple in ([3, 0, 3], [0, 0, 0]):
             data, receipt = example(), capacity()
@@ -170,7 +313,7 @@ class Topology(unittest.TestCase):
             bucket = receipt["seconds"][1]
             for row, count in zip(bucket["relays"], triple):
                 row["sessions_min"] = count
-            bucket["aggregate"]["sessions_min"] = sum(triple)
+            bucket["aggregate"].update(sessions_min=sum(triple), sessions_min_sum=sum(triple))
             self.compare(receipt, 1, data)
             receipt["status"] = "failed"
             result = self.compare(receipt, 1, data)

@@ -78,15 +78,53 @@ across the shard after three seconds of warmup. The comparison accepts
 the schema 1 loopback profile with fixed WebSocket placement, bodyless
 HTTP/1.1 GETs to randomly selected exits, exact path echoes, registered
 device Host identity and ingress attribution. It compares the start and
-end of the window and every full second. Each relay and aggregate must
-have increasing observations within the declared sampling slots.
+end of the window and every full second. Schema 1 fixes the offsets at
+`[0, 600]` ms and the timeout at 250 ms. In each second observations
+must fall in 0–249 and 600–849 ms. The aggregate time in each slot must
+equal the latest of the three relay times in that slot. Different relays
+can supply the two maxima. If a relay or aggregate row supplies `samples`,
+it must agree with the two observations.
 
 The comparison pairs `live_min` with `sessions_min` by second and relay.
 A lower history minimum can reveal a dip between samples. A higher one
 conflicts with the sample for the same cohort. Both return `different`.
-The aggregate minimum can exceed the sum of individual lows, which may
-occur at different times. A missing minimum stays unknown. A measured
-zero is a known value and contradicts a claimed successful control.
+Missing minima stay unknown. A measured zero is a known value and
+contradicts a claimed successful control.
+
+Fixed placement requires a positive `window.exits`. Omitting it returns
+incomplete. The schema 1 recorder assigns exit `n` to relay `n % 3`
+across holder boundaries. Ten exits therefore cap relays 0, 1 and 2 at
+4, 3 and 3 respectively, regardless of row order. These limits apply
+only to the fixed placement comparison.
+
+The aggregate minimum is the smaller of the two sample sums. Each relay
+must reach its own low in at least one slot. The preflight tries both
+slot orders for each relay with its other value at the fixed limit. This
+gives the highest possible aggregate minimum. For example, with ten exits,
+samples `[3, 3, 3]` and `[4, 2, 3]` in either order give relay lows of
+`[3, 2, 3]`. The lows sum to 8, a pooled minimum of 9 is possible, and 10
+is impossible. The comparison checks feasibility only. The original
+sample counts cannot be recovered from the minima.
+
+Partial reports may omit two other projections.
+
+* `window.target_exits_per_host` is positive. A `loopback_control` must meet
+  it on every relay every second. A missed target is compatible with
+  `failed` and `incomplete`.
+* `aggregate.sessions_min_sum` must equal the sum of the three relay
+  minima for that second. For example, lows of 2, 3 and 2 require a sum
+  of 7 even if the pooled minimum was 8.
+
+Counts are unsigned 64-bit integers. An explicit `null` count is incomplete.
+Booleans and fractional values are invalid. To replay the seven edited
+reports and compare the bound with all 524 sets of relay lows for 1–12
+fixed exits, run
+
+```sh
+python3 -I -B scripts/test_shard_topology.py \
+  Topology.test_seven_impossible_report_edits \
+  Topology.test_fixed_two_sample_bounds_against_all_small_observations
+```
 
 `capacity_comparison.status` is `aligned`, `different` or `not_compared`.
 An aligned report keeps the checker's `failed` or `incomplete` result.
