@@ -100,12 +100,11 @@ Lean's exact inventory is
 `RedisScriptDebug.one_debugger_command_returns_to_output_phase`, and
 `RedisScriptDebug.failure_preserves_mode_and_terminal_phase`.
 
-This source-only delta adds five Lean theorems and four Kani harnesses with 13
-declared covers to the 51/34/122 base, for an expected combined inventory of
-56 theorems, 38 harnesses and 135 covers. Neither Lean nor Kani was run for
-this delta. The synthetic duplex source and supervised Redis witness use only
-the tiny arithmetic script `return 1 + 2`; no data-changing script is needed
-to prove the distinct mode semantics.
+The combined suite at `1e4a1c64` checked 56 named Lean theorems and 38
+Kani harnesses with 135 reached covers. The owned Redis 8.10.3 witness
+verified retirement after both forked and synchronous sessions, then
+confirmed that an acknowledged NO allows ordinary commands on a fresh
+connection before EVAL.
 
 ## RESP2 client tracking
 
