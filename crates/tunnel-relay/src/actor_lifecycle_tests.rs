@@ -1128,6 +1128,41 @@ async fn close_all_releases_parked_claims_on_the_actors_own_full_queue() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn close_all_preserves_the_overflow_claim_if_aborted_during_release() {
+    let count = super::CLEANUP_QUEUE_CAPACITY + 1;
+    let mut catalog = HeldCatalog::new();
+    let entered = CancellationToken::new();
+    catalog.stall_release = Some((count, entered.clone()));
+    let cancel = CancellationToken::new();
+    let handle = test_handle_with_catalog(
+        cancel.clone(),
+        Arc::new(catalog.clone()),
+        Duration::from_secs(30),
+    );
+    let dispatcher = handle
+        .mutate_for_test(|actor| actor.owner_cleanup_dispatcher().expect("live worker"))
+        .await;
+    let (tenant, devices) = park_claims_with_dispatcher(&handle, &catalog, count, dispatcher).await;
+    cancel.cancel();
+    timeout(Duration::from_secs(1), entered.cancelled())
+        .await
+        .expect("65th release started");
+    assert_eq!(still_claimed(&catalog, tenant, &devices).await, 1);
+    handle.abort_actor_task().await;
+    assert_eq!(
+        wait_released(&catalog, tenant, &devices).await,
+        0,
+        "lost overflow token"
+    );
+    assert_eq!(catalog.release_attempts.load(Ordering::Acquire), count + 1);
+    assert_eq!(handle.parked_claims_for_test(), 0);
+    assert!(
+        !handle.owner_release_complete(),
+        "an abort cannot announce departure"
+    );
+}
+
 async fn still_claimed(catalog: &HeldCatalog, tenant_id: Uuid, device_ids: &[Uuid]) -> usize {
     let mut claimed = 0_usize;
     for &device_id in device_ids {
@@ -1192,10 +1227,9 @@ async fn close_all_releases_more_parked_claims_than_the_cleanup_queue_holds() {
 /// shared with the worker's drain, not in a fresh deadline of the
 /// supervisor's after it; otherwise an ordinary shutdown with more parked
 /// guards than the queue holds could take twice that, past
-/// `RunningRelay::shutdown`'s overall bound.  Each release takes 60 ms of
-/// paused time: the worker's 64 take 3.84 s, and the 69 left over would take
-/// a further 4.14 s.  So the release must stop at the 5 s deadline, having
-/// released more than the worker alone could, and leave the rest counted.
+/// `RunningRelay::shutdown`'s overall bound. The worker can release 64
+/// together. The 69 overflow items alone need 6.9 seconds at 100 ms each.
+/// Stop at five seconds with part of the overflow still fenced.
 #[tokio::test(start_paused = true)]
 async fn close_all_releases_the_overflow_within_one_shutdown_deadline() {
     const PARKED: usize = super::CLEANUP_QUEUE_CAPACITY * 2 + 5;
@@ -1207,7 +1241,7 @@ async fn close_all_releases_the_overflow_within_one_shutdown_deadline() {
         Duration::from_secs(30),
     );
     let (tenant_id, device_ids, spare) = park_committed_claims(&handle, &catalog, PARKED).await;
-    catalog.release_delay_ms.store(60, Ordering::Release);
+    catalog.release_delay_ms.store(100, Ordering::Release);
 
     let started = tokio::time::Instant::now();
     cancel.cancel();
@@ -1227,6 +1261,14 @@ async fn close_all_releases_the_overflow_within_one_shutdown_deadline() {
     assert!(
         released > super::CLEANUP_QUEUE_CAPACITY,
         "only {released} of {PARKED} released: the overflow was not released within the deadline"
+    );
+    assert!(
+        released < PARKED,
+        "expected the shared deadline to cut off overflow"
+    );
+    assert!(
+        !handle.owner_release_complete(),
+        "incomplete release must suppress departure"
     );
     spare.shutdown().await;
 }
@@ -1894,6 +1936,88 @@ async fn aborted_supervisor_preserves_partial_owner_outcomes() {
         assert_eq!(counters.stranded_abandoned.load(Ordering::Acquire), 0);
         assert_eq!(counters.shutdown_abandoned.load(Ordering::Acquire), 0);
     }
+}
+
+/// Use the same exact tokens as the backlog controls but put them in
+/// the parked registry as if the worker had no room for either guard.
+async fn supervisor_with_parked_claims(
+    catalog: &HeldCatalog,
+) -> (
+    Uuid,
+    Vec<Uuid>,
+    super::OwnerBacklog,
+    super::StrandedClaimRelease,
+) {
+    let (tenant, devices, backlog, mut supervisor) = committed_owner_backlog(catalog, 2).await;
+    let state = supervisor.state.as_mut().expect("inherited state");
+    let (tx, _rx) = tokio::sync::mpsc::channel(super::CLEANUP_QUEUE_CAPACITY);
+    let dispatcher =
+        super::CleanupDispatcher::for_test(tx, Arc::default(), Arc::default(), backlog.clone());
+    while let Some(item) = state.backlog.pop_front() {
+        drop(state.claims.deposit(Some(super::OwnerClaimCleanup {
+            dispatcher: dispatcher.clone(),
+            item: Some(item),
+        })));
+    }
+    state.claims.close();
+    state.claims.detach_remaining_senders();
+    assert_eq!(state.claims.parked(), 2);
+    (tenant, devices, backlog, supervisor)
+}
+
+#[tokio::test(start_paused = true)]
+async fn aborted_supervisor_retries_only_the_unsettled_parked_guard() {
+    let mut catalog = HeldCatalog::new();
+    let entered = CancellationToken::new();
+    catalog.stall_release = Some((2, entered.clone()));
+    let (tenant, devices, backlog, mut supervisor) = supervisor_with_parked_claims(&catalog).await;
+    let mut release = Box::pin(supervisor.release());
+    tokio::select! {
+        result = &mut release => panic!("second parked release is held: {result:?}"),
+        entered = timeout(Duration::from_secs(1), entered.cancelled()) => entered.expect("second parked release started"),
+    }
+    assert_eq!(still_claimed(&catalog, tenant, &devices).await, 1);
+    drop(release);
+    drop(supervisor);
+    let counters = backlog.counters();
+    assert_eq!(counters.aborted_found.load(Ordering::Acquire), 1);
+    assert_eq!(counters.aborted_owners.load(Ordering::Acquire), 0);
+    timeout(Duration::from_secs(1), async {
+        while counters.stranded_released.load(Ordering::Acquire) < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("both parked releases recorded across cancellation");
+    assert_eq!(still_claimed(&catalog, tenant, &devices).await, 0);
+    assert_eq!(catalog.release_attempts.load(Ordering::Acquire), 3);
+    assert_eq!(counters.stranded_released.load(Ordering::Acquire), 2);
+    assert_eq!(counters.stranded_abandoned.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_owner_deadline_skips_parked_catalog_calls() {
+    let catalog = HeldCatalog::new();
+    let (tenant, devices, backlog, mut supervisor) = supervisor_with_parked_claims(&catalog).await;
+    let deadline = supervisor
+        .state
+        .as_mut()
+        .expect("inherited state")
+        .backlog
+        .release_deadline();
+    tokio::time::sleep_until(deadline).await;
+    assert_eq!(supervisor.release().await, (0, 2));
+    drop(supervisor);
+    assert_eq!(catalog.release_attempts.load(Ordering::Acquire), 0);
+    assert_eq!(still_claimed(&catalog, tenant, &devices).await, 2);
+    assert_eq!(
+        backlog
+            .counters()
+            .stranded_abandoned
+            .load(Ordering::Acquire),
+        2
+    );
+    assert_eq!(backlog.counters().aborted_found.load(Ordering::Acquire), 0);
 }
 
 /// Cancel a full wave, then drain it through the supervisor. This also
