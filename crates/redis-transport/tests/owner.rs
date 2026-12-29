@@ -1,5 +1,8 @@
 //! Persistent owner, absolute deadlines, cancellation order and retry policy.
 
+#[path = "owner/outcomes.rs"]
+mod outcomes;
+
 use std::{
     sync::{
         Arc,

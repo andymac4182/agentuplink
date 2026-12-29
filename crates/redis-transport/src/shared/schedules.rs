@@ -1,5 +1,8 @@
 //! Drive the real mailbox and socket one poll at a time. No scheduler or
 //! timer can rescue a missed wake.
+
+mod outcomes;
+
 use std::{
     sync::atomic::AtomicBool,
     task::{Wake, Waker},
