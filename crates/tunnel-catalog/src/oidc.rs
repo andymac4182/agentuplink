@@ -1027,11 +1027,11 @@ mod tests {
         ApprovedJwk, DEFAULT_OIDC_LEEWAY_SECONDS, MAX_OIDC_LEEWAY_SECONDS, OidcConfig, OidcError,
         OidcVerifier,
     };
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use chrono::Utc;
     use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, encode};
-    use ring::signature::{Ed25519KeyPair, KeyPair as _};
     use serde_json::{Value, json};
     use sha2::Digest as _;
     use std::{
@@ -1090,7 +1090,7 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
 
     impl EdKey {
         fn generate() -> Self {
-            let rng = ring::rand::SystemRandom::new();
+            let rng = aws_lc_rs::rand::SystemRandom::new();
             let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("generate Ed25519 key");
             let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("parse Ed25519 key");
             Self {

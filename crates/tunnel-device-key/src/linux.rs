@@ -971,8 +971,8 @@ mod tests {
             .expect("signature");
         assert_eq!(signature.first(), Some(&0x30));
         assert!((8..=72).contains(&signature.len()));
-        ring::signature::UnparsedPublicKey::new(
-            &ring::signature::ECDSA_P256_SHA256_ASN1,
+        aws_lc_rs::signature::UnparsedPublicKey::new(
+            &aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1,
             expected_public.as_slice(),
         )
         .verify(b"swtpm test", &signature)

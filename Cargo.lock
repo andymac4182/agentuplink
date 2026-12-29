@@ -1320,10 +1320,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
 dependencies = [
  "cfg-if",
- "js-sys",
  "libc",
  "wasi",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -2708,7 +2706,6 @@ dependencies = [
  "lru-slab",
  "rand 0.10.5",
  "rand_pcg",
- "ring",
  "rustc-hash",
  "rustls",
  "rustls-pki-types",
@@ -2827,7 +2824,6 @@ checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
  "aws-lc-rs",
  "pem",
- "ring",
  "rustls-pki-types",
  "time",
  "x509-parser",
@@ -4264,9 +4260,9 @@ dependencies = [
 name = "tunnel-authority-core"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.23.1",
  "chrono",
- "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -4300,13 +4296,13 @@ name = "tunnel-catalog"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "base64 0.23.1",
  "chrono",
  "jsonwebtoken",
  "mesh-test-support",
  "redis",
  "redis-transport",
- "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -4332,11 +4328,11 @@ dependencies = [
 name = "tunnel-cluster"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
  "chrono",
  "event-listener",
- "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -4484,8 +4480,8 @@ dependencies = [
 name = "tunnel-device-key"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "rcgen",
- "ring",
  "rustls",
  "tempfile",
  "thiserror 2.0.27",
@@ -4531,6 +4527,7 @@ dependencies = [
 name = "tunnel-exit-node"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "base64 0.23.1",
  "bytes",
@@ -4541,7 +4538,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rcgen",
- "ring",
  "rustix",
  "rustls",
  "serde",
@@ -5620,7 +5616,6 @@ dependencies = [
  "lazy_static",
  "nom",
  "oid-registry",
- "ring",
  "rusticata-macros",
  "thiserror 2.0.27",
  "time",

@@ -6,7 +6,7 @@
 //! the owning `Key` releases the key before its provider.
 
 use super::Error;
-use ring::digest;
+use aws_lc_rs::digest;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use uuid::Uuid;

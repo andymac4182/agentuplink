@@ -11,10 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use aws_lc_rs::signature::{self, KeyPair, UnparsedPublicKey};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
-use ring::signature::{self, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -1179,7 +1179,7 @@ impl MembershipIssuer {
     pub fn generate(key_id: impl Into<String>) -> Result<(Self, Vec<u8>), MembershipError> {
         let key_id = key_id.into();
         validate_identifier("publisher key id", &key_id)?;
-        let rng = ring::rand::SystemRandom::new();
+        let rng = aws_lc_rs::rand::SystemRandom::new();
         let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng)
             .map_err(|_| MembershipError::InvalidIssuerKey)?;
         let key_pair = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())

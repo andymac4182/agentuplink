@@ -1870,11 +1870,10 @@ mod tests {
                 at = end;
             }
             let tbs_v1 = der(0x30, &children);
-            let rng = ring::rand::SystemRandom::new();
-            let signer = ring::signature::EcdsaKeyPair::from_pkcs8(
-                &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            let rng = aws_lc_rs::rand::SystemRandom::new();
+            let signer = aws_lc_rs::signature::EcdsaKeyPair::from_pkcs8(
+                &aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
                 &key.serialize_der(),
-                &rng,
             )
             .expect("P-256 signer");
             let signature = signer.sign(&rng, &tbs_v1).expect("sign TBS");

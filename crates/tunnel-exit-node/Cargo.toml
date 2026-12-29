@@ -81,7 +81,7 @@ tunnel-fs-host = { path = "../tunnel-fs-host" }
 # The guided demo uses a hidden terminal prompt, parses the local CSR
 # and exports the pinned Amazon roots from the compiled Mozilla bundle.
 base64 = "0.23.1"
-ring = "0.17.14"
+aws-lc-rs.workspace = true
 hyper = { version = "1.13.1", features = ["server"] }
 # M6-06: the supervisor IPC compares a peer's UID with this process's
 # effective UID; `rustix::process::geteuid` is the safe call (the crate is
@@ -103,7 +103,7 @@ tempfile = "3.27.0"
 tokio = { version = "1.55.1", features = ["test-util"] }
 # M6-C25: signs a genuine X.509 v1 certificate at test time; no v1 generator
 # in the tree can, and no key material is committed.
-ring = "0.17.14"
+aws-lc-rs.workspace = true
 # `direct.rs` decodes a sealed hello, on Windows too, where the crate itself
 # does not use base64 (already locked).
 base64 = "0.23.1"

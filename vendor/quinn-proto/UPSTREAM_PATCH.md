@@ -208,3 +208,10 @@ ClientHello across two Initial packets. The seven padding, amplification,
 incoming-buffer and Retry cases that count packets or pending connections
 use a test client that offers only X25519 to preserve their single-Initial
 precondition. Other tests and all production clients keep their defaults.
+
+## AWS-LC
+
+The default and legacy Rustls features select AWS-LC. This fork also uses
+AWS-LC for QUIC tokens and test certificates, without a target-specific
+Ring dependency. The standalone H3 tests patch Quinn to this same fork.
+Run `python3 scripts/check-crypto-provider.py` after refreshing either crate.

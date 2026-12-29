@@ -277,8 +277,8 @@ fn sign_and_verify(inner: &Inner, message: &[u8]) -> Result<Vec<u8>, Error> {
         return Err(Error::OperationFailed);
     }
 
-    ring::signature::UnparsedPublicKey::new(
-        &ring::signature::ECDSA_P256_SHA256_ASN1,
+    aws_lc_rs::signature::UnparsedPublicKey::new(
+        &aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1,
         inner.public_key,
     )
     .verify(message, &signature)

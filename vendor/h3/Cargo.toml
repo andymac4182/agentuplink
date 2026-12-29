@@ -92,8 +92,7 @@ version = "1"
 version = "0.11"
 features = [
     "runtime-tokio",
-    "rustls",
-    "ring",
+    "rustls-aws-lc-rs",
 ]
 default-features = false
 
@@ -102,13 +101,15 @@ version = "0.11"
 default-features = false
 
 [dev-dependencies.rcgen]
+default-features = false
+features = ["aws_lc_rs", "pem"]
 version = "0.14"
 
 [dev-dependencies.rustls]
 version = "0.23"
 features = [
     "logging",
-    "ring",
+    "aws_lc_rs",
     "std",
 ]
 default-features = false
@@ -135,3 +136,7 @@ features = [
     "tracing-log",
 ]
 default-features = false
+
+# Standalone tests use the same AWS-LC-only Quinn as the workspace.
+[patch.crates-io]
+quinn-proto = { path = "../quinn-proto" }
