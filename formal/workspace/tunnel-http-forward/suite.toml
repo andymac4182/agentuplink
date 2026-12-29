@@ -1,0 +1,8 @@
+theorems = [
+    "HttpRecord.wire_record_fits",
+    "HttpRecord.compressed_record_has_positive_bounded_expansion",
+    "HttpRecord.end_record_has_no_payload_or_reserved_bits",
+]
+
+[harnesses]
+fixed_headers_are_canonical_and_within_record_budgets = 7

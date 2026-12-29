@@ -1,0 +1,8 @@
+theorems = [
+    "HttpProgress.rejection_iff_outside_budget",
+    "HttpProgress.accepted_field_is_exact",
+    "HttpProgress.other_fields_persist",
+]
+
+[harnesses]
+each_transport_budget_checks_bounds_and_only_updates_its_field = 4

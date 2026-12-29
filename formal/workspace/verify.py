@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import tomllib
 
@@ -109,6 +110,7 @@ def verify_report(report, expected):
 def verify_kani(tools, suite, target, expected):
     driver = tools / f"kani-{KANI}" / "bin" / "kani-driver"
     env = dict(os.environ, RUSTUP_HOME=str(tools / "rustup"), CARGO_HOME=str(tools / "cargo"),
+               RUSTFLAGS="--edition=2024",
                PATH=f"{driver.parent}{os.pathsep}{os.environ['PATH']}")
     report = target / f"{suite.name}.json"
     subprocess.run(
@@ -158,6 +160,9 @@ def main():
         for name in names:
             suite = HERE / name
             manifest = tomllib.loads((suite / "suite.toml").read_text())
+            if manifest.get("source_check", False):
+                subprocess.run([sys.executable, "-I", "-B", suite / "source.py"],
+                               cwd=suite, check=True, timeout=60)
             verify_lean(lean, suite, manifest["theorems"])
             verify_kani(tools, suite, target, manifest["harnesses"])
 

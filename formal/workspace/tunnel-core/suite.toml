@@ -1,0 +1,7 @@
+theorems = [
+    "RotationConfig.exact_ordered_bounds",
+    "RotationConfig.interval_and_overlap_leave_headroom",
+]
+
+[harnesses]
+accepts_exactly_the_ordered_bounded_rotation_timings = 4

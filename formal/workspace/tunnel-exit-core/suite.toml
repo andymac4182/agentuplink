@@ -1,0 +1,8 @@
+theorems = [
+    "ExitAdmission.step_refinement",
+    "ExitAdmission.trace_refinement",
+    "ExitAdmission.a_trace_never_opens_and_freezes_together",
+]
+
+[harnesses]
+admission_transitions_refine_writer_and_open_flags = 3

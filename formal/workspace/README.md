@@ -22,7 +22,10 @@ Lean's standard axioms. The runner rejects additional axioms, including
 implementation with Kani, under the documented inputs and unwinding bounds.
 The runner rejects failing, incomplete and vacuous harness results and
 unreached cover properties. Each suite declares its theorem names and
-expected cover count per harness in `suite.toml`.
+expected cover count per harness in `suite.toml`. The runner compiles Rust
+with workspace edition 2024. A pinned Rust projection declares
+`source_check = true` in its manifest and supplies a `source.py` check
+that validates its correspondence before either solver runs.
 
 A suite is scoped to the properties it names. Add properties for code with
 other obligations and retain integration tests for scheduling, network I/O,

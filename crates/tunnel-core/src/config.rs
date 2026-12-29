@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use std::{error::Error, fmt};
 
+mod bounds;
+
 /// Rotation policy. All durations are whole seconds.
 ///
 /// `overlap_seconds` bounds coexistence from opening a replacement data socket,
@@ -32,40 +34,12 @@ impl Default for RotationConfig {
 
 impl RotationConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
-        bounded(
+        bounds::validate_rotation(
             self.interval_seconds,
-            86_400,
-            "rotation.interval_seconds must be between 1 and 86400",
-        )?;
-        bounded(
             self.handshake_timeout_seconds,
-            300,
-            "rotation.handshake_timeout_seconds must be between 1 and 300",
-        )?;
-        bounded(
             self.overlap_seconds,
-            3_600,
-            "rotation.overlap_seconds must be between 1 and 3600",
-        )?;
-        if self.handshake_timeout_seconds >= self.overlap_seconds {
-            return Err(ConfigError::Invalid(
-                "rotation.handshake_timeout_seconds must be less than rotation.overlap_seconds",
-            ));
-        }
-        if self.overlap_seconds >= self.interval_seconds {
-            return Err(ConfigError::Invalid(
-                "rotation.overlap_seconds must be less than rotation.interval_seconds",
-            ));
-        }
-        Ok(())
-    }
-}
-
-fn bounded(value: u64, maximum: u64, message: &'static str) -> Result<(), ConfigError> {
-    if value == 0 || value > maximum {
-        Err(ConfigError::Invalid(message))
-    } else {
-        Ok(())
+        )
+        .map_err(ConfigError::Invalid)
     }
 }
 
