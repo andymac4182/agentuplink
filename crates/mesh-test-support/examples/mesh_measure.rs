@@ -61,12 +61,12 @@ fn run() -> Result<(), String> {
     let mut baseline = Vec::with_capacity(args.rounds as usize);
     let mut candidate = Vec::with_capacity(args.rounds as usize);
     for repeat in 0..args.rounds {
-        let first = if repeat % 2 == 0 {
+        let first = if repeat.is_multiple_of(2) {
             ("baseline", args.baseline_delay_ms, true)
         } else {
             ("candidate", args.candidate_delay_ms, false)
         };
-        let second = if repeat % 2 == 0 {
+        let second = if repeat.is_multiple_of(2) {
             ("candidate", args.candidate_delay_ms, false)
         } else {
             ("baseline", args.baseline_delay_ms, true)
@@ -89,7 +89,7 @@ fn run() -> Result<(), String> {
     let comparison = compare_matched(&baseline, &candidate);
     let mut output = String::new();
     for repeat in 0..args.rounds {
-        let (first, second) = if repeat % 2 == 0 {
+        let (first, second) = if repeat.is_multiple_of(2) {
             (&baseline[repeat as usize], &candidate[repeat as usize])
         } else {
             (&candidate[repeat as usize], &baseline[repeat as usize])
@@ -115,9 +115,7 @@ fn run() -> Result<(), String> {
             .write_all(output.as_bytes())
             .map_err(|error| format!("could not write measurement JSONL: {error}"))?;
     }
-    if let Err(error) = comparison {
-        return Err(error);
-    }
+    comparison?;
     Ok(())
 }
 

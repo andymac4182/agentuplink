@@ -782,7 +782,7 @@ impl RangeSummary {
             return None;
         }
         values.sort_by(f64::total_cmp);
-        let median = if values.len() % 2 == 0 {
+        let median = if values.len().is_multiple_of(2) {
             let right = values.len() / 2;
             (values[right - 1] + values[right]) / 2.0
         } else {
