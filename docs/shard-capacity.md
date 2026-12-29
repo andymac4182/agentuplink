@@ -144,6 +144,15 @@ and five state volume snapshots were deleted. The existing demo continued
 to report the pinned version and passed the hosted guest smoke, including
 both hosted exits, token exchange, both Envoys and sign-out.
 
+A separate preflight on the demonstration stack matched the running relay
+and both running exit processes to the attested Linux arm64 archive. A
+fresh rollback backup matched the deployed commit, executable hashes and
+active wide-window configuration, and passed the Redis snapshot and
+backup checksum checks. A local rollout rehearsal covered success and
+verified restoration after an executable mismatch, a failed restart, and
+a service left running the old executable. The preflight did not restart
+the demo.
+
 ## Check a saved trial offline
 
 Use one opt-in `relay_groups` stdout JSONL file or `-` for stdin. Pin the duration,
