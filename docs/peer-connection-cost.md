@@ -312,8 +312,33 @@ population, per-pair numbers divide those totals by the link count.
 The `--capacity 9p` variant runs the corresponding mount-rs
 `protocol_integration` executable.
 
-
 The manual **HTTP load test** workflow also provides a `peer-fleet`
 suite. It offers 12,000 requests/s with four Tokio workers. Check the
 per-second completion log and the `peer-fleet.jsonl` artifact together.
 The threshold remains 10,000 verified responses in every full second.
+
+### HTTP/3 capacity on Linux, 29 December 2026 UTC
+
+At `a20660cc`, the [peer-fleet run](https://github.com/andymac4182/agentuplink/actions/runs/52633370047/job/162877015067)
+opened and verified 20,000 connections in 13.40 seconds. With four Tokio
+workers, 12 seconds idle and five seconds of warmup, the two endpoints
+completed 719,991 verified 1 KiB echoes over the next 60 seconds.
+The mean was 11,999.85/s and the lowest full second was 11,978/s.
+Nine scheduled offers remained unsent at cutoff. All issued requests
+completed inside the window. All 20,000 links answered, with 20,000
+accepted handshakes, 20,000 open connections at the end and zero failed
+streams. Scheduled-to-response latency was 1.16 ms at p50 and 2.40 ms
+at p99. See the [60 counts and process samples](peer-capacity-20261229.json).
+
+| Whole process divided by live links | Idle | Active |
+| --- | ---: | ---: |
+| Median RSS per connected pair | 143.88 KiB | 154.59 KiB |
+| CPU per pair per second | 15.15 µs | 61.75 µs |
+| CPU cores for all 20,000 pairs | 0.303 | 1.235 |
+
+The active process used 102.92 µs of CPU per verified echo, including
+the client, server, measurement and keepalives. The test runs both
+endpoints on one Ubuntu runner and excludes kernel buffers. The endpoints
+use a shared test identity per side and distinct destinations. Device
+authorization, Redis and WebSocket forwarding are measured separately
+by the [relay workload](relay-capacity.md#single-host-20000-exit-and-10000-rps-test).

@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T08:49:49+10:00
+Last updated: 2026-12-30T09:26:21+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -2108,6 +2108,10 @@ cargo test --workspace --locked
 | PERF-HOST-03 | [ ] Exercise 20,000 live HTTP/3 peer connections at 10,000 verified replies per second. | in progress | Codex | Bound registration cost, retain diagnostics through drain and record a sustained release run including every connection and whole second. This covers the transport only. | — |
 | PERF-HOST-04 | [ ] Reduce memory retained by idle SDK exits. | in progress | Codex | Share immutable trust bundles, remove temporary setup state and shrink carrier-event queues. Check credential rejection, rotation and delivery and measure idle and active fleet costs. | — |
 | PERF-HOST-05 | [ ] Combine adjacent HTTP request DATA and FIN on the relay. | in progress | Codex | Preserve sequencing and cancellation under backpressure. Verify final writes, retries, refusal, rotation and the locked workspace suite. | — |
+| PERF-HOST-06 | [ ] Share the relay handle between both halves of local HTTP calls. | in progress | Codex | Use an existing shared handle in owner-local requests, preserve the borrowed call sites and check carrier teardown and the locked workspace tests. | — |
+| PERF-HOST-07 | [ ] Avoid copying the complete Redis authorization command for each live read. | in progress | Codex | Measure query construction and queue costs. Preserve command bytes, authorization replies, generation checks, NOSCRIPT fallback, typed errors and cancellation. Run the Redis and workspace suites. | — |
+| PERF-HOST-08 | [ ] Separate caller targets from device credentials in the fleet fixture. | in progress | Codex | Read only destinations during calls. Reject duplicate or missing devices and verify manifest compatibility and full round-robin coverage. | — |
+| PERF-HOST-09 | [ ] Reuse relay notification waiters across HTTP commands. | in progress | Codex | Retain cleanup priority, batch fairness, ownership release and shutdown wakeups. Exercise consecutive idle and busy wakeups and the locked workspace suite. | — |
 
 ### Idle connections on the relay
 
@@ -6620,3 +6624,8 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T07:42:13+10:00 | PERF-HOST-03 | new scope | Exercise 20,000 live HTTP/3 peer connections at 10,000 verified replies per second. Bound registration cost, retain diagnostics through drain and record a sustained release run including every connection and whole second. This covers the transport only. |
 | 2026-12-30T08:21:06+10:00 | PERF-HOST-04 | new scope | Reduce memory retained by idle SDK exits. Share immutable trust bundles, remove temporary setup state and shrink carrier-event queues. Check credential rejection, rotation and delivery and measure idle and active fleet costs. |
 | 2026-12-30T08:21:06+10:00 | PERF-HOST-05 | new scope | Combine adjacent HTTP request DATA and FIN on the relay. Preserve sequencing and cancellation under backpressure. Verify final writes, retries, refusal, rotation and the locked workspace suite. |
+| 2026-12-30T09:00:14+10:00 | PERF-HOST-06 | new scope | Share the relay handle between both halves of local HTTP calls. Use an existing shared handle in owner-local requests, preserve the borrowed call sites and check carrier teardown and the locked workspace tests. |
+| 2026-12-30T09:04:08+10:00 | PERF-HOST-07 | new scope | Avoid copying the complete Redis authorization command for each live read. Measure query construction and queue costs. Preserve command bytes, authorization replies, generation checks, NOSCRIPT fallback, typed errors and cancellation. Run the Redis and workspace suites. |
+| 2026-12-30T09:08:15+10:00 | PERF-HOST-08 | new scope | Separate caller targets from device credentials in the fleet fixture. Read only destinations during calls. Reject duplicate or missing devices and verify manifest compatibility and full round-robin coverage. |
+| 2026-12-30T09:15:25+10:00 | PERF-HOST-09 | new scope | Reuse relay notification waiters across HTTP commands. Retain cleanup priority, batch fairness, ownership release and shutdown wakeups. Exercise consecutive idle and busy wakeups and the locked workspace suite. |
+| 2026-12-30T09:26:21+10:00 | PERF-HOST-03 | hosted capacity | At `a20660cc` the manual [HTTP load test](https://github.com/andymac4182/agentuplink/actions/runs/52633370047), suite `peer-fleet`, verified 719,991 whole 1 KiB responses on 20,000 original HTTP/3 links. The slowest second delivered 11,978. See [connection costs and all 60 counts](peer-connection-cost.md#http3-capacity-on-linux-29-december-2026-utc). The transport suite still needs to finish. |
