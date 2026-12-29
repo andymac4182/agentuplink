@@ -84,6 +84,33 @@ fn every_three_way_split_of_a_representative_set_decodes_identically() {
 }
 
 #[test]
+fn prefix_only_then_coalesced_bodies_preserve_frame_accounting() {
+    let frame = Frame::new(1, Message::Tclunk { fid: 1 });
+    let wire = frame.to_bytes(MAX_MESSAGE_BYTES).unwrap();
+    let stream = wire.repeat(2);
+    let mut decoder = FrameDecoder::new();
+    let mut prefix = &stream[..4];
+    assert_eq!(decoder.decode(&mut prefix), Ok(None));
+    assert!(prefix.is_empty());
+    assert_eq!(decoder.decode(&mut prefix), Ok(None));
+    assert_eq!(decoder.frames_started(), 1);
+    assert_eq!(decoder.retained_len(), 4);
+    assert!(!decoder.is_idle());
+    assert!(decoder.apply_msize(4096).is_err());
+
+    let mut input = &stream[4..];
+    assert_eq!(decoder.decode(&mut input), Ok(Some(frame.clone())));
+    assert_eq!(input, wire.as_slice());
+    assert_eq!(decoder.frames_started(), 1);
+    assert_eq!(decoder.retained_len(), 0);
+    assert!(decoder.apply_msize(4096).is_ok());
+    assert_eq!(decoder.decode(&mut input), Ok(Some(frame)));
+    assert!(input.is_empty());
+    assert_eq!(decoder.frames_started(), 2);
+    assert_eq!(decoder.fin(), Ok(()));
+}
+
+#[test]
 fn coalesced_frames_decode_as_consecutive_messages() {
     let one = Frame::new(1, Message::Tclunk { fid: 1 })
         .to_bytes(MAX_MESSAGE_BYTES)

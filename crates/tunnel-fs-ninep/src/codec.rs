@@ -276,9 +276,8 @@ enum State {
 /// A pure, clock-free, split-tolerant 9P frame decoder over a byte stream.
 ///
 /// It retains at most one unfinished frame, bounded by the negotiated `msize`.
-/// The body buffer is reserved **once**, to exactly the validated declared
-/// size, after that size has been checked against `msize` — so a declared
-/// length can never drive an allocation larger than the negotiated maximum.
+/// Decode contiguous bodies directly from the input. Only split bodies
+/// need a staging buffer, reserved once to the validated body length.
 #[derive(Debug)]
 pub struct FrameDecoder {
     msize: u32,
@@ -389,6 +388,17 @@ impl FrameDecoder {
                     // Validated before a single body byte is reserved.
                     check_size(size, self.msize)?;
                     let remaining = size as usize - 4;
+                    if input.is_empty() {
+                        // Keep the complete prefix until body bytes arrive.
+                        // A prefix alone never needs a body allocation.
+                        return Ok(None);
+                    }
+                    if input.len() >= remaining {
+                        let (body, tail) = input.split_at(remaining);
+                        *input = tail;
+                        *filled = 0;
+                        return decode_after_size(body, self.msize).map(Some);
+                    }
                     self.state = State::Body {
                         size: remaining,
                         // Bounded by `msize`, which `check_size` just enforced.
