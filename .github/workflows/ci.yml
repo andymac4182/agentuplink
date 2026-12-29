@@ -256,7 +256,9 @@ jobs:
         run: cargo +1.100.1 fetch --locked
       - name: Check independent Rust consumers
         if: runner.os == 'Linux'
-        run: python3 -P scripts/check-crate-boundaries.py --compile
+        run: |
+          python3 -I -B scripts/test_check_crate_boundaries.py
+          python3 -P scripts/check-crate-boundaries.py --compile
       - name: Verify independent mesh versions
         run: |
           python3 -P scripts/check-mesh-versions.py
