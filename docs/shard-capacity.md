@@ -170,7 +170,10 @@ policy. A separate preflight on that host validated the proposed
 against the active configuration. The configuration digest and live relay
 process stayed the same. The updated rollout pairs these settings with an
 attested build that contains the idle-timer fix. Its local rehearsal
-also verified restoration when the private metrics check failed.
+also verified restoration when the private metrics check failed. A separate
+rehearsal restored the checksummed backup after a failed public smoke test,
+verified the restored executables and readiness, and refused a rollback
+against a different deployed commit.
 
 ## Check a saved trial offline
 
