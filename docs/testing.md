@@ -661,6 +661,22 @@ for revision in beae89b8cf8880bb69520421cdba8a68344efda3 50ff1eb9bc9fa41ea628202
 done
 ```
 
+#### Maintained Transport trial result
+
+On macOS arm64 at `3ea5680f`, independent source review cleared the
+short POSIX `live-transport` selection with the private target and
+loopback-only Redis fixture. Rust 1.100.1 and Redis 8.10.3 passed all 21
+selected live cases. The seven `real` cases include successful binary
+channel, pattern and shard subscriptions, and the two TLS cases cover
+certificate login and owner-exit cleanup. The offline preflight at the
+same source passed 268 selected executions and 78 probe rows. All 35
+Python controls passed, including containment after abrupt runner loss,
+and the target had no leftover fixture directories.
+
+The short clearance applies to the maintained POSIX selection with
+the documented version and environment. The full upstream corpus and
+repeat-live stages have separate prerequisites.
+
 #### Finish the fixture trial
 
 After all commands and child processes finish and any residue has been
