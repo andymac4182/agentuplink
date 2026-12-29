@@ -6,6 +6,8 @@
 
 use crate::error::{ErrorLine, Violation};
 
+// The standalone scanner harness loads this file by path.
+#[path = "reply/allowance.rs"]
 mod allowance;
 pub(crate) use allowance::LEAST;
 
