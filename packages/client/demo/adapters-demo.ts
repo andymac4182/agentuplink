@@ -116,6 +116,7 @@ async function justBash(remote: RemoteFilesystem): Promise<Record<string, unknow
     'cat /docs/notes.txt | wc -l',
     'grep -c "," /data/numbers.csv',
     'echo "written by just-bash" > /outbox/just-bash.txt && cat /outbox/just-bash.txt',
+    'cp /docs/notes.txt /outbox/copied-notes.txt && cat /outbox/copied-notes.txt',
   ];
   const results: { command: string; exitCode: number; stdout: string; stderr: string }[] = [];
   for (const command of commands) {
@@ -140,7 +141,11 @@ async function justBash(remote: RemoteFilesystem): Promise<Record<string, unknow
 
 async function mastra(remote: RemoteFilesystem): Promise<Record<string, unknown>> {
   heading('Mastra 1.89.0: an Agent with a Workspace over TunnelMastraFilesystem, scripted model');
-  const filesystem = new TunnelMastraFilesystem({ remote, errors: workspaceModule });
+  const filesystem = new TunnelMastraFilesystem({
+    remote,
+    errors: workspaceModule,
+    mtimePolicy: 'check-before-write',
+  });
   const workspace = new Workspace({ filesystem });
   const writtenText = 'Written by a Mastra agent tool call.\n';
   const { model, offered } = scriptedModel([
@@ -172,7 +177,22 @@ async function mastra(remote: RemoteFilesystem): Promise<Record<string, unknown>
     }
   }
   show('agent text', result.text);
-  return { calls, text: result.text, writtenText, offered: offered[0] ?? [] };
+  const path = '/outbox/mastra.txt';
+  const readBefore = await filesystem.readFile(path, { encoding: 'utf8' });
+  const { modifiedAt } = await filesystem.stat(path);
+  if (modifiedAt === undefined) throw new Error('Mastra write has no observed modification time');
+  const editedText = `${writtenText}Edited after an advisory mtime check.\n`;
+  await filesystem.writeFile(path, editedText, { expectedMtime: modifiedAt });
+  let staleRejected = false;
+  try {
+    const stale = new Date(modifiedAt.getTime() - 1_000);
+    await filesystem.writeFile(path, 'A stale edit should never reach the host.\n', { expectedMtime: stale });
+  } catch (error) {
+    if (!(error instanceof workspaceModule.StaleFileError)) throw error;
+    staleRejected = true;
+  }
+  const readAfter = await filesystem.readFile(path, { encoding: 'utf8' });
+  return { calls, text: result.text, writtenText, readBefore, editedText, readAfter, staleRejected, offered: offered[0] ?? [] };
 }
 
 /* ---------------------------------------------------------------------- *
@@ -220,6 +240,18 @@ async function aiSdk(remote: RemoteFilesystem): Promise<Record<string, unknown>>
     downloaded = new Uint8Array(await new Response(download.content).arrayBuffer());
   }
   show('downloadFile', `${downloaded.byteLength} bytes, sha256 ${sha256(downloaded)}`);
+  const siblingView = new Files({ adapter: createFilesAdapter({ remote, FilesError }), retries: 0 });
+  const visibleUploads = await siblingView.list({ prefix: 'uploads/' });
+  const [visibleUpload, extraUpload] = visibleUploads.items;
+  if (visibleUpload === undefined || extraUpload !== undefined) {
+    throw new Error('expected one upload through Files SDK');
+  }
+  const uploadKey = visibleUpload.key;
+  const siblingBytes = new Uint8Array(await (await siblingView.download(uploadKey)).arrayBuffer());
+
+  const temporary = await uploadFile({ api, data: new Uint8Array([1, 2, 3]), mediaType: 'application/octet-stream' });
+  const removed = await api.deleteFile?.({ file: temporary.providerReference });
+  const afterDelete = await siblingView.list({ prefix: 'uploads/' });
   api.close();
 
   return {
@@ -232,6 +264,9 @@ async function aiSdk(remote: RemoteFilesystem): Promise<Record<string, unknown>>
       byteSize: metadata?.byteSize,
       uploadSha256: sha256(uploadBytes),
       downloadSha256: sha256(downloaded),
+      siblingViewSha256: sha256(siblingBytes),
+      deleted: removed?.deleted === true,
+      retainedOnlyOriginal: afterDelete.items.length === 1 && afterDelete.items[0]?.key === uploadKey,
     },
   };
 }

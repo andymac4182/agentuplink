@@ -112,6 +112,16 @@ The repository task tracker records local follow-ups and proof coverage.
 
 ## Work in progress
 
+- [#4](https://github.com/andymac4182/agentuplink/issues/4) passed the actual
+  four-framework rotation at `28e191d9`, including eight held exchanges.
+  Fifteen of sixteen filesystem gates passed in that sweep. The real-path
+  gate failed with close 1011 after the grant hold and passed in a separate
+  diagnostic run. The real TLS adapter demo now verifies Bash copy, Mastra
+  advisory read-edit-read and stale refusal, and FilesV4 uploads visible
+  through Files SDK and delete. Its host-tampering control failed the byte
+  checks as expected. Native Bash rename still needs a descriptor that
+  advertises it when the export enables it.
+
 - [#8](https://github.com/andymac4182/agentuplink/issues/8) passed the
   local ACP real-path and three-relay rotation scenarios at `bb30c8c0`.
   The process-based relay rekey gate also passed. Platform process-tree
