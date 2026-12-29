@@ -151,6 +151,17 @@ The relay's carrier adapters apply the decision to admission, existing
 waiters and connection closure. See [cluster liveness](cluster.md) for
 the relay outcomes and retry contract.
 
+On macOS arm64 at `85df3cdd`, the HTTP/3 loopback blackhole notified the
+waiter at 1.49 s and closed the connection at 5.26 s. The accepting side
+released it by 5.54 s. Across the four TCP carriers, notification took
+1.65–1.68 s and closure took 5.43–5.56 s. The TCP fixture also held only
+replies for two seconds and completed the original request after progress
+resumed. Persistent loss preserved an unrelated peer and reconnection
+did not repeat the counted request. The HTTP/3 delayed and impaired
+burst fixtures passed with the expected payloads under delay, loss,
+packet size limits and reordering. Eight deterministic detector tests
+passed on the HTTP/2-only Rust 1.95 profile.
+
 ## Buffers and latency
 
 On receive, detach slices from larger buffers and release empty frames
