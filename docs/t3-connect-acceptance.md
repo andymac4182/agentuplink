@@ -264,8 +264,12 @@ connector killed, the network gone for 20 and for 100 seconds, a machine asleep,
 T3 Code's host started again. A connector and relay built on that Mac from `afc0a901` passed
 the same 10. Neither is line 6, which is about a copy from a browser.
 
-What helps everyone invited is a release that is signed and notarized
-([release-signing.md](release-signing.md), T3C-57).
+On 29 December, Gatekeeper also rejected the connector from both macOS
+archives of the newer demo release `v0.1.0-main.52474551617.8a1dcbc88d0a`.
+The Apple silicon connector had an ad hoc signature and the Intel connector
+had no signature. The repository's signing environment now allows only
+`main`. Line 6 still needs a Developer ID signed, notarized archive and a
+browser-download test ([release-signing.md](release-signing.md), T3C-57).
 
 ## The web app on AWS
 

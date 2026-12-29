@@ -42,7 +42,9 @@ role. Download `AuthKey_….p8`, which Apple offers once, and note the key's ID 
 the issuer ID above the list. A key of one person has no issuer ID and does not
 work here.
 
-**3. The environment**, which only `main` may use:
+**3. The environment**, which only `main` may use. The repository's
+`release-signing` environment and its single `main` branch rule were verified
+on 29 December 2026. These commands apply when setting it up:
 
 ```text
 gh api -X PUT repos/andymac4182/agentuplink/environments/release-signing -F 'deployment_branch_policy[protected_branches]=false' -F 'deployment_branch_policy[custom_branch_policies]=true'
