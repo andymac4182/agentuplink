@@ -42,6 +42,7 @@ MESH-REF-01 integration cases.
 ## Local evidence
 
 The source check rejects changes to production items and projections.
-The ranking and holder-discovery suite passed four Lean theorems and two
-Kani harnesses with seven reached covers. Qualification of the added
-large-reference properties is tracked in MESH-REF-01.
+The combined suite checked seven Lean theorems and four Kani harnesses
+with twelve reached covers. The reference limits cover length and size
+inputs and the publication cap. MESH-REF-01 records the isolated Redis
+run and outstanding joined peer/disk evidence.
