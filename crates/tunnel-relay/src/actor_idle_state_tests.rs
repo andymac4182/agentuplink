@@ -324,7 +324,8 @@ fn measure(mut f: HttpFixture, case: &str, calls: u64) -> Option<u64> {
     assert_eq!(r.state.connection_history_used(), 1);
     assert_eq!(r.journal.used_bytes(), 0);
     assert_eq!(s.forgotten_stream_through, calls);
-    assert_eq!(s.queued_bytes + s.queue_budget.current(), 0);
+    assert_eq!(s.queued_bytes, 0);
+    assert_eq!(s.queue_budget.current(), 0);
     assert!(s.ended.is_empty() && f.control_rx.is_empty() && f.data_rx.is_empty());
     assert_eq!(s.control_tx.capacity(), s.control_tx.max_capacity());
     assert_eq!(carrier.tx.capacity(), carrier.tx.max_capacity());
@@ -354,6 +355,14 @@ fn measure(mut f: HttpFixture, case: &str, calls: u64) -> Option<u64> {
     let control_keys = m.released((f.key.clone(), f.key));
     let data_keys = m.released((Arc::new(f.carrier.clone()), f.carrier.clone(), f.carrier));
     println!("case={case} task_key_model control_bytes={control_keys} data_bytes={data_keys}");
+
+    // Independently check the itemized count with normal drop order and
+    // without assuming how much storage the session box accounts for.
+    if case == "fresh_repeat" {
+        let total = m.released((session, f.control_rx, f.data_rx));
+        println!("case={case} retained_bytes={total}");
+        return Some(total);
+    }
 
     // Both ends of each channel and the last shared handles die in this
     // synchronous interval. Keep printing, fixture teardown and awaits out.

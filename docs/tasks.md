@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-29T10:05:41+10:00
+Last updated: 2026-12-29T10:10:54+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -6309,3 +6309,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-29T03:30:44+10:00 | REDIS-326 | matched live Redis race | Refreshed standalone `tests/redis-transport-contract/race/Cargo.lock` and built `--locked`. Matched GET race against disposable loopback `redis-server` 8.10.3 exited 0 with 30 rows and zero errors, timeouts and worker failures. Recorded per-backend median `ops_s` and `p99_ns` for owned and view at concurrency 64 and 256. Status remains implemented awaiting verification; workspace acceptance and hosted CI remain open. |
 | 2026-12-29T09:52:40+10:00 | AU-IDLE-STATE-01 | new scope | Separate [per-session storage](#idle-connections-on-the-relay) from socket memory. The existing fleet samples do not isolate use before and after a call. Start from `79d507dc` with a test-only relay probe. |
 | 2026-12-29T10:05:41+10:00 | AU-IDLE-STATE-01 | source checkpoint | Added the [ignored probe](../crates/tunnel-relay/src/actor_idle_state_tests.rs) and isolated System counter runner. [Source calculations](idle-session-state.md#source-checks-and-limits) separate field layouts from queue limits. No native execution or verification claim. |
+| 2026-12-29T10:10:54+10:00 | AU-IDLE-STATE-01 | measurement cross-check, native slot pending | Following `b82da08b`, compare an intact fresh-session drop with the itemized measurement. Checked the runner's exact test path against the test-only module declarations and all 15 local evidence links. [Field counts](idle-session-state.md#before-the-first-call) and [post-call bucket estimates](idle-session-state.md#after-the-last-forget) are source calculations only. |

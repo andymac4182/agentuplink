@@ -34,7 +34,8 @@ one-byte unary echo with the last ACK delayed, after one HTTP GET, and after
 16 HTTP streams opened together and finished in order. Require a FORGET per
 completed call, no live or terminal streams, no queue charge or occupied
 writer permits, and the original active pair with no candidate. Repeat the
-fresh case last.
+fresh case last with a single drop of the whole session and both receivers.
+It must agree with the first itemized total.
 
 The counter samples live requested bytes around synchronous drops after
 removing the boxed session from the actor table. Both ends of each channel
@@ -60,8 +61,25 @@ residency. This test cannot close [AU-IDLE-02](idle-exit-measurements.md).
 ## Source checks and limits
 
 These are gross amounts to check against the probe, with 8-byte pointers
-and 24-byte string and vector headers where applicable. None establishes a
-measured saving.
+and 24-byte string and vector headers where applicable. The calculations
+omit padding and extra enum tags. None establishes a measured saving.
+
+### Before the first call
+
+Selected fields of [`DeviceSession`](../crates/tunnel-relay/src/actor.rs)
+alone account for **848 bytes** under those layout assumptions. This is a
+partial sum. It excludes the collection headers, many timers and handles,
+and every allocation reached through the box.
+
+| Inline portion | Counted fields | Bytes |
+| --- | --- | ---: |
+| Identity, owner, key, connection ID, active carrier context | [Eight UUIDs, nine strings, six u64s](../crates/tunnel-catalog/src/types.rs) | 392 |
+| Owner fencing | The [fence and acknowledgement](../crates/tunnel-protocol/src/owner_fencing.rs) together need nine strings and four u64s, even though this standalone session uses the empty variant | 248 |
+| Counters and bounds | Generation, next and forgotten stream IDs, two rotation counters, charged bytes, two budget limits and roster limit | 72 |
+| HTTP window | Request and [five pool counters](../crates/tunnel-http-bridge/src/stream.rs) | 48 |
+| Disabled park and HTTP offers | Two [park message IDs](../crates/tunnel-relay/src/actor_idle_park.rs) plus [two IDs and an anchor](../crates/tunnel-relay/src/actor_http_open.rs) in a possible offer | 88 |
+
+Measure the following separately from that inline sum.
 
 - **Rotation state.** [M2 registration](../crates/tunnel-relay/src/actor.rs)
   allocates the rotation box immediately. The inactive attempt identity
@@ -70,7 +88,7 @@ measured saving.
   hold a string and a vector each (144 bytes). Four phase pins add 96 bytes.
   The [last rotation snapshot](../crates/tunnel-relay/src/runtime.rs) has
   another attempt, three strings, four vectors and eight flags (320 bytes).
-  These fields alone model 704 bytes before padding or extra option tags.
+  These fields alone model 704 bytes.
   A lazily allocated attempt would still need state, history and an active
   identity, and completed diagnostics may survive rotation.
 - **Writer queues.** The two 128-permit channels share a 4,194,304-byte
@@ -89,9 +107,20 @@ measured saving.
   could remove at most 344 of these 613 content bytes before sharing costs.
   The task key model adds eight more 43-byte strings outside the actor.
   It also has a separate Arc allocation.
-- **Call tables.** The pending echo, unary tombstone and boxed stream maps
-  start with zero buckets. The first two store their values inline. The
-  third holds a u64 and a pointer (16 bytes per bucket). Emptying a map
-  need not release its allocation. Only the post-call population could
-  benefit from shrinking it. Preserve outstanding acknowledgements, FORGET
-  evidence and sequence fences, and account for the cost of regrowing it.
+
+### After the last FORGET
+
+The three call maps start with zero buckets. Look first at a session that
+served a unary echo. Its two maps store values inline. Even a partial count
+of a pending entry is **304 bytes** including key, operation, forget identity,
+sequences, two byte-vector headers, challenge ID, consumer and service IDs,
+and the four IDs and revision in its grant. A completed tombstone entry has
+**120 bytes** of key, operation, forget identity and snapshot ID. Neither
+map needs a live body to keep its table. In contrast a stream bucket holds
+only a u64 and a pointer (16 bytes) once the stream itself is dropped.
+
+Use the drop measurements to compare actual retained storage. Reported hash
+map capacity counts usable entries and omits spare buckets and control
+bytes. Only the post-call population could benefit from releasing empty
+tables. Preserve outstanding acknowledgements, FORGET evidence and sequence
+fences, and account for the cost of regrowing a table on the next call.
