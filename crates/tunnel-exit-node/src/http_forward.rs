@@ -8,7 +8,7 @@
 //! opt-in CUA backends.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use http::Request;
 use tunnel_http_bridge::{BridgeConfig, ChannelBody};
@@ -85,7 +85,7 @@ pub struct HttpHandlers {
     exports: BTreeMap<String, HttpExport>,
     /// Of the proxy exports, together: a device has one limit.
     connections: crate::connect::Places,
-    diagnostics: DeviceHttpDiagnostics,
+    diagnostics: OnceLock<DeviceHttpDiagnostics>,
     /// The registered MCP exports, kept only for their payload-free counters.
     mcp: BTreeMap<String, tunnel_mcp_export::McpExport>,
     /// The registered ACP exports, kept for their counters **and** for the
@@ -323,10 +323,13 @@ impl HttpHandlers {
         }
     }
 
-    /// The bounded device-side exchange records.
+    /// The bounded device-side exchange records. Obtain a handle before
+    /// passing the handlers to the SDK to retain this history.
     #[must_use]
     pub fn diagnostics(&self) -> DeviceHttpDiagnostics {
-        self.diagnostics.clone()
+        self.diagnostics
+            .get_or_init(DeviceHttpDiagnostics::default)
+            .clone()
     }
 }
 
@@ -394,12 +397,41 @@ impl tunnel_exit_core::ServiceRegistry for SessionServiceRegistry {
     fn diagnostics(&self) -> DeviceHttpDiagnostics {
         self.http.diagnostics()
     }
+
+    fn exchange_diagnostics(&self) -> Option<DeviceHttpDiagnostics> {
+        // This private registry exclusively owns the non-cloneable handlers.
+        // Only a handle taken before handoff could ever read the history.
+        self.http.diagnostics.get().cloned()
+    }
 }
 
 #[cfg(test)]
 mod proxy_registration_tests {
     use super::HttpHandlers;
     use crate::config::ExportConfig;
+
+    #[test]
+    fn only_the_exclusive_session_can_skip_unobserved_exchange_history() {
+        use super::SessionServiceRegistry;
+        use tunnel_exit_core::ServiceRegistry;
+
+        let registry = |http| SessionServiceRegistry {
+            http,
+            streams: Default::default(),
+        };
+        let silent = registry(HttpHandlers::new());
+        assert!(silent.exchange_diagnostics().is_none());
+        assert!(silent.http.diagnostics.get().is_none());
+
+        let handlers = HttpHandlers::new();
+        let observer = handlers.diagnostics();
+        let observed = registry(handlers);
+        assert!(observed.exchange_diagnostics().is_some());
+        assert!(observer.snapshot().is_empty());
+        // A directly used public registry keeps its historical behaviour.
+        let public = HttpHandlers::new();
+        assert!(public.exchange_diagnostics().is_some());
+    }
 
     #[test]
     fn registers_a_configured_http_proxy_export() {

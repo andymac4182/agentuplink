@@ -753,7 +753,7 @@ async fn a_recovery_candidate_refused_for_its_whole_attempt_fails_once_and_is_re
         );
         let ActorEvent::Data(event) = event;
         require!(
-            matches!(&event, CarrierEvent::CandidateFailed { attempt, .. } if *attempt == recovery.attempt(1)),
+            matches!(&event, CarrierEvent::CandidateFailed { attempt, .. } if **attempt == recovery.attempt(1)),
             "the dial task did not report its own candidate failed"
         );
         let dials = recovery.dials();
@@ -798,7 +798,7 @@ async fn a_recovery_candidate_passes_a_relay_that_is_gone() {
             .ok_or("the event channel closed")?;
         let ActorEvent::Data(event) = event;
         require!(
-            matches!(&event, CarrierEvent::CandidateOpened { attempt, .. } if *attempt == recovery.attempt(1)),
+            matches!(&event, CarrierEvent::CandidateOpened { attempt, .. } if **attempt == recovery.attempt(1)),
             "the candidate did not open past a relay that is gone"
         );
         require!(

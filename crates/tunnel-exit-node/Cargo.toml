@@ -113,6 +113,7 @@ base64 = "0.23.1"
 rustix = { version = "1.1.7", default-features = false, features = ["net", "std"] }
 
 [features]
+fleet-loopback = ["tunnel-exit-core/fleet-loopback"]
 default = []
 # Opt in to shortened reconnect delays after an explicit relay stop.
 rolling-update = ["tunnel-exit-core/rolling-update"]

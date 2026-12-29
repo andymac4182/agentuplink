@@ -60,6 +60,8 @@ pub use config::{
 };
 pub use credentials::{CsrOutput, ImportedCredential};
 pub use tokio_util::sync::CancellationToken as ConnectCancellation;
+#[cfg(feature = "fleet-loopback")]
+pub use tunnel_exit_core::fleet_loopback;
 pub use tunnel_exit_core::{
     AUTHORIZATION_EXPIRED_MESSAGE, CandidateWarmCounts, ConnectionStatus, ControlQueueCounts,
     DEFAULT_CONNECTION_LIMIT_RETRY_AFTER_MS, DEVICE_CERTIFICATE_NOT_CURRENT_SCOPE,

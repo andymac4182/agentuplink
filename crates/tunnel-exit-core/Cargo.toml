@@ -49,6 +49,8 @@ tokio = { version = "1.55.1", features = ["test-util"] }
 tunnel-transport = { path = "../tunnel-transport" }
 
 [features]
+# Numeric loopback source ports for the opt-in, single-host load fixture.
+fleet-loopback = []
 default = []
 # Opt in to shortened reconnect delays after an explicit relay stop.
 rolling-update = []

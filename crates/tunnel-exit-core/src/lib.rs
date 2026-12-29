@@ -18,6 +18,8 @@
 pub mod config;
 pub mod device_liveness;
 pub mod device_transport;
+#[cfg(feature = "fleet-loopback")]
+pub mod fleet_loopback;
 pub mod http_forward;
 mod m2_runtime;
 mod reach;

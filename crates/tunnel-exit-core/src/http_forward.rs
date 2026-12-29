@@ -300,6 +300,13 @@ pub trait ServiceRegistry: Send + Sync + std::fmt::Debug {
 
     /// Shareable bounded device exchange diagnostics ring.
     fn diagnostics(&self) -> DeviceHttpDiagnostics;
+
+    /// Destination for the next completed exchange. Custom registries
+    /// retain their history by default. An owner that can rule out all
+    /// readers may skip retaining records without affecting status or logs.
+    fn exchange_diagnostics(&self) -> Option<DeviceHttpDiagnostics> {
+        Some(self.diagnostics())
+    }
 }
 
 /// Standalone handler registry for custom devices depending directly on

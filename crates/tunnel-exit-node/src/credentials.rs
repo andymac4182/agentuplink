@@ -799,6 +799,26 @@ impl PinnedCredentials {
         )
     }
 
+    /// Pin one device's certificate and software key while sharing an
+    /// immutable server trust bundle across many devices. The device key
+    /// is wiped on rejection or when its last owner drops it. Each call
+    /// validates the full input just like [`Self::from_pem_owning_key`].
+    ///
+    /// # Errors
+    /// As [`Self::from_pem`].
+    pub fn from_pem_with_shared_ca(
+        certificate_pem: &[u8],
+        key_pem: Vec<u8>,
+        server_ca_pem: std::sync::Arc<[u8]>,
+    ) -> Result<Self, CredentialError> {
+        Self::pin_device(
+            certificate_pem,
+            key_pem,
+            server_ca_pem,
+            DeviceKeyPolicy::Software,
+        )
+    }
+
     /// Pin an externally issued chain, an opaque hardware reference or
     /// software PEM and a server trust bundle without accessing profile files.
     /// Reopening a hardware reference never falls back to a software key.
@@ -809,13 +829,22 @@ impl PinnedCredentials {
         server_ca_pem: &[u8],
         policy: DeviceKeyPolicy,
     ) -> Result<Self, CredentialError> {
+        Self::pin_device(certificate_pem, key, server_ca_pem, policy)
+    }
+
+    fn pin_device(
+        certificate_pem: &[u8],
+        key: Vec<u8>,
+        server_ca_pem: impl AsRef<[u8]> + Into<std::sync::Arc<[u8]>>,
+        policy: DeviceKeyPolicy,
+    ) -> Result<Self, CredentialError> {
+        let key = zeroize::Zeroizing::new(key);
         if certificate_pem.len() > MAX_CERTIFICATE_PEM_BYTES {
             return Err(CredentialError::InputTooLarge("certificate PEM"));
         }
-        if server_ca_pem.len() > MAX_CERTIFICATE_PEM_BYTES {
+        if server_ca_pem.as_ref().len() > MAX_CERTIFICATE_PEM_BYTES {
             return Err(CredentialError::InputTooLarge("server CA PEM"));
         }
-        let key = zeroize::Zeroizing::new(key);
         let (signing_key, key_storage) = signing_key_from_bytes(&key, policy)?;
         let pinned = Self {
             certificate_pem: certificate_pem.into(),
@@ -2489,6 +2518,36 @@ mod tests {
         certs(&mut pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .expect("PEM certificates")
+    }
+
+    #[test]
+    fn shared_trust_keeps_device_keys_independent_and_validates_every_input() {
+        use std::sync::Arc;
+        let key = rcgen::KeyPair::generate().expect("device key");
+        let certificate = rcgen::CertificateParams::default()
+            .self_signed(&key)
+            .expect("certificate")
+            .pem();
+        let ca: Arc<[u8]> = certificate.as_bytes().into();
+        let pin = |key: &rcgen::KeyPair, trust| {
+            PinnedCredentials::from_pem_with_shared_ca(
+                certificate.as_bytes(),
+                key.serialize_pem().into_bytes(),
+                trust,
+            )
+        };
+        let first = pin(&key, ca.clone()).expect("first pin");
+        let second = pin(&key, ca.clone()).expect("second pin");
+        assert!(Arc::ptr_eq(&first.server_ca_pem, &ca));
+        assert!(Arc::ptr_eq(&second.server_ca_pem, &ca));
+        assert!(!Arc::ptr_eq(&first.key_pem, &second.key_pem));
+        let other = rcgen::KeyPair::generate().expect("other key");
+        assert!(pin(&other, ca).is_err());
+        assert!(pin(&key, Arc::from([])).is_err());
+        assert!(matches!(
+            pin(&key, vec![0; MAX_CERTIFICATE_PEM_BYTES + 1].into()),
+            Err(CredentialError::InputTooLarge("server CA PEM"))
+        ));
     }
 
     #[test]

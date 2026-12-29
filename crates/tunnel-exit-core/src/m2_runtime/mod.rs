@@ -505,11 +505,13 @@ enum CarrierEvent {
     BarrierComplete {
         key: CarrierKey,
     },
+    // Only rotation dials need the full identity. Keep its strings out of
+    // each slot in the per-session data event queue.
     CandidateOpened {
-        attempt: RotationAttemptIdentity,
+        attempt: Box<RotationAttemptIdentity>,
     },
     CandidateFailed {
-        attempt: RotationAttemptIdentity,
+        attempt: Box<RotationAttemptIdentity>,
         /// Every dial of this candidate was refused before the upgrade
         /// (`candidate_redial::DialFailure::RefusedBeforeUpgrade`): no relay
         /// redeemed the ticket and nothing attached.

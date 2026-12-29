@@ -967,7 +967,7 @@ async fn an_open_after_a_never_upgraded_candidate_gives_up_is_admitted() {
         actor_with_a_dialling_candidate();
     actor
         .handle_carrier_event(CarrierEvent::CandidateFailed {
-            attempt: attempt.clone(),
+            attempt: Box::new(attempt.clone()),
             refused_before_upgrade: true,
         })
         .await
@@ -1010,7 +1010,7 @@ async fn an_open_after_any_other_candidate_failure_is_still_refused_as_draining(
         actor_with_a_dialling_candidate();
     actor
         .handle_carrier_event(CarrierEvent::CandidateFailed {
-            attempt,
+            attempt: Box::new(attempt),
             refused_before_upgrade: false,
         })
         .await
@@ -1037,7 +1037,7 @@ async fn the_owner_abort_after_a_never_upgraded_give_up_settles_the_attempt() {
         actor_with_a_dialling_candidate();
     actor
         .handle_carrier_event(CarrierEvent::CandidateFailed {
-            attempt: attempt.clone(),
+            attempt: Box::new(attempt.clone()),
             refused_before_upgrade: true,
         })
         .await
@@ -1115,7 +1115,7 @@ async fn a_quiesce_or_commit_after_a_never_upgraded_give_up_fails_closed() {
     let active_key = actor.active.key.clone();
     actor
         .handle_carrier_event(CarrierEvent::CandidateFailed {
-            attempt: attempt.clone(),
+            attempt: Box::new(attempt.clone()),
             refused_before_upgrade: true,
         })
         .await
@@ -1167,7 +1167,7 @@ async fn actor_admitting_after_a_never_upgraded_give_up() -> (
     let (mut actor, attempt, active_receiver, control_receiver) = actor_with_a_dialling_candidate();
     actor
         .handle_carrier_event(CarrierEvent::CandidateFailed {
-            attempt: attempt.clone(),
+            attempt: Box::new(attempt.clone()),
             refused_before_upgrade: true,
         })
         .await

@@ -47,6 +47,23 @@ use tokio_tungstenite::{WebSocketStream, accept_async};
 
 const TEST_OWNER_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+#[test]
+fn actor_event_queue_item_size() {
+    let queued = size_of::<ActorEvent>();
+    let inline_failure = size_of::<(RotationAttemptIdentity, bool)>();
+    eprintln!("ActorEvent={queued} bytes, inline candidate failure payload={inline_failure} bytes");
+    assert!(
+        queued < inline_failure,
+        "rotation identity inflates every queue slot"
+    );
+    // Allow the largest ordinary event (WriterFailed) plus tag and padding.
+    let budget = size_of::<CarrierKey>() + size_of::<&'static str>() + size_of::<u64>();
+    assert!(
+        queued <= budget,
+        "ActorEvent uses {queued} bytes, budget is {budget}"
+    );
+}
+
 fn owner_fence_welcome() -> tunnel_protocol::Welcome {
     let mut welcome = tunnel_protocol::Welcome::new(
         "welcome",

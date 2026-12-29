@@ -783,7 +783,7 @@ impl M2Actor {
         self.sent_drain_proof = false;
         let config = self.config.clone();
         let transport = self.transport.clone();
-        let attempt = prepare.attempt;
+        let attempt = Box::new(prepare.attempt);
         let ticket = prepare.attachment_ticket;
         let event_tx = self.events.clone();
         let cancellation = self.cancellation.clone();

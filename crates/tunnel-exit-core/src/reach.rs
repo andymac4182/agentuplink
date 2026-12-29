@@ -83,6 +83,9 @@ async fn connect(
         None => {
             let connected = match &host {
                 Host::Domain(name) => TcpStream::connect((*name, port)).await,
+                #[cfg(feature = "fleet-loopback")]
+                Host::Ipv4(address) => crate::fleet_loopback::connect(*address, port).await,
+                #[cfg(not(feature = "fleet-loopback"))]
                 Host::Ipv4(address) => TcpStream::connect((*address, port)).await,
                 Host::Ipv6(address) => TcpStream::connect((*address, port)).await,
             };
