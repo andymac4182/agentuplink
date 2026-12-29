@@ -9,7 +9,7 @@ use std::{
     io::Write as _,
     net::SocketAddr,
     path::Path,
-    str::FromStr as _,
+    str::FromStr,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -17,7 +17,6 @@ use std::{
     time::Duration,
 };
 
-use bytes::Bytes;
 use http::{Request, Response};
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -51,7 +50,7 @@ impl Args {
             return Err("arguments must be --name value pairs".to_owned());
         }
         let mut parsed = std::collections::BTreeMap::new();
-        for pair in values.chunks_exact(2) {
+        for pair in values.as_chunks::<2>().0 {
             let Some(name) = pair[0].strip_prefix("--") else {
                 return Err(format!("expected an option name, got {}", pair[0]));
             };
@@ -96,7 +95,7 @@ fn error_record(mode: &str, error: &str) {
 }
 
 fn describe() {
-    let mut features = Vec::new();
+    let mut features = vec!["peer-compat-fixture"];
     if cfg!(feature = "h2-release-router") {
         features.push("h2-release-router");
     }
@@ -187,7 +186,7 @@ fn pin_from_hex(hex: &str) -> Result<SpkiSha256, String> {
         return Err("peer pin must contain 64 lowercase or uppercase hex digits".to_owned());
     }
     let mut bytes = [0_u8; 32];
-    for (index, pair) in hex.as_bytes().chunks_exact(2).enumerate() {
+    for (index, pair) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let text = std::str::from_utf8(pair).map_err(|error| error.to_string())?;
         bytes[index] = u8::from_str_radix(text, 16).map_err(|error| error.to_string())?;
     }
@@ -432,9 +431,8 @@ async fn client(args: Args) -> Result<(), String> {
     limits
         .apply_to_client_config(&mut quic)
         .map_err(|error| format!("apply QUIC limits: {error}"))?;
-    let mut endpoint =
-        quinn::Endpoint::client("127.0.0.1:0".parse().map_err(|error| error.to_string())?)
-            .map_err(|error| format!("bind QUIC client: {error}"))?;
+    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .map_err(|error| format!("bind QUIC client: {error}"))?;
     endpoint.set_default_client_config(quic);
     let approved = ApprovedPeerPins::new([peer_pin]).map_err(|error| error.to_string())?;
     let tcp_tls = identity
@@ -446,6 +444,7 @@ async fn client(args: Args) -> Result<(), String> {
         .with_carriers(&[carrier], tcp_tls)
         .map_err(|error| format!("enable requested carrier: {error}"))?;
     let started = Instant::now();
+    let response_limit = expected.as_ref().map_or(64, Vec::len);
     let operation = async {
         let request = Request::post(format!("https://{SERVER_NAME}{path}"))
             .body(())
@@ -469,6 +468,9 @@ async fn client(args: Args) -> Result<(), String> {
             let status = response.status().as_u16();
             let mut reply = Vec::new();
             while let Some(chunk) = recv.recv_chunk().await.map_err(|error| error.to_string())? {
+                if chunk.as_bytes().len() > response_limit.saturating_sub(reply.len()) {
+                    return Err("fixture response exceeded its expected byte limit".to_owned());
+                }
                 reply.extend_from_slice(chunk.as_bytes());
             }
             Ok::<_, String>((status, reply))
@@ -485,7 +487,14 @@ async fn client(args: Args) -> Result<(), String> {
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>();
-            let text = String::from_utf8(reply.clone()).ok();
+            let text = if matches!(path, "/status" | "/mutate") {
+                std::str::from_utf8(&reply)
+                    .ok()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .map(|count| count.to_string())
+            } else {
+                None
+            };
             let _ = client.shutdown().await;
             let passed = status == 200 && exact;
             emit(json!({

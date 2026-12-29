@@ -361,7 +361,7 @@ compile time. Give each build its own target directory:
 ```sh
 MESH_COMPAT_BUILD_REVISION="$(git rev-parse HEAD)" \
 MESH_COMPAT_BUILD_TOOLCHAIN="$(rustc +1.100.1 --version)" \
-cargo +1.100.1 build --locked -p tunnel-transport \
+cargo +1.100.1 build --locked -p tunnel-transport --features peer-compat-fixture \
   --example peer_compat_fixture --target-dir target/mesh-compat-baseline
 ```
 
