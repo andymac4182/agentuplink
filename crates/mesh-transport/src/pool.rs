@@ -149,6 +149,12 @@ pub trait PoolLink: Send + Sync + 'static {
     /// Whether the transport under the link has ended.
     fn is_closed(&self) -> bool;
 
+    /// Whether the link's authenticated identity still satisfies its live
+    /// policy when the pool installs it, including background replacements.
+    fn permits_installation(&self) -> bool {
+        true
+    }
+
     /// Close the link now, without waiting: cancel [`Self::cancelled`], then
     /// close the transport.
     fn close(&self);

@@ -160,6 +160,10 @@ impl PoolLink for ClientConnection {
         self.connection.is_closed()
     }
 
+    fn permits_installation(&self) -> bool {
+        self.pin_provider.snapshot().verify(&self.identity).is_ok()
+    }
+
     fn close(&self) {
         self.close_for_shutdown();
     }

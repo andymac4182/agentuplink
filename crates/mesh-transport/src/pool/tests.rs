@@ -79,6 +79,7 @@ pub(super) struct FakeLink {
     closed: Arc<AtomicBool>,
     silent: AtomicBool,
     refuses: AtomicBool,
+    install_allowed: AtomicBool,
     epoch: u64,
     rank: usize,
     /// Becomes true when the link's task has ended.
@@ -109,6 +110,7 @@ impl FakeLink {
             closed,
             silent: AtomicBool::new(false),
             refuses: AtomicBool::new(false),
+            install_allowed: AtomicBool::new(true),
             epoch: dial.epoch,
             rank,
             ended,
@@ -130,6 +132,10 @@ impl PoolLink for FakeLink {
 
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    fn permits_installation(&self) -> bool {
+        self.install_allowed.load(Ordering::SeqCst)
     }
 
     fn close(&self) {
@@ -585,6 +591,17 @@ async fn a_link_made_beside_the_pooled_one_replaces_it_only_while_it_is_open() {
     let closed = make(net.pool.spare_permit().unwrap());
     closed.close();
     assert!(net.pool.replace_silent(to.clone(), closed).await.is_none());
+    let revoked = make(net.pool.spare_permit().unwrap());
+    revoked.install_allowed.store(false, Ordering::SeqCst);
+    assert!(
+        net.pool
+            .replace_silent(to.clone(), revoked.clone())
+            .await
+            .is_none()
+    );
+    assert!(revoked.is_closed());
+    drop(revoked);
+    assert!(!pooled.link().is_closed());
     let open = make(net.pool.spare_permit().unwrap());
     let taken = net.pool.replace_silent(to.clone(), open).await.unwrap();
     let next = net.checkout(to.clone(), Plan::Fail).await.unwrap();
@@ -922,6 +939,11 @@ async fn a_better_carrier_takes_new_requests_and_leaves_the_old_ones_alone() {
     };
     let same = made(net.pool.spare_permit().unwrap(), 1);
     assert!(!net.pool.prefer(to.clone(), same).await);
+    let revoked = made(net.pool.spare_permit().unwrap(), 0);
+    revoked.install_allowed.store(false, Ordering::SeqCst);
+    assert!(!net.pool.prefer(to.clone(), revoked.clone()).await);
+    assert!(revoked.is_closed());
+    drop(revoked);
     let better = made(net.pool.spare_permit().unwrap(), 0);
     assert!(net.pool.prefer(to.clone(), better.clone()).await);
     let next = net.pool.checkout(request(false), dial).await.unwrap();

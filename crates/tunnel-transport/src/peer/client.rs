@@ -190,7 +190,10 @@ impl PeerClient {
         }
         let dialed = tokio::select! {
             biased;
-            () = pooled.inner.last_look.heard_again() => return Ok(pooled),
+            () = pooled.inner.last_look.heard_again() => {
+                self.check_checkout(&pooled.inner).await?;
+                return Ok(pooled);
+            },
             dialed = self.dial_beside(&pooled.inner) => dialed?,
         };
         drop(pooled);
@@ -198,7 +201,10 @@ impl PeerClient {
         let destination = dialed.destination.clone();
         let key = destination.clone().into_key(self.policy);
         match self.pool().replace_silent(key, dialed).await {
-            Some(handle) => Ok(handle.into()),
+            Some(handle) => {
+                self.check_checkout(handle.link()).await?;
+                Ok(handle.into())
+            }
             None => self.connect(destination).await,
         }
     }
@@ -246,10 +252,20 @@ impl PeerClient {
             .pool()
             .checkout(request, |dial| self.dial_in_turn(dial))
             .await?;
-        if let Err(error) = self.pin_provider.snapshot().verify(&handle.link().identity) {
-            // The pool's dial turn can finish after the per-carrier handshake
-            // check. Remove every connection refused by the latest revision
-            // before returning, so the old dial cannot seed later checkouts.
+        self.check_checkout(handle.link()).await?;
+        if try_better {
+            self.try_earlier_carriers(handle.link());
+        }
+        Ok(handle.into())
+    }
+
+    async fn check_checkout(
+        &self,
+        connection: &ClientConnection,
+    ) -> Result<(), PeerTransportError> {
+        if let Err(error) = self.pin_provider.snapshot().verify(&connection.identity) {
+            // The pin can change after the pool decides and before we receive
+            // the handle. Close refused links before we return.
             self.pool()
                 .close_refused(PeerAdmission {
                     pin_provider: self.pin_provider.clone(),
@@ -258,10 +274,7 @@ impl PeerClient {
                 .await?;
             return Err(map_probe_error(error));
         }
-        if try_better {
-            self.try_earlier_carriers(handle.link());
-        }
-        Ok(handle.into())
+        Ok(())
     }
 
     /// Dial the connection that the pool gave this caller the turn for.
