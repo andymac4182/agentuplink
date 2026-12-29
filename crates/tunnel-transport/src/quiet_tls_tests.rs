@@ -507,10 +507,14 @@ async fn early_data_is_never_passed_on() {
     let (plain, client) = configs();
     let mut generous = ServerConfig::clone(&plain);
     generous.max_early_data_size = 1024;
+    generous.session_storage = rustls::server::ServerSessionMemoryCache::new(32);
     let mut strict = ServerConfig::clone(&plain);
     strict.session_storage = generous.session_storage.clone();
     assert_eq!(strict.max_early_data_size, 0);
     let mut client = ClientConfig::clone(&client);
+    // Other tests use the same server name and may cache tickets that
+    // disallow early data. Only this test's ticket should feed round two.
+    client.resumption = rustls::client::Resumption::in_memory_sessions(1);
     client.enable_early_data = true;
     let client = Arc::new(client);
 
