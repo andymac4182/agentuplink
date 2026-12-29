@@ -5,7 +5,7 @@ owns its acceptance criteria. Record the verified revision, command or
 hosted run, and any remaining criteria on the issue before closing it.
 The repository task tracker records local follow-ups and proof coverage.
 
-The 2026-12-30 GitHub inventory has 37 open issues after the carrier and cache cancellation follow-ups closed. The links
+The 2026-12-30 GitHub inventory has 36 open issues after the source compatibility gate closed. The links
 below preserve the original baseline and its completed issues. Follow the
 recorded closure receipts and [the current GitHub issue list](https://github.com/andymac4182/agentuplink/issues?q=is%3Aissue%20is%3Aopen)
 for the live backlog.
@@ -106,6 +106,12 @@ for the live backlog.
 - [#389 Qualify shared peer transport in an HTTP/2-only gateway](https://github.com/andymac4182/agentuplink/issues/389)
 
 ## Verified closures
+
+- [#377](https://github.com/andymac4182/agentuplink/issues/377#issuecomment-8197736648)
+  passed 21 real SemVer profiles against the reviewed immutable baseline,
+  14 locked standalone consumer profiles, and additive and incompatible
+  controls. The API change detected in Redis transport has 0.2.0 migration
+  guidance. [Comparison evidence](shared-mesh.md#source-compatibility).
 
 - [#343](https://github.com/andymac4182/agentuplink/issues/343#issuecomment-8197422139)
   and [#360](https://github.com/andymac4182/agentuplink/issues/360#issuecomment-8197421760)

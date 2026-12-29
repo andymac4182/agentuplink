@@ -77,12 +77,12 @@ reopen-reconciliation controls.
 Build and supervise the external scenario with:
 
 ```sh
-cargo +1.100.1 build --locked -p mesh-cache-distributed \
+cargo +1.95.0 build --locked -p mesh-cache-distributed \
   --features cache-stack-qualification --example cache_stack_qualification
 python3 -I -B scripts/mesh-qualify.py \
   --case complete-cache-stack \
   --binary target/debug/examples/cache_stack_qualification \
-  --rust-toolchain 1.100.1 \
+  --rust-toolchain 1.95.0 \
   --crate-feature cache-stack-qualification \
   --case-timeout-seconds 120 \
   --output /tmp/mesh-cache-stack.jsonl
@@ -105,3 +105,13 @@ reported as an unavailable required fixture by the scenario binary.
 | `redis` | `redis` | Layered cache over a loopback Redis store |
 | `redis_singleflight` | `coordination`, `redis` | Two local fronts, one coordinated fill, cancellation and uncertainty |
 | `cache_stack_qualification` | `cache-stack-qualification` | Opt-in two-engine Redis, memory, disk, authenticated peer, large-reference, and restart fixture |
+
+At `aee3554e2e52f3ebc17b5eeff142cfb4c15ba1a9`, seeds 1–3 each passed
+32 checks under Rust 1.95.0 and Redis 8.10.3. Each run recorded 100 readers
+reaching both local tiers, one counted origin fill, a peer-memory hit,
+and a disk hit after reopening the store while Redis was unavailable.
+The fixture joined its workers, reaped Redis and reclaimed every owned
+port and scratch directory. Strict example Clippy and 45 minimal-feature
+tests passed. With `--disable-loopback`, the supervisor refused to credit
+the run and reported scratch teardown. Wider outage and repair coverage
+is tracked in [#370](https://github.com/andymac4182/agentuplink/issues/370).
