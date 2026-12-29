@@ -1,6 +1,6 @@
 [package]
 name = "mesh-transport"
-description = "Bounded listener policy, peer key snapshots and transport diagnostics"
+description = "Bounded listener policy, peer connection pool, key snapshots and transport diagnostics"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
@@ -8,18 +8,31 @@ license = "MIT"
 publish = false
 
 [features]
+# On for consumers that predate the split. Without it nothing here needs QUIC:
+# listener policy, the connection pool, pins, stream admission and counters.
+default = ["http3"]
+# QUIC credit derived from the application limits (`flow::PeerWindows`).
+quic = ["dep:quinn"]
+# Bounded DATA transfers over HTTP/3 (`h3_body`).
+http3 = ["quic", "dep:bytes", "dep:h3"]
 pinned-origin = []
 
 [dependencies]
-bytes = "1.10.1"
-h3 = "0.0.9"
+bytes = { version = "1.10.1", optional = true }
+h3 = { version = "0.0.9", optional = true }
 mesh-http = { path = "../mesh-http" }
-quinn = { version = "0.11.11", default-features = false }
+quinn = { version = "0.11.11", default-features = false, optional = true }
 thiserror = "2.0.17"
-tokio = { version = "1.47.1", default-features = false, features = ["rt", "sync", "time"] }
+tokio = { version = "1.47.1", default-features = false, features = ["macros", "rt", "sync", "time"] }
+tokio-util = { version = "0.7.16", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+bytes = "1.10.1"
+# The pool's lifecycle tests run on a paused clock.
+tokio = { version = "1.47.1", default-features = false, features = ["test-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"

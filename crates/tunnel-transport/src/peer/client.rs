@@ -11,22 +11,22 @@ use std::{
 use bytes::Bytes;
 use http::Request;
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinHandle,
     time::{Instant, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 
+use mesh_transport::pool::{self, IdleEviction, LinkUsage, Pool};
+
 use super::{
-    CAPACITY_RELEASE_GRACE, CONNECTION_JOIN_QUEUE, Checkout, ClientConnection,
-    ClientConnectionEvent, ClientConnectionEvents, ConnectionHandleLease, ConnectionIdleEviction,
-    DialTurn, POOL_COMMAND_QUEUE, PeerClientStream, PeerConnectionHandle, PeerDestination,
-    PeerLink, PeerPinSnapshot, PeerPool, PeerPoolConnectionStats, PeerPoolShared, PeerPoolStats,
-    PeerRequestPolicy, PeerTransportError, PeerTransportLimits, PoolCommand, RequestSender,
-    SharedPeerPins, VerifyPinSnapshot, choice, configure_quic_connection, map_probe_error,
-    observe_h2_goaway, planned_drain_result, publish_client_connection_event,
-    remote_goaway_observed, run_peer_pool, spawn_pin_watcher, supervise_client_connection, tcp,
-    with_checkout_deadline,
+    CONNECTION_JOIN_QUEUE, ClientConnection, ClientConnectionEvent, ClientConnectionEvents,
+    PeerAdmission, PeerClientStream, PeerConnectionHandle, PeerDestination, PeerLink,
+    PeerPinSnapshot, PeerPolicyId, PeerPool, PeerPoolConnectionStats, PeerPoolStats,
+    PeerRequestPolicy, PeerTransportError, PeerTransportLimits, RequestSender, SharedPeerPins,
+    VerifyPinSnapshot, choice, configure_quic_connection, map_probe_error, observe_h2_goaway,
+    planned_drain_result, publish_client_connection_event, remote_goaway_observed,
+    spawn_pin_watcher, supervise_client_connection, tcp, with_checkout_deadline,
 };
 use crate::{
     peer_probe::{ApprovedPeerPins, PeerProbeError, verified_peer_identity},
@@ -50,7 +50,9 @@ pub struct PeerClient {
     pub(super) pin_provider: SharedPeerPins,
     pub(super) limits: PeerTransportLimits,
     pub(super) connections: Arc<Semaphore>,
-    pub(super) state: Arc<PeerPoolShared>,
+    pub(super) pool: PeerPool,
+    /// What this client's connections have in common ([`PeerPolicyId`]).
+    pub(super) policy: PeerPolicyId,
     pub(super) cancel: CancellationToken,
     pub(super) local_identity: Option<Arc<crate::RotatingPeerIdentity>>,
     /// What this client dials over, the preferred one first.
@@ -82,7 +84,8 @@ impl PeerClient {
             endpoint,
             pin_provider,
             connections: Arc::new(Semaphore::new(limits.max_connections)),
-            state: PeerPoolShared::new(),
+            pool: PeerPool::default(),
+            policy: PeerPolicyId::unique(),
             cancel: CancellationToken::new(),
             limits,
             local_identity: None,
@@ -98,9 +101,13 @@ impl PeerClient {
     /// pooled connection established under an older generation is not used
     /// for new streams once the identity changes: it moves to a bounded drain
     /// set and a fresh connection presents the current identity.
+    ///
+    /// Connections made before this call, by this client or a clone of it, are
+    /// not used by the returned one.
     #[must_use]
     pub fn with_local_identity(mut self, identity: Arc<crate::RotatingPeerIdentity>) -> Self {
         self.local_identity = Some(identity);
+        self.policy = PeerPolicyId::unique();
         self
     }
 
@@ -110,33 +117,17 @@ impl PeerClient {
         &self.limits
     }
 
-    /// The way to this client's pool task, which the first use spawns.
-    pub(super) fn pool(&self) -> &mpsc::Sender<PoolCommand> {
-        self.state.commands.get_or_init(|| {
-            let (commands, receiver) = mpsc::channel(POOL_COMMAND_QUEUE);
-            tokio::spawn(run_peer_pool(
-                receiver,
-                PeerPool::new(
-                    self.limits.clone(),
-                    self.cancel.clone(),
-                    self.state.draining.clone(),
-                    self.connections.clone(),
-                    choice::Choices::new(&self.dialers, &self.limits),
-                ),
-            ));
-            commands
+    /// This client's pool, which the first use starts.
+    pub(super) fn pool(&self) -> &Pool<choice::Choices> {
+        self.pool.get_or_init(|| {
+            Pool::start(
+                self.limits.pool(),
+                self.connections.clone(),
+                self.cancel.clone(),
+                choice::Choices::new(&self.dialers, &self.limits),
+            )
+            .expect("the limits were validated with the client")
         })
-    }
-
-    /// Send one command to the pool task and wait for its answer.  `None`
-    /// when the task is gone, which only a stopped runtime causes.
-    pub(super) async fn ask_pool<T>(
-        &self,
-        command: impl FnOnce(oneshot::Sender<T>) -> PoolCommand,
-    ) -> Option<T> {
-        let (reply, answer) = oneshot::channel();
-        self.pool().send(command(reply)).await.ok()?;
-        answer.await.ok()
     }
 
     /// Close every connection -- pooled or draining -- established under a
@@ -144,9 +135,9 @@ impl PeerClient {
     /// were closed.  In-flight streams on them end with a transport error.
     pub async fn retire_local_generations_before(&self, generation: u64) -> usize {
         let retired = self
-            .ask_pool(|reply| PoolCommand::TakeGenerationsBefore { generation, reply })
-            .await
-            .unwrap_or_default();
+            .pool()
+            .take_epochs_before(self.policy, generation)
+            .await;
         let count = retired.len();
         let deadline = Instant::now() + Duration::from_secs(1);
         for connection in retired {
@@ -159,12 +150,7 @@ impl PeerClient {
     /// peer identity.  Bounded by [`MAX_ROTATION_DRAINING_CONNECTIONS`].
     #[must_use]
     pub fn draining_connection_count(&self) -> usize {
-        self.state
-            .draining
-            .borrow()
-            .iter()
-            .filter(|connection| connection.strong_count() > 0)
-            .count()
+        self.pool.get().map_or(0, Pool::draining)
     }
 
     /// Return a pooled connection, dialing at most once concurrently for this
@@ -208,19 +194,13 @@ impl PeerClient {
             dialed = self.dial_beside(&pooled.inner) => dialed?,
         };
         drop(pooled);
-        let lease = ConnectionHandleLease::dialed(&dialed.uses, &dialed.handles);
-        if self.replace_silent(&dialed).await {
-            return Ok(PeerConnectionHandle {
-                inner: dialed,
-                _lease: lease,
-            });
-        }
-        // Only a failed replacement needs another owned destination.
         // The parallel dial used the exact same link as the pooled one.
-        let retry = dialed.destination.clone();
-        drop(lease);
-        drop(dialed);
-        self.connect(retry).await
+        let destination = dialed.destination.clone();
+        let key = destination.clone().into_key(self.policy);
+        match self.pool().replace_silent(key, dialed).await {
+            Some(handle) => Ok(handle.into()),
+            None => self.connect(destination).await,
+        }
     }
 
     /// Whether requests to one peer are spread over several connections.
@@ -235,13 +215,9 @@ impl PeerClient {
         if !self.limits.spread {
             return false;
         }
-        let destination = destination.clone().on_link(0);
-        self.ask_pool(|reply| PoolCommand::Get { destination, reply })
-            .await
-            .flatten()
-            .is_some_and(|first| {
-                !first.connection.is_closed() && !first.cancel.is_cancelled() && !first.is_silent()
-            })
+        let first = destination.clone().on_link(0).into_key(self.policy);
+        let first = self.pool().get(first).await;
+        first.is_some_and(|first| !first.has_ended() && !first.is_silent())
     }
 
     pub(super) async fn connect_to(
@@ -257,170 +233,56 @@ impl PeerClient {
             return Err(PeerTransportError::PinsUnavailable);
         }
         let deadline = Instant::now() + self.limits.handshake_timeout;
-        let (reply, checkout) = oneshot::channel();
-        with_checkout_deadline(
-            &self.cancel,
-            deadline,
-            self.pool().send(PoolCommand::Checkout {
-                destination,
-                spread,
+        let request = pool::Request {
+            key: destination.into_key(self.policy),
+            any_link: spread,
+            admission: PeerAdmission {
                 pins: current_pins,
                 local_identity: self.local_identity.clone(),
-                reply,
-            }),
-        )
-        .await?
-        .map_err(|_| PeerTransportError::Cancelled)?;
-        // Waiting here is waiting for this destination's dial turn: the pool
-        // answers once no other caller is dialing it.
-        let checkout = with_checkout_deadline(&self.cancel, deadline, checkout)
-            .await?
-            .map_err(|_| PeerTransportError::Cancelled)??;
-        let (destination, previous, local_generation, begin_with, peer_closes, turn) =
-            match checkout {
-                Checkout::Reuse {
-                    handle,
-                    try_earlier,
-                } => {
-                    if try_earlier {
-                        self.try_earlier_carriers(&handle.inner);
-                    }
-                    return Ok(handle);
-                }
-                Checkout::Dial {
-                    destination,
-                    previous,
-                    local_generation,
-                    begin_with,
-                    peer_closes,
-                    turn,
-                } => (
-                    destination,
-                    previous,
-                    local_generation,
-                    begin_with,
-                    peer_closes,
-                    turn,
-                ),
-            };
-        // An error below drops `turn`, which ends it as a failed dial.
-        if let Some(previous) = previous {
-            // How the predecessor ended says nothing about this dial: one
-            // whose peer went silent, for example, reports a timeout.
-            if let Err(error) = previous.shutdown_until(deadline).await {
-                tracing::debug!(%error, "a replaced relay peer connection had failed");
-            }
+            },
+            deadline,
+        };
+        let pool::Checkout { handle, try_better } = self
+            .pool()
+            .checkout(request, |dial| self.dial_in_turn(dial))
+            .await?;
+        if try_better {
+            self.try_earlier_carriers(handle.link());
         }
-        let order = choice::order(self.dialers.len(), begin_with);
-        let dialed = self
-            .dial(destination, local_generation, deadline, &order)
-            .await
-            .map_err(|error| match error {
-                // Nobody has taken over from the peer that is closing. The
-                // caller learns what it would have learned on the old
-                // connection: the peer closes, and this request never ran.
-                PeerTransportError::Timeout
-                | PeerTransportError::Quic(_)
-                | PeerTransportError::H3(_)
-                    if peer_closes =>
-                {
-                    PeerTransportError::GoAway
-                }
-                error => error,
-            })?;
-        self.finish_dial(turn, dialed).await
+        Ok(handle.into())
     }
 
-    /// End a dial turn with the connection it dialed.
-    ///
-    /// A dial that finishes after [`Self::shutdown`] began is not pooled:
-    /// the pool closes it, this joins its tasks as shutdown joins the
-    /// others, and the caller gets the same `Cancelled` a dial interrupted
-    /// by shutdown gets.  Its connection permit is released with it.
-    pub(super) async fn finish_dial(
+    /// Dial the connection that the pool gave this caller the turn for.
+    pub(super) async fn dial_in_turn(
         &self,
-        turn: DialTurn,
-        dialed: Arc<ClientConnection>,
-    ) -> Result<PeerConnectionHandle, PeerTransportError> {
-        // Held before the connection is pooled, so it is never pooled
-        // without its dialler's handle counted.
-        let lease = ConnectionHandleLease::dialed(&dialed.uses, &dialed.handles);
-        match turn.connected(dialed.clone()).await {
-            // No pool task is left to refuse it, which only a stopped
-            // runtime causes.
-            Ok(true) | Err(_) => Ok(PeerConnectionHandle {
-                _lease: lease,
-                inner: dialed,
-            }),
-            Ok(false) => {
-                let _ = dialed
-                    .shutdown_until(Instant::now() + self.limits.drain_timeout)
-                    .await;
-                Err(if self.cancel.is_cancelled() {
-                    PeerTransportError::Cancelled
-                } else {
-                    PeerTransportError::Quic("peer connection is closed".to_owned())
-                })
+        dial: pool::Dial<choice::Choices>,
+    ) -> Result<Arc<ClientConnection>, PeerTransportError> {
+        let order = choice::order(self.dialers.len(), dial.begin_with);
+        self.dial_with(
+            dial.permit,
+            PeerDestination::from_key(dial.key),
+            dial.epoch,
+            dial.deadline,
+            &order,
+        )
+        .await
+        .map_err(|error| match error {
+            // Nobody has taken over from the peer that is closing. The
+            // caller learns what it would have learned on the old
+            // connection: the peer closes, and this request never ran.
+            PeerTransportError::Timeout
+            | PeerTransportError::Quic(_)
+            | PeerTransportError::H3(_)
+                if dial.peer_closes =>
+            {
+                PeerTransportError::GoAway
             }
-        }
+            error => error,
+        })
     }
 
     /// Dial `destination` over the first of the carriers in `order` that
-    /// connects, and build its pooled connection.  Only the holder of the
-    /// destination's [`DialTurn`] calls this.
-    pub(super) async fn dial(
-        &self,
-        destination: PeerDestination,
-        local_generation: u64,
-        deadline: Instant,
-        order: &[usize],
-    ) -> Result<Arc<ClientConnection>, PeerTransportError> {
-        // Connection-pool exhaustion is a typed capacity condition and must
-        // be reported as one, promptly.  Waiting on the semaphore under the
-        // handshake deadline reported `Timeout` instead: it is
-        // `with_checkout_deadline` that maps deadline expiry to `Timeout`,
-        // and the `?` propagated that before the `map_err` intended to
-        // produce `Capacity`, which only ever saw the semaphore's own closed
-        // error.  So a caller learned nothing about capacity, and learned it
-        // only after the whole handshake budget: the readiness probe
-        // recorded the route `Unreachable` rather than `CapacityExhausted`,
-        // collapsing the distinction that model is built on.
-        //
-        // A permit can also be moments from release: the caller has just
-        // shut down the unusable pooled connection the pool removed for this
-        // destination, and its permit lands when the last handle to it
-        // drops.  Refusing instantly turns that ordinary replacement into a
-        // spurious capacity error (measured: the peer-capacity gate went
-        // from roughly one failure in six to five in fourteen).  So take a
-        // free permit immediately, otherwise wait a short bounded grace
-        // that stays well inside a probe's budget, and report exhaustion as
-        // typed capacity either way.
-        let connection_permit = self.connection_permit(deadline).await?;
-        self.dial_with(
-            connection_permit,
-            destination,
-            local_generation,
-            deadline,
-            order,
-        )
-        .await
-    }
-
-    pub(super) async fn connection_permit(
-        &self,
-        deadline: Instant,
-    ) -> Result<OwnedSemaphorePermit, PeerTransportError> {
-        if let Ok(permit) = self.connections.clone().try_acquire_owned() {
-            return Ok(permit);
-        }
-        let grace = deadline.min(Instant::now() + CAPACITY_RELEASE_GRACE);
-        match timeout_at(grace, self.connections.clone().acquire_owned()).await {
-            Ok(Ok(permit)) => Ok(permit),
-            Ok(Err(_)) | Err(_) => Err(PeerTransportError::Capacity),
-        }
-    }
-
-    /// [`Self::dial`] with a connection permit in hand.
+    /// connects, and build its pooled connection.
     pub(super) async fn dial_with(
         &self,
         connection_permit: OwnedSemaphorePermit,
@@ -440,27 +302,21 @@ impl PeerClient {
                 },
             cancel: connection_cancel,
             phase,
-            stream_permits: driver_stream_permits,
+            usage,
             last_look,
         } = choice::first_to_connect(&self.dialers, order, |carrier| {
             self.reach(&destination, deadline, carrier)
         })
         .await?;
-        let uses = Arc::new(AtomicU64::new(0));
-        let handles = Arc::new(AtomicUsize::new(0));
         let pin_watcher = spawn_pin_watcher(
             &identity,
             &self.pin_provider,
             &connection,
             connection_cancel.clone(),
-            Some(ConnectionIdleEviction {
-                uses: uses.clone(),
-                handles: handles.clone(),
-                stream_permits: driver_stream_permits.clone(),
-                max_streams: self.limits.max_streams_per_connection,
-                idle_timeout: self.limits.idle_timeout,
-                phase: phase.clone(),
-            }),
+            Some((
+                IdleEviction::new(usage.clone(), self.limits.idle_timeout),
+                phase.clone(),
+            )),
             self.limits.silence,
             last_look.clone(),
         );
@@ -481,9 +337,7 @@ impl PeerClient {
             connection,
             sender,
             joins,
-            stream_permits: driver_stream_permits,
-            uses,
-            handles,
+            usage,
             connection_bytes: Arc::new(AtomicUsize::new(0)),
             limits: self.limits.clone(),
             cancel: connection_cancel,
@@ -506,7 +360,7 @@ impl PeerClient {
     ) -> Result<choice::Reached, PeerTransportError> {
         let cancel = self.cancel.child_token();
         let phase = Arc::new(ClientConnectionEvents::default());
-        let stream_permits = Arc::new(Semaphore::new(self.limits.max_streams_per_connection));
+        let usage = LinkUsage::new(self.limits.max_streams_per_connection);
         let last_look = LastLook::default();
         let dialed = match &self.dialers[carrier] {
             choice::Dialer::Tcp(dialer) => {
@@ -514,7 +368,7 @@ impl PeerClient {
                     .await?
             }
             choice::Dialer::Quic => {
-                self.dial_quic(destination, deadline, &cancel, &phase, &stream_permits)
+                self.dial_quic(destination, deadline, &cancel, &phase, usage.streams())
                     .await?
             }
         };
@@ -523,7 +377,7 @@ impl PeerClient {
             dialed,
             cancel,
             phase,
-            stream_permits,
+            usage,
             last_look,
         })
     }
@@ -849,9 +703,9 @@ impl PeerClient {
         connection: &ClientConnection,
     ) -> PeerPoolConnectionStats {
         PeerPoolConnectionStats {
-            available_stream_permits: connection.stream_permits.available_permits(),
+            available_stream_permits: connection.usage.streams().available_permits(),
             max_stream_permits: self.limits.max_streams_per_connection,
-            closed: connection.connection.is_closed() || connection.cancel.is_cancelled(),
+            closed: connection.has_ended(),
             carrier: connection.runs_over,
         }
     }
@@ -862,9 +716,9 @@ impl PeerClient {
     /// state.  It is read-only and does not keep any pooled connection alive.
     pub async fn pool_stats(&self) -> PeerPoolStats {
         let pooled_connections = self
-            .ask_pool(|reply| PoolCommand::List { reply })
+            .pool()
+            .links()
             .await
-            .unwrap_or_default()
             .iter()
             .map(|connection| self.connection_stats(connection))
             .collect();
@@ -883,11 +737,9 @@ impl PeerClient {
         &self,
         destination: &PeerDestination,
     ) -> Option<PeerPoolConnectionStats> {
-        let destination = destination.clone();
-        self.ask_pool(|reply| PoolCommand::Get { destination, reply })
-            .await
-            .flatten()
-            .map(|connection| self.connection_stats(&connection))
+        let key = destination.clone().into_key(self.policy);
+        let connection = self.pool().get(key).await?;
+        Some(self.connection_stats(&connection))
     }
 
     /// Close and join one pooled peer connection, if present.
@@ -895,17 +747,8 @@ impl PeerClient {
         &self,
         destination: &PeerDestination,
     ) -> Result<(), PeerTransportError> {
-        let destination = destination.clone();
-        let connection = self
-            .ask_pool(|reply| PoolCommand::Take { destination, reply })
-            .await
-            .flatten();
-        if let Some(connection) = connection {
-            connection
-                .shutdown_until(Instant::now() + self.limits.drain_timeout)
-                .await?;
-        }
-        Ok(())
+        let key = destination.clone().into_key(self.policy);
+        self.pool().close(key).await
     }
 
     /// Close and join every pooled connection whose SPKI pin is absent from
@@ -914,23 +757,11 @@ impl PeerClient {
     /// Pin watchers close revoked connections immediately; this method gives
     /// callers an explicit joined cleanup point after publishing a snapshot.
     pub async fn refresh_pins(&self) -> Result<usize, PeerTransportError> {
-        let pins = self.pin_provider.snapshot();
-        let stale = self
-            .ask_pool(|reply| PoolCommand::TakeUnpinned { pins, reply })
-            .await
-            .unwrap_or_default();
-        let count = stale.len();
-        let deadline = Instant::now() + self.limits.drain_timeout;
-        let mut first_error = None;
-        for connection in stale {
-            if let Err(error) = connection.shutdown_until(deadline).await {
-                first_error.get_or_insert(error);
-            }
-        }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        Ok(count)
+        let current = PeerAdmission {
+            pins: self.pin_provider.snapshot(),
+            local_identity: None,
+        };
+        self.pool().close_refused(current).await
     }
 
     /// Open a request using a pooled connection selected from the destination.
@@ -960,23 +791,6 @@ impl PeerClient {
 
     /// Cancel and join every pooled connection driver task.
     pub async fn shutdown(&self) -> Result<(), PeerTransportError> {
-        let connections = self
-            .ask_pool(|reply| PoolCommand::BeginShutdown { reply })
-            .await
-            .unwrap_or_default();
-        // Already cancelled by the pool task; this covers one that is gone.
-        self.cancel.cancel();
-        let deadline = Instant::now() + self.limits.drain_timeout;
-        let mut first_error = None;
-        for connection in connections {
-            if let Err(error) = connection.shutdown_until(deadline).await {
-                first_error.get_or_insert(error);
-            }
-        }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        let _ = self.ask_pool(|reply| PoolCommand::Clear { reply }).await;
-        Ok(())
+        self.pool().shutdown().await
     }
 }

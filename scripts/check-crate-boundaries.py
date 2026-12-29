@@ -50,6 +50,9 @@ class Fixture:
     forbidden_direct: dict[str, frozenset[str]] = field(default_factory=dict)
     patches: dict[str, str] = field(default_factory=dict)
     features: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    no_default_features: frozenset[str] = frozenset()
+    # Direct dependencies from the registry, at the version of our lock.
+    registry: tuple[str, ...] = ()
 
 
 def workspace_edition() -> str:
@@ -282,11 +285,76 @@ fn main() {
 """
 
 
+# A pool of links over no transport at all, from outside the workspace.
+MESH_CORE_SOURCE = """\
+use mesh_transport::pool::{self, LinkUsage, Pool, PoolAdapter, PoolError, PoolLink};
+
+struct Link {
+    usage: LinkUsage,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl PoolLink for Link {
+    type Error = PoolError;
+    fn usage(&self) -> &LinkUsage {
+        &self.usage
+    }
+    fn cancelled(&self) -> &tokio_util::sync::CancellationToken {
+        &self.cancel
+    }
+    fn is_closed(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+    fn close(&self) {
+        self.cancel.cancel();
+    }
+    async fn shutdown(&self, _: tokio::time::Instant) -> Result<(), PoolError> {
+        self.close();
+        Ok(())
+    }
+}
+
+struct Trust;
+
+impl pool::Admission<Link> for Trust {
+    fn admits(&self, _: &Link) -> bool {
+        true
+    }
+}
+
+struct Adapter;
+
+impl PoolAdapter for Adapter {
+    type Destination = &'static str;
+    type Policy = &'static str;
+    type Link = Link;
+    type Admission = Trust;
+}
+
+fn main() {
+    let _: Option<Pool<Adapter>> = None;
+    let _: Option<mesh_transport::pins::PinUpdates<u8>> = None;
+    let _: Option<mesh_transport::flow::StreamLease> = None;
+    let _ = mesh_transport::ListenerTimeouts::default();
+}
+"""
+
+MESH_HTTP3_SOURCE = """\
+fn main() {
+    let _: Option<mesh_transport::flow::PeerWindows> = None;
+    let _: Option<mesh_transport::h3_body::Error> = None;
+    let _: Option<mesh_transport::pool::PoolLimits> = None;
+}
+"""
+
+
 def names(*names: str) -> frozenset[str]:
     return frozenset(names)
 
 
 RELAY_STACK = names("axum", "tunnel-relay", "tunnel-relay-engine", "tunnel-transport", *PATCHES, "quinn")
+# Products build on the mesh crates, never the other way round.
+MESH_FORBIDDEN = names("axum", "hyper", "redis", "rustls", "tunnel-identity", "tunnel-protocol", "tunnel-transport")
 
 FIXTURES = (
     Fixture(
@@ -473,6 +541,25 @@ FIXTURES = (
         patches=PATCHES | WEBSOCKET_PATCH,
     ),
     Fixture(
+        "mesh-transport-core-consumer",
+        ("mesh-transport",),
+        MESH_CORE_SOURCE,
+        {"mesh-transport": names("mesh-http", "tokio", "tokio-util")},
+        {},
+        {"mesh-transport": MESH_FORBIDDEN | names(*PATCHES, "quinn")},
+        no_default_features=names("mesh-transport"),
+        registry=("tokio", "tokio-util"),
+    ),
+    Fixture(
+        "mesh-transport-http3-consumer",
+        ("mesh-transport",),
+        MESH_HTTP3_SOURCE,
+        {"mesh-transport": names("h3", "quinn")},
+        {},
+        {"mesh-transport": MESH_FORBIDDEN},
+        patches={name: PATCHES[name] for name in ("h3", "quinn-proto")},
+    ),
+    Fixture(
         "m0-25-exit-core-consumer",
         ("tunnel-exit-core", "tunnel-protocol", "tunnel-identity", "tunnel-http-bridge"),
         EXIT_CORE_SOURCE,
@@ -566,7 +653,9 @@ def manifest(fixture: Fixture) -> str:
     for name in fixture.dependencies:
         path = json.dumps(str(ROOT / "crates" / name))
         features = json.dumps(fixture.features.get(name, ()))
-        lines.append(f"{name} = {{ path = {path}, features = {features} }}")
+        default = json.dumps(name not in fixture.no_default_features)
+        lines.append(f"{name} = {{ path = {path}, default-features = {default}, features = {features} }}")
+    lines += [f'{name} = "*"' for name in fixture.registry]
     if fixture.patches:
         lines += ["", "[patch.crates-io]"] + [
             f'{name} = {{ path = {json.dumps(str(VENDOR / name))} }}' for name in fixture.patches

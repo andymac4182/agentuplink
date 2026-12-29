@@ -14,7 +14,7 @@ tls-refusal-diagnostics = []
 h2-release-router = []
 
 [dependencies]
-mesh-transport = { path = "../mesh-transport", features = ["pinned-origin"] }
+mesh-transport = { path = "../mesh-transport", default-features = false, features = ["http3", "pinned-origin"] }
 mesh-http = { path = "../mesh-http" }
 tunnel-identity = { path = "../tunnel-identity", features = ["peer-support"] }
 tunnel-rush = { path = "../tunnel-rush" }

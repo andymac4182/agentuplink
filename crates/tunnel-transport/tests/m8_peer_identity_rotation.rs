@@ -314,6 +314,47 @@ async fn a_server_install_changes_new_handshakes_and_keeps_established_connectio
     Ok(())
 }
 
+/// Clones share a pool.  One that is given another identity must neither use
+/// a connection that the first identity made nor retire it: generations count
+/// installs of one identity and say nothing about those of another.
+#[tokio::test]
+async fn a_clone_with_another_identity_keeps_to_its_own_connections() -> TestResult {
+    let pki = Pki::new("two identities CA");
+    let server_leaf = pki.peer("relay-owner");
+    let leaf = pki.peer("relay-ingress");
+    let server_identity = RotatingPeerIdentity::new(pki.staged(&server_leaf));
+    let (_release_tx, release) = watch::channel(true);
+    let server = Server::start(&pki, &server_identity, &[leaf.spki], release);
+    let local = RotatingPeerIdentity::new(pki.staged(&leaf));
+    let first = client(&pki, &local, &[server_leaf.spki], true);
+    let other = first
+        .clone()
+        .with_local_identity(RotatingPeerIdentity::new(pki.staged(&leaf)));
+
+    let to = || server.destination.clone();
+    let ours = first.connect(to()).await?;
+    let theirs = other.connect(to()).await?;
+    assert_ne!(ours.incarnation(), theirs.incarnation());
+    assert_eq!(
+        first.clone().connect(to()).await?.incarnation(),
+        ours.incarnation()
+    );
+    assert_eq!(
+        other.connect(to()).await?.incarnation(),
+        theirs.incarnation()
+    );
+
+    assert_eq!(other.retire_local_generations_before(2).await, 1);
+    assert!(theirs.open(get("/who")).await.is_err());
+    assert_eq!(
+        body_of(ours.open(get("/who")).await?).await?,
+        leaf.spki.to_hex()
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_client_install_drains_the_superseded_connection_and_dials_with_the_successor()
 -> TestResult {

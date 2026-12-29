@@ -20,16 +20,15 @@ use std::{
 };
 
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
-use tokio::{
-    sync::Semaphore,
-    time::{Instant, sleep},
-};
+use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 
+use mesh_transport::pool::{LinkUsage, PoolAdapter};
+
 use super::{
-    ClientConnection, ClientConnectionEvents, Dialed, PERMITS_TO_TRY, PeerCarrier, PeerClient,
-    PeerConnectionHandle, PeerDestination, PeerPoolShared, PeerTransportError, PeerTransportLimits,
-    PoolCommand, tcp::TcpDialer,
+    ClientConnection, ClientConnectionEvents, Dialed, PeerAdmission, PeerCarrier, PeerClient,
+    PeerConnectionHandle, PeerDestination, PeerKey, PeerPolicyId, PeerPool, PeerRoute,
+    PeerTransportError, PeerTransportLimits, tcp::TcpDialer,
 };
 use crate::peer_silence::LastLook;
 
@@ -63,7 +62,7 @@ pub(super) struct Reached {
     pub(super) dialed: Dialed,
     pub(super) cancel: CancellationToken,
     pub(super) phase: Arc<ClientConnectionEvents>,
-    pub(super) stream_permits: Arc<Semaphore>,
+    pub(super) usage: LinkUsage,
     pub(super) last_look: LastLook,
 }
 
@@ -153,7 +152,7 @@ pub(super) struct Choices {
     /// How many destinations are remembered.
     most: usize,
     first_wait: Duration,
-    known: HashMap<PeerDestination, Choice>,
+    known: HashMap<PeerKey, Choice>,
 }
 
 struct Choice {
@@ -175,40 +174,14 @@ impl Choices {
         }
     }
 
-    pub(super) fn begin_with(&self, destination: &PeerDestination) -> usize {
-        self.known
-            .get(destination)
-            .map_or(0, |choice| choice.carrier)
-    }
-
-    /// `connection` is the one to use from now on.
-    pub(super) fn connected(&mut self, connection: &ClientConnection) {
-        let carrier = connection.carrier;
-        let Some(previous) = self.note(&connection.destination, carrier, Instant::now()) else {
-            return;
-        };
-        tracing::info!(
-            peer_node_id = connection.identity.role_id(),
-            peer_transport = self.carriers[carrier].as_str(),
-            previous = previous.map(|previous| self.carriers[previous].as_str()),
-            preferred = self.carriers[0].as_str(),
-            "chose how to reach a relay peer"
-        );
-    }
-
     /// Remember that `carrier` works for `destination`. Answers what was used
     /// before when that changed.
-    fn note(
-        &mut self,
-        destination: &PeerDestination,
-        carrier: usize,
-        now: Instant,
-    ) -> Option<Option<usize>> {
+    fn note(&mut self, key: &PeerKey, carrier: usize, now: Instant) -> Option<Option<usize>> {
         if self.carriers.len() < 2 {
             return None;
         }
         let longest = self.first_wait * LONGEST_WAIT;
-        if let Some(choice) = self.known.get_mut(destination) {
+        if let Some(choice) = self.known.get_mut(key) {
             let previous = choice.carrier;
             if previous == carrier {
                 return None;
@@ -229,7 +202,7 @@ impl Choices {
         }
         if self.known.len() >= self.most {
             let oldest = self.known.iter().min_by_key(|(_, choice)| choice.since);
-            if let Some(oldest) = oldest.map(|(destination, _)| destination.clone()) {
+            if let Some(oldest) = oldest.map(|(key, _)| key.clone()) {
                 self.known.remove(&oldest);
             }
         }
@@ -239,22 +212,13 @@ impl Choices {
             again: now + self.first_wait,
             wait: self.first_wait,
         };
-        self.known.insert(destination.clone(), choice);
+        self.known.insert(key.clone(), choice);
         Some(None)
     }
 
-    /// Whether whoever asks should now try the carriers that come before the
-    /// one that `connection` uses.
-    ///
-    /// Without `room` for another connection the time is not used up: the next
-    /// one to ask with room tries.
-    pub(super) fn try_earlier(&mut self, connection: &ClientConnection, room: bool) -> bool {
-        connection.carrier > 0 && room && self.is_time(&connection.destination, Instant::now())
-    }
-
-    fn is_time(&mut self, destination: &PeerDestination, now: Instant) -> bool {
+    fn is_time(&mut self, key: &PeerKey, now: Instant) -> bool {
         let longest = self.first_wait * LONGEST_WAIT;
-        match self.known.get_mut(destination) {
+        match self.known.get_mut(key) {
             Some(choice) if choice.again <= now => {
                 choice.wait = (choice.wait * 2).min(longest);
                 choice.again = now + choice.wait;
@@ -262,6 +226,37 @@ impl Choices {
             }
             _ => false,
         }
+    }
+}
+
+impl PoolAdapter for Choices {
+    type Destination = PeerRoute;
+    type Policy = PeerPolicyId;
+    type Link = ClientConnection;
+    type Admission = PeerAdmission;
+
+    fn begin_with(&mut self, key: &PeerKey) -> usize {
+        self.known.get(key).map_or(0, |choice| choice.carrier)
+    }
+
+    fn connected(&mut self, key: &PeerKey, connection: &ClientConnection) {
+        let carrier = connection.carrier;
+        let Some(previous) = self.note(key, carrier, Instant::now()) else {
+            return;
+        };
+        tracing::info!(
+            peer_node_id = connection.identity.role_id(),
+            peer_transport = self.carriers[carrier].as_str(),
+            previous = previous.map(|previous| self.carriers[previous].as_str()),
+            preferred = self.carriers[0].as_str(),
+            "chose how to reach a relay peer"
+        );
+    }
+
+    /// Without `room` for another connection the time is not used up: the next
+    /// one to ask with room tries.
+    fn try_better(&mut self, key: &PeerKey, connection: &ClientConnection, room: bool) -> bool {
+        connection.carrier > 0 && room && self.is_time(key, Instant::now())
     }
 }
 
@@ -295,9 +290,10 @@ impl PeerClient {
                 carrier => TcpDialer::new(*carrier, source, tls.clone()).map(Dialer::Tcp),
             })
             .collect::<Result<_, _>>()?;
-        // Clones share one pool, which finds a connection by its destination
-        // alone. This client's connections are of other kinds.
-        self.state = PeerPoolShared::new();
+        // Clones share one pool, which knows one list of carriers. This
+        // client's connections are of other kinds.
+        self.pool = PeerPool::default();
+        self.policy = PeerPolicyId::unique();
         Ok(self)
     }
 
@@ -331,15 +327,9 @@ impl PeerClient {
             .as_ref()
             .map_or(0, |identity| identity.generation());
         let deadline = Instant::now() + self.limits.handshake_timeout;
-        let needed = u32::try_from(PERMITS_TO_TRY).unwrap_or(u32::MAX);
-        let Ok(mut permits) = self.connections.clone().try_acquire_many_owned(needed) else {
+        let Some(permit) = self.pool().spare_permit() else {
             return;
         };
-        let Some(permit) = permits.split(1) else {
-            return;
-        };
-        // That leaves the last free one for others.
-        drop(permits);
         let connection = match self
             .dial_with(permit, destination, local_generation, deadline, earlier)
             .await
@@ -350,18 +340,8 @@ impl PeerClient {
                 return;
             }
         };
-        let offered = connection.clone();
-        let taken = self
-            .ask_pool(|reply| PoolCommand::Prefer {
-                connection: offered,
-                reply,
-            })
-            .await;
-        if taken != Some(true) {
-            let _ = connection
-                .shutdown_until(Instant::now() + self.limits.drain_timeout)
-                .await;
-        }
+        let key = connection.destination.clone().into_key(self.policy);
+        self.pool().prefer(key, connection).await;
     }
 
     /// Connect once more to where `connection` leads, beginning with its
@@ -376,32 +356,15 @@ impl PeerClient {
             .map_or(0, |identity| identity.generation());
         let deadline = Instant::now() + self.limits.handshake_timeout;
         let order = order(self.dialers.len(), connection.carrier);
-        self.dial(
+        let permit = self.pool().link_permit(deadline).await?;
+        self.dial_with(
+            permit,
             connection.destination.clone(),
             local_generation,
             deadline,
             &order,
         )
         .await
-    }
-
-    /// Offer the pool a connection made beside a silent one. One that the pool
-    /// does not take is closed.
-    pub(super) async fn replace_silent(&self, connection: &Arc<ClientConnection>) -> bool {
-        let offered = connection.clone();
-        let taken = self
-            .ask_pool(|reply| PoolCommand::Replace {
-                connection: offered,
-                reply,
-            })
-            .await;
-        if taken == Some(true) {
-            return true;
-        }
-        let _ = connection
-            .shutdown_until(Instant::now() + self.limits.drain_timeout)
-            .await;
-        false
     }
 }
 
@@ -419,17 +382,21 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(30);
 
-    fn choices() -> (Choices, PeerDestination) {
+    fn key(address: std::net::SocketAddr) -> PeerKey {
+        PeerDestination::new(address, "relay.test").into_key(PeerPolicyId::unique())
+    }
+
+    fn choices() -> (Choices, PeerKey) {
         let mut choices = Choices::new(&[], &PeerTransportLimits::default());
         choices.carriers = vec![PeerCarrier::Http3, PeerCarrier::Http2];
         choices.first_wait = WAIT;
         let address = "192.0.2.1:443".parse().expect("address");
-        (choices, PeerDestination::new(address, "relay.test"))
+        (choices, key(address))
     }
 
     /// When the preferred carrier is tried again after `from`, looking each
     /// second as a busy relay would.
-    fn next_try(choices: &mut Choices, destination: &PeerDestination, from: Instant) -> Duration {
+    fn next_try(choices: &mut Choices, destination: &PeerKey, from: Instant) -> Duration {
         (0..100_000)
             .map(Duration::from_secs)
             .find(|passed| choices.is_time(destination, from + *passed))
@@ -479,7 +446,7 @@ mod tests {
         let now = Instant::now();
         for port in 1..=9_u16 {
             let address = std::net::SocketAddr::from(([192, 0, 2, 1], port));
-            let destination = PeerDestination::new(address, "relay.test");
+            let destination = key(address);
             choices.note(&destination, 1, now + Duration::from_secs(u64::from(port)));
             assert_eq!(choices.begin_with(&destination), 1);
         }

@@ -737,7 +737,7 @@ async fn closed_by_client(server: quinn::Endpoint) -> TestResult<Vec<u8>> {
 // A dial that finishes after `PeerClient::shutdown` took the pooled
 // connections it joins must not be pooled behind it: nothing would close it,
 // join its tasks or return its connection permit until the last clone of the
-// client was dropped.  The fixture holds the dial turn itself so the dial
+// client was dropped.  The fixture shuts down from within the dial, so that
 // completes strictly before shutdown and is handed back strictly after it.
 #[tokio::test]
 async fn dial_finished_after_shutdown_is_closed_joined_and_not_pooled() -> TestResult {
@@ -749,53 +749,39 @@ async fn dial_finished_after_shutdown_is_closed_joined_and_not_pooled() -> TestR
     } = endpoints(&limits())?;
     let server_task = tokio::spawn(closed_by_client(server));
 
-    let (reply, checkout) = oneshot::channel();
-    client
-        .pool()
-        .send(PoolCommand::Checkout {
-            destination: destination.clone(),
-            spread: false,
+    let max_connections = limits().max_connections;
+    let (quic_tx, mut quic_rx) = mpsc::channel(1);
+    let request = mesh_transport::pool::Request {
+        key: destination.clone().into_key(client.policy),
+        any_link: false,
+        admission: PeerAdmission {
             pins: client.pin_provider.snapshot(),
             local_identity: None,
-            reply,
-        })
-        .await
-        .map_err(|_| "the pool task is gone")?;
-    let Checkout::Dial {
-        previous: None,
-        local_generation,
-        begin_with: 0,
-        peer_closes: false,
-        turn,
-        ..
-    } = timeout(BOUND, checkout).await???
-    else {
-        return Err("the first checkout did not get the dial turn".into());
+        },
+        deadline: Instant::now() + BOUND,
     };
-    let dialed = client
-        .dial(
-            destination.clone(),
-            local_generation,
-            Instant::now() + BOUND,
-            &[0],
-        )
-        .await?;
-    let max_connections = limits().max_connections;
-    assert_eq!(client.connections.available_permits(), max_connections - 1);
-    assert!(dialed.connection.quic().close_reason().is_none());
-
-    // Shutdown begins and completes with the dial still out: it has nothing
-    // to join and forgets nothing.
-    timeout(BOUND, client.shutdown()).await??;
-    assert!(dialed.connection.quic().close_reason().is_none());
-
-    let quic = dialed.connection.quic().clone();
-    let retained = Arc::downgrade(&dialed);
-    let result = timeout(BOUND, client.finish_dial(turn, dialed)).await?;
+    let checkout = client.pool().checkout(request, async |dial| {
+        assert!(dial.begin_with == 0 && !dial.peer_closes);
+        let dialed = client.dial_in_turn(dial).await?;
+        assert_eq!(client.connections.available_permits(), max_connections - 1);
+        assert!(dialed.connection.quic().close_reason().is_none());
+        // Shutdown begins and completes with the dial still out: it has
+        // nothing to join and forgets nothing.
+        client.shutdown().await?;
+        assert!(dialed.connection.quic().close_reason().is_none());
+        let seen = (dialed.connection.quic().clone(), Arc::downgrade(&dialed));
+        quic_tx
+            .send(seen)
+            .await
+            .expect("the test holds the receiver");
+        Ok::<_, PeerTransportError>(dialed)
+    });
+    let result = timeout(BOUND, checkout).await?;
     assert!(
         matches!(result, Err(PeerTransportError::Cancelled)),
         "a dial finished after shutdown was returned as usable"
     );
+    let (quic, retained) = quic_rx.recv().await.ok_or("nothing was dialed")?;
     assert!(quic.close_reason().is_some(), "the connection stayed open");
     assert!(
         retained.upgrade().is_none(),

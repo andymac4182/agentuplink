@@ -167,6 +167,7 @@ flowchart LR
     masque --> tls
     masque --> protocol
     transport --> rush["tunnel-rush"]
+    transport --> meshTransport["mesh-transport"]
     masque --> rush
     publisher["tunnel-authority"] --> tls
     cluster --> values["tunnel-authority-core"]
@@ -402,6 +403,7 @@ further.
 | --- | --- |
 | [`OwnerRouter`](../crates/tunnel-cluster-runtime/src/routing.rs) and [`PeerBindingProvider`](../crates/tunnel-cluster-runtime/src/peer_runtime.rs) | Resolve the authoritative owner and verify the destination before forwarding. Carry the full owner token in the first charged envelope. Keep membership and routing decisions out of the H3 driver. |
 | [`tunnel-transport`](../crates/tunnel-transport/src/lib.rs) listener vs. peer HTTP/3 | Gating or splitting the Axum public listener out of `tunnel-transport` would let `tunnel-cluster-runtime` drop transitive `axum` and WebSocket patch dependencies as well as its direct `axum` exclusion. |
+| [Peer pool adapter](../crates/tunnel-transport/src/peer/pool.rs) | The pool itself is [`mesh-transport`'s](shared-mesh.md#peer-connection-pool) and knows no relay types. Keep pins, local identity generations, carriers and error names on this side. |
 | [HTTP forwarding](../crates/tunnel-relay-engine/src/http/forward.rs) | Separate profile selection, peer credit and carrier handling behind the existing reader and writer interfaces. Keep a single accounting owner for each hop. |
 | [Catalog ticket digest](../crates/tunnel-catalog/src/cluster.rs) and [relay locator](../crates/tunnel-relay-engine/src/runtime.rs) | Give the catalog one digest function used by both callers. A digest locates a ticket. Only atomic consumption of the original ticket authorizes attachment. |
 | [`OwnerTask`](../crates/tunnel-cluster-runtime/src/owner_task.rs) and [consumer framing](../crates/tunnel-relay-engine/src/consumer_framing.rs) | `OwnerTask` now lives in `tunnel-cluster-runtime`; keep public echo framing in `tunnel-relay-engine` until another runtime needs it. |

@@ -21,10 +21,11 @@ pub use mesh_transport::flow::{
     DEFAULT_PEER_STREAMS_PER_CONNECTION,
 };
 use mesh_transport::pins::{PinUpdates, TooManyPins};
+use mesh_transport::pool::within_deadline;
 use thiserror::Error;
 use tokio::{
     sync::{OwnedSemaphorePermit, watch},
-    time::{Instant, sleep_until},
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -911,23 +912,7 @@ pub(super) async fn with_checkout_deadline<F, T>(
 where
     F: Future<Output = T>,
 {
-    // A timer may become ready alongside the sender, or only on the
-    // next timer tick. Check the absolute cutoff before every poll that
-    // could dispatch a request. A completed send must keep its result.
-    let mut future = std::pin::pin!(future);
-    let guarded = std::future::poll_fn(|cx| {
-        if Instant::now() >= deadline {
-            std::task::Poll::Ready(Err(PeerTransportError::Timeout))
-        } else {
-            future.as_mut().poll(cx).map(Ok)
-        }
-    });
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(PeerTransportError::Cancelled),
-        result = guarded => result,
-        _ = sleep_until(deadline) => Err(PeerTransportError::Timeout),
-    }
+    Ok(within_deadline(cancel, deadline, future).await?)
 }
 
 pub(super) fn configure_quic_connection(

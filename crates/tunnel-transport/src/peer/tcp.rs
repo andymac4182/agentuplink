@@ -1663,9 +1663,7 @@ mod tests {
                     largest: 16384,
                 },
                 joins,
-                stream_permits: Arc::new(Semaphore::new(1)),
-                uses: Arc::default(),
-                handles: Arc::default(),
+                usage: mesh_transport::pool::LinkUsage::new(1),
                 connection_bytes: Arc::default(),
                 limits: PeerTransportLimits {
                     max_streams_per_connection: 1,
@@ -1702,7 +1700,7 @@ mod tests {
                 .unwrap();
             assert!(driver.as_mut().poll(&mut cx).is_pending());
             let deadline = Instant::now() + Duration::from_secs(60);
-            let held = c.stream_permits.clone().try_acquire_owned().unwrap();
+            let held = c.usage.streams().clone().try_acquire_owned().unwrap();
             let mut follower = Box::pin(c.acquire_stream_permit_until(deadline));
             if !before {
                 let mut first = Box::pin(c.acquire_stream_permit_until(deadline));
@@ -1736,13 +1734,13 @@ mod tests {
             drop(follower);
             assert!(c.phase().remote_goaway());
             assert_eq!(c.phase.waiting_h2.load(Ordering::Relaxed), 0);
-            assert_eq!(c.stream_permits.available_permits(), 0);
+            assert_eq!(c.usage.streams().available_permits(), 0);
             assert!(!c.cancel.is_cancelled());
             assert_eq!(Arc::strong_count(&c.phase), 2);
             drop(driver);
             assert_eq!(Arc::strong_count(&c.phase), 1);
             drop(held);
-            assert_eq!(c.stream_permits.available_permits(), 1);
+            assert_eq!(c.usage.streams().available_permits(), 1);
             drop(c);
             assert_eq!(connection_permits.available_permits(), 1);
         }
@@ -1751,10 +1749,10 @@ mod tests {
     #[tokio::test]
     async fn dial_pool_checks_silence_on_the_requested_link_after_primary_lookup() {
         use super::super::{
-            Checkout, ClientConnection, DialSlot, PeerLink, PeerPool, PoolCommand, RequestSender,
-            choice,
+            ClientConnection, PeerAdmission, PeerLink, PeerPolicyId, RequestSender, choice,
         };
-        use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+        use mesh_transport::pool::{LinkUsage, Pool, Request};
+        use tokio::sync::{Semaphore, mpsc};
 
         let limits = PeerTransportLimits {
             max_connections: 2,
@@ -1763,89 +1761,94 @@ mod tests {
             spread: true,
             ..PeerTransportLimits::default()
         };
-        let mut pool = PeerPool::new(
-            limits.clone(),
+        let pool = Pool::start(
+            limits.pool(),
+            Arc::new(Semaphore::new(limits.max_connections)),
             CancellationToken::new(),
-            watch::Sender::new(Vec::new()),
-            Arc::new(Semaphore::new(2)),
             choice::Choices::new(&[choice::Dialer::Quic], &limits),
-        );
+        )
+        .unwrap();
+        let policy = PeerPolicyId::unique();
         let primary = PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test");
         let (identity, pins) = peer();
         let (stream, _other) = tokio::io::duplex(4096);
         let (sender, _driver) = h2::client::handshake(stream).await.unwrap();
         let (joins, _requests) = mpsc::channel(1);
-        for link in 0..2 {
-            let key = primary.clone().on_link(link);
-            let connection = Arc::new(ClientConnection {
-                incarnation: 1 + link as u64,
-                destination: key.clone(),
-                identity: identity.clone(),
-                pin_provider: pins.clone(),
-                connection: PeerLink::Tcp(TcpLink::new(Heard::new())),
-                sender: RequestSender::Http2 {
-                    sender: sender.clone(),
-                    largest: 16384,
-                },
-                joins: joins.clone(),
-                stream_permits: Arc::new(Semaphore::new(limits.max_streams_per_connection)),
-                uses: Arc::default(),
-                handles: Arc::default(),
-                connection_bytes: Arc::default(),
-                limits: limits.clone(),
-                cancel: CancellationToken::new(),
-                phase: Arc::default(),
-                last_look: LastLook::default(),
-                local_generation: 0,
-                carrier: 0,
-                runs_over: PeerCarrier::Http2,
-                _connection_permit: pool.permits.clone().try_acquire_owned().unwrap(),
-            });
-            pool.dials.insert(key.clone(), DialSlot::Idle);
-            pool.connections.insert(key, connection);
-        }
-        let pick = |pool: &mut PeerPool, link| {
-            let (reply, mut answer) = oneshot::channel();
-            pool.handle(PoolCommand::Checkout {
-                destination: primary.clone().on_link(link),
-                spread: true,
+        let request = |link, any_link| Request {
+            key: primary.clone().on_link(link).into_key(policy),
+            any_link,
+            admission: PeerAdmission {
                 pins: pins.snapshot(),
                 local_identity: None,
-                reply,
-            });
-            match answer.try_recv().unwrap() {
-                Ok(Checkout::Reuse { handle, .. }) => Some(handle.destination().link),
+            },
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        let mut pooled = Vec::new();
+        for link in 0..2 {
+            let dial = |dial: mesh_transport::pool::Dial<choice::Choices>| {
+                let connection = Arc::new(ClientConnection {
+                    incarnation: 1 + link as u64,
+                    destination: PeerDestination::from_key(dial.key),
+                    identity: identity.clone(),
+                    pin_provider: pins.clone(),
+                    connection: PeerLink::Tcp(TcpLink::new(Heard::new())),
+                    sender: RequestSender::Http2 {
+                        sender: sender.clone(),
+                        largest: 16384,
+                    },
+                    joins: joins.clone(),
+                    usage: LinkUsage::new(limits.max_streams_per_connection),
+                    connection_bytes: Arc::default(),
+                    limits: limits.clone(),
+                    cancel: CancellationToken::new(),
+                    phase: Arc::default(),
+                    last_look: LastLook::default(),
+                    local_generation: 0,
+                    carrier: 0,
+                    runs_over: PeerCarrier::Http2,
+                    _connection_permit: dial.permit,
+                });
+                async move { Ok::<_, PeerTransportError>(connection) }
+            };
+            let made = pool.checkout(request(link, false), dial).await.unwrap();
+            pooled.push(made.handle.link().clone());
+        }
+        let pick = async |link| {
+            let refuse = async |_| panic!("unexpected dial");
+            match pool.checkout(request(link, true), refuse).await {
+                Ok(checkout) => Some(checkout.handle.link().destination.link),
                 Err(PeerTransportError::Capacity) => None,
-                _ => panic!("unexpected dial or checkout error"),
+                Err(error) => panic!("unexpected checkout error: {error}"),
             }
         };
-        let first = pool.connections[&primary].clone();
-        let second = pool.connections[&primary.clone().on_link(1)].clone();
+        let (first, second) = (&pooled[0], &pooled[1]);
         // An answering secondary skips a silent primary. A silent
         // requested link still chooses the first link with room.
         first
             .last_look
             .publish(peer_silence::Heard::Silent, first.received());
-        assert_eq!(pick(&mut pool, 0), Some(0));
-        assert_eq!(pick(&mut pool, 1), Some(1));
-        assert_eq!(pick(&mut pool, 9), Some(1));
+        assert_eq!(pick(0).await, Some(0));
+        assert_eq!(pick(1).await, Some(1));
+        assert_eq!(pick(9).await, Some(1));
         second
             .last_look
             .publish(peer_silence::Heard::Silent, second.received());
-        assert_eq!(pick(&mut pool, 1), Some(0));
+        assert_eq!(pick(1).await, Some(0));
         first
             .last_look
             .publish(peer_silence::Heard::Answering, first.received());
         let held = first
-            .stream_permits
-            .try_acquire_many(pool.link_capacity() as u32)
+            .usage
+            .streams()
+            // One place in sixteen stays free, and at least one.
+            .try_acquire_many(limits.max_streams_per_connection as u32 - 1)
             .unwrap();
-        assert_eq!(pick(&mut pool, 0), None);
-        assert_eq!(pick(&mut pool, 1), Some(1));
+        assert_eq!(pick(0).await, None);
+        assert_eq!(pick(1).await, Some(1));
         drop(held);
-        assert_eq!(pick(&mut pool, 0), Some(0));
-        assert_eq!(first.handles.load(Ordering::Acquire), 0);
-        assert_eq!(second.handles.load(Ordering::Acquire), 0);
+        assert_eq!(pick(0).await, Some(0));
+        assert_eq!(first.usage.handles(), 0);
+        assert_eq!(second.usage.handles(), 0);
     }
 
     /// Each ended request holds a few KiB until the connection lets go of it,

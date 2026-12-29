@@ -20,7 +20,7 @@ behind it, through the last pending write (MPATH-03). The two 9P adapters use `n
 | [`mesh-cache-distributed`](../crates/mesh-cache-distributed/README.md) | Pluggable cache tiers, optional Redis and fill coordination, adaptive peer reads, verified streaming and bounded background work. |
 | [`mesh-coordination`](../crates/mesh-coordination/README.md) | Renewable fenced leases, shared fill results and expiring holder advertisements. Memory for one process and optional Redis for independent processes. |
 | `mesh-http` | Remove connection-specific headers, collect a bounded body, slice large owned records and reserve stream and connection bytes together. |
-| `mesh-transport` | Listener capacity, timeouts, overload decisions, request and socket counters, atomic pin snapshots, QUIC credit and HTTP/3 DATA transfers. |
+| `mesh-transport` | [Peer connection pool](#peer-connection-pool), listener capacity, timeouts, overload decisions, request and socket counters and atomic pin snapshots. QUIC credit and HTTP/3 DATA transfers are [optional](#transport-features). |
 | `mesh-test-support` | Development fixtures for RESP framing and a loopback UDP path with delay, loss, payload limits and reordering. The `quic` feature checks initial receive credit. The `listener` feature reads one non-pipelined loopback HTTP/1.1 response at a time. |
 | `ninep-wire` | Borrowed reads, little-endian fields, qid and counted string encoding. Each product keeps its own error, name and session policy. |
 | `mesh-redis` | RESP2 command size and encoding, decimal fields, short bulk headers and an optional Tokio partial write and flush step. Both callers supply storage. |
@@ -76,6 +76,57 @@ A cached route cannot authorize dispatch. In mount-rs discovery locates a
 volume's owner and the owner validates the request. Keep lease renewal,
 sentinel failover and ambiguous write handling in the respective products.
 A retry after an uncertain write can repeat a side effect.
+
+## Transport features
+
+`mesh-transport` compiles no QUIC stack unless a feature asks for one.
+
+| Feature | Adds | Dependencies |
+| --- | --- | --- |
+| none | `pool`, `pins`, `requests`, listener policy, and stream admission in `flow` | none of `quinn`, `quinn-proto`, `h3` or `h3-quinn` |
+| `quic` | `flow::PeerWindows` and the window functions | `quinn` |
+| `http3` (default) | `h3_body`, and `quic` | `h3`, `quinn` |
+| `pinned-origin` | The origin pin error, independent of the others | none |
+
+`http3` is on by default so that existing pins build as before. A consumer
+that only speaks HTTP/2 sets `default-features = false` and brings its own
+HTTP/2 library. This crate has no HTTP/2 adapter yet. `quic` and `http3`
+need the [patched `h3` and `quinn-proto`](reusable-crates.md#distribution)
+in the root manifest, as before. The
+[boundary check](../scripts/check-crate-boundaries.py) resolves and compiles
+the core and the HTTP/3 build from outside the workspace.
+
+## Peer connection pool
+
+[`mesh_transport::pool`](../crates/mesh-transport/src/pool.rs) owns checkout,
+reuse, the one dial at a time for each link, the drain of replaced links and
+idle eviction. One task holds the state and answers over a bounded queue. It
+never waits for the network. The relay's peer client is an
+[adapter](../crates/tunnel-transport/src/peer/pool.rs) over it, for HTTP/3 and
+for its TCP carriers.
+
+A consumer implements three traits and passes a dialer to `Pool::checkout`.
+
+* `PoolAdapter` names a peer by a destination and a **policy**. Put the name
+  that the peer has to prove into the destination. Put everything else that
+  two callers must agree on into the policy: the local TLS identity, the peer
+  namespace and the permitted carriers. Links are never shared between two
+  policies. A socket address alone is not an identity.
+* `PoolLink` is one established link. Keep the permit from `Dial` in it until
+  it is dropped, because that is what bounds live links. Await
+  `IdleEviction::claimed` in the task that runs the link and close the link
+  when it resolves.
+* `Admission` is what one caller trusts at the moment. A pooled link that it
+  refuses is replaced and not handed out.
+
+`PoolLimits` bounds link slots, links that are live or being dialed, the line
+behind each dial and the links that drain. A dial runs in the task of its
+caller. When that caller is dropped the next one in line dials. When the pool
+shuts down first, a dial that succeeds late is closed and joined and its
+caller gets `Cancelled`. The dialer must observe the deadline it is given and
+the pool's cancellation token.
+
+Membership, owner routing and authorization stay with the caller.
 
 ## Buffers and latency
 
@@ -149,6 +200,9 @@ Run the shared tests from this checkout.
 
 ```sh
 cargo test --locked -p mesh-http -p mesh-transport -p mesh-test-support --all-features
+cargo test --locked -p mesh-transport --no-default-features
+cargo test --locked -p tunnel-transport --test peer_pool_checkout
+cargo test --release --locked -p tunnel-transport --test peer_pool_checkout -- --ignored --nocapture
 cargo test --locked -p mesh-redis -p mesh-cache -p mesh-cache-distributed -p mesh-coordination --all-features
 cargo test --locked -p mesh-cache --no-default-features
 cargo test --locked --release --manifest-path crates/mesh-cache-distributed/measure/Cargo.toml

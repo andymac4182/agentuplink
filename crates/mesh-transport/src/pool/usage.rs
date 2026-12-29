@@ -1,0 +1,458 @@
+//! How much a pooled link is used, who holds it, and when it is unused for
+//! long enough to close.
+
+use std::{
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use tokio::{sync::Semaphore, time::Instant};
+
+/// The value of a link's use counter once its idle eviction has claimed it.
+/// No checkout or open is admitted after that.
+const EVICTED: u64 = u64::MAX;
+
+#[derive(Debug, Default)]
+struct Counters {
+    /// Checkouts and opens; [`EVICTED`] once claimed.
+    uses: AtomicU64,
+    /// Handles that callers currently hold.
+    handles: AtomicUsize,
+}
+
+/// The stream places and counters of one link.
+///
+/// Clones share them. The link itself, the pool and the link's idle eviction
+/// each need one.
+#[derive(Clone, Debug)]
+pub struct LinkUsage {
+    streams: Arc<Semaphore>,
+    max_streams: usize,
+    counters: Arc<Counters>,
+}
+
+impl LinkUsage {
+    /// An unused link with room for `max_streams` requests at a time.
+    #[must_use]
+    pub fn new(max_streams: usize) -> Self {
+        Self {
+            streams: Arc::new(Semaphore::new(max_streams)),
+            max_streams,
+            counters: Arc::default(),
+        }
+    }
+
+    /// The link's stream places. A request takes one for as long as it lasts.
+    /// Drains wait for all of them, so nothing may close this semaphore.
+    #[must_use]
+    pub fn streams(&self) -> &Arc<Semaphore> {
+        &self.streams
+    }
+
+    /// The number of requests the link has places for.
+    #[must_use]
+    pub fn max_streams(&self) -> usize {
+        self.max_streams
+    }
+
+    /// Handles to the link that callers currently hold.
+    #[must_use]
+    pub fn handles(&self) -> usize {
+        self.counters.handles.load(Ordering::Acquire)
+    }
+
+    /// Count one request open. `false` when idle eviction has already claimed
+    /// the link, which must then not be used.
+    #[must_use]
+    pub fn record_use(&self) -> bool {
+        let next = |uses| (uses != EVICTED).then(|| u64::min(uses + 1, EVICTED - 1));
+        self.counters
+            .uses
+            .try_update(Ordering::AcqRel, Ordering::Acquire, next)
+            .is_ok()
+    }
+
+    /// The requests that the link carries or is about to. One counts twice
+    /// between its checkout and its stream, so a link may seem full early and
+    /// never late.
+    pub(super) fn carried(&self) -> usize {
+        self.max_streams - self.streams.available_permits() + self.handles()
+    }
+}
+
+/// One caller's hold on a pooled link, shared by every clone of its
+/// [`Handle`](super::Handle). While any exists, idle eviction leaves the link
+/// alone.
+#[derive(Debug)]
+pub struct LinkLease {
+    counters: Arc<Counters>,
+    // A checkout normally has just one owner. Allocate the shared
+    // lifetime only when a caller makes a second handle.
+    shared: OnceLock<Arc<()>>,
+}
+
+impl LinkLease {
+    /// Take a lease on a pooled link that is about to be handed out. `None`
+    /// when idle eviction has already claimed the link: it is unusable and
+    /// must be replaced.
+    ///
+    /// The use is counted first. Once that has succeeded a pending claim can
+    /// no longer win its compare-and-swap, and the next claim needs a fresh
+    /// idle period, by which time the handle count is visible.
+    pub(super) fn checkout(usage: &LinkUsage) -> Option<Self> {
+        usage.record_use().then(|| Self::hold(usage))
+    }
+
+    /// Take a lease on a link this caller has just dialed, which no idle
+    /// period can have elapsed on.
+    pub(super) fn dialed(usage: &LinkUsage) -> Self {
+        let lease = Self::hold(usage);
+        let _ = usage.record_use();
+        lease
+    }
+
+    fn hold(usage: &LinkUsage) -> Self {
+        usage.counters.handles.fetch_add(1, Ordering::AcqRel);
+        Self {
+            counters: Arc::clone(&usage.counters),
+            shared: OnceLock::new(),
+        }
+    }
+}
+
+impl Clone for LinkLease {
+    fn clone(&self) -> Self {
+        let group = self.shared.get_or_init(|| Arc::new(()));
+        Self {
+            counters: Arc::clone(&self.counters),
+            shared: OnceLock::from(Arc::clone(group)),
+        }
+    }
+}
+
+impl Drop for LinkLease {
+    fn drop(&mut self) {
+        // Every shared owner consumes its token this way, so exactly
+        // one releases the checkout even when the drops race.
+        if self
+            .shared
+            .take()
+            .is_none_or(|group| Arc::into_inner(group).is_some())
+        {
+            self.counters.handles.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Finds out when a link has gone unused for the idle timeout: no request on
+/// it, no handle to it, and none of either in between.
+///
+/// A transport's keep-alive holds a healthy link open indefinitely, so its
+/// own idle timeout never closes an unused one. The link's owner waits for
+/// [`Self::claimed`] beside whatever else ends the link, and then closes it.
+#[derive(Clone, Debug)]
+pub struct IdleEviction {
+    usage: LinkUsage,
+    idle_timeout: Duration,
+}
+
+/// One observation of an unused link: its use counter and when it was first
+/// seen with that value and no stream.
+#[derive(Clone, Copy)]
+struct IdleMark {
+    uses: u64,
+    since: Instant,
+}
+
+impl IdleEviction {
+    /// Evict the link that `usage` belongs to after `idle_timeout` unused.
+    #[must_use]
+    pub fn new(usage: LinkUsage, idle_timeout: Duration) -> Self {
+        Self {
+            usage,
+            idle_timeout,
+        }
+    }
+
+    /// Resolve once the link is claimed. No checkout hands it out after that,
+    /// so close it without waiting for anything else.
+    ///
+    /// Keep one future for the life of the link. A new one starts a new idle
+    /// period.
+    pub async fn claimed(self) {
+        let mut mark = None;
+        let mut next = Instant::now();
+        loop {
+            tokio::time::sleep_until(next).await;
+            let now = Instant::now();
+            if self.claim_if_idle(&mut mark, now) {
+                return;
+            }
+            next = self.next_sample(mark, now);
+        }
+    }
+
+    /// How often the link is sampled. A use is therefore noticed within one
+    /// interval, and eviction happens between one and one and a quarter idle
+    /// timeouts after the last use, never earlier.
+    fn sample_interval(&self) -> Duration {
+        std::cmp::max(self.idle_timeout / 4, Duration::from_millis(1))
+    }
+
+    /// When to look at the link next: one sample interval on, or the instant
+    /// an unused link's idle timeout ends if that is sooner.
+    ///
+    /// It keeps sampling while a link is marked unused. Sleeping straight
+    /// through to the end of the idle timeout would notice a use made in
+    /// between only then, and restart the idle period from that late sample:
+    /// eviction up to two idle timeouts after the last use.
+    fn next_sample(&self, mark: Option<IdleMark>, now: Instant) -> Instant {
+        let periodic = now + self.sample_interval();
+        match mark {
+            Some(mark) => {
+                std::cmp::max(std::cmp::min(mark.since + self.idle_timeout, periodic), now)
+            }
+            None => periodic,
+        }
+    }
+
+    /// Sample the link. Returns `true` once it has been claimed.
+    ///
+    /// The claim is one compare-and-swap on the use counter against the value
+    /// first seen `idle_timeout` ago with no stream and no handle out. The
+    /// pool counts a checkout on that counter before it hands the link out
+    /// ([`LinkLease::checkout`]), so a checkout either lands first (the claim
+    /// fails and the link stays) or finds the link claimed, and the pool
+    /// dials a replacement. A handle that was handed out is counted until its
+    /// last clone is dropped, so a link is never claimed under its holder.
+    fn claim_if_idle(&self, mark: &mut Option<IdleMark>, now: Instant) -> bool {
+        // A caller holding a handle may open on it at any moment, however
+        // long ago it was checked out: the link is in use.
+        if self.usage.streams.available_permits() != self.usage.max_streams
+            || self.usage.handles() != 0
+        {
+            *mark = None;
+            return false;
+        }
+        let counter = &self.usage.counters.uses;
+        let uses = counter.load(Ordering::Acquire);
+        match *mark {
+            Some(seen) if seen.uses == uses => {
+                if now.saturating_duration_since(seen.since) < self.idle_timeout {
+                    return false;
+                }
+                if counter
+                    .compare_exchange(uses, EVICTED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return true;
+                }
+                *mark = None;
+                false
+            }
+            _ => {
+                *mark = Some(IdleMark { uses, since: now });
+                false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The counters of one pooled link and its idle eviction, with no
+    /// stream out, for the E1-23 claim/checkout races.
+    fn fixture(idle_timeout: Duration) -> IdleEviction {
+        IdleEviction::new(LinkUsage::new(4), idle_timeout)
+    }
+
+    /// A use made early in an idle period is noticed at the next sample,
+    /// not at the end of the period: the connection is evicted between one
+    /// and one and a quarter idle timeouts after its last use, wherever in
+    /// the sampling schedule that use fell.
+    #[tokio::test]
+    async fn idle_eviction_follows_the_last_use_by_at_most_a_quarter_more() {
+        let idle = Duration::from_secs(60);
+        for tenths in 0..=30_u32 {
+            let eviction = fixture(idle);
+            let start = Instant::now();
+            let last_use = start + idle * tenths / 10 + Duration::from_millis(1);
+            let mut used = false;
+            let mut mark = None;
+            let mut now = start;
+            let claimed_at = loop {
+                if !used && now >= last_use {
+                    assert!(eviction.usage.record_use());
+                    used = true;
+                }
+                if eviction.claim_if_idle(&mut mark, now) {
+                    break now;
+                }
+                let next = eviction.next_sample(mark, now);
+                assert!(next > now, "the sampling schedule stalled");
+                // A use between two samples happens before the later one.
+                now = next;
+                assert!(now < start + idle * 10, "never evicted");
+            };
+            if used {
+                let after = claimed_at.duration_since(last_use);
+                assert!(
+                    after >= idle - Duration::from_millis(1) && after <= idle * 5 / 4,
+                    "use at {tenths}/10 idle: evicted {after:?} after the last use"
+                );
+            }
+        }
+    }
+
+    /// The future a link's owner waits on keeps that schedule.
+    #[tokio::test(start_paused = true)]
+    async fn claimed_resolves_one_idle_timeout_after_the_last_handle() {
+        let idle = Duration::from_secs(60);
+        let eviction = fixture(idle);
+        let usage = eviction.usage.clone();
+        let lease = LinkLease::checkout(&usage).unwrap();
+        let mut claimed = std::pin::pin!(eviction.claimed());
+        assert!(
+            tokio::time::timeout(idle * 5, claimed.as_mut())
+                .await
+                .is_err(),
+            "a held link was claimed"
+        );
+        drop(lease);
+        let released = Instant::now();
+        claimed.await;
+        let after = released.elapsed();
+        assert!(after >= idle && after <= idle * 5 / 4, "{after:?}");
+        assert!(!usage.record_use());
+        assert!(LinkLease::checkout(&usage).is_none());
+    }
+
+    /// A checkout served after idle eviction has claimed the connection --
+    /// between the claim and the close that follows it -- is told the
+    /// connection is unusable, so the pool dials a replacement instead of
+    /// handing out a connection that is about to close.
+    #[tokio::test]
+    async fn checkout_after_an_idle_claim_finds_the_connection_unusable() {
+        let idle = Duration::from_secs(60);
+        let eviction = fixture(idle);
+        let start = Instant::now();
+        let mut mark = None;
+        assert!(!eviction.claim_if_idle(&mut mark, start));
+        assert!(!eviction.claim_if_idle(&mut mark, start + idle / 2));
+        assert!(eviction.claim_if_idle(&mut mark, start + idle));
+        assert!(
+            LinkLease::checkout(&eviction.usage).is_none(),
+            "a claimed connection was handed out"
+        );
+        assert_eq!(eviction.usage.handles(), 0);
+    }
+
+    #[test]
+    fn a_single_handle_only_shares_its_lease_on_clone() {
+        let usage = LinkUsage::new(1);
+        let first = LinkLease::hold(&usage);
+        let second = LinkLease::hold(&usage);
+        assert!(first.shared.get().is_none());
+        assert_eq!(usage.handles(), 2);
+        let alias = first.clone();
+        let another = alias.clone();
+        assert_eq!(usage.handles(), 2);
+        drop((alias, first));
+        assert_eq!(usage.handles(), 2);
+        drop(second);
+        assert_eq!(usage.handles(), 1);
+        drop(another);
+        assert_eq!(usage.handles(), 0);
+    }
+
+    #[test]
+    fn simultaneous_first_clones_and_final_drops_release_one_checkout() {
+        let usage = LinkUsage::new(1);
+        let lease = LinkLease::hold(&usage);
+        let together = std::sync::Barrier::new(4);
+        let readers = &lease;
+        let copies = std::thread::scope(|threads| {
+            let mut clones = Vec::new();
+            for _ in 0..4 {
+                clones.push(threads.spawn(|| {
+                    together.wait();
+                    readers.clone()
+                }));
+            }
+            clones
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        drop(lease);
+        assert_eq!(usage.handles(), 1);
+        std::thread::scope(|threads| {
+            for copy in copies {
+                let together = &together;
+                threads.spawn(move || {
+                    together.wait();
+                    drop(copy);
+                });
+            }
+        });
+        assert_eq!(usage.handles(), 0);
+    }
+
+    /// A checkout served just before the idle period ends counts as a use:
+    /// the pending claim loses, and the connection is not claimed again
+    /// before a whole new idle period has passed since it was seen unused.
+    #[tokio::test]
+    async fn checkout_before_an_idle_claim_restarts_the_idle_period() {
+        let idle = Duration::from_secs(60);
+        let eviction = fixture(idle);
+        let start = Instant::now();
+        let mut mark = None;
+        assert!(!eviction.claim_if_idle(&mut mark, start));
+        let lease =
+            LinkLease::checkout(&eviction.usage).expect("an unclaimed connection is handed out");
+        // The handle is dropped at once, without an open: the checkout
+        // alone must have restarted the idle period.
+        drop(lease);
+        assert!(
+            !eviction.claim_if_idle(&mut mark, start + idle),
+            "a connection checked out during the idle period was claimed"
+        );
+        assert!(!eviction.claim_if_idle(&mut mark, start + idle + idle / 2));
+        assert!(eviction.claim_if_idle(&mut mark, start + idle * 2));
+    }
+
+    /// A handle held for many idle periods without an open keeps its
+    /// connection: it is never claimed under its holder, and an open on it
+    /// is still admitted.  Once the last clone is dropped the idle period
+    /// starts over.
+    #[tokio::test]
+    async fn held_handle_is_never_claimed_however_long_it_is_held() {
+        let idle = Duration::from_secs(60);
+        let eviction = fixture(idle);
+        let start = Instant::now();
+        let mut mark = None;
+        assert!(!eviction.claim_if_idle(&mut mark, start));
+        let lease =
+            LinkLease::checkout(&eviction.usage).expect("an unclaimed connection is handed out");
+        let clone = lease.clone();
+        for periods in 1..=5 {
+            assert!(
+                !eviction.claim_if_idle(&mut mark, start + idle * periods),
+                "a held connection was claimed after {periods} idle periods"
+            );
+        }
+        drop(lease);
+        assert!(!eviction.claim_if_idle(&mut mark, start + idle * 6));
+        assert!(eviction.usage.record_use(), "open on a held handle");
+        drop(clone);
+        assert_eq!(eviction.usage.handles(), 0);
+        assert!(!eviction.claim_if_idle(&mut mark, start + idle * 7));
+        assert!(!eviction.claim_if_idle(&mut mark, start + idle * 7 + idle / 2));
+        assert!(eviction.claim_if_idle(&mut mark, start + idle * 8));
+    }
+}

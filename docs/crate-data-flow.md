@@ -260,7 +260,9 @@ depends on it.
 `tunnel-cluster-runtime` owns membership reconciliation, peer readiness, owner
 routing, relay liveness beacons and recovery workflows. `tunnel-cluster` owns
 peer envelopes, record kinds and budgets. `tunnel-transport` owns listener TLS
-plumbing plus QUIC and HTTP/3 I/O. `tunnel-exit-core` owns the M2 device
+plumbing plus QUIC and HTTP/3 I/O. Its peer connections are pooled by
+[`mesh-transport`](shared-mesh.md#peer-connection-pool), which knows no relay
+types. `tunnel-exit-core` owns the M2 device
 session runtime, carrier dialing/rotation and bounded exporter traits without
 linking built-in exporters, while `tunnel-exit-node` layers the CLI,
 credentials, supervisor and built-in MCP, ACP, 9P, CUA and sealed exports on

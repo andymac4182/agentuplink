@@ -58,16 +58,13 @@ use config::{
 use config::{DEFAULT_PEER_DRAIN_TIMEOUT, DEFAULT_PEER_IDLE_TIMEOUT};
 use connection::{
     CONNECTION_JOIN_QUEUE, ClientConnection, ClientConnectionEvent, ClientConnectionEvents,
-    ConnectionHandleLease, ConnectionIdleEviction, DrainOutcome, FORCED_JOIN_GRACE, PeerLink,
-    RequestSender, drain_peer_tasks, drain_peer_tasks_with_grace,
-    drain_peer_tasks_without_recording_task_errors, join_handle_until, join_handle_until_bounded,
-    observe_h2_goaway, publish_client_connection_event, remote_goaway_observed, spawn_pin_watcher,
-    supervise_client_connection,
+    DrainOutcome, FORCED_JOIN_GRACE, PeerLink, RequestSender, drain_peer_tasks,
+    drain_peer_tasks_with_grace, drain_peer_tasks_without_recording_task_errors, join_handle_until,
+    join_handle_until_bounded, observe_h2_goaway, publish_client_connection_event,
+    remote_goaway_observed, spawn_pin_watcher, supervise_client_connection,
 };
 #[cfg(test)]
-use connection::{
-    ClientConnectionPhase, JoinRequest, LocalCloseCause, after_stream_wait, record_connection_use,
-};
+use connection::{ClientConnectionPhase, JoinRequest, LocalCloseCause, after_stream_wait};
 use drain::{
     ConnectionDrain, DiagnosticsSlot, DrainEvent, PeerConnectionDrain,
     PeerServerConnectionDiagnostics, PeerShutdownMode, PlannedDrainSignal, PlannedDrainStep,
@@ -76,12 +73,7 @@ use drain::{
 use drain::{
     DrainReport, IllegalDrainEvent, IllegalPlannedDrainEvent, PlannedDrainEvent, PlannedDrainPhase,
 };
-use pool::{
-    Checkout, DialTurn, PERMITS_TO_TRY, POOL_COMMAND_QUEUE, PeerPool, PeerPoolShared, PoolCommand,
-    run_peer_pool,
-};
-#[cfg(test)]
-use pool::{CheckoutWaiter, DialSlot, steps};
+use pool::{PeerAdmission, PeerKey, PeerPolicyId, PeerPool, PeerRoute};
 #[cfg(test)]
 use server::handle_incoming_stream;
 use server::{Places, request_outcome};
@@ -105,13 +97,13 @@ use mesh_http::BodyBudget;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
 #[cfg(test)]
 use tokio::{
-    sync::{Semaphore, mpsc, oneshot, watch},
+    sync::{Semaphore, mpsc, oneshot},
     task::JoinSet,
     time::{Instant, timeout},
 };

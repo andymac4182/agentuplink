@@ -82,7 +82,8 @@ These short references keep the rows readable:
 - F: crates/tunnel-cluster/src/peer_frame.rs focused tests for exact
   limits, prefix/body splits, malformed input, reassembly charges, queue
   bounds, and the three-record/127-record ceilings.
-- P: crates/tunnel-transport/src/peer.rs tests plus
+- P: crates/tunnel-transport/src/peer.rs tests, the dial turn tests that moved from
+  there to crates/mesh-transport/src/pool/actor_tests.rs, plus
   crates/tunnel-test-harness/src/cluster_transport.rs for bounded authenticated HTTP/3,
   role/pin rejection, oversized bodies, deadlines, and joined shutdown.
 - C: crates/tunnel-relay/src/membership_runtime.rs and relay config tests

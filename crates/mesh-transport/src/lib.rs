@@ -10,8 +10,10 @@ use thiserror::Error;
 
 mod diagnostics;
 pub mod flow;
+#[cfg(feature = "http3")]
 pub mod h3_body;
 pub mod pins;
+pub mod pool;
 pub mod requests;
 pub use diagnostics::{AcceptedSocketDiagnostics, RecordSocketDiagnostics};
 

@@ -1,4 +1,4 @@
-//! Aggregate QUIC credit and peer stream admission.
+//! Peer stream admission, and aggregate QUIC credit with the `quic` feature.
 
 use mesh_http::{BodyBudget, BodyDirection};
 use std::sync::{Arc, atomic::AtomicUsize};
@@ -14,6 +14,7 @@ pub const DEFAULT_PEER_CONNECTION_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// connection.
 pub const DEFAULT_PEER_STREAMS_PER_CONNECTION: usize = 128;
 
+#[cfg(feature = "quic")]
 /// The initial and live connection credit must agree. MAX_DATA already
 /// advertised in a handshake cannot be retracted. Keep room for the three
 /// unidirectional HTTP/3 streams even with a tiny application quota (RFC
@@ -22,6 +23,7 @@ pub fn connection_window(body_bytes: usize) -> Result<quinn::VarInt, quinn::VarI
     quinn::VarInt::from_u64((body_bytes as u64).saturating_add(3 * 1024))
 }
 
+#[cfg(feature = "quic")]
 /// Bound the credit one idle stream can consume. Quinn applies this to both
 /// stream types. HTTP/3 needs at least 1 KiB for each control or QPACK stream,
 /// including when the application has a smaller body limit.
@@ -29,6 +31,7 @@ pub fn stream_window(body_bytes: usize) -> Result<quinn::VarInt, quinn::VarIntBo
     quinn::VarInt::from_u64(body_bytes.max(1024) as u64)
 }
 
+#[cfg(feature = "quic")]
 /// Advertise room for framing on a default 256 KiB burst. Larger header
 /// sections still flow under ordinary QUIC credit updates. Leave custom
 /// per-stream limits, low connection budgets and denser profiles unchanged.
@@ -46,6 +49,7 @@ pub fn peer_stream_window(
     .map(|(window, _)| window)
 }
 
+#[cfg(feature = "quic")]
 /// QUIC credit derived from the peer's validated application limits.
 /// Use the same profile before and after the handshake, since reducing
 /// a live window cannot retract credit the peer has already seen.
@@ -59,6 +63,7 @@ pub struct PeerWindows {
     pub streams: usize,
 }
 
+#[cfg(feature = "quic")]
 impl PeerWindows {
     // HTTP/3 control and QPACK streams, with room for extensions.
     const UNI_STREAMS: quinn::VarInt = quinn::VarInt::from_u32(16);
@@ -484,7 +489,7 @@ mod lease_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "quic"))]
 mod tests {
     use super::*;
 
