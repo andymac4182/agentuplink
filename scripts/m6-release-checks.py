@@ -87,6 +87,12 @@ from typing import Any
 
 REPO = Path(__file__).resolve().parent.parent
 
+# Every git call here picks its repository with `cwd`. These variables override
+# `cwd`, so a caller that has them set would have the self-test's `git init` and
+# `git config` rewrite the caller's repository instead of a temporary one.
+for _name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"):
+    os.environ.pop(_name, None)
+
 # The two answers `repository-visibility` may declare. `internal` is folded
 # into `private` when GitHub reports it; it is not a declarable value here,
 # because this repository is not in an organisation that can produce one.
@@ -388,7 +394,8 @@ SECRET_ALLOWLIST: tuple[Allow, ...] = (
     Allow(
         pattern_name="url-inline-password",
         digest="60700a72ecc5b88df00037a1a681aebf8ce9a1a597d14d061dd18af099a111d3",
-        path_regex=r"^crates/tunnel-relay/src/recovery\.rs$",
+        # The test moved between these two crates; history holds it at both.
+        path_regex=r"^crates/(tunnel-relay|tunnel-cluster-runtime)/src/recovery\.rs$",
         reason=(
             "Synthetic credential inside the unit test "
             "`workflow_debug_redacts_authority_credentials_and_control_paths`, which "
@@ -2585,7 +2592,7 @@ def control_digest_allowlist_cannot_hide_another_secret() -> tuple[bool, str]:
     pattern = SECRET_PATTERNS[allow.pattern_name]
 
     # The exact allowlisted bytes, recovered from the file the entry names.
-    target = REPO / "crates" / "tunnel-relay" / "src" / "recovery.rs"
+    target = REPO / "crates" / "tunnel-cluster-runtime" / "src" / "recovery.rs"
     if not target.is_file():
         return False, f"{target} is missing, so this control cannot run"
     allowed_bytes = None
@@ -2599,7 +2606,7 @@ def control_digest_allowlist_cannot_hide_another_secret() -> tuple[bool, str]:
             "entry is dead and this control cannot distinguish anything"
         )
 
-    path = "crates/tunnel-relay/src/recovery.rs"
+    path = "crates/tunnel-cluster-runtime/src/recovery.rs"
     suppressed = scan_bytes(allowed_bytes, "control", path, "control")
     intruder = SECRET_CONTROL_FIXTURES[allow.pattern_name][0]
     if hashlib.sha256(intruder).hexdigest() == allow.digest:
