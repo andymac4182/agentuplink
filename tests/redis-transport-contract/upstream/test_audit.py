@@ -388,7 +388,7 @@ class CaseIsolation(unittest.TestCase):
     def test_current_live_plan_selects_transport_connection_modes(self):
         with patch.object(audit, "suite") as suite:
             trial.live_transport()
-        contract, supervised = suite.call_args_list
+        contract, supervised, cluster = suite.call_args_list
         self.assertIn("transport", contract.args[0])
         self.assertEqual(contract.kwargs["mode"], "live")
         self.assertEqual(set(supervised.args[1]), {"real", "upstream_tls"})
@@ -398,6 +398,9 @@ class CaseIsolation(unittest.TestCase):
         self.assertIn("terminal_resp2_commands_acknowledge_and_retire_verified_sockets", cases["real"])
         self.assertIn("exclusive_resp2_reply_modes_preserve_reply_alignment", cases["real"])
         self.assertEqual(sum(map(len, cases.values())), 12)
+        self.assertEqual(cluster.kwargs["selected"], {
+            "cluster_modes": {"asking_readonly_and_readwrite_work_on_an_owned_cluster_node"},
+        })
 
     def test_offline_repeats_check_the_new_artifact_before_dispatch(self):
         # The repeat build is selected again after the contract probes.

@@ -146,6 +146,12 @@ def live_transport():
         "terminal_resp2_commands_acknowledge_and_retire_verified_sockets",
         "exclusive_resp2_reply_modes_preserve_reply_alignment",
     })
+    audit.suite(["-p", "redis-transport", "--test", "cluster_modes"],
+                {"cluster_modes"}, mode="live", selected={
+                    "cluster_modes": {
+                        "asking_readonly_and_readwrite_work_on_an_owned_cluster_node"
+                    },
+                })
 
 
 def live():
