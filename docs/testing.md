@@ -676,6 +676,11 @@ same source passed 268 selected executions and 78 probe rows. All 35
 Python controls passed, including containment after abrupt runner loss,
 and the target had no leftover fixture directories.
 
+The recheck at `b4c77bed` passed all 22 selected live cases with the same
+Rust and Redis versions. The additional case observes a synthetic SET
+and GET through the dedicated RESP2 MONITOR socket. The scoped terminal
+command case separately passed RESET and QUIT on verified sockets.
+
 The short clearance applies to the maintained POSIX selection with
 the documented version and environment. The full upstream corpus and
 repeat-live stages have separate prerequisites.
