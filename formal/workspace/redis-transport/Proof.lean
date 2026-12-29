@@ -540,11 +540,11 @@ theorem invalidation_batches_reject_empty_frames (maximum : Nat) :
 
 theorem optin_is_the_only_mode_that_admits_caching_yes (mode : Mode) :
     cacheMarkAllowed mode .yes = true ↔ mode = .optin := by
-  cases mode <;> rfl
+  cases mode <;> simp [cacheMarkAllowed]
 
 theorem optout_is_the_only_mode_that_admits_caching_no (mode : Mode) :
     cacheMarkAllowed mode .no = true ↔ mode = .optout := by
-  cases mode <;> rfl
+  cases mode <;> simp [cacheMarkAllowed]
 
 theorem tracking_lifecycle_keeps_the_first_terminal_reason
     (lifecycle : Lifecycle) (event : LifecycleEvent) :
@@ -556,8 +556,9 @@ theorem tracking_lifecycle_keeps_the_first_terminal_reason
   cases lifecycle <;> cases event <;> rfl
 
 theorem each_binary_broadcast_prefix_has_at_least_eighteen_wire_bytes
-    (prefixCount prefixBytes : Nat) (prefixBytesLargeEnough : prefixCount ≤ prefixBytes) :
-    18 * prefixCount ≤ 18 * prefixCount + prefixBytes := by
+    (prefixCount payloadBytes lengthDigits : Nat)
+    (hasLengthField : prefixCount ≤ lengthDigits) :
+    18 * prefixCount ≤ 12 * prefixCount + 5 * prefixCount + lengthDigits + payloadBytes := by
   omega
 
 end RedisTracking
