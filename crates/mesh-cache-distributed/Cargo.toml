@@ -29,6 +29,10 @@ sha2 = "0.11"
 tokio = { version = "1.55", features = ["io-util", "net", "rt-multi-thread", "test-util"] }
 
 [[test]]
+name = "references"
+required-features = ["coordination"]
+
+[[test]]
 name = "redis_commands"
 required-features = ["redis"]
 

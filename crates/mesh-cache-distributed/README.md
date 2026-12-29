@@ -227,9 +227,10 @@ before a caller can read the returned VerifiedObject.
 References are keyed by the caller namespace, object key and version. The
 coordination payload has a distinct type tag, and the tag plus encoded
 reference must fit the existing 64 KiB limit. The caller store owns immutable
-commit and stage cleanup semantics. A backing-store commit deadline is typed
-unknown; the store's caller must reconcile that exact version according to its
-commit contract before retrying the write. A lost coordination publication
+commit and stage cleanup. If the backing-store commit reaches its deadline or
+the lease can no longer be renewed, the adapter drops the commit future and
+returns an unknown outcome. The caller reconciles that exact version using
+the store's contract before retrying the write. A lost coordination publication
 reply is also typed unknown, and retrying the same object version first checks
 for the committed shared reference before opening the source again. Expired
 and stale leases cannot publish a shared reference.

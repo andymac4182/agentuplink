@@ -1,5 +1,3 @@
-#![cfg(feature = "coordination")]
-
 use bytes::Bytes;
 use mesh_cache::admission::TierBudget;
 use mesh_cache_distributed::{
@@ -16,9 +14,7 @@ use mesh_coordination::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    fmt,
-    future::Future,
-    io,
+    fmt, io,
     pin::Pin,
     sync::{
         Arc,
@@ -237,56 +233,53 @@ impl ReferenceStore for TestStore {
         Ok(reference == &format!("{key:x?}/{version:x?}"))
     }
 
-    fn create_stage(
+    async fn create_stage(
         &self,
         _key: &[u8],
         _version: &[u8],
         _expected_len: u64,
         _deadline: Instant,
-    ) -> impl Future<Output = Result<Self::Stage, Self::Error>> + Send {
-        async move { Ok(TestStage::new(Arc::clone(&self.active_stages))) }
+    ) -> Result<Self::Stage, Self::Error> {
+        Ok(TestStage::new(Arc::clone(&self.active_stages)))
     }
 
-    fn open_reference(
+    async fn open_reference(
         &self,
         _reference: &Self::Reference,
         _deadline: Instant,
-    ) -> impl Future<Output = Result<Self::Reader, Self::Error>> + Send {
-        async move {
-            self.opens.fetch_add(1, Ordering::AcqRel);
-            let delay = self.open_delay_ms.load(Ordering::Acquire);
-            if delay > 0 {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-            }
-            let mut bytes = self.expected.to_vec();
-            if self.corrupt_reads && !bytes.is_empty() {
-                bytes[bytes.len() / 2] ^= 0xff;
-            }
-            Ok(TestReader::new(Bytes::from(bytes)))
+    ) -> Result<Self::Reader, Self::Error> {
+        self.opens.fetch_add(1, Ordering::AcqRel);
+        let delay = self.open_delay_ms.load(Ordering::Acquire);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
         }
+        let mut bytes = self.expected.to_vec();
+        if self.corrupt_reads && !bytes.is_empty() {
+            let midpoint = bytes.len() / 2;
+            bytes[midpoint] ^= 0xff;
+        }
+        Ok(TestReader::new(Bytes::from(bytes)))
     }
 
-    fn commit_verified(
+    async fn commit_verified(
         &self,
         _reference: &Self::Reference,
         stage: &mut Verified<AdmittedStage<Self::Stage>>,
         _expires_at: Instant,
         _deadline: Instant,
-    ) -> impl Future<Output = Result<(), ReferenceMutationError<Self::Error>>> + Send {
-        async move {
-            let delay = self.commit_delay_ms.load(Ordering::Acquire);
-            if delay > 0 {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-            }
-            if stage.as_inner().as_inner().data.as_slice() != &self.expected[..] {
-                return Err(ReferenceMutationError::new(
-                    mesh_cache_distributed::engine::FailureCertainty::NotApplied,
-                    TestError("stage differs from trusted test object"),
-                ));
-            }
-            self.commits.fetch_add(1, Ordering::AcqRel);
-            Ok(())
+    ) -> Result<(), ReferenceMutationError<Self::Error>> {
+        let delay = self.commit_delay_ms.load(Ordering::Acquire);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
         }
+        if stage.as_inner().as_inner().data.as_slice() != &self.expected[..] {
+            return Err(ReferenceMutationError::new(
+                mesh_cache_distributed::engine::FailureCertainty::NotApplied,
+                TestError("stage differs from trusted test object"),
+            ));
+        }
+        self.commits.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 }
 
@@ -324,10 +317,35 @@ async fn bytes_from(stage: VerifiedObject<TestStage>) -> Vec<u8> {
 
 #[tokio::test]
 async fn a_large_winner_publishes_a_small_reference_and_follower_reverifies_it() {
-    let expected = data();
     let backend = Arc::new(InMemoryBackend::new(64).unwrap());
-    let budget = Arc::new(TierBudget::new(2 * OBJECT_LEN, 8));
-    let first = coordinator(backend.clone(), budget.clone());
+    check_large_reference(Arc::clone(&backend), backend).await;
+}
+
+#[cfg(feature = "redis")]
+#[tokio::test]
+#[ignore = "requires a local redis-server binary"]
+async fn independent_redis_connections_publish_and_verify_a_large_reference() {
+    use mesh_coordination::redis::RedisBackend;
+    use mesh_test_support::redis_process::RedisProcess;
+    use redis_transport::{SharedConfig, share_verified};
+    use tokio::net::TcpStream;
+
+    let redis = RedisProcess::start_ephemeral().expect("start disposable loopback Redis");
+    let connect = || async {
+        let stream = TcpStream::connect(redis.address()).await.unwrap();
+        Arc::new(RedisBackend::new(share_verified(
+            stream,
+            SharedConfig::default(),
+        )))
+    };
+    check_large_reference(connect().await, connect().await).await;
+}
+
+async fn check_large_reference<B: LeaseBackend>(first: Arc<B>, second: Arc<B>) {
+    let expected = data();
+    let first_budget = Arc::new(TierBudget::new(2 * OBJECT_LEN, 8));
+    let second_budget = Arc::new(TierBudget::new(2 * OBJECT_LEN, 8));
+    let first = coordinator(first, Arc::clone(&first_budget));
     let store = TestStore::new(expected.clone());
     let mut origin_reads = 0;
     let winner = first
@@ -351,8 +369,9 @@ async fn a_large_winner_publishes_a_small_reference_and_follower_reverifies_it()
     assert_eq!(origin_reads, 1);
     assert_eq!(store.commits.load(Ordering::Acquire), 1);
     assert_eq!(bytes_from(winner).await, expected);
+    assert_eq!(first_budget.available_bytes(), 2 * OBJECT_LEN);
 
-    let follower = coordinator(backend, budget.clone());
+    let follower = coordinator(second, Arc::clone(&second_budget));
     let observed = follower
         .get_or_fill(
             &store,
@@ -369,7 +388,7 @@ async fn a_large_winner_publishes_a_small_reference_and_follower_reverifies_it()
         .unwrap();
     assert_eq!(bytes_from(observed).await, expected);
     assert_eq!(store.opens.load(Ordering::Acquire), 1);
-    assert_eq!(budget.available_bytes(), 2 * OBJECT_LEN);
+    assert_eq!(second_budget.available_bytes(), 2 * OBJECT_LEN);
 
     let version_two = b"sha256-v2";
     let second_version = follower
@@ -392,6 +411,8 @@ async fn a_large_winner_publishes_a_small_reference_and_follower_reverifies_it()
     assert_eq!(bytes_from(second_version).await, expected);
     assert_eq!(origin_reads, 2);
     assert_eq!(store.commits.load(Ordering::Acquire), 2);
+    assert_eq!(store.active_stages.load(Ordering::Acquire), 0);
+    assert_eq!(second_budget.available_bytes(), 2 * OBJECT_LEN);
 }
 
 #[tokio::test]
@@ -503,6 +524,7 @@ async fn corrupt_follower_reference_is_never_returned_or_repaired_as_valid() {
 
 struct LoseRenew {
     inner: InMemoryBackend,
+    renewals_remaining: AtomicUsize,
 }
 
 impl LeaseBackend for LoseRenew {
@@ -515,12 +537,18 @@ impl LeaseBackend for LoseRenew {
         self.inner.acquire(key, token, ttl)
     }
 
-    fn renew<'a>(
-        &'a self,
-        _lease: &'a Lease,
-        _ttl: Duration,
-    ) -> BackendFuture<'a, MutationOutcome> {
-        Box::pin(async { Ok(MutationOutcome::NotOwner) })
+    fn renew<'a>(&'a self, lease: &'a Lease, ttl: Duration) -> BackendFuture<'a, MutationOutcome> {
+        if self
+            .renewals_remaining
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                count.checked_sub(1)
+            })
+            .is_ok()
+        {
+            self.inner.renew(lease, ttl)
+        } else {
+            Box::pin(async { Ok(MutationOutcome::NotOwner) })
+        }
     }
 
     fn publish<'a>(
@@ -566,6 +594,7 @@ async fn a_fenced_out_leader_drops_its_verified_stage_without_committing() {
     let store = TestStore::new(expected.clone());
     let backend = Arc::new(LoseRenew {
         inner: InMemoryBackend::new(64).unwrap(),
+        renewals_remaining: AtomicUsize::new(0),
     });
     let budget = Arc::new(TierBudget::new(OBJECT_LEN, 2));
     let coordinator = coordinator(backend, budget.clone());
@@ -617,6 +646,38 @@ async fn the_winner_renews_its_exact_lease_during_a_slow_backing_commit() {
 
     assert_eq!(store.commits.load(Ordering::Acquire), 1);
     assert_eq!(bytes_from(winner).await, expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn losing_the_lease_during_backing_commit_stops_the_commit_future() {
+    use mesh_cache_distributed::reference::ReferenceError;
+
+    let expected = data();
+    let store = TestStore::new(expected.clone());
+    store.commit_delay_ms.store(600, Ordering::Release);
+    let backend = Arc::new(LoseRenew {
+        inner: InMemoryBackend::new(64).unwrap(),
+        renewals_remaining: AtomicUsize::new(1),
+    });
+    let budget = Arc::new(TierBudget::new(OBJECT_LEN, 2));
+    let coordinator = coordinator(backend, Arc::clone(&budget));
+
+    let result = coordinator
+        .get_or_fill(
+            &store,
+            KEY,
+            VERSION,
+            expected.len() as u64,
+            Duration::from_secs(4),
+            deadline(),
+            || TestVerifier::new(&expected),
+            || async { Ok(Some(TestReader::new(expected.clone()))) },
+        )
+        .await;
+    assert!(matches!(result, Err(ReferenceError::CommitUnknown)));
+    assert_eq!(store.commits.load(Ordering::Acquire), 0);
+    assert_eq!(store.active_stages.load(Ordering::Acquire), 0);
+    assert_eq!(budget.available_bytes(), OBJECT_LEN);
 }
 
 struct LoseComplete {
@@ -850,7 +911,7 @@ async fn cancelling_mid_transfer_drops_the_stage_and_releases_full_admission() {
     assert_eq!(store.active_stages.load(Ordering::Acquire), 1);
     assert_eq!(budget.available_bytes(), 0);
     task.abort();
-    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(matches!(task.await, Err(error) if error.is_cancelled()));
     assert_eq!(store.active_stages.load(Ordering::Acquire), 0);
     assert_eq!(store.commits.load(Ordering::Acquire), 0);
     assert_eq!(budget.available_bytes(), OBJECT_LEN);

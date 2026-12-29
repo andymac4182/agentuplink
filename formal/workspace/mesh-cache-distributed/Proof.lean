@@ -94,6 +94,7 @@ theorem accepted_reference_stage_is_above_inline_limit
     (h : referenceStageBytes expected maximum = some bytes) :
     inlineLimit < bytes := by
   simp [referenceStageBytes, inlineLimit] at h
+  change 65536 < bytes
   omega
 
 theorem accepted_reference_stage_is_within_trusted_maximum

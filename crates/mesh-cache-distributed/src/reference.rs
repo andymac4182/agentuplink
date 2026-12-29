@@ -327,7 +327,8 @@ pub enum ReferenceError<E> {
     LostOwnership,
     /// A read or source open reached its absolute deadline.
     Deadline,
-    /// A commit future was dropped at its deadline after possible dispatch.
+    /// A commit future was dropped after possible dispatch when its deadline
+    /// elapsed or its lease could no longer be renewed.
     CommitUnknown,
     /// The configured coordinator unexpectedly bypassed coordination.
     Uncoordinated,
@@ -357,9 +358,7 @@ impl<E: fmt::Display> fmt::Display for ReferenceError<E> {
             Self::Expired => f.write_str("reference expired before verification completed"),
             Self::LostOwnership => f.write_str("reference fill lease was fenced out"),
             Self::Deadline => f.write_str("reference fill deadline elapsed"),
-            Self::CommitUnknown => {
-                f.write_str("reference commit reached its deadline with unknown outcome")
-            }
+            Self::CommitUnknown => f.write_str("reference commit ended with unknown outcome"),
             Self::Uncoordinated => f.write_str("reference fill requires coordination"),
             Self::Store(error) => write!(f, "reference store failed: {error}"),
             Self::Commit(error) => write!(f, "{error}"),
@@ -678,33 +677,28 @@ impl<B: LeaseBackend> ReferenceCoordinator<B> {
                         return Err(ReferenceError::Deadline);
                     }
                     let mut verified = verified;
-                    let (commit_result, lease_failure) = {
+                    let commit_result = {
                         let commit =
                             store.commit_verified(&reference, &mut verified, expires_at, deadline);
                         tokio::pin!(commit);
                         let mut commit_renew_at = Instant::now()
                             .checked_add(self.config.renew_every)
                             .unwrap_or(deadline);
-                        let mut renew_enabled = true;
-                        let mut lease_failure = None;
-                        let commit_result = loop {
+                        loop {
                             tokio::select! {
                                 biased;
                                 result = &mut commit => break Some(result),
                                 _ = sleep_until(deadline) => break None,
-                                _ = sleep_until(commit_renew_at), if renew_enabled => {
-                                    if let Err(error) = self.renew_owned::<S::Error>(&lease, deadline).await {
-                                        lease_failure = Some(error);
-                                        renew_enabled = false;
-                                    } else {
-                                        commit_renew_at = Instant::now()
-                                            .checked_add(self.config.renew_every)
-                                            .unwrap_or(deadline);
+                                _ = sleep_until(commit_renew_at) => {
+                                    if self.renew_owned::<S::Error>(&lease, deadline).await.is_err() {
+                                        break None;
                                     }
+                                    commit_renew_at = Instant::now()
+                                        .checked_add(self.config.renew_every)
+                                        .unwrap_or(deadline);
                                 }
                             }
-                        };
-                        (commit_result, lease_failure)
+                        }
                     };
                     match commit_result {
                         None => {
@@ -715,12 +709,11 @@ impl<B: LeaseBackend> ReferenceCoordinator<B> {
                             self.release(&lease, deadline).await;
                             return Err(ReferenceError::Commit(error));
                         }
-                        Some(Ok(())) => {
-                            if let Some(error) = lease_failure {
-                                self.release(&lease, deadline).await;
-                                return Err(error);
-                            }
-                        }
+                        Some(Ok(())) => {}
+                    }
+                    if expires_at <= Instant::now() {
+                        self.release(&lease, deadline).await;
+                        return Err(ReferenceError::Expired);
                     }
                     if let Err(error) = self.renew_owned::<S::Error>(&lease, deadline).await {
                         self.release(&lease, deadline).await;
