@@ -113,6 +113,24 @@ child exits nonzero as expected, and the runner still verifies cleanup. This
 lets a consumer report an intentionally detected defect without turning the
 qualification command into a false green.
 
+### Local Redis restart evidence
+
+At `c8896e28458ee6211c1bc0a64e401943fbaca01a`, Redis 8.10.3 and Rust 1.95.0 passed
+all 23 checks on macOS arm64. The AOF Redis restart took
+12 ms. Three separately connected clients recovered
+the outstanding generation-one holder and publication. Its lease TTL
+decreased from 19995 ms to
+19959 ms. After expiry the new holder took
+generation two, and the old holder's mutations were refused.
+The held pre-restart reply arrived after successor publication. The
+observer's final read still returned the successor's work. The empty
+history control stopped before any mutation. Both Redis processes and
+the reply proxy were reaped, both ports were reusable, and the
+supervisor and scenario scratch directories were removed.
+
+Strict all-target Clippy, six real Redis coordination companion tests
+and the four portable qualification and supervision smoke cases passed.
+
 ## Redis outage qualification
 
 `crates/mesh-cache-distributed/tests/redis_outage_qualification.rs` adds the
