@@ -1543,27 +1543,26 @@ mod tests {
         );
         assert!(plan.summary().contains("fs_features=atomicRename"));
 
-        for (fields, expected) in [
+        for (fields, operations, expected) in [
             (
                 format!("{base}\nfs_features = [\"atomic-rename\"]"),
+                r#"["fs:connect", "fs:write", "fs:delete"]"#,
                 "is not supported",
             ),
             (
                 format!("{base}\nfs_features = [\"atomicRename\", \"atomicRename\"]"),
+                r#"["fs:connect", "fs:write", "fs:delete"]"#,
                 "is duplicated",
             ),
             (
                 "type = \"echo\"\noperations = [\"echo:invoke\"]\n\
                  fs_features = [\"atomicRename\"]"
                     .to_owned(),
+                r#"["echo:invoke"]"#,
                 "does not apply",
             ),
         ] {
-            let (result, _) = plan_with(
-                &dir.0,
-                Some(&san),
-                &records_for(&fields, "[\"fs:connect\", \"fs:write\", \"fs:delete\"]"),
-            );
+            let (result, _) = plan_with(&dir.0, Some(&san), &records_for(&fields, operations));
             let error = result.expect_err("invalid feature declaration").to_string();
             assert!(error.contains(expected), "{error}");
         }

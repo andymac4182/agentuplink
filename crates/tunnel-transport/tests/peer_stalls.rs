@@ -108,6 +108,14 @@ fn payload(kib: usize) -> Vec<u8> {
 }
 
 async fn exchange(link: &PeerConnectionHandle, body: &[u8]) -> Result<(), PeerTransportError> {
+    exchange_reporting(link, body, |_| {}).await
+}
+
+async fn exchange_reporting(
+    link: &PeerConnectionHandle,
+    body: &[u8],
+    mut progress: impl FnMut(usize),
+) -> Result<(), PeerTransportError> {
     let (mut tx, mut rx) = link.open(post("echo")).await?.split();
     let upload = async {
         tx.send_chunked(body).await?;
@@ -122,6 +130,9 @@ async fn exchange(link: &PeerConnectionHandle, body: &[u8]) -> Result<(), PeerTr
                 body.get(offset..end) == Some(chunk.as_bytes()),
                 "echo mismatch at {offset}"
             );
+            if end > offset {
+                progress(end);
+            }
             offset = end;
         }
         assert_eq!(offset, body.len());
@@ -310,9 +321,25 @@ async fn paused_bulk(
         // Allow five injected round trips for advertised credit to fill.
         sleep(Duration::from_millis(400)).await;
         let start = Instant::now();
-        timeout(Duration::from_secs(5), exchange(link, &body))
-            .await
-            .map_err(|_| "bulk readers monopolized peer credit")??;
+        // Require progress while the other readers stay paused. Timing the
+        // entire 4 MiB echo also measured host scheduling and link throughput.
+        // The enclosing case still has its absolute 30-second deadline.
+        let (progress, mut received) = tokio::sync::watch::channel(0);
+        let mut echo = std::pin::pin!(exchange_reporting(link, &body, |offset| {
+            progress.send_replace(offset);
+        }));
+        loop {
+            tokio::select! {
+                result = &mut echo => {
+                    result?;
+                    break;
+                }
+                changed = received.changed() => changed?,
+                () = sleep(Duration::from_secs(5)) => {
+                    return Err(format!("sibling stalled at {} bytes with {} paused streams", *received.borrow(), held.len()).into());
+                }
+            }
+        }
         eprintln!(
             "BULK_SIBLING held={} read={target} elapsed={:?}",
             held.len(),
