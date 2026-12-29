@@ -59,5 +59,9 @@ rustls = { version = "0.23.49", default-features = false, features = ["std", "aw
 # The pool's lifecycle tests run on a paused clock.
 tokio = { version = "1.55.1", default-features = false, features = ["test-util"] }
 
+[[example]]
+name = "authenticated_http2"
+required-features = ["http2"]
+
 [lints.rust]
 unsafe_code = "forbid"

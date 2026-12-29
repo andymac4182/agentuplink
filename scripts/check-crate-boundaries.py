@@ -66,8 +66,9 @@ class Fixture:
     no_default_features: frozenset[str] = frozenset()
     # Direct dependencies from the registry, at the version of our lock.
     registry: tuple[str, ...] = ()
-    # Until the HTTP/2 adapter lands, its two matrix rows are recorded as
-    # pending. Once the feature exists, they are checked like every other row.
+    registry_features: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    registry_no_default_features: frozenset[str] = frozenset()
+    # Features required to remain declared for these isolated consumer rows.
     pending_features: tuple[tuple[str, str], ...] = ()
     enabled_features: dict[str, frozenset[str]] = field(default_factory=dict)
 
@@ -367,16 +368,6 @@ fn main() {
 }
 """
 
-MESH_HTTP2_SOURCE = """\
-fn main() {
-    let _: Option<mesh_transport::http2::ClientTls> = None;
-    let _: Option<mesh_transport::http2::ServerTls> = None;
-    let _: Option<mesh_transport::http2::Error> = None;
-    let _ = mesh_transport::http2::Limits::default();
-    assert_eq!(mesh_transport::http2::H2_ALPN, b"h2");
-}
-"""
-
 MESH_CACHE_SOURCE = """\
 fn main() {
     let _: Option<mesh_cache_distributed::MemoryStore> = None;
@@ -408,6 +399,14 @@ CACHE_COORDINATION_FORBIDDEN = CACHE_TRANSPORT_FORBIDDEN | names(
 )
 
 
+def example_source(relative_path: str) -> str:
+    path = ROOT / relative_path
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise GateError(f"cannot read source-only consumer example {path}: {error}") from error
+
+
 def cache_fixture(
     name: str,
     *,
@@ -415,6 +414,12 @@ def cache_fixture(
     no_default_features: bool = False,
     present: frozenset[str] = frozenset(),
     forbidden: frozenset[str] = CACHE_MINIMAL_FORBIDDEN,
+    extra_dependencies: tuple[str, ...] = (),
+    extra_features: dict[str, tuple[str, ...]] | None = None,
+    source: str = MESH_CACHE_SOURCE,
+    registry: tuple[str, ...] = (),
+    registry_features: dict[str, tuple[str, ...]] | None = None,
+    registry_no_default_features: frozenset[str] = frozenset(),
 ) -> Fixture:
     enabled_features = {}
     if features:
@@ -423,16 +428,21 @@ def cache_fixture(
         enabled_features["mesh-cache"] = names("disk")
     if "coordination" in features and "redis" in features:
         enabled_features["mesh-coordination"] = names("redis")
+    dependencies = ("mesh-cache-distributed", *extra_dependencies)
+    dependency_features = {"mesh-cache-distributed": features, **(extra_features or {})}
     return Fixture(
         name,
-        ("mesh-cache-distributed",),
-        MESH_CACHE_SOURCE,
+        dependencies,
+        source,
         {"mesh-cache-distributed": names("bytes", "mesh-cache", "tokio")},
         {"mesh-cache-distributed": present},
         {"mesh-cache-distributed": forbidden},
-        features={"mesh-cache-distributed": features},
+        features=dependency_features,
         no_default_features=(names("mesh-cache-distributed") if no_default_features else frozenset()),
         enabled_features=enabled_features,
+        registry=registry,
+        registry_features=registry_features or {},
+        registry_no_default_features=registry_no_default_features,
     )
 
 
@@ -448,6 +458,9 @@ def transport_fixture(
     pending_features: tuple[tuple[str, str], ...] = (),
     enabled_features: dict[str, frozenset[str]] | None = None,
     source: str = MESH_CORE_SOURCE,
+    registry: tuple[str, ...] = ("tokio", "tokio-util"),
+    registry_features: dict[str, tuple[str, ...]] | None = None,
+    registry_no_default_features: frozenset[str] = frozenset(),
 ) -> Fixture:
     return Fixture(
         name,
@@ -459,26 +472,41 @@ def transport_fixture(
         patches=patches or {},
         features={"mesh-transport": features},
         no_default_features=(names("mesh-transport") if no_default_features else frozenset()),
-        registry=("tokio", "tokio-util"),
+        registry=registry,
+        registry_features=registry_features or {},
+        registry_no_default_features=registry_no_default_features,
         pending_features=pending_features,
         enabled_features=enabled_features or {},
     )
 
 
 MESH_FIXTURES = (
-    cache_fixture("mesh-cache-default-consumer"),
+    cache_fixture(
+        "mesh-cache-default-consumer",
+        source=example_source("crates/mesh-cache-distributed/examples/minimal.rs"),
+        registry=("tokio",),
+        registry_features={"tokio": ("macros", "rt", "time")},
+    ),
     cache_fixture("mesh-cache-minimal-consumer", no_default_features=True),
     cache_fixture(
         "mesh-cache-disk-consumer",
         features=("disk",),
         present=names("sha2"),
         forbidden=CACHE_DISK_FORBIDDEN,
+        extra_dependencies=("mesh-cache",),
+        source=example_source("crates/mesh-cache-distributed/examples/disk_tier.rs"),
+        registry=("tokio",),
+        registry_features={"tokio": ("macros", "rt", "sync", "time")},
     ),
     cache_fixture(
         "mesh-cache-redis-consumer",
         features=("redis",),
         present=names("redis-transport"),
         forbidden=CACHE_REDIS_FORBIDDEN,
+        extra_dependencies=("redis-transport",),
+        source=example_source("crates/mesh-cache-distributed/examples/redis.rs"),
+        registry=("tokio",),
+        registry_features={"tokio": ("macros", "net", "rt", "sync", "time")},
     ),
     cache_fixture(
         "mesh-cache-coordination-consumer",
@@ -491,6 +519,11 @@ MESH_FIXTURES = (
         features=("coordination", "redis"),
         present=names("mesh-coordination", "redis-transport", "sha2", "uuid"),
         forbidden=CACHE_TRANSPORT_FORBIDDEN,
+        extra_dependencies=("mesh-coordination", "redis-transport"),
+        extra_features={"mesh-coordination": ("redis",)},
+        source=example_source("crates/mesh-cache-distributed/examples/redis_singleflight.rs"),
+        registry=("bytes", "tokio"),
+        registry_features={"tokio": ("macros", "net", "rt", "sync", "time")},
     ),
     cache_fixture(
         "mesh-cache-all-backends-consumer",
@@ -527,7 +560,14 @@ MESH_FIXTURES = (
         direct=names("bytes", "h2", "http", "mesh-http", "rustls", "thiserror", "tokio", "tokio-rustls", "tokio-util"),
         pending_features=(("mesh-transport", "http2"),),
         enabled_features={"mesh-transport": names("http2")},
-        source=MESH_HTTP2_SOURCE,
+        source=example_source("crates/mesh-transport/examples/authenticated_http2.rs"),
+        registry=("bytes", "http", "rcgen", "rustls", "tokio", "tokio-util"),
+        registry_features={
+            "rcgen": ("aws_lc_rs",),
+            "rustls": ("std", "aws_lc_rs"),
+            "tokio": ("macros", "net", "rt", "sync", "time"),
+        },
+        registry_no_default_features=names("rcgen", "rustls"),
     ),
     transport_fixture(
         "mesh-transport-http3-consumer",
@@ -950,7 +990,16 @@ def manifest(fixture: Fixture) -> str:
             f"{name} = {{ path = {path}, version = {version}, "
             f"default-features = {default}, features = {features} }}"
         )
-    lines += [f'{name} = "*"' for name in fixture.registry]
+    for name in fixture.registry:
+        features = fixture.registry_features.get(name)
+        if features is None:
+            lines.append(f'{name} = "*"')
+            continue
+        default_features = name not in fixture.registry_no_default_features
+        lines.append(
+            f'{name} = {{ version = "*", default-features = {str(default_features).lower()}, '
+            f'features = {json.dumps(features)} }}'
+        )
     if fixture.patches:
         lines += ["", "[patch.crates-io]"] + [
             f'{name} = {{ path = {json.dumps(str(VENDOR / name))} }}' for name in fixture.patches

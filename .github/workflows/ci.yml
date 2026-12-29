@@ -286,6 +286,11 @@ jobs:
           --target-dir "$RUNNER_TEMP/mesh-consumer-msrv-target"
           --report-build-states
           --evidence-json "$RUNNER_TEMP/mesh-consumer-msrv.json"
+          --require-profile mesh-cache-default-consumer
+          --require-profile mesh-cache-minimal-consumer
+          --require-profile mesh-cache-disk-consumer
+          --require-profile mesh-cache-redis-consumer
+          --require-profile mesh-cache-redis-coordination-consumer
           --require-profile mesh-transport-http2-consumer
           --require-profile mesh-transport-http2-http3-consumer
       - name: Save standalone mesh compiler cache

@@ -44,5 +44,16 @@ required-features = ["redis"]
 name = "redis"
 required-features = ["redis"]
 
+[[example]]
+name = "minimal"
+
+[[example]]
+name = "disk_tier"
+required-features = ["disk"]
+
+[[example]]
+name = "redis_singleflight"
+required-features = ["coordination", "redis"]
+
 [lints.rust]
 unsafe_code = "forbid"
