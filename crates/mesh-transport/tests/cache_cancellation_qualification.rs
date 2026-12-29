@@ -13,19 +13,10 @@ use std::{
 
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
-use mesh_cache::admission::TierBudget;
 use mesh_cache_distributed::{
-    Store,
-    disk::{DiskStore, DiskStoreConfig},
-    engine::FailureCertainty,
     read::{ReadLimits, get_from_peers},
-    reference::{
-        ReferenceConfig, ReferenceCoordinator, ReferenceError, ReferenceMutationError,
-        ReferenceStore, VerifiedObject,
-    },
-    stream::{Verified, Verifier, VerifyError, verify_to_stage},
+    stream::{Verified, Verifier, verify_to_stage},
 };
-use mesh_coordination::InMemoryBackend;
 use mesh_http::BodyBudget;
 use mesh_test_support::{
     cancellation::{CancellationEvidence, ResourceKind, ResourceLedger, ResourceSnapshot},
@@ -40,9 +31,8 @@ use rustls::{
     pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
     server::WebPkiClientVerifier,
 };
-use sha2::{Digest, Sha256};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, duplex},
+    io::{AsyncWrite, AsyncWriteExt, DuplexStream, duplex},
     sync::{Notify, mpsc, oneshot},
     task::JoinHandle,
     time::{Instant, timeout, timeout_at},
@@ -63,11 +53,9 @@ const STAGE_PREFIX_BYTES: usize = 4096;
 const TRANSFERRED_BYTES: usize = OBJECT_BYTES / 2;
 const FLOW_CONTROL_CHUNK_BYTES: usize = 4 * 1024;
 const MAX_FLOW_CONTROL_CHUNKS: usize = 64;
-const LARGE_REFERENCE_BYTES: usize = 128 * 1024;
-const REFERENCE_PREFIX_BYTES: usize = 4 * 1024;
-const REFERENCE_KEY: &[u8] = b"joined-large-object";
-const REFERENCE_VERSION: &[u8] = b"sha256-v1";
-const CANCELLED_REFERENCE_KEY: &[u8] = b"joined-cancelled-object";
+
+#[path = "cache_cancellation_qualification/reference.rs"]
+mod reference;
 
 type TestResult<T = ()> = Result<T, Box<dyn StdError + Send + Sync>>;
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -518,11 +506,9 @@ impl Carrier for Http3 {
     fn connect<'a>(pki: &'a Pki) -> BoxFuture<'a, Result<Self::Fixture, String>> {
         Box::pin(async move {
             use mesh_transport::http3::{ClientTls, Limits, PeerClient, ServerTls};
-            // Fit the 128 KiB reference qualification while keeping one stream
-            // and the existing 4 KiB carrier chunk bound.
             let limits = Limits {
-                stream_body_bytes: 256 * 1024,
-                connection_body_bytes: 256 * 1024,
+                stream_body_bytes: Self::FLOW_CONTROL_WINDOW_BYTES,
+                connection_body_bytes: 64 * 1024,
                 streams: 1,
                 chunk_bytes: 4 * 1024,
                 header_bytes: 16 * 1024,
@@ -1105,15 +1091,9 @@ impl GatedStage {
 
     fn hold_after(stage: PrivateStage, block_after: usize, hold: Arc<Notify>) -> Self {
         Self {
-            stage,
-            written: 0,
             block_after,
-            entered: None,
-            participant: None,
-            released: None,
-            notify: None,
             hold: Some(hold),
-            blocked: false,
+            ..Self::open(stage)
         }
     }
 
@@ -1192,301 +1172,6 @@ impl AsyncWrite for GatedStage {
     fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().stage).poll_shutdown(context)
     }
-}
-
-struct ReferenceDigestVerifier {
-    digest: Sha256,
-    expected: [u8; 32],
-}
-
-impl ReferenceDigestVerifier {
-    fn new(expected: &[u8]) -> Self {
-        Self {
-            digest: Sha256::new(),
-            expected: Sha256::digest(expected).into(),
-        }
-    }
-}
-
-impl Verifier for ReferenceDigestVerifier {
-    fn update(&mut self, chunk: &[u8]) {
-        self.digest.update(chunk);
-    }
-
-    fn finish(self) -> bool {
-        let digest: [u8; 32] = self.digest.finalize().into();
-        digest == self.expected
-    }
-}
-
-struct PeerBodyReader {
-    reader: DuplexStream,
-    _pump: AbortOnDrop<Result<(), String>>,
-}
-
-enum ReferenceReader {
-    Peer(PeerBodyReader),
-    Disk(std::io::Cursor<Bytes>),
-}
-
-impl tokio::io::AsyncRead for ReferenceReader {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        match self.as_mut().get_mut() {
-            Self::Peer(reader) => Pin::new(&mut reader.reader).poll_read(context, buffer),
-            Self::Disk(reader) => Pin::new(reader).poll_read(context, buffer),
-        }
-    }
-}
-
-struct DiskReferenceStore {
-    disk: Arc<DiskStore>,
-    stage_directory: PathBuf,
-    ledger: ResourceLedger,
-    stage_paths: mpsc::UnboundedSender<PathBuf>,
-    cancel_stage_entered: Arc<Notify>,
-    commits: AtomicUsize,
-    opens: AtomicUsize,
-}
-
-impl DiskReferenceStore {
-    fn reference_key(reference: &Bytes) -> Vec<u8> {
-        let mut key = b"joined-reference-v1\0".to_vec();
-        key.extend_from_slice(reference);
-        key
-    }
-}
-
-impl ReferenceStore for DiskReferenceStore {
-    type Reference = Bytes;
-    type Stage = GatedStage;
-    type Reader = ReferenceReader;
-    type Error = io::Error;
-
-    fn reference_for(&self, key: &[u8], version: &[u8]) -> Result<Self::Reference, Self::Error> {
-        let key_len = u32::try_from(key.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "key is too large"))?;
-        let version_len = u32::try_from(version.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "version is too large"))?;
-        let mut reference = Vec::with_capacity(8 + key.len() + version.len());
-        reference.extend_from_slice(&key_len.to_be_bytes());
-        reference.extend_from_slice(key);
-        reference.extend_from_slice(&version_len.to_be_bytes());
-        reference.extend_from_slice(version);
-        Ok(Bytes::from(reference))
-    }
-
-    fn encode_reference(&self, reference: &Self::Reference) -> Result<Bytes, Self::Error> {
-        Ok(reference.clone())
-    }
-
-    fn decode_reference(&self, encoded: &[u8]) -> Result<Self::Reference, Self::Error> {
-        Ok(Bytes::copy_from_slice(encoded))
-    }
-
-    fn validate_reference(
-        &self,
-        reference: &Self::Reference,
-        key: &[u8],
-        version: &[u8],
-    ) -> Result<bool, Self::Error> {
-        Ok(reference == &self.reference_for(key, version)?)
-    }
-
-    async fn create_stage(
-        &self,
-        key: &[u8],
-        _version: &[u8],
-        expected_len: u64,
-        deadline: Instant,
-    ) -> Result<Self::Stage, Self::Error> {
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "reference stage deadline elapsed",
-            ));
-        }
-        let expected_bytes = usize::try_from(expected_len)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "stage is too large"))?;
-        let stage =
-            PrivateStage::new_with_bytes(&self.stage_directory, &self.ledger, expected_bytes)?;
-        self.stage_paths
-            .send(stage.path.clone())
-            .map_err(|_| io::Error::other("stage path observer closed"))?;
-        if key == CANCELLED_REFERENCE_KEY {
-            Ok(GatedStage::hold_after(
-                stage,
-                REFERENCE_PREFIX_BYTES,
-                Arc::clone(&self.cancel_stage_entered),
-            ))
-        } else {
-            Ok(GatedStage::open(stage))
-        }
-    }
-
-    async fn open_reference(
-        &self,
-        reference: &Self::Reference,
-        deadline: Instant,
-    ) -> Result<Self::Reader, Self::Error> {
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "reference read deadline elapsed",
-            ));
-        }
-        let hit = self
-            .disk
-            .get(&Self::reference_key(reference))
-            .await
-            .map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "reference is absent"))?;
-        self.opens.fetch_add(1, Ordering::AcqRel);
-        Ok(ReferenceReader::Disk(std::io::Cursor::new(hit.value)))
-    }
-
-    async fn commit_verified(
-        &self,
-        reference: &Self::Reference,
-        stage: &mut Verified<mesh_cache_distributed::reference::AdmittedStage<Self::Stage>>,
-        expires_at: Instant,
-        deadline: Instant,
-    ) -> Result<(), ReferenceMutationError<Self::Error>> {
-        if Instant::now() >= deadline {
-            return Err(ReferenceMutationError::new(
-                FailureCertainty::NotApplied,
-                io::Error::new(io::ErrorKind::TimedOut, "reference commit deadline elapsed"),
-            ));
-        }
-        let stage_path = &stage.as_inner().as_inner().stage.path;
-        let value = tokio::fs::read(stage_path)
-            .await
-            .map_err(|error| ReferenceMutationError::new(FailureCertainty::NotApplied, error))?;
-        if value.len() as u64 != stage.bytes_written() {
-            return Err(ReferenceMutationError::new(
-                FailureCertainty::NotApplied,
-                io::Error::new(io::ErrorKind::InvalidData, "verified stage length changed"),
-            ));
-        }
-        let ttl = expires_at.saturating_duration_since(Instant::now());
-        if ttl.is_zero() {
-            return Err(ReferenceMutationError::new(
-                FailureCertainty::NotApplied,
-                io::Error::new(io::ErrorKind::TimedOut, "reference expired before commit"),
-            ));
-        }
-        match tokio::time::timeout_at(
-            deadline,
-            self.disk.put(&Self::reference_key(reference), &value, ttl),
-        )
-        .await
-        {
-            Ok(Ok(())) => {
-                self.commits.fetch_add(1, Ordering::AcqRel);
-                Ok(())
-            }
-            Ok(Err(error)) => Err(ReferenceMutationError::new(
-                FailureCertainty::NotApplied,
-                io::Error::other(error),
-            )),
-            Err(_) => Err(ReferenceMutationError::new(
-                FailureCertainty::Unknown,
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "reference commit outcome is unknown",
-                ),
-            )),
-        }
-    }
-}
-
-async fn open_peer_reference_reader<C: Carrier>(
-    client: C::Client,
-    path: &'static str,
-    ledger: ResourceLedger,
-    deadline: Instant,
-) -> io::Result<ReferenceReader> {
-    let (send, mut recv) = C::open(&client, path.to_owned(), deadline)
-        .await
-        .map_err(io::Error::other)?;
-    let mut send = CancelOnDrop::<C> { send, armed: true };
-    C::finish_request(&mut send.send, deadline)
-        .await
-        .map_err(io::Error::other)?;
-    let status = C::receive_response(&mut recv, deadline)
-        .await
-        .map_err(io::Error::other)?;
-    if status != StatusCode::OK {
-        return Err(io::Error::other(format!(
-            "reference peer returned {status}"
-        )));
-    }
-    let (writer, reader) = duplex(32 * 1024);
-    let pump = tokio::spawn(async move {
-        let mut send = send;
-        let result = pump_response::<C>(recv, writer, ledger, deadline).await;
-        if result.is_ok() {
-            send.armed = false;
-        }
-        result
-    });
-    Ok(ReferenceReader::Peer(PeerBodyReader {
-        reader,
-        _pump: AbortOnDrop(Some(pump)),
-    }))
-}
-
-async fn send_reference_response<C: Carrier>(
-    server: &mut C::Server,
-    value: Bytes,
-    deadline: Instant,
-) -> Result<(), String> {
-    let stream = C::accept(server, deadline).await?;
-    let (mut send, mut recv) = C::split_server(stream);
-    require_empty_request::<C>(&mut recv, deadline).await?;
-    C::send_response(&mut send, deadline).await?;
-    for chunk in value.chunks(4 * 1024) {
-        C::send_chunk(&mut send, Bytes::copy_from_slice(chunk), deadline).await?;
-    }
-    C::finish_response(&mut send, deadline).await
-}
-
-fn spawn_reference_fill<C: Carrier>(
-    coordinator: Arc<ReferenceCoordinator<InMemoryBackend>>,
-    store: Arc<DiskReferenceStore>,
-    client: C::Client,
-    ledger: ResourceLedger,
-    key: Bytes,
-    version: Bytes,
-    expected: Bytes,
-    path: &'static str,
-    deadline: Instant,
-) -> JoinHandle<Result<Option<VerifiedObject<GatedStage>>, ReferenceError<io::Error>>> {
-    tokio::spawn(async move {
-        let _task = ledger
-            .hold(ResourceKind::Tasks, 1)
-            .expect("reference task counter has room");
-        let source_ledger = ledger.clone();
-        coordinator
-            .get_or_fill(
-                store.as_ref(),
-                &key,
-                &version,
-                expected.len() as u64,
-                Duration::from_secs(10),
-                deadline,
-                || ReferenceDigestVerifier::new(&expected),
-                move || async move {
-                    open_peer_reference_reader::<C>(client, path, source_ledger, deadline)
-                        .await
-                        .map(Some)
-                },
-            )
-            .await
-    })
 }
 
 async fn pump_response<C: Carrier>(
@@ -2151,7 +1836,7 @@ async fn run_case<C: Carrier>() -> TestResult {
         });
 
         let (stage_notify_tx, stage_notify_rx) = oneshot::channel();
-        let (stage_paths_tx, mut stage_paths_rx) = mpsc::unbounded_channel();
+        let (stage_paths_tx, mut stage_paths_rx) = mpsc::channel(2);
         let lookup_ledger = ledger.clone();
         let stage_directory = directory.path().to_path_buf();
         let mut slow_stage_participant = Some(spec_slow_stage);
@@ -2177,7 +1862,7 @@ async fn run_case<C: Carrier>() -> TestResult {
                     let stage = PrivateStage::new(&stage_directory, &lookup_ledger)
                         .expect("create speculative private stage");
                     stage_paths_tx
-                        .send(stage.path.clone())
+                        .try_send(stage.path.clone())
                         .expect("stage path receiver is live");
                     let stage = if peer == 0 {
                         let (stage, _entered, _released) = GatedStage::new(
@@ -2394,303 +2079,6 @@ async fn run_case<C: Carrier>() -> TestResult {
     Ok(())
 }
 
-async fn run_reference_peer_case<C: Carrier>() -> TestResult {
-    let pki = Pki::new();
-    let mut fixture = C::connect(&pki).await.map_err(io::Error::other)?;
-    let client = C::client(&fixture);
-    let ledger = ResourceLedger::default();
-    let directory = tempfile::tempdir()?;
-    let stage_directory = directory.path().join("reference-stages");
-    std::fs::create_dir(&stage_directory)?;
-
-    let disk = Arc::new(
-        DiskStore::open(DiskStoreConfig::new(
-            directory.path().join("reference-disk"),
-            Arc::new(TierBudget::new(1024 * 1024, 8)),
-            Arc::new(TierBudget::new(1024 * 1024, 8)),
-        ))
-        .await
-        .map_err(io::Error::other)?,
-    );
-    let (stage_paths, mut stage_path_rx) = mpsc::unbounded_channel();
-    let cancel_stage_entered = Arc::new(Notify::new());
-    let store = Arc::new(DiskReferenceStore {
-        disk: Arc::clone(&disk),
-        stage_directory,
-        ledger: ledger.clone(),
-        stage_paths,
-        cancel_stage_entered: Arc::clone(&cancel_stage_entered),
-        commits: AtomicUsize::new(0),
-        opens: AtomicUsize::new(0),
-    });
-    let stage_limit = 2 * LARGE_REFERENCE_BYTES;
-    let stage_budget = Arc::new(TierBudget::new(stage_limit, 4));
-    let backend = Arc::new(InMemoryBackend::new(8).map_err(io::Error::other)?);
-    let coordinator = Arc::new(
-        ReferenceCoordinator::new(
-            backend,
-            format!("joined-reference-{}", C::NAME),
-            Arc::clone(&stage_budget),
-            ReferenceConfig {
-                max_object_bytes: (2 * LARGE_REFERENCE_BYTES) as u64,
-                lease_ttl: Duration::from_millis(250),
-                renew_every: Duration::from_millis(50),
-                ..ReferenceConfig::default()
-            },
-        )
-        .map_err(io::Error::other)?,
-    );
-
-    let expected = Bytes::from(
-        (0..LARGE_REFERENCE_BYTES)
-            .map(|index| ((index.wrapping_mul(31).wrapping_add(7)) % 251) as u8)
-            .collect::<Vec<_>>(),
-    );
-    let mut corrupt = expected.to_vec();
-    corrupt[17] ^= 1;
-    let deadline = Instant::now() + CASE_TIMEOUT;
-    let corrupt_fill = spawn_reference_fill::<C>(
-        Arc::clone(&coordinator),
-        Arc::clone(&store),
-        client.clone(),
-        ledger.clone(),
-        Bytes::from_static(REFERENCE_KEY),
-        Bytes::from_static(REFERENCE_VERSION),
-        expected.clone(),
-        "/reference-corrupt",
-        deadline,
-    );
-    send_reference_response::<C>(C::server(&mut fixture), Bytes::from(corrupt), deadline)
-        .await
-        .map_err(io::Error::other)?;
-    let corrupt_result = corrupt_fill.await.map_err(io::Error::other)?;
-    assert!(matches!(
-        corrupt_result,
-        Err(ReferenceError::Verify(VerifyError::Rejected))
-    ));
-    let corrupt_stage_path = stage_path_rx
-        .recv()
-        .await
-        .ok_or_else(|| io::Error::other("corrupt candidate stage was not reported"))?;
-    assert!(
-        !corrupt_stage_path.exists(),
-        "rejected candidate left a private stage"
-    );
-    assert_eq!(store.commits.load(Ordering::Acquire), 0);
-    assert_eq!(stage_budget.available_bytes(), stage_limit);
-    let reference = store.reference_for(REFERENCE_KEY, REFERENCE_VERSION)?;
-    assert!(
-        disk.get(&DiskReferenceStore::reference_key(&reference))
-            .await
-            .map_err(io::Error::other)?
-            .is_none(),
-        "corrupt candidate reached the committed disk tier"
-    );
-
-    let deadline = Instant::now() + CASE_TIMEOUT;
-    let winner_fill = spawn_reference_fill::<C>(
-        Arc::clone(&coordinator),
-        Arc::clone(&store),
-        client.clone(),
-        ledger.clone(),
-        Bytes::from_static(REFERENCE_KEY),
-        Bytes::from_static(REFERENCE_VERSION),
-        expected.clone(),
-        "/reference-verified",
-        deadline,
-    );
-    send_reference_response::<C>(C::server(&mut fixture), expected.clone(), deadline)
-        .await
-        .map_err(io::Error::other)?;
-    let winner = winner_fill
-        .await
-        .map_err(io::Error::other)?
-        .map_err(io::Error::other)?
-        .ok_or_else(|| io::Error::other("verified reference winner returned a miss"))?;
-    let winner_stage_path = stage_path_rx
-        .recv()
-        .await
-        .ok_or_else(|| io::Error::other("winner stage was not reported"))?;
-    assert_eq!(winner.bytes_written(), LARGE_REFERENCE_BYTES as u64);
-    assert!(winner_stage_path.exists());
-    assert_eq!(
-        tokio::fs::read(&winner_stage_path).await?,
-        expected,
-        "the verified disk stage does not contain the peer bytes"
-    );
-    assert_eq!(store.commits.load(Ordering::Acquire), 1);
-    assert_eq!(
-        stage_budget.available_bytes(),
-        stage_limit - LARGE_REFERENCE_BYTES
-    );
-    drop(winner);
-    assert!(
-        !winner_stage_path.exists(),
-        "winning private stage survived drop"
-    );
-    assert_eq!(stage_budget.available_bytes(), stage_limit);
-
-    let source_calls = Arc::new(AtomicUsize::new(0));
-    let source_calls_for_follower = Arc::clone(&source_calls);
-    let follower = coordinator
-        .get_or_fill(
-            store.as_ref(),
-            REFERENCE_KEY,
-            REFERENCE_VERSION,
-            LARGE_REFERENCE_BYTES as u64,
-            Duration::from_secs(10),
-            Instant::now() + CASE_TIMEOUT,
-            || ReferenceDigestVerifier::new(&expected),
-            move || {
-                source_calls_for_follower.fetch_add(1, Ordering::AcqRel);
-                async { Ok::<Option<ReferenceReader>, io::Error>(None) }
-            },
-        )
-        .await
-        .map_err(io::Error::other)?
-        .ok_or_else(|| io::Error::other("published reference follower returned a miss"))?;
-    let follower_stage_path = stage_path_rx
-        .recv()
-        .await
-        .ok_or_else(|| io::Error::other("follower stage was not reported"))?;
-    assert_eq!(source_calls.load(Ordering::Acquire), 0);
-    assert_eq!(store.opens.load(Ordering::Acquire), 1);
-    assert_eq!(follower.bytes_written(), LARGE_REFERENCE_BYTES as u64);
-    assert_eq!(tokio::fs::read(&follower_stage_path).await?, expected);
-    assert_eq!(
-        stage_budget.available_bytes(),
-        stage_limit - LARGE_REFERENCE_BYTES
-    );
-    drop(follower);
-    assert!(
-        !follower_stage_path.exists(),
-        "follower private stage survived drop"
-    );
-    assert_eq!(stage_budget.available_bytes(), stage_limit);
-
-    let cancel_key = Bytes::from_static(CANCELLED_REFERENCE_KEY);
-    let deadline = Instant::now() + CASE_TIMEOUT;
-    let cancel_fill = spawn_reference_fill::<C>(
-        Arc::clone(&coordinator),
-        Arc::clone(&store),
-        client,
-        ledger.clone(),
-        cancel_key.clone(),
-        Bytes::from_static(REFERENCE_VERSION),
-        expected.clone(),
-        "/reference-cancelled",
-        deadline,
-    );
-    let stream = C::accept(C::server(&mut fixture), deadline)
-        .await
-        .map_err(io::Error::other)?;
-    let (mut send, mut recv) = C::split_server(stream);
-    require_empty_request::<C>(&mut recv, deadline)
-        .await
-        .map_err(io::Error::other)?;
-    C::send_response(&mut send, deadline)
-        .await
-        .map_err(io::Error::other)?;
-    C::send_chunk(
-        &mut send,
-        Bytes::from(vec![b'p'; REFERENCE_PREFIX_BYTES]),
-        deadline,
-    )
-    .await
-    .map_err(io::Error::other)?;
-    C::send_chunk(&mut send, Bytes::from_static(b"x"), deadline)
-        .await
-        .map_err(io::Error::other)?;
-    tokio::time::timeout(CASE_TIMEOUT, cancel_stage_entered.notified())
-        .await
-        .map_err(io::Error::other)?;
-    let cancelled_stage_path = stage_path_rx
-        .recv()
-        .await
-        .ok_or_else(|| io::Error::other("cancelled stage was not reported"))?;
-    assert!(cancelled_stage_path.exists());
-    assert_eq!(
-        tokio::fs::metadata(&cancelled_stage_path).await?.len(),
-        REFERENCE_PREFIX_BYTES as u64
-    );
-    assert_eq!(
-        stage_budget.available_bytes(),
-        stage_limit - LARGE_REFERENCE_BYTES
-    );
-    let partial_snapshot = ledger.snapshot();
-    assert_eq!(partial_snapshot.staging_files, 1);
-    assert_eq!(partial_snapshot.body_bytes, LARGE_REFERENCE_BYTES);
-    assert_eq!(partial_snapshot.reservations, 1);
-
-    cancel_fill.abort();
-    let cancelled_result = cancel_fill.await;
-    assert!(matches!(cancelled_result, Err(error) if error.is_cancelled()));
-    let reset = C::observe_response_reset(&mut send, Instant::now() + CASE_TIMEOUT)
-        .await
-        .expect_err("cancelled reference transfer must reset its peer stream");
-    assert!(
-        C::is_cancelled(&reset),
-        "unexpected reference reset: {reset}"
-    );
-    tokio::time::timeout(CASE_TIMEOUT, async {
-        while !ledger.snapshot().is_baseline() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .map_err(io::Error::other)?;
-    assert!(
-        !cancelled_stage_path.exists(),
-        "cancelled private stage survived"
-    );
-    assert_eq!(stage_budget.available_bytes(), stage_limit);
-    assert_eq!(store.commits.load(Ordering::Acquire), 1);
-    let cancelled_reference = store.reference_for(CANCELLED_REFERENCE_KEY, REFERENCE_VERSION)?;
-    assert!(
-        disk.get(&DiskReferenceStore::reference_key(&cancelled_reference))
-            .await
-            .map_err(io::Error::other)?
-            .is_none(),
-        "cancelled partial stage reached the committed disk tier"
-    );
-
-    tokio::time::sleep(Duration::from_millis(350)).await;
-    let absent_source_calls = Arc::new(AtomicUsize::new(0));
-    let absent_source_calls_for_fill = Arc::clone(&absent_source_calls);
-    let absent = coordinator
-        .get_or_fill(
-            store.as_ref(),
-            &cancel_key,
-            REFERENCE_VERSION,
-            LARGE_REFERENCE_BYTES as u64,
-            Duration::from_secs(10),
-            Instant::now() + CASE_TIMEOUT,
-            || ReferenceDigestVerifier::new(&expected),
-            move || {
-                absent_source_calls_for_fill.fetch_add(1, Ordering::AcqRel);
-                async { Ok::<Option<ReferenceReader>, io::Error>(None) }
-            },
-        )
-        .await
-        .map_err(io::Error::other)?;
-    assert!(
-        absent.is_none(),
-        "cancelled leader published a stale reference"
-    );
-    assert_eq!(absent_source_calls.load(Ordering::Acquire), 1);
-    assert_eq!(store.commits.load(Ordering::Acquire), 1);
-    assert_eq!(stage_budget.available_bytes(), stage_limit);
-
-    drop(store);
-    Arc::try_unwrap(disk)
-        .map_err(|_| io::Error::other("reference disk store still has a live owner"))?
-        .close()
-        .await
-        .map_err(io::Error::other)?;
-    C::shutdown(fixture).await;
-    Ok(())
-}
-
 #[cfg(feature = "http2")]
 #[tokio::test]
 async fn http2_cache_transfer_cancellation_qualification() -> TestResult {
@@ -2706,11 +2094,11 @@ async fn http3_cache_transfer_cancellation_qualification() -> TestResult {
 #[cfg(feature = "http2")]
 #[tokio::test]
 async fn http2_large_reference_peer_disk_qualification() -> TestResult {
-    run_reference_peer_case::<Http2>().await
+    reference::run::<Http2>().await
 }
 
 #[cfg(feature = "http3")]
 #[tokio::test]
 async fn http3_large_reference_peer_disk_qualification() -> TestResult {
-    run_reference_peer_case::<Http3>().await
+    reference::run::<Http3>().await
 }
