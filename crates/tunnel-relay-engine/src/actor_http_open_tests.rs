@@ -7,6 +7,87 @@ use crate::actor::{
 };
 use tunnel_protocol::{Open, Rejected, http_open};
 
+#[tokio::test]
+async fn short_http_request_between_samples_restarts_idle_park_window() {
+    let mut fixture = HttpFixture::new(0).await;
+    let key = fixture.key.clone();
+    crate::actor::stream_identity_tests::enable_active_rotation(&mut fixture.actor, &key);
+    fixture.actor.options.idle_data_park_seconds = 60;
+    fixture.actor.session_mut(&key).unwrap().idle_park =
+        crate::actor::idle_park::SessionPark::selected(true);
+
+    let idle_start = std::time::Instant::now();
+    let park_after = StdDuration::from_secs(60);
+    let old_deadline = idle_start + park_after;
+    fixture.actor.maintain_idle_park(&key, idle_start);
+    fixture
+        .actor
+        .maintain_idle_park(&key, old_deadline - StdDuration::from_millis(500));
+    assert!(fixture.drain_control().is_empty());
+
+    // Drive the ordinary HTTP OPEN, authorization, response and reclamation
+    // while the maintenance sampler is between ticks.
+    let registration = fixture.admit_http(0).await;
+    let stream_id = registration.base.stream_id;
+    let operation_id = registration.base.operation_id.clone();
+    fixture.registrations.push(registration);
+    fixture.send_request(stream_id).await;
+    let mut reply = Vec::new();
+    encode_response_head(
+        &ResponseHead {
+            status: 204,
+            headers: Vec::new(),
+            body_length: Some(0),
+        },
+        &ResponsePolicy::new(1024).unwrap(),
+        Method::Get,
+        &mut reply,
+    )
+    .unwrap();
+    reply.extend_from_slice(&END_RECORD);
+    fixture.response_data(stream_id, 1, &reply).await;
+    assert_eq!(fixture.read_chunk(stream_id).await, reply);
+    let mut fin = fixture.read(stream_id);
+    fixture
+        .inbound(Frame::fin(EPOCH, GENERATION, stream_id, 2, 2))
+        .await;
+    assert_eq!(fin.try_recv(), Ok(HttpRead::Fin));
+    let (response, closed) = oneshot::channel();
+    fixture
+        .actor
+        .handle(Command::CloseEchoStream {
+            key: key.clone(),
+            stream_id,
+            operation_id,
+            cause: None,
+            peer_admission: Default::default(),
+            response,
+        })
+        .await;
+    assert!(closed.await.expect("stream close"));
+    assert!(matches!(
+        fixture.drain_control().as_slice(),
+        [ControlMessage::StreamForget(forget)] if forget.stream_id == stream_id
+    ));
+    assert!(fixture.actor.sessions[&key.scope()].streams.is_empty());
+
+    fixture.actor.maintain_idle_park(&key, old_deadline);
+    assert!(fixture.drain_control().is_empty(), "old idle deadline");
+    let new_deadline = old_deadline + park_after;
+    fixture
+        .actor
+        .maintain_idle_park(&key, new_deadline - StdDuration::from_millis(1));
+    assert!(
+        fixture.drain_control().is_empty(),
+        "new idle window still running"
+    );
+    fixture.actor.maintain_idle_park(&key, new_deadline);
+    assert!(matches!(
+        fixture.drain_control().as_slice(),
+        [ControlMessage::DataPark(park)] if park.generation == GENERATION
+    ));
+}
+
 impl HttpFixture {
     fn enable_reclaim(&mut self) {
         self.actor.options.limits.max_streams_per_device = crate::HTTP_OPEN_SMALL_256_STREAMS;

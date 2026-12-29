@@ -280,6 +280,7 @@ impl RelayActor {
             }
             return freeze_hold::Admission::Refused;
         }
+        session.idle_park.note_busy();
         tracing::debug!(
             tenant_id = %session.identity.tenant_id,
             device_id = %device_id,
@@ -843,6 +844,7 @@ impl RelayActor {
                 open_refusal: Arc::clone(&open_refusal),
             }),
         );
+        session.idle_park.note_busy();
         let registration = ConsumerStreamRegistration {
             key: registration_key.clone(),
             stream_id,

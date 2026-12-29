@@ -152,6 +152,7 @@ impl SessionPark {
         Ok(())
     }
 
+    // Call at admission too: the work may be reclaimed before the next sample.
     pub(super) fn note_busy(&mut self) {
         self.idle_since = None;
     }
@@ -294,12 +295,11 @@ impl RelayActor {
         super::freeze_hold::Admission::Held
     }
 
-    pub(super) fn maintain_idle_park(&mut self, key: &SessionKey) {
+    pub(super) fn maintain_idle_park(&mut self, key: &SessionKey, now: Instant) {
         let park_after = Duration::from_secs(self.options.idle_data_park_seconds);
         if park_after.is_zero() {
             return;
         }
-        let now = Instant::now();
         let action = {
             let Some(session) = self.session_for(key) else {
                 return;
