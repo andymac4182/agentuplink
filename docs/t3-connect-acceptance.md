@@ -78,6 +78,15 @@ host-request listing all returned 401. This records current availability
 and authorization behavior. Authenticated settings and workflow parity
 still need separate verification.
 
+## Self-service passkey signup
+
+T3C-75 is open. On the public trial, a first-time tester can create an account
+by registering a passkey and enter their own test environment. Signup requires
+no email address, name, other personal details, invitation, operator-created
+account or manual approval. Test this from a fresh browser, then sign out and
+use the registered passkey to return. Confirm that a second tester receives
+separate access and cannot view the first tester's test data.
+
 ## Signing in
 
 | | Line | What proves it | AWS | Copy | Check |
