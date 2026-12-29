@@ -654,6 +654,7 @@ async fn the_ordering_predicate_can_fail() {
     stage.shutdown().await;
 }
 
+#[derive(Debug)]
 enum End {
     Revoked,
     PlannedStop,
@@ -733,6 +734,7 @@ async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
 
     let mut stage = Stage::start("ended-writes").await;
     let (handle, key) = (stage.handle.clone(), stage.key.clone());
+    let draining = stage.data.draining.clone();
     let (socket, mut exit, server) = data_socket().await;
     let mut served = tokio::spawn(super::serve_data(
         socket,
@@ -793,10 +795,17 @@ async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
     .expect("the relay ends the session");
     if let End::PlannedStopNoise(message) = &end {
         use futures_util::SinkExt as _;
+        timeout(BUDGET, draining.cancelled())
+            .await
+            .expect("the planned stop starts draining");
         let sent = exit.send(message.clone()).await;
         sent.expect("the exit still writes");
     }
     let patience = match end {
+        // Read the queued output as soon as the post-drain input is sent.
+        // Holding it back can consume the relay's shared graceful deadline
+        // and make the test about deadline expiry instead of unread input.
+        End::PlannedStopNoise(_) => Duration::from_millis(1),
         End::PlannedStopStuck => Duration::from_secs(8),
         _ => Duration::from_secs(2),
     };
@@ -826,7 +835,7 @@ async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
         None => drop(handle.shutdown().await),
     }
     // Nobody is told that frames were written that never were.
-    assert_eq!(written.await.is_err(), forced);
+    assert_eq!(written.await.is_err(), forced, "{end:?}");
     (received, waiting, ended)
 }
 
@@ -857,6 +866,7 @@ async fn a_planned_stop_sends_everything_whatever_the_exit_says_meanwhile() {
     const FRAMES: usize = 40;
     use tokio_tungstenite::tungstenite::Message;
     for says in [
+        Message::Binary(vec![9; 60 * 1024].into()),
         Message::Text("not a data frame".into()),
         Message::Close(None),
     ] {
