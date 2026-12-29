@@ -220,6 +220,24 @@ async fn until_ended<F: Future<Output = Result<bool, AccessError>>>(
     }
 }
 
+/// The upgrade can finish after the HTTP response has been handed off.
+fn handoff(_active: &tokio_util::sync::CancellationToken, stream: TunnelIo) -> Option<TunnelIo> {
+    Some(stream)
+}
+
+/// Only a successful permission check can start the device opening.
+async fn open_for_tenant<P, S, F>(
+    _active: &tokio_util::sync::CancellationToken,
+    permission: impl Future<Output = Result<P, Refusal>>,
+    connect: impl FnOnce(P) -> F,
+) -> Result<(S, TunnelIo), Refusal>
+where
+    F: Future<Output = Result<(S, TunnelIo), Refusal>>,
+{
+    let permit = permission.await?;
+    connect(permit).await
+}
+
 /// Serve one request to connect through the device called `name`.
 pub(crate) async fn serve(
     tenant: Arc<Tenant>,
@@ -232,9 +250,10 @@ pub(crate) async fn serve(
     let version = request.version();
     let (mut parts, _) = request.into_parts();
     let streams = parts.extensions.remove::<Streams>();
-    let opened = async {
-        // Who asks comes first: strangers learn nothing about targets.
-        let permit = Permit::of(tenant, name, form, &parts).await?;
+    // Who asks comes first: strangers learn nothing about targets.
+    let active = tenant.streams.clone();
+    let permission = Permit::of(tenant, name, form, &parts);
+    let opened = open_for_tenant(&active, permission, |permit| async move {
         // Theirs counts from here.  Strangers do not keep a connection.
         let counted = streams.map(Streams::open);
         let mut target = target.ok_or(Refusal::BadTarget)?;
@@ -252,9 +271,9 @@ pub(crate) async fn serve(
                 "public: connect refused: {}", refusal.code()
             );
         })?;
-        Ok::<_, Refusal>((permit, target, held, stream, counted))
-    };
-    let (permit, target, held, stream, counted) = match opened.await {
+        Ok(((permit, target, held, counted), stream))
+    });
+    let ((permit, target, held, counted), stream) = match opened.await {
         Ok(opened) => opened,
         Err(refusal) => return refuse(refusal, form, version),
     };
@@ -282,10 +301,12 @@ struct Open {
 impl Open {
     async fn carry(self, client: Connection) {
         let (_held, _counted) = (self.held, self.counted);
+        let Some(mut stream) = handoff(&self.permit.tenant.streams, self.stream) else {
+            return;
+        };
         let (device_id, target) = (self.permit.address.device_id, self.target);
         let (form, since) = (self.form.name(), Instant::now());
         tracing::info!(%device_id, target, form, "public: connect opened");
-        let mut stream = self.stream;
         let carried = carry(client, &mut stream, self.permit.ends()).await;
         if !carried.done {
             stream.abort();
@@ -302,6 +323,152 @@ impl Open {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use futures_util::FutureExt as _;
+    use http_body_util::BodyExt as _;
+    use tokio_util::sync::CancellationToken;
+    use tunnel_connector::write_channel;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_check_cannot_cross_expiry_in_its_last_poll() {
+        let streams = CancellationToken::new();
+        let deadline = Instant::now() + WITHOUT_ANSWER;
+        let ends = until_ended(&streams, || async {
+            // Advance adjusts the clock before yielding. Return the answer
+            // in this same poll, after the timer was checked.
+            let after = deadline + Duration::from_millis(1);
+            assert!(Instant::now() < deadline);
+            let _ = tokio::time::advance(after - Instant::now()).now_or_never();
+            assert!(Instant::now() > deadline);
+            Ok(true)
+        });
+        let why = tokio::time::timeout_at(deadline + Duration::from_secs(1), ends)
+            .await
+            .expect("the late success must not renew access");
+        assert_eq!(why, "access could not be checked");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tenant_shutdown_interrupts_initial_connect_permission() {
+        let active = CancellationToken::new();
+        let permission = std::future::pending::<Result<(), Refusal>>();
+        let mut opening = std::pin::pin!(open_for_tenant(&active, permission, |()| async {
+            Err::<((), TunnelIo), _>(Refusal::Offline)
+        }));
+        assert!(opening.as_mut().now_or_never().is_none());
+        active.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(1), opening)
+            .await
+            .expect("tenant shutdown must interrupt the first lookup");
+        assert!(matches!(result, Err(Refusal::SignIn)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_permission_finishing_at_shutdown_never_dials() {
+        let active = CancellationToken::new();
+        let permission = async {
+            active.cancel();
+            Ok(())
+        };
+        let dialed = std::cell::Cell::new(false);
+        let opened = open_for_tenant(&active, permission, |()| async {
+            dialed.set(true);
+            Err::<((), TunnelIo), _>(Refusal::Offline)
+        })
+        .await;
+        assert!(!dialed.get());
+        assert!(matches!(opened, Err(Refusal::SignIn)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tenant_shutdown_releases_a_pending_connect_device_open() {
+        let active = CancellationToken::new();
+        let streams = Streams::default();
+        let shares = Shares::new(1, 1);
+        let id = uuid::Uuid::from_u128(1);
+        let place = || shares.connect([192, 0, 2, 1].into(), id, "ann", id);
+        let opening = open_for_tenant(&active, async { Ok(()) }, |()| async {
+            let state = (streams.clone().open(), place().unwrap());
+            let stream = std::future::pending::<TunnelIo>().await;
+            Ok((state, stream))
+        });
+        let mut opening = std::pin::pin!(opening);
+        assert!(opening.as_mut().now_or_never().is_none());
+        assert!(place().is_none());
+        assert_eq!(*streams.0.borrow(), 1);
+        active.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(1), opening)
+            .await
+            .expect("a pending device opening must release its place");
+        assert!(matches!(result, Err(Refusal::SignIn)));
+        assert!(place().is_some());
+        assert_eq!(*streams.0.borrow(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_device_open_finishing_at_shutdown_is_aborted() {
+        let active = CancellationToken::new();
+        let (reply, body) = write_channel();
+        let (upload, mut request) = write_channel();
+        let result = open_for_tenant(&active, async { Ok(()) }, |()| async {
+            active.cancel();
+            Ok(((), TunnelIo::new(body, upload)))
+        })
+        .await;
+        assert!(matches!(result, Err(Refusal::SignIn)));
+        assert!(reply.is_closed());
+        // Abort drops the reply first and keeps the upload from looking
+        // like a successful EOF until the cancellation has propagated.
+        assert!(request.frame().now_or_never().is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(6), request.frame())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tenant_shutdown_between_connect_acceptance_and_upgrade_aborts_the_stream() {
+        let active = CancellationToken::new();
+        let (reply, body) = write_channel();
+        let (upload, _request) = write_channel();
+        let ((), opened) = open_for_tenant(&active, async { Ok(()) }, |()| async {
+            Ok(((), TunnelIo::new(body, upload)))
+        })
+        .await
+        .unwrap();
+        assert!(!reply.is_closed());
+        active.cancel();
+        assert!(handoff(&active, opened).is_none());
+        assert!(reply.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_live_connect_open_hands_the_stream_over_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let active = CancellationToken::new();
+        let (reply, body) = write_channel();
+        let (upload, mut request) = write_channel();
+        let exchange = async {
+            let ((), opened) = open_for_tenant(&active, async { Ok(()) }, |()| async {
+                Ok(((), TunnelIo::new(body, upload)))
+            })
+            .await
+            .unwrap();
+            let mut stream = handoff(&active, opened).unwrap();
+            stream.write_all(b"a").await.unwrap();
+            let sent = request.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(sent, b"a"[..]);
+            assert!(request.frame().now_or_never().is_none());
+            reply.try_send(bytes::Bytes::from_static(b"b")).unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), b'b');
+        };
+        tokio::time::timeout(Duration::from_secs(1), exchange)
+            .await
+            .unwrap();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn tenant_shutdown_interrupts_a_pending_connect_check() {

@@ -1114,6 +1114,86 @@ mod tests {
             .expect("the listener should still accept a timely handshake");
     }
 
+    async fn delayed_http1_poll(delay: Duration, respond: bool) -> (Duration, Vec<u8>) {
+        use futures_util::FutureExt as _;
+
+        let service = Service {
+            address: ([127, 0, 0, 1], 0).into(),
+            left_out: Vec::new(),
+            stop: Default::default(),
+            tasks: TaskTracker::new(),
+        };
+        let tasks = service.tasks.clone();
+        let (mut client, server) = tokio::io::duplex(1024);
+        let guarded = Guarded {
+            stream: server,
+            _guard: tasks.token(),
+        };
+        let started = Arc::new(Notify::new());
+        let entered = started.clone();
+        let answer = Arc::new(Notify::new());
+        let allowed = answer.clone();
+        let handler = move |_: Request<Incoming>| {
+            entered.notify_one();
+            let ready = allowed.clone();
+            async move {
+                ready.notified().await;
+                StatusCode::OK.into_response()
+            }
+        };
+        let mut serving = std::pin::pin!(serve_http(guarded, handler, service.stop.clone()));
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::select! {
+            () = started.notified() => {}
+            () = &mut serving => panic!("connection closed before the request"),
+            () = tokio::time::sleep(Duration::from_secs(1)) => panic!("request never reached the handler"),
+        }
+
+        // Stop the actual listener but deliberately do not poll its
+        // connection until some (or all) of the drain period has gone.
+        let began = tokio::time::Instant::now();
+        let mut shutdown = std::pin::pin!(service.shutdown());
+        assert!(shutdown.as_mut().now_or_never().is_none());
+        tokio::time::advance(delay).await;
+        if respond {
+            answer.notify_one();
+        }
+        tokio::time::timeout(DRAIN + Duration::from_secs(1), serving)
+            .await
+            .expect("connection never stopped");
+        assert!(tasks.is_empty());
+        assert!(shutdown.now_or_never().is_some());
+        let mut bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        (began.elapsed(), bytes)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_http1_poll_cannot_restart_the_listener_drain() {
+        let (elapsed, bytes) = delayed_http1_poll(DRAIN - Duration::from_secs(1), false).await;
+        assert_eq!(elapsed.as_secs(), DRAIN.as_secs());
+        assert!(bytes.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_http1_poll_cannot_send_after_the_listener_deadline() {
+        let (_, bytes) = delayed_http1_poll(DRAIN + Duration::from_secs(1), true).await;
+        assert!(bytes.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_http1_poll_can_finish_before_the_listener_deadline() {
+        let (elapsed, bytes) = delayed_http1_poll(DRAIN - Duration::from_secs(1), true).await;
+        assert!(elapsed < DRAIN);
+        assert!(bytes.starts_with(b"HTTP/1.1 200"));
+    }
+
     async fn drain_http1(answer_after: Option<Duration>) -> (Duration, Vec<u8>) {
         let (mut client, server) = tokio::io::duplex(1024);
         let held = Arc::new(());
