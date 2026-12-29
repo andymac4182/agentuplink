@@ -28,7 +28,7 @@ use std::{
 };
 
 mod event_queue;
-use event_queue::{BACKLOG_EVENTS, JS_QUEUE_EVENTS, OverflowAction, backlog_action};
+use event_queue::{BACKLOG_EVENTS, INBOX_EVENTS, JS_QUEUE_EVENTS, OverflowAction, backlog_action};
 
 use napi::{
     Status,
@@ -182,6 +182,7 @@ struct Queued {
 /// therefore never the one dropped.
 fn hold(backlog: &mut VecDeque<Queued>, event: Queued, dropped: &AtomicU64) {
     let oldest_status = if backlog.len() >= BACKLOG_EVENTS {
+        dropped.fetch_add(1, Ordering::Relaxed);
         backlog.iter().position(|held| held.rate)
     } else {
         None
@@ -189,15 +190,10 @@ fn hold(backlog: &mut VecDeque<Queued>, event: Queued, dropped: &AtomicU64) {
     match backlog_action(backlog.len(), BACKLOG_EVENTS, oldest_status, event.rate) {
         OverflowAction::Enqueue => {}
         OverflowAction::ReplaceStatus(oldest_status) => {
-            dropped.fetch_add(1, Ordering::Relaxed);
             backlog.remove(oldest_status);
         }
-        OverflowAction::DropIncoming => {
-            dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
+        OverflowAction::DropIncoming => return,
         OverflowAction::ReplaceOldest => {
-            dropped.fetch_add(1, Ordering::Relaxed);
             backlog.pop_front();
         }
     }
