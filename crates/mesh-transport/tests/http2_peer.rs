@@ -206,7 +206,7 @@ async fn authenticated_pair(
         Instant::now() + Duration::from_secs(3),
     )
     .await?;
-    let client_driver = tokio::spawn(async move { client.driver.await });
+    let client_driver = tokio::spawn(client.driver);
     let server = server_task.await??;
     Ok((
         client.client,
