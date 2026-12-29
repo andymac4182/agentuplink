@@ -1847,15 +1847,33 @@ their own loopback Redis processes with temporary data directories. The
 group split tests need a second loopback address (`::1` on macOS and
 `127.0.0.2` on Linux).
 
+Build the stock programs separately. Building them together with
+`tunnel-test-harness` also enables its relay `test-hooks` feature.
+Use an exclusive target directory. Record the current and older relay
+`--version` lines and the program hashes before the process tests. Keep
+each invocation's output in its own private log outside the checkout.
+The short run uses the ordinary directory layout, followed separately by
+the matched comparison below when needed.
+
 ```sh
-test -x "$TUNNEL_OLDER_RELAY_BIN" || exit 1
-cargo build --locked -p tunnel-relay -p tunnel-authority -p tunnel-exit-node -p tunnel-test-harness --bins
+set -eu
+unset TEST_REDIS_URL TUNNEL_CATALOG_REDIS_URL TUNNEL_RESTART_STATE_LAYOUT
+export CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1
 export TUNNEL_RELAY_BIN="${CARGO_TARGET_DIR:-target}/debug/tunnel-relay"
 export TUNNEL_AUTHORITY_BIN="${CARGO_TARGET_DIR:-target}/debug/tunnel-authority"
+export TUNNEL_EXIT_NODE_BIN="${CARGO_TARGET_DIR:-target}/debug/tunnel-exit-node"
 export TUNNEL_REDIS_SERVER_BIN="$(command -v redis-server)"
+test -x "$TUNNEL_REDIS_SERVER_BIN"
+test -x "$TUNNEL_OLDER_RELAY_BIN"
+if test "$TUNNEL_OLDER_RELAY_BIN" -ef "$TUNNEL_RELAY_BIN"; then exit 1; fi
+cargo build --locked -p tunnel-relay -p tunnel-authority -p tunnel-exit-node --bins
+"$TUNNEL_RELAY_BIN" --version
+"$TUNNEL_OLDER_RELAY_BIN" --version
 TUNNEL_DOCS_BIN_DIR="${CARGO_TARGET_DIR:-target}/debug" PYTHONPATH=scripts python3 -m unittest test_docs_inventory.DocsInventory test_docs_inventory.RestartGuide test_release_artifact_cli
-cargo test --locked -p tunnel-test-harness --test m6_online_authority restart:: -- --include-ignored --test-threads=1
-cargo test --locked -p tunnel-relay --test public restart:: -- --include-ignored --test-threads=1
+cargo test --locked -p tunnel-test-harness --test m6_online_authority -- restart_checks::tests:: authority_exit::tests:: --test-threads=1
+cargo test --locked -p tunnel-test-harness --test m6_online_authority -- --include-ignored --exact restart::a_fast_rebind_does_not_reuse_the_old_authoritys_confirmation restart::two_live_redis_and_a_wrong_word_end_the_old_owner --test-threads=1 --show-output
+cargo test --locked -p tunnel-test-harness --test m6_online_authority -- restart:: --include-ignored --test-threads=1 --show-output
+cargo test --locked -p tunnel-relay --test public -- restart:: --include-ignored --test-threads=1 --show-output
 ```
 
 The Python checks invoke the built programs with absent configuration
@@ -1863,9 +1881,15 @@ paths to verify the guide's argument vocabulary, including malformed group
 commands. They also compare the relay help and check the explicit serve flag.
 They exercise no deployment or release archive.
 
-Expect 16 group cases and seven single-relay cases, with none ignored
-within either filter. The group tests use three real relays and the
-membership authority. They check the default processes stay pinned after
+Require 17 controls, the two named process cases, all 16 group cases and
+seven single-relay cases, with no skips. The named cases run again as
+part of the 16. The **16-case log alone** must show 12 refusal watches
+with unchanged owner epochs and positive
+`confirmed_pairs`, nine `ChangedRun` exits, 23 `RequestedStop` exits and
+at least two split adoptions followed by a verified refusal and exact echo.
+
+The group tests use three real relays and the membership authority.
+They check the default processes stay pinned after
 both commands. Participating relays use `--allow-group-redis-restart`. One
 case also selects `redis_transport = "authorization"` and requires each
 process to confirm the selection. The other cases cover partial and
@@ -1950,7 +1974,6 @@ directory. Both use the same disk. Only the group test fixture reads the
 setting. An invalid value fails setup.
 
 ```sh
-cargo test --locked -p tunnel-test-harness --test m6_online_authority -- restart_checks::tests:: authority_exit::tests:: --test-threads=1
 TUNNEL_RESTART_STATE_LAYOUT=shared cargo test --locked -p tunnel-test-harness --test m6_online_authority -- --include-ignored --exact restart::a_fast_rebind_does_not_reuse_the_old_authoritys_confirmation restart::two_live_redis_and_a_wrong_word_end_the_old_owner --test-threads=1 --show-output
 TUNNEL_RESTART_STATE_LAYOUT=separate cargo test --locked -p tunnel-test-harness --test m6_online_authority -- --include-ignored --exact restart::a_fast_rebind_does_not_reuse_the_old_authoritys_confirmation restart::two_live_redis_and_a_wrong_word_end_the_old_owner --test-threads=1 --show-output
 ```
