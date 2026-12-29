@@ -42,6 +42,8 @@ jobs:
           for helper in verify-kani.py verify-lean.py; do
             git show "$pin:formal/redis/$helper" > "$catalog/$helper"
           done
-          RUSTUP_HOME="$catalog/tools/rustup" CARGO_HOME="$catalog/tools/cargo"             rustup toolchain install 1.100.1 --profile minimal --no-self-update               --component rustfmt --component clippy
+          RUSTUP_HOME="$catalog/tools/rustup" CARGO_HOME="$catalog/tools/cargo" \
+            rustup toolchain install 1.100.1 --profile minimal --no-self-update \
+              --component rustfmt --component clippy
           python3 -I -B formal/redis/catalog/verify.py "$catalog" --only compare --negative
           python3 -I -B formal/redis/catalog/verify.py "$catalog" --only kani
