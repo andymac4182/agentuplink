@@ -6,10 +6,33 @@ use uuid::Uuid;
 
 use super::*;
 use crate::{
-    ConsumerIngressKind, ConsumerWriteScope, ConsumerWriteTimeoutSnapshot, PeerFaultCause,
-    PeerFaultEventSnapshot, PeerFaultRole, PeerOpenDiagnosticStage, RelaySessionSnapshot,
-    RelaySnapshot, RelayStreamSnapshot,
+    ConsumerIngressKind, ConsumerWriteScope, ConsumerWriteTimeoutSnapshot, NoExtension,
+    PeerFaultCause, PeerFaultEventSnapshot, PeerFaultRole, PeerOpenDiagnosticStage,
+    RelaySessionSnapshot, RelaySnapshot, RelayStreamSnapshot,
 };
+
+/// A program's own families, as [`RelayExtension`] adds them.
+struct AddedFamilies;
+
+impl RelayExtension for AddedFamilies {
+    fn write_metrics(&self, out: &mut MetricsText) {
+        out.family(
+            "tunnel_relay_added_total",
+            "counter",
+            "Among the relay's own.",
+        );
+        out.sample("tunnel_relay_added_total", &[("kind", "fixed")], 21);
+    }
+
+    fn write_closing_metrics(&self, out: &mut MetricsText) {
+        out.family(
+            "tunnel_relay_added_last_total",
+            "counter",
+            "After all others.",
+        );
+        out.sample("tunnel_relay_added_last_total", &[], 22);
+    }
+}
 
 /// Synthetic canary identifiers, one per identifier field the snapshot
 /// carries.  None of them may appear in a scrape.
@@ -216,10 +239,8 @@ fn rendered_with(snapshot: &ActorMetrics) -> String {
             ("consumer", "peer_handshake_alert", 7),
             ("a-fixture-name-canary", "client_certificate_missing", 999),
         ],
-        managed_devices: vec![("enrolled", 3), ("token_used", 1)],
         late_resets: 3,
-        public_edge: vec![("service_unreachable", 2), ("sent_again", 9)],
-        public_refusals: vec![("sign_in", "not_let_in", 3), ("join", "no_address", 4)],
+        extension: &AddedFamilies,
         actor_load: crate::actor::ActorLoadSnapshot {
             device_ingress_permits: 6,
             device_ingress_permits_high_water: 7,
@@ -475,12 +496,8 @@ fn m6c24_a_scrape_reports_the_aggregates() {
         "tunnel_relay_consumer_refusals_total{route=\"echo\",stage=\"grant\"} 1",
         "tunnel_relay_consumer_refusals_total{route=\"stream\",stage=\"rotation_freeze\"} 8",
         "tunnel_relay_late_resets_total 3",
-        "tunnel_relay_public_edge_total{outcome=\"service_unreachable\"} 2",
-        "tunnel_relay_public_edge_total{outcome=\"sent_again\"} 9",
-        "tunnel_relay_public_refusals_total{step=\"sign_in\",reason=\"not_let_in\"} 3",
-        "tunnel_relay_public_refusals_total{step=\"join\",reason=\"no_address\"} 4",
-        "tunnel_relay_public_managed_devices_total{outcome=\"enrolled\"} 3",
-        "tunnel_relay_public_managed_devices_total{outcome=\"token_used\"} 1",
+        "tunnel_relay_added_total{kind=\"fixed\"} 21",
+        "tunnel_relay_added_last_total 22",
         "tunnel_relay_rotation_freeze_hold_held_total 35",
         "tunnel_relay_rotation_freeze_hold_current 2",
         "tunnel_relay_rotation_freeze_hold_admitted_total 17",
@@ -663,10 +680,8 @@ fn m0_03_a_relay_without_membership_renders_no_membership_series() {
         consumer_refusals: BTreeMap::new(),
         #[cfg(feature = "tls-refusal-diagnostics")]
         tls_refusals: Vec::new(),
-        managed_devices: Vec::new(),
         late_resets: 0,
-        public_edge: Vec::new(),
-        public_refusals: Vec::new(),
+        extension: &NoExtension,
         actor_load: crate::actor::ActorLoadSnapshot {
             device_ingress_permits: 0,
             device_ingress_permits_high_water: 0,
@@ -1019,24 +1034,12 @@ async fn m6c24_metrics_connections_beyond_the_cap_are_closed_at_accept() {
     task.await.expect("join").expect("serve");
 }
 
-#[cfg(feature = "t3-connect")]
 #[test]
-fn encrypted_alerts_are_counted_by_outcome_and_timed() {
-    let text = render_sealed_push(&t3_connect::SealedPushMetrics {
-        outcomes: vec![("delivered", 5), ("gateway_unavailable", 1)],
-        gateway_calls: vec![("50", 4), ("+Inf", 6)],
-        gateway_milliseconds: 9_000,
-    });
-    let samples: Vec<_> = text.lines().filter(|line| !line.starts_with('#')).collect();
-    assert_eq!(
-        samples,
-        [
-            "tunnel_relay_t3_connect_sealed_push_total{outcome=\"delivered\"} 5",
-            "tunnel_relay_t3_connect_sealed_push_total{outcome=\"gateway_unavailable\"} 1",
-            "tunnel_relay_t3_connect_push_gateway_milliseconds_bucket{le=\"50\"} 4",
-            "tunnel_relay_t3_connect_push_gateway_milliseconds_bucket{le=\"+Inf\"} 6",
-            "tunnel_relay_t3_connect_push_gateway_milliseconds_sum 9000",
-            "tunnel_relay_t3_connect_push_gateway_milliseconds_count 6",
-        ]
-    );
+fn a_programs_own_families_keep_their_place() {
+    let text = rendered_with(&ActorMetrics::from(&canary_snapshot()));
+    let at = |family: &str| text.find(&format!("# HELP {family} ")).expect(family);
+    assert!(at("tunnel_relay_late_resets_total") < at("tunnel_relay_added_total"));
+    assert!(at("tunnel_relay_added_total") < at("tunnel_relay_peer_faults_total"));
+    assert!(at("tunnel_relay_peer_fault_causes_total") < at("tunnel_relay_added_last_total"));
+    assert!(text.ends_with("tunnel_relay_added_last_total 22\n"));
 }

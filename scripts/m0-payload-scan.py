@@ -40,7 +40,7 @@ its sentinel count per kind, its stream count and its bytes.  Each gate
 declares the kinds it must record (`requires`), the minimum number of managed
 streams and relay snapshots its capture hooks write, and whether it must record
 a text (UTF-8) payload; and every gate must show at least one `DEBUG` or
-`TRACE` event from `tunnel_relay` in its scanned stderr.  So a fixture that
+`TRACE` event from the relay (`tunnel_relay` or `tunnel_relay_engine`) in its scanned stderr.  So a fixture that
 stops recording, a capture hook that stops writing, or a log level that stops
 reaching the scan fails here instead of scanning nothing.
 
@@ -143,6 +143,7 @@ LOG_FILTER = ",".join(
         f"{crate}=trace"
         for crate in (
             "tunnel_relay",
+            "tunnel_relay_engine",
             "tunnel_exit_node",
             "tunnel_masque",
             "tunnel_transport",
@@ -640,8 +641,13 @@ def tracing_crates(data: bytes) -> dict[str, int]:
     return dict(sorted(counts.items()))
 
 
+#: The relay's own diagnostics: the product crate, and the engine it embeds,
+#: which holds the session actor and the ingress.
+RELAY_CRATES = ("tunnel_relay", "tunnel_relay_engine")
+
+
 def relay_detail_events(data: bytes) -> int:
-    """`DEBUG` and `TRACE` events from `tunnel_relay` in the scanned stderr,
+    """`DEBUG` and `TRACE` events from the relay crates in the scanned stderr,
     excluding the witness plant's own event."""
     count = 0
     for line in data.splitlines():
@@ -654,7 +660,7 @@ def relay_detail_events(data: bytes) -> int:
         if not isinstance(event, dict):
             continue
         target = str(event.get("target", ""))
-        if target.split("::", 1)[0] == "tunnel_relay" and event.get("level") in ("DEBUG", "TRACE"):
+        if target.split("::", 1)[0] in RELAY_CRATES and event.get("level") in ("DEBUG", "TRACE"):
             count += 1
     return count
 
@@ -715,7 +721,8 @@ def check_clean(run: GateRun) -> list[str]:
     # Every gate runs its relays in process, so their diagnostics must be seen
     # in the scanned stderr; none seen means the domain lost them.
     stderr = run.streams.get("harness_stderr", b"")
-    if not tracing_crates(stderr).get("tunnel_relay"):
+    crates = tracing_crates(stderr)
+    if not any(crates.get(crate) for crate in RELAY_CRATES):
         failures.append("empty domain: no in-process tunnel_relay diagnostic reached the scanned stderr")
     if run.gate.relay_debug and not relay_detail_events(stderr):
         failures.append("empty domain: no DEBUG or TRACE tunnel_relay event reached the scanned stderr")
@@ -861,7 +868,7 @@ def unit_probes() -> list[str]:
     # The empty-domain rules: a broken capture hook, a missing debug level,
     # and a gate with no text payload each fail check_clean.
     good_stderr = (
-        b'{"level":"DEBUG","target":"tunnel_relay::actor","fields":{"message":"m"}}\n'
+        b'{"level":"DEBUG","target":"tunnel_relay_engine::actor","fields":{"message":"m"}}\n'
     )
     gate = Gate("M0", "probe", ("application_payload",), min_managed=2, min_snapshots=1)
     base_streams = {

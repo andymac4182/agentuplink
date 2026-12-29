@@ -2,7 +2,7 @@
 
 ## Current regression
 
-The [current fixture](../crates/tunnel-relay/src/actor_data_budget_boundary_tests.rs)
+The [current fixture](../crates/tunnel-relay-engine/src/actor_data_budget_boundary_tests.rs)
 admits 33 HTTP streams through the relay actor with split-window support.
 The relay now [limits simultaneous response grants](http-forwarding.md#http-windows-on-smaller-relays).
 To fill the data lane the fixture combines unread responses with actual
@@ -79,7 +79,7 @@ the source and executable remain in the isolated local evidence worktree.
 The command below applies to that exact leaf, not an assertion that the test
 file is present in the documentation follow-up. No production fix is claimed.
 
-`crates/tunnel-relay/src/actor_data_budget_boundary_tests.rs` starts with the
+`crates/tunnel-relay-engine/src/actor_data_budget_boundary_tests.rs` starts with the
 ordinary admitted-control fixture, a live bounded carrier, a real in-memory
 catalog owner claim and unchanged validated default relay limits. All stream
 admission, authorization, request dispatch, DATA receipt, ACK and consumer-read

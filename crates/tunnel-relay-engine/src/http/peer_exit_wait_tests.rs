@@ -146,7 +146,7 @@ impl ProxyIngress {
                         "operations": [crate::HTTP_FORWARD_OPERATION],
                         (crate::HTTP_FORWARD_PROFILE_CAPABILITY):
                             tunnel_http_forward::proxy::PROFILE_ID,
-                        (crate::provisioning::HTTP_BODY_ZSTD_CAPABILITY): http_body_zstd,
+                        (crate::service_capabilities::HTTP_BODY_ZSTD_CAPABILITY): http_body_zstd,
                     }),
                     version: 1,
                     active: true,
@@ -492,19 +492,7 @@ async fn hold_slots(
 }
 
 pub(super) fn proxy_exports() -> crate::HttpForwardExports {
-    proxy_exports_with_deadline(60)
-}
-
-fn proxy_exports_with_deadline(seconds: u64) -> crate::HttpForwardExports {
-    crate::HttpForwardServeConfig {
-        profiles: vec![tunnel_http_forward::proxy::PROFILE_ID.to_owned()],
-        request_body_bytes: None,
-        response_body_bytes: None,
-        deadline_seconds: Some(seconds),
-        public_url: None,
-    }
-    .exports()
-    .expect("the proxy profile")
+    crate::HttpForwardExports::proxy_for_tests(60)
 }
 
 async fn until<F: Future<Output = bool>>(check: impl Fn() -> F) {
@@ -1191,7 +1179,7 @@ async fn even_out_cancels_a_dropped_call_to_a_silent_exit() {
         2,
         limits,
         None,
-        proxy_exports_with_deadline(3),
+        crate::HttpForwardExports::proxy_for_tests(3),
         OwnerAnswers::AtOnce,
     )
     .await;

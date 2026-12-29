@@ -1580,7 +1580,7 @@ count in the totals, and the incomplete set has no median. The
 origin counts matched all 32,047 verified replies. All 201 errors
 were `STREAM_LIMIT` before dispatch. No exit refused an opening.
 
-The [owner waits up to one second](../crates/tunnel-relay/src/actor.rs)
+The [owner waits up to one second](../crates/tunnel-relay-engine/src/actor.rs)
 when it needs capacity before issuing an opening. A wait for journal
 space can repeat within the same request. The counters cover the
 whole step and cannot say which wait led to which timeout. A cap on
@@ -3453,7 +3453,7 @@ record started at byte 154,920. The reader delivered one head, exactly
 160,000 body bytes and one end. A current position produced no replay.
 Changing a duplicate caused a conflict before delivery.
 
-A [relay test](../crates/tunnel-relay/src/actor_response_handoff_tests.rs)
+A [relay test](../crates/tunnel-relay-engine/src/actor_response_handoff_tests.rs)
 now puts a full 4 MiB position-dependent body through the owner actor
 and HTTP reader. It takes a snapshot before the frame containing byte
 154,920, delivers the bytes to the reader and withholds the ACK.

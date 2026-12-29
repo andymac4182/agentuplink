@@ -2191,13 +2191,16 @@ CASES_C20: list[tuple[str, list[Edit], bool]] = [
 #: The relay half of Lane B (PR #170 review): `computer-v1` is a selectable
 #: `http_forward` profile, and a stock client's `accept` is dropped for it.
 RELAY_CRATE = REPO / "crates" / "tunnel-relay"
+RELAY_ENGINE = REPO / "crates" / "tunnel-relay-engine"
 RELAY_CONFIG = RELAY_CRATE / "src" / "config.rs"
-RELAY_FORWARD = RELAY_CRATE / "src" / "http" / "forward.rs"
+RELAY_FORWARD = RELAY_ENGINE / "src" / "http" / "forward.rs"
 RELAY_CUA_CARGO_TEST = [
     "cargo",
     "test",
     "-p",
     "tunnel-relay",
+    "-p",
+    "tunnel-relay-engine",
     "--locked",
     "--no-fail-fast",
     "--lib",
@@ -2398,7 +2401,7 @@ SUITES: list[Suite] = [
     # The relay half of Lane B.
     Suite(
         "m5c20-relay",
-        [RELAY_CRATE],
+        [RELAY_CRATE, RELAY_ENGINE],
         RELAY_CUA_CARGO_TEST,
         CASES_C20_RELAY,
     ),

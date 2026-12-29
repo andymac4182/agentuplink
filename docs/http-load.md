@@ -629,14 +629,14 @@ slowest 5% of calls to investigate tail latency.
 | Observation | Change one thing | Code to inspect |
 | --- | --- | --- |
 | Time to the origin is high before adding delay | Check caller event-loop delay, stream scheduling, TLS setup and connection reuse. Compare with three caller threads at the same total concurrency. | [Caller](../scripts/http-load.cjs), [TLS listener](../crates/tunnel-transport/src/server.rs) |
-| Time to the origin grows with Redis delay | Compare the group with one pinned exit at the same concurrency. Compare the sum of identity, selection and grant times with script execution time. | [Group selection](../crates/tunnel-relay/src/http/exit_node_group.rs), [catalog reads](../crates/tunnel-catalog/src/redis.rs) |
-| Uploads slow down before the service finishes reading | Vary the tunnel window while keeping the caller's HTTP/2 settings fixed. Check queued bytes and the time spent receiving the upload. | [Relay forwarding](../crates/tunnel-relay/src/http/forward.rs), [exit reads](../crates/tunnel-exit-node/src/m2_http.rs) |
+| Time to the origin grows with Redis delay | Compare the group with one pinned exit at the same concurrency. Compare the sum of identity, selection and grant times with script execution time. | [Group selection](../crates/tunnel-relay-engine/src/http/exit_node_group.rs), [catalog reads](../crates/tunnel-catalog/src/redis.rs) |
+| Uploads slow down before the service finishes reading | Vary the tunnel window while keeping the caller's HTTP/2 settings fixed. Check queued bytes and the time spent receiving the upload. | [Relay forwarding](../crates/tunnel-relay-engine/src/http/forward.rs), [exit reads](../crates/tunnel-exit-node/src/m2_http.rs) |
 | Most time is between the service reading the last byte and preparing its reply | Use `--delay-ms` to reproduce service work. Time the real service and any Envoy authorization step separately. | [Exit HTTP service](../crates/tunnel-exit-node/src/http_proxy.rs) |
-| The reply is ready but headers are late | Add delay to the tunnel, then to the caller alone. Compare the relay's response head time with the time the caller first received headers. | [Response forwarding](../crates/tunnel-relay/src/http/forward.rs), [exit response handling](../crates/tunnel-exit-node/src/http_proxy.rs) |
-| A 4 MiB reply pauses between chunks | [Delay each leg separately](#separate-caller-delay-from-tunnel-delay). If caller delay increases the gap, check both HTTP/2 receive windows. If tunnel delay increases it, compare [128, 512 and 1,024 KiB](#measure-larger-http-windows) at the same tunnel RTT and check actual grants. | [Exit writes](../crates/tunnel-exit-node/src/m2_http.rs), [relay credit returns](../crates/tunnel-relay/src/actor_http_stream.rs) |
+| The reply is ready but headers are late | Add delay to the tunnel, then to the caller alone. Compare the relay's response head time with the time the caller first received headers. | [Response forwarding](../crates/tunnel-relay-engine/src/http/forward.rs), [exit response handling](../crates/tunnel-exit-node/src/http_proxy.rs) |
+| A 4 MiB reply pauses between chunks | [Delay each leg separately](#separate-caller-delay-from-tunnel-delay). If caller delay increases the gap, check both HTTP/2 receive windows. If tunnel delay increases it, compare [128, 512 and 1,024 KiB](#measure-larger-http-windows) at the same tunnel RTT and check actual grants. | [Exit writes](../crates/tunnel-exit-node/src/m2_http.rs), [relay credit returns](../crates/tunnel-relay-engine/src/actor_http_stream.rs) |
 | A response stalls while other responses keep moving | Hold the window fixed. Compare 12 and 48 calls on one exit. Check the longest body gap alongside time to first byte and verified requests per second. If the gap only appears under load, check the exit writer queue before increasing credit. | [Queued frames and writer wakeups](../crates/tunnel-exit-node/src/m2_runtime.rs), [recovery timing](production-readiness.md#is-the-longest-response-pause-the-time-to-recover) |
 | Larger windows stop helping | Compare the [caller without a tunnel](#check-the-caller-without-the-tunnel) and [profiles of all seven processes](#locate-cpu-and-allocation-costs). Check network capacity and CPU per call. | [TLS listener](../crates/tunnel-transport/src/server.rs), [caller](../scripts/http-load.cjs) |
-| Only rotation or recovery shows a spike | Compare one-second p95 with the rotation interval, then [cut a data socket](#interrupt-one-data-socket-during-a-transfer) in a disposable test. | [Relay session state](../crates/tunnel-relay/src/actor.rs), [exit session state](../crates/tunnel-exit-node/src/m2_runtime.rs) |
+| Only rotation or recovery shows a spike | Compare one-second p95 with the rotation interval, then [cut a data socket](#interrupt-one-data-socket-during-a-transfer) in a disposable test. | [Relay session state](../crates/tunnel-relay-engine/src/actor.rs), [exit session state](../crates/tunnel-exit-node/src/m2_runtime.rs) |
 
 Compare clean, unprofiled builds again after each change. Keep a change
 only if it helps the intended workload without hiding errors, removing
@@ -2115,7 +2115,7 @@ first row below reads the entire HTTP body.
 | When | What Agent Uplink hashes | Why |
 | --- | --- | --- |
 | Receiving tunnel DATA | [Each frame's payload](../crates/tunnel-protocol/src/sequence.rs) | Detect a changed replay after releasing the original bytes. |
-| Opening an HTTP stream | [Service permissions and connection scope](../crates/tunnel-relay/src/wire.rs) | Identify the grant and keep [origin connection reuse](http-proxy.md#origin-connection-reuse) within the same tenant, caller, exit, service, grant revision and session. |
+| Opening an HTTP stream | [Service permissions and connection scope](../crates/tunnel-relay-engine/src/wire.rs) | Identify the grant and keep [origin connection reuse](http-proxy.md#origin-connection-reuse) within the same tenant, caller, exit, service, grant revision and session. |
 | Processing a control message | [The canonical message](../crates/tunnel-protocol/src/control_journal.rs) | Reject a recent message ID reused with different contents. |
 | Attaching a socket | [The one-use ticket](../crates/tunnel-catalog/src/cluster.rs) | Locate its record in Redis. The exit must still present the ticket. |
 | Checking an identity | [The certificate's public key information](../crates/tunnel-identity/src/tls.rs) | Compare the presented key to the approved pin. |
@@ -2329,7 +2329,7 @@ done
 
 The original `inline` mode checks each frame in its socket reader. This
 gives each socket its own CPU path for decoding and SHA-256. The relay
-uses its reader for large DATA and a [shared task](../crates/tunnel-relay/src/actor.rs)
+uses its reader for large DATA and a [shared task](../crates/tunnel-relay-engine/src/actor.rs)
 to apply all sequence, credit and replay decisions.
 Use `--verification shared` to send the WebSocket bytes to one verifier.
 Compare it with `--verification per-socket`, which uses the same handoff

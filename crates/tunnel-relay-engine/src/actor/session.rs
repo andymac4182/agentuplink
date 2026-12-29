@@ -2635,7 +2635,7 @@ pub(crate) type CandidateAttachReadiness = Arc<dyn Fn() -> bool + Send + Sync>;
 pub(crate) const MAX_SCHEDULED_ROTATIONS_PREPARING: usize = 8;
 
 /// The cap for a relay with room for `max_devices`: one slot for each 128 of
-/// them, [`MAX_SCHEDULED_ROTATIONS_PREPARING`] at least and 256 at most.
+/// them, `MAX_SCHEDULED_ROTATIONS_PREPARING` at least and 256 at most.
 ///
 /// Every session replaces its data carrier once in five minutes, so 20,000 of
 /// them start 67 a second.  Eight slots leave each one 120 ms to dial and
@@ -2643,7 +2643,7 @@ pub(crate) const MAX_SCHEDULED_ROTATIONS_PREPARING: usize = 8;
 /// for 128 leaves 2.3 s whatever the size of the fleet.  Sockets, pending
 /// proofs and descriptors that the candidates need are sized by the same
 /// number.
-pub(crate) const fn scheduled_rotations_preparing(max_devices: usize) -> usize {
+pub const fn scheduled_rotations_preparing(max_devices: usize) -> usize {
     let slots = max_devices.div_ceil(128);
     if slots < MAX_SCHEDULED_ROTATIONS_PREPARING {
         MAX_SCHEDULED_ROTATIONS_PREPARING

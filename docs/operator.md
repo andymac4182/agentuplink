@@ -1361,7 +1361,7 @@ Three consequences to plan for:
   stay at the fixed 5 s bound.
 
 Fix the host clock (NTP) rather than the bound. This is exercised with an injected clock
-(`crates/tunnel-relay/src/clock_offset_tests.rs`) and against the local Redis
+(`crates/tunnel-relay-engine/src/clock_offset_tests.rs`) and against the local Redis
 for `TIME` itself; it was not exercised by stepping a real host clock.
 
 What a load balancer should do:

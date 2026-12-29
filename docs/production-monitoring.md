@@ -96,7 +96,8 @@ promtool check rules /etc/prometheus/agent-uplink-alerts.yml
 
 The repository validation is deterministic and does not contact a relay,
 Redis, CloudFront, Envoy, or Prometheus. It checks every alert metric against
-`crates/tunnel-relay/src/metrics.rs`, rejects unknown selector labels, and
+`crates/tunnel-relay-engine/src/metrics.rs` and the product families in
+`crates/tunnel-relay/src/extension.rs`, rejects unknown selector labels, and
 requires the availability/ownership/pressure coverage described below.
 
 ### Scrape and alert delivery

@@ -1084,7 +1084,6 @@ HARNESS_CASES: list[Case] = [
 #: deletions, one over-redaction of a correlation identifier, and one leak.
 #: Separate from the other suites because it names a different package, for
 #: the same M3-19 reason as `m0c03-classifier`.
-RELAY = REPO / "crates" / "tunnel-relay"
 CLUSTER_RUNTIME = REPO / "crates" / "tunnel-cluster-runtime"
 RECOVERY = CLUSTER_RUNTIME / "src" / "recovery.rs"
 
@@ -1092,7 +1091,7 @@ RELAY_RECOVERY_TEST = [
     "cargo",
     "test",
     "-p",
-    "tunnel-relay",
+    "tunnel-cluster-runtime",
     "--lib",
     "--locked",
     "--no-fail-fast",
@@ -1602,7 +1601,7 @@ RENEWAL_CASES: list[Case] = [
 SUITES: list[Suite] = [
     Suite("m0c03-exit-codes", [CLIENT], CARGO_TEST, CASES),
     Suite("m0c03-classifier", [HARNESS], HARNESS_TEST, HARNESS_CASES),
-    Suite("m0c06-recovery-debug", [RELAY], RELAY_RECOVERY_TEST, RECOVERY_DEBUG_CASES),
+    Suite("m0c06-recovery-debug", [CLUSTER_RUNTIME], RELAY_RECOVERY_TEST, RECOVERY_DEBUG_CASES),
     Suite("m6-06-ops-gate", [CLIENT], CARGO_TEST, OPS_GATE_CASES),
     Suite("m0-07-renewal", [CLIENT], CARGO_TEST, RENEWAL_CASES),
 ]

@@ -49,6 +49,7 @@ members = [
     "crates/tunnel-protocol",
     "crates/tunnel-public",
     "crates/tunnel-relay",
+    "crates/tunnel-relay-engine",
     "crates/tunnel-rush",
     "crates/tunnel-sealed",
     "crates/tunnel-sealed-app",

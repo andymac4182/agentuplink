@@ -28,16 +28,14 @@ use tunnel_public::{
     Adapter, Operator, RelayAccess, Service, ServiceConfig, State, Store, StoreTls, Whereabouts,
     adapter::BoxFuture, process_name,
 };
+use tunnel_relay_engine::composition::{ReadinessChecks, consumer_router_with_peer_and_barriers};
 use uuid::Uuid;
 
 use crate::{
     DeviceKeyProofConfig, EmbeddedOptions, HTTP_OPEN_SMALL_256_PENDING_OPERATIONS,
     HTTP_OPEN_SMALL_256_PENDING_PER_OWNER, HTTP_OPEN_SMALL_256_STREAMS, HttpForwardExport,
-    HttpForwardExports, HttpOpenProfile, PeerRuntime, Relay, RelayLimits, RelayOptions,
-    RunningRelay, ServeConfig,
-    config::PublicEdge,
-    health::ReadinessChecks,
-    http,
+    HttpForwardExports, HttpOpenProfile, PeerRuntime, PublicEdge, Relay, RelayLimits, RelayOptions,
+    RunningRelay, ServeConfig, device_router_with_key_proof,
     provisioning::{activate_first_incarnation, load_config, tls_material},
     routing::OwnerScope,
     startup::{self, StartupError},
@@ -236,8 +234,8 @@ pub async fn start_with_store(
     // call when it serves nothing else.
     let verifier = Arc::new(tunnel_public::edge_verifier(&state)?);
     let routes = |profile| -> Result<_, StartupError> {
-        Ok(http::consumer_router_with_peer_and_barriers(
-            running.handle.clone(),
+        Ok(consumer_router_with_peer_and_barriers(
+            running.handle().clone(),
             catalog.clone(),
             verifier.clone(),
             limits.clone(),
@@ -250,8 +248,8 @@ pub async fn start_with_store(
     };
     let consumer = routes(tunnel_public::edge_profile())?;
     let proxy = routes(tunnel_public::proxy_profile())?;
-    let devices = http::device_router_with_key_proof(
-        running.handle.clone(),
+    let devices = device_router_with_key_proof(
+        running.handle().clone(),
         Some(catalog.clone()),
         limits,
         peer,
@@ -552,6 +550,7 @@ async fn init(path: &Path, config: &ServeConfig) -> Result<String, Box<dyn Error
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tunnel_relay_engine::test_support::ScopedAdmission;
 
     fn read(options: &[&str]) -> Option<Arguments> {
         let options: Vec<OsString> = options.iter().map(OsString::from).collect();
@@ -563,7 +562,7 @@ mod tests {
     struct BothLimits {
         edge: tunnel_public::share::Shares,
         relay: Arc<tokio::sync::Semaphore>,
-        slots: Arc<http::ScopedAdmission>,
+        slots: Arc<ScopedAdmission>,
         tenant: Uuid,
     }
 
@@ -575,7 +574,7 @@ mod tests {
             let relay = Arc::new(tokio::sync::Semaphore::new(limits.max_pending_operations));
             Self {
                 edge: tunnel_public::share::Shares::new(100, streams),
-                slots: http::ScopedAdmission::for_limits(&limits, relay.clone()),
+                slots: ScopedAdmission::for_limits(&limits, relay.clone()),
                 relay,
                 tenant: Uuid::new_v4(),
             }

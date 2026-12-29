@@ -298,7 +298,7 @@ mod warm;
 /// to acquire from.  A permit returns its capacity to its scope's semaphore
 /// the moment it is dropped, from any context; the registry reclaims the
 /// idle entries that leaves behind before it serves its next request.
-pub(crate) struct ScopedAdmission {
+pub struct ScopedAdmission {
     permits: usize,
     /// Whether one caller must leave places on an exit to others.
     shared: bool,
@@ -390,7 +390,7 @@ impl ScopedAdmission {
     /// first, so a configured per-owner allowance above the process bound
     /// could never be granted; clamping keeps the refusal attributable to the
     /// bound that actually applies.
-    pub(crate) fn for_limits(limits: &RelayLimits, relay: Arc<Semaphore>) -> Arc<Self> {
+    pub fn for_limits(limits: &RelayLimits, relay: Arc<Semaphore>) -> Arc<Self> {
         Self::build(
             limits.max_pending_operations_per_owner,
             (limits.max_pending_operations, relay),
@@ -517,7 +517,7 @@ impl ScopedAdmission {
     /// a permit granted to it after it left is released as it is dropped.
     /// `None` is also the answer if the registry task is gone, which only
     /// happens while its runtime shuts down.
-    pub(crate) async fn try_acquire(
+    pub async fn try_acquire(
         &self,
         scope: OwnerScope,
         caller: Uuid,
@@ -853,7 +853,7 @@ pub(crate) struct RelayShare {
 /// drop, which covers every handler exit path including cancellation: an
 /// abandoned request drops the handler future, and an abandoned upgrade drops
 /// the guard the upgrade closure captured.
-pub(crate) struct ScopedAdmissionPermit {
+pub struct ScopedAdmissionPermit {
     signal: Arc<waiting::Signal>,
     permit: Option<OwnedSemaphorePermit>,
     /// Counts this call for its caller on its exit.
@@ -1093,7 +1093,7 @@ pub fn consumer_router_with_peer_and_barrier(
 /// admission upgrade barrier; ordinary production callers pass `None` for
 /// both and retain the existing route.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn consumer_router_with_peer_and_barriers(
+pub fn consumer_router_with_peer_and_barriers(
     handle: RelayHandle,
     catalog: SharedCatalog,
     oidc: Arc<OidcVerifier>,

@@ -5,10 +5,11 @@ or Cargo patches.** Enabling the [MASQUE client](device-transports.md)
 or embedding a relay requires [three root overrides](#distribution). To build a smaller endpoint, start with
 `tunnel-protocol` and choose the supporting libraries below.
 
-The workspace has 53 members. Nine libraries separate device signing, identity,
+The workspace has 54 members. Ten libraries separate device signing, identity,
 authority values, device-side computer-use dispatch, supervised child-process
-mechanics, CONNECT-UDP, direct service calling, the relay cluster control plane
-and the core M2 device session runtime from the full node facades and fixtures.
+mechanics, CONNECT-UDP, direct service calling, the relay cluster control plane,
+the relay engine and the core M2 device session runtime from the products and
+fixtures built on them.
 HTTP profiles and filesystem records now live beside their codecs. Existing
 imports use re-exports of the same Rust types. The [data-flow diagram](crate-data-flow.md)
 shows how these libraries fit together and where each service crosses the
@@ -32,8 +33,9 @@ private HTTP/3 link.
 | A full or custom device node | [`tunnel-exit-node`](../crates/tunnel-exit-node/src/lib.rs) with `ConnectOptions`, [`HttpHandlers::with_export`](../crates/tunnel-exit-node/src/http_forward.rs) and `connect_with_http_handlers` | Configure the matching local export, identity and cancellation. M2 is the default. Retains the CLI, credentials, supervisor, IPC and built-in exporters. |
 | Local caching or a bounded mesh cache | [`mesh-cache`](../crates/mesh-cache/README.md) and [`mesh-cache-distributed`](../crates/mesh-cache-distributed/README.md) | Choose byte limits, a store and a maximum local age. Keep versioned names, placement policy and cross-process invalidation in the application. The Redis store is optional. |
 | A direct HTTPS service caller | [`tunnel-caller`](../crates/tunnel-caller/src/lib.rs) for bounded origins, service routes, target IDs, authorization and response collection | Choose the origin trust roots, target and service route. For repeated proxy calls, share a [bounded HTTP/2 caller](sdks.md#reuse-a-connection-for-repeated-http-requests) within one tenant. The caller uses AWS-LC server-auth TLS and does not open device sockets or link the relay runtime. |
-| A relay cluster control plane | [`tunnel-cluster-runtime`](../crates/tunnel-cluster-runtime/src/lib.rs) for `MembershipRuntime`, `PeerRuntime`, `PeerReadiness`, `routing::OwnerRouter`, `RelayLiveness`, node fencing and recovery workflows | Supply public HTTP/WebSocket listeners, service forwarding routes and the device session actor, or embed [`tunnel-relay`](../crates/tunnel-relay/src/lib.rs). |
-| A server embedding a relay | [`tunnel-relay`](../crates/tunnel-relay/src/lib.rs) and its `EmbeddedIngress` API, or the [Node bindings](embedding.md) | Supply the cluster, Redis, trust and lifecycle configuration. An embedded relay is a full participant. |
+| A relay cluster control plane | [`tunnel-cluster-runtime`](../crates/tunnel-cluster-runtime/src/lib.rs) for `MembershipRuntime`, `PeerRuntime`, `PeerReadiness`, `routing::OwnerRouter`, `RelayLiveness`, node fencing and recovery workflows | Supply public HTTP/WebSocket listeners, service forwarding routes and the device session actor, or use [`tunnel-relay-engine`](../crates/tunnel-relay-engine/src/lib.rs). |
+| A relay program of your own | [`tunnel-relay-engine`](../crates/tunnel-relay-engine/src/lib.rs) for `Relay`, `RelayOptions`, `EmbeddedIngress` and the session actor with its HTTP, WebSocket, MASQUE and 9P ingress | Open the catalog, bootstrap membership and supply listeners, credentials and typed options. Add shared callers and metric families through [`RelayExtension`](../crates/tunnel-relay-engine/src/extension.rs). |
+| A server embedding a configured relay | [`tunnel-relay`](../crates/tunnel-relay/src/lib.rs) with `ServeConfig` and the engine's `EmbeddedIngress`, or the [Node bindings](embedding.md) | Supply the cluster, Redis, trust and lifecycle configuration. An embedded relay is a full participant. |
 | A relay whose services have public addresses | [`tunnel-public`](../crates/tunnel-public/src/lib.rs) has the tenants, sign-in, joining and edge of [public services](public-services.md) as a service beside a relay. | Lend it consumer and device routers over your relay's actor, as [`tunnel-relay`](../crates/tunnel-relay/src/public.rs) does. Supply Redis, an identity provider, a wildcard name and its certificate. An `Adapter` adds another program's contract. |
 | A T3 Connect server or client | [`t3-connect`](../crates/t3-connect/src/lib.rs) is such an adapter. Its `contract` module has T3 Code's wire types, signed tokens and DPoP proofs. | As above. |
 
@@ -95,8 +97,8 @@ The following snapshot is historical. Its baseline is [`4dc46f03`](https://githu
 with 27 members. Counts are distinct normal dependency **name and version pairs** below each
 root on `aarch64-apple-darwin`, including workspace libraries, with default
 features. They measure dependency reach. Build time and binary size were
-outside this measurement. The current 53-member workspace and the `tunnel-caller`,
-`tunnel-child-process`, `tunnel-cluster-runtime` and `tunnel-exit-core`
+outside this measurement. The current 54-member workspace and the `tunnel-caller`,
+`tunnel-child-process`, `tunnel-cluster-runtime`, `tunnel-relay-engine` and `tunnel-exit-core`
 boundaries are checked by the offline script below; they were not part of this
 historical count.
 
@@ -131,7 +133,7 @@ cargo tree --locked -p tunnel-cluster --edges normal --target aarch64-apple-darw
   | awk '{print $1, $2}' | LC_ALL=C sort -u | awk 'END {print NR - 1}'
 ```
 
-## Ten reusable boundaries
+## Reusable boundaries
 
 Arrows show normal Cargo dependencies. Compatibility re-exports let
 callers mix the original and new paths without conversions.
@@ -140,8 +142,12 @@ callers mix the original and new paths without conversions.
 flowchart LR
     profiles["MCP, ACP and CUA profiles"] --> http["tunnel-http-forward"]
     bridge["tunnel-http-bridge"] --> http
-    relay["tunnel-relay"] --> ninep["tunnel-fs-ninep"]
-    relay --> clusterRuntime["tunnel-cluster-runtime"]
+    relay["tunnel-relay"] --> engine["tunnel-relay-engine"]
+    relay -->|public feature| public["tunnel-public"]
+    relay -->|t3-connect feature| t3["t3-connect"]
+    engine --> ninep["tunnel-fs-ninep"]
+    engine --> bridge
+    engine --> clusterRuntime["tunnel-cluster-runtime"]
     clusterRuntime --> cluster["tunnel-cluster"]
     clusterRuntime --> catalog["tunnel-catalog"]
     clusterRuntime --> transport["tunnel-transport"]
@@ -157,7 +163,7 @@ flowchart LR
     caller --> tls
     transport --> tls
     exitCore -->|masque feature| masque["tunnel-masque"]
-    relay --> masque
+    engine --> masque
     masque --> tls
     masque --> protocol
     transport --> rush["tunnel-rush"]
@@ -188,8 +194,8 @@ excludes the bridge and Tokio and retains the host allowlist.
 [`tunnel-fs-ninep::record`](../crates/tunnel-fs-ninep/src/record.rs) owns the
 device record codec. [`tunnel-fs-core`](../crates/tunnel-fs-core/src/lib.rs)
 owns `default_limits` and `close_reason`. The provider re-exports all three.
-The [relay endpoint](../crates/tunnel-relay/src/http/fs.rs) and
-[relay actor](../crates/tunnel-relay/src/actor.rs) can use these without
+The [relay endpoint](../crates/tunnel-relay-engine/src/http/fs.rs) and
+[relay actor](../crates/tunnel-relay-engine/src/actor.rs) can use these without
 linking `tunnel-fs-provider` or `tunnel-fs-host`.
 
 Each consumer WebSocket binary message holds one complete 9P message.
@@ -239,7 +245,7 @@ paths must not be described as direct ML-DSA deployments.
   connector, socket role, version and ticket bindings.
 * The client pins one credential pair for its supervisor epoch. It retains
   local storage, renewal, proxies and dialing.
-* The [relay](../crates/tunnel-relay/src/http/device_proof.rs) verifies each
+* The [relay](../crates/tunnel-relay-engine/src/http/device_proof.rs) verifies each
   device socket by mTLS or protocol proof. It owns challenge consumption,
   ticket admission and catalog checks. Parsing a certificate alone proves
   no identity. Test UUID equivalence and exact signed identifier spelling
@@ -292,7 +298,7 @@ targets the relay’s own device endpoint. It needs no additional deployment.
 `tunnel-protocol` owns the shared control and data protocol identifiers.
 
 The [device](../crates/tunnel-exit-node/src/lib.rs) selects one transport
-per session through `tunnel-exit-core`. [Relay admission](../crates/tunnel-relay/src/http/masque.rs)
+per session through `tunnel-exit-core`. [Relay admission](../crates/tunnel-relay-engine/src/http/masque.rs)
 checks identity and reserves the same permits as the WebSocket path.
 Ticket consumption, grant checks, rotation, replay and private peer routing
 remain in the existing actors. See the [selection rules](device-transports.md#when-auto-can-switch).
@@ -343,10 +349,38 @@ feature is enabled). [`tunnel-exit-node`](../crates/tunnel-exit-node/src/lib.rs)
 remains the full CLI, credential-lifecycle, supervisor, IPC and built-in
 exporter facade and re-exports the core types for compatibility.
 
+### 10. Separate `tunnel-relay-engine` from the `tunnel-relay` product
+
+[`tunnel-relay-engine`](../crates/tunnel-relay-engine/src/lib.rs) owns the
+[session actor](../crates/tunnel-relay-engine/src/actor.rs), the
+[HTTP, WebSocket, MASQUE and 9P ingress](../crates/tunnel-relay-engine/src/http.rs),
+`EmbeddedIngress`, metrics and the typed
+[`RelayOptions` and `RelayLimits`](../crates/tunnel-relay-engine/src/config.rs).
+It reads no configuration file and opens no catalog. The boundary check forbids
+`tunnel-relay`, `tunnel-public`, `t3-connect`, the service profiles only the
+product selects, `toml`, `tracing-subscriber`, `rcgen` and every device-side crate.
+
+[`tunnel-relay`](../crates/tunnel-relay/src/lib.rs) is the binary and what puts
+a relay together: [`ServeConfig`](../crates/tunnel-relay/src/config.rs),
+[startup](../crates/tunnel-relay/src/startup.rs), provisioning, demo
+certificates and [public addresses](../crates/tunnel-relay/src/public.rs). It
+re-exports the engine, so existing imports name the same types.
+
+The engine asks two things of the program around it, both through
+[`RelayExtension`](../crates/tunnel-relay-engine/src/extension.rs) in
+`RelayOptions`: which catalog user stands for many clients, and which metric
+families to add to a scrape. The default adds nothing. Every start from a
+`ServeConfig` attaches the [product's answers](../crates/tunnel-relay/src/extension.rs).
+A program that calls `Relay::start` with its own options must set its own.
+
+`relay-napi` still depends on `tunnel-relay`. It starts from the same
+`ServeConfig`, membership bootstrap and credential files as the binary, and
+those belong to the product.
+
 ## Where further splits would pay off
 
 **Consolidate the protocol conversions.** The [client](../crates/tunnel-exit-core/src/m2_runtime/mod.rs)
-and [relay](../crates/tunnel-relay/src/actor.rs) both convert resume sequence
+and [relay](../crates/tunnel-relay-engine/src/actor.rs) both convert resume sequence
 snapshots. Keep conversions beside
 [`ResumeDirectionState::from_sequence_snapshot`](../crates/tunnel-protocol/src/rotation_control.rs).
 Test terminal sequences and zeroed local replay and reorder counters.
@@ -357,20 +391,20 @@ attempt and validators with the transition functions.
 **Keep narrowing the relay and transport seams.** `tunnel-cluster-runtime` and
 `tunnel-exit-core` split the cluster control plane and M2 device session engine
 away from the node facades, while keeping the
-[coordinator's recovery](../crates/tunnel-relay/src/actor_recovery_state.rs)
+[coordinator's recovery](../crates/tunnel-relay-engine/src/actor_recovery_state.rs)
 separate from the
 [device's different handshake](../crates/tunnel-exit-core/src/m2_runtime/recovery_state.rs).
 Keep those state machines as modules with transition-table tests, and preserve
-the boundaries below when factoring `tunnel-relay` or `tunnel-transport`
+the boundaries below when factoring `tunnel-relay-engine` or `tunnel-transport`
 further.
 
 | Relay / cluster code | Interface worth preserving |
 | --- | --- |
 | [`OwnerRouter`](../crates/tunnel-cluster-runtime/src/routing.rs) and [`PeerBindingProvider`](../crates/tunnel-cluster-runtime/src/peer_runtime.rs) | Resolve the authoritative owner and verify the destination before forwarding. Carry the full owner token in the first charged envelope. Keep membership and routing decisions out of the H3 driver. |
 | [`tunnel-transport`](../crates/tunnel-transport/src/lib.rs) listener vs. peer HTTP/3 | Gating or splitting the Axum public listener out of `tunnel-transport` would let `tunnel-cluster-runtime` drop transitive `axum` and WebSocket patch dependencies as well as its direct `axum` exclusion. |
-| [HTTP forwarding](../crates/tunnel-relay/src/http/forward.rs) | Separate profile selection, peer credit and carrier handling behind the existing reader and writer interfaces. Keep a single accounting owner for each hop. |
-| [Catalog ticket digest](../crates/tunnel-catalog/src/cluster.rs) and [relay locator](../crates/tunnel-relay/src/runtime.rs) | Give the catalog one digest function used by both callers. A digest locates a ticket. Only atomic consumption of the original ticket authorizes attachment. |
-| [`OwnerTask`](../crates/tunnel-cluster-runtime/src/owner_task.rs) and [consumer framing](../crates/tunnel-relay/src/consumer_framing.rs) | `OwnerTask` now lives in `tunnel-cluster-runtime`; keep public echo framing in `tunnel-relay` until another runtime needs it. |
+| [HTTP forwarding](../crates/tunnel-relay-engine/src/http/forward.rs) | Separate profile selection, peer credit and carrier handling behind the existing reader and writer interfaces. Keep a single accounting owner for each hop. |
+| [Catalog ticket digest](../crates/tunnel-catalog/src/cluster.rs) and [relay locator](../crates/tunnel-relay-engine/src/runtime.rs) | Give the catalog one digest function used by both callers. A digest locates a ticket. Only atomic consumption of the original ticket authorizes attachment. |
+| [`OwnerTask`](../crates/tunnel-cluster-runtime/src/owner_task.rs) and [consumer framing](../crates/tunnel-relay-engine/src/consumer_framing.rs) | `OwnerTask` now lives in `tunnel-cluster-runtime`; keep public echo framing in `tunnel-relay-engine` until another runtime needs it. |
 
 ## Where to keep ownership
 
@@ -401,11 +435,12 @@ further.
 
 ## Verification
 
-The [boundary check](../scripts/check-crate-boundaries.py) creates ten
+The [boundary check](../scripts/check-crate-boundaries.py) creates eleven
 independent Cargo projects covering the default, CUA-enabled and MASQUE-enabled
 device builds, service profiles, cluster authority values, relay, direct HTTPS
 caller, supervised child-process runtime (`tunnel-child-process`), relay cluster
-control plane (`tunnel-cluster-runtime`) and minimal M2 device runtime
+control plane (`tunnel-cluster-runtime`), relay engine
+(`tunnel-relay-engine`) and minimal M2 device runtime
 (`tunnel-exit-core`). It copies the repository lock into each temporary root and
 checks sources, dependency exclusions and allowed versions offline. The Linux CI
 job also compiles those projects and checks compatibility imports. [Task history](tasks.md)
@@ -494,7 +529,8 @@ cargo doc --locked --no-deps --lib --keep-going \
   -p tunnel-http-forward -p tunnel-http-bridge -p tunnel-fs-core \
   -p tunnel-fs-ninep -p tunnel-fs-provider -p tunnel-cluster -p tunnel-cluster-runtime \
   -p tunnel-catalog -p tunnel-transport -p tunnel-mcp -p tunnel-acp -p tunnel-cua \
-  -p tunnel-child-process -p tunnel-exit-core -p tunnel-exit-node -p tunnel-relay
+  -p tunnel-child-process -p tunnel-exit-core -p tunnel-exit-node \
+  -p tunnel-relay-engine -p tunnel-relay
 cargo doc --locked --no-deps --lib --keep-going \
   -p tunnel-cua-device -p tunnel-cua-export -p tunnel-exit-node --features tunnel-exit-node/cua
 python3 scripts/test_guard_anchors.py

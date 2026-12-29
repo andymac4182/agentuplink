@@ -901,6 +901,7 @@ async fn m0_03_a_scrape_names_the_post_bootstrap_unready_cause() {
         Some(peer),
         crate::health::ReadinessChecks::default(),
         Default::default(),
+        Arc::new(crate::NoExtension),
     );
     let scrape = |app: axum::Router| async move {
         let response = app

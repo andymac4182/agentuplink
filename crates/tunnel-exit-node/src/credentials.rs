@@ -487,7 +487,7 @@ pub fn verify_device_role(
     // Compare as the relay does: it parses the SAN identifier and the HELLO's
     // `connector_id` (which is `device_id`) with `str::parse::<Uuid>` and
     // compares the values (`begin_register_control` and `validate_hello` in
-    // `crates/tunnel-relay/src/actor.rs`; `provision-catalog` parses
+    // `crates/tunnel-relay-engine/src/actor.rs`; `provision-catalog` parses
     // `device.id` the same way).  A byte comparison refused an uppercase or
     // hyphen-less `device_id` the relay accepts.  No crate shared by the
     // client and the relay holds this parse, so it is repeated here.

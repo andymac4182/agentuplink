@@ -3,7 +3,8 @@
 
 The relay's metrics vocabulary is deliberately closed.  This check keeps the
 Prometheus rules tied to the metric families and label keys actually rendered
-by ``crates/tunnel-relay/src/metrics.rs``.  It does not contact Prometheus, a
+by ``crates/tunnel-relay-engine/src/metrics.rs`` and the product families
+``crates/tunnel-relay/src/extension.rs`` adds to it.  It does not contact Prometheus, a
 relay, Redis, CloudFront, or any other service.
 """
 
@@ -16,7 +17,10 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 MONITORING = ROOT / "deploy" / "monitoring"
-METRICS_SOURCE = ROOT / "crates" / "tunnel-relay" / "src" / "metrics.rs"
+METRICS_SOURCES = (
+    ROOT / "crates" / "tunnel-relay-engine" / "src" / "metrics.rs",
+    ROOT / "crates" / "tunnel-relay" / "src" / "extension.rs",
+)
 PROMETHEUS = MONITORING / "prometheus.yml"
 TARGETS = MONITORING / "agent-uplink-relays.example.yml"
 ALERTS = MONITORING / "alerts.yml"
@@ -26,7 +30,7 @@ ALERT_RE = re.compile(r"^\s*-\s+alert:\s*([A-Za-z][A-Za-z0-9_]*)\s*$", re.MULTIL
 SELECTOR_RE = re.compile(r"\b(tunnel_relay_[A-Za-z0-9_]+)\{([^{}]*)\}")
 LABEL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:!?=~?)\s*")
 
-# These are the fixed labels rendered by metrics.rs.  ``job`` and ``instance``
+# These are the fixed labels rendered by those sources.  ``job`` and ``instance``
 # are Prometheus target labels added by the scrape, not relay metric labels.
 METRIC_LABELS: dict[str, frozenset[str]] = {
     "tunnel_relay_build_info": frozenset({"version", "commit"}),
@@ -96,7 +100,7 @@ def check_bundle() -> tuple[int, int]:
     prometheus = _read(PROMETHEUS)
     targets = _read(TARGETS)
     alerts = _read(ALERTS)
-    metrics_source = _read(METRICS_SOURCE)
+    metrics_source = "\n".join(_read(source) for source in METRICS_SOURCES)
 
     source_metrics = set(METRIC_RE.findall(metrics_source))
     rule_metrics = set(METRIC_RE.findall(alerts))

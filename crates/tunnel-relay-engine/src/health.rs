@@ -33,7 +33,7 @@ use crate::{
 /// The background readiness checks besides the peer runtime, each only when
 /// the relay runs it.
 #[derive(Clone, Default)]
-pub(crate) struct ReadinessChecks {
+pub struct ReadinessChecks {
     /// A single relay's Redis authority state (M6-C67).
     pub(crate) authority: Option<Arc<AuthorityReadiness>>,
     /// The relay's clock offset from Redis (M7-C175).
@@ -92,7 +92,7 @@ impl RelayReadiness {
 
     /// Share the very same local checks with load sampling, the private
     /// probe response and the actor's queued release guard.
-    pub(crate) fn track_settling(&self) {
+    pub fn track_settling(&self) {
         if let Some(peer) = &self.peer {
             peer.track_load_readiness(Arc::new(self.checks.clone()));
         }

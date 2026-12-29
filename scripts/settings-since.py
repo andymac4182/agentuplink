@@ -165,7 +165,8 @@ class Types:
         options = self.found.get(name.rsplit("::", 1)[-1], [])
         last = name.rsplit("::", 1)[-1]
         used = re.findall(rf"\buse ([\w:]+)::(?:\{{[^}}]*\b)?{last}\b", self.texts[path])
-        crates = [n.split("::")[0].replace("_", "-") for n in [*used, name] if "::" in n]
+        # A `use` names its crate even with no module after it.
+        crates = [n.split("::")[0].replace("_", "-") for n in [*used, *([name] if "::" in name else [])]]
         for near in (lambda p: p == path, lambda p: any(p.startswith(f"crates/{c}/") for c in crates),
                      lambda p: p.split("/")[1] == path.split("/")[1], lambda p: True):
             some = [o for o in options if near(o[0])]

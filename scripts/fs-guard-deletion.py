@@ -127,7 +127,7 @@ IDENTITY = CRATE / "src" / "identity.rs"
 PROVIDER = REPO / "crates" / "tunnel-fs-provider"
 PROVIDER_SRC = PROVIDER / "src" / "provider.rs"
 METADATA = CRATE / "src" / "metadata.rs"
-RELAY = REPO / "crates" / "tunnel-relay"
+RELAY = REPO / "crates" / "tunnel-relay-engine"
 RELAY_FS = RELAY / "src" / "http" / "fs.rs"
 RELAY_ACTOR_INBOUND = RELAY / "src" / "actor" / "inbound.rs"
 RELAY_ACTOR_TEARDOWN = RELAY / "src" / "actor" / "teardown.rs"
@@ -1521,7 +1521,7 @@ GATE4_TEST = [
     "-p",
     "tunnel-fs-provider",
     "-p",
-    "tunnel-relay",
+    "tunnel-relay-engine",
     "-p",
     "tunnel-exit-node",
     "--lib",

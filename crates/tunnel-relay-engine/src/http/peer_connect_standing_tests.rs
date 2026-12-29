@@ -117,7 +117,7 @@ async fn a_connect_keeps_its_connection_on_a_full_listener() {
                     "operations": operations,
                     (crate::HTTP_FORWARD_PROFILE_CAPABILITY):
                         tunnel_http_forward::proxy::PROFILE_ID,
-                    (crate::provisioning::PROXY_OPTIONS_CAPABILITY): { "connect": true },
+                    (crate::service_capabilities::PROXY_OPTIONS_CAPABILITY): { "connect": true },
                 }),
                 version: 2,
                 active: true,

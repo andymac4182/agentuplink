@@ -311,7 +311,7 @@ async fn a_kept_list_for_requests_serves_no_connect() {
     let second = other.key.device_id;
     let mut takes_both = member(second, group);
     takes_both.capabilities["operations"] = serde_json::json!([requests, connects]);
-    takes_both.capabilities[crate::provisioning::PROXY_OPTIONS_CAPABILITY] =
+    takes_both.capabilities[crate::service_capabilities::PROXY_OPTIONS_CAPABILITY] =
         serde_json::json!({ "connect": true });
     let may = |principal_id, exit, operations: &[&str]| GrantSpec {
         principal_id,

@@ -112,7 +112,7 @@ The following fields are independent **interval counts** in both windows.
   older exports. Neither Redis commandstats, due rows, disk saves nor the
   minimum possible batch count can supply this field. The checker cannot
   authenticate the source of a supplied count.
-- `due` contains three [maintenance due dispatch deltas](../crates/tunnel-relay/src/metrics.rs).
+- `due` contains three [maintenance due dispatch deltas](../crates/tunnel-relay-engine/src/metrics.rs).
   They can include uncertain readbacks. Require zero `unknown_writes`
   (including tickets), `readbacks`, `renew_errors`, `retries` and
   `boundary_pending` (unresolved maintenance, partial tickets or other
@@ -141,7 +141,7 @@ and unrelated commands. A mismatch can mean the calibration drifted.
   `A = SISMEMBER / 2` and ingress `Q = SMEMBERS`. Check `A − Q` against
   cross-relay requests. With `E = EVALSHA + EVAL − NOSCRIPT`, the load
   minus idle difference in `TIME − E`, divided by two, estimates challenge
-  reads. Each [challenge](../crates/tunnel-relay/src/actor_renewal_repeat.rs)
+  reads. Each [challenge](../crates/tunnel-relay-engine/src/actor_renewal_repeat.rs)
   uses three TIME calls. Compare to one per request plus refreshes.
 - Check standalone owner reads against two per replacement plus one per
   forwarded attachment. Device reads include two per rotation, identity-only

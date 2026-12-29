@@ -1,0 +1,88 @@
+[package]
+name = "tunnel-relay-engine"
+description = "Reusable relay engine: device session actor, HTTP, WebSocket, MASQUE and 9P ingress, and the embedded relay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = { version = "0.8.9", features = ["ws"] }
+base64 = "0.23.1"
+bytes = "1.12.2"
+chrono = { version = "0.4.46", features = ["clock"] }
+foldhash = "0.2.0"
+futures-util = "0.3.34"
+http = "1.6.0"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+quinn.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tokio = { version = "1.54.2", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tower = "0.5.3"
+tracing = "0.1.45"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+x509-parser = "0.18.1"
+tunnel-core.workspace = true
+tunnel-catalog = { path = "../tunnel-catalog" }
+tunnel-cluster = { path = "../tunnel-cluster" }
+tunnel-cluster-runtime = { path = "../tunnel-cluster-runtime" }
+tunnel-connect = { path = "../tunnel-connect" }
+tunnel-connector = { path = "../tunnel-connector" }
+# Gate 4 needs the shared filesystem vocabulary at the relay: the descriptor
+# and its capability model (gate 1), the consumer WebSocket decode rule (gate
+# 3), and the device-to-relay record framing that carries a close code.
+tunnel-fs-core = { path = "../tunnel-fs-core" }
+tunnel-fs-ninep = { path = "../tunnel-fs-ninep" }
+tunnel-http-bridge = { path = "../tunnel-http-bridge" }
+tunnel-http-forward = { path = "../tunnel-http-forward", features = ["serde"] }
+tunnel-masque = { path = "../tunnel-masque" }
+tunnel-mcp = { path = "../tunnel-mcp" }
+tunnel-protocol = { path = "../tunnel-protocol" }
+tunnel-tcp-start = { path = "../tunnel-tcp-start" }
+tunnel-transport = { path = "../tunnel-transport" }
+
+# `tunnel-relay` has a feature of the same name for each of these but the last,
+# and turns this one on with it. All are off by default.
+[features]
+# DEP-25. Fixed TLS negotiation diagnostics on the public listeners.
+tls-refusal-diagnostics = ["tunnel-transport/tls-refusal-diagnostics"]
+# The vendored Quinn is shared by MASQUE and private HTTP/3 in this build.
+compact-quic-events = ["tunnel-masque/compact-quic-events"]
+# Keep one-use data tickets on the owner. Redis still decides admission.
+relay-local-tickets = []
+rolling-update = ["tunnel-cluster-runtime/rolling-update"]
+# Trial for authenticated HTTP/2 device connections on a listener that makes room.
+h2-release-router = ["tunnel-transport/h2-release-router"]
+# E1-33: `DepartureBarrier` and the shard samples, for `tunnel-test-harness`
+# alone; never in a shipped build.
+test-hooks = ["tunnel-cluster-runtime/test-hooks"]
+# The admission registry, for `tunnel-relay`'s own unit tests (enabled only via
+# its `[dev-dependencies]`, never in shipped builds).
+test-support = []
+
+[dev-dependencies]
+async-trait = "0.1.92"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+hyper = { version = "1.13.1", features = ["http1", "http2", "client"] }
+jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
+rcgen.workspace = true
+time = "0.3.55"
+tokio = { version = "1.54.2", features = ["test-util"] }
+tokio-rustls.workspace = true
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "__rustls-tls"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
+tunnel-acp = { path = "../tunnel-acp" }
+tunnel-cluster-runtime = { path = "../tunnel-cluster-runtime", features = ["test-support"] }
+tunnel-cua = { path = "../tunnel-cua" }
+
+[lints]
+workspace = true

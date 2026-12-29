@@ -399,7 +399,7 @@ The next message and any rotation barrier stay behind the pending send.
 The relay keeps at most one unsent Pong while the writer is blocked.
 It answers the most recent pending Ping, following the same rule as
 [WebSocket Pong](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.5.3).
-The [wire tests](../crates/tunnel-relay/src/http/masque/duplex/wire.rs)
+The [wire tests](../crates/tunnel-relay-engine/src/http/masque/duplex/wire.rs)
 fill the standard 256 KiB stream on both carriers. The peer withholds
 reads until its own message arrives. Reading only after a completed
 send would leave both sides waiting.

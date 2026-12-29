@@ -692,6 +692,7 @@ PIN_WAIT_CASES: list[Case] = [
 #: `PeerRuntime::is_ready`, with every other readiness input held true, and
 #: shows the transport refusing a real dial with the same empty set.
 RELAY = REPO / "crates" / "tunnel-relay"
+RELAY_ENGINE = REPO / "crates" / "tunnel-relay-engine"
 CLUSTER_RUNTIME = REPO / "crates" / "tunnel-cluster-runtime"
 PEER_RUNTIME = CLUSTER_RUNTIME / "src" / "peer_runtime.rs"
 
@@ -916,18 +917,18 @@ MEMBERSHIP_REBIND_UNIT_CASES: list[Case] = [
 #: the code before either fix and go red there.  The real-binary gates
 #: (`m7c92_...` and `m7c93_...` in `m6_provisioning_process.rs`) need Redis
 #: and are run by `scripts/m6-provisioning-verify.sh`, not here.
-ACTOR = RELAY / "src" / "actor.rs"
-ACTOR_COMPLETION = RELAY / "src" / "actor" / "completion.rs"
-ACTOR_DISPATCH = RELAY / "src" / "actor" / "dispatch.rs"
-ACTOR_INBOUND = RELAY / "src" / "actor" / "inbound.rs"
-ACTOR_ROTATION = RELAY / "src" / "actor" / "rotation.rs"
-ACTOR_SESSION = RELAY / "src" / "actor" / "session.rs"
-ACTOR_TEARDOWN = RELAY / "src" / "actor" / "teardown.rs"
+ACTOR = RELAY_ENGINE / "src" / "actor.rs"
+ACTOR_COMPLETION = RELAY_ENGINE / "src" / "actor" / "completion.rs"
+ACTOR_DISPATCH = RELAY_ENGINE / "src" / "actor" / "dispatch.rs"
+ACTOR_INBOUND = RELAY_ENGINE / "src" / "actor" / "inbound.rs"
+ACTOR_ROTATION = RELAY_ENGINE / "src" / "actor" / "rotation.rs"
+ACTOR_SESSION = RELAY_ENGINE / "src" / "actor" / "session.rs"
+ACTOR_TEARDOWN = RELAY_ENGINE / "src" / "actor" / "teardown.rs"
 UNARY_ECHO_TEST = [
     "cargo",
     "test",
     "-p",
-    "tunnel-relay",
+    "tunnel-relay-engine",
     "--locked",
     "--no-fail-fast",
     "--lib",
@@ -1297,15 +1298,15 @@ WIRE_CASES: list[Case] = [
 #: the check an expired entry is kept and the actor loop's deadline branch
 #: fires again at once, so the paused-time run-loop test livelocks instead of
 #: going red (measured: the first form of the case timed out).
-FREEZE_HOLD = RELAY / "src" / "actor_freeze_hold.rs"
-RELAY_HTTP = RELAY / "src" / "http.rs"
-RELAY_HTTP_ERRORS = RELAY / "src" / "http" / "errors.rs"
-RELAY_FS = RELAY / "src" / "http" / "fs.rs"
+FREEZE_HOLD = RELAY_ENGINE / "src" / "actor_freeze_hold.rs"
+RELAY_HTTP = RELAY_ENGINE / "src" / "http.rs"
+RELAY_HTTP_ERRORS = RELAY_ENGINE / "src" / "http" / "errors.rs"
+RELAY_FS = RELAY_ENGINE / "src" / "http" / "fs.rs"
 FREEZE_HOLD_TEST = [
     "cargo",
     "test",
     "-p",
-    "tunnel-relay",
+    "tunnel-relay-engine",
     "--locked",
     "--no-fail-fast",
     "--lib",
@@ -1550,7 +1551,7 @@ FORGET_AT_CLOSE_TEST = [
     "cargo",
     "test",
     "-p",
-    "tunnel-relay",
+    "tunnel-relay-engine",
     "--locked",
     "--no-fail-fast",
     "--lib",
@@ -1613,7 +1614,7 @@ M7_CONNECTOR_RELAY_TEST = [
     "cargo",
     "test",
     "-p",
-    "tunnel-relay",
+    "tunnel-relay-engine",
     "--locked",
     "--no-fail-fast",
     "--lib",
@@ -1623,8 +1624,8 @@ M7_CONNECTOR_RELAY_TEST = [
 ]
 PEER_H3 = "http::peer_cleanup_tests::peer_cleanup_h3_tests::"
 PEER_RUNTIME = CLUSTER_RUNTIME / "src" / "peer_runtime.rs"
-RELAY_HTTP = RELAY / "src" / "http.rs"
-RELAY_PEER_INGRESS = RELAY / "src" / "http" / "peer_ingress.rs"
+RELAY_HTTP = RELAY_ENGINE / "src" / "http.rs"
+RELAY_PEER_INGRESS = RELAY_ENGINE / "src" / "http" / "peer_ingress.rs"
 M7_CONNECTOR_RELAY_CASES: list[Case] = [
     Case(
         # M7-C109: count a closed stream until the connector's own terminal.
@@ -2229,12 +2230,12 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
 #: Without the header a standard MCP client that has no token cannot
 #: discover the authorization server, and nothing else in the relay would go
 #: red: the refusal's status, code and message are unchanged.
-RELAY_FORWARD = RELAY / "src" / "http" / "forward.rs"
+RELAY_FORWARD = RELAY_ENGINE / "src" / "http" / "forward.rs"
 AUTHORIZATION_TEST = [
     "cargo",
     "test",
     "-p",
-    "tunnel-relay",
+    "tunnel-relay-engine",
     "--locked",
     "--no-fail-fast",
     "--lib",
@@ -2266,7 +2267,7 @@ AUTHORIZATION_CASES: list[Case] = [
         "the challenge scope is the published scope set",
         [
             (
-                RELAY / "src" / "http" / "forward" / "authorization.rs",
+                RELAY_ENGINE / "src" / "http" / "forward" / "authorization.rs",
                 '    parameters.push(format!("scope=\\"{}\\"", scopes.join(" ")));\n',
                 '    let _ = scopes;\n'
                 '    parameters.push(format!("scope=\\"{}\\"", crate::HTTP_FORWARD_OPERATION));\n',
@@ -2329,7 +2330,7 @@ OWNER_WATCH_TEST = [
     "cargo",
     "test",
     "-p",
-    "tunnel-relay",
+    "tunnel-relay-engine",
     "--locked",
     "--no-fail-fast",
     "--lib",
@@ -2412,12 +2413,12 @@ OWNER_WATCH_CASES: list[Case] = [
 #: **M3-22: a live stream keeps its own rotation observations.**  The
 #: relay-wide ring can evict them within one rotation over more than 64
 #: streams.
-ACTOR_HTTP_STREAM = RELAY / "src" / "actor_http_stream.rs"
+ACTOR_HTTP_STREAM = RELAY_ENGINE / "src" / "actor_http_stream.rs"
 STREAM_OBSERVATIONS_TEST = [
     "cargo",
     "test",
     "-p",
-    "tunnel-relay",
+    "tunnel-relay-engine",
     "--locked",
     "--no-fail-fast",
     "--lib",
@@ -2462,7 +2463,7 @@ SUITES: list[Suite] = [
         MEMBERSHIP_REBIND_UNIT_TEST,
         MEMBERSHIP_REBIND_UNIT_CASES,
     ),
-    Suite("m7c92-unary-echo", [RELAY], UNARY_ECHO_TEST, UNARY_ECHO_CASES),
+    Suite("m7c92-unary-echo", [RELAY_ENGINE], UNARY_ECHO_TEST, UNARY_ECHO_CASES),
     Suite(
         "m7c97-retiring-admission",
         [EXIT_CORE],
@@ -2472,11 +2473,11 @@ SUITES: list[Suite] = [
     Suite("m3c32-release", [BRIDGE], RELEASE_TEST, RELEASE_CASES),
     Suite("m3c32-release-race", [BRIDGE], RELEASE_RACE_TEST, RELEASE_RACE_CASES),
     Suite("m3c33-m3c15-freeze-resend", [HARNESS], WIRE_TEST, WIRE_CASES),
-    Suite("m3c15-freeze-hold", [RELAY, CLUSTER_RUNTIME], FREEZE_HOLD_TEST, FREEZE_HOLD_CASES),
-    Suite("m3c31-forget-at-close", [RELAY], FORGET_AT_CLOSE_TEST, FORGET_AT_CLOSE_CASES),
+    Suite("m3c15-freeze-hold", [RELAY_ENGINE, CLUSTER_RUNTIME], FREEZE_HOLD_TEST, FREEZE_HOLD_CASES),
+    Suite("m3c31-forget-at-close", [RELAY_ENGINE], FORGET_AT_CLOSE_TEST, FORGET_AT_CLOSE_CASES),
     Suite(
         "m7-connector-relay",
-        [RELAY, CLUSTER_RUNTIME],
+        [RELAY_ENGINE, CLUSTER_RUNTIME],
         M7_CONNECTOR_RELAY_TEST,
         M7_CONNECTOR_RELAY_CASES,
     ),
@@ -2492,17 +2493,17 @@ SUITES: list[Suite] = [
         HTTP_FORWARD_REPLY_TEST,
         HTTP_FORWARD_REPLY_CASES,
     ),
-    Suite("m3c11-authorization", [RELAY], AUTHORIZATION_TEST, AUTHORIZATION_CASES),
+    Suite("m3c11-authorization", [RELAY_ENGINE], AUTHORIZATION_TEST, AUTHORIZATION_CASES),
     Suite(
         "m3c16-revoked-sessions",
         [EXPORT, FIXTURE],
         REVOKED_SESSIONS_TEST,
         REVOKED_SESSIONS_CASES,
     ),
-    Suite("m3c16-owner-watch", [RELAY], OWNER_WATCH_TEST, OWNER_WATCH_CASES),
+    Suite("m3c16-owner-watch", [RELAY_ENGINE], OWNER_WATCH_TEST, OWNER_WATCH_CASES),
     Suite(
         "m3c22-stream-observations",
-        [RELAY],
+        [RELAY_ENGINE],
         STREAM_OBSERVATIONS_TEST,
         STREAM_OBSERVATIONS_CASES,
     ),

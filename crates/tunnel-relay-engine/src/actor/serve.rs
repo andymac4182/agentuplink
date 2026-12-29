@@ -10,14 +10,14 @@ pub(super) fn validate_embedded_options(embedded: &EmbeddedOptions) -> Result<()
         ));
     }
     if let Some(prefix) = &embedded.path_prefix
-        && !crate::config::embedded_path_prefix_is_valid(prefix)
+        && !crate::embedded_rules::embedded_path_prefix_is_valid(prefix)
     {
         return Err(RelayError::Config(
             "embedded path_prefix must be 1..=128 bytes of `/segment` parts using ASCII letters, digits, `.`, `-`, `_` or `~`".to_owned(),
         ));
     }
     if let Some(refusal) =
-        crate::config::embedded_drop_request_headers_refusal(&embedded.drop_request_headers)
+        crate::embedded_rules::embedded_drop_request_headers_refusal(&embedded.drop_request_headers)
     {
         return Err(RelayError::Config(refusal.to_owned()));
     }
@@ -204,6 +204,8 @@ pub struct RunningRelay {
     pub(super) readiness: crate::health::ReadinessChecks,
     /// The device listener's `device_tcp_slow_start` counters, for the same.
     pub(super) device_tcp_start: tunnel_tcp_start::TcpStart,
+    /// What the program around this relay adds to its scrape.
+    pub(super) extension: Arc<dyn crate::RelayExtension>,
     /// The consumer listener's address.  Unspecified (`0.0.0.0:0`) for an
     /// embedded relay, which opens no public listener.
     pub consumer_addr: std::net::SocketAddr,
@@ -438,7 +440,8 @@ pub(super) fn embedded_prefixed_router(prefix: &str, merged: Router) -> Router {
     )
 }
 
-pub(crate) enum PublicListeners {
+/// What a relay serves its public routes on.
+pub enum PublicListeners {
     /// The relay's own TLS listeners.
     Sockets {
         consumer_listener: TcpListener,
@@ -488,9 +491,15 @@ impl RunningRelay {
         self.embedded.as_ref()
     }
 
+    /// The actor's handle: what a router of the caller's own is built over.
+    #[must_use]
+    pub fn handle(&self) -> &RelayHandle {
+        &self.handle
+    }
+
     /// The runtime that reaches the other relays of a cluster.
-    #[cfg(feature = "public")]
-    pub(crate) fn peer_runtime(&self) -> Option<Arc<crate::PeerRuntime>> {
+    #[must_use]
+    pub fn peer_runtime(&self) -> Option<Arc<crate::PeerRuntime>> {
         self.peer_runtime.clone()
     }
 
@@ -530,6 +539,7 @@ impl RunningRelay {
             self.peer_runtime.clone(),
             self.readiness.clone(),
             self.device_tcp_start.clone(),
+            Arc::clone(&self.extension),
         )
     }
 
@@ -857,7 +867,7 @@ impl Relay {
         consumer_tls: Arc<rustls::ServerConfig>,
         device_tls: Arc<rustls::ServerConfig>,
     ) -> Result<RunningRelay, RelayError> {
-        Self::start_inner(
+        Self::start_on(
             options,
             catalog,
             PublicListeners::Sockets {
@@ -884,7 +894,7 @@ impl Relay {
         device_tls: Arc<rustls::ServerConfig>,
         listener_options: ListenerSocketOptions,
     ) -> Result<RunningRelay, RelayError> {
-        Self::start_inner(
+        Self::start_on(
             options,
             catalog,
             PublicListeners::Sockets {
@@ -948,7 +958,7 @@ impl Relay {
         peer_runtime: Arc<crate::PeerRuntime>,
         listener_options: ListenerSocketOptions,
     ) -> Result<RunningRelay, RelayError> {
-        Self::start_inner(
+        Self::start_on(
             options,
             catalog,
             PublicListeners::Sockets {
@@ -975,7 +985,7 @@ impl Relay {
         listener_options: ListenerSocketOptions,
         embedded: EmbeddedOptions,
     ) -> Result<RunningRelay, RelayError> {
-        Self::start_inner(
+        Self::start_on(
             options,
             catalog,
             PublicListeners::Embedded(embedded),
@@ -985,7 +995,13 @@ impl Relay {
         .await
     }
 
-    pub(crate) async fn start_inner(
+    /// Start a relay on `listeners`.  Every other start is this one with some
+    /// of its inputs chosen.
+    ///
+    /// # Errors
+    /// Options outside their bounds, listener options that contradict each
+    /// other, or a peer or listener that cannot start.
+    pub async fn start_on(
         options: RelayOptions,
         catalog: SharedCatalog,
         listeners: PublicListeners,
@@ -1098,6 +1114,7 @@ impl Relay {
         let handle =
             RelayHandle::spawn_with_node_fence(options.clone(), catalog.clone(), node_fence);
         let cancel = options.shutdown.clone();
+        let extension = Arc::clone(&options.extension);
         #[cfg(test)]
         if listener_options.fail_start_after_node_fence {
             cancel.cancel();
@@ -1467,6 +1484,7 @@ impl Relay {
             peer_stop,
             readiness,
             device_tcp_start,
+            extension,
             consumer_addr,
             device_addr,
             embedded,

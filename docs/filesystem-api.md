@@ -438,8 +438,8 @@ Four defects were found in the TypeScript and none in this crate or in the fixtu
 ### Pinned in code (gate 4)
 
 Gate 4 covers the descriptor, WSS upgrade, dispatcher and read path. The
-[endpoint](../crates/tunnel-relay/src/http/fs.rs) and its
-[peer path](../crates/tunnel-relay/src/http/fs/peer.rs) share one owner
+[endpoint](../crates/tunnel-relay-engine/src/http/fs.rs) and its
+[peer path](../crates/tunnel-relay-engine/src/http/fs/peer.rs) share one owner
 pump and a portable [record decoder](../crates/tunnel-fs-ninep/src/record.rs).
 Only the device needs [the provider](../crates/tunnel-fs-provider),
 [connector](../crates/tunnel-exit-node/src/fs_export.rs) and

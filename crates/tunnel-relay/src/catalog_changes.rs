@@ -614,9 +614,9 @@ impl ServicePlan {
         // A boolean opt-in is included only when true; missing and false
         // remain absent from the catalog and from this dry-run summary.
         for capability in [
-            crate::http::forward::HTTP_FORWARD_PROFILE_CAPABILITY,
-            crate::provisioning::EXIT_NODE_GROUP_ID_CAPABILITY,
-            crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY,
+            crate::HTTP_FORWARD_PROFILE_CAPABILITY,
+            crate::service_capabilities::EXIT_NODE_GROUP_ID_CAPABILITY,
+            crate::service_capabilities::FORWARD_AUTHORIZATION_CAPABILITY,
             crate::FS_CASE_SENSITIVITY_CAPABILITY,
         ] {
             if let Some(value) = self
@@ -626,7 +626,8 @@ impl ServicePlan {
                 .and_then(serde_json::Value::as_str)
             {
                 summary.push_str(&format!(" {capability}={value}"));
-            } else if crate::provisioning::opted_in(&self.service.capabilities, capability) {
+            } else if crate::service_capabilities::opted_in(&self.service.capabilities, capability)
+            {
                 summary.push_str(&format!(" {capability}=true"));
             }
         }
@@ -1080,7 +1081,7 @@ fn with_body_zstd(
 ) -> Result<serde_json::Value, ProvisioningError> {
     let profile = service
         .capabilities
-        .get(crate::http::forward::HTTP_FORWARD_PROFILE_CAPABILITY)
+        .get(crate::HTTP_FORWARD_PROFILE_CAPABILITY)
         .and_then(serde_json::Value::as_str);
     if service.service_type != crate::HTTP_FORWARD_SERVICE_TYPE
         || profile != Some(tunnel_http_forward::proxy::PROFILE_ID)
@@ -1092,7 +1093,7 @@ fn with_body_zstd(
         )));
     }
     let mut capabilities = service.capabilities.clone();
-    capabilities[crate::provisioning::HTTP_BODY_ZSTD_CAPABILITY] = allowed.into();
+    capabilities[crate::service_capabilities::HTTP_BODY_ZSTD_CAPABILITY] = allowed.into();
     Ok(capabilities)
 }
 
@@ -1292,7 +1293,10 @@ mod tests {
         );
         for allowed in [true, false] {
             let changed = with_body_zstd(&proxy, allowed).unwrap();
-            assert_eq!(crate::provisioning::allows_body_zstd(&changed), allowed);
+            assert_eq!(
+                crate::service_capabilities::allows_body_zstd(&changed),
+                allowed
+            );
             let mut expected = proxy.capabilities.clone();
             expected["http_body_zstd"] = allowed.into();
             assert_eq!(changed, expected, "nothing else changes");
@@ -1774,7 +1778,7 @@ mod tests {
         let plan =
             plan_add_service(&proxy, &["http-proxy-v1".to_owned()]).expect("proxy group service");
         assert_eq!(
-            plan.service.capabilities[crate::provisioning::EXIT_NODE_GROUP_ID_CAPABILITY],
+            plan.service.capabilities[crate::service_capabilities::EXIT_NODE_GROUP_ID_CAPABILITY],
             serde_json::Value::String(group.into())
         );
         assert!(
@@ -1792,7 +1796,8 @@ mod tests {
         let plan = plan_add_service(&forwarding, &["http-proxy-v1".to_owned()])
             .expect("proxy authorization forwarding opt-in");
         assert_eq!(
-            plan.service.capabilities[crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY],
+            plan.service.capabilities
+                [crate::service_capabilities::FORWARD_AUTHORIZATION_CAPABILITY],
             serde_json::Value::Bool(true)
         );
         assert!(plan.summary().contains("forward_authorization=true"));
@@ -1809,7 +1814,7 @@ mod tests {
         assert!(
             plan.service
                 .capabilities
-                .get(crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY)
+                .get(crate::service_capabilities::FORWARD_AUTHORIZATION_CAPABILITY)
                 .is_none()
         );
         let mcp_forwarding = write(
@@ -1843,7 +1848,7 @@ mod tests {
             assert_eq!(
                 plan.service
                     .capabilities
-                    .get(crate::provisioning::HTTP_BODY_ZSTD_CAPABILITY),
+                    .get(crate::service_capabilities::HTTP_BODY_ZSTD_CAPABILITY),
                 expected.map(serde_json::Value::Bool).as_ref()
             );
             for value in [true, false] {

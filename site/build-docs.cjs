@@ -221,7 +221,7 @@ const pages = [
   ['organization', 'Organization', 'Deploy across your organization', require('./build-organization.cjs').render(), ['docs/organization.md','docs/operator.md','docs/cluster.md']],
   ['containers', 'Containers', 'Run in containers', require('./build-containers.cjs').render(), ['deploy/docker/README.md','.github/workflows/release-containers.yml']],
   ['sdks', 'SDKs', 'Use the SDKs', require('./build-sdks.cjs').render(), ['docs/sdks.md','crates/tunnel-caller/src/lib.rs','packages/sdk/README.md','docs/embedding.md']],
-  ['tenant-routing', 'Tenant routing', 'How the relay chooses an exit node', tenantRouting.render(), ['docs/cluster.md','docs/http-proxy.md','crates/tunnel-catalog/src/redis.rs','crates/tunnel-relay/src/http/exit_node_group.rs']],
+  ['tenant-routing', 'Tenant routing', 'How the relay chooses an exit node', tenantRouting.render(), ['docs/cluster.md','docs/http-proxy.md','crates/tunnel-catalog/src/redis.rs','crates/tunnel-relay-engine/src/http/exit_node_group.rs']],
   ['http-proxy', 'HTTP proxy', 'How an HTTP request reaches an exit node', httpProxy.render(), ['docs/cloudfront.md','docs/http-proxy.md','examples/envoy/envoy.yaml','deploy/aws/http-proxy.yaml']],
   ['configure', 'Generate a profile', 'Configure an exit node', configure.render(), ['crates/tunnel-exit-node/src/config.rs','crates/tunnel-relay/src/config.rs','examples/m1-client.toml','docs/device-transports.md','docs/http-proxy.md','docs/http-forwarding.md']],
   ['t3-connect', 'T3 Connect', 'Run T3 Connect on your own relay', t3Connect.render({ code, table, note }), ['docs/t3-connect.md','docs/public-services.md','crates/t3-connect','crates/tunnel-public','crates/tunnel-relay/src/public.rs']],

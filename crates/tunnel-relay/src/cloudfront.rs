@@ -1,12 +1,13 @@
 //! Trust inputs for a CloudFront WebSocket origin. The client identity on
 //! the origin TLS connection and the viewer on each HTTP request are distinct.
 
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 use serde::Deserialize;
-use tunnel_transport::{KeyProofVerifier, SpkiSha256};
+use tunnel_relay_engine::composition::CLOUDFRONT_PINS_REFUSAL;
+use tunnel_transport::SpkiSha256;
 
-use crate::{ServeConfig, config::ConfigError};
+use crate::{CloudFrontOptions, ServeConfig, config::ConfigError};
 
 /// Optional `[cloudfront]` section on a relay with a dedicated device listener.
 /// The viewer CA stays in `device_tls_client_ca` for issuance and admission.
@@ -35,45 +36,12 @@ impl CloudFrontConfig {
                     .ok_or(INVALID_PINS)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        validate_pins(&pins)?;
+        CloudFrontOptions::validate_pins(&pins)?;
         Ok(pins)
     }
 }
 
-const INVALID_PINS: ConfigError = ConfigError::Invalid(
-    "cloudfront.origin_client_spki_sha256 requires one or two distinct SHA-256 pins in lower-case hex",
-);
-
-fn validate_pins(pins: &[SpkiSha256]) -> Result<(), ConfigError> {
-    match pins {
-        [_] => Ok(()),
-        [current, next] if current != next => Ok(()),
-        _ => Err(INVALID_PINS),
-    }
-}
-
-/// Verified configuration for a WebSocket-only CloudFront origin. Library
-/// callers must supply a device TLS server that requires the origin client
-/// CA and advertises only HTTP/1.1. See [`crate::startup::device_listener_tls`].
-#[derive(Clone, Debug)]
-pub struct CloudFrontOptions {
-    pub(crate) viewer: Arc<KeyProofVerifier>,
-    pub(crate) pins: Arc<[SpkiSha256]>,
-}
-
-impl CloudFrontOptions {
-    /// Load the device (viewer) issuer and authorize the origin key or key
-    /// pair. The pinned origin proves possession during the TLS handshake.
-    pub fn new(viewer_ca_pem: &[u8], pins: Vec<SpkiSha256>) -> Result<Self, ConfigError> {
-        validate_pins(&pins)?;
-        let verifier = KeyProofVerifier::from_client_ca_pem(viewer_ca_pem)
-            .map_err(|_| ConfigError::Invalid("invalid CloudFront device viewer CA bundle"))?;
-        Ok(Self {
-            viewer: Arc::new(verifier),
-            pins: pins.into(),
-        })
-    }
-}
+const INVALID_PINS: ConfigError = ConfigError::Invalid(CLOUDFRONT_PINS_REFUSAL);
 
 impl ServeConfig {
     /// Structural validation is deliberately file-free for `check-serve-config`.
@@ -102,6 +70,6 @@ impl ServeConfig {
         };
         let ca = std::fs::read(&self.device_tls_client_ca)
             .map_err(|_| ConfigError::Invalid("cannot read CloudFront device viewer CA bundle"))?;
-        CloudFrontOptions::new(&ca, pins).map(Some)
+        Ok(Some(CloudFrontOptions::new(&ca, pins)?))
     }
 }

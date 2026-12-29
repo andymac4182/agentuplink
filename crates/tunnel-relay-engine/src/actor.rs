@@ -257,9 +257,9 @@ use self::teardown::*;
 pub use self::handle::RelayHandle;
 pub use self::serve::{
     EmbeddedIngress, EmbeddedOptions, EmbeddedRequest, EmbeddedServeError, ListenerSocketOptions,
-    PeerListenerConfig, Relay, RunningRelay,
+    PeerListenerConfig, PublicListeners, Relay, RunningRelay,
 };
-pub use self::session::RelayError;
+pub use self::session::{RelayError, scheduled_rotations_preparing};
 
 /// [`OWNER_LEASE_SAFETY_MARGIN`] as a wall-clock delta.
 #[allow(clippy::cast_possible_wrap)]

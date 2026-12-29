@@ -25,7 +25,7 @@ use super::{
     gated_catalog::GatedCatalog,
 };
 use crate::{
-    HttpForwardServeConfig, HttpOpenProfile, ListenerSocketOptions, Relay, RunningRelay,
+    HttpForwardExports, HttpOpenProfile, ListenerSocketOptions, Relay, RunningRelay,
     config::{RelayLimits, RelayOptions},
 };
 
@@ -77,17 +77,7 @@ impl Stage {
             None,
         )
         .expect("server TLS");
-        let http_forward = proxy.then(|| {
-            HttpForwardServeConfig {
-                profiles: vec![tunnel_http_forward::proxy::PROFILE_ID.to_owned()],
-                request_body_bytes: None,
-                response_body_bytes: None,
-                deadline_seconds: Some(60),
-                public_url: None,
-            }
-            .exports()
-            .expect("the proxy profile")
-        });
+        let http_forward = proxy.then(|| HttpForwardExports::proxy_for_tests(60));
         let bind = || TcpListener::bind("127.0.0.1:0");
         let relay = Relay::start_with_listener_options(
             options,

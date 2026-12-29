@@ -1,6 +1,6 @@
 [package]
 name = "tunnel-relay"
-description = "Axum relay for the authenticated multi-user agent tunnel"
+description = "The tunnel-relay program: configuration, startup, provisioning and public addresses around tunnel-relay-engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,23 +14,18 @@ publish.workspace = true
 mimalloc = { version = "0.1.48", optional = true, default-features = false }
 tikv-jemallocator = { version = "0.6.0", optional = true }
 aws-lc-rs = "1.20.0"
-tower = "0.5.3"
 webpki-roots = "1.0.12"
 url = "2.5.9"
 zeroize = "1.9.2"
-axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.23.1"
 bytes = "1.12.2"
 http = "1.6.0"
-http-body = "1.1.0"
 chrono = { version = "0.4.46", features = ["clock"] }
-foldhash = "0.2.0"
 futures-util = "0.3.34"
 http-body-util = "0.1.5"
-hyper = { version = "1.13.1", features = ["http1", "server", "client"] }
+hyper = { version = "1.13.1", features = ["http1", "client"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
-libc = "0.2.191"
 quinn.workspace = true
 rustls.workspace = true
 serde_json = "1.0.157"
@@ -42,11 +37,11 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 tunnel-core.workspace = true
+# The session actor, the routes and the embedded ingress.
+tunnel-relay-engine = { path = "../tunnel-relay-engine" }
 tunnel-catalog = { path = "../tunnel-catalog" }
 tunnel-cluster = { path = "../tunnel-cluster" }
 tunnel-cluster-runtime = { path = "../tunnel-cluster-runtime" }
-tunnel-connect = { path = "../tunnel-connect" }
-tunnel-connector = { path = "../tunnel-connector" }
 tunnel-http-bridge = { path = "../tunnel-http-bridge" }
 tunnel-acp = { path = "../tunnel-acp" }
 # M5: the `computer-v1` profile tables (pure; no screen or input dependency).
@@ -59,25 +54,19 @@ tunnel-tcp-start = { path = "../tunnel-tcp-start" }
 tunnel-transport = { path = "../tunnel-transport" }
 serde.workspace = true
 toml.workspace = true
-# Gate 4 needs the shared filesystem vocabulary at the relay: the descriptor
-# and its capability model (gate 1), the consumer WebSocket decode rule (gate
-# 3), and the device-to-relay record framing that carries a close code.
-tunnel-fs-core = { path = "../tunnel-fs-core" }
-tunnel-fs-ninep = { path = "../tunnel-fs-ninep" }
 t3-connect = { path = "../t3-connect", optional = true }
 tunnel-public = { path = "../tunnel-public", optional = true }
-x509-parser = "0.18.1"
 
 [features]
 # DEP-25. Fixed TLS negotiation diagnostics on the public listeners.
-tls-refusal-diagnostics = ["tunnel-transport/tls-refusal-diagnostics"]
+tls-refusal-diagnostics = ["tunnel-relay-engine/tls-refusal-diagnostics"]
 # The vendored Quinn is shared by MASQUE and private HTTP/3 in this build.
-compact-quic-events = ["tunnel-masque/compact-quic-events"]
+compact-quic-events = ["tunnel-relay-engine/compact-quic-events"]
 # Keep one-use data tickets on the owner. Redis still decides admission.
-relay-local-tickets = []
-rolling-update = ["tunnel-cluster/rolling-update", "tunnel-cluster-runtime/rolling-update"]
+relay-local-tickets = ["tunnel-relay-engine/relay-local-tickets"]
+rolling-update = ["tunnel-relay-engine/rolling-update"]
 # Trial for authenticated HTTP/2 device connections on a listener that makes room.
-h2-release-router = ["tunnel-transport/h2-release-router"]
+h2-release-router = ["tunnel-relay-engine/h2-release-router"]
 # Opt-in global allocators for idle RSS trials. Default remains the system allocator.
 alloc-mimalloc = ["dep:mimalloc"]
 alloc-jemalloc = ["dep:tikv-jemallocator"]
@@ -91,7 +80,7 @@ t3-connect = ["public", "dep:t3-connect"]
 # publication that the harness gate uses to sample what is true at the marker
 # (`src/relay_beacon.rs`).  Enabled only by `tunnel-test-harness`; never by a
 # shipped build, which builds `-p tunnel-relay` (or the addon) on its own.
-test-hooks = ["tunnel-cluster-runtime/test-hooks"]
+test-hooks = ["tunnel-relay-engine/test-hooks"]
 # Minutes in place of hours and days, for `accept.mjs limits` alone
 # (docs/t3-connect-acceptance.md).
 # A build without debug assertions refuses it.
@@ -114,7 +103,14 @@ winapi-util = "0.1.11"
 
 [dev-dependencies]
 async-trait = "0.1.92"
-tunnel-cluster-runtime = { path = "../tunnel-cluster-runtime", features = ["test-support"] }
+axum = { version = "0.8.9", features = ["ws"] }
+http-body = "1.1.0"
+tower = "0.5.3"
+x509-parser = "0.18.1"
+tunnel-connector = { path = "../tunnel-connector" }
+tunnel-fs-core = { path = "../tunnel-fs-core" }
+tunnel-fs-ninep = { path = "../tunnel-fs-ninep" }
+tunnel-relay-engine = { path = "../tunnel-relay-engine", features = ["test-support"] }
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
 http-body-util = "0.1.5"

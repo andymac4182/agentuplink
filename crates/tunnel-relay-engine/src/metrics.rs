@@ -45,6 +45,7 @@ use tunnel_tcp_start::TcpStart;
 use crate::{
     RelayHandle,
     body_zstd::{HopOutcome, SessionOutcome, StreamOutcome},
+    extension::RelayExtension,
     health::ReadinessChecks,
     http::{
         call_line::{LineOutcome, LineTotals},
@@ -204,36 +205,6 @@ pub(crate) fn consumer_refusals() -> BTreeMap<(&'static str, &'static str), u64>
     refusals
 }
 
-#[cfg(feature = "public")]
-fn managed_devices() -> Vec<(&'static str, u64)> {
-    tunnel_public::managed::outcomes().to_vec()
-}
-
-#[cfg(not(feature = "public"))]
-fn managed_devices() -> Vec<(&'static str, u64)> {
-    Vec::new()
-}
-
-#[cfg(feature = "public")]
-fn public_edge() -> Vec<(&'static str, u64)> {
-    tunnel_public::edge::outcomes().to_vec()
-}
-
-#[cfg(not(feature = "public"))]
-fn public_edge() -> Vec<(&'static str, u64)> {
-    Vec::new()
-}
-
-#[cfg(feature = "public")]
-fn public_refusals() -> Vec<(&'static str, &'static str, u64)> {
-    tunnel_public::refusals::counts()
-}
-
-#[cfg(not(feature = "public"))]
-fn public_refusals() -> Vec<(&'static str, &'static str, u64)> {
-    Vec::new()
-}
-
 pub(crate) struct SessionSockets {
     pub(crate) attached: u8,
     pub(crate) slots: u8,
@@ -368,11 +339,8 @@ pub(crate) struct MetricsInput<'a> {
     pub(crate) consumer_refusals: BTreeMap<(&'static str, &'static str), u64>,
     #[cfg(feature = "tls-refusal-diagnostics")]
     pub(crate) tls_refusals: Vec<(&'static str, &'static str, u64)>,
-    /// What came of checks for managed devices, by outcome.
-    pub(crate) managed_devices: Vec<(&'static str, u64)>,
-    pub(crate) public_edge: Vec<(&'static str, u64)>,
-    /// Refused sign-ins and joins, by step and reason.
-    pub(crate) public_refusals: Vec<(&'static str, &'static str, u64)>,
+    /// What the program around the relay reports beside it.
+    pub(crate) extension: &'a dyn RelayExtension,
     /// The single relay actor's load (M6-C182, M6-C183).
     pub(crate) actor_load: crate::actor::ActorLoadSnapshot,
     /// The public listeners' pressure and turnover (M6-C193).
@@ -421,7 +389,7 @@ type ListenerFamily = (
 /// Public listener pressure and connection turnover (task row M6-C193), one
 /// sample per listener in the closed set `consumer`, `device`.
 fn render_listener_fairness(
-    out: &mut Writer,
+    out: &mut MetricsText,
     listeners: &[tunnel_transport::ListenerFairnessSnapshot],
 ) {
     let labelled: Vec<_> = listeners
@@ -497,15 +465,26 @@ pub(crate) struct AuthorityMetrics {
     pub(crate) failures: BTreeMap<&'static str, u64>,
 }
 
-struct Writer(String);
+/// The text of one scrape, in the Prometheus format.
+#[derive(Debug, Default)]
+pub struct MetricsText(String);
 
-impl Writer {
-    fn family(&mut self, name: &str, kind: &str, help: &str) {
+impl MetricsText {
+    /// What was written so far.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Start a family: its name, kind (`counter`, `gauge`, `histogram`) and
+    /// what it counts.
+    pub fn family(&mut self, name: &str, kind: &str, help: &str) {
         let _ = writeln!(self.0, "# HELP {name} {help}");
         let _ = writeln!(self.0, "# TYPE {name} {kind}");
     }
 
-    fn sample(&mut self, name: &str, labels: &[(&str, &'static str)], value: u64) {
+    /// One value of a family.  A label is a fixed word.
+    pub fn sample(&mut self, name: &str, labels: &[(&str, &'static str)], value: u64) {
         self.0.push_str(name);
         if !labels.is_empty() {
             self.0.push('{');
@@ -521,12 +500,12 @@ impl Writer {
     }
 }
 
-fn gauge(out: &mut Writer, name: &str, help: &str, value: u64) {
+fn gauge(out: &mut MetricsText, name: &str, help: &str, value: u64) {
     out.family(name, "gauge", help);
     out.sample(name, &[], value);
 }
 
-fn counter(out: &mut Writer, name: &str, help: &str, value: u64) {
+fn counter(out: &mut MetricsText, name: &str, help: &str, value: u64) {
     out.family(name, "counter", help);
     out.sample(name, &[], value);
 }
@@ -554,7 +533,7 @@ fn usize_u64(value: usize) -> u64 {
 /// "after_bound"}` or `cancelled_total` sample, so an operator can check
 /// `held_total == current + released + refused(after_bound) + cancelled`.
 /// Every label value is a fixed word; the snapshot carries no identifier.
-fn render_rotation_freeze_hold(out: &mut Writer, hold: &crate::RotationFreezeHoldSnapshot) {
+fn render_rotation_freeze_hold(out: &mut MetricsText, hold: &crate::RotationFreezeHoldSnapshot) {
     counter(
         out,
         "tunnel_relay_rotation_freeze_hold_held_total",
@@ -629,7 +608,7 @@ fn render_rotation_freeze_hold(out: &mut Writer, hold: &crate::RotationFreezeHol
 /// When each certificate this process serves stops being valid
 /// (`crate::certificate_expiry`).  Only certificates it loaded appear, so a
 /// relay without `[cluster]` has no `peer` series.
-fn render_certificates(out: &mut Writer) {
+fn render_certificates(out: &mut MetricsText) {
     let observed: Vec<_> = crate::certificate_expiry::ServingCertificate::ALL
         .into_iter()
         .filter_map(|certificate| Some((certificate.name(), certificate.not_after()?)))
@@ -652,7 +631,7 @@ fn render_certificates(out: &mut Writer) {
 }
 
 /// Calls that found the relay full.  Each ends with one `outcome`.
-fn render_call_waits(out: &mut Writer, waits: &LineTotals) {
+fn render_call_waits(out: &mut MetricsText, waits: &LineTotals) {
     gauge(
         out,
         "tunnel_relay_call_wait_current",
@@ -675,7 +654,7 @@ fn render_call_waits(out: &mut Writer, waits: &LineTotals) {
 
 /// Proxy calls that found their exit full.  Each ends with one `outcome`.
 /// The histogram leaves out calls that were refused without a wait.
-fn render_exit_waits(out: &mut Writer, waits: &ExitWaitTotals) {
+fn render_exit_waits(out: &mut MetricsText, waits: &ExitWaitTotals) {
     gauge(
         out,
         "tunnel_relay_exit_wait_current",
@@ -717,7 +696,7 @@ fn render_exit_waits(out: &mut Writer, waits: &ExitWaitTotals) {
 }
 
 /// Replacement data connections that the owner warmed or did not warm.
-fn render_warm_candidates(out: &mut Writer, warm: &crate::actor::WarmCandidateCounters) {
+fn render_warm_candidates(out: &mut MetricsText, warm: &crate::actor::WarmCandidateCounters) {
     counter(
         out,
         "tunnel_relay_warm_candidates_started_total",
@@ -786,7 +765,7 @@ fn render_warm_candidates(out: &mut Writer, warm: &crate::actor::WarmCandidateCo
 
 /// How long the parts of a rotation freeze took. A sum and a count for each,
 /// so a rate over them is an average.
-fn render_rotation_freeze_times(out: &mut Writer, times: &crate::actor::RotationFreezeTimes) {
+fn render_rotation_freeze_times(out: &mut MetricsText, times: &crate::actor::RotationFreezeTimes) {
     let parts = [
         ("fence", times.fence),
         ("drain", times.drain),
@@ -849,7 +828,7 @@ fn render_rotation_freeze_times(out: &mut Writer, times: &crate::actor::Rotation
 }
 
 /// What `device_tcp_slow_start = "until-loss"` did to accepted device sockets.
-fn render_tcp_start(out: &mut Writer, counts: &tunnel_tcp_start::Snapshot) {
+fn render_tcp_start(out: &mut MetricsText, counts: &tunnel_tcp_start::Snapshot) {
     let name = "tunnel_relay_tcp_start_total";
     out.family(
         name,
@@ -897,7 +876,7 @@ fn render_tcp_start(out: &mut Writer, counts: &tunnel_tcp_start::Snapshot) {
 /// Body compression. Byte totals are for the whole process only: a pair for
 /// one stream or tenant would show how well its content compressed.
 fn render_body_zstd(
-    out: &mut Writer,
+    out: &mut MetricsText,
     totals: &tunnel_http_bridge::BodyZstdTotals,
     outcomes: &crate::body_zstd::OutcomeTotals,
 ) {
@@ -1008,7 +987,7 @@ fn render_body_zstd(
 /// which are fixed once the process has started: identifiers in `input` are
 /// only counted.
 pub(crate) fn render(input: &MetricsInput<'_>) -> String {
-    let mut out = Writer(String::with_capacity(4096));
+    let mut out = MetricsText(String::with_capacity(4096));
     let snapshot = input.snapshot;
 
     out.family(
@@ -1616,50 +1595,7 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
     );
     out.sample("tunnel_relay_late_resets_total", &[], input.late_resets);
 
-    if !input.public_edge.is_empty() {
-        out.family(
-            "tunnel_relay_public_edge_total",
-            "counter",
-            "Requests to public addresses that the relay answered itself, by the agent-uplink-error it gave, or sent to the service again (process-wide).",
-        );
-        for (outcome, count) in &input.public_edge {
-            out.sample(
-                "tunnel_relay_public_edge_total",
-                &[("outcome", outcome)],
-                *count,
-            );
-        }
-    }
-
-    if !input.public_refusals.is_empty() {
-        out.family(
-            "tunnel_relay_public_refusals_total",
-            "counter",
-            "Refused steps of signing in and joining at public tenants, by fixed step and reason (process-wide).",
-        );
-        for (step, reason, count) in &input.public_refusals {
-            out.sample(
-                "tunnel_relay_public_refusals_total",
-                &[("step", step), ("reason", reason)],
-                *count,
-            );
-        }
-    }
-
-    if !input.managed_devices.is_empty() {
-        out.family(
-            "tunnel_relay_public_managed_devices_total",
-            "counter",
-            "Managed device checks of public tenants by fixed outcome (process-wide).",
-        );
-        for (outcome, count) in &input.managed_devices {
-            out.sample(
-                "tunnel_relay_public_managed_devices_total",
-                &[("outcome", outcome)],
-                *count,
-            );
-        }
-    }
+    input.extension.write_metrics(&mut out);
 
     out.family(
         "tunnel_relay_peer_faults_total",
@@ -1685,6 +1621,7 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
             *count,
         );
     }
+    input.extension.write_closing_metrics(&mut out);
     out.0
 }
 
@@ -1694,6 +1631,7 @@ struct MetricsState {
     peer: Option<Arc<PeerRuntime>>,
     checks: ReadinessChecks,
     tcp_start: TcpStart,
+    extension: Arc<dyn RelayExtension>,
     scrape: Arc<Semaphore>,
 }
 
@@ -1703,6 +1641,7 @@ pub(crate) fn router(
     peer: Option<Arc<PeerRuntime>>,
     checks: ReadinessChecks,
     tcp_start: TcpStart,
+    extension: Arc<dyn RelayExtension>,
 ) -> Router {
     Router::new()
         .route("/metrics", get(scrape))
@@ -1711,6 +1650,7 @@ pub(crate) fn router(
             peer,
             checks,
             tcp_start,
+            extension,
             scrape: Arc::new(Semaphore::new(1)),
         })
 }
@@ -1763,8 +1703,7 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
             liveness: peer.relay_liveness().map(|liveness| liveness.diagnostics()),
         })
     });
-    #[cfg_attr(not(feature = "t3-connect"), expect(unused_mut))]
-    let mut body = render(&MetricsInput {
+    let body = render(&MetricsInput {
         ready,
         authority,
         clock,
@@ -1792,9 +1731,7 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         consumer_refusals: consumer_refusals(),
         #[cfg(feature = "tls-refusal-diagnostics")]
         tls_refusals: tunnel_transport::tls_refusals(),
-        managed_devices: managed_devices(),
-        public_edge: public_edge(),
-        public_refusals: public_refusals(),
+        extension: &*state.extension,
         actor_load: state.handle.actor_load(),
         listeners: tunnel_transport::listener_fairness(),
         tcp_start: state
@@ -1803,48 +1740,7 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
             .then(|| state.tcp_start.snapshot()),
         peer_routes,
     });
-    #[cfg(feature = "t3-connect")]
-    body.push_str(&render_sealed_push(&t3_connect::sealed_push_metrics()));
     ([(header::CONTENT_TYPE, CONTENT_TYPE)], body).into_response()
-}
-
-/// Encrypted alerts that T3 Connect passed on (task row T3C-23), for all
-/// tenants together.  Every label is a fixed word or a bucket's bound.
-#[cfg(feature = "t3-connect")]
-fn render_sealed_push(metrics: &t3_connect::SealedPushMetrics) -> String {
-    const OUTCOMES: &str = "tunnel_relay_t3_connect_sealed_push_total";
-    let mut out = Writer(String::new());
-    out.family(
-        OUTCOMES,
-        "counter",
-        "Encrypted phone alerts from linked machines, by what became of them.",
-    );
-    for (outcome, count) in &metrics.outcomes {
-        out.sample(OUTCOMES, &[("outcome", outcome)], *count);
-    }
-    out.family(
-        "tunnel_relay_t3_connect_push_gateway_milliseconds",
-        "histogram",
-        "How long push gateways took to answer.",
-    );
-    for (bound, count) in &metrics.gateway_calls {
-        out.sample(
-            "tunnel_relay_t3_connect_push_gateway_milliseconds_bucket",
-            &[("le", bound)],
-            *count,
-        );
-    }
-    out.sample(
-        "tunnel_relay_t3_connect_push_gateway_milliseconds_sum",
-        &[],
-        metrics.gateway_milliseconds,
-    );
-    out.sample(
-        "tunnel_relay_t3_connect_push_gateway_milliseconds_count",
-        &[],
-        metrics.gateway_calls.last().map_or(0, |(_, count)| *count),
-    );
-    out.0
 }
 
 #[cfg(test)]

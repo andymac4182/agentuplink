@@ -63,6 +63,10 @@ use uuid::Uuid;
 use crate::{
     ServeConfig,
     redis_connection::{self, RedisConnectionError, RedisTlsMaterialPaths},
+    service_capabilities::{
+        EXIT_NODE_GROUP_ID_CAPABILITY, FORWARD_AUTHORIZATION_CAPABILITY, HTTP_BODY_ZSTD_CAPABILITY,
+        PROXY_OPTIONS_CAPABILITY, opted_in,
+    },
 };
 
 /// Largest records document or device certificate file accepted.
@@ -250,7 +254,7 @@ impl ProvisioningPlan {
         };
         let mut summary = format!("service_type={}", service.service_type);
         for capability in [
-            crate::http::forward::HTTP_FORWARD_PROFILE_CAPABILITY,
+            crate::HTTP_FORWARD_PROFILE_CAPABILITY,
             EXIT_NODE_GROUP_ID_CAPABILITY,
             FORWARD_AUTHORIZATION_CAPABILITY,
             crate::FS_CASE_SENSITIVITY_CAPABILITY,
@@ -364,16 +368,6 @@ const FS_OPERATIONS: &[&str] = &[
 /// The filesystem case behaviours the relay's descriptor can report.
 const FS_CASE_SENSITIVITIES: &[&str] = &["sensitive", "insensitive-preserving"];
 
-/// Catalog capability carrying the shared active-active HTTP proxy group.
-pub(crate) const EXIT_NODE_GROUP_ID_CAPABILITY: &str = "exit_node_group_id";
-
-/// Catalog capability enabling the opted-in HTTP proxy authorization mapping.
-pub(crate) const FORWARD_AUTHORIZATION_CAPABILITY: &str = "forward_authorization";
-
-/// Catalog capability with a service's [`tunnel_http_forward::proxy::Options`].
-/// Absent when they are the defaults.
-pub(crate) const PROXY_OPTIONS_CAPABILITY: &str = "proxy_options";
-
 /// ` proxy_options={...}` for a dry run's summary, or nothing.
 pub(crate) fn proxy_options_summary(capabilities: &serde_json::Value) -> String {
     capabilities
@@ -382,33 +376,12 @@ pub(crate) fn proxy_options_summary(capabilities: &serde_json::Value) -> String 
         .unwrap_or_default()
 }
 
-/// Catalog capability saying whether an `http-proxy-v1` service's bodies may
-/// be compressed between the relay and the exit.
-pub(crate) const HTTP_BODY_ZSTD_CAPABILITY: &str = "http_body_zstd";
-
-/// Whether the service's record lets its bodies be compressed. A record
-/// without the field does. Any value but JSON `true` does not, so a value
-/// from another release never turns it on.
-pub(crate) fn allows_body_zstd(capabilities: &serde_json::Value) -> bool {
-    capabilities
-        .get(HTTP_BODY_ZSTD_CAPABILITY)
-        .is_none_or(|value| value.as_bool() == Some(true))
-}
-
 /// ` http_body_zstd=...` for a record that names it, otherwise nothing.
 pub(crate) fn body_zstd_summary(capabilities: &serde_json::Value) -> String {
     capabilities
         .get(HTTP_BODY_ZSTD_CAPABILITY)
         .map(|value| format!(" {HTTP_BODY_ZSTD_CAPABILITY}={value}"))
         .unwrap_or_default()
-}
-
-/// Whether a boolean opt-in is on. Anything but JSON `true` is off.
-pub(crate) fn opted_in(capabilities: &serde_json::Value, capability: &str) -> bool {
-    capabilities
-        .get(capability)
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
 }
 
 fn refuse_field(service_type: &str, field: &str) -> ProvisioningError {
@@ -570,7 +543,7 @@ pub(crate) fn service_capabilities(
                      given with --config"
                 )));
             }
-            capabilities[crate::http::forward::HTTP_FORWARD_PROFILE_CAPABILITY] =
+            capabilities[crate::HTTP_FORWARD_PROFILE_CAPABILITY] =
                 serde_json::Value::String(profile.to_owned());
             if let Some(exit_node_group_id) = exit_node_group_id {
                 capabilities[EXIT_NODE_GROUP_ID_CAPABILITY] =
@@ -1578,7 +1551,9 @@ mod tests {
                 "{field:?}"
             );
             assert_eq!(
-                allows_body_zstd(&plan.records.services[0].capabilities),
+                crate::service_capabilities::allows_body_zstd(
+                    &plan.records.services[0].capabilities
+                ),
                 expected != Some(false),
                 "{field:?}"
             );

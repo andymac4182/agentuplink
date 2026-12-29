@@ -1650,7 +1650,7 @@ impl RelayHandle {
     }
 
     /// How many exits are left, and how many of `most` went.
-    pub(crate) async fn let_some_go(
+    pub async fn let_some_go(
         &self,
         most: usize,
         keep: usize,

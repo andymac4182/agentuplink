@@ -91,9 +91,9 @@ to B. Neither forwards through the other.
 
 | Traffic | Public side | When the owner is remote |
 | --- | --- | --- |
-| Echo | HTTPS `/echo` or WSS `/stream` | [Unary and streaming echo](../crates/tunnel-relay/src/http.rs) use the consumer peer route with `echo:invoke`. |
-| MCP, ACP, opt-in computer use | HTTPS `/http/…`. ACP and computer use require HTTP/2. | [HTTP forwarding](../crates/tunnel-relay/src/http/forward.rs) carries framed `http-forward/1` records with `http:invoke`. The owner selects the profile independently. |
-| Filesystem | HTTPS descriptor and 9P WebSocket on `/fs` | Ingress serves the descriptor. The [owner accepts the 9P profile](../crates/tunnel-relay/src/http/fs/peer.rs) over HTTP/3 before ingress returns `101`. |
+| Echo | HTTPS `/echo` or WSS `/stream` | [Unary and streaming echo](../crates/tunnel-relay-engine/src/http.rs) use the consumer peer route with `echo:invoke`. |
+| MCP, ACP, opt-in computer use | HTTPS `/http/…`. ACP and computer use require HTTP/2. | [HTTP forwarding](../crates/tunnel-relay-engine/src/http/forward.rs) carries framed `http-forward/1` records with `http:invoke`. The owner selects the profile independently. |
+| Filesystem | HTTPS descriptor and 9P WebSocket on `/fs` | Ingress serves the descriptor. The [owner accepts the 9P profile](../crates/tunnel-relay-engine/src/http/fs/peer.rs) over HTTP/3 before ingress returns `101`. |
 | Device control and data | Two outbound [WebSocket or MASQUE](device-transports.md) connections, each with device key proof | [Separate private paths](../crates/tunnel-cluster-runtime/src/peer_runtime.rs) carry complete control text or binary data to the same owner. This already works for a device serving 9P. |
 
 Keep the public consumer HTTPS/WSS and [embedded](embedding.md) contracts. Moving
@@ -106,11 +106,11 @@ transport. Device `auto` selection happens separately, before control admission.
 
 Redis remains authoritative for tenant grants, ownership and coordination.
 Relays consult it directly. File bytes, HTTP bodies and device messages
-stay on the streams. [Discovery and protected-resource metadata](../crates/tunnel-relay/src/http.rs)
+stay on the streams. [Discovery and protected-resource metadata](../crates/tunnel-relay-engine/src/http.rs)
 are answered at ingress. Keep [checkpoint authority HTTPS](cluster.md)
 and local health endpoints separate. Relays already use
 `/internal/v1/health` for authenticated peer probes. The
-[private status handler](../crates/tunnel-relay/src/http.rs)
+[private status handler](../crates/tunnel-relay-engine/src/http.rs)
 returns an empty success response. It cannot resolve an uncertain write.
 
 ## 9P forwarding
@@ -120,7 +120,7 @@ returns an empty success response. It cannot resolve an uncertain write.
    `/internal/v1/streams` request to a remote owner. The
    [admission envelope](../crates/tunnel-cluster/src/envelope.rs) binds
    `fs:connect` to exactly `9P/1` followed by the eight-byte big-endian grant
-   revision. The [dispatcher](../crates/tunnel-relay/src/http/peer_ingress.rs) checks the
+   revision. The [dispatcher](../crates/tunnel-relay-engine/src/http/peer_ingress.rs) checks the
    operation and profile together. A successful owner response must be
    `200` with one `x-agent-tunnel-stream-profile: 9P/1` header.
 2. **Check authority.** The owner verifies peer membership, the complete
@@ -184,7 +184,7 @@ five-second consumer token. It closed with `1008`. Two negative checks
 returned `403` when either the route scope or the
 [harness-wide scope](../crates/tunnel-test-harness/src/harness.rs)
 was missing. The harness adds `echo:invoke` to its verifier configuration.
-The [filesystem route](../crates/tunnel-relay/src/http/fs.rs) requires
+The [filesystem route](../crates/tunnel-relay-engine/src/http/fs.rs) requires
 `fs:connect`.
 
 **Backpressure and other services.** The device also recovered when its
@@ -199,9 +199,11 @@ cover their own protocols. The computer-use path was traced in code.
 <details>
 <summary>Local verification commands and fixture differences</summary>
 
-The diagram is a selected runtime and support view of the 53-member workspace.
+The diagram is a selected runtime and support view of the 54-member workspace.
 It omits the test harness and the MCP, ACP and computer-use fixtures. In the
-current crate layout, `tunnel-relay` delegates cluster membership, peer
+current crate layout, the diagram's `tunnel-relay` is the product: it adds
+configuration, startup and public addresses to `tunnel-relay-engine`, which
+holds the session actor and ingress and delegates cluster membership, peer
 readiness, owner routing and recovery to `tunnel-cluster-runtime`;
 `tunnel-exit-node` layers CLI, credentials, supervisor and built-in exports over
 `tunnel-exit-core`; and `tunnel-mcp-export`, `tunnel-acp-export` and
@@ -250,8 +252,11 @@ evidence and does not establish a hosted deployment result.
 
 ## Crate boundaries
 
-`tunnel-relay` handles public Axum/WebSocket admission, grants, service
-forwarding, public errors and the device owner actor, while
+`tunnel-relay-engine` handles public Axum/WebSocket admission, grants, service
+forwarding, public errors and the device owner actor. `tunnel-relay` is the
+binary over it: configuration, startup, provisioning and public addresses. It
+answers the engine's questions through `RelayExtension`, so the engine never
+depends on it.
 `tunnel-cluster-runtime` owns membership reconciliation, peer readiness, owner
 routing, relay liveness beacons and recovery workflows. `tunnel-cluster` owns
 peer envelopes, record kinds and budgets. `tunnel-transport` owns listener TLS

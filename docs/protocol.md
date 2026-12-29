@@ -1244,7 +1244,7 @@ cryptographic one: neither a repeated nor a changed replay is ever
 delivered. It is separate from TLS record protection and peer identity.
 
 The sender transmits no digest. For DATA of 16 KiB or more, the reader
-at the [relay](../crates/tunnel-relay/src/actor.rs) or
+at the [relay](../crates/tunnel-relay-engine/src/actor.rs) or
 [exit](../crates/tunnel-exit-node/src/m2_runtime.rs) validates the framing
 and [computes the fingerprint](../crates/tunnel-protocol/src/sequence.rs)
 before handing the immutable frame to the actor. Smaller DATA is hashed

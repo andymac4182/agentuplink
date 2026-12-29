@@ -52,7 +52,7 @@ use crate::actor::scheduled_rotations_preparing;
 /// device would be refused `429 SOCKET_LIMIT`.  (The mTLS listener has no
 /// such state: a client certificate is verified before a request exists.)
 ///
-/// This is the least number.  [`pending_device_proofs`] raises it with the
+/// This is the least number.  `pending_device_proofs` raises it with the
 /// data replacements a large relay prepares at once, because each of those
 /// dials a socket that owes a proof:
 ///

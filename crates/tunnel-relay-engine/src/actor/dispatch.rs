@@ -521,7 +521,7 @@ impl RelayActor {
                 callers_streams,
                 stream_limit.saturating_sub(active_streams),
             )
-            && !crate::is_public_edge(&consumer);
+            && !self.options.extension.is_shared_user(&consumer);
         if active_streams >= stream_limit
             || at_share
             || session.streams.len() >= retained_stream_limit

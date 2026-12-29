@@ -192,6 +192,37 @@ fn main() {
 }
 """
 
+RELAY_ENGINE_SOURCE = """\
+use std::sync::Arc;
+
+struct Host;
+
+impl tunnel_relay_engine::RelayExtension for Host {
+    fn is_shared_user(&self, _: &tunnel_catalog::AuthenticatedConsumer) -> bool {
+        false
+    }
+    fn write_metrics(&self, _: &mut tunnel_relay_engine::MetricsText) {}
+}
+
+fn main() {
+    // A program adds itself through the options, never through a dependency.
+    let _: Arc<dyn tunnel_relay_engine::RelayExtension> = Arc::new(Host);
+    let _: Arc<dyn tunnel_relay_engine::RelayExtension> =
+        Arc::new(tunnel_relay_engine::NoExtension);
+    let _: Option<tunnel_relay_engine::RelayOptions> = None;
+    let _: Option<tunnel_relay_engine::RelayLimits> = None;
+    let _: Option<tunnel_relay_engine::Relay> = None;
+    let _: Option<tunnel_relay_engine::RunningRelay> = None;
+    let _: Option<tunnel_relay_engine::RelayHandle> = None;
+    let _: Option<tunnel_relay_engine::EmbeddedIngress> = None;
+    let _: Option<tunnel_relay_engine::RelayReadiness> = None;
+    let _: Option<tunnel_relay_engine::composition::PublicListeners> = None;
+    let _: Option<tunnel_relay_engine::peer_runtime::PeerRuntime> =
+        None::<tunnel_cluster_runtime::peer_runtime::PeerRuntime>;
+    let _: Option<tunnel_transport::TlsIdentity> = None;
+}
+"""
+
 CHILD_PROCESS_SOURCE = """\
 fn main() {
     let phase = tunnel_child_process::ChildPhase::Running;
@@ -255,7 +286,7 @@ def names(*names: str) -> frozenset[str]:
     return frozenset(names)
 
 
-RELAY_STACK = names("axum", "tunnel-relay", "tunnel-transport", *PATCHES, "quinn")
+RELAY_STACK = names("axum", "tunnel-relay", "tunnel-relay-engine", "tunnel-transport", *PATCHES, "quinn")
 
 FIXTURES = (
     Fixture(
@@ -295,7 +326,7 @@ FIXTURES = (
         {"tunnel-exit-node": names("tunnel-masque"), "tunnel-masque": names("tunnel-identity")},
         {"tunnel-masque": names(*PATCHES)},
         {
-            package: names("axum", "tunnel-relay", "tunnel-transport", "tunnel-cua-fixture")
+            package: names("axum", "tunnel-relay", "tunnel-relay-engine", "tunnel-transport", "tunnel-cua-fixture")
             for package in ("tunnel-exit-node", "tunnel-masque")
         },
         patches=PATCHES,
@@ -333,8 +364,8 @@ FIXTURES = (
             "tunnel-catalog", "tunnel-authority-core", "tunnel-http-bridge", "tunnel-http-forward",
         ),
         RELAY_SOURCE,
-        {"tunnel-relay": names("tunnel-transport", "tunnel-fs-ninep", "tunnel-masque")},
-        {"tunnel-relay": names(*PATCHES)},
+        {"tunnel-relay": names("tunnel-relay-engine", "tunnel-transport")},
+        {"tunnel-relay": names("tunnel-fs-ninep", "tunnel-masque", *PATCHES)},
         {"tunnel-relay": names("tunnel-fs-provider", "tunnel-fs-host", "tunnel-device-key")},
         patches=PATCHES | WEBSOCKET_PATCH,
     ),
@@ -372,6 +403,7 @@ FIXTURES = (
                 "h3",
                 "tunnel-protocol",
                 "tunnel-relay",
+                "tunnel-relay-engine",
                 "tunnel-exit-node",
             ),
         },
@@ -392,6 +424,7 @@ FIXTURES = (
                 "tunnel-public",
                 "t3-connect",
                 "tunnel-relay",
+                "tunnel-relay-engine",
                 "tunnel-exit-node",
             ),
         },
@@ -399,6 +432,44 @@ FIXTURES = (
         # `WEBSOCKET_PATCH` enter transitively only because `tunnel-transport`
         # still bundles its public listener alongside the HTTP/3 peer driver.
         forbidden_direct={"tunnel-cluster-runtime": names("axum")},
+        patches=PATCHES | WEBSOCKET_PATCH,
+    ),
+    Fixture(
+        "m0-25-relay-engine-consumer",
+        ("tunnel-relay-engine", "tunnel-cluster-runtime", "tunnel-catalog", "tunnel-transport"),
+        RELAY_ENGINE_SOURCE,
+        {
+            "tunnel-relay-engine": names(
+                "axum",
+                "tunnel-cluster-runtime",
+                "tunnel-fs-ninep",
+                "tunnel-http-forward",
+                "tunnel-masque",
+                "tunnel-transport",
+            ),
+        },
+        {"tunnel-relay-engine": names(*PATCHES)},
+        {
+            "tunnel-relay-engine": names(
+                # The product built on the engine, and what only it may add.
+                "tunnel-relay",
+                "tunnel-public",
+                "t3-connect",
+                "tunnel-acp",
+                "tunnel-cua",
+                # The binary's own work: files, logs and made certificates.
+                "toml",
+                "tracing-subscriber",
+                "rcgen",
+                # The device side.
+                "tunnel-exit-node",
+                "tunnel-exit-core",
+                "tunnel-device-key",
+                "tunnel-deadman",
+                "tunnel-fs-provider",
+                "tunnel-fs-host",
+            ),
+        },
         patches=PATCHES | WEBSOCKET_PATCH,
     ),
     Fixture(
@@ -413,6 +484,7 @@ FIXTURES = (
                 "quinn",
                 "h3",
                 "tunnel-relay",
+                "tunnel-relay-engine",
                 "tunnel-transport",
                 "tunnel-mcp-export",
                 "tunnel-acp-export",

@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{CatalogConnectionFailure, RedisCatalog, SharedCatalog};
 use tunnel_cluster::membership::TrustedPublisherKey;
+use tunnel_cluster_runtime::even_out::{EvenOut, LOOK};
 use tunnel_protocol::congestion::MasqueCongestion;
 use tunnel_transport::{
     PeerCarrier, PeerClient, PeerCongestion, PeerSilence, PeerTcpListener, PeerTransportLimits,
@@ -27,7 +28,6 @@ use crate::{
     PeerListenerConfig, PeerReadiness, PeerRouteTarget, PeerRuntime, RelayBeaconTiming,
     RelayLiveness, RelayOptions, RunningRelay, ServeConfig,
     device_credentials::DeviceCredentials,
-    even_out::{EvenOut, LOOK},
     membership_runtime::PeerInvalidationCallback,
     peer_rekey::{PeerRekey, PeerRekeyConfig},
     redis_connection::{self, RedisConnectionError, RedisConnectionStage, RedisTlsMaterialPaths},
@@ -748,7 +748,7 @@ async fn start_cluster_inner(
                 .start_on_with_peer(
                     options,
                     catalog,
-                    crate::actor::PublicListeners::Sockets {
+                    tunnel_relay_engine::composition::PublicListeners::Sockets {
                         consumer_listener,
                         device_listener,
                         consumer_tls,
@@ -813,7 +813,7 @@ async fn start_cluster_inner(
         running.readiness().track_settling();
     }
     let evening_out = even_out(
-        running.handle.clone(),
+        running.handle().clone(),
         Arc::clone(&peer_runtime),
         cluster.even_out_per_second,
         shutdown.clone(),

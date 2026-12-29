@@ -2,7 +2,7 @@
 """Check that a relay runs the code it is meant to run.
 
 A relay reports its version and source commit four ways
-(crates/tunnel-relay/src/build_identity.rs). This script reads one or more of
+(crates/tunnel-relay-engine/src/build_identity.rs). This script reads one or more of
 them and compares each with a git ref, `origin/main` unless told otherwise:
 
   --url URL        GET <URL>/version on a consumer listener (a live deployment)

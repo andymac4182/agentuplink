@@ -109,9 +109,9 @@ pub(super) fn validate_proxy_credentials(
 }
 
 pub(in crate::http) fn forwards_workload(capabilities: &serde_json::Value) -> bool {
-    crate::provisioning::opted_in(
+    crate::service_capabilities::opted_in(
         capabilities,
-        crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY,
+        crate::service_capabilities::FORWARD_AUTHORIZATION_CAPABILITY,
     )
 }
 
@@ -122,7 +122,7 @@ pub(in crate::http) fn connects(capabilities: &serde_json::Value) -> bool {
         .and_then(serde_json::Value::as_str)
         == Some(proxy::PROFILE_ID);
     let connect = capabilities
-        .get(crate::provisioning::PROXY_OPTIONS_CAPABILITY)
+        .get(crate::service_capabilities::PROXY_OPTIONS_CAPABILITY)
         .and_then(|options| options.get("connect"));
     is_proxy && connect == Some(&serde_json::Value::Bool(true))
 }
@@ -254,7 +254,7 @@ pub(in crate::http) fn proxy_group_capability_matches(
 ) -> bool {
     let expected_group_id = group_id.to_string();
     capabilities
-        .get(crate::provisioning::EXIT_NODE_GROUP_ID_CAPABILITY)
+        .get(crate::service_capabilities::EXIT_NODE_GROUP_ID_CAPABILITY)
         .and_then(serde_json::Value::as_str)
         == Some(expected_group_id.as_str())
         && capabilities

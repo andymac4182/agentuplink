@@ -365,14 +365,14 @@ pub(super) fn group_capabilities(group: Uuid, ask: Ask) -> [serde_json::Value; 2
     let plain = serde_json::json!({
         "operations": [ask.operation()],
         (super::forward::HTTP_FORWARD_PROFILE_CAPABILITY): tunnel_http_forward::proxy::PROFILE_ID,
-        (crate::provisioning::EXIT_NODE_GROUP_ID_CAPABILITY): group.to_string(),
+        (crate::service_capabilities::EXIT_NODE_GROUP_ID_CAPABILITY): group.to_string(),
     });
     let mut other = plain.clone();
     if ask == Ask::Connect {
-        other[crate::provisioning::PROXY_OPTIONS_CAPABILITY] =
+        other[crate::service_capabilities::PROXY_OPTIONS_CAPABILITY] =
             serde_json::json!({ "connect": true });
     } else {
-        other[crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY] = true.into();
+        other[crate::service_capabilities::FORWARD_AUTHORIZATION_CAPABILITY] = true.into();
     }
     [plain, other]
 }

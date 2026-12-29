@@ -114,7 +114,7 @@ jobs:
           # The relay reports this commit (`tunnel-relay --version`, GET
           # /version, tunnel_relay_build_info). The checkout above is exactly
           # this commit with nothing else in it, which is what stating it
-          # claims (crates/tunnel-relay/build.rs).
+          # claims (crates/tunnel-relay-engine/build.rs).
           AGENTUPLINK_BUILD_COMMIT: ${{ env.SOURCE_SHA }}
         run: |
           set -euo pipefail

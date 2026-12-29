@@ -28,7 +28,7 @@ use super::{
     exit_wait::WaitOutcome, gated_catalog::GatedCatalog,
 };
 use crate::{
-    HttpForwardServeConfig,
+    HttpForwardExports,
     actor::RelayHandle,
     config::{RelayLimits, RelayOptions},
 };
@@ -95,15 +95,7 @@ impl Stage {
         let handle = RelayHandle::spawn(options, Arc::clone(&shared));
         let admission = Arc::new(Semaphore::new(limits.max_pending_operations));
         let scoped = ScopedAdmission::for_limits(&limits, Arc::clone(&admission));
-        let exports = HttpForwardServeConfig {
-            profiles: vec![tunnel_http_forward::proxy::PROFILE_ID.to_owned()],
-            request_body_bytes: None,
-            response_body_bytes: None,
-            deadline_seconds: Some(60),
-            public_url: None,
-        }
-        .exports()
-        .expect("the proxy profile");
+        let exports = HttpForwardExports::proxy_for_tests(60);
         let diagnostics = handle.http_forward_diagnostics().clone();
         let state = HttpState::from(HttpStateFields {
             handle: Arc::new(handle.clone()),

@@ -593,7 +593,7 @@ async fn serve_unix(
                     // splice as a framing violation. The stream is reset
                     // instead: the relay closes the consumer 1011
                     // `SESSION_LOST` and forwards none of the partial reply
-                    // (`crates/tunnel-relay/src/http/fs.rs`, M4-21).
+                    // (`crates/tunnel-relay-engine/src/http/fs.rs`, M4-21).
                     report.stall_reset = true;
                     report.closed_with = Some(SessionErrorCode::SessionLost);
                     outbound.reset(STALL_RESET);

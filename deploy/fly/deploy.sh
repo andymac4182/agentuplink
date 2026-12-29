@@ -152,8 +152,9 @@ export_commit() {
     return 1
   fi
   if ! grep -q '^ARG AGENTUPLINK_BUILD_COMMIT' "$dockerfile" \
-    || [[ ! -f "$export_dir/crates/tunnel-relay/build.rs" ]]; then
-    bad "commit ${commit:0:12} predates commit reporting: its relay cannot say which code it is" "deploy a commit at or after the one that added crates/tunnel-relay/build.rs"
+    || [[ ! -f "$export_dir/crates/tunnel-relay-engine/build.rs" \
+      && ! -f "$export_dir/crates/tunnel-relay/build.rs" ]]; then
+    bad "commit ${commit:0:12} predates commit reporting: its relay cannot say which code it is" "deploy a commit at or after the one that added the relay's build.rs"
     return 1
   fi
   local declared

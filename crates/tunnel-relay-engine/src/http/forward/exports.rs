@@ -89,6 +89,23 @@ impl HttpForwardExports {
         Self::default()
     }
 
+    /// The HTTP proxy with its usual limits, as a relay's configuration file
+    /// builds it from `profiles = ["http-proxy-v1"]`.
+    #[cfg(test)]
+    pub(crate) fn proxy_for_tests(deadline_seconds: u64) -> Self {
+        let policies = proxy::policies(proxy::DEFAULT_REQUEST_BYTES, proxy::DEFAULT_RESPONSE_BYTES)
+            .expect("the proxy's usual limits");
+        let bridge = tunnel_http_bridge::BridgeConfig::default()
+            .with_deadline(Duration::from_secs(deadline_seconds))
+            .expect("a bounded deadline");
+        Self::new()
+            .with_profile(
+                proxy::PROFILE_ID,
+                HttpForwardExport::new(Arc::new(policies), bridge),
+            )
+            .expect("the proxy profile")
+    }
+
     /// Build protected-resource identifiers (task row M3-11) from `url`, an
     /// `https://host[:port]` origin, instead of each request's authority.
     ///
@@ -202,7 +219,9 @@ impl HttpForwardExports {
         // A remote owner repeats this selection against its own catalog
         // before decoding the peer's request. Never widen the shared profile.
         if id == tunnel_http_forward::proxy::PROFILE_ID {
-            if let Some(options) = capabilities.get(crate::provisioning::PROXY_OPTIONS_CAPABILITY) {
+            if let Some(options) =
+                capabilities.get(crate::service_capabilities::PROXY_OPTIONS_CAPABILITY)
+            {
                 // The record is the operator's, and is refused whole when this
                 // relay does not know all of it.
                 let mut options: proxy::Options = serde::Deserialize::deserialize(options).ok()?;
@@ -229,7 +248,7 @@ impl HttpForwardExports {
         // No other profile can turn this on, whatever its record says: T3
         // Connect bodies, for one, carry whole requests with credentials.
         export.body_zstd = id == tunnel_http_forward::proxy::PROFILE_ID
-            && crate::provisioning::allows_body_zstd(capabilities);
+            && crate::service_capabilities::allows_body_zstd(capabilities);
         export.interposer = self.interposer.clone();
         Some(export)
     }

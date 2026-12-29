@@ -104,7 +104,7 @@ class Deploy(unittest.TestCase):
             "deploy/fly/relay/Dockerfile.dockerignore": "*\n",
             "deploy/fly/relay/fly.toml": f'app = "{APP}"\n',
             "deploy/fly/redis/fly.toml": 'app = "agentuplink-redis"\n',
-            "crates/tunnel-relay/build.rs": "fn main() {}\n",
+            "crates/tunnel-relay-engine/build.rs": "fn main() {}\n",
             # The line by which the script knows this commit needs ML-DSA-65.
             "crates/tunnel-relay/src/policy.rs": "// direct TLS credentials require ML-DSA-65 public keys\n",
             "tracked.txt": "committed",
@@ -301,7 +301,7 @@ class Deploy(unittest.TestCase):
 
     def test_a_commit_from_before_commit_reporting_is_refused(self) -> None:
         self.git("checkout", "--", "tracked.txt")
-        self.git("rm", "--quiet", "crates/tunnel-relay/build.rs")
+        self.git("rm", "--quiet", "crates/tunnel-relay-engine/build.rs")
         self.git("commit", "--quiet", "-m", "no build script")
         self.git("push", "--quiet", "origin", "main")
         status, out = self.run_deploy("plan")

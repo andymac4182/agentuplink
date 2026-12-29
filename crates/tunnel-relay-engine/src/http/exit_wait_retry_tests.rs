@@ -459,7 +459,7 @@ async fn seed_service(stage: &Stage, body_zstd: bool) {
                     "operations": [crate::HTTP_FORWARD_OPERATION],
                     (crate::HTTP_FORWARD_PROFILE_CAPABILITY):
                         tunnel_http_forward::proxy::PROFILE_ID,
-                    (crate::provisioning::HTTP_BODY_ZSTD_CAPABILITY): body_zstd,
+                    (crate::service_capabilities::HTTP_BODY_ZSTD_CAPABILITY): body_zstd,
                 }),
                 version: 2,
                 active: true,
