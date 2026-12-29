@@ -75,5 +75,9 @@ required-features = ["cache-stack-qualification"]
 name = "hedge_qualification"
 required-features = ["hedge-qualification"]
 
+[[example]]
+name = "cache_coordination_load"
+required-features = ["coordination", "redis"]
+
 [lints.rust]
 unsafe_code = "forbid"
