@@ -12,6 +12,7 @@ default = []
 disk = ["mesh-cache/disk"]
 coordination = ["dep:mesh-coordination", "dep:sha2"]
 redis = ["dep:redis-transport", "mesh-coordination?/redis"]
+cache-stack-qualification = ["disk", "coordination", "redis"]
 
 [dependencies]
 mesh-cache = { path = "../mesh-cache", version = "0.1.0", features = ["store", "turn"] }
@@ -58,6 +59,10 @@ required-features = ["disk"]
 [[example]]
 name = "redis_singleflight"
 required-features = ["coordination", "redis"]
+
+[[example]]
+name = "cache_stack_qualification"
+required-features = ["cache-stack-qualification"]
 
 [lints.rust]
 unsafe_code = "forbid"

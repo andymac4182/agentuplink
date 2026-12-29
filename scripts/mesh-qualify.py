@@ -23,6 +23,13 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / "crates/mesh-test-support/Cargo.toml"
 EXAMPLE = "mesh_qualify"
+BUILTIN_CASES = {
+    "fast",
+    "socket",
+    "coordination-model",
+    "coordination-replay-failure",
+    "redis-restart",
+}
 
 
 def run(command, *, timeout=120):
@@ -493,7 +500,6 @@ def main():
     choice = parser.add_mutually_exclusive_group(required=True)
     choice.add_argument(
         "--case",
-        choices=("fast", "socket", "coordination-model", "coordination-replay-failure", "redis-restart"),
         help="run one named scenario",
     )
     choice.add_argument("--suite", action="store_true", help="run the portable fast suite")
@@ -524,6 +530,8 @@ def main():
         help="pass only when the requested case emits a failed scenario record and exits nonzero",
     )
     args = parser.parse_args()
+    if args.case and not args.binary and args.case not in BUILTIN_CASES:
+        parser.error("custom scenario names require --binary")
     if args.timeout_ms < 50:
         parser.error("--timeout-ms must be at least 50")
     if args.expect_failure and not args.case:
