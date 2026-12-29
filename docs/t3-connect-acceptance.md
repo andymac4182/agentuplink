@@ -24,6 +24,32 @@ December. The [six questions](../deploy/aws/t3-connect-check.sh) put to it there
 passed: its addresses, what it refuses, and that a machine can open a WebSocket.
 None of them is a line of this list. Nobody has signed in there yet.
 
+## Standard T3 Connect parity
+
+T3C-74 uses [T3 Code v0.1.18](https://github.com/pingdotgg/t3code/tree/54edf6af83e72fefa86c2977afdd762b9075101c)
+as the initial stable source baseline for the client, host and reference relay.
+The upstream deployment's running build still needs to be identified. A source
+comparison found 41 reference method and path pairs in the Agent Uplink OpenAPI
+specification. Each operation still needs response, state and failure checks
+against both deployments.
+
+| Surface | Initial acceptance scope |
+| --- | --- |
+| Account and entitlement | Sign-in and sign-out, account switching, device listing, host limits, and linking or unlinking T3 Chat. |
+| Host setup and lifecycle | Desktop and headless setup, unattended startup, join requests, approval codes, notice preferences, cancellation, rename, unlink, re-enroll and reconnect. |
+| Access and transport | New-device approval, device revocation and scoped access, automatic direct routes, route ordering and direct pairing, preview forwarding and reconnection on route changes. |
+| Environment settings | Account discovery, per-client environment visibility, local environment settings, routing preferences and load balancing. |
+| Activity and automations | Push, mobile activity, webhook forwarding and offline handling, account lifecycle events and the reference telemetry behavior. |
+| Settings lifecycle | Each client and server setting's name, default, accepted values, validation errors, persistence across restarts and compatibility across upgrades. |
+
+[Reference user workflows](https://github.com/pingdotgg/t3code/blob/54edf6af83e72fefa86c2977afdd762b9075101c/docs/user/remote-access.md)
+and the [reference relay contract](https://github.com/pingdotgg/t3code/blob/54edf6af83e72fefa86c2977afdd762b9075101c/packages/contracts/src/relay.ts)
+seed the inventory. Agent Uplink already documents three operations that return
+501, covering T3 Chat link requests, mobile telemetry ingest and Clerk account
+webhooks. Track each as a behavior gap and verify the settings and workflows on
+the deployed relay with supported web, desktop, CLI and mobile clients.
+[Agent Uplink API](t3-connect-api.md#not-supported)
+
 ## Signing in
 
 | | Line | What proves it | AWS | Copy | Check |
