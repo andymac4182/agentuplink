@@ -170,3 +170,38 @@ threads the 43 carrier tests, 118 transport unit tests and 78 sealed
 unit tests passed. After the mutual TLS merge at `4c0bbfc4`, all 80
 sealed unit tests passed. Both carrier cases and both idle wakeup cases
 also passed six more paired runs each on macOS. Strict all-target Clippy passed for both crates.
+
+## Static HTTP 200 response on 30 December 2026
+
+A bare 200 response has a three-byte static field section. Commit
+`7812c36e` reuses it instead of allocating a 256-byte encoding buffer and
+building a vector of decoded fields. Other blocks use the regular codec.
+Both ends check the 42-byte decoded size. The standalone H3 suite passed
+274 tests, including a comparison with the general encoder and decoder
+at the size limit and one byte below.
+
+[Four alternating pairs](peer-static-response.csv) compare the H3 code
+at `c5eb7539` and `7812c36e` with the same peer test fixture and Rust
+1.100.1 on a shared Apple Silicon Mac. Run the sampler with
+`--repeats 4 --idle 3 --links 128 --rounds 250`. Each binary ran one
+and 128 connections in fresh processes. Subtract each one-link footprint
+from the corresponding 128-link measurement and divide by 127. These
+numbers include both peers. Three idle seconds cannot measure keepalives.
+
+| Median | Before | After |
+| --- | ---: | ---: |
+| Idle KiB per pair | 169.95 | 172.38 |
+| Active KiB per pair | 194.87 | 195.21 |
+| CPU µs per echo at 128 links | 65.00 | 66.31 |
+| Echoes/s at 128 links | 20,780 | 19,776 |
+
+The median within-pair rate change was +11.2%, while the median CPU
+change was +1.9%. Host scheduling varied widely. The lower after median
+rate and higher paired change illustrate why these runs cannot establish
+an end-to-end speedup. The direct benefit is avoiding temporary storage
+on the status-only path. Later HTTP/2 integration was outside this sample.
+
+The locked workspace suite at `1d56d113` passed 6,553 tests with 417
+ignored. This included the HTTP/2 integration, the progress-based stall
+watchdog, and the real-time measurement test. The later merge retained
+the equivalent upstream provisioning fixture from `e387a08d`.
