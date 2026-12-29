@@ -21,8 +21,8 @@ use mesh_transport::{
     pins::{PinSet, PinUpdates},
 };
 use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose,
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose,
 };
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
@@ -100,7 +100,7 @@ impl Credential {
 
 struct SyntheticPki {
     root: CertificateDer<'static>,
-    issuer: Issuer<'static>,
+    issuer: Issuer<'static, KeyPair>,
 }
 
 impl SyntheticPki {
@@ -364,7 +364,7 @@ async fn finish_server(mut task: JoinHandle<FixtureResult<()>>) -> FixtureResult
         Err(_) => {
             task.abort();
             let _ = task.await;
-            return Err("synthetic peer server did not stop after client close".to_owned());
+            Err("synthetic peer server did not stop after client close".to_owned())
         }
     }
 }
