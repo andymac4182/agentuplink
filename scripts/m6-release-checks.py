@@ -676,6 +676,17 @@ SECRET_ALLOWLIST: tuple[Allow, ...] = (
             "split since the commit that added this entry."
         ),
     ),
+    Allow(
+        pattern_name="url-inline-password",
+        digest="f473607e6d1d7b8c00047bef9e7207119ae6fef5ab789e3d802af089e54ad631",
+        path_regex=r"^tests/redis-transport-contract/tests/upstream/setup\.rs$",
+        reason=(
+            "Historical input to the urls parser test. The loopback URL contains "
+            "a percent-encoded password byte that is invalid UTF-8. The parser "
+            "refuses it at Stage::Check before any network I/O. Since b34b7844 "
+            "the test generates that byte's escape instead of storing the URL."
+        ),
+    ),
 )
 
 
