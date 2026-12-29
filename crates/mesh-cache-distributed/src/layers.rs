@@ -9,6 +9,7 @@ use crate::{Hit, MemoryStore, Store};
 use mesh_cache::{
     budget,
     flights::{Flights, start_index},
+    memory::{AdmissionMode, NoAdmission},
     turn::KeyTurn,
 };
 use std::{
@@ -117,8 +118,8 @@ impl Drop for Admission<'_> {
 /// One memory tier over a pluggable second tier. The per-key turn
 /// parks followers only during a miss. Hot reads do not enter that path.
 /// Coalescing is best effort during invalidation and flight retirement.
-pub struct Layered<S: Store> {
-    local: MemoryStore,
+pub struct Layered<S: Store, A: AdmissionMode = NoAdmission> {
+    local: MemoryStore<A>,
     backing: S,
     limits: Limits,
     readers: AtomicUsize,
@@ -126,16 +127,16 @@ pub struct Layered<S: Store> {
     flights: Flights<mesh_cache::key::ByteKey, InFlight<S::Error>>,
 }
 
-struct Evict<'a, S: Store>(&'a Layered<S>, &'a [u8]);
-impl<S: Store> Drop for Evict<'_, S> {
+struct Evict<'a, S: Store, A: AdmissionMode>(&'a Layered<S, A>, &'a [u8]);
+impl<S: Store, A: AdmissionMode> Drop for Evict<'_, S, A> {
     fn drop(&mut self) {
         self.0.invalidate_local(self.1);
     }
 }
 
-impl<S: Store> Layered<S> {
+impl<S: Store, A: AdmissionMode> Layered<S, A> {
     /// Start with an empty local store dedicated to this backing namespace.
-    pub fn new(local: MemoryStore, backing: S, limits: Limits) -> Result<Self, Error<S::Error>> {
+    pub fn new(local: MemoryStore<A>, backing: S, limits: Limits) -> Result<Self, Error<S::Error>> {
         if !limits.slots.is_power_of_two()
             || !(8..=1 << 20).contains(&limits.slots)
             || limits.max_key_bytes == 0
@@ -190,7 +191,7 @@ impl<S: Store> Layered<S> {
     }
 }
 
-impl<S: Store> Store for Layered<S> {
+impl<S: Store, A: AdmissionMode> Store for Layered<S, A> {
     type Error = Error<S::Error>;
     const COMPACT_HITS: bool = S::COMPACT_HITS;
     async fn get(&self, key: &[u8]) -> Result<Option<Hit>, Self::Error> {
