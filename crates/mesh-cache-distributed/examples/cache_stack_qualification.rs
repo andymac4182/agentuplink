@@ -241,8 +241,14 @@ impl Scenario for CacheStackScenario {
             .map_err(|error| format!("could not start cache qualification runtime: {error}"))?;
         self.runtime = Some(runtime);
 
-        let owner_a = managed_owner(address);
-        let owner_b = managed_owner(address);
+        let (owner_a, owner_b) = {
+            let _entered = self
+                .runtime
+                .as_ref()
+                .expect("qualification runtime")
+                .enter();
+            (managed_owner(address), managed_owner(address))
+        };
         self.owners = [Some(owner_a.clone()), Some(owner_b.clone())];
         let (origin_release, _) = watch::channel(false);
         let (replication_release, _) = watch::channel(false);
@@ -1973,6 +1979,12 @@ impl PeerBackend for LoopbackPeers {
         if status == 0 {
             return Ok(None);
         }
+        if status == 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "peer read admission is exhausted",
+            ));
+        }
         if status != 1 {
             return Err(io::Error::other("peer rejected a bounded read request"));
         }
@@ -2153,12 +2165,19 @@ async fn run_peer_listener(
             }
         }
     }
+    let mut failure = None;
     while let Some(result) = connections.join_next().await {
-        if let Ok(Err(error)) = result {
-            return Err(error);
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                failure.get_or_insert(error);
+            }
+            Err(error) => {
+                failure.get_or_insert_with(|| error.to_string());
+            }
         }
     }
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }
 
 async fn serve_peer_connection(
@@ -2193,11 +2212,15 @@ async fn serve_peer_connection(
         1 => {
             counters.reads.fetch_add(1, Ordering::Relaxed);
             let key = read_bytes(&mut stream, MAX_PEER_KEY_BYTES).await?;
-            match peer_get(&stores, &key).await? {
-                None => {
+            match peer_get(&stores, &key).await {
+                Ok(None) => {
                     stream.write_u8(0).await?;
                 }
-                Some((tier, hit)) => {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    stream.write_u8(2).await?;
+                }
+                Err(error) => return Err(error),
+                Ok(Some((tier, hit))) => {
                     stream.write_u8(1).await?;
                     stream.write_u8(tier).await?;
                     let ttl_ms = hit
@@ -2218,16 +2241,19 @@ async fn serve_peer_connection(
                 stream.write_u8(0).await?;
                 return Ok(());
             }
+            match stores.disk.put(&key, &value, ttl).await {
+                Ok(()) => {}
+                Err(DiskError::Capacity) => {
+                    stream.write_u8(0).await?;
+                    return Ok(());
+                }
+                Err(error) => return Err(io::Error::other(error)),
+            }
             stores
                 .memory
                 .put(&key, &value, ttl)
                 .await
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            stores
-                .disk
-                .put(&key, &value, ttl)
-                .await
-                .map_err(|error| io::Error::other(error.to_string()))?;
+                .map_err(io::Error::other)?;
             counters.writes.fetch_add(1, Ordering::Relaxed);
             stream.write_u8(1).await?;
         }
@@ -2250,15 +2276,11 @@ async fn peer_get(stores: &NodeStores, key: &[u8]) -> io::Result<Option<(u8, Hit
     {
         return Ok(Some((1, hit.into_hit())));
     }
-    if let Some(hit) = stores
-        .disk
-        .observe(key)
-        .await
-        .map_err(|error| io::Error::other(error.to_string()))?
-    {
-        return Ok(Some((2, hit.into_hit())));
+    match stores.disk.observe(key).await {
+        Ok(hit) => Ok(hit.map(|hit| (2, hit.into_hit()))),
+        Err(DiskError::Capacity) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+        Err(error) => Err(io::Error::other(error)),
     }
-    Ok(None)
 }
 
 async fn write_bytes<W: AsyncWriteExt + Unpin>(stream: &mut W, bytes: &[u8]) -> io::Result<()> {
@@ -2678,7 +2700,7 @@ async fn run_large_reference(owner: &Owner) -> Result<LargeReferenceOutcome, Str
             b"large-object",
             b"v1",
             bytes.len() as u64,
-            Duration::from_secs(60),
+            mesh_coordination::MAX_TTL,
             Instant::now() + Duration::from_secs(10),
             || DigestVerifier::new(&bytes),
             move || async move {
@@ -2700,7 +2722,7 @@ async fn run_large_reference(owner: &Owner) -> Result<LargeReferenceOutcome, Str
             b"large-object",
             b"v1",
             bytes.len() as u64,
-            Duration::from_secs(60),
+            mesh_coordination::MAX_TTL,
             Instant::now() + Duration::from_secs(10),
             || DigestVerifier::new(&second_bytes),
             move || async move {
