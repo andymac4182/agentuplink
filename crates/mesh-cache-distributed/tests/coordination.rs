@@ -255,6 +255,7 @@ async fn replica_advertisement_renewal_is_fenced_and_capped_by_object_expiry() {
 struct AdvertisementPeers<B: LeaseBackend> {
     advertisements: ReplicaAdvertisementCoordinator<B>,
     holder: LeaseToken,
+    failed_puts: Option<Arc<AtomicUsize>>,
 }
 
 impl<B: LeaseBackend + 'static> PeerBackend for AdvertisementPeers<B> {
@@ -270,6 +271,10 @@ impl<B: LeaseBackend + 'static> PeerBackend for AdvertisementPeers<B> {
     }
 
     async fn put(&self, _: &Self::Peer, _: &[u8], _: Hit) -> Result<(), Self::Error> {
+        if let Some(failed_puts) = &self.failed_puts {
+            failed_puts.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("synthetic replica write refusal"));
+        }
         Ok(())
     }
 
@@ -367,6 +372,7 @@ async fn assert_maintenance_shutdown_withdraws_exact_advertisement<B: LeaseBacke
     let peers = AdvertisementPeers {
         advertisements: advertisements.clone(),
         holder,
+        failed_puts: None,
     };
     let (engine, maintenance) = Engine::new(
         EngineConfig::default(),
@@ -415,6 +421,7 @@ async fn stalled_advertisement_backend_does_not_hold_reads_or_worker_shutdown() 
     let peers = AdvertisementPeers {
         advertisements,
         holder: LeaseToken::new(),
+        failed_puts: None,
     };
     let config = EngineConfig {
         operation_timeout: Duration::from_millis(5),
@@ -501,11 +508,59 @@ async fn redis_replica_advertisements_fence_stale_renewal_and_cleanup() {
         "tenant-redis-maintenance",
     )
     .await;
+    assert_failed_write_does_not_advertise(backend).await;
     assert_eq!(owner.stats().connections, 1);
     owner
         .shutdown(tokio::time::Instant::now() + Duration::from_secs(2))
         .await
         .unwrap();
+}
+
+#[cfg(feature = "redis")]
+async fn assert_failed_write_does_not_advertise<B: LeaseBackend + 'static>(backend: Arc<B>) {
+    let advertisements =
+        ReplicaAdvertisementCoordinator::new(backend, "tenant-redis-write-failure").unwrap();
+    let failed_puts = Arc::new(AtomicUsize::new(0));
+    let holder = LeaseToken::new();
+    let origin = MemoryStore::new(8, 8, 16 * 1024).unwrap();
+    origin.put(KEY, VALUE, TTL).await.unwrap();
+    let peers = AdvertisementPeers {
+        advertisements: advertisements.clone(),
+        holder,
+        failed_puts: Some(Arc::clone(&failed_puts)),
+    };
+    let (engine, maintenance) = Engine::new(
+        EngineConfig::default(),
+        MemoryStore::new(8, 8, 16 * 1024).unwrap(),
+        MemoryStore::new(8, 8, 16 * 1024).unwrap(),
+        origin,
+        peers,
+    )
+    .unwrap();
+    let worker = tokio::spawn(maintenance.run());
+    assert!(engine.get_verified(KEY, |_| true).await.unwrap().is_some());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while failed_puts.load(Ordering::SeqCst) == 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the writer exercised the failure path");
+    // A forbidden advertisement could be withdrawn at shutdown. Observe the
+    // active worker's state before stopping it.
+    assert!(
+        advertisements
+            .read(KEY, VALUE, holder)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(engine);
+    tokio::time::timeout(Duration::from_secs(1), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed_puts.load(Ordering::SeqCst), 1);
 }
 
 #[cfg(feature = "redis")]
@@ -586,6 +641,7 @@ async fn paused_redis_advertisement_does_not_block_reads_or_worker_shutdown() {
     let peers = AdvertisementPeers {
         advertisements,
         holder: LeaseToken::new(),
+        failed_puts: None,
     };
     let config = EngineConfig {
         operation_timeout: Duration::from_millis(100),
