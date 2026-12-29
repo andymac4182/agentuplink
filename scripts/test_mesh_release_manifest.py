@@ -60,10 +60,21 @@ rust-version = "1.95"
         self.write(self.source, "vendor/quinn-proto/src/lib.rs", "// Patched candidate\n")
         self.notes = "docs/mesh-release-notes.md"
         self.write(self.source, self.notes, "# Synthetic candidate notes\n")
+        self.baseline_review = "docs/mesh-compatibility-baselines/test.json"
+        self.write(self.source, self.baseline_review, json.dumps({
+            "schema": 1,
+            "decision": "approved",
+            "baseline_commit": self.previous,
+            "reviewed_by": ["fixture-reviewer"],
+            "reviewed_at": "2026-12-29T10:00:00+10:00",
+            "scope": "Synthetic shared Rust API baseline.",
+            "rationale": "The fixture baseline is intentionally reviewed for manifest tests.",
+        }) + "\n")
         self.candidate = self.commit()
 
         sources = {}
-        for relative in ("crates/mesh-cache", "crates/mesh-transport", "crates/redis-transport",
+        for relative in ("crates/mesh-cache", "crates/mesh-transport", "crates/ninep-wire",
+                         "crates/redis-transport", "crates/mesh-redis",
                          *(f"vendor/{name}" for name in patches)):
             digest = hashlib.sha256()
             for source in sorted((self.source / relative).rglob("*")):
@@ -75,30 +86,74 @@ rust-version = "1.95"
             sources[relative] = digest.hexdigest()
         self.compatibility = self.root / "compatibility.json"
         self.report = {
-            "schema": 1,
-            "candidate": {"commit": self.candidate, "source_sha256": sources},
-            "workspace_manifest_sha256": hashlib.sha256(cargo.read_bytes()).hexdigest(),
-            "workspace_lock_sha256": hashlib.sha256(lock.read_bytes()).hexdigest(),
-            "compile": True,
+            "schema": 2,
             "status": "passed",
+            "compile": True,
             "pending_profiles": [],
             "required_profiles_missing": [],
+            "candidate": {"commit": self.candidate, "source_sha256": sources},
+            "baseline": {
+                "commit": self.previous,
+                "review": {
+                    "path": self.baseline_review,
+                    "sha256": hashlib.sha256((self.source / self.baseline_review).read_bytes()).hexdigest(),
+                    "reviewed_by": ["fixture-reviewer"],
+                    "reviewed_at": "2026-12-29T10:00:00+10:00",
+                },
+            },
+            "tool": {
+                "name": "cargo-semver-checks",
+                "version": "0.52.0",
+                "reported_version": "cargo-semver-checks 0.52.0",
+            },
+            "version_breaks": {},
+            "migration_notes": None,
+            "workspace_manifest_sha256": hashlib.sha256(cargo.read_bytes()).hexdigest(),
+            "workspace_lock_sha256": hashlib.sha256(lock.read_bytes()).hexdigest(),
             "toolchain": "1.95.0",
             "rustc": "rustc 1.95.0",
             "profiles": [
                 {
                     "name": name,
+                    "package": package,
+                    "baseline_commit": self.previous,
+                    "exit_code": 0,
+                    "command": [
+                        "+1.95.0", "semver-checks", "check-release",
+                        "--manifest-path", f"crates/{package}/Cargo.toml",
+                        "--package", package,
+                        "--baseline-rev", self.previous,
+                        "--verbose",
+                        *(
+                            ["--default-features"]
+                            if name.endswith("-default") or name in {
+                                "mesh-cache-default-consumer",
+                                "mesh-transport-http2-http3-consumer",
+                            }
+                            else ["--only-explicit-features", "--features", "http3"]
+                            if name == "mesh-transport-http3-consumer"
+                            else ["--only-explicit-features"]
+                        ),
+                    ],
                     "compile": True,
                     "status": "passed",
-                    "features": {},
-                    "default_features": {},
+                    "features": ["http3"] if name == "mesh-transport-http3-consumer" else [],
+                    "default_features": name.endswith("-default") or name in {
+                        "mesh-cache-default-consumer",
+                        "mesh-transport-http2-http3-consumer",
+                    },
                     "dependencies": [],
-                    "target": "aarch64-apple-darwin",
+                    "target": "host",
                 }
-                for name in (
-                    "mesh-cache-default-consumer", "mesh-cache-minimal-consumer",
-                    "mesh-transport-http2-consumer", "mesh-transport-http3-consumer",
-                    "mesh-transport-http2-http3-consumer",
+                for name, package in (
+                    ("mesh-cache-default-consumer", "mesh-cache"),
+                    ("mesh-cache-minimal-consumer", "mesh-cache"),
+                    ("mesh-transport-http2-consumer", "mesh-transport"),
+                    ("mesh-transport-http3-consumer", "mesh-transport"),
+                    ("mesh-transport-http2-http3-consumer", "mesh-transport"),
+                    ("ninep-wire-default", "ninep-wire"),
+                    ("redis-transport-default", "redis-transport"),
+                    ("mesh-redis-default", "mesh-redis"),
                 )
             ],
         }
@@ -151,7 +206,7 @@ rust-version = "1.95"
     def test_reports_from_another_commit_cannot_qualify_candidate(self):
         self.report["candidate"]["commit"] = self.previous
         self.compatibility.write_text(json.dumps(self.report), encoding="utf-8")
-        self.assertIn("compatibility needs successful locked compilation", self.run_manifest().stderr)
+        self.assertIn("successful Rust 1.95 source comparison", self.run_manifest().stderr)
         self.report["candidate"]["commit"] = self.candidate
         self.compatibility.write_text(json.dumps(self.report), encoding="utf-8")
         self.benchmark.write_text(json.dumps({"source_commit": self.previous, "source_clean": True, "variant": "http3"}))

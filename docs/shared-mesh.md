@@ -396,6 +396,72 @@ Cargo's locked resolver to check requirements. The
 an incompatible sibling revision and its coordinated upgrade, and invalid
 metadata.
 
+### Source compatibility
+
+Run `scripts/check-mesh-api-compatibility.py` before preparing a shared-mesh
+release. It first runs the independent-version and locked dependency check,
+then calls `cargo-semver-checks` 0.52.0 with Rust 1.95.0 and an explicit full
+baseline commit. Both revisions use the same host target and an isolated
+`target/mesh-api-compatibility-1.95` directory. It checks every independently
+versioned library and the `mesh-redis` compatibility crate. The matrix includes
+cache default and minimal profiles, transport's HTTP/2-only, explicit HTTP/3,
+and combined default consumer profiles, plus default, minimal, and all-feature
+coverage for the other crates
+that define features. The tool compiles each side's public API and runs its
+available downstream compile witnesses. This source gate does not replace the
+separate wire and on-disk compatibility checks.
+
+The baseline argument is required; the script has no default tag or `HEAD`
+fallback. It must be a full commit distinct from the clean candidate and an
+ancestor of it. `--baseline-review` must name committed JSON under `docs/` that
+approves that exact SHA, names its reviewer, gives a timestamp with an explicit
+offset, and records the review scope and rationale. The release manifest checks
+that review file and its digest against the candidate. An intentional break
+before 1.0 needs the prescribed minor increment; after 1.0 it needs a major
+increment. The checker requires committed migration notes for a breaking
+increment, a removed supported feature, or a raised minimum Rust version.
+
+The review file has this shape; replace every placeholder with the result of a
+real review before using it:
+
+```json
+{
+  "schema": 1,
+  "decision": "approved",
+  "baseline_commit": "<full 40-character commit ID>",
+  "reviewed_by": ["<reviewer>"],
+  "reviewed_at": "YYYY-MM-DDTHH:MM:SS+10:00",
+  "scope": "Public APIs and supported feature profiles for the shared mesh crates.",
+  "rationale": "<why this exact source revision is the supported baseline>"
+}
+```
+
+```sh
+cargo +1.95.0 install --locked --version 0.52.0 cargo-semver-checks
+python3 -I -B scripts/check-mesh-api-compatibility.py \
+  --candidate-commit "$CANDIDATE_COMMIT" \
+  --baseline-commit "$REVIEWED_BASELINE_COMMIT" \
+  --baseline-review docs/mesh-compatibility-baselines/review.json \
+  --migration-notes docs/mesh-release-notes.md \
+  --output /tmp/mesh-compatibility.json \
+  --target-dir target/mesh-api-compatibility-1.95
+```
+
+Omit `--migration-notes` when the candidate has no breaking version increment.
+The comparison JSON records the reviewed baseline, candidate source digests,
+tool version, every feature profile and its output. Supply that file to
+`mesh-release-manifest.py`; it verifies that the reviewed baseline is the
+release's previous commit and that all shared crates and required profiles
+passed.
+
+No shared-mesh release tag is visible on `origin` at this point. The first real
+baseline review and Rust 1.95 qualification remain pending; do not infer a
+baseline from a binary development tag or choose one automatically. The
+compatibility controls are exercised with synthetic additive and breaking
+fixtures using a synthetic Cargo/tool stand-in; they check gate orchestration,
+not the real tool's findings. The actual `cargo-semver-checks` run, first
+reviewed baseline and release qualification remain pending.
+
 ### Release manifest
 
 Generate the manifest from a local Git checkout that contains both immutable

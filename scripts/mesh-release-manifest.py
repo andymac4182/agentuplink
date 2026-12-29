@@ -2,6 +2,7 @@
 """Generate or verify a mesh release manifest against committed source and evidence."""
 
 import argparse
+from datetime import datetime
 import hashlib
 import io
 import json
@@ -16,6 +17,21 @@ FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 RELEASE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 PACKAGE_GROUPS = ("libraries", "compatibility")
 PROTOCOL_PATCHES = {"h3", "h3-quinn", "quinn-proto"}
+REQUIRED_COMPATIBILITY_PROFILES = {
+    "mesh-cache-default-consumer",
+    "mesh-cache-minimal-consumer",
+    "mesh-transport-http2-consumer",
+    "mesh-transport-http3-consumer",
+    "mesh-transport-http2-http3-consumer",
+}
+REQUIRED_PROFILE_MODES = {
+    "mesh-cache-default-consumer": ("mesh-cache", "default", ()),
+    "mesh-cache-minimal-consumer": ("mesh-cache", "minimal", ()),
+    "mesh-transport-http2-consumer": ("mesh-transport", "minimal", ()),
+    "mesh-transport-http3-consumer": ("mesh-transport", "features", ("http3",)),
+    "mesh-transport-http2-http3-consumer": ("mesh-transport", "default", ()),
+}
+SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\Z")
 
 
 def git(repository, *args):
@@ -114,11 +130,49 @@ def source_digest(repository, commit, path):
     return digest.hexdigest()
 
 
-def checked_compatibility(data, repository, commit, manifest_digest, lock_digest, packages, patches):
+def breaking_version_increment(previous, current):
+    old_match = SEMVER.fullmatch(previous) if isinstance(previous, str) else None
+    new_match = SEMVER.fullmatch(current) if isinstance(current, str) else None
+    if not old_match or not new_match:
+        raise ValueError("compatibility evidence contains an unsupported package version")
+    old = tuple(int(part) for part in old_match.groups())
+    new = tuple(int(part) for part in new_match.groups())
+    if new < old:
+        raise ValueError("a shared crate version moved backwards")
+    return new[0] > old[0] or (old[0] == 0 and new[1] > old[1])
+
+
+def compatibility_profile_mode(name, package):
+    required = REQUIRED_PROFILE_MODES.get(name)
+    if required is not None:
+        if required[0] != package:
+            return None
+        return required
+    for suffix, mode in (("-default", "default"), ("-minimal", "minimal"), ("-all-features", "all")):
+        if name == f"{package}{suffix}":
+            return package, mode, ()
+    return None
+
+
+def checked_compatibility(
+    data, repository, commit, previous_commit, manifest_digest, lock_digest,
+    previous_packages, packages, patches,
+):
     report = json.loads(data)
+    tool = report.get("tool") if isinstance(report, dict) else None
     if (
-        report["schema"] != 1
+        not isinstance(tool, dict)
+        or tool.get("name") != "cargo-semver-checks"
+        or tool.get("version") != "0.52.0"
+        or not isinstance(tool.get("reported_version"), str)
+        or not re.search(r"\bcargo-semver-checks\s+0\.52\.0(?:\b|$)", tool["reported_version"])
+    ):
+        raise ValueError("compatibility evidence must identify cargo-semver-checks 0.52.0")
+    if (
+        report["schema"] != 2
         or report["candidate"]["commit"] != commit
+        or report["baseline"]["commit"] != previous_commit
+        or report["baseline"]["commit"] == commit
         or report["workspace_manifest_sha256"] != manifest_digest
         or report["workspace_lock_sha256"] != lock_digest
         or report["toolchain"] != "1.95.0"
@@ -127,36 +181,139 @@ def checked_compatibility(data, repository, commit, manifest_digest, lock_digest
         or report["pending_profiles"]
         or report["required_profiles_missing"]
     ):
-        raise ValueError("compatibility needs successful locked compilation of the candidate")
+        raise ValueError("compatibility needs a successful Rust 1.95 source comparison against the reviewed baseline")
+
+    review = report["baseline"]["review"]
+    if not isinstance(review, dict):
+        raise ValueError("compatibility evidence needs a structured JSON baseline review")
+    review_path = review.get("path")
+    if (
+        not isinstance(review_path, str)
+        or not re.fullmatch(r"docs/[A-Za-z0-9_./-]+\.json", review_path)
+        or ".." in review_path.split("/")
+    ):
+        raise ValueError("compatibility evidence needs a committed baseline review under docs/")
+    review_data = commit_path(repository, commit, review_path)
+    review_document = json.loads(review_data)
+    if not isinstance(review_document, dict):
+        raise ValueError("compatibility evidence needs a structured JSON baseline review")
+    reviewers = review_document.get("reviewed_by")
+    timestamp = review_document.get("reviewed_at")
+    scope = review_document.get("scope")
+    rationale = review_document.get("rationale")
+    try:
+        reviewed_at = datetime.fromisoformat(timestamp)
+    except (TypeError, ValueError) as error:
+        raise ValueError("committed baseline review needs an explicit timestamp with seconds") from error
+    if (
+        review.get("sha256") != sha256(review_data)
+        or review_document.get("schema") != 1
+        or review_document.get("decision") != "approved"
+        or review_document.get("baseline_commit") != previous_commit
+        or not isinstance(reviewers, list)
+        or not reviewers
+        or any(not isinstance(name, str) or not name.strip() for name in reviewers)
+        or not isinstance(timestamp, str)
+        or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})", timestamp)
+        or reviewed_at.tzinfo is None
+        or reviewed_at.utcoffset() is None
+        or not isinstance(scope, str)
+        or not scope.strip()
+        or not isinstance(rationale, str)
+        or not rationale.strip()
+        or review.get("reviewed_by") != reviewers
+        or review.get("reviewed_at") != reviewed_at.isoformat()
+    ):
+        raise ValueError("compatibility evidence is not bound to a committed review of the previous release")
+
     hashes = report["candidate"]["source_sha256"]
     paths = {f"crates/{name}" for name in packages}
     patch_paths = {patch["path"] for patch in patches.values()}
-    required = {
-        f"crates/{name}" for name, package in packages.items()
-        if package["group"] == "libraries" and name != "ninep-wire"
-    } | patch_paths
-    if not required.issubset(hashes) or hashes.keys() - paths - patch_paths:
+    if set(hashes) != paths | patch_paths:
         raise ValueError("compatibility evidence does not identify the shared source and patches")
     for path, tested_digest in hashes.items():
         if source_digest(repository, commit, path) != tested_digest:
             raise ValueError(f"compatibility evidence tested different source at {path}")
     profiles = {}
+    checked_packages = set()
     for profile in report["profiles"]:
         name = profile["name"]
-        if name in profiles or profile["compile"] is not True or profile["status"] != "passed":
+        package = profile.get("package")
+        command = profile.get("command")
+        profile_mode = compatibility_profile_mode(name, package)
+        mode = profile_mode[1] if profile_mode is not None else None
+        requested_features = list(profile_mode[2]) if profile_mode is not None else []
+        profile_flags = {
+            "default": ["--default-features"],
+            "minimal": ["--only-explicit-features"],
+            "all": ["--all-features"],
+            "features": ["--only-explicit-features", "--features", ",".join(requested_features)],
+        }.get(mode)
+        expected_command = [
+            "+1.95.0", "semver-checks", "check-release",
+            "--manifest-path", f"crates/{package}/Cargo.toml",
+            "--package", package,
+            "--baseline-rev", previous_commit,
+            "--verbose",
+            *(profile_flags or []),
+        ]
+        valid_command = (
+            isinstance(command, list)
+            and all(isinstance(part, str) for part in command)
+            and mode is not None
+            and command == expected_command
+        )
+        if (
+            name in profiles
+            or package not in packages
+            or not valid_command
+            or profile.get("features") != requested_features
+            or profile.get("default_features") is not (mode == "default")
+            or profile.get("target") != "host"
+            or profile["compile"] is not True
+            or profile["status"] != "passed"
+            or profile.get("baseline_commit") != previous_commit
+            or profile.get("exit_code") != 0
+        ):
             raise ValueError(f"invalid or incomplete compatibility profile {name}")
+        checked_packages.add(package)
         profiles[name] = {
             key: profile[key] for key in ("features", "default_features", "dependencies", "target")
         }
-    if not {
-        "mesh-cache-default-consumer",
-        "mesh-cache-minimal-consumer",
-        "mesh-transport-http2-consumer",
-        "mesh-transport-http3-consumer",
-        "mesh-transport-http2-http3-consumer",
-    }.issubset(profiles):
+    if not REQUIRED_COMPATIBILITY_PROFILES.issubset(profiles):
         raise ValueError("compatibility evidence is missing required consumer profiles")
-    return {"toolchain": report["rustc"], "profiles": profiles}
+    if checked_packages != set(packages):
+        raise ValueError("compatibility evidence is missing a supported shared crate")
+
+    expected_breaks = {
+        name for name, package in packages.items()
+        if breaking_version_increment(previous_packages[name]["version"], package["version"])
+    }
+    version_breaks = report.get("version_breaks")
+    if not isinstance(version_breaks, dict) or set(version_breaks) != expected_breaks:
+        raise ValueError("compatibility evidence does not match the prescribed breaking version changes")
+    notes = report.get("migration_notes")
+    if expected_breaks:
+        if not isinstance(notes, dict):
+            raise ValueError("a breaking compatibility change needs migration notes")
+        checked_notes = local_notes(repository, commit, notes.get("path", ""))
+        if checked_notes["sha256"] != notes.get("sha256"):
+            raise ValueError("compatibility evidence references different migration notes")
+    elif notes is not None:
+        checked_notes = local_notes(repository, commit, notes.get("path", ""))
+        if checked_notes["sha256"] != notes.get("sha256"):
+            raise ValueError("compatibility evidence references different migration notes")
+    else:
+        checked_notes = None
+
+    return {
+        "toolchain": report["rustc"],
+        "baseline": {"source_commit": previous_commit, "review": review},
+        "tool": report["tool"],
+        "profiles": profiles,
+        "version_breaks": version_breaks,
+        "migration_notes": checked_notes,
+    }
 
 
 def checked_benchmark(data, commit):
@@ -196,7 +353,8 @@ def manifest_for(args):
     compatibility_data = args.compatibility.read_bytes()
     benchmark_data = args.benchmark.read_bytes()
     compatibility = checked_compatibility(
-        compatibility_data, args.repository, candidate, root_digest, lock_digest, packages, patches
+        compatibility_data, args.repository, candidate, previous, root_digest, lock_digest,
+        previous_packages, packages, patches,
     )
     samples = checked_benchmark(benchmark_data, candidate)
     return {

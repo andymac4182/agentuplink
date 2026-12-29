@@ -102,6 +102,10 @@ The repository task tracker records local follow-ups and proof coverage.
 
 ## Verified closures
 
+- [#355](https://github.com/andymac4182/agentuplink/issues/355#issuecomment-8187848881)
+  Verified bounded Redis outage recovery and a committed mutation with a
+  dropped reply. The rebased candidate passed the cache and Redis
+  transport checks plus the real Redis lost-acquire-reply control.
 - [#336](https://github.com/andymac4182/agentuplink/issues/336#issuecomment-8187663439)
   Caller-owned mutual TLS passed valid, invalid and independent-configuration
   loopback cases. The implementation is on main at `18f60e25`.
