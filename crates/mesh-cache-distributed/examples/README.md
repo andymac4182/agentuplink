@@ -70,11 +70,22 @@ reference adapter, and reads a disk hit after closing and reopening the replica
 store while Redis is stopped.
 
 This scenario does not repeat #353's warm, uncoordinated, distinct-key or
-namespace controls; #355's refusal, silence, lost-reply or reconnect faults;
+namespace controls; the full #355 refusal, silence, lost-reply and reconnect
+fault matrix;
 #366's uncertain lease-operation and stale-owner faults; the joined #360
 cancellation case; the wider #363 corruption and repair matrix; or the broader
 #364 memory-pressure, pin, headroom, accounting, failed/cancelled-promotion and
-reopen-reconciliation controls.
+reopen-reconciliation controls. The joined outage case is narrower: it requires
+a managed Redis read to fail within its deadline while the owned process is
+stopped, verifies a reopened disk hit without a peer or origin read, restarts
+that same private loopback Redis, then checks that the same managed owner
+reconnects and completes a store round trip. The corruption case proves the
+bad peer hit was served over the authenticated socket while both requester
+tiers missed before the verified Redis publication supplied the value. The
+pressure case starts two stores at a barrier against one shared entry slot,
+observes one admission and one capacity rejection, frees the admitted slot,
+retries the rejected store, reads its value, and verifies the shared budget is
+returned on close.
 
 Build and supervise the external scenario with:
 

@@ -223,7 +223,7 @@ impl Scenario for CacheStackScenario {
         ScenarioDescriptor::new(
             CASE_NAME,
             Duration::from_secs(90),
-            "verified cache reads and cleanup checks",
+            "verified cache reads, Redis outage recovery and cleanup checks",
         )
         .requires("disposable loopback redis-server")
         .requires("authenticated loopback TCP")
@@ -404,6 +404,17 @@ impl Scenario for CacheStackScenario {
             "managed_redis_store_invalidation".to_owned(),
             outcomes.managed_store_invalidated,
         );
+        checks.insert(
+            "managed_redis_store_round_tripped_through_both_owners".to_owned(),
+            outcomes.managed_store_b_hit && outcomes.managed_store_b_invalidated,
+        );
+        checks.insert(
+            "independent_managed_owners_opened_connections".to_owned(),
+            outcomes
+                .managed_owner_connections
+                .iter()
+                .all(|count| *count > 0),
+        );
         checks.insert("bad_peer_proof_rejected".to_owned(), outcomes.auth_rejected);
         checks.insert(
             "bad_peer_proof_rejection_counted_at_server".to_owned(),
@@ -454,6 +465,18 @@ impl Scenario for CacheStackScenario {
             outcomes.corrupt_fallback,
         );
         checks.insert(
+            "corrupt_peer_bytes_were_injected".to_owned(),
+            outcomes.corrupt_replica_seen,
+        );
+        checks.insert(
+            "corrupt_peer_socket_returned_a_hit".to_owned(),
+            outcomes.corrupt_peer_reads > 0 && outcomes.corrupt_peer_hits > 0,
+        );
+        checks.insert(
+            "corrupt_peer_fallback_missed_local_tiers".to_owned(),
+            outcomes.corrupt_local_memory_misses > 0 && outcomes.corrupt_local_disk_misses > 0,
+        );
+        checks.insert(
             "corrupt_replica_did_not_trigger_origin".to_owned(),
             outcomes.origin_unchanged_after_corrupt,
         );
@@ -484,6 +507,40 @@ impl Scenario for CacheStackScenario {
         checks.insert(
             "concurrent_disk_budget_rejects_and_recovers".to_owned(),
             outcomes.disk_pressure.passed,
+        );
+        checks.insert(
+            "disk_pressure_observed_one_admission_and_one_rejection".to_owned(),
+            outcomes.disk_pressure.first_admissions == 1 && outcomes.disk_pressure.rejections == 1,
+        );
+        checks.insert(
+            "disk_pressure_admitted_value_was_read".to_owned(),
+            outcomes.disk_pressure.admitted_value_hit,
+        );
+        checks.insert(
+            "disk_pressure_rejected_value_succeeded_after_release".to_owned(),
+            outcomes.disk_pressure.recovered_admission
+                && outcomes.disk_pressure.recovered_value_hit,
+        );
+        checks.insert(
+            "disk_pressure_budget_released_after_close".to_owned(),
+            outcomes.disk_pressure.budget_released,
+        );
+        checks.insert(
+            "redis_command_failed_within_outage_deadline".to_owned(),
+            outcomes.disk_restart.redis_outage_read_failed
+                && outcomes.disk_restart.redis_outage_read_bounded,
+        );
+        checks.insert(
+            "owned_redis_restarted_after_outage".to_owned(),
+            outcomes.disk_restart.redis_restarted,
+        );
+        checks.insert(
+            "managed_owner_reconnected_after_redis_restart".to_owned(),
+            outcomes.disk_restart.managed_owner_recovered,
+        );
+        checks.insert(
+            "managed_redis_store_round_trip_recovered".to_owned(),
+            outcomes.disk_restart.recovery_store_round_trip,
         );
         checks.insert(
             "disk_hit_after_disk_store_reopen".to_owned(),
@@ -613,31 +670,36 @@ impl CacheStackScenario {
                 .load(Ordering::Acquire)
                 .saturating_sub(rejected_before);
 
-            let redis_store =
-                RedisStore::with_owner(owners[0].clone(), b"cache-stack-managed-store", 128, 1024)
-                    .map_err(|error| error.to_string())?;
-            redis_store
-                .put(
-                    b"managed-store-probe",
-                    b"synthetic redis store",
-                    Duration::from_secs(30),
-                )
-                .await
-                .map_err(|error| error.to_string())?;
-            let managed_store_hit = redis_store
-                .get(b"managed-store-probe")
-                .await
-                .map_err(|error| error.to_string())?
-                .is_some_and(|hit| hit.value == b"synthetic redis store"[..]);
-            redis_store
-                .invalidate(b"managed-store-probe")
-                .await
-                .map_err(|error| error.to_string())?;
-            let managed_store_invalidated = redis_store
-                .get(b"managed-store-probe")
-                .await
-                .map_err(|error| error.to_string())?
-                .is_none();
+            let managed_store_a = RedisStore::with_owner(
+                owners[0].clone(),
+                b"cache-stack-managed-store-a",
+                128,
+                1024,
+            )
+            .map_err(|error| error.to_string())?;
+            let managed_store_b = RedisStore::with_owner(
+                owners[1].clone(),
+                b"cache-stack-managed-store-b",
+                128,
+                1024,
+            )
+            .map_err(|error| error.to_string())?;
+            let (store_a_result, store_b_result) = tokio::join!(
+                managed_store_round_trip(
+                    &managed_store_a,
+                    b"managed-store-probe-a",
+                    b"synthetic redis store owner a",
+                ),
+                managed_store_round_trip(
+                    &managed_store_b,
+                    b"managed-store-probe-b",
+                    b"synthetic redis store owner b",
+                ),
+            );
+            let (managed_store_hit, managed_store_invalidated) = store_a_result?;
+            let (managed_store_b_hit, managed_store_b_invalidated) = store_b_result?;
+            let managed_owner_connections =
+                [owners[0].stats().connections, owners[1].stats().connections];
 
             let barrier = Arc::new(Barrier::new(READERS + 1));
             let mut readers = Vec::with_capacity(READERS);
@@ -806,6 +868,12 @@ impl CacheStackScenario {
                 .put(KEY, b"bad synthetic peer bytes", VALUE_TTL)
                 .await
                 .map_err(|error| error.to_string())?;
+            let corrupt_replica_seen = replica_stores
+                .memory
+                .get(KEY)
+                .await
+                .map_err(|error| error.to_string())?
+                .is_some_and(|hit| hit.value == b"bad synthetic peer bytes"[..]);
             leader_stores
                 .memory
                 .invalidate(KEY)
@@ -816,6 +884,12 @@ impl CacheStackScenario {
                 .invalidate(KEY)
                 .await
                 .map_err(|error| error.to_string())?;
+            let corrupt_peer_reads_before = source_peer_stats.reads.load(Ordering::Acquire);
+            let corrupt_peer_hits_before = source_peer_stats.hits.load(Ordering::Acquire);
+            let corrupt_memory_misses_before =
+                leader_stores.memory.counters.misses.load(Ordering::Acquire);
+            let corrupt_disk_misses_before =
+                leader_stores.disk.counters.misses.load(Ordering::Acquire);
             let origin_before_corrupt = origin.attempts.load(Ordering::Acquire);
             let corrupt_fallback = engines[origin_owner]
                 .get_verified_with_metadata(
@@ -828,6 +902,26 @@ impl CacheStackScenario {
                 .is_some_and(|hit| hit.value == VALUE);
             let origin_unchanged_after_corrupt =
                 origin.attempts.load(Ordering::Acquire) == origin_before_corrupt;
+            let corrupt_peer_reads = source_peer_stats
+                .reads
+                .load(Ordering::Acquire)
+                .saturating_sub(corrupt_peer_reads_before);
+            let corrupt_peer_hits = source_peer_stats
+                .hits
+                .load(Ordering::Acquire)
+                .saturating_sub(corrupt_peer_hits_before);
+            let corrupt_local_memory_misses = leader_stores
+                .memory
+                .counters
+                .misses
+                .load(Ordering::Acquire)
+                .saturating_sub(corrupt_memory_misses_before);
+            let corrupt_local_disk_misses = leader_stores
+                .disk
+                .counters
+                .misses
+                .load(Ordering::Acquire)
+                .saturating_sub(corrupt_disk_misses_before);
             let good_hit = Hit {
                 value: Bytes::from_static(VALUE),
                 expires_at: Instant::now() + VALUE_TTL,
@@ -900,6 +994,9 @@ impl CacheStackScenario {
                 reader_successes,
                 managed_store_hit,
                 managed_store_invalidated,
+                managed_store_b_hit,
+                managed_store_b_invalidated,
+                managed_owner_connections,
                 auth_rejected,
                 bad_proof_rejections,
                 origin_owner,
@@ -917,6 +1014,11 @@ impl CacheStackScenario {
                 holder_hints,
                 corrupt_fallback,
                 origin_unchanged_after_corrupt,
+                corrupt_replica_seen,
+                corrupt_peer_reads,
+                corrupt_peer_hits,
+                corrupt_local_memory_misses,
+                corrupt_local_disk_misses,
                 advertisement_restored,
                 advertisement_withdrawn_on_shutdown: false,
                 peer_server_authentications,
@@ -940,7 +1042,7 @@ impl CacheStackScenario {
             )
             .await?;
         let disk_restart = self
-            .reopen_replica_and_read_during_redis_outage(
+            .reopen_replica_and_qualify_redis_outage(
                 outcomes.origin_owner,
                 1 - outcomes.origin_owner,
             )
@@ -970,6 +1072,14 @@ impl CacheStackScenario {
         self.evidence
             .insert("origin_owner".to_owned(), outcomes.origin_owner.to_string());
         self.evidence.insert(
+            "managed_owner_a_connections".to_owned(),
+            outcomes.managed_owner_connections[0].to_string(),
+        );
+        self.evidence.insert(
+            "managed_owner_b_connections".to_owned(),
+            outcomes.managed_owner_connections[1].to_string(),
+        );
+        self.evidence.insert(
             "replica_write_commits".to_owned(),
             outcomes.replica_writes.to_string(),
         );
@@ -979,6 +1089,26 @@ impl CacheStackScenario {
         );
         self.evidence
             .insert("holder_hints".to_owned(), outcomes.holder_hints.to_string());
+        self.evidence.insert(
+            "corrupt_replica_seen_before_peer_read".to_owned(),
+            outcomes.corrupt_replica_seen.to_string(),
+        );
+        self.evidence.insert(
+            "corrupt_peer_reads".to_owned(),
+            outcomes.corrupt_peer_reads.to_string(),
+        );
+        self.evidence.insert(
+            "corrupt_peer_hits".to_owned(),
+            outcomes.corrupt_peer_hits.to_string(),
+        );
+        self.evidence.insert(
+            "corrupt_fallback_local_memory_misses".to_owned(),
+            outcomes.corrupt_local_memory_misses.to_string(),
+        );
+        self.evidence.insert(
+            "corrupt_fallback_local_disk_misses".to_owned(),
+            outcomes.corrupt_local_disk_misses.to_string(),
+        );
         self.evidence.insert(
             "large_reference_source_reads".to_owned(),
             outcomes.large_reference.source_reads.to_string(),
@@ -996,12 +1126,68 @@ impl CacheStackScenario {
             outcomes.disk_pressure.rejections.to_string(),
         );
         self.evidence.insert(
+            "pressure_winning_store".to_owned(),
+            outcomes.disk_pressure.winning_store.clone(),
+        );
+        self.evidence.insert(
+            "pressure_admitted_value_hit".to_owned(),
+            outcomes.disk_pressure.admitted_value_hit.to_string(),
+        );
+        self.evidence.insert(
+            "pressure_recovered_admission".to_owned(),
+            outcomes.disk_pressure.recovered_admission.to_string(),
+        );
+        self.evidence.insert(
+            "pressure_recovered_value_hit".to_owned(),
+            outcomes.disk_pressure.recovered_value_hit.to_string(),
+        );
+        self.evidence.insert(
+            "pressure_budget_released".to_owned(),
+            outcomes.disk_pressure.budget_released.to_string(),
+        );
+        self.evidence.insert(
             "disk_hit_after_store_restart".to_owned(),
             disk_restart.disk_hit.to_string(),
         );
         self.evidence.insert(
             "redis_unavailable_during_disk_hit".to_owned(),
             disk_restart.redis_unavailable.to_string(),
+        );
+        self.evidence.insert(
+            "managed_redis_outage_read_failed".to_owned(),
+            disk_restart.redis_outage_read_failed.to_string(),
+        );
+        self.evidence.insert(
+            "managed_redis_outage_read_bounded".to_owned(),
+            disk_restart.redis_outage_read_bounded.to_string(),
+        );
+        self.evidence.insert(
+            "managed_redis_outage_read_ms".to_owned(),
+            disk_restart.outage_read_ms.to_string(),
+        );
+        self.evidence.insert(
+            "owned_redis_restarted".to_owned(),
+            disk_restart.redis_restarted.to_string(),
+        );
+        self.evidence.insert(
+            "managed_owner_recovered".to_owned(),
+            disk_restart.managed_owner_recovered.to_string(),
+        );
+        self.evidence.insert(
+            "owned_redis_restart_ms".to_owned(),
+            disk_restart.redis_restart_ms.to_string(),
+        );
+        self.evidence.insert(
+            "managed_owner_recoveries".to_owned(),
+            disk_restart.redis_recoveries.to_string(),
+        );
+        self.evidence.insert(
+            "managed_owner_connections_after_recovery".to_owned(),
+            disk_restart.redis_connections_after_recovery.to_string(),
+        );
+        self.evidence.insert(
+            "managed_store_round_trip_after_restart".to_owned(),
+            disk_restart.recovery_store_round_trip.to_string(),
         );
         self.evidence.insert(
             "tier_budgets_within_limits".to_owned(),
@@ -1025,7 +1211,7 @@ impl CacheStackScenario {
         })
     }
 
-    async fn reopen_replica_and_read_during_redis_outage(
+    async fn reopen_replica_and_qualify_redis_outage(
         &mut self,
         origin_owner: usize,
         replica_node: usize,
@@ -1107,6 +1293,11 @@ impl CacheStackScenario {
             .as_ref()
             .ok_or_else(|| "replica Redis owner is missing".to_owned())?
             .clone();
+        let outage_store =
+            RedisStore::with_owner(owner.clone(), b"cache-stack-outage-recovery-v1", 128, 1024)
+                .map_err(|error| error.to_string())?;
+        let recoveries_before_outage = owner.stats().recoveries;
+        let connections_before_outage = owner.stats().connections;
         let backend = Arc::new(
             RedisBackend::with_managed_owner(owner.clone()).with_timeout(Duration::from_secs(4)),
         );
@@ -1180,6 +1371,18 @@ impl CacheStackScenario {
                 .await
                 .is_ok_and(|result| result.is_err());
         let redis_unavailable = redis_reaped && redis_connection_refused;
+        let outage_read_started = StdInstant::now();
+        let outage_read = time::timeout(
+            Duration::from_secs(3),
+            outage_store.get(b"managed-read-during-outage"),
+        )
+        .await;
+        let outage_read_ms = outage_read_started
+            .elapsed()
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        let redis_outage_read_bounded = outage_read.is_ok();
+        let redis_outage_read_failed = matches!(outage_read, Ok(Err(_)));
 
         let engine = Arc::clone(
             self.nodes[replica_node]
@@ -1220,10 +1423,62 @@ impl CacheStackScenario {
             .saturating_sub(peer_reads_before);
         let origin_unchanged = self.origin.attempts.load(Ordering::Acquire) == origin_before;
 
+        let restart = self
+            .redis
+            .as_mut()
+            .ok_or_else(|| "owned Redis process is missing after outage".to_owned())?
+            .restart()
+            .map_err(|error| format!("could not restart owned loopback Redis: {error}"))?;
+        let redis_restart_ms = restart.outage.as_millis().min(u64::MAX as u128) as u64;
+        let redis_restarted = restart.pid_before != restart.pid_after
+            && self
+                .redis
+                .as_ref()
+                .is_some_and(|redis| redis.pid() == Some(restart.pid_after));
+        let recovered_missing_key = time::timeout(
+            Duration::from_secs(5),
+            outage_store.get(b"managed-read-after-restart"),
+        )
+        .await;
+        let recovery_read_succeeded = matches!(recovered_missing_key, Ok(Ok(None)));
+        let recovery_store_round_trip = if recovery_read_succeeded {
+            time::timeout(Duration::from_secs(8), async {
+                let (hit, invalidated) = managed_store_round_trip(
+                    &outage_store,
+                    b"managed-write-after-restart",
+                    b"healthy after owned redis restart",
+                )
+                .await?;
+                Ok::<_, String>(hit && invalidated)
+            })
+            .await
+            .is_ok_and(|result| result.unwrap_or(false))
+        } else {
+            false
+        };
+        let recovered_stats = owner.stats();
+        let redis_recoveries = recovered_stats
+            .recoveries
+            .saturating_sub(recoveries_before_outage);
+        let redis_connections_after_recovery = recovered_stats.connections;
+        let managed_owner_recovered = recovery_read_succeeded
+            && redis_restarted
+            && redis_recoveries > 0
+            && recovered_stats.connections > connections_before_outage;
+
         Ok(DiskRestartOutcome {
             disk_hit: disk_hits > 0,
             hit_returned,
             redis_unavailable,
+            redis_outage_read_failed,
+            redis_outage_read_bounded,
+            redis_restarted,
+            managed_owner_recovered,
+            recovery_store_round_trip,
+            redis_recoveries,
+            redis_connections_after_recovery,
+            outage_read_ms,
+            redis_restart_ms,
             memory_misses,
             peer_reads,
             origin_unchanged,
@@ -1384,6 +1639,9 @@ struct StackOutcomes {
     reader_successes: usize,
     managed_store_hit: bool,
     managed_store_invalidated: bool,
+    managed_store_b_hit: bool,
+    managed_store_b_invalidated: bool,
+    managed_owner_connections: [u64; 2],
     auth_rejected: bool,
     bad_proof_rejections: usize,
     origin_owner: usize,
@@ -1401,6 +1659,11 @@ struct StackOutcomes {
     holder_hints: usize,
     corrupt_fallback: bool,
     origin_unchanged_after_corrupt: bool,
+    corrupt_replica_seen: bool,
+    corrupt_peer_reads: usize,
+    corrupt_peer_hits: usize,
+    corrupt_local_memory_misses: usize,
+    corrupt_local_disk_misses: usize,
     advertisement_restored: bool,
     advertisement_withdrawn_on_shutdown: bool,
     peer_server_authentications: usize,
@@ -1420,6 +1683,15 @@ struct DiskRestartOutcome {
     disk_hit: bool,
     hit_returned: bool,
     redis_unavailable: bool,
+    redis_outage_read_failed: bool,
+    redis_outage_read_bounded: bool,
+    redis_restarted: bool,
+    managed_owner_recovered: bool,
+    recovery_store_round_trip: bool,
+    redis_recoveries: u64,
+    redis_connections_after_recovery: u64,
+    outage_read_ms: u64,
+    redis_restart_ms: u64,
     memory_misses: usize,
     peer_reads: usize,
     origin_unchanged: bool,
@@ -1749,6 +2021,32 @@ fn managed_owner(address: SocketAddr) -> Owner {
             ..OwnerConfig::default()
         },
     )
+}
+
+async fn managed_store_round_trip(
+    store: &RedisStore,
+    key: &[u8],
+    value: &[u8],
+) -> Result<(bool, bool), String> {
+    store
+        .put(key, value, Duration::from_secs(30))
+        .await
+        .map_err(|error| error.to_string())?;
+    let hit = store
+        .get(key)
+        .await
+        .map_err(|error| error.to_string())?
+        .is_some_and(|hit| hit.value.as_ref() == value);
+    store
+        .invalidate(key)
+        .await
+        .map_err(|error| error.to_string())?;
+    let invalidated = store
+        .get(key)
+        .await
+        .map_err(|error| error.to_string())?
+        .is_none();
+    Ok((hit, invalidated))
 }
 
 struct RedisDialer {
@@ -2747,6 +3045,11 @@ struct DiskPressureOutcome {
     passed: bool,
     first_admissions: usize,
     rejections: usize,
+    winning_store: String,
+    admitted_value_hit: bool,
+    recovered_admission: bool,
+    recovered_value_hit: bool,
+    budget_released: bool,
 }
 
 async fn run_disk_pressure(root: &Path) -> Result<DiskPressureOutcome, String> {
@@ -2773,34 +3076,126 @@ async fn run_disk_pressure(root: &Path) -> Result<DiskPressureOutcome, String> {
             return Err(error.to_string());
         }
     };
-    let left_write = left.put(b"pressure-left", b"bounded", VALUE_TTL);
-    let right_write = right.put(b"pressure-right", b"bounded", VALUE_TTL);
-    let (left_result, right_result) = tokio::join!(left_write, right_write);
-    let first_admissions = bool_count(left_result.is_ok()) + bool_count(right_result.is_ok());
-    let left_rejected = matches!(&left_result, Err(DiskError::Capacity));
-    let right_rejected = matches!(&right_result, Err(DiskError::Capacity));
+    let start = Arc::new(Barrier::new(3));
+    let left_start = Arc::clone(&start);
+    let right_start = Arc::clone(&start);
+    let (left_result, right_result, _) = tokio::join!(
+        async {
+            left_start.wait().await;
+            time::timeout(
+                Duration::from_secs(3),
+                left.put(b"pressure-left", b"bounded", VALUE_TTL),
+            )
+            .await
+        },
+        async {
+            right_start.wait().await;
+            time::timeout(
+                Duration::from_secs(3),
+                right.put(b"pressure-right", b"bounded", VALUE_TTL),
+            )
+            .await
+        },
+        start.wait(),
+    );
+    let left_admitted = matches!(&left_result, Ok(Ok(())));
+    let right_admitted = matches!(&right_result, Ok(Ok(())));
+    let first_admissions = bool_count(left_admitted) + bool_count(right_admitted);
+    let left_rejected = matches!(&left_result, Ok(Err(DiskError::Capacity)));
+    let right_rejected = matches!(&right_result, Ok(Err(DiskError::Capacity)));
     let rejections = bool_count(left_rejected) + bool_count(right_rejected);
-    let recovery = if left_result.is_ok() {
-        left.invalidate(b"pressure-left").await.is_ok()
-            && right
-                .put(b"pressure-right", b"bounded", VALUE_TTL)
+    let (
+        winning_store,
+        admitted_value_hit,
+        released_winner,
+        recovered_admission,
+        recovered_value_hit,
+    ) = if left_admitted && right_rejected {
+        let admitted_value_hit = time::timeout(Duration::from_secs(3), left.get(b"pressure-left"))
+            .await
+            .is_ok_and(|result| {
+                result.is_ok_and(|hit| hit.is_some_and(|hit| hit.value == b"bounded"[..]))
+            });
+        let released_winner =
+            time::timeout(Duration::from_secs(3), left.invalidate(b"pressure-left"))
                 .await
-                .is_ok()
+                .is_ok_and(|result| result.is_ok());
+        let recovered_admission = released_winner
+            && time::timeout(
+                Duration::from_secs(3),
+                right.put(b"pressure-right", b"bounded", VALUE_TTL),
+            )
+            .await
+            .is_ok_and(|result| result.is_ok());
+        let recovered_value_hit = recovered_admission
+            && time::timeout(Duration::from_secs(3), right.get(b"pressure-right"))
+                .await
+                .is_ok_and(|result| {
+                    result.is_ok_and(|hit| hit.is_some_and(|hit| hit.value == b"bounded"[..]))
+                });
+        (
+            "left".to_owned(),
+            admitted_value_hit,
+            released_winner,
+            recovered_admission,
+            recovered_value_hit,
+        )
+    } else if right_admitted && left_rejected {
+        let admitted_value_hit =
+            time::timeout(Duration::from_secs(3), right.get(b"pressure-right"))
+                .await
+                .is_ok_and(|result| {
+                    result.is_ok_and(|hit| hit.is_some_and(|hit| hit.value == b"bounded"[..]))
+                });
+        let released_winner =
+            time::timeout(Duration::from_secs(3), right.invalidate(b"pressure-right"))
+                .await
+                .is_ok_and(|result| result.is_ok());
+        let recovered_admission = released_winner
+            && time::timeout(
+                Duration::from_secs(3),
+                left.put(b"pressure-left", b"bounded", VALUE_TTL),
+            )
+            .await
+            .is_ok_and(|result| result.is_ok());
+        let recovered_value_hit = recovered_admission
+            && time::timeout(Duration::from_secs(3), left.get(b"pressure-left"))
+                .await
+                .is_ok_and(|result| {
+                    result.is_ok_and(|hit| hit.is_some_and(|hit| hit.value == b"bounded"[..]))
+                });
+        (
+            "right".to_owned(),
+            admitted_value_hit,
+            released_winner,
+            recovered_admission,
+            recovered_value_hit,
+        )
     } else {
-        right.invalidate(b"pressure-right").await.is_ok()
-            && left
-                .put(b"pressure-left", b"bounded", VALUE_TTL)
-                .await
-                .is_ok()
+        ("none".to_owned(), false, false, false, false)
     };
-    let one_entry_still_charged = disk_budget.available_entries() == 0;
+    let one_entry_still_charged = recovered_admission && disk_budget.available_entries() == 0;
     let left_close = left.close().await;
     let right_close = right.close().await;
     left_close.map_err(|error| error.to_string())?;
     right_close.map_err(|error| error.to_string())?;
+    let budget_released = disk_budget.available_bytes() == disk_budget.byte_limit()
+        && disk_budget.available_entries() == disk_budget.entry_limit();
     Ok(DiskPressureOutcome {
-        passed: first_admissions == 1 && rejections == 1 && recovery && one_entry_still_charged,
+        passed: first_admissions == 1
+            && rejections == 1
+            && admitted_value_hit
+            && released_winner
+            && recovered_admission
+            && recovered_value_hit
+            && one_entry_still_charged
+            && budget_released,
         first_admissions,
         rejections,
+        winning_store,
+        admitted_value_hit,
+        recovered_admission,
+        recovered_value_hit,
+        budget_released,
     })
 }
