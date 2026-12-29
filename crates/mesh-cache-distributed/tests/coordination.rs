@@ -324,7 +324,7 @@ async fn engine_uses_exact_holder_metadata_before_reading_a_replica() {
     .unwrap();
 
     let found = engine
-        .get_verified_with_metadata(KEY, ReplicaObjectMetadata::from_value(&VALUE), |value| {
+        .get_verified_with_metadata(KEY, ReplicaObjectMetadata::from_value(VALUE), |value| {
             value == VALUE
         })
         .await

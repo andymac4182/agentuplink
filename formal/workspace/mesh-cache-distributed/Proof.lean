@@ -51,6 +51,26 @@ def preferDiscovered (approved observed : List Nat) (limit : Nat) : List Nat :=
   let holders := ((observed.take limit).filter (fun peer => peer ∈ eligible)).eraseDups
   holders ++ eligible.filter (fun peer => peer ∉ holders)
 
+private theorem mem_of_mem_eraseDups {peer : Nat} {items : List Nat}
+    (membership : peer ∈ items.eraseDups) : peer ∈ items := by
+  have subsetLoop (remaining seen : List Nat)
+      (found : peer ∈ List.eraseDupsBy.loop (· == ·) remaining seen) :
+      peer ∈ remaining ∨ peer ∈ seen := by
+    induction remaining generalizing seen with
+    | nil => exact Or.inr (List.mem_reverse.mp found)
+    | cons head tail ih =>
+      simp only [List.eraseDupsBy.loop] at found
+      split at found
+      · rcases ih seen found with htail | hseen
+        · exact Or.inl (List.mem_cons_of_mem head htail)
+        · exact Or.inr hseen
+      · rcases ih (head :: seen) found with htail | hseen
+        · exact Or.inl (List.mem_cons_of_mem head htail)
+        · rcases List.mem_cons.mp hseen with rfl | hin
+          · exact Or.inl List.mem_cons_self
+          · exact Or.inr hin
+  simpa using subsetLoop items [] membership
+
 theorem preferred_candidates_are_approved
     (approved observed : List Nat) (limit : Nat) :
     ∀ peer ∈ preferDiscovered approved observed limit, peer ∈ approved.take limit := by
@@ -60,8 +80,8 @@ theorem preferred_candidates_are_approved
   · have hfiltered :
         peer ∈ (observed.take limit).filter
           (fun candidate => candidate ∈ (approved.take limit).eraseDups) :=
-      List.mem_eraseDups.mp hholder
-    exact List.mem_eraseDups.mp (List.mem_filter.mp hfiltered).2
-  · exact List.mem_eraseDups.mp hallowed
+      mem_of_mem_eraseDups hholder
+    exact mem_of_mem_eraseDups (of_decide_eq_true (List.mem_filter.mp hfiltered).2)
+  · exact mem_of_mem_eraseDups hallowed
 
 end MeshCacheDistributed

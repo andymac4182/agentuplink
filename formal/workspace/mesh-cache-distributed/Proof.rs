@@ -23,33 +23,18 @@ pub fn preferred_pair<'a, P: Ord + ?Sized, S: Ord>(
 }
 // END SOURCE: preferred_pair
 
-// BEGIN SOURCE: prefer_discovered_peers
-pub fn prefer_discovered_peers<P: Clone + Eq>(
-    approved: &[P],
-    observations: &[P],
-    limit: usize,
-) -> Vec<P> {
-    let approved_len = approved.len().min(limit);
-    let approved = &approved[..approved_len];
-    let mut ordered = Vec::with_capacity(approved_len);
-
-    for observed in observations.iter().take(limit) {
-        if let Some(peer) = approved.iter().find(|peer| *peer == observed)
-            && !ordered.contains(peer)
-        {
-            ordered.push(peer.clone());
-        }
+// BEGIN SOURCE: approved_holder
+fn approved_holder<'a, P: AsRef<[u8]>>(
+    approved: &'a [P],
+    observation: &[u8],
+    max_peer_id_bytes: usize,
+) -> Option<&'a P> {
+    if observation.len() > max_peer_id_bytes {
+        return None;
     }
-
-    for peer in approved {
-        if !ordered.contains(peer) {
-            ordered.push(peer.clone());
-        }
-    }
-
-    ordered
+    approved.iter().find(|peer| peer.as_ref() == observation)
 }
-// END SOURCE: prefer_discovered_peers
+// END SOURCE: approved_holder
 
 #[kani::proof]
 #[kani::unwind(8)]
@@ -96,39 +81,36 @@ fn preferred_pair_returns_distinct_lowest_ranked_peers() {
 }
 
 #[kani::proof]
-#[kani::unwind(16)]
-fn prefer_discovered_peers_only_reorders_bounded_approved_peers() {
-    let approved = [0u8, 1, 2, 3];
-    let observations = kani::any::<[u8; 6]>();
-    for peer in &observations {
-        kani::assume(*peer <= 4);
-    }
-    let limit = kani::any::<u8>();
-    kani::assume(limit <= 4);
-    let limit = limit as usize;
-    let ordered = prefer_discovered_peers(&approved, &observations, limit);
-
-    let allowed = &approved[..limit];
-    assert!(ordered.len() <= limit);
-    assert_eq!(ordered.len(), allowed.len());
-    for (index, peer) in ordered.iter().enumerate() {
-        assert!(allowed.contains(peer));
-        assert!(!ordered[..index].contains(peer));
+#[kani::unwind(5)]
+fn holder_discovery_resolves_only_canonical_bounded_approved_peers() {
+    struct Peer {
+        id: [u8; 1],
+        address: u8,
     }
 
-    let mut expected_holders = Vec::new();
-    for observed in observations.iter().take(limit) {
-        if allowed.contains(observed) && !expected_holders.contains(observed) {
-            expected_holders.push(*observed);
+    impl AsRef<[u8]> for Peer {
+        fn as_ref(&self) -> &[u8] {
+            &self.id
         }
     }
-    assert_eq!(
-        &ordered[..expected_holders.len()],
-        expected_holders.as_slice()
-    );
 
-    kani::cover!(observations.iter().any(|peer| !approved.contains(peer)));
-    kani::cover!(ordered.first().is_some_and(|peer| observations[..limit].contains(peer)));
-    kani::cover!(limit < approved.len());
-    kani::cover!(observations[0] == observations[1] && allowed.contains(&observations[0]));
+    let approved = [
+        Peer { id: [0], address: 8 },
+        Peer { id: [1], address: 9 },
+    ];
+    let observed = kani::any::<u8>();
+    let max_peer_id_bytes = kani::any::<usize>();
+    let holder = approved_holder(&approved, &[observed], max_peer_id_bytes);
+    let expected = match (max_peer_id_bytes, observed) {
+        (0, _) => None,
+        (_, 0) => Some(8),
+        (_, 1) => Some(9),
+        _ => None,
+    };
+    assert_eq!(holder.map(|peer| peer.address), expected);
+
+    kani::cover!(max_peer_id_bytes == 0 && observed == 0 && holder.is_none());
+    kani::cover!(observed == 0 && holder.is_some());
+    kani::cover!(observed == 1 && holder.is_some());
+    kani::cover!(max_peer_id_bytes > 0 && observed > 1 && holder.is_none());
 }

@@ -8,4 +8,4 @@ source_check = true
 
 [harnesses]
 preferred_pair_returns_distinct_lowest_ranked_peers = 3
-prefer_discovered_peers_only_reorders_bounded_approved_peers = 4
+holder_discovery_resolves_only_canonical_bounded_approved_peers = 4

@@ -600,6 +600,18 @@ impl From<CoordinatorError> for EngineError {
     }
 }
 
+#[cfg(feature = "coordination")]
+fn approved_holder<'a, P: AsRef<[u8]>>(
+    approved: &'a [P],
+    observation: &[u8],
+    max_peer_id_bytes: usize,
+) -> Option<&'a P> {
+    if observation.len() > max_peer_id_bytes {
+        return None;
+    }
+    approved.iter().find(|peer| peer.as_ref() == observation)
+}
+
 fn timeout(stage: EngineStage, certainty: FailureCertainty) -> EngineError {
     EngineError::Timeout { stage, certainty }
 }
@@ -1027,19 +1039,19 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
     }
 
     #[cfg(feature = "coordination")]
-    async fn read_candidates(
+    async fn discover_preferred_holders(
         &self,
         key: &[u8],
         metadata: ReplicaObjectMetadata,
         approved: &[P::Peer],
         peer_deadline: Instant,
-    ) -> (Vec<P::Peer>, Vec<P::Peer>) {
+    ) -> Vec<P::Peer> {
         let discovery_deadline = Instant::now()
             .checked_add(self.config.holder_discovery_timeout)
             .unwrap_or(peer_deadline)
             .min(peer_deadline);
         if discovery_deadline <= Instant::now() {
-            return (approved.to_vec(), Vec::new());
+            return Vec::new();
         }
 
         let request = HolderDiscoveryRequest {
@@ -1054,7 +1066,7 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
         let Ok(Ok(observations)) =
             time::timeout_at(discovery_deadline, self.peers.discover_holders(request)).await
         else {
-            return (approved.to_vec(), Vec::new());
+            return Vec::new();
         };
 
         let mut holders = Vec::with_capacity(self.config.max_holder_candidates.min(approved.len()));
@@ -1064,13 +1076,14 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
             .take(self.config.max_holder_lookups)
         {
             let peer_id = peer.as_ref();
-            if peer_id.len() > self.config.max_peer_id_bytes
-                || !approved
-                    .iter()
-                    .any(|candidate| candidate.as_ref() == peer_id)
-                || holders
-                    .iter()
-                    .any(|candidate: &P::Peer| candidate.as_ref() == peer_id)
+            let Some(approved_peer) =
+                approved_holder(approved, peer_id, self.config.max_peer_id_bytes)
+            else {
+                continue;
+            };
+            if holders
+                .iter()
+                .any(|candidate: &P::Peer| candidate.as_ref() == peer_id)
             {
                 continue;
             }
@@ -1082,15 +1095,10 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
                 break;
             }
             reply_bytes += encoded_peer_bytes;
-            holders.push(peer);
+            holders.push(approved_peer.clone());
         }
 
-        let ordered = crate::peers::prefer_discovered_peers(
-            approved,
-            &holders,
-            self.config.scheduler.max_candidates,
-        );
-        (ordered, holders)
+        holders
     }
 
     async fn peer_read<V: FnMut(&[u8]) -> bool>(
@@ -1114,17 +1122,17 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
         }
         let replication_peers = peers.clone();
         #[cfg(feature = "coordination")]
-        let (peers, preferred) = match metadata {
+        let preferred = match metadata {
             Some(metadata) => {
-                self.read_candidates(key, *metadata, &peers, peer_deadline)
+                self.discover_preferred_holders(key, *metadata, &peers, peer_deadline)
                     .await
             }
-            None => (peers, Vec::new()),
+            None => Vec::new(),
         };
         #[cfg(not(feature = "coordination"))]
-        let (peers, preferred) = {
+        let preferred = {
             let _ = metadata;
-            (peers, Vec::new())
+            Vec::new()
         };
         let backend = Arc::clone(&self.peers);
         let key_bytes = Bytes::copy_from_slice(key);
@@ -1134,8 +1142,8 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
             async move { backend.get(peer, key).await }
         };
         let verify_hit = |hit: &Hit| hit.expires_at > Instant::now() && verify(&hit.value);
-        let on_error = |_peer, _error| {};
-        let result = if metadata.is_some() {
+        let on_error = |_peer: &P::Peer, _error| {};
+        let result = if !preferred.is_empty() {
             self.scheduler
                 .read_prioritized(
                     peers,

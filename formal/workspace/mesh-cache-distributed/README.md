@@ -7,7 +7,7 @@ decision that prioritizes discovered holders inside the approved peer set.
 
 `Proof.rs` contains `preferred_pair` extracted from
 `crates/mesh-cache-distributed/src/read.rs` and
-`prefer_discovered_peers` extracted from
+`approved_holder` extracted from
 `crates/mesh-cache-distributed/src/peers.rs`. `source.py` pins both exact
 production items by SHA-256 and checks that the marked projections in
 `Proof.rs` match them. Its self-test rejects changed source and changed
@@ -16,16 +16,16 @@ projection.
 | Property | Kani harness and domain | Lean statement |
 | --- | --- | --- |
 | The selected peers are the two lowest `(score, peer ID)` pairs, are distinct, and are returned in ranking order. | `preferred_pair_returns_distinct_lowest_ranked_peers`: four IDs form an arbitrary permutation of `0..3`; all four scores are symbolic `u8`; unwind 8; three cover sites for a selected-score tie, a non-first selected peer, and unequal scores. | `insertion_keeps_the_pair_sorted`, `insertion_head_is_minimum_of_previous_head_and_candidate`, and `equal_scores_break_ties_by_peer_id` prove the simplified ordered-pair insertion model. |
-| Discovered holder IDs only reorder the bounded approved prefix; they cannot add an unapproved peer, duplicate a peer, or remove fallback candidates. | `prefer_discovered_peers_only_reorders_bounded_approved_peers`: four approved IDs, six arbitrary observations, and a symbolic limit from 0 through 4; unwind 16; four cover sites for an outsider, a preferred holder, a narrowed candidate limit, and a duplicate observation. | `preferred_candidates_are_approved` proves every read candidate stays in the caller-approved prefix. |
+| Holder lookup returns the canonical approved peer for a bounded exact identifier. | `holder_discovery_resolves_only_canonical_bounded_approved_peers` checks every byte-sized observation and size cap against two canonical peers with distinct route data. Four covers exercise both approved peers, an outsider, and a size refusal. | `preferred_candidates_are_approved` proves every read candidate stays in the caller-approved prefix. |
 
 The harness exhausts all four-peer permutations and all 8-bit score
 assignments. The input has exactly four distinct peers, so both returned
 slots are populated.
 
 The holder-order harness checks arbitrary observation identities, including
-unapproved IDs and duplicates. It proves the result stays within the caller's
-approved prefix, remains unique, respects the candidate limit, and keeps all
-approved fallback peers in the output.
+unapproved or oversized IDs and resolves approved ones to the caller's
+canonical peer. Engine integration tests check the lookup limits,
+duplicate handling, fallback candidates and stable write placement.
 
 ## Gaps
 

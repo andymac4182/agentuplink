@@ -117,35 +117,6 @@ impl Placement {
     }
 }
 
-/// Put discovered holders first while keeping every read candidate inside the
-/// caller-approved list. The approved prefix and result are both bounded by
-/// `limit`; observations can only reorder peers from that prefix.
-pub fn prefer_discovered_peers<P: Clone + Eq>(
-    approved: &[P],
-    observations: &[P],
-    limit: usize,
-) -> Vec<P> {
-    let approved_len = approved.len().min(limit);
-    let approved = &approved[..approved_len];
-    let mut ordered = Vec::with_capacity(approved_len);
-
-    for observed in observations.iter().take(limit) {
-        if let Some(peer) = approved.iter().find(|peer| *peer == observed)
-            && !ordered.contains(peer)
-        {
-            ordered.push(peer.clone());
-        }
-    }
-
-    for peer in approved {
-        if !ordered.contains(peer) {
-            ordered.push(peer.clone());
-        }
-    }
-
-    ordered
-}
-
 fn placement_score(seed: u64, key: &[u8], peer: &[u8]) -> u64 {
     let mut state = seed ^ 0x6a09_e667_f3bc_c909;
     hash_bytes(&mut state, key);

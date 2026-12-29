@@ -8,17 +8,17 @@ ROOT = Path(__file__).resolve().parents[3]
 PROOF = Path(__file__).with_name("Proof.rs")
 EXPECTED = {
     "preferred_pair": "12979992f3bcd024f1d466b7e5d43b33df065e37c4317c1959e925b6875c5ca3",
-    "prefer_discovered_peers": "a30e1edfa28c9d0c7d976554d400dc879767800bcd3bbb9bee59877e829109cf",
+    "approved_holder": "33165efdad246b57664b38dbe5904368bdf4c466695a321107cc8c2504d696c4",
 }
 
 ITEMS = tuple(EXPECTED)
 
 def source_text():
     read = (ROOT / "crates/mesh-cache-distributed/src/read.rs").read_text()
-    peers = (ROOT / "crates/mesh-cache-distributed/src/peers.rs").read_text()
+    engine = (ROOT / "crates/mesh-cache-distributed/src/engine.rs").read_text()
     return {
         "preferred_pair": block(read, "pub fn preferred_pair<'a, P: Ord + ?Sized, S: Ord>("),
-        "prefer_discovered_peers": block(peers, "pub fn prefer_discovered_peers<P: Clone + Eq>("),
+        "approved_holder": block(engine, "fn approved_holder<"),
     }
 
 
