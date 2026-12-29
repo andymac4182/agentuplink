@@ -335,7 +335,6 @@ impl RedisRestartScenario {
             publication_before.expires_in.as_millis(),
         );
 
-        let restart_started = Instant::now();
         let restart = self
             .primary
             .as_mut()

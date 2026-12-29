@@ -86,6 +86,7 @@ impl RedisProcess {
         {
             fs::create_dir_all(parent)?;
         }
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut directory = fs::DirBuilder::new();
         #[cfg(unix)]
         {
