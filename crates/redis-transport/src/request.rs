@@ -930,6 +930,8 @@ impl std::fmt::Debug for Reply {
 mod tests {
     use super::*;
 
+    mod framing;
+
     #[test]
     fn a_returned_parcel_never_owns_its_channel() {
         for cancel_first in [false, true] {
