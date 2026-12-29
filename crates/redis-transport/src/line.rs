@@ -354,13 +354,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
                 return false;
             };
             matches!(words.next(), Some(Value::Bulk(name)) if
-                name.eq_ignore_ascii_case(b"EVAL") || name.eq_ignore_ascii_case(b"EVALSHA"))
+                name.eq_ignore_ascii_case(b"EVAL")
+                    || name.eq_ignore_ascii_case(b"EVAL_RO")
+                    || name.eq_ignore_ascii_case(b"EVALSHA")
+                    || name.eq_ignore_ascii_case(b"EVALSHA_RO"))
         });
         if !valid {
             caller.keep();
             return Err(Error::unsent(
                 Kind::Refused(if eval_only {
-                    "debug evaluation requires one bounded EVAL or EVALSHA"
+                    "debug evaluation requires one bounded Lua evaluation command"
                 } else {
                     "a Lua debugger command must be one bounded request"
                 }),

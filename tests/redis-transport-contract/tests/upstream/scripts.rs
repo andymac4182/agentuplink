@@ -184,13 +184,17 @@ async fn lua_debug_yes_sync_and_no_use_bounded_owned_sessions() {
     use transport::{Request, ScriptDebugConfig, ScriptDebugEvent, ScriptDebugMode, Value as Resp};
 
     let server = Redis::start().await;
-    for mode in [ScriptDebugMode::Yes, ScriptDebugMode::Sync] {
+    for (mode, command) in [
+        (ScriptDebugMode::Yes, "EVAL"),
+        (ScriptDebugMode::Sync, "EVAL"),
+        (ScriptDebugMode::Sync, "EVAL_RO"),
+    ] {
         let factory = server.factory(transport::Login::default());
         let mut connection = factory.connect_exclusive(end()).await.unwrap();
         connection.script_debug(mode, end()).await.unwrap();
         let mut session = connection
             .eval_debug(
-                Request::new("EVAL").arg("return 1 + 2").arg("0"),
+                Request::new(command).arg("return 1 + 2").arg("0"),
                 ScriptDebugConfig::default(),
                 end(),
             )
@@ -224,19 +228,39 @@ async fn lua_debug_yes_sync_and_no_use_bounded_owned_sessions() {
     }
     let factory = server.factory(transport::Login::default());
     let mut connection = factory.connect_exclusive(end()).await.unwrap();
-    connection.script_debug(ScriptDebugMode::Yes, end()).await.unwrap();
-    connection.script_debug(ScriptDebugMode::No, end()).await.unwrap();
-    assert!(matches!(
-        connection
-            .run(
-                Request::new("EVAL").arg("return 1 + 2").arg("0"),
-                end(),
-            )
-            .await
-            .unwrap()
-            .value(),
-        Resp::Integer(3)
-    ));
+    let script = connection
+        .run(Request::new("SCRIPT").arg("LOAD").arg("return 1 + 2"), end())
+        .await
+        .unwrap();
+    let Resp::Bulk(digest) = script.value() else {
+        panic!("SCRIPT LOAD did not return the script identifier");
+    };
+    for command in ["EVALSHA", "EVALSHA_RO"] {
+        let mode = ScriptDebugMode::Yes;
+        connection.script_debug(mode, end()).await.unwrap();
+        let mut session = connection.eval_debug(
+            Request::new(command).arg(digest).arg("0"),
+            ScriptDebugConfig::default(),
+            end(),
+        ).await.unwrap();
+        let ScriptDebugEvent::Rejected { mode: rejected_mode, reply } =
+            session.next(end()).await.unwrap()
+        else {
+            panic!("debugging a digest should return one Redis error");
+        };
+        assert_eq!(rejected_mode, mode);
+        assert!(matches!(reply.value(), Resp::Error(_)));
+        drop(session);
+        connection.script_debug(ScriptDebugMode::No, end()).await.unwrap();
+        assert!(matches!(
+            connection
+                .run(Request::new(command).arg(digest).arg("0"), end())
+                .await
+                .unwrap()
+                .value(),
+            Resp::Integer(3)
+        ));
+    }
     drop(connection);
     server.close().unwrap();
 }

@@ -116,7 +116,9 @@ while debugging and retains data changes. `SCRIPT DEBUG NO` disables the
 setting. These modes are distinct in the typed API and in terminal errors.
 
 After an explicit YES or SYNC acknowledgement, `Exclusive::eval_debug` writes
-one EVAL/EVALSHA on the same verified socket and returns a pull-based session.
+one bounded Lua evaluation on the same verified socket and returns a pull-based
+session. Redis 8.10.3 debugs EVAL and EVAL_RO. It returns a normal answered
+error for EVALSHA and EVALSHA_RO while debugging is enabled.
 Each `next` accepts one bounded RESP2 array of simple-string debugger messages.
 The exact `<endsession>` message ends that stream; Redis then sends the
 separate final EVAL/EVALSHA reply. The client returns the terminal array and

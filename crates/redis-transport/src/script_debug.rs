@@ -572,9 +572,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I> Exclusive<S, I> {
         }
     }
 
-    /// Start exactly one EVAL/EVALSHA debugger exchange after an acknowledged
+    /// Start exactly one Lua evaluation debugger exchange after an acknowledged
     /// explicit YES or SYNC setting. The same verified socket is used, and its
-    /// mode is preserved in errors even if the terminal reply is lost.
+    /// mode is preserved in errors even if the terminal reply is lost. Redis
+    /// 8.10.3 debugs EVAL and EVAL_RO and returns an error for the digest forms.
     pub async fn eval_debug(
         &mut self,
         mut request: Request,
@@ -617,7 +618,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I> Exclusive<S, I> {
                 Some(mode),
                 ScriptDebugPhase::Eval,
                 Error::unsent(
-                    Kind::Refused("debug evaluation requires one bounded EVAL or EVALSHA"),
+                    Kind::Refused("debug evaluation requires one bounded Lua evaluation command"),
                     Stage::Check,
                 ),
             ));
