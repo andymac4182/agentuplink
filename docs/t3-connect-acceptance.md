@@ -127,7 +127,7 @@ which took under two seconds.
 | | Line | What proves it | AWS | Copy | Check |
 | --- | --- | --- | --- | --- | --- |
 | 13 | A long conversation opens and is read to its beginning | 200 messages, 12 MB: its end shows within a second, all of it within five | yes | yes | yes |
-| 14 | A file of 50 MiB, the largest T3 Code takes here, is uploaded | The host takes it. One of 60 MiB is refused with a reason | no | yes | yes |
+| 14 | A file of 50 MiB, the largest T3 Code takes here, is uploaded | The host takes it. One of 60 MiB is refused with a reason | [yes](#december-29-deployed-smoke) | yes | yes |
 | 15 | An app stays usable when it is left open for a day | Past the hour a sign-in token lasts, and the 24 hours a stream may | open | — | — |
 
 ## When things break
@@ -199,7 +199,7 @@ connector for macOS and T3 Code `459857a9`; the relay is in us-east-1. 14 of its
 - **The tenant is gone.** `end` deleted it both times; `list` shows the other
   tenant alone, with its file and the relay's keys unchanged.
 
-Lines 3, 4, 6, 8, 15, 22 and 25 are open there, as is line 14.
+Lines 3, 4, 6, 8, 14, 15, 22 and 25 were open after that run.
 
 ### December 29 deployed smoke
 
@@ -224,7 +224,7 @@ that mode. After checking the candidate configuration, backing up the
 original and restarting the relay, the same diagnostic returned HTTP 204
 for 1 MiB in 2.5 seconds and for 50 MiB in 18.7 seconds. The 60 MiB request
 still closed its HTTP/2 stream before the client observed the required 413
-and reason. Line 14 remains open for that rejection. The guest smoke passed
+and reason. The guest smoke passed
 after the restart, the temporary tenant was removed, and the relay reported
 ready.
 
@@ -232,11 +232,12 @@ A follow-up on the same release used separate signed upload URLs for each
 60 MiB request. Curl received HTTP 413 and the origin's size-limit message
 over HTTP/1.1 in 2.1 seconds and over HTTP/2 in 1.8 seconds. An HTTP/1.1
 request with `Expect: 100-continue` also received the message in 1.9 seconds.
-An isolated Chrome 159 session recorded HTTP 204 for 1 MiB and HTTP 413
-for 60 MiB in its HTTP/2 resource timings. The Chrome probe did not finish
-reading the response text. The Node 26.0.0 fetch harness saw a stream
-closure. The expected message is verified through curl. The browser-facing
-check still needs to show the message to the caller.
+An isolated Chrome 159 probe using Playwright then exercised both sides
+of line 14 in one browser session over HTTP/2. The 50 MiB request returned
+HTTP 204 in 17.9 seconds. The 60 MiB request returned HTTP 413 and the
+size-limit message in 2.2 seconds. The session used a temporary tenant,
+which returned 421 after removal. The older Node 26.0.0 fetch harness had
+reported stream closure on the oversized request.
 
 ## The released files on a Mac
 
