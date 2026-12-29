@@ -15,6 +15,11 @@ use std::{
 
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 
+const MAX_EVIDENCE_FIELDS: usize = 16;
+const MAX_EVIDENCE_KEY_BYTES: usize = 64;
+const MAX_EVIDENCE_VALUE_BYTES: usize = 8 * 1024;
+const MAX_EVIDENCE_TOTAL_BYTES: usize = 16 * 1024;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Verdict {
     Passed,
@@ -190,6 +195,15 @@ pub trait Scenario {
     fn cleanup_checks(&self) -> BTreeMap<String, bool> {
         BTreeMap::new()
     }
+
+    /// Bounded scenario-specific evidence included in the JSON record.
+    ///
+    /// Use this for compact replay traces and minimized witnesses. The runner
+    /// rejects more than 16 fields, keys longer than 64 bytes, values longer
+    /// than 8 KiB, or more than 16 KiB of combined key and value text.
+    fn evidence(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -224,6 +238,7 @@ pub struct ScenarioRecord {
     pub toolchain: String,
     pub features: Vec<String>,
     pub environment: BTreeMap<String, String>,
+    pub evidence: BTreeMap<String, String>,
     pub fixtures: Vec<FixtureRecord>,
     pub load: Load,
     pub units: String,
@@ -258,6 +273,7 @@ pub fn run_scenario(
         toolchain: metadata.toolchain.clone(),
         features: metadata.features.clone(),
         environment: metadata.environment.clone(),
+        evidence: BTreeMap::new(),
         fixtures: fixtures.clone(),
         load: Load::default(),
         units: descriptor.units.clone(),
@@ -378,6 +394,13 @@ pub fn run_scenario(
             failed_cleanup_checks.join(", ")
         ));
     }
+    match catch_phase("evidence", || Ok(scenario.evidence())) {
+        Ok(evidence) => match validate_evidence(evidence) {
+            Ok(evidence) => record.evidence = evidence,
+            Err(error) => errors.push(error),
+        },
+        Err(error) => errors.push(error),
+    }
 
     if scratch_owned {
         match fs::remove_dir_all(scratch_dir) {
@@ -445,6 +468,7 @@ impl ScenarioRecord {
     pub fn to_json_line(&self) -> String {
         let features = json_array(self.features.iter().map(String::as_str));
         let environment = json_map(&self.environment);
+        let evidence = json_map(&self.evidence);
         let fixtures = self
             .fixtures
             .iter()
@@ -467,13 +491,14 @@ impl ScenarioRecord {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"schema_version\":{REPORT_SCHEMA_VERSION},\"scenario\":{},\"seed\":{},\"revision\":{},\"toolchain\":{},\"features\":{},\"environment\":{},\"fixtures\":[{fixtures}],\"load\":{{\"offered\":{},\"completed\":{},\"concurrency\":{},\"duration_ms\":{}}},\"units\":{},\"timeout_ms\":{},\"success_count\":{},\"failure_count\":{},\"verdict\":{},\"failure\":{},\"phases_ms\":{{\"setup\":{},\"run\":{},\"check\":{},\"teardown\":{}}},\"cleanup\":{{\"teardown_completed\":{},\"scratch_removed\":{},\"checks\":{{{checks}}}}}}}",
+            "{{\"schema_version\":{REPORT_SCHEMA_VERSION},\"scenario\":{},\"seed\":{},\"revision\":{},\"toolchain\":{},\"features\":{},\"environment\":{},\"evidence\":{},\"fixtures\":[{fixtures}],\"load\":{{\"offered\":{},\"completed\":{},\"concurrency\":{},\"duration_ms\":{}}},\"units\":{},\"timeout_ms\":{},\"success_count\":{},\"failure_count\":{},\"verdict\":{},\"failure\":{},\"phases_ms\":{{\"setup\":{},\"run\":{},\"check\":{},\"teardown\":{}}},\"cleanup\":{{\"teardown_completed\":{},\"scratch_removed\":{},\"checks\":{{{checks}}}}}}}",
             json_string(&self.scenario),
             self.seed,
             json_string(&self.revision),
             json_string(&self.toolchain),
             features,
             environment,
+            evidence,
             self.load.offered,
             self.load.completed,
             self.load.concurrency,
@@ -518,6 +543,43 @@ fn fixture_records(
             }
         })
         .collect()
+}
+
+fn validate_evidence(
+    evidence: BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, String> {
+    if evidence.len() > MAX_EVIDENCE_FIELDS {
+        return Err(format!(
+            "evidence has more than {MAX_EVIDENCE_FIELDS} fields"
+        ));
+    }
+    let mut total_bytes = 0_usize;
+    for (key, value) in &evidence {
+        if key.is_empty()
+            || key.len() > MAX_EVIDENCE_KEY_BYTES
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(format!(
+                "evidence key must be a short ASCII identifier (max {MAX_EVIDENCE_KEY_BYTES} bytes)"
+            ));
+        }
+        if value.len() > MAX_EVIDENCE_VALUE_BYTES {
+            return Err(format!(
+                "evidence value for {key} exceeds {MAX_EVIDENCE_VALUE_BYTES} bytes"
+            ));
+        }
+        total_bytes = total_bytes
+            .saturating_add(key.len())
+            .saturating_add(value.len());
+        if total_bytes > MAX_EVIDENCE_TOTAL_BYTES {
+            return Err(format!(
+                "combined evidence exceeds {MAX_EVIDENCE_TOTAL_BYTES} bytes"
+            ));
+        }
+    }
+    Ok(evidence)
 }
 
 fn validate_descriptor(descriptor: &ScenarioDescriptor) -> Option<String> {
@@ -643,8 +705,10 @@ mod tests {
         descriptor: ScenarioDescriptor,
         setup_count: usize,
         teardown_count: usize,
+        fail_run: bool,
         fail_check: bool,
         socket_check: Option<bool>,
+        evidence: BTreeMap<String, String>,
     }
 
     impl ProbeScenario {
@@ -653,8 +717,10 @@ mod tests {
                 descriptor: ScenarioDescriptor::new(name, Duration::from_secs(1), "operations"),
                 setup_count: 0,
                 teardown_count: 0,
+                fail_run: false,
                 fail_check: false,
                 socket_check: None,
+                evidence: BTreeMap::new(),
             }
         }
     }
@@ -671,6 +737,9 @@ mod tests {
         }
 
         fn run(&mut self, _context: &ScenarioContext) -> Result<Load, String> {
+            if self.fail_run {
+                return Err("injected run failure".to_owned());
+            }
             Ok(Load {
                 offered: 3,
                 completed: 3,
@@ -695,6 +764,10 @@ mod tests {
             self.socket_check.map_or_else(BTreeMap::new, |reusable| {
                 BTreeMap::from([("socket_reusable".to_owned(), reusable)])
             })
+        }
+
+        fn evidence(&self) -> BTreeMap<String, String> {
+            self.evidence.clone()
         }
     }
 
@@ -791,6 +864,55 @@ mod tests {
         assert!(json.contains("line\\nslash\\\\quote\\\""));
         assert!(json.contains("\"success_count\":3"));
         assert!(json.contains("\"verdict\":\"passed\""));
+        assert!(json.contains("\"evidence\":{}"));
+    }
+
+    #[test]
+    fn bounded_replay_evidence_survives_a_failed_scenario() {
+        let mut scenario = ProbeScenario::new("replay-evidence");
+        scenario.fail_run = true;
+        scenario.evidence = BTreeMap::from([
+            (
+                "minimal_witness".to_owned(),
+                "acquire expire replace release".to_owned(),
+            ),
+            (
+                "stale_finding".to_owned(),
+                "expected NotOwner, got Applied".to_owned(),
+            ),
+        ]);
+        let record = run_scenario(&mut scenario, &metadata(), &[], &scratch());
+        assert_eq!(record.verdict, Verdict::Failed);
+        assert!(
+            record
+                .failure
+                .as_deref()
+                .unwrap()
+                .contains("run failed: injected run failure")
+        );
+        assert_eq!(
+            record.evidence.get("minimal_witness").map(String::as_str),
+            Some("acquire expire replace release")
+        );
+        assert!(record.to_json_line().contains("\"stale_finding\":"));
+    }
+
+    #[test]
+    fn oversized_replay_evidence_fails_the_scenario_record() {
+        let mut scenario = ProbeScenario::new("oversized-evidence");
+        scenario
+            .evidence
+            .insert("trace".to_owned(), "x".repeat(MAX_EVIDENCE_VALUE_BYTES + 1));
+        let record = run_scenario(&mut scenario, &metadata(), &[], &scratch());
+        assert_eq!(record.verdict, Verdict::Failed);
+        assert!(
+            record
+                .failure
+                .as_deref()
+                .unwrap()
+                .contains("evidence value for trace exceeds")
+        );
+        assert!(record.evidence.is_empty());
     }
 
     #[test]

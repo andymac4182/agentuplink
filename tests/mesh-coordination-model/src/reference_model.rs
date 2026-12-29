@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -13,13 +11,14 @@ use mesh_coordination::{
     LeaseBackend, LeaseKey, LeaseToken, MutationOutcome, OperationCertainty, PublishedOutcome,
     PublishedValue,
 };
+use mesh_test_support::fault_schedule::{FaultSchedule, FaultTrace};
 use uuid::Uuid;
 
 const MEMORY_SEEDS: [u64; 16] = [
     0x348, 0x349, 0x34a, 0x34b, 0x34c, 0x34d, 0x34e, 0x34f, 0x350, 0x351, 0x352, 0x353, 0x354,
     0x355, 0x356, 0x357,
 ];
-#[cfg(feature = "redis")]
+#[cfg(all(feature = "redis", test))]
 const REDIS_SEEDS: [u64; 2] = [0x348, 0x34f];
 const RANDOM_ACTIONS_PER_TRACE: usize = 24;
 const MAX_TEST_KEYS: [KeyId; 4] = [
@@ -55,7 +54,7 @@ const MEMORY_TIMING: Timing = Timing {
     delay_ms: 45,
 };
 
-#[cfg(feature = "redis")]
+#[cfg(all(feature = "redis", test))]
 const REDIS_TIMING: Timing = Timing {
     first_lease_ms: 260,
     replacement_lease_ms: 900,
@@ -178,7 +177,7 @@ impl Action {
 #[derive(Clone, Copy)]
 enum ClockMode {
     Virtual,
-    #[cfg(feature = "redis")]
+    #[cfg(all(feature = "redis", test))]
     Wall,
 }
 
@@ -298,6 +297,142 @@ struct TraceFailure {
     step: usize,
     action: String,
     reason: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct FailureWitness {
+    pub finding: String,
+    pub replay: String,
+    pub step_count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct QualificationEvidence {
+    pub seed: u64,
+    pub action_count: usize,
+    pub schedule_step_count: usize,
+    pub witness_step_count: usize,
+    pub model_trace: String,
+    pub schedule_trace: String,
+    pub stale_mutation_finding: String,
+    pub stale_mutation_witness: String,
+}
+
+pub async fn run_memory_seed_set() -> Result<usize, String> {
+    for seed in MEMORY_SEEDS {
+        let inner: Arc<dyn LeaseBackend> =
+            Arc::new(InMemoryBackend::new(256).map_err(|error| error.to_string())?);
+        let backend: Arc<dyn LeaseBackend> =
+            Arc::new(LostCompleteReplyBackend::new(inner, seed & 1 == 0));
+        let trace = generated_trace(seed, MEMORY_TIMING, RANDOM_ACTIONS_PER_TRACE);
+        if let Err(failure) = run_trace(backend, &trace, ClockMode::Virtual).await {
+            return Err(format!(
+                "reference model failed at step {}: {}\n{}\nreason: {}",
+                failure.step,
+                failure.action,
+                trace.render(),
+                failure.reason
+            ));
+        }
+    }
+    Ok(MEMORY_SEEDS.len())
+}
+
+pub async fn stale_release_minimal_witness(seed: u64) -> Result<FailureWitness, String> {
+    let key = KeyId { tenant: 0, name: 0 };
+    let trace = Trace {
+        seed,
+        actions: vec![
+            Action::Acquire {
+                slot: 0,
+                key,
+                ttl_ms: MEMORY_TIMING.first_lease_ms,
+            },
+            Action::Expire(ExpiryTarget::Lease(key)),
+            Action::Acquire {
+                slot: 1,
+                key,
+                ttl_ms: MEMORY_TIMING.replacement_lease_ms,
+            },
+            Action::Release { slot: 0 },
+        ],
+    };
+    let inner: Arc<dyn LeaseBackend> =
+        Arc::new(InMemoryBackend::new(16).map_err(|error| error.to_string())?);
+    let backend: Arc<dyn LeaseBackend> = Arc::new(StaleReleaseBackend { inner });
+    match run_trace(backend, &trace, ClockMode::Virtual).await {
+        Err(failure)
+            if failure.step == 3
+                && failure.reason.contains("expected NotOwner, got Applied")
+                && failure.reason.contains("holder after mutation=None") =>
+        {
+            Ok(FailureWitness {
+                finding: failure.reason,
+                replay: trace.render(),
+                step_count: trace.actions.len(),
+            })
+        }
+        Err(failure) => Err(format!(
+            "stale mutation was reported at an unexpected point: step={} action={} reason={}\n{}",
+            failure.step,
+            failure.action,
+            failure.reason,
+            trace.render()
+        )),
+        Ok(()) => Err(format!(
+            "reference model did not catch the stale mutation\n{}",
+            trace.render()
+        )),
+    }
+}
+
+pub fn qualification_evidence(seed: u64) -> Result<QualificationEvidence, String> {
+    let model_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .map_err(|error| format!("create model runtime: {error}"))?;
+    let (model_trace, action_count, stale_witness) = model_runtime.block_on(async {
+        tokio::time::pause();
+        let trace = generated_trace(seed, MEMORY_TIMING, RANDOM_ACTIONS_PER_TRACE);
+        let inner: Arc<dyn LeaseBackend> =
+            Arc::new(InMemoryBackend::new(256).map_err(|error| error.to_string())?);
+        let backend: Arc<dyn LeaseBackend> =
+            Arc::new(LostCompleteReplyBackend::new(inner, seed & 1 == 0));
+        run_trace(backend, &trace, ClockMode::Virtual)
+            .await
+            .map_err(|failure| {
+                format!(
+                    "model seed={} failed at step {}: {}\nreason: {}\n{}",
+                    seed,
+                    failure.step,
+                    failure.action,
+                    failure.reason,
+                    trace.render()
+                )
+            })?;
+        let witness = stale_release_minimal_witness(seed).await?;
+        Ok::<_, String>((trace.render(), trace.actions.len(), witness))
+    })?;
+    drop(model_runtime);
+
+    let schedule_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .map_err(|error| format!("create interleaving runtime: {error}"))?;
+    let schedule_trace = schedule_runtime.block_on(replayable_interleaving(seed))?;
+    drop(schedule_runtime);
+
+    Ok(QualificationEvidence {
+        seed,
+        action_count,
+        schedule_step_count: schedule_trace.steps().len(),
+        witness_step_count: stale_witness.step_count,
+        model_trace,
+        schedule_trace: schedule_trace.to_text(),
+        stale_mutation_finding: stale_witness.finding,
+        stale_mutation_witness: stale_witness.replay,
+    })
 }
 
 async fn run_trace(
@@ -657,7 +792,7 @@ async fn execute_action(
 async fn advance_clock(clock: ClockMode, millis: u64) {
     match clock {
         ClockMode::Virtual => tokio::time::advance(ms(millis)).await,
-        #[cfg(feature = "redis")]
+        #[cfg(all(feature = "redis", test))]
         ClockMode::Wall => tokio::time::sleep(ms(millis)).await,
     }
     tokio::task::yield_now().await;
@@ -917,6 +1052,317 @@ fn generated_trace(seed: u64, timing: Timing, random_actions: usize) -> Trace {
     Trace { seed, actions }
 }
 
+const INTERLEAVING_STEPS: [(&str, &str); 14] = [
+    ("incumbent", "acquire_before"),
+    ("incumbent", "acquire_after"),
+    ("challenger", "busy_before"),
+    ("challenger", "busy_after"),
+    ("incumbent", "release_before"),
+    ("incumbent", "release_after"),
+    ("challenger", "replacement_before"),
+    ("challenger", "replacement_after"),
+    ("incumbent", "stale_renew_before"),
+    ("incumbent", "stale_renew_after"),
+    ("incumbent", "stale_publish_before"),
+    ("incumbent", "stale_publish_after"),
+    ("incumbent", "stale_release_before"),
+    ("incumbent", "stale_release_after"),
+];
+const INTERLEAVING_TTL: Duration = Duration::from_secs(30);
+
+struct IncumbentObservation {
+    old_lease: Lease,
+    release: MutationOutcome,
+    stale_renew: MutationOutcome,
+    stale_publish: MutationOutcome,
+    stale_release: MutationOutcome,
+}
+
+struct ChallengerObservation {
+    busy: AcquireOutcome,
+    replacement: AcquireOutcome,
+}
+
+fn interleaving_schedule(seed: u64) -> Result<FaultSchedule, String> {
+    let mut schedule = FaultSchedule::new(seed);
+    schedule
+        .note_real_time_dependency("memory-lease-ttl")
+        .map_err(|error| error.to_string())?;
+    for (participant, event) in INTERLEAVING_STEPS {
+        schedule
+            .push_step(participant, event)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(schedule)
+}
+
+pub async fn replayable_interleaving(seed: u64) -> Result<FaultTrace, String> {
+    let first = controlled_interleaving_once(seed, interleaving_schedule(seed)?).await?;
+    let saved = first.to_text();
+    let parsed =
+        FaultTrace::parse(&saved).map_err(|error| format!("parse saved schedule: {error}"))?;
+    let replayed = controlled_interleaving_once(seed, FaultSchedule::replay(parsed)).await?;
+    if replayed != first {
+        return Err(format!(
+            "controlled schedule replay diverged for seed={seed}\nfirst:\n{}\nreplayed:\n{}",
+            first.to_text(),
+            replayed.to_text()
+        ));
+    }
+    Ok(first)
+}
+
+async fn controlled_interleaving_once(
+    seed: u64,
+    schedule: FaultSchedule,
+) -> Result<FaultTrace, String> {
+    let key_id = KeyId { tenant: 0, name: 0 };
+    let key = lease_key(seed, key_id);
+    let incumbent_token = token_for(seed, 0x7001);
+    let challenger_token = token_for(seed, 0x7002);
+    let backend: Arc<dyn LeaseBackend> =
+        Arc::new(InMemoryBackend::new(8).map_err(|error| error.to_string())?);
+
+    let mut controller = schedule.start();
+    let incumbent_participant = controller
+        .participant("incumbent", Duration::from_secs(5))
+        .map_err(|error| error.to_string())?;
+    let challenger_participant = controller
+        .participant("challenger", Duration::from_secs(5))
+        .map_err(|error| error.to_string())?;
+    let plan = controller.plan_trace();
+    let runtime = tokio::runtime::Handle::current();
+
+    let incumbent_backend = backend.clone();
+    let incumbent_key = key.clone();
+    let incumbent_runtime = runtime.clone();
+    let incumbent = std::thread::spawn(move || {
+        let participant = incumbent_participant;
+        participant
+            .step("acquire_before")
+            .map_err(|error| error.to_string())?;
+        let acquired = incumbent_runtime
+            .block_on(incumbent_backend.acquire(&incumbent_key, incumbent_token, INTERLEAVING_TTL))
+            .map_err(|error| error.to_string())?;
+        let old_lease = match acquired {
+            AcquireOutcome::Acquired(lease) => lease,
+            AcquireOutcome::Busy(holder) => {
+                return Err(format!("first owner unexpectedly busy: {holder:?}"));
+            }
+        };
+        participant
+            .step("acquire_after")
+            .map_err(|error| error.to_string())?;
+        participant
+            .step("release_before")
+            .map_err(|error| error.to_string())?;
+        let release = incumbent_runtime
+            .block_on(incumbent_backend.release(&old_lease))
+            .map_err(|error| error.to_string())?;
+        participant
+            .step("release_after")
+            .map_err(|error| error.to_string())?;
+        participant
+            .step("stale_renew_before")
+            .map_err(|error| error.to_string())?;
+        let stale_renew = incumbent_runtime
+            .block_on(incumbent_backend.renew(&old_lease, INTERLEAVING_TTL))
+            .map_err(|error| error.to_string())?;
+        participant
+            .step("stale_renew_after")
+            .map_err(|error| error.to_string())?;
+        participant
+            .step("stale_publish_before")
+            .map_err(|error| error.to_string())?;
+        let stale_publish = incumbent_runtime
+            .block_on(incumbent_backend.publish(
+                &old_lease,
+                PublishedOutcome::Success(Bytes::from_static(b"stale-owner")),
+                INTERLEAVING_TTL,
+            ))
+            .map_err(|error| error.to_string())?;
+        participant
+            .step("stale_publish_after")
+            .map_err(|error| error.to_string())?;
+        participant
+            .step("stale_release_before")
+            .map_err(|error| error.to_string())?;
+        let stale_release = incumbent_runtime
+            .block_on(incumbent_backend.release(&old_lease))
+            .map_err(|error| error.to_string())?;
+        participant
+            .step("stale_release_after")
+            .map_err(|error| error.to_string())?;
+        Ok(IncumbentObservation {
+            old_lease,
+            release,
+            stale_renew,
+            stale_publish,
+            stale_release,
+        })
+    });
+
+    let challenger_backend = backend.clone();
+    let challenger_key = key.clone();
+    let challenger_runtime = runtime;
+    let challenger = std::thread::spawn(move || {
+        let participant = challenger_participant;
+        participant
+            .step("busy_before")
+            .map_err(|error| error.to_string())?;
+        let busy = challenger_runtime
+            .block_on(challenger_backend.acquire(
+                &challenger_key,
+                challenger_token,
+                INTERLEAVING_TTL,
+            ))
+            .map_err(|error| error.to_string())?;
+        participant
+            .step("busy_after")
+            .map_err(|error| error.to_string())?;
+        participant
+            .step("replacement_before")
+            .map_err(|error| error.to_string())?;
+        let replacement = challenger_runtime
+            .block_on(challenger_backend.acquire(
+                &challenger_key,
+                challenger_token,
+                INTERLEAVING_TTL,
+            ))
+            .map_err(|error| error.to_string())?;
+        participant
+            .step("replacement_after")
+            .map_err(|error| error.to_string())?;
+        Ok(ChallengerObservation { busy, replacement })
+    });
+
+    let mut schedule_error = None;
+    for _ in plan.steps() {
+        if let Err(error) = controller.release_next(Duration::from_secs(4)) {
+            schedule_error = Some(error.to_string());
+            break;
+        }
+    }
+    let schedule_result = if let Some(error) = schedule_error {
+        Err(error)
+    } else {
+        controller.finish().map_err(|error| error.to_string())
+    };
+    let observed_schedule = controller.observed_trace();
+
+    let incumbent_result = incumbent
+        .join()
+        .map_err(|_| "incumbent participant panicked".to_owned())
+        .and_then(|result| result);
+    let challenger_result = challenger
+        .join()
+        .map_err(|_| "challenger participant panicked".to_owned())
+        .and_then(|result| result);
+    let schedule = schedule_result.map_err(|error| {
+        format!(
+            "controlled interleaving failed for seed={seed}: {error}\nplanned:\n{}\nobserved:\n{}",
+            plan.to_text(),
+            observed_schedule.to_text()
+        )
+    })?;
+    let incumbent = incumbent_result.map_err(|error| {
+        format!(
+            "incumbent participant failed for seed={seed}: {error}\nplanned:\n{}\nobserved:\n{}",
+            plan.to_text(),
+            observed_schedule.to_text()
+        )
+    })?;
+    let challenger = challenger_result.map_err(|error| {
+        format!(
+            "challenger participant failed for seed={seed}: {error}\nplanned:\n{}\nobserved:\n{}",
+            plan.to_text(),
+            observed_schedule.to_text()
+        )
+    })?;
+    if schedule != observed_schedule || schedule != plan {
+        return Err(format!(
+            "interleaving trace mismatch for seed={seed}\nplanned:\n{}\nobserved:\n{}",
+            plan.to_text(),
+            schedule.to_text()
+        ));
+    }
+
+    let expected_initial = ExpectedHolder {
+        token: incumbent_token,
+        generation: incumbent.old_lease.generation,
+        expires_at_ms: INTERLEAVING_TTL.as_millis() as u64,
+    };
+    if incumbent.old_lease.key != key || incumbent.old_lease.token != incumbent_token {
+        return Err("incumbent acquired a lease for another key or token".into());
+    }
+    if incumbent.old_lease.generation == 0 {
+        return Err("incumbent acquired a zero fencing generation".into());
+    }
+    match challenger.busy {
+        AcquireOutcome::Busy(holder) => {
+            compare_holder(&expected_initial, holder, "scheduled busy acquire")?
+        }
+        AcquireOutcome::Acquired(lease) => {
+            return Err(format!(
+                "scheduled contender displaced incumbent: {lease:?}"
+            ));
+        }
+    }
+    if incumbent.release != MutationOutcome::Applied {
+        return Err(format!(
+            "incumbent release returned {:?}, expected Applied",
+            incumbent.release
+        ));
+    }
+    let replacement = match challenger.replacement {
+        AcquireOutcome::Acquired(lease) => lease,
+        AcquireOutcome::Busy(holder) => {
+            return Err(format!("replacement acquire remained busy: {holder:?}"));
+        }
+    };
+    if replacement.key != key || replacement.token != challenger_token {
+        return Err("replacement acquired a lease for another key or token".into());
+    }
+    if replacement.generation <= incumbent.old_lease.generation {
+        return Err(format!(
+            "replacement fence did not advance: old={} new={}",
+            incumbent.old_lease.generation, replacement.generation
+        ));
+    }
+    for (name, outcome) in [
+        ("renew", incumbent.stale_renew),
+        ("publish", incumbent.stale_publish),
+        ("release", incumbent.stale_release),
+    ] {
+        if outcome != MutationOutcome::NotOwner {
+            return Err(format!(
+                "stale {name} returned {outcome:?} after replacement acquire"
+            ));
+        }
+    }
+
+    let mut model = ReferenceModel::default();
+    model
+        .last_generation
+        .insert(key_id, incumbent.old_lease.generation);
+    model.holders.insert(key_id, expected_initial);
+    model.holders.remove(&key_id);
+    model.last_generation.insert(key_id, replacement.generation);
+    model.holders.insert(
+        key_id,
+        ExpectedHolder {
+            token: replacement.token,
+            generation: replacement.generation,
+            expires_at_ms: model
+                .now_ms
+                .saturating_add(INTERLEAVING_TTL.as_millis() as u64),
+        },
+    );
+    let advertisements = HolderAdvertisements::new(backend.clone());
+    check_snapshots(&backend, &advertisements, &model, seed).await?;
+    Ok(schedule)
+}
+
 struct TraceRng(u64);
 
 impl TraceRng {
@@ -934,59 +1380,35 @@ impl TraceRng {
     }
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn bounded_seeded_traces_match_the_memory_reference_model() {
-    for seed in MEMORY_SEEDS {
-        let backend: Arc<dyn LeaseBackend> =
-            Arc::new(InMemoryBackend::new(256).expect("in-memory backend starts on this runtime"));
-        let backend = Arc::new(LostCompleteReplyBackend::new(backend, seed & 1 == 0));
-        let backend: Arc<dyn LeaseBackend> = backend;
-        let trace = generated_trace(seed, MEMORY_TIMING, RANDOM_ACTIONS_PER_TRACE);
-        if let Err(failure) = run_trace(backend, &trace, ClockMode::Virtual).await {
-            panic!(
-                "reference model failed at step {}: {}\n{}\nreason: {}",
-                failure.step,
-                failure.action,
-                trace.render(),
-                failure.reason
-            );
-        }
-    }
+    assert_eq!(
+        run_memory_seed_set().await.expect("memory traces match"),
+        MEMORY_SEEDS.len()
+    );
 }
 
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn stale_release_test_double_reports_minimal_replay() {
-    let seed = 0x348;
-    let key = KeyId { tenant: 0, name: 0 };
-    let trace = Trace {
-        seed,
-        actions: vec![
-            Action::Acquire {
-                slot: 0,
-                key,
-                ttl_ms: MEMORY_TIMING.first_lease_ms,
-            },
-            Action::Expire(ExpiryTarget::Lease(key)),
-            Action::Acquire {
-                slot: 1,
-                key,
-                ttl_ms: MEMORY_TIMING.replacement_lease_ms,
-            },
-            Action::Release { slot: 0 },
-        ],
-    };
-    let inner: Arc<dyn LeaseBackend> =
-        Arc::new(InMemoryBackend::new(16).expect("in-memory backend starts on this runtime"));
-    let backend: Arc<dyn LeaseBackend> = Arc::new(StaleReleaseBackend { inner });
-    let failure = run_trace(backend, &trace, ClockMode::Virtual)
+    let witness = stale_release_minimal_witness(0x348)
         .await
-        .expect_err("reference model should reject the deliberately stale release");
-    assert_eq!(failure.step, 3);
-    assert!(failure.reason.contains("expected NotOwner, got Applied"));
-    assert!(failure.reason.contains("holder after mutation=None"));
+        .expect("reference model catches the deliberately stale release");
+    assert!(witness.finding.contains("expected NotOwner, got Applied"));
     println!("reference model caught the intentionally stale test double");
-    println!("model finding: {}", failure.reason);
-    println!("smallest replayable trace:\n{}", trace.render());
+    println!("model finding: {}", witness.finding);
+    println!("smallest replayable trace:\n{}", witness.replay);
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn controlled_interleaving_replays_the_public_backend_calls() {
+    let trace = replayable_interleaving(0x348)
+        .await
+        .expect("scheduled interleaving and replay match");
+    assert_eq!(trace.steps().len(), INTERLEAVING_STEPS.len());
+    assert!(trace.to_text().contains("real-time=memory-lease-ttl"));
 }
 
 struct LostCompleteReplyBackend {
@@ -1147,7 +1569,7 @@ impl LeaseBackend for StaleReleaseBackend {
     }
 }
 
-#[cfg(feature = "redis")]
+#[cfg(all(feature = "redis", test))]
 mod redis_target {
     use std::net::SocketAddr;
     use std::process::{Child, Command, Stdio};

@@ -137,9 +137,17 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "mesh-coordination",
+ "mesh-test-support",
  "redis-transport",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "mesh-test-support"
+version = "0.1.0"
+dependencies = [
+ "socket2",
 ]
 
 [[package]]

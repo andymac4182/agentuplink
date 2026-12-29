@@ -15,6 +15,7 @@ redis = ["mesh-coordination/redis", "dep:redis-transport"]
 [dependencies]
 bytes = "1"
 mesh-coordination = { path = "../../crates/mesh-coordination" }
+mesh-test-support = { path = "../../crates/mesh-test-support" }
 redis-transport = { path = "../../crates/redis-transport", optional = true }
 tokio = { version = "1.47", features = ["macros", "net", "rt-multi-thread", "time", "test-util"] }
 uuid = { version = "1", features = ["v4"] }

@@ -364,6 +364,7 @@ def run_requested(args, binary, revision_value, toolchain_value):
     records = []
     probes_ok = True
     if args.case:
+        expected = "failed" if args.expect_failure else "passed"
         records.append(
             run_scenario(
                 binary,
@@ -372,6 +373,7 @@ def run_requested(args, binary, revision_value, toolchain_value):
                 revision_value,
                 toolchain_value,
                 timeout=10,
+                expected=expected,
             )
         )
         return records, probes_ok
@@ -404,7 +406,11 @@ def run_requested(args, binary, revision_value, toolchain_value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     choice = parser.add_mutually_exclusive_group(required=True)
-    choice.add_argument("--case", choices=("fast", "socket"), help="run one named scenario")
+    choice.add_argument(
+        "--case",
+        choices=("fast", "socket", "coordination-model", "coordination-replay-failure"),
+        help="run one named scenario",
+    )
     choice.add_argument("--suite", action="store_true", help="run the portable fast suite")
     choice.add_argument(
         "--smoke",
@@ -417,13 +423,22 @@ def main():
     parser.add_argument("--toolchain-version", help="version string when using a prebuilt binary")
     parser.add_argument("--crate-feature", action="append", default=[])
     parser.add_argument("--target-dir", default=str(ROOT / "target/mesh-qualification"))
-    parser.add_argument("--binary", help="use an already built mesh_qualify example")
+    parser.add_argument("--binary", help="use an already built scenario executable")
     parser.add_argument("--output", help="write report records as JSONL to this path")
     parser.add_argument("--timeout-ms", type=int, default=250)
     parser.add_argument("--disable-loopback", action="store_true", help="exercise required-fixture failure")
+    parser.add_argument(
+        "--expect-failure",
+        action="store_true",
+        help="pass only when the requested case emits a failed scenario record and exits nonzero",
+    )
     args = parser.parse_args()
     if args.timeout_ms < 50:
         parser.error("--timeout-ms must be at least 50")
+    if args.expect_failure and not args.case:
+        parser.error("--expect-failure requires --case")
+    if args.case in {"coordination-model", "coordination-replay-failure"} and not args.binary:
+        parser.error("coordination cases require --binary from tests/mesh-coordination-model")
     if args.case == "socket" and not args.with_socket:
         args.with_socket = True
     if args.smoke:
@@ -443,11 +458,16 @@ def main():
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    required = [record for record in records if record.get("scenario") == "fast"]
-    if args.with_socket:
-        required.extend(record for record in records if record.get("scenario") == "socket")
+    if args.case:
+        required = records
+        expected_verdict = "failed" if args.expect_failure else "passed"
+    else:
+        required = [record for record in records if record.get("scenario") == "fast"]
+        if args.with_socket:
+            required.extend(record for record in records if record.get("scenario") == "socket")
+        expected_verdict = "passed"
     passed = bool(required) and all(
-        record.get("verdict") == "passed"
+        record.get("verdict") == expected_verdict
         and record.get("execution", {}).get("observed") is True
         and all(record.get("cleanup", {}).get("checks", {}).values())
         for record in required
