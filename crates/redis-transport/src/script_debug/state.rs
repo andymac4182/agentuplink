@@ -49,13 +49,20 @@ pub enum ScriptDebugPhase {
     Abandoned,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Previous {
+    Disabled,
+    Enabled(ScriptDebugMode),
+    Rejected(ScriptDebugMode),
+}
+
 /// Owned phase of the exclusive Lua debugger exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum State {
     Disabled,
     Setting {
         mode: ScriptDebugMode,
-        previous: Option<ScriptDebugMode>,
+        previous: Previous,
     },
     Enabled(ScriptDebugMode),
     WritingEval(ScriptDebugMode),
@@ -121,23 +128,24 @@ pub(crate) fn transition(state: State, event: Event) -> Option<State> {
     match (state, event) {
         (State::Disabled, Event::Set(mode)) => Some(State::Setting {
             mode,
-            previous: None,
+            previous: Previous::Disabled,
         }),
         (State::Enabled(previous), Event::Set(mode)) => Some(State::Setting {
             mode,
-            previous: Some(previous),
+            previous: Previous::Enabled(previous),
         }),
         (State::Rejected(previous), Event::Set(mode)) => Some(State::Setting {
             mode,
-            previous: Some(previous),
+            previous: Previous::Rejected(previous),
         }),
         (State::Setting { mode, .. }, Event::SetAcknowledged) => match mode {
             ScriptDebugMode::Yes | ScriptDebugMode::Sync => Some(State::Enabled(mode)),
             ScriptDebugMode::No => Some(State::Disabled),
         },
         (State::Setting { previous, .. }, Event::SetRejected) => match previous {
-            Some(mode) => Some(State::Enabled(mode)),
-            None => Some(State::Disabled),
+            Previous::Disabled => Some(State::Disabled),
+            Previous::Enabled(mode) => Some(State::Enabled(mode)),
+            Previous::Rejected(mode) => Some(State::Rejected(mode)),
         },
         (
             State::Enabled(mode @ (ScriptDebugMode::Yes | ScriptDebugMode::Sync)),
@@ -224,6 +232,14 @@ mod tests {
             transition(reading_final, Event::FinalReplyRead),
             Some(State::Complete(Mode::Sync))
         );
+    }
+
+    #[test]
+    fn refused_mode_change_preserves_the_rejected_session() {
+        let rejected = State::Rejected(Mode::Yes);
+        let setting = transition(rejected, Event::Set(Mode::No)).unwrap();
+        assert_eq!(transition(setting, Event::SetRejected), Some(rejected));
+        assert_eq!(transition(rejected, Event::BeginEval), None);
     }
 
     #[test]

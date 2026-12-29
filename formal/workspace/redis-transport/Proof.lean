@@ -590,9 +590,15 @@ inductive Phase where
   | abandoned
   deriving DecidableEq
 
+inductive Previous where
+  | disabled
+  | enabled (mode : Mode)
+  | rejected (mode : Mode)
+  deriving DecidableEq
+
 inductive State where
   | disabled
-  | setting (mode : Mode) (previous : Option Mode)
+  | setting (mode : Mode) (previous : Previous)
   | enabled (mode : Mode)
   | writingEval (mode : Mode)
   | awaitingOutput (mode : Mode)
@@ -627,14 +633,15 @@ inductive Event where
   deriving DecidableEq
 
 def transition : State → Event → Option State
-  | .disabled, .set mode => some (.setting mode none)
-  | .enabled previous, .set mode => some (.setting mode (some previous))
-  | .rejected previous, .set mode => some (.setting mode (some previous))
+  | .disabled, .set mode => some (.setting mode .disabled)
+  | .enabled previous, .set mode => some (.setting mode (.enabled previous))
+  | .rejected previous, .set mode => some (.setting mode (.rejected previous))
   | .setting .yes _, .setAcknowledged => some (.enabled .yes)
   | .setting .sync _, .setAcknowledged => some (.enabled .sync)
   | .setting .no _, .setAcknowledged => some .disabled
-  | .setting _ none, .setRejected => some .disabled
-  | .setting _ (some previous), .setRejected => some (.enabled previous)
+  | .setting _ .disabled, .setRejected => some .disabled
+  | .setting _ (.enabled previous), .setRejected => some (.enabled previous)
+  | .setting _ (.rejected previous), .setRejected => some (.rejected previous)
   | .enabled mode, .beginEval => some (.writingEval mode)
   | .writingEval mode, .evalWritten => some (.awaitingOutput mode)
   | .writingEval mode, .evalUnsent => some (.enabled mode)
@@ -675,8 +682,9 @@ theorem end_marker_requires_a_separate_final_reply :
 theorem final_reply_keeps_the_selected_mode :
     transition (.readingFinalReply .yes) .finalReplyRead = some (.complete .yes) ∧
     transition (.readingFinalReply .sync) .finalReplyRead = some (.complete .sync) ∧
-    transition (.complete .sync) (.set .no) = none := by
-  exact ⟨rfl, rfl, rfl⟩
+    transition (.complete .sync) (.set .no) = none ∧
+    transition (.setting .no (.rejected .yes)) .setRejected = some (.rejected .yes) := by
+  exact ⟨rfl, rfl, rfl, rfl⟩
 
 theorem one_debugger_command_returns_to_output_phase :
     transition (.awaitingCommand .yes) .beginCommand = some (.writingCommand .yes) ∧

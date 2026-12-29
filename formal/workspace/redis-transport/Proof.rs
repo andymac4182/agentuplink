@@ -891,6 +891,13 @@ fn script_debug_end_marker_requires_a_distinct_final_reply() {
         transition(State::Complete(mode), Event::Set(Mode::No)),
         None
     );
+    let rejected = State::Rejected(mode);
+    let rejected_setting = transition(rejected, Event::Set(Mode::No)).unwrap();
+    assert_eq!(
+        transition(rejected_setting, Event::SetRejected),
+        Some(rejected)
+    );
+    assert_eq!(transition(rejected, Event::BeginEval), None);
     kani::cover!(mode == Mode::Yes);
     kani::cover!(mode == Mode::Sync);
     kani::cover!(transition(State::Disabled, Event::BeginEval).is_none());
@@ -904,7 +911,10 @@ fn script_debug_command_returns_to_output_only_after_one_write() {
     let mode = if kani::any() { Mode::Yes } else { Mode::Sync };
     let waiting = State::AwaitingCommand(mode);
     let writing = transition(waiting, Event::BeginCommand).unwrap();
-    assert_eq!(transition(writing, Event::CommandWritten), Some(State::AwaitingOutput(mode)));
+    assert_eq!(
+        transition(writing, Event::CommandWritten),
+        Some(State::AwaitingOutput(mode))
+    );
     assert_eq!(transition(writing, Event::CommandUnsent), Some(waiting));
     assert_eq!(transition(waiting, Event::EndMarkerRead), None);
     kani::cover!(mode == Mode::Yes);
@@ -937,7 +947,10 @@ fn script_debug_uncertainty_keeps_mode_and_exchange_phase() {
     kani::cover!(mode == Mode::Sync);
     kani::cover!(matches!(
         transition(State::AwaitingCommand(mode), Event::Abandoned),
-        Some(State::Uncertain { phase: Phase::Abandoned, .. })
+        Some(State::Uncertain {
+            phase: Phase::Abandoned,
+            ..
+        })
     ));
 }
 
