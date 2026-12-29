@@ -205,7 +205,7 @@ impl<S, I> PubSub<S, I> {
             }
             State::Closed => return Err(Error::unsent(Kind::Closed, Stage::Reply)),
         }
-        let previous = self.state.clone();
+        let previous = std::mem::replace(&mut self.state, State::Closed);
         let mut line = self.take_line()?;
         let bytes = line.read_stream_reply(deadline).await?;
         let (kind, event) = parse_frame(&bytes)?;

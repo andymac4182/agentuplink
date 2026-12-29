@@ -250,10 +250,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
             };
             let name_matches =
                 matches!(words.next(), Some(Value::Bulk(name)) if name == command.as_bytes());
-            let arguments_match = if command == "MONITOR" {
-                words.next().is_none()
-            } else {
-                words.next().is_some()
+            let arguments_match = match command {
+                "MONITOR" => words.next().is_none(),
+                "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" => words.next().is_some(),
+                _ => true,
             };
             name_matches && arguments_match
         });

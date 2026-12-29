@@ -637,8 +637,8 @@ async fn every_command_of_this_redis_has_a_place() {
         .share(SharedConfig::default());
 
     // RESP2's five wire types and binary bulk payloads survive the shared
-    // path. Redis error replies stay values, and a pipeline keeps each reply
-    // in command order.
+    // path. A lone error is returned directly; errors inside a multi-reply
+    // request stay in command order.
     let hello_after_share = shared
         .run(Request::new("HELLO").arg("2"), soon())
         .await
@@ -677,11 +677,12 @@ async fn every_command_of_this_redis_has_a_place() {
     let wrong_type = shared
         .run(Request::new("LPUSH").arg("resp2:string").arg("x"), soon())
         .await
-        .unwrap();
-    assert!(matches!(
-        wrong_type.value(),
-        Value::Error(error) if error.code() == Some("WRONGTYPE")
-    ));
+        .unwrap_err();
+    assert_eq!(
+        wrong_type.server().and_then(|error| error.code()),
+        Some("WRONGTYPE")
+    );
+    assert_eq!(wrong_type.sent(), Sent::Answered);
     let integer = shared
         .run(Request::new("INCR").arg("resp2:counter"), soon())
         .await
@@ -931,7 +932,22 @@ async fn exclusive_resp2_subscriptions_deliver_binary_messages() {
 #[tokio::test]
 #[ignore = "requires a disposable Redis 7 or later"]
 async fn exclusive_resp2_subscriptions_mix_families_and_unsubscribe_all() {
-    use redis_transport::{PubSubConfig, PubSubFamily, PubSubFrameKind};
+    use redis_transport::{PubSubConfig, PubSubFamily, PubSubFrame, PubSubFrameKind};
+
+    fn check_ack(frame: &PubSubFrame, target: Option<&[u8]>, count: i64) {
+        let Value::Array(mut fields) = frame.value() else {
+            panic!("expected a RESP2 Pub/Sub acknowledgement array");
+        };
+        assert!(matches!(fields.next(), Some(Value::Bulk(_))));
+        match target {
+            Some(expected) => {
+                assert!(matches!(fields.next(), Some(Value::Bulk(actual)) if actual == expected))
+            }
+            None => assert!(matches!(fields.next(), Some(Value::Null))),
+        }
+        assert!(matches!(fields.next(), Some(Value::Integer(actual)) if actual == count));
+        assert!(fields.next().is_none());
+    }
 
     let redis = Redis::launch(&[], None).await;
     let factory = redis.factory(Login::default());
@@ -955,10 +971,7 @@ async fn exclusive_resp2_subscriptions_mix_families_and_unsubscribe_all() {
         channel_ack.kind(),
         PubSubFrameKind::Subscribed(PubSubFamily::Channels)
     );
-    assert!(matches!(channel_ack.value(), Value::Array(mut fields)
-        if matches!(fields.next(), Some(Value::Bulk(b"subscribe")))
-            && matches!(fields.next(), Some(Value::Bulk(b"topic:channel")))
-            && matches!(fields.next(), Some(Value::Integer(1)))));
+    check_ack(&channel_ack, Some(b"topic:channel"), 1);
 
     subscriber
         .subscribe(PubSubFamily::Patterns, &[b"topic:*"], soon())
@@ -969,10 +982,7 @@ async fn exclusive_resp2_subscriptions_mix_families_and_unsubscribe_all() {
         pattern_ack.kind(),
         PubSubFrameKind::Subscribed(PubSubFamily::Patterns)
     );
-    assert!(matches!(pattern_ack.value(), Value::Array(mut fields)
-        if matches!(fields.next(), Some(Value::Bulk(b"psubscribe")))
-            && matches!(fields.next(), Some(Value::Bulk(b"topic:*")))
-            && matches!(fields.next(), Some(Value::Integer(2)))));
+    check_ack(&pattern_ack, Some(b"topic:*"), 2);
 
     subscriber
         .subscribe(PubSubFamily::Shards, &[b"topic:shard"], soon())
@@ -983,10 +993,7 @@ async fn exclusive_resp2_subscriptions_mix_families_and_unsubscribe_all() {
         shard_ack.kind(),
         PubSubFrameKind::Subscribed(PubSubFamily::Shards)
     );
-    assert!(matches!(shard_ack.value(), Value::Array(mut fields)
-        if matches!(fields.next(), Some(Value::Bulk(b"ssubscribe")))
-            && matches!(fields.next(), Some(Value::Bulk(b"topic:shard")))
-            && matches!(fields.next(), Some(Value::Integer(1)))));
+    check_ack(&shard_ack, Some(b"topic:shard"), 1);
     assert_eq!(subscriber.active_subscriptions_by_mode(), (1, 1, 1));
     assert_eq!(subscriber.active_subscriptions(), 1);
 
@@ -1038,10 +1045,13 @@ async fn exclusive_resp2_subscriptions_mix_families_and_unsubscribe_all() {
         shard_message.kind(),
         PubSubFrameKind::Message(PubSubFamily::Shards)
     );
-    assert!(matches!(shard_message.value(), Value::Array(mut fields)
-        if matches!(fields.next(), Some(Value::Bulk(b"smessage")))
-            && matches!(fields.next(), Some(Value::Bulk(b"topic:shard")))
-            && matches!(fields.next(), Some(Value::Bulk(b"shard-payload")))));
+    let Value::Array(mut fields) = shard_message.value() else {
+        panic!("expected a RESP2 shard message array");
+    };
+    assert!(matches!(fields.next(), Some(Value::Bulk(b"smessage"))));
+    assert!(matches!(fields.next(), Some(Value::Bulk(b"topic:shard"))));
+    assert!(matches!(fields.next(), Some(Value::Bulk(b"shard-payload"))));
+    assert!(fields.next().is_none());
 
     for (family, target, remaining_count) in [
         (PubSubFamily::Channels, b"topic:channel".as_slice(), 1),
@@ -1054,10 +1064,7 @@ async fn exclusive_resp2_subscriptions_mix_families_and_unsubscribe_all() {
             acknowledgement.kind(),
             PubSubFrameKind::Unsubscribed(family)
         );
-        assert!(matches!(acknowledgement.value(), Value::Array(mut fields)
-            if matches!(fields.next(), Some(Value::Bulk(_)))
-                && matches!(fields.next(), Some(Value::Bulk(target_name)) if target_name == target)
-                && matches!(fields.next(), Some(Value::Integer(count)) if count == remaining_count)));
+        check_ack(&acknowledgement, Some(target), remaining_count);
     }
     assert_eq!(subscriber.active_subscriptions_by_mode(), (0, 0, 0));
 
@@ -1072,10 +1079,7 @@ async fn exclusive_resp2_subscriptions_mix_families_and_unsubscribe_all() {
             acknowledgement.kind(),
             PubSubFrameKind::Unsubscribed(family)
         );
-        assert!(matches!(acknowledgement.value(), Value::Array(mut fields)
-            if matches!(fields.next(), Some(Value::Bulk(_)))
-                && matches!(fields.next(), Some(Value::Null))
-                && matches!(fields.next(), Some(Value::Integer(0)))));
+        check_ack(&acknowledgement, None, 0);
     }
 
     drop((producer, subscriber, factory));

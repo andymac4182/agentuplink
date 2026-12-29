@@ -286,7 +286,7 @@ async fn mixed_families_validate_global_counts_shard_counts_and_noarg_unsubscrib
             .await
             .unwrap();
         expect(&mut peer, &encode_subscription(b"PSUBSCRIBE", b"events:*")).await;
-        peer.write_all(b"*3\r\n$10\r\npsubscribe\r\n$7\r\nevents:*\r\n:2\r\n")
+        peer.write_all(b"*3\r\n$10\r\npsubscribe\r\n$8\r\nevents:*\r\n:2\r\n")
             .await
             .unwrap();
         expect(&mut peer, &encode_subscription(b"SSUBSCRIBE", b"shard")).await;
@@ -294,7 +294,7 @@ async fn mixed_families_validate_global_counts_shard_counts_and_noarg_unsubscrib
             .await
             .unwrap();
         peer.write_all(
-            b"*3\r\n$7\r\nmessage\r\n$7\r\nchannel\r\n$1\r\nc\r\n*4\r\n$8\r\npmessage\r\n$7\r\nevents:*\r\n$7\r\nchannel\r\n$1\r\np\r\n*3\r\n$8\r\nsmessage\r\n$5\r\nshard\r\n$1\r\ns\r\n",
+            b"*3\r\n$7\r\nmessage\r\n$7\r\nchannel\r\n$1\r\nc\r\n*4\r\n$8\r\npmessage\r\n$8\r\nevents:*\r\n$7\r\nchannel\r\n$1\r\np\r\n*3\r\n$8\r\nsmessage\r\n$5\r\nshard\r\n$1\r\ns\r\n",
         )
         .await
         .unwrap();
@@ -304,7 +304,7 @@ async fn mixed_families_validate_global_counts_shard_counts_and_noarg_unsubscrib
             .await
             .unwrap();
         expect(&mut peer, &encode_noarg(b"PUNSUBSCRIBE")).await;
-        peer.write_all(b"*3\r\n$12\r\npunsubscribe\r\n$7\r\nevents:*\r\n:0\r\n")
+        peer.write_all(b"*3\r\n$12\r\npunsubscribe\r\n$8\r\nevents:*\r\n:0\r\n")
             .await
             .unwrap();
         expect(&mut peer, &encode_noarg(b"SUNSUBSCRIBE")).await;
