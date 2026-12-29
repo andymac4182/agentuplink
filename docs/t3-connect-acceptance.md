@@ -99,15 +99,22 @@ After a restart the synthetic host kept the same environment ID, the changed
 name, and the disabled preview setting. The client then enabled and read
 back the device approval setting and restored the three original values.
 A second isolated tenant exercised the preview toggle against a synthetic
-HTTP service listened to only on the test host's loopback. With previews on,
+HTTP service bound to the test host's loopback address. With previews on,
 the remote client received HTTP 200 and the expected response bytes. Switching
 previews off closed the active preview on the client and at the service.
 A new preview was refused before reaching the service, while the client's
 ordinary settings calls still worked. Re-enabling previews restored the
 expected response. The temporary tenant was then removed.
 
-Device approval enforcement, managed policy overrides, and the remaining
-settings and clients in the parity matrix still need their own checks.
+A third isolated tenant enabled device approval using the host setting. A
+synthetic mobile client was held before sign-in to the host, and the
+verification code matched the host's pending request. Approval from the
+host CLI let the same device key access the host. Revocation closed its
+active WebSocket and refused its next connection. The owner's existing
+access still worked. The temporary tenant was removed.
+
+Managed policy overrides and the remaining settings and clients in the
+parity matrix still need their own checks.
 
 ## Self-service passkey signup
 

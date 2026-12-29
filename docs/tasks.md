@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-29T23:43:31+10:00
+Last updated: 2026-12-29T23:49:41+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -6420,3 +6420,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-29T23:36:15+10:00 | T3C-74 | deployed host settings evidence (row stays open) | An isolated AWS demo tenant linked a clean T3 Code fork snapshot at `9c005d9c4c` with the released macOS connector. The authorized client verified defaults and read/write behavior for device approval, preview and name, rejected a 65-character name, and verified name and preview persistence and the same environment ID after host restart. Full behavior parity remains open. |
 | 2026-12-29T23:43:31+10:00 | T3C-74 | deployed preview toggle (row stays open) | An isolated AWS demo tenant verified preview response bytes, closure at the viewer and synthetic service on disable, refusal of a fresh preview without contacting the service, successful ordinary settings calls while previews were disabled, and recovery on re-enable. The temporary tenant was removed. |
 | 2026-12-29T23:38:28+10:00 | MESH-H2-01, MESH-MSRV-01 | local qualification | The shared TLS adapter now classifies a typed ALPN mismatch as negotiation, retaining fail-closed authentication for wrong identity. Relay fallback and carrier cancellation regressions passed after the correction. Ran 87 relay transport checks, 85 standalone tests and 14 isolated external consumer profiles at `85df3cdd`. |
+| 2026-12-29T23:49:41+10:00 | T3C-74 | deployed device approval and revocation (row stays open) | The released AWS demo held a synthetic mobile device pending approval and displayed the same verification code at the host. Host CLI approval let the same key connect. Revocation closed its active WebSocket and refused its next connection while the owner stayed connected. The temporary tenant was removed. |
